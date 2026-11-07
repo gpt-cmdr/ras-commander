@@ -50,6 +50,9 @@ jobs:
           tests/test_geom_mesh.py
           tests/test_geom_mesh_premesh_policy.py
           tests/test_geom_mesh_seed_hdf_replacement.py
+          tests/test_geom_mesh_preprocess_timeout.py
+          tests/test_geom_mesh_empty_refresh.py
+          tests/test_geom_mesh_perimeter_repair.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py

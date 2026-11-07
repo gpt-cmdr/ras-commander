@@ -80,6 +80,7 @@ from uuid import uuid4
 from .._ras_text import _split_ras_records, _write_ras_text
 from ..Decorators import log_call
 from ..fast_hdf import release_native_sessions
+from .._time_budget import validate_time_limit
 from .._gdal_runtime import (
     configure_hecras_gdal_runtime,
     configure_rasmapper_gdal_bridge,
@@ -2227,6 +2228,7 @@ def _reseed_after_perimeter_fix(
     *,
     ras_object=None,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     """Persist a repaired perimeter and refresh its compiled HDF via Ras.exe.
 
@@ -2294,7 +2296,11 @@ def _reseed_after_perimeter_fix(
         raise RuntimeError(
             f"Repaired perimeter seed generation failed: {seeds.error_message}"
         )
-    _recompile_geometry_hdf_via_rasexe(text_path, hdf_path, ras_object=ras_object, require_complete_products=require_complete_products)
+    _recompile_geometry_hdf_via_rasexe(
+        text_path, hdf_path, ras_object=ras_object,
+        require_complete_products=require_complete_products,
+        preprocess_timeout=preprocess_timeout,
+    )
     _ensure_hdf(text_path, require_current=True, mesh_name=mesh_name, require_complete_products=require_complete_products)
     return evidence
 
@@ -2766,6 +2772,7 @@ def _recompile_geometry_hdf_via_rasexe(
     *,
     ras_object=None,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> Path:
     """Refresh a compiled geometry HDF from text through HEC-RAS/Ras.exe."""
     plan_number = _find_plan_for_geometry(geom_text_path, ras_object=ras_object)
@@ -2784,6 +2791,7 @@ def _recompile_geometry_hdf_via_rasexe(
     )
     preprocess_result = GeomPreprocessor.run_geometry_preprocessor(
         plan_number,
+        max_wait=preprocess_timeout,
         ras_object=ras_object,
         clear_geompre=True,
         force=True,
@@ -3439,6 +3447,7 @@ def _ensure_hdf(
     recompile_via_rasexe: bool = False,
     ignore_seed_count: bool = False,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> Path:
     """Return an existing compiled HDF for *geom_text_path*.
 
@@ -3454,6 +3463,7 @@ def _ensure_hdf(
                 hdf_path,
                 ras_object=ras_object,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             if hdf_path.exists():
                 return hdf_path
@@ -3479,6 +3489,7 @@ def _ensure_hdf(
                 hdf_path,
                 ras_object=ras_object,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             consistency_issues = _mesh_hdf_consistency_issues(
                 geom_text_path,
@@ -6333,6 +6344,7 @@ class GeomMesh:
         allow_boundary_connections: bool = False,
         max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
+        preprocess_timeout: Optional[float] = None,
     ) -> MeshResult:
         """
         Generate or regenerate a 2D mesh headlessly via text-first workflow.
@@ -6388,6 +6400,15 @@ class GeomMesh:
                 midpoint insertion rounds across the repair loop (default 5).
                 Zero skips midpoint repair. No-point rounds can escalate the
                 ratio immediately. The overall max_iterations limit still applies.
+            preprocess_timeout: Optional time limit in seconds for each native
+                geometry preprocessing invocation, including the initial
+                refresh and each perimeter-repair refresh. ``None`` (default)
+                sets no time limit: preprocessing waits until HEC-RAS exits or
+                reports an error, because valid preprocessing of large meshes
+                can take hours. A positive number is passed to
+                ``GeomPreprocessor.run_geometry_preprocessor`` as ``max_wait``.
+                It is not an overall mesh-generation deadline and does not
+                limit in-process mesh construction.
             hecras_dir: HEC-RAS installation whose RasMapperLib to load
                 (6.0 or later). Defaults to the newest installed release
                 found, regardless of the project's version.
@@ -6455,10 +6476,12 @@ class GeomMesh:
             supply an initialized project with a referencing plan.
 
         Raises:
-            ValueError: The face-length ratio is not positive and finite, or
             ValueError: The face-length ratio is not positive and finite,
-                max_midpoint_attempts is negative, or ``premesh_policy``
-                is not ``"strict"`` or ``"warn"``.
+                max_midpoint_attempts is negative, ``premesh_policy`` is not
+                ``"strict"`` or ``"warn"``, or ``preprocess_timeout`` is not
+                ``None`` or a positive finite number of seconds (booleans
+                excluded). The timeout is checked before geometry changes or
+                native loading.
             TypeError: max_midpoint_attempts is not an integer (booleans excluded),
                 or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
@@ -6467,6 +6490,7 @@ class GeomMesh:
                 fails, chained to the original mesh repair reason. Retries
                 share the existing ``max_iterations`` bound.
         """
+        preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
         _check_premesh_policy(premesh_policy)
         if isinstance(max_midpoint_attempts, bool) or not isinstance(max_midpoint_attempts, int):
             raise TypeError("max_midpoint_attempts must be a nonnegative integer")
@@ -6525,6 +6549,7 @@ class GeomMesh:
                     text_path, text_path.with_suffix(text_path.suffix + ".hdf"),
                     ras_object=ras_object,
                     require_complete_products=require_complete_products,
+                    preprocess_timeout=preprocess_timeout,
                 )
 
             # ── Step 1: Validate existing compiled HDF workspace ─────
@@ -6543,6 +6568,7 @@ class GeomMesh:
                 # mandatory content-current gates.
                 ignore_seed_count=True,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
 
             # ── Step 1a: Auto-detect cell size from text if not provided ──
@@ -6757,6 +6783,7 @@ class GeomMesh:
                     hecras_dir,
                     ras_object=ras_object,
                     require_complete_products=require_complete_products,
+                    preprocess_timeout=preprocess_timeout,
                 )
                 evidence["reason"] = reason
                 result.perimeter_repairs.append(evidence)
@@ -7181,6 +7208,7 @@ class GeomMesh:
         allow_boundary_connections: bool = False,
         max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
+        preprocess_timeout: Optional[float] = None,
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
 
@@ -7200,6 +7228,11 @@ class GeomMesh:
             protection_radius: Enable 1-cell protection radius (0 or 1).
             min_face_length_ratio: Minimum face-length ratio for mesh quality.
             max_iterations: Maximum fix-loop iterations per mesh area.
+            preprocess_timeout: Optional time limit in seconds for each native
+                preprocessing invocation, including the initial refresh and
+                each area's repair refresh. ``None`` (default) sets no time
+                limit. Not an overall deadline or a limit on in-process mesh
+                construction.
             hecras_dir: Override path to the HEC-RAS installation directory.
             ras_object (RasPrj, optional): Optional RasPrj instance for multi-project support.
             recompile_via_rasexe: If True, refresh a missing or content-stale
@@ -7223,11 +7256,13 @@ class GeomMesh:
             List of MeshResult, one per 2D flow area.
 
         Raises:
-            ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``.
-                Checked before native libraries load or the compiled
-                geometry HDF is refreshed, and even when the geometry has
-                no 2D flow areas.
+            ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``,
+                or ``preprocess_timeout`` is not ``None`` or a positive finite
+                number of seconds (booleans excluded). Checked before native
+                libraries load or the compiled geometry HDF is refreshed, and
+                even when the geometry has no 2D flow areas.
         """
+        preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
         _check_premesh_policy(premesh_policy)
         text_path = _resolve_geom_text_path(geom_number, ras_object=ras_object)
         _load_dlls(hecras_dir)
@@ -7239,6 +7274,7 @@ class GeomMesh:
             ras_object=ras_object,
             recompile_via_rasexe=recompile_via_rasexe,
             require_complete_products=require_complete_products,
+            preprocess_timeout=preprocess_timeout,
         )
         geom = ns["RASGeometry"](str(hdf_path))
         d2fa = geom.D2FlowArea
@@ -7268,6 +7304,7 @@ class GeomMesh:
                 robustness_screening=robustness_screening,
                 _require_current_hdf=False,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             results.append(r)
         return results

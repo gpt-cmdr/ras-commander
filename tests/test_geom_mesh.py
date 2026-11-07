@@ -1080,8 +1080,9 @@ class TestGeometryHdfAvailability:
         hdf_path = breakline_geom_text.with_suffix(breakline_geom_text.suffix + ".hdf")
         calls = []
 
-        def fake_recompile(geom_text_path, compiled_hdf_path, *, ras_object=None, require_complete_products=False):
+        def fake_recompile(geom_text_path, compiled_hdf_path, *, ras_object=None, require_complete_products=False, preprocess_timeout=None):
             assert require_complete_products is False
+            assert preprocess_timeout is None
             calls.append((geom_text_path, compiled_hdf_path, ras_object))
             _write_mesh_hdf(
                 compiled_hdf_path,
@@ -1304,14 +1305,16 @@ class TestDomainContainmentAudit:
 
         # New options are appended in order, so existing positional calls keep
         # their meaning: allow_boundary_connections, then max_midpoint_attempts
-        # (#852), then premesh_policy.
+        # (#852), then premesh_policy, then preprocess_timeout (#808).
         tails = {
             GeomMesh.audit_domain_containment: ["allow_boundary_connections"],
             GeomMesh.generate: [
                 "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+                "preprocess_timeout",
             ],
             GeomMesh.generate_all: [
                 "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+                "preprocess_timeout",
             ],
         }
         for fn, tail in tails.items():
