@@ -27,6 +27,7 @@ def test_compare_independent_precompute_and_solver_copies(tmp_path, monkeypatch)
     def bundle(folder, processed):
         hdf = folder / "Model.p01.tmp.hdf"
         with h5py.File(hdf, "w") as file:
+            file.create_group("Geometry").attrs["Geometry Time"] = processed
             event = file.create_group("Event Conditions")
             event.attrs["Completed Successfully"] = "True"
             event.attrs["Date Processed"] = processed
@@ -72,6 +73,17 @@ def test_compare_independent_precompute_and_solver_copies(tmp_path, monkeypatch)
         compiler=compiler, writer=writer, solver=solver, repeat_native=True,
     )
     assert report["equivalent"]
+    assert ["/Geometry", "Geometry Time"] in [
+        item["attribute"] for item in report["hdf"]["ignored_attribute_differences"]
+    ]
+    strict = RasPrecompute.compare(
+        project, "01", work_directory=tmp_path / "strict",
+        compiler=compiler, writer=writer, ignored_attributes=(),
+    )
+    assert not strict["equivalent"]
+    assert ["/Geometry", "Geometry Time"] in [
+        item["attribute"] for item in strict["hdf"]["attribute_differences"]
+    ]
     assert report["external_inputs"]["rain.dss"]["equivalent"]
     assert report["solver_results"]["native_to_rust"]["equivalent"]
     assert report["solver_results"]["native_repeat"]["equivalent"]

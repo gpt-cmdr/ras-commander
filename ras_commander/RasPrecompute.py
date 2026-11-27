@@ -15,6 +15,7 @@ from .RasUtils import RasUtils
 from ._precompute_compare import compare_hdf
 
 _PRECOMPUTE_METADATA = (
+    ("/Geometry", "Geometry Time"),
     ("/Event Conditions", "Date Processed"),
     ("/Plan Data/Plan Information", "Project Filename"),
 )

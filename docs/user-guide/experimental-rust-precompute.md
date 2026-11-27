@@ -84,12 +84,16 @@ in the native copy and compares its SHA-256 hash.
 A preparation error raises an exception and leaves an error report when the
 working directory has been created. The comparison checks HDF paths, link
 relationships, and dataset and attribute types, shapes, and values. It
-compares both sidecars byte for byte. The default metadata exceptions are `Date Processed` on
-`/Event Conditions` and `Project Filename` on
-`/Plan Data/Plan Information`. Use `ignored_attributes=()` to include them.
-A caller-supplied list replaces these defaults. Each entry identifies the exact
-HDF object path and attribute name. Investigate differences such as `Geometry Time`
-on `/Geometry` before adding a model-specific exception.
+compares both sidecars byte for byte. Three expected metadata differences
+are recorded separately and excluded from the default equivalence decision.
+
+- `Geometry Time` on `/Geometry`
+- `Date Processed` on `/Event Conditions`
+- `Project Filename` on `/Plan Data/Plan Information`
+
+Use `ignored_attributes=()` to compare all attributes. A caller-supplied list
+replaces these defaults. Each entry identifies the exact HDF object path and
+attribute name.
 
 Before production use, review any recorded HDF encoding or storage
 differences and verify external solver dependencies, including referenced
