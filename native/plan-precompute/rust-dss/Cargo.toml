@@ -1,0 +1,26 @@
+[package]
+name = "ras-plan-precompute-prototype"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+roxmltree = "=0.21.2"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+hdf5-reader = "=0.10.1"
+proj4rs = { version = "=0.3.0", default-features = false }
+ras-plan-dss-rain = { path = "../rust-rain" }
+ras-plan-sediment = { path = "../rust-sediment" }
+dss-core = { path = "../../../../dss-commander-rust/crates/dss-core" }
+
+[features]
+default = ["dss"]
+dss = []
+
+[[bin]]
+name = "ras-plan-precompute-prototype"
+path = "../rust/src/main.rs"

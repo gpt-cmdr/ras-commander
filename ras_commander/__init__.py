@@ -138,6 +138,7 @@ _LAZY_EXPORTS = {
     'RasTcu': ('.RasTcu', 'RasTcu'),
     'TcuStatus': ('.RasTcu', 'TcuStatus'),
     'RasPreprocess': ('.RasPreprocess', 'RasPreprocess'),
+    'RasPrecompute': ('.RasPrecompute', 'RasPrecompute'),
     **{
         name: ('.ExecutionEvidence', name)
         for name in (
@@ -469,6 +470,7 @@ __all__ = [
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
+    'RasPrecompute',
     'RasExamples', 'RasEbfeModels', 'AlabamaBleModels', 'M3Model', 'RasCmdr', 'RasCurrency', 'RasControl', 'RasTcu', 'TcuStatus', 'RasMap', 'RasEncroachments', 'RasProcess', 'ProjectionInfo', 'StoredMapProductsIncompleteError', 'GeoTiffWriteOptions', 'RasterOperationProfileResult', 'StoreMapPerformanceOptions', 'StoreMapProfileResult', 'StoreMapResourceEstimate', 'StoreMapResourceSample', 'TerrainResourceEstimate', 'RasGuiAutomation', 'RasScreenshot', 'HdfFluvialPluvial',
     'RasBenefits', 'BenefitAreaConfig', 'BenefitAreaResult', 'BenefitCategory',
     'RasBreakout1D', 'Breakout1DAssemblyResult',

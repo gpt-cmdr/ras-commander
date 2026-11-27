@@ -1,0 +1,11 @@
+[package]
+name = "ras-plan-hdf-writer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hdf5-reader = "=0.10.1"

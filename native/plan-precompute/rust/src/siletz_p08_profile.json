@@ -1,0 +1,638 @@
+{
+  "plan_parameters": [
+    {
+      "name": "1D Cores",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "08000000"
+    },
+    {
+      "name": "1D Flow Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000c0ff"
+    },
+    {
+      "name": "1D Maximum Iterations",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "14000000"
+    },
+    {
+      "name": "1D Maximum Iterations Without Improvement",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "1D Maximum Water Surface Error To Abort",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000c842"
+    },
+    {
+      "name": "1D Methodology",
+      "shape": null,
+      "dtype_hex": "03001300000011000000",
+      "size": 17,
+      "hex": "46696e69746520446966666572656e6365"
+    },
+    {
+      "name": "1D Storage Area Elevation Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0ad7a33c"
+    },
+    {
+      "name": "1D Theta",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "1D Theta Warmup",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "1D Water Surface Elevation Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0ad7a33c"
+    },
+    {
+      "name": "1D-2D Flow Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "cdcccc3d"
+    },
+    {
+      "name": "1D-2D Gate Flow Submergence Decay Exponent",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "1D-2D IS Stablity Factor",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "1D-2D LS Stablity Factor",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000040"
+    },
+    {
+      "name": "1D-2D Maximum Iterations",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "1D-2D Maximum Number of Time Slices",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "14000000"
+    },
+    {
+      "name": "1D-2D Minimum Flow Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "1D-2D Minimum Time Step for Slicing(hours)",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "1D-2D Number of Warmup Steps",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "1D-2D Warmup Time Step (hours)",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "1D-2D Water Surface Tolerance",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0ad7233c"
+    },
+    {
+      "name": "1D-2D Weir Flow Submergence Decay Exponent",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "2D Advanced Convergence",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300100000000100000000000800",
+      "size": 1,
+      "hex": "00"
+    },
+    {
+      "name": "2D Boundary Condition Ramp Up Fraction",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000003f"
+    },
+    {
+      "name": "2D Boundary Condition Volume Check",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "2D Cores (per mesh)",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "08000000"
+    },
+    {
+      "name": "2D Coriolis",
+      "shape": null,
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "2D Equation Set",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300130000000e000000",
+      "size": 14,
+      "hex": "446966667573696f6e2057617665"
+    },
+    {
+      "name": "2D Initial Conditions Ramp Up Time (hrs)",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00008040"
+    },
+    {
+      "name": "2D Latitude for Coriolis",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "ffff7f7f"
+    },
+    {
+      "name": "2D Longitudinal Mixing Coefficient",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D Matrix Solver",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "03001300000007000000",
+      "size": 7,
+      "hex": "5041524449534f"
+    },
+    {
+      "name": "2D Maximum Iterations",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "14000000"
+    },
+    {
+      "name": "2D Names",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300130000000a000000",
+      "size": 10,
+      "hex": "7477696e627269646765"
+    },
+    {
+      "name": "2D Number of Time Slices",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "01000000"
+    },
+    {
+      "name": "2D Only",
+      "shape": null,
+      "dtype_hex": "03001300000004000000",
+      "size": 4,
+      "hex": "54727565"
+    },
+    {
+      "name": "2D Smagorinsky Mixing Coefficient",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D Theta",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "2D Theta Warmup",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "2D Transverse Mixing Coefficient",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D Turbulence Formulation",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "03001300000004000000",
+      "size": 4,
+      "hex": "4e6f6e65"
+    },
+    {
+      "name": "2D Volume Tolerance",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0ad7233c"
+    },
+    {
+      "name": "2D WS Max Tolerance",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D WS RMS Tolerance",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D WS Stalling Tolerance",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "2D Water Surface Tolerance",
+      "shape": [
+        1
+      ],
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0ad7233c"
+    },
+    {
+      "name": "Friction Slope Average Method (BR)",
+      "shape": null,
+      "dtype_hex": "03001300000012000000",
+      "size": 18,
+      "hex": "4176657261676520436f6e766579616e6365"
+    },
+    {
+      "name": "Friction Slope Average Method (XS)",
+      "shape": null,
+      "dtype_hex": "03001300000016000000",
+      "size": 22,
+      "hex": "41766572616765204672696374696f6e20536c6f7065"
+    },
+    {
+      "name": "Gravity",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "3ab20042"
+    },
+    {
+      "name": "HDF Chunk Size",
+      "shape": null,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "hex": "0000803f"
+    },
+    {
+      "name": "HDF Compression",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "01000000"
+    },
+    {
+      "name": "HDF Fixed Rows",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "01000000"
+    },
+    {
+      "name": "HDF Flush Buffer",
+      "shape": null,
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "HDF Spatial Parts",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "01000000"
+    },
+    {
+      "name": "HDF Use Max Rows",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "00000000"
+    },
+    {
+      "name": "HDF Write Time Slices",
+      "shape": null,
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "HDF Write Warmup",
+      "shape": null,
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "Pardiso Solver",
+      "shape": null,
+      "dtype_hex": "03001300000005000000",
+      "size": 5,
+      "hex": "46616c7365"
+    },
+    {
+      "name": "Reproducibility Mode",
+      "shape": null,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "hex": "00000000"
+    }
+  ],
+  "boundary_scaffold": [
+    "HEC-RAS 7.0.1 June 2026",
+    "       1       1       0       0",
+    "       0       0",
+    "       F",
+    "       1",
+    "Initial Conditions Flow Information",
+    "       1        Initial Profile",
+    " 3.1E+38       2",
+    "Flow and Seasonal Roughness Flag (plan)",
+    "       F       F",
+    "       2       0       0",
+    "       3       0    .001",
+    " 3.1E+38",
+    "       1       1       0       0",
+    "       0       0",
+    "       F",
+    "Project Title, Plan Title and Plan ShortID",
+    {
+      "source": "project-title"
+    },
+    {
+      "source": "plan-title"
+    },
+    {
+      "source": "short-id"
+    },
+    "Job Control Information",
+    {
+      "source": "compute"
+    },
+    "  Warmup Interval       =  0 ",
+    {
+      "source": "instantaneous"
+    },
+    {
+      "source": "hydrograph"
+    },
+    "  Theta Simulation      =        1",
+    "  Theta Warmup          =        1",
+    "  Friction Slope Method =        2",
+    "  Maximum Iterations    =       20",
+    "  Max Iter WOImprovement=        0",
+    "  Number Warmup Steps   =        0",
+    "  Abort DZ Tolerance    =      100",
+    "  DZ Tolerance          =      .02",
+    "  DZSA Tolerance        =      .02",
+    "  DQ Tolerance          =  3.1E+38",
+    "  Weir Flow Stability   =        2",
+    "  Spillway Stability    =        1",
+    "  Write Restart File    =        F       F",
+    "  Echo Input TS         =        F",
+    "  Echo Parameters       =        F",
+    "  Echo Output TS        =        F",
+    "  DSS Message Level     =        4",
+    "  Write HDF5 File       =        T",
+    "  Write DSS File        =        T",
+    {
+      "source": "dss-file"
+    },
+    "Computational Time Window",
+    {
+      "source": "start"
+    },
+    {
+      "source": "end"
+    },
+    "Initial Conditions (use restart file?)",
+    "       F",
+    "Log File Information",
+    "       T-3.4E+38 3.4E+38",
+    "Computation Level Output",
+    {
+      "source": "mapping"
+    },
+    "Mixed Flow - Acceleration term reduction based on Froude number",
+    "       F       4      .8       1",
+    "Number of Gate Groups and Internal Boundaries with Gates",
+    "       0       0       0       0",
+    "Breach Data",
+    "       0",
+    "Hydrograph Data",
+    "       2",
+    "       F       F       T       F       F               F",
+    "Upstream Flow Hydrograph - River: Fake River  Reach: Fake Reach  RS: 100",
+    "       2",
+    "       0     100    8760     100",
+    " 3.4E+38",
+    "       F       F       F       T       F",
+    "Downstream Normal Depth",
+    "    .001",
+    "Internal Observed Stage/Flow Boundaries",
+    "       0",
+    "Ground Water Interflows",
+    "       0",
+    "Old River Diversions",
+    "       F",
+    "Lateral Inflows, Ungaged Lateral Inflows, Outlet TS, and Observed DSS",
+    "       0       0       0       0",
+    "Stage and Flow Boundary and Ungaged Areas",
+    "       0       0",
+    "Time Slicing Parameters",
+    "       F",
+    "HYDROGRAPH LOCATIONS",
+    " 0 ",
+    "Rules (number of rule sets, number of lookbacks, number of tables)",
+    "       0       0       0",
+    "Extra Commands",
+    "       0"
+  ],
+  "execution_scaffold": [
+    "HEC-RAS 7.0.1 June 2026",
+    "Section - Arrays Sizes",
+    {
+      "source": "short-id"
+    },
+    "       1       1       0       2       8       F",
+    "       3       3       0       0       0       0       0       0",
+    "       0       0       0       F       T       0       0       0       1       0       0       0",
+    "       0       0       F       F       0       0       0       F       0       0       F",
+    "       0",
+    "       1       1       0       F       T       F       0       3      30       T       T       F       0",
+    "       0     .01       F     .01      20      .3     .01       T       5       T       F",
+    "Section - Expansion and Contraction Coefficients",
+    "       0       0       2",
+    "Section - Expansion and Contraction Coefficients (Unsteady)",
+    "       2",
+    "       0       0       0       0",
+    "Section - Minor Loss Coefficients (Geometry)",
+    "       2",
+    "       0       0",
+    "Section - Job Control",
+    "       1       1       1       F       F       1",
+    "Section - Junction Information",
+    "Section - Reach Boundaries",
+    "       T       T       2       3        Fake River             F       F",
+    "Section - Encroachment Data",
+    "Section - Observed Water Surface Data",
+    "Section - Roughness Change Factors",
+    "Section - Breach Data",
+    "Section - Storage Area Data",
+    {
+      "source": "area"
+    },
+    {
+      "source": "perimeter"
+    },
+    "Section - Storage Area Connection Data",
+    "Section - Pump Station Data",
+    "Section - River Reach Data",
+    "NODE   1Fake Reach      100                  100               0                                                ",
+    "       1       F",
+    "       4",
+    "       0      10       0       0     100       0     100      10",
+    "Section - XS Manning's/Roughness Data",
+    "       1       F       F       0",
+    "       0     .03",
+    "       0       0       0       0       F       F       0     100       F       F       0       0       0       0",
+    "       1       0       F",
+    "       0     100       0",
+    "       0       T",
+    "       0       0       0",
+    "      .5     .47      20",
+    "NODE   1Fake Reach      0                                      0                                                ",
+    "       1       F",
+    "       4",
+    "       0      10       0       0     100       0     100      10",
+    "Section - XS Manning's/Roughness Data",
+    "       1       F       F       0",
+    "       0     .03",
+    "       0       0       0       0       F       F       0     100       F       F       0       0       0       0",
+    "       1       0       F",
+    "       0     100       0",
+    "       0       T",
+    "       0       0       0",
+    "      .5     .47      20"
+  ]
+}

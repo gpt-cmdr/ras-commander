@@ -212,6 +212,7 @@ nav:
       - Plan Execution: user-guide/plan-execution.md
       - Output Intervals & HDF Compression: user-guide/plan-output-intervals-hdf-compression.md
       - Choose an Execution Backend: user-guide/execution-backends.md
+      - Experimental Rust Precompute: user-guide/experimental-rust-precompute.md
       - Remote Execution: user-guide/remote-execution.md
       - Legacy COM Interface: user-guide/legacy-com-interface.md
     - Parallel Compute:

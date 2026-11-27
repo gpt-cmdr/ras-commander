@@ -1,0 +1,1532 @@
+{
+  "groups": [
+    {
+      "name": "/Sediment",
+      "attrs": [
+        {
+          "name": "Fall Velocity Method",
+          "shape": null,
+          "dtype_hex": "03001300000007000000",
+          "size": 7,
+          "raw_hex": "536f756c736279"
+        },
+        {
+          "name": "Mobile Bed Mode",
+          "shape": null,
+          "dtype_hex": "03001300000001000000",
+          "size": 1,
+          "raw_hex": "30"
+        },
+        {
+          "name": "Sorting Method",
+          "shape": null,
+          "dtype_hex": "0300130000000c000000",
+          "size": 12,
+          "raw_hex": "416374697665204c61796572"
+        },
+        {
+          "name": "Transport Function",
+          "shape": null,
+          "dtype_hex": "03001300000002000000",
+          "size": 2,
+          "raw_hex": "5775"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/TwoD Soil Grad",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Boundary Conditions",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Equilibrium Load",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: Chippewa River Reach: Durand to Mouth RS: 92871",
+      "attrs": [
+        {
+          "name": "Diversion Flag",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Equilibrium Blanks",
+          "shape": null,
+          "dtype_hex": "0300130000000c000000",
+          "size": 12,
+          "raw_hex": "426c616e6b73206172652030"
+        },
+        {
+          "name": "Load or Conc",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: East Channel Reach: East Channel RS: 72453",
+      "attrs": [
+        {
+          "name": "Diversion Flag",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Equilibrium Blanks",
+          "shape": null,
+          "dtype_hex": "0300130000000c000000",
+          "size": 12,
+          "raw_hex": "426c616e6b73206172652030"
+        },
+        {
+          "name": "Load or Conc",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: Mississippi R Reach: Lake Pepin RS: 765.51",
+      "attrs": [
+        {
+          "name": "Diversion Flag",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Equilibrium Blanks",
+          "shape": null,
+          "dtype_hex": "0300130000000c000000",
+          "size": 12,
+          "raw_hex": "426c616e6b73206172652030"
+        },
+        {
+          "name": "Load or Conc",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: West Channel Reach: West Channel RS: 14143",
+      "attrs": [
+        {
+          "name": "Diversion Flag",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Equilibrium Blanks",
+          "shape": null,
+          "dtype_hex": "0300130000000c000000",
+          "size": 12,
+          "raw_hex": "426c616e6b73206172652030"
+        },
+        {
+          "name": "Load or Conc",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Grain Class Data",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Options",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Options/2D Methods",
+      "attrs": [
+        {
+          "name": "Angle of Repose",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000042"
+        },
+        {
+          "name": "Apply Morph Fact to TS",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "46616c7365"
+        },
+        {
+          "name": "Capacity Only",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Hindered Settling",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Load Partition Eq",
+          "shape": null,
+          "dtype_hex": "0300130000000f000000",
+          "size": 15,
+          "raw_hex": "56616e2052696a6e20283139383429"
+        },
+        {
+          "name": "Maximum Av Iterations",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "0a000000"
+        },
+        {
+          "name": "Morphological Acceleration",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        },
+        {
+          "name": "Relaxation Coefficient",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803e"
+        },
+        {
+          "name": "Simulation Components",
+          "shape": null,
+          "dtype_hex": "0300130000000e000000",
+          "size": 14,
+          "raw_hex": "416c6c20436f6d706f6e656e7473"
+        },
+        {
+          "name": "Slope Correction Factor",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Splash Erosion Method",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "4e6f6e65"
+        },
+        {
+          "name": "Transverse Slope Correction Factor",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000c0ff"
+        },
+        {
+          "name": "TwoD Erodibility",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        },
+        {
+          "name": "Use Avalanching",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Use Capacity for Blank Grads",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/AD Parameters",
+      "attrs": [
+        {
+          "name": "Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        },
+        {
+          "name": "Partition Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Pool Pass Through Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Sediment Junction Split method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/AD Parameters/Bed Load",
+      "attrs": [
+        {
+          "name": "Adaptation Length",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Adaptation Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Bed Load Correction",
+          "shape": null,
+          "dtype_hex": "0300130000000d000000",
+          "size": 13,
+          "raw_hex": "4e6f20436f7272656374696f6e"
+        },
+        {
+          "name": "Depth Fact",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Disp Coef",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Disp Meth",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/AD Parameters/Dispersion",
+      "attrs": [
+        {
+          "name": "BLDispScale",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "cdcccc3e"
+        },
+        {
+          "name": "DispersionMethod",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "SSDispScale",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/AD Parameters/Suspended Load",
+      "attrs": [
+        {
+          "name": "Adaptation Coef",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Adaptation Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Disp Coef",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Disp Meth",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Suspended Load Correction",
+          "shape": null,
+          "dtype_hex": "0300130000000d000000",
+          "size": 13,
+          "raw_hex": "4e6f20436f7272656374696f6e"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/AD Parameters/Total",
+      "attrs": [
+        {
+          "name": "Adaptation Length",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000f041"
+        },
+        {
+          "name": "Adaptation Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Disp Meth",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Global Adv Coef",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Global Disp Coef",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "fdff7f7f"
+        },
+        {
+          "name": "Total Load Correction",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Cohesive Parameters",
+      "attrs": [
+        {
+          "name": "Cohesive Method",
+          "shape": null,
+          "dtype_hex": "03001300000012000000",
+          "size": 18,
+          "raw_hex": "5472616e73706f72742046756e6374696f6e"
+        },
+        {
+          "name": "Erosion Model",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "01000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Cohesive Parameters/Flocculation",
+      "attrs": [
+        {
+          "name": "Floc Method",
+          "shape": null,
+          "dtype_hex": "03001300000001000000",
+          "size": 1,
+          "raw_hex": "30"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Mixing Parameters",
+      "attrs": [
+        {
+          "name": "Active Layer Method",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "5820643930"
+        },
+        {
+          "name": "Active Multiplier",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00004040"
+        },
+        {
+          "name": "Bed Form Type",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "416c6c656e"
+        },
+        {
+          "name": "Capacity Partitioning Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Capacity Percentage",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00002041"
+        },
+        {
+          "name": "Copeland Option",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Exchange Inc Active Fraction",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000f041"
+        },
+        {
+          "name": "Exchange Inc Bed Fraction",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00008c42"
+        },
+        {
+          "name": "Exchange Increment Method",
+          "shape": null,
+          "dtype_hex": "03001300000016000000",
+          "size": 22,
+          "raw_hex": "4d697820416374697665204c61796572204669727374"
+        },
+        {
+          "name": "Hiding Beta",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "9a99193f"
+        },
+        {
+          "name": "Hiding Function",
+          "shape": null,
+          "dtype_hex": "03001300000008000000",
+          "size": 8,
+          "raw_hex": "577520657420616c"
+        },
+        {
+          "name": "Min Active Thickness",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "cdcccc3d"
+        },
+        {
+          "name": "Shape Factor",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "9a99193f"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Non Newtonian",
+      "attrs": [
+        {
+          "name": "Bulking Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Clastic Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Coulomnb Phi",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Cv",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Herschel-Bulkley Power",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Herschel-Bulkley Slope",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "High C Transport Eqn",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Hindered Settling Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Non Newtonian Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Obrian Beta",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Sed Laden Viscosity",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "User Specified K",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Yield Strength Coeff",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Yield Strength Power",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "ds",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration",
+      "attrs": [
+        {
+          "name": "Calibration Method",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Global Depositional Shear",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000c0ff"
+        },
+        {
+          "name": "Toff FV Limit",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Use Calibration Factors",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000000"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Coefficients",
+      "attrs": []
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Coefficients/AW",
+      "attrs": [
+        {
+          "name": "A",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "5c8f423e"
+        },
+        {
+          "name": "C",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "cdcccc3c"
+        },
+        {
+          "name": "m",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0ad7e33f"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Coefficients/LC",
+      "attrs": [
+        {
+          "name": "C",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0ad7233c"
+        },
+        {
+          "name": "m",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        },
+        {
+          "name": "tc",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "77be1f3d"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Coefficients/MPM",
+      "attrs": [
+        {
+          "name": "C",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "00000041"
+        },
+        {
+          "name": "m",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000c03f"
+        },
+        {
+          "name": "tc",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "1283403d"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Coefficients/WC",
+      "attrs": [
+        {
+          "name": "trm",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0ad7233d"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Options/Transport Calibration/Ratios",
+      "attrs": [
+        {
+          "name": "Mobility Ratio",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        },
+        {
+          "name": "Transport Ratio",
+          "shape": null,
+          "dtype_hex": "030011201f000400000000002000170800177f000000",
+          "size": 4,
+          "raw_hex": "0000803f"
+        }
+      ]
+    },
+    {
+      "name": "/Sediment/Sediment Control Volume",
+      "attrs": [
+        {
+          "name": "Units",
+          "shape": null,
+          "dtype_hex": "03001300000002000000",
+          "size": 2,
+          "raw_hex": "6674"
+        }
+      ]
+    },
+    {
+      "name": "/Event Conditions/Sediment",
+      "attrs": []
+    }
+  ],
+  "datasets": [
+    {
+      "name": "/Sediment/Bed Gradation Data/Base Cohesive",
+      "attrs": [],
+      "shape": [
+        4,
+        8
+      ],
+      "chunks": [
+        4,
+        8
+      ],
+      "max_shape": [
+        4,
+        8
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Gradation Collection",
+      "attrs": [],
+      "shape": [
+        4,
+        20
+      ],
+      "chunks": [
+        4,
+        20
+      ],
+      "max_shape": [
+        4,
+        20
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Layer Groups",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "4c61796572"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "4e616d6573"
+        }
+      ],
+      "shape": [
+        3
+      ],
+      "chunks": [
+        2
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000064000000",
+      "size": 100,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Layer Info",
+      "attrs": [],
+      "shape": [
+        3,
+        2
+      ],
+      "chunks": [
+        3,
+        2
+      ],
+      "max_shape": [
+        3,
+        2
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Layer Names",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "4c61796572"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "4e616d6573"
+        }
+      ],
+      "shape": [
+        6
+      ],
+      "chunks": [
+        6
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000064000000",
+      "size": 100,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Names",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "47726164"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000005000000",
+          "size": 5,
+          "raw_hex": "4e616d6573"
+        }
+      ],
+      "shape": [
+        4
+      ],
+      "chunks": [
+        3
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000064000000",
+      "size": 100,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/Thickness",
+      "attrs": [],
+      "shape": [
+        6
+      ],
+      "chunks": [
+        6
+      ],
+      "max_shape": [
+        6
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/TwoD Soil Grad/Soil Type Gradations",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "4e616d65"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000009000000",
+          "size": 9,
+          "raw_hex": "536f696c2047726164"
+        }
+      ],
+      "shape": [
+        3
+      ],
+      "chunks": [
+        3
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000032000000",
+      "size": 50,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/TwoD Soil Grad/Soil Type ID",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": [
+            1
+          ],
+          "dtype_hex": "03001300000002000000",
+          "size": 2,
+          "raw_hex": "4944"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000a000000",
+          "size": 10,
+          "raw_hex": "536f696c20496e646578"
+        }
+      ],
+      "shape": [
+        3
+      ],
+      "chunks": [
+        3
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "fill_hex": "00000080"
+    },
+    {
+      "name": "/Sediment/Bed Gradation Data/TwoD Soil Grad/Soil Type Names",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "4e616d65"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000009000000",
+          "size": 9,
+          "raw_hex": "536f696c2054797065"
+        }
+      ],
+      "shape": [
+        3
+      ],
+      "chunks": [
+        3
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000032000000",
+      "size": 50,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Equilibrium Load/SA: Perimeter 1 BCLine: Upstream",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000002000000",
+          "size": 2,
+          "raw_hex": "4243"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "03001300000010000000",
+          "size": 16,
+          "raw_hex": "457175696c69627269756d204c6f6164"
+        }
+      ],
+      "shape": [
+        2
+      ],
+      "chunks": [
+        2
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "0300130000000a000000",
+      "size": 10,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: Chippewa River Reach: Durand to Mouth RS: 92871/Flow Load",
+      "attrs": [],
+      "shape": [
+        22,
+        13
+      ],
+      "chunks": [
+        22,
+        13
+      ],
+      "max_shape": [
+        22,
+        13
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: East Channel Reach: East Channel RS: 72453/Flow Load",
+      "attrs": [],
+      "shape": [
+        22,
+        2
+      ],
+      "chunks": [
+        22,
+        2
+      ],
+      "max_shape": [
+        22,
+        2
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: Mississippi R Reach: Lake Pepin RS: 765.51/Flow Load",
+      "attrs": [],
+      "shape": [
+        22,
+        5
+      ],
+      "chunks": [
+        22,
+        5
+      ],
+      "max_shape": [
+        22,
+        5
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Boundary Conditions/Sediment Rating Curve/River: West Channel Reach: West Channel RS: 14143/Flow Load",
+      "attrs": [],
+      "shape": [
+        22,
+        2
+      ],
+      "chunks": [
+        22,
+        2
+      ],
+      "max_shape": [
+        22,
+        2
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Grain Class Data/Cohesive Classes",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": [
+            1
+          ],
+          "dtype_hex": "0300130000000f000000",
+          "size": 15,
+          "raw_hex": "436f68657369766520436c6173733f"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20
+      ],
+      "chunks": [
+        20
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "0300100800000400000000002000",
+      "size": 4,
+      "fill_hex": "00000080"
+    },
+    {
+      "name": "/Sediment/Grain Class Data/Density Data",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": [
+            3
+          ],
+          "dtype_hex": "03001300000010000000",
+          "size": 16,
+          "raw_hex": "53706563696669632047726176697479506f726f736974790000000000000000556e6974205765696768740000000000"
+        },
+        {
+          "name": "Density Method",
+          "shape": null,
+          "dtype_hex": "0300100800000400000000002000",
+          "size": 4,
+          "raw_hex": "00000000"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20,
+        3
+      ],
+      "chunks": [
+        20,
+        3
+      ],
+      "max_shape": [
+        18446744073709551615,
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": "0000c0ff"
+    },
+    {
+      "name": "/Sediment/Grain Class Data/Grain Class Bounds",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": [
+            3
+          ],
+          "dtype_hex": "0300130000000e000000",
+          "size": 14,
+          "raw_hex": "4c6f77657220426f756e6400000047656f6d6574726963204d65616e557070657220426f756e64000000"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20,
+        3
+      ],
+      "chunks": [
+        20,
+        3
+      ],
+      "max_shape": [
+        18446744073709551615,
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": "0000c0ff"
+    },
+    {
+      "name": "/Sediment/Grain Class Data/Grain Class Names",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "4e616d65"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20
+      ],
+      "chunks": [
+        20
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000004000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Grain Class Data/Settling Depth",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": [
+            1
+          ],
+          "dtype_hex": "0300130000000e000000",
+          "size": 14,
+          "raw_hex": "536574746c696e67204465707468"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20
+      ],
+      "chunks": [
+        20
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": "0000c0ff"
+    },
+    {
+      "name": "/Sediment/Options/Cohesive Parameters/Flocculation/Hwang",
+      "attrs": [],
+      "shape": [
+        3,
+        4
+      ],
+      "chunks": [
+        3,
+        4
+      ],
+      "max_shape": [
+        3,
+        4
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Sediment/Options/Cohesive Parameters/Global Parameters",
+      "attrs": [],
+      "shape": [
+        3,
+        6
+      ],
+      "chunks": [
+        3,
+        6
+      ],
+      "max_shape": [
+        3,
+        6
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "030011201f000400000000002000170800177f000000",
+      "size": 4,
+      "fill_hex": null
+    },
+    {
+      "name": "/Event Conditions/Sediment/Grain Class Names",
+      "attrs": [
+        {
+          "name": "Column",
+          "shape": null,
+          "dtype_hex": "03001300000004000000",
+          "size": 4,
+          "raw_hex": "4e616d65"
+        },
+        {
+          "name": "Row",
+          "shape": null,
+          "dtype_hex": "0300130000000b000000",
+          "size": 11,
+          "raw_hex": "477261696e20436c617373"
+        }
+      ],
+      "shape": [
+        20
+      ],
+      "chunks": [
+        20
+      ],
+      "max_shape": [
+        18446744073709551615
+      ],
+      "deflate": 1,
+      "shuffle": false,
+      "dtype_hex": "03001300000004000000",
+      "size": 4,
+      "fill_hex": null
+    }
+  ]
+}
