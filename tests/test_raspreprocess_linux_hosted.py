@@ -230,6 +230,18 @@ def test_unsteady_signal_requires_owned_process_and_all_artifacts(
     monkeypatch.setattr(psutil, "Process", lambda _pid: Root())
 
     assert RasPreprocess._unsteady_compute_started(12345, *artifacts)
+    sediment = frozenset({"rasunsteadysediment.exe"})
+    assert not RasPreprocess._unsteady_compute_started(12345, *artifacts, process_names=sediment)
+
+    class SedimentChild:
+        def name(self):
+            return "RasUnsteadySediment.exe"
+
+        def cmdline(self):
+            return ["RasUnsteadySediment.exe"]
+
+    monkeypatch.setattr(Root, "children", lambda self, recursive: [SedimentChild()])
+    assert RasPreprocess._unsteady_compute_started(12345, *artifacts, process_names=sediment)
     artifacts[-1].write_bytes(b"")
     assert not RasPreprocess._unsteady_compute_started(12345, *artifacts)
 

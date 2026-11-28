@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 
@@ -58,8 +58,95 @@ def _run_solver(solver, snapshot, destination, relative_project, plan, artifacts
     return result
 
 
+def _relative_bundle_name(value):
+    path = PurePosixPath(value.replace(chr(92), "/"))
+    if path.is_absolute() or ".." in path.parts or ":" in value or not path.parts:
+        raise ValueError(f"Expected a relative bundle file path, received {value!r}")
+    return path.as_posix()
+
+
+def _compare_prepared(native, rust, rust_directory, native_directory, plan_name, ignored_attributes,
+                      required_external_inputs):
+    hdf_name, *sidecar_names = native
+    _handoff(native[hdf_name])
+    _handoff(rust[hdf_name])
+    artifact_paths = {
+        side: {name: _artifact(path) for name, path in paths.items()}
+        for side, paths in (("native", native), ("rust", rust))
+    }
+    hdf = compare_hdf(native[hdf_name], rust[hdf_name], ignored_attributes=ignored_attributes)
+    sidecars = {
+        name: artifact_paths["native"][name]["sha256"] == artifact_paths["rust"][name]["sha256"]
+        for name in sidecar_names
+    }
+    reserved = {*rust, plan_name, "build-receipt.json"}
+    dependencies = {
+        path.relative_to(rust_directory).as_posix()
+        for path in rust_directory.rglob("*") if path.is_file()
+    }
+    receipt = rust_directory / "build-receipt.json"
+    if receipt.is_file():
+        build = json.loads(receipt.read_text(encoding="utf-8"))
+        dependencies.update(_relative_bundle_name(item["path"]) for item in build["outputs"])
+    dependencies.update(_relative_bundle_name(name) for name in required_external_inputs)
+    external = {}
+    for relative in sorted(dependencies - reserved):
+        candidate = native_directory / relative
+        dependency = rust_directory / relative
+        left = _artifact(candidate) if candidate.is_file() else None
+        right = _artifact(dependency) if dependency.is_file() else None
+        external[relative] = {
+            "native": left, "rust": right,
+            "equivalent": left is not None and right is not None and left["sha256"] == right["sha256"],
+        }
+
+    return {
+        "equivalent": hdf["equivalent"] and all(sidecars.values())
+        and all(item["equivalent"] for item in external.values()),
+        "hdf": hdf, "sidecars": sidecars,
+        "artifact_paths": artifact_paths, "external_inputs": external,
+    }
+
+
 class RasPrecompute:
     """Experimental HEC-RAS and Rust precompute qualification."""
+
+    @staticmethod
+    @log_call
+    def compare_prepared(
+        native_directory,
+        rust_directory,
+        project_name,
+        plan_number,
+        geometry_number,
+        *,
+        ignored_attributes=_PRECOMPUTE_METADATA,
+        required_external_inputs=(),
+    ):
+        """Compare retained pre-solver bundles without running either engine.
+
+        Supply the native project folder and Rust bundle folder. Plan and
+        geometry numbers select the temporary HDF and both legacy sidecars.
+        Additional and declared Rust bundle files are checked against native-relative
+        paths. Supply required_external_inputs for dependencies a compiler might omit.
+        Returns the same input equivalence fields as compare().
+        """
+        if not isinstance(project_name, str) or not project_name or any(
+            separator in project_name for separator in ("/", chr(92), ":")
+        ) or project_name in {".", ".."}:
+            raise ValueError("project_name must be a project basename")
+        plan = RasUtils.normalize_ras_number(plan_number)
+        geometry = RasUtils.normalize_ras_number(geometry_number)
+        native_root = Path(native_directory).resolve(strict=True)
+        rust_root = Path(rust_directory).resolve(strict=True)
+        names = (f"{project_name}.p{plan}.tmp.hdf", f"{project_name}.b{plan}",
+                 f"{project_name}.x{geometry}")
+        return _compare_prepared(
+            {name: native_root / name for name in names},
+            {name: rust_root / name for name in names},
+            rust_root, native_root, f"{project_name}.p{plan}", ignored_attributes,
+            required_external_inputs,
+        )
 
     @staticmethod
     @log_call
@@ -75,6 +162,7 @@ class RasPrecompute:
         solver=None,
         repeat_native=False,
         ignored_attributes=_PRECOMPUTE_METADATA,
+        required_external_inputs=(),
         max_wait=300,
         compiler_timeout=600,
     ):
@@ -90,6 +178,9 @@ class RasPrecompute:
         Use matching runtime and core settings. Set repeat_native to measure
         native run-to-run variation. Result differences have no automatic
         tolerance and are reported separately from precompute equivalence.
+
+        Supply required_external_inputs to check any compiler dependencies not
+        discoverable from the emitted files or its build receipt.
 
         Returns a dictionary and retains its JSON report and artifacts.
         Incomplete attempts retain an error report and raise an exception.
@@ -144,11 +235,12 @@ class RasPrecompute:
             report["tools"]["native"] = _artifact(Path(native_project.ras_exe_path))
             native = RasPreprocess.preprocess_plan(
                 plan, ras_object=native_project, max_wait=max_wait, fix_line_endings=False,
-                precipitation_repair_attempts=0,
+                precipitation_repair_attempts=0, require_pre_solver=True,
             )
             if not native.success or native.full_result_copied:
                 raise RuntimeError(f"Native pre-solver capture failed: {native.error or native.signal_source}")
 
+            report["native_handoff"] = native.signal_source
             hdf_name = f"{project.stem}.p{plan}.tmp.hdf"
             boundary_name = f"{project.stem}.b{plan}"
             execution_name = f"{project.stem}.x{native.geometry_number}"
@@ -158,44 +250,20 @@ class RasPrecompute:
                 execution_name: Path(native.x_file_path),
             }
             rust_artifacts = {name: rust_bundle / name for name in native_artifacts}
-            _handoff(native_artifacts[hdf_name])
-            _handoff(rust_artifacts[hdf_name])
-            report["artifact_paths"] = {
-                side: {name: _artifact(path) for name, path in paths.items()}
-                for side, paths in (("native", native_artifacts), ("rust", rust_artifacts))
+            report.update(_compare_prepared(
+                native_artifacts, rust_artifacts, rust_bundle,
+                native_root / relative_project.parent,
+                relative_project.with_suffix(f".p{plan}").name,
+                ignored_attributes, required_external_inputs,
+            ))
+            native_dependencies = {
+                name: Path(item["native"]["path"])
+                for name, item in report["external_inputs"].items() if item["native"] is not None
             }
-            report["hdf"] = compare_hdf(
-                native_artifacts[hdf_name], rust_artifacts[hdf_name],
-                ignored_attributes=ignored_attributes,
-            )
-            report["sidecars"] = {
-                name: report["artifact_paths"]["native"][name]["sha256"]
-                == report["artifact_paths"]["rust"][name]["sha256"]
-                for name in (boundary_name, execution_name)
+            rust_dependencies = {
+                name: Path(item["rust"]["path"])
+                for name, item in report["external_inputs"].items() if item["rust"] is not None
             }
-            native_dependencies = {}
-            rust_dependencies = {}
-            reserved = {*rust_artifacts, relative_project.with_suffix(f".p{plan}").name,
-                        "build-receipt.json"}
-            for dependency in rust_bundle.rglob("*"):
-                relative = dependency.relative_to(rust_bundle).as_posix()
-                if dependency.is_file() and relative not in reserved:
-                    rust_dependencies[relative] = dependency
-                    candidate = (native_root / relative_project.parent) / relative
-                    if candidate.is_file():
-                        native_dependencies[relative] = candidate
-            report["external_inputs"] = {}
-            for name, dependency in rust_dependencies.items():
-                left = _artifact(native_dependencies[name]) if name in native_dependencies else None
-                right = _artifact(dependency)
-                report["external_inputs"][name] = {
-                    "native": left, "rust": right,
-                    "equivalent": left is not None and left["sha256"] == right["sha256"],
-                }
-            report["equivalent"] = (
-                report["hdf"]["equivalent"] and all(report["sidecars"].values())
-                and all(item["equivalent"] for item in report["external_inputs"].values())
-            )
 
             if solver is not None:
                 native_result = _run_solver(

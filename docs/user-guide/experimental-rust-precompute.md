@@ -103,6 +103,39 @@ compiler or HEC-RAS changes. Artifact equivalence establishes reproducibility
 against native precompute for the tested plan and inputs. Evaluate hydraulic
 accuracy separately.
 
+## Compare existing pre-solve bundles
+
+Use `RasPrecompute.compare_prepared(native_directory, rust_directory, project_name,
+plan_number, geometry_number)` to check previously captured files without
+launching either engine. It uses the same HDF, sidecar, and dependency
+checks as `compare()`. The native directory is the captured project folder.
+Supply the geometry number independently of the plan number.
+
+Both methods check dependencies listed in a Rust build receipt. Supply
+`required_external_inputs=("relative/path.dss",)` to enforce a dependency
+omission check when its path is absent from the receipt.
+
+For active sediment plans, `compare()` captures the handoff at owned sediment
+engine startup and verifies both native sediment input groups. It rejects a
+completed result as a substitute for the temporary HDF.
+
+The Ether Hollow profile accepts a normal-depth slope edit when all other
+guarded source values match the qualified profile. The retained native test
+used a slope of 0.09.
+
+Chippewa p02 additionally accepts the tested morphological acceleration
+variant 2 alongside the stock value 1, with the other sediment input bytes
+pinned. Compare both variants before further changes. A fresh Chippewa
+capture can refresh the `Data Date` and `Property Tables Last Computed`
+attributes for `/Geometry/2D Flow Areas/Perimeter 1`. The default gate reports
+both differences. If you establish they are timestamps for your comparison,
+list those exact attributes explicitly alongside the default exceptions.
+
+The pinned wet Bald Eagle p06 profile reproduces the native DSS6 grid weights
+using the captured HEC-RAS 7.0.1 projection and interpolation conventions.
+The archived Windows handoff matched all 141 pre-solve HDF datasets, both
+sidecars, and the DSS6 source. Revalidate if the model, grid, or platform changes.
+
 ## Optionally compare solver results
 
 Pass a `solver` callback to execute both prepared bundles. The callback takes

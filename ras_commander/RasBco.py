@@ -40,7 +40,7 @@ class BcoMonitor:
         project_path: Path to HEC-RAS project folder
         plan_number: Plan number (e.g., "01", "02")
         project_name: Project name (without extension)
-        signal_string: String to detect in .bco for early termination
+        signal_string: String to detect in .bco, or None for alternate probes only
         check_interval: Seconds between .bco file polls (default: 0.5)
         max_wait_seconds: Maximum wait time before timeout (default: 300)
         message_callback: Optional callback for new messages
@@ -65,7 +65,7 @@ class BcoMonitor:
     project_path: Path
     plan_number: str
     project_name: str
-    signal_string: str = "Starting Unsteady Flow Computations"
+    signal_string: Optional[str] = "Starting Unsteady Flow Computations"
     check_interval: float = 0.5
     max_wait_seconds: float = 300.0
 
@@ -165,7 +165,8 @@ class BcoMonitor:
         self.execution_start_time = time.time()
         deadline = time.monotonic() + float(self.max_wait_seconds)
 
-        logger.info(f"Monitoring {self.bco_file.name} for '{self.signal_string}' signal...")
+        signal_description = self.signal_string or self.alternate_signal_description
+        logger.info(f"Monitoring {self.bco_file.name} for {signal_description!r}...")
 
         while True:
             remaining = deadline - time.monotonic()
@@ -225,7 +226,7 @@ class BcoMonitor:
                 if file_mtime >= self.execution_start_time:
                     # Read new content and check for signal
                     content = self._read_and_callback_new_content()
-                    if content and self.signal_string in content:
+                    if self.signal_string is not None and content and self.signal_string in content:
                         self.signal_source = "bco"
                         logger.info(f"Detected '{self.signal_string}' in {self.bco_file.name}")
                         return True
@@ -234,7 +235,7 @@ class BcoMonitor:
 
         logger.warning(
             f"Monitoring {self.bco_file.name} timed out after "
-            f"{self.max_wait_seconds}s waiting for '{self.signal_string}'"
+            f"{self.max_wait_seconds}s waiting for {signal_description!r}"
         )
         logger.debug(f"Timed out monitoring .bco file path: {self.bco_file}")
         return False
@@ -316,4 +317,4 @@ class BcoMonitor:
             bool: True if signal detected, False otherwise
         """
         content = self.get_final_messages()
-        return content is not None and self.signal_string in content
+        return self.signal_string is not None and content is not None and self.signal_string in content

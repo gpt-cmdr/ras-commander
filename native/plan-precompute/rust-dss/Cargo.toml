@@ -12,7 +12,6 @@ roxmltree = "=0.21.2"
 sha2 = "=0.10.9"
 tempfile = "=3.27.0"
 hdf5-reader = "=0.10.1"
-proj4rs = { version = "=0.3.0", default-features = false }
 ras-plan-dss-rain = { path = "../rust-rain" }
 ras-plan-sediment = { path = "../rust-sediment" }
 dss-core = { path = "../../../../dss-commander-rust/crates/dss-core" }

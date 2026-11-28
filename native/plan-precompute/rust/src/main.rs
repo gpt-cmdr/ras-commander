@@ -731,7 +731,7 @@ fn build_bundle(resolved: &source::ProjectSources, writer: &Path, destination: &
     let is_muncie = profile == "muncie-7.0.1-mixed-1d-2d";
     let mut profile = profile;
     if is_ether {
-        require_ether_hollow_revision(&input_receipt)?;
+        require_ether_hollow_revision(&input_receipt, &resolved.unsteady)?;
     } else if is_chippewa {
         chippewa_plan::require_profile(&input_receipt)?;
     } else if is_siletz {
@@ -875,7 +875,35 @@ fn build_bundle(resolved: &source::ProjectSources, writer: &Path, destination: &
     Ok(())
 }
 
-fn require_ether_hollow_revision(manifest: &Value) -> R<()> {
+fn ether_hollow_slope_source_digest(unsteady: &str) -> R<String> {
+    use sha2::{Digest, Sha256};
+
+    // Normalize only the normal-depth scalar. The hash still pins its
+    // boundary, flag, line endings, and every other byte in the flow file.
+    let key = "\nFriction Slope=";
+    let (before, value_and_tail) = unsteady
+        .split_once(key)
+        .ok_or_else(|| invalid("missing Ether Hollow outflow slope"))?;
+    let (value, after) = value_and_tail
+        .split_once(',')
+        .ok_or_else(|| invalid("missing Ether Hollow slope flag"))?;
+    let slope: f32 = value.parse()?;
+    if !slope.is_finite()
+        || slope <= 0.0
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return Err(invalid("Ether Hollow outflow slope must be positive finite decimal").into());
+    }
+    let mut normalized = Sha256::new();
+    for part in [before, key, "0.08621,", after] {
+        normalized.update(part);
+    }
+    Ok(format!("{:x}", normalized.finalize()))
+}
+
+fn require_ether_hollow_revision(manifest: &Value, unsteady_path: &Path) -> R<()> {
     let required = [
         (
             "project",
@@ -890,10 +918,6 @@ fn require_ether_hollow_revision(manifest: &Value) -> R<()> {
             "95da572f53969433b6b251f1b76e6d3654aedc9b5423a6a25d39192432fbe3e8",
         ),
         (
-            "unsteady",
-            "a338cad12d35eac3bf6b740808710754a66be647795a6f1b0c29bb774cf1183f",
-        ),
-        (
             "geometry_hdf",
             "19d81c0dca31c9ec67055e444d42d407ed5b7baa177753e33657c46201b7a3c1",
         ),
@@ -905,6 +929,13 @@ fn require_ether_hollow_revision(manifest: &Value) -> R<()> {
             ))
             .into());
         }
+    }
+    if ether_hollow_slope_source_digest(&fs::read_to_string(unsteady_path)?)?
+        != "a338cad12d35eac3bf6b740808710754a66be647795a6f1b0c29bb774cf1183f"
+    {
+        return Err(
+            invalid("unsupported Ether Hollow flow revision outside the outflow slope").into(),
+        );
     }
     Ok(())
 }
@@ -969,6 +1000,32 @@ mod tests {
         let (start, end) = parse_dates("Simulation Date=02APR2019,0000,02APR2019,2400").unwrap();
         assert_eq!(end - start, Duration::days(1));
         assert_eq!(event_date(end), "02Apr2019 2400");
+    }
+
+    #[test]
+    fn ether_hollow_outflow_variant_preserves_other_source_bytes() {
+        let baseline = "Other Setting=0\r\nFriction Slope=0.08621,0\r\n";
+        let digest = ether_hollow_slope_source_digest(baseline).unwrap();
+        let slope_only = baseline.replace("0.08621", "0.09");
+        assert_eq!(
+            ether_hollow_slope_source_digest(&slope_only).unwrap(),
+            digest
+        );
+        let flag_changed = slope_only.replace(",0", ",1");
+        assert_ne!(
+            ether_hollow_slope_source_digest(&flag_changed).unwrap(),
+            digest
+        );
+        let other_changed = slope_only.replace("Setting=0", "Setting=1");
+        assert_ne!(
+            ether_hollow_slope_source_digest(&other_changed).unwrap(),
+            digest
+        );
+        for invalid in ["NaN", "inf", "-0.09", "0", "9e-2", "0.09\r\n"] {
+            assert!(
+                ether_hollow_slope_source_digest(&baseline.replace("0.08621", invalid)).is_err()
+            );
+        }
     }
 
     #[test]

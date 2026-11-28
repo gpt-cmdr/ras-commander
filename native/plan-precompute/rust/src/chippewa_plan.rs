@@ -37,10 +37,6 @@ pub fn require_profile(manifest: &Value) -> R<()> {
             "1d8da72e674133312ffa924a7d0e833d2b4f81c32c34a2e08e45be7fe0b5a589",
         ),
         (
-            "sediment",
-            "bf496f7b662b9e5953d1b481f56c5db64555e5b7063d651615a221aed055f575",
-        ),
-        (
             "projection",
             "24606cff5150dba59976ef6c3398afc857ad165f0ccd2d213632c52ecbe36550",
         ),
@@ -52,6 +48,10 @@ pub fn require_profile(manifest: &Value) -> R<()> {
             );
         }
     }
+    let sediment = manifest["inputs"]["sediment"]["path"]
+        .as_str()
+        .ok_or_else(|| invalid("missing Chippewa sediment profile source"))?;
+    crate::chippewa_sediment::read_profile_source(Path::new(sediment))?;
     Ok(())
 }
 

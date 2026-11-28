@@ -540,7 +540,12 @@ pub fn compile(
         || unsteady.lines().any(|line| line.starts_with("Gate Name="))
         || plan.lines().any(|line| line.starts_with("Breach Loc="))
         || fingerprint(geometry.replace("\r\n", "\n").bytes()) != G01_FINGERPRINT
-        || fingerprint(sediment.replace("\r\n", "\n").bytes()) != S01_FINGERPRINT
+        || fingerprint(
+            sediment
+                .replace("\r\n", "\n")
+                .replacen(r#" MorphAcc="2""#, r#" MorphAcc="1""#, 1)
+                .bytes(),
+        ) != S01_FINGERPRINT
         || fingerprint_plan(plan) != PLAN_FINGERPRINT
     {
         return Err("unsupported Chippewa p02/g01/u04/s01 sidecar profile".into());

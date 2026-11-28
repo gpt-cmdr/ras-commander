@@ -37,7 +37,7 @@ def test_compare_independent_precompute_and_solver_copies(tmp_path, monkeypatch)
         boundary.write_bytes(b"boundary")
         execution.write_bytes(b"geometry 02")
         return SimpleNamespace(
-            success=True, full_result_copied=False, geometry_number="02",
+            success=True, full_result_copied=False, geometry_number="02", signal_source="bco",
             tmp_hdf_path=hdf, b_file_path=boundary, x_file_path=execution,
         )
 
@@ -73,9 +73,26 @@ def test_compare_independent_precompute_and_solver_copies(tmp_path, monkeypatch)
         compiler=compiler, writer=writer, solver=solver, repeat_native=True,
     )
     assert report["equivalent"]
+    prepared = RasPrecompute.compare_prepared(
+        tmp_path / "validation/native", tmp_path / "validation/rust", "Model", "01", "02",
+    )
+    assert prepared["equivalent"]
+    assert prepared["hdf"] == report["hdf"]
     assert ["/Geometry", "Geometry Time"] in [
         item["attribute"] for item in report["hdf"]["ignored_attribute_differences"]
     ]
+    native_dir, rust_dir = (tmp_path / "validation" / side for side in ("native", "rust"))
+    absent = RasPrecompute.compare_prepared(
+        native_dir, rust_dir, "Model", "01", "02",
+        required_external_inputs=("missing.dss",),
+    )
+    assert not absent["equivalent"]
+    assert not absent["external_inputs"]["missing.dss"]["equivalent"]
+    (rust_dir / "rain.dss").unlink()
+    (rust_dir / "build-receipt.json").write_text(json.dumps({"outputs": [{"path": "rain.dss"}]}))
+    omitted = RasPrecompute.compare_prepared(native_dir, rust_dir, "Model", "01", "02")
+    assert not omitted["equivalent"]
+    assert omitted["external_inputs"]["rain.dss"]["rust"] is None
     strict = RasPrecompute.compare(
         project, "01", work_directory=tmp_path / "strict",
         compiler=compiler, writer=writer, ignored_attributes=(),

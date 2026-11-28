@@ -7,7 +7,8 @@
 use crate::{Encoder, R, from_hex, group, invalid, source::ProjectSources};
 use ras_plan_sediment::{GRAIN_CLASSES, LoadKind, SedimentInput, decode_sediment};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const BASE: &str = "/Sediment";
 const BED: &str = "/Sediment/Bed Gradation Data";
@@ -375,6 +376,38 @@ fn attributes(encoder: &mut Encoder<'_>, item: &Value, overrides: &mut Overrides
         .collect()
 }
 
+const SEDIMENT_PROFILE_SHA256: &str =
+    "bf496f7b662b9e5953d1b481f56c5db64555e5b7063d651615a221aed055f575";
+
+fn profile_digest(text: &str) -> R<String> {
+    const PREFIX: &str = r#" MorphAcc=""#;
+    let (before, value_and_tail) = text
+        .split_once(PREFIX)
+        .ok_or_else(|| invalid("missing Chippewa morphology acceleration factor"))?;
+    let (value, after) = value_and_tail
+        .split_once('"')
+        .ok_or_else(|| invalid("unterminated Chippewa morphology acceleration factor"))?;
+    // Keep the accepted variant bounded to the 1 and 2 factors under
+    // qualification. Every other byte still participates in the stock pin.
+    if !matches!(value, "1" | "2") || after.contains(PREFIX) {
+        return Err(invalid("unsupported Chippewa morphology acceleration factor").into());
+    }
+    let mut digest = Sha256::new();
+    digest.update(before.as_bytes());
+    digest.update(PREFIX.as_bytes());
+    digest.update(br#"1""#);
+    digest.update(after.as_bytes());
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(super) fn read_profile_source(path: &Path) -> R<String> {
+    let text = fs::read_to_string(path)?;
+    if profile_digest(&text)? != SEDIMENT_PROFILE_SHA256 {
+        return Err(invalid("unsupported Chippewa sediment XML revision").into());
+    }
+    Ok(text)
+}
+
 pub fn append(encoder: &mut Encoder<'_>, schema: &mut Value, sources: &ProjectSources) -> R<()> {
     let path = sources
         .sediment
@@ -388,11 +421,7 @@ pub fn append(encoder: &mut Encoder<'_>, schema: &mut Value, sources: &ProjectSo
     {
         return Err(invalid("requires the Chippewa p02 7.0.1 sediment profile").into());
     }
-    let fingerprint = crate::source::assessment(path)?;
-    if fingerprint["sha256"] != "bf496f7b662b9e5953d1b481f56c5db64555e5b7063d651615a221aed055f575" {
-        return Err(invalid("unsupported Chippewa sediment XML revision").into());
-    }
-    let input = decode_sediment(&fs::read_to_string(path)?)?;
+    let input = decode_sediment(&read_profile_source(path)?)?;
     let mut raw_datasets = Payloads::new();
     let mut overrides = Overrides::new();
     grain_data(&input, &mut raw_datasets)?;
@@ -455,4 +484,36 @@ pub fn append(encoder: &mut Encoder<'_>, schema: &mut Value, sources: &ProjectSo
         return Err(invalid("sediment projection emitted undeclared records").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_supported_morphology_factor_is_normalized() {
+        let stock = r#"<TwoD_Method MorphAcc="1" TwoDEr="1"/>"#;
+        let variant = r#"<TwoD_Method MorphAcc="2" TwoDEr="1"/>"#;
+        let unrelated_change = r#"<TwoD_Method MorphAcc="2" TwoDEr="2"/>"#;
+        assert_eq!(
+            profile_digest(stock).unwrap(),
+            format!("{:x}", Sha256::digest(stock))
+        );
+        assert_eq!(
+            profile_digest(stock).unwrap(),
+            profile_digest(variant).unwrap()
+        );
+        assert_ne!(
+            profile_digest(stock).unwrap(),
+            profile_digest(unrelated_change).unwrap()
+        );
+        for invalid in [
+            r#"<TwoD_Method MorphAcc="0"/>"#,
+            r#"<TwoD_Method MorphAcc="3"/>"#,
+            r#"<TwoD_Method MorphAcc="2.0"/>"#,
+            r#"<TwoD_Method MorphAcc="2" MorphAcc="1"/>"#,
+        ] {
+            assert!(profile_digest(invalid).is_err(), "{invalid}");
+        }
+    }
 }

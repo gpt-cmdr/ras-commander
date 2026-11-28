@@ -123,6 +123,7 @@ class RasPreprocess:
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
+        require_pre_solver: bool = False,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -182,6 +183,9 @@ class RasPreprocess:
                 attempt. Defaults to ``max_wait``, which already bounds the
                 full preprocessing run that includes this step.
 
+            require_pre_solver: For validation, reject full-result fallback. Active
+                sediment plans use the owned sediment engine startup as the handoff.
+
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.
                 Bool-compatible: ``if preprocess_plan("01"):`` works.
@@ -201,6 +205,8 @@ class RasPreprocess:
         """
         if not isinstance(require_linux_solver_ready, bool):
             raise ValueError("require_linux_solver_ready must be a bool")
+        if not isinstance(require_pre_solver, bool):
+            raise ValueError("require_pre_solver must be a bool")
         if not isinstance(accept_tcu, bool):
             raise ValueError("accept_tcu must be a bool")
         start_time = time.time()
@@ -264,6 +270,9 @@ class RasPreprocess:
         x_file = project_folder / f"{project_name}.x{geometry_number}"
         plan_file = project_folder / f"{project_name}.p{plan_num}"
         prj_file = project_folder / f"{project_name}.prj"
+        sediment_handoff = require_pre_solver and bool(
+            RasPlan.get_plan_value(plan_file, "Run Sediment", ras_object=ras_obj)
+        )
         precipitation_mode = (
             RasPreprocess._plan_precipitation_mode(
                 plan_file,
@@ -421,7 +430,13 @@ class RasPreprocess:
             x_file,
             artifact_baseline=artifact_baseline,
         )
-        if requires_gridded_precipitation:
+        if sediment_handoff:
+            alternate_signal_condition = lambda: RasPreprocess._unsteady_compute_started(
+                process.pid, tmp_hdf, b_file, x_file, artifact_baseline=artifact_baseline,
+                process_names=frozenset({"rasunsteadysediment", "rasunsteadysediment.exe"}),
+            )
+            alternate_signal_description = "owned sediment engine startup with complete preprocessing artifacts"
+        elif requires_gridded_precipitation:
             alternate_signal_condition = lambda: (
                 RasPreprocess._completepreprocess_handoff_ready(
                     tmp_hdf,
@@ -458,7 +473,8 @@ class RasPreprocess:
             project_path=project_folder,
             plan_number=plan_num,
             project_name=project_name,
-            signal_string="Starting Unsteady Flow Computations",
+            signal_string=None if sediment_handoff else "Starting Unsteady Flow Computations",
+            check_interval=0.05 if sediment_handoff else 0.5,
             max_wait_seconds=max_wait,
             blocking_condition=lambda: (
                 RasPreprocess._preprocessing_tcu_probe(
@@ -475,15 +491,14 @@ class RasPreprocess:
         signal_detected = monitor.monitor_until_signal(process)
         blocked_reason = getattr(monitor, "blocked_reason", None)
         monitor_source = getattr(monitor, "signal_source", None)
-        signal_source = (
-            (
-                "completepreprocess_writer_quiescent"
-                if requires_gridded_precipitation
-                else "owned_process_artifacts"
-            )
-            if monitor_source == "alternate"
-            else monitor_source
-        )
+        signal_source = monitor_source
+        if monitor_source == "alternate":
+            if sediment_handoff:
+                signal_source = "owned_sediment_artifacts"
+            elif requires_gridded_precipitation:
+                signal_source = "completepreprocess_writer_quiescent"
+            else:
+                signal_source = "owned_process_artifacts"
         if signal_detected and signal_source is None:
             signal_source = "bco"
 
@@ -635,6 +650,14 @@ class RasPreprocess:
                 elapsed_seconds=time.time() - start_time,
             )
 
+        if sediment_handoff and signal_source != "owned_sediment_artifacts":
+            return make_result(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                signal_source=signal_source,
+                error="Owned sediment pre-solver handoff was not observed",
+                elapsed_seconds=time.time() - start_time,
+            )
+
         # If the process completed fully and wrote a new/changed final HDF but
         # no .tmp.hdf, use that fresh file as the Linux preprocessing input.
         # Never mistake an unchanged pre-existing final result for new output.
@@ -649,6 +672,13 @@ class RasPreprocess:
             and hdf_state_after[0] > 0
             and hdf_state_after != hdf_state_before
         ):
+            if require_pre_solver:
+                return make_result(
+                    success=False, plan_number=plan_num, geometry_number=geometry_number,
+                    signal_source="full_result_copy",
+                    error="Simulation completed before a temporary pre-solver HDF was retained",
+                    elapsed_seconds=time.time() - start_time,
+                )
             logger.warning(
                 "Full simulation completed before early termination; copying %s to %s",
                 hdf_file.name,
@@ -734,11 +764,17 @@ class RasPreprocess:
             from ._preprocess_validation import _event_condition_errors
             from ._preprocess_validation import _hdf_ras_major_version
 
+            compatibility_errors = []
             with h5py.File(tmp_hdf, "r") as hdf:
                 event_errors = _event_condition_errors(hdf, precipitation_mode)
                 ras_major = _hdf_ras_major_version(hdf)
+                if require_pre_solver and "Results" in hdf:
+                    compatibility_errors.append("Temporary HDF contains solver Results")
+                if sediment_handoff and any(
+                    path not in hdf for path in ("Sediment", "Event Conditions/Sediment")
+                ):
+                    compatibility_errors.append("Sediment handoff lacks required sediment input groups")
             hdf_readable = True
-            compatibility_errors = []
             if ras_major is not None and ras_major < 6:
                 c_file = project_folder / f"{project_name}.c{geometry_number}"
                 if not c_file.is_file() or c_file.stat().st_size == 0:
@@ -2234,6 +2270,8 @@ class RasPreprocess:
         artifact_baseline: Optional[
             Dict[Path, Optional[Tuple[int, int]]]
         ] = None,
+        *,
+        process_names: Optional[frozenset[str]] = None,
     ) -> bool:
         """Return True when this launch owns a ready unsteady compute process."""
         if not RasPreprocess._preprocessing_artifacts_ready(
@@ -2251,6 +2289,7 @@ class RasPreprocess:
         except Exception:
             return False
 
+        names = RasPreprocess._UNSTEADY_PROCESS_NAMES if process_names is None else process_names
         for child in descendants:
             candidates = []
             try:
@@ -2264,7 +2303,7 @@ class RasPreprocess:
             except Exception:
                 pass
             if any(
-                str(candidate).casefold() in RasPreprocess._UNSTEADY_PROCESS_NAMES
+                str(candidate).casefold() in names
                 for candidate in candidates
             ):
                 return True
