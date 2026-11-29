@@ -150,14 +150,19 @@ def _write_claim(prj: Path, *, owner, original: bytes, filtered: bytes, mode=0o6
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\Ras.exe", "7.0.2", True),
         (r"C:\scratch\runtime\7.0.2\Ras.exe", "702", True),
         ("Ras.exe", "7.0.2", True),
+        # Later releases keep the guard until qualified as honouring the plan.
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.3\Ras.exe", None, True),
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\7.1\Ras.exe", "7.1", True),
+        (None, "8.0", True),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.1\Ras.exe", "7.0.1", False),
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\6.7 Beta 5\Ras.exe", None, False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0\Ras.exe", "7.0", False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\6.6\Ras.exe", "6.6", False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\5.0.7\Ras.exe", "5.0.7", False),
         (None, None, False),
     ],
 )
-def test_single_plan_project_gate_is_702_only(
+def test_single_plan_project_gate_starts_at_702(
     ras_exe_path, ras_version, expected, monkeypatch
 ):
     # This test covers release selection independently of installed local patches.
@@ -165,6 +170,25 @@ def test_single_plan_project_gate_is_702_only(
     assert single_plan.single_plan_project_required(
         ras_exe_path=ras_exe_path, ras_version=ras_version
     ) is expected
+
+
+def test_release_qualified_as_honouring_plan_argument_skips_guard(monkeypatch):
+    monkeypatch.setattr(single_plan, "_SINGLE_PLAN_CLI_SHA256", frozenset())
+    monkeypatch.setattr(
+        single_plan, "PLAN_ARGUMENT_QUALIFIED_RELEASES", frozenset({(7, 1, 0)})
+    )
+    assert not single_plan.single_plan_project_required(ras_version="7.1")
+    # Qualification is exact: neighbouring releases keep the guard.
+    assert single_plan.single_plan_project_required(ras_version="7.0.3")
+    assert single_plan.single_plan_project_required(ras_version="7.1.1")
+    assert single_plan.single_plan_project_required(ras_version="7.0.2")
+
+
+def test_shipped_gate_has_no_release_qualified_without_live_evidence():
+    # Adding a release here requires a live launch showing only the requested
+    # plan is computed while the other plans remain listed in the project.
+    assert single_plan.FIRST_SINGLE_PLAN_PROJECT_RELEASE == (7, 0, 2)
+    assert single_plan.PLAN_ARGUMENT_QUALIFIED_RELEASES == frozenset()
 
 
 def test_exact_cli_patch_skips_guard_and_replacement_is_rechecked(tmp_path, monkeypatch):

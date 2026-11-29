@@ -1,10 +1,12 @@
-"""Temporary single-plan project declarations for HEC-RAS 7.0.2 launches.
+"""Temporary single-plan project declarations for HEC-RAS 7.0.2+ launches.
 
 HEC-RAS 7.0.2 ``Ras.exe -c "<project>" "<plan>"`` ignores the plan argument and
 the project's ``Current Plan=`` declaration and computes the project's
 ``Plan File=`` entries in listed order (qualified on the installed release,
 bounded Windows qualification, 2026-10-29). The 7.0.1 control honoured the plan
 argument. Older releases keep their existing version-specific launch paths.
+Releases after 7.0.2 keep the guard until one is qualified as honouring the
+plan argument (see :data:`PLAN_ARGUMENT_QUALIFIED_RELEASES`).
 
 This module exposes exactly one requested ``Plan File=`` entry (and the matching
 ``Current Plan=``) for the duration of one owned launch and restores the
@@ -33,8 +35,18 @@ from ._ras_text import _split_ras_records
 
 logger = get_logger(__name__)
 
-#: Releases whose command-line launcher ignores the requested plan.
-SINGLE_PLAN_PROJECT_RELEASES = frozenset({(7, 0, 2)})
+#: First release whose command-line launcher ignores the requested plan.
+#: Releases from 7.0.1 back honour the plan argument (or use the legacy 5.x
+#: ``Current Plan=`` launch) and never need the guard.
+FIRST_SINGLE_PLAN_PROJECT_RELEASE = (7, 0, 2)
+
+#: Releases at or after :data:`FIRST_SINGLE_PLAN_PROJECT_RELEASE` that a live
+#: launch has qualified as computing only the requested plan.  The guard stays
+#: on for every later release (7.0.3, 7.1, ...) until it is listed here:
+#: hiding the other ``Plan File=`` entries for one owned launch is harmless on
+#: a release that honours the plan argument, whereas assuming a fix that is
+#: not there silently computes and overwrites every plan in the project.
+PLAN_ARGUMENT_QUALIFIED_RELEASES: frozenset = frozenset()
 
 # Exact locally patched frontend; no vendor executable or patch is distributed.
 # Unknown or unreadable builds retain the release-specific project guard.
@@ -122,14 +134,27 @@ def ras_release_tuple(
     return None
 
 
+def release_label(*, ras_exe_path: Any = None, ras_version: Any = None) -> str:
+    """Return ``"major.minor.patch"`` for messages, or ``"selected"``."""
+    release = ras_release_tuple(ras_exe_path=ras_exe_path, ras_version=ras_version)
+    return ".".join(str(part) for part in release) if release else "selected"
+
+
 def single_plan_project_required(
     *,
     ras_exe_path: Any = None,
     ras_version: Any = None,
 ) -> bool:
-    """Require the guard unless this release has an exact recognized CLI patch."""
+    """Require the guard on 7.0.2 and later unless qualified as not needing it.
+
+    The guard is skipped for releases before 7.0.2, for releases listed in
+    :data:`PLAN_ARGUMENT_QUALIFIED_RELEASES`, for an unresolvable release, and
+    for an exact recognized locally patched launcher.
+    """
     release = ras_release_tuple(ras_exe_path=ras_exe_path, ras_version=ras_version)
-    if release not in SINGLE_PLAN_PROJECT_RELEASES:
+    if release is None or release < FIRST_SINGLE_PLAN_PROJECT_RELEASE:
+        return False
+    if release in PLAN_ARGUMENT_QUALIFIED_RELEASES:
         return False
     if ras_exe_path:
         try:
@@ -503,7 +528,7 @@ class SinglePlanProjectTransaction:
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "engaged": True,
-            "reason": "HEC-RAS 7.0.2 launcher computes listed plans in order",
+            "reason": "HEC-RAS 7.0.2+ launcher computes listed plans in order",
             "launch_owner": self.launch_owner,
             "project_path": str(self.project_path),
             "plan_number": self.plan_number,

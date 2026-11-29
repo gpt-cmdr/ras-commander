@@ -47,6 +47,7 @@ from ._single_plan_project import (
     SinglePlanLaunchLifecycle,
     SinglePlanProjectError,
     SinglePlanProjectTransaction,
+    release_label,
     single_plan_project_required,
 )
 
@@ -512,7 +513,7 @@ class RasPreprocess:
                 elapsed_seconds=time.time() - start_time,
             )
 
-        # HEC-RAS 7.0.2 computes the project's listed plans in order and
+        # HEC-RAS 7.0.2+ computes the project's listed plans in order and
         # ignores the plan argument and Current Plan. Expose only the
         # requested plan for this owned launch; make_result and the enclosing
         # finally restore the original project bytes.
@@ -528,13 +529,17 @@ class RasPreprocess:
             try:
                 lifecycle.transaction.apply()
             except SinglePlanProjectError as e:
+                release = release_label(
+                    ras_exe_path=ras_exe,
+                    ras_version=getattr(ras_obj, "ras_version", None),
+                )
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     error=(
                         f"Could not expose plan {plan_num} as the only HEC-RAS "
-                        f"7.0.2 project plan: {e}"
+                        f"{release} project plan: {e}"
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
