@@ -291,6 +291,52 @@ are bitwise equal to native, so the checks show that the write-back leaves the
 file in a state HEC-RAS accepts. They do not show what HEC-RAS does with
 tables that differ from native.
 
+## HEC-RAS version compatibility
+
+The engine reproduces HEC-RAS 7.0.1 preprocessing only. Both entry points
+read the geometry HDF's root `File Version` attribute and, by default,
+refuse any value other than `HEC-RAS 7.0.1 June 2026`. A missing attribute
+counts as a mismatch. The refusal is a `RustPreprocessError` raised before
+the engine runs, and its message names the opt-out.
+
+To run on a geometry HDF with another label, pass
+`allow_file_version_mismatch=True`:
+
+```python
+result = GeomPreprocessor.compute_rust_experimental(
+    r"C:\Work\copy\Model.g01.hdf",
+    out_path=r"C:\Work\copy\rust\Model.g01.hdf",
+    allow_file_version_mismatch=True,
+)
+print(result.file_version)       # the source's File Version label
+print(result.version_warning)    # None for 7.0.1; otherwise the warning text
+```
+
+With the opt-out, RAS Commander logs a WARNING and emits an
+`ExperimentalWarning` naming the file and its `File Version`, and stating
+that the results may differ from that HEC-RAS version's native
+preprocessing. The same text is stored in `version_warning`, and the label in
+`file_version`, on `RustPreprocessResult` and in its `to_dict()` output. In
+`validate_rust_equivalence()`, the flag is also recorded in `report.options`,
+the warning is added to the report notes, and both the JSON and markdown
+reports show the label and the warning. The harness uses a staged geometry
+HDF already labeled with the native side's `hecras_version` (for example
+7.0.2 against native 7.0.2) as is. It converts any other label with native
+`hecras_version` first, as in strict mode.
+
+The `File Version` label records the HEC-RAS version that created the
+geometry HDF. A later native recompute reportedly does not update it, so the
+label is not proof of which preprocessor last ran. For a version other than
+7.0.1, run `validate_rust_equivalence()` with `hecras_version` set to that
+version and `allow_file_version_mismatch=True`. The comparison against that
+version's native preprocessing is what establishes equivalence; the opt-out
+alone establishes nothing.
+
+A HEC-RAS 7.0.2 qualification of the engine is in progress separately. Until
+it is published, treat every non-7.0.1 run as unqualified. For any version,
+the side-by-side harness remains the preferred proof of equivalence before
+any production use.
+
 ## Supported and refused inputs
 
 The engine reproduces HEC-RAS 7.0.1 only. It refuses inputs whose native
@@ -300,7 +346,7 @@ harness reports such a case as `refused`.
 
 | Input | Status |
 |---|---|
-| Geometry HDF | Complete HEC-RAS 7.0.1 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. |
+| Geometry HDF | Complete HEC-RAS 7.0.1 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. Other labels need the opt-out (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
 | Terrain | Registered HEC-RAS terrain HDF with tiled, north-up GeoTIFF sources with square tiles, including stitch TINs. Other layouts are refused. |
 | Layer associations | Land cover, infiltration, percent impervious and sediment bed material, resolved from the geometry HDF's association attributes. Native HEC-RAS can also resolve a stale association through the `.rasmap`; the engine refuses it and names the missing file. Repair the association first. |
 | Manning's n | Point sampling, `LCMann Table` overrides, calibration regions, Composite LC and Multiple Face Mann n (with D-4 and D-5; see below). |
@@ -374,7 +420,7 @@ cannot expose native nondeterminism.
 |---|---|
 | `RustPreprocessNotFoundError` | The engine executable cannot be located |
 | `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message |
-| `RustPreprocessError` | Unsupported geometry version or state, engine failure, failed product validation, or an unrecomputed native value in the harness |
+| `RustPreprocessError` | Unsupported geometry `File Version` (without `allow_file_version_mismatch=True`) or state, engine failure, failed product validation, or an unrecomputed native value in the harness |
 
 See the [geometry API reference](../api/geometry.md#experimental-rust-geometry-preprocessing)
 for signatures and result classes.

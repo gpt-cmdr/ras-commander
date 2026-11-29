@@ -58,7 +58,8 @@ __all__ = [
 ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_EXE"
 ENGINE_NAMES = ("ras-preprocess",)
 # The engine reproduces HEC-RAS 7.0.1 only. The write-back refuses any other
-# geometry HDF schema rather than guessing.
+# geometry HDF schema rather than guessing, unless the caller passes
+# ``allow_file_version_mismatch=True`` (see :func:`check_file_version`).
 SUPPORTED_FILE_VERSIONS = ("HEC-RAS 7.0.1 June 2026",)
 DEFAULT_ENGINE_TIMEOUT = 3600.0
 _STDERR_TAIL = 4000
@@ -492,6 +493,60 @@ def geometry_preconditions(geom_hdf: Path) -> Tuple[str, bool, List[str]]:
     return fv, complete, areas
 
 
+def _label_hecras_version(file_version: Optional[str]) -> Optional[str]:
+    """HEC-RAS version number in a ``File Version`` label (``"7.0.1"``), or ``None``."""
+    parts = (file_version or "").split()
+    if len(parts) >= 2 and parts[0].upper() == "HEC-RAS":
+        return parts[1]
+    return None
+
+
+def check_file_version(
+    name: str,
+    file_version: Optional[str],
+    *,
+    allow_file_version_mismatch: bool = False,
+    hint: str = "",
+    emit: bool = True,
+) -> Optional[str]:
+    """Check a geometry HDF ``File Version`` against :data:`SUPPORTED_FILE_VERSIONS`.
+
+    The label records the HEC-RAS version that created the geometry HDF. A
+    later native recompute reportedly does not update it, so it is not proof
+    of which preprocessor last ran. A missing label counts as a mismatch.
+
+    Returns ``None`` for a supported label. For any other label, raises
+    :class:`RustPreprocessError` by default; with
+    ``allow_file_version_mismatch=True`` it returns the warning text instead,
+    after logging it at WARNING and emitting :class:`ExperimentalWarning`
+    (unless ``emit=False``).
+    """
+    if file_version in SUPPORTED_FILE_VERSIONS:
+        return None
+    shown = repr(file_version) if file_version else "missing"
+    supported = ", ".join(SUPPORTED_FILE_VERSIONS)
+    if not allow_file_version_mismatch:
+        raise RustPreprocessError(
+            f"{name}: File Version {shown} is not supported; the engine reproduces {supported} "
+            f"only. {hint + ' ' if hint else ''}To proceed anyway, pass "
+            "allow_file_version_mismatch=True; results may then differ from that HEC-RAS "
+            "version's native preprocessing."
+        )
+    msg = (
+        f"{name}: File Version {shown} is not {supported}; proceeding because "
+        "allow_file_version_mismatch=True. The Rust engine reproduces HEC-RAS 7.0.1 "
+        "preprocessing only, so its results may differ from this HEC-RAS version's native "
+        "preprocessing. The File Version label records the version that created the "
+        "geometry HDF, not the preprocessor that last ran. Establish equivalence with "
+        "GeomPreprocessor.validate_rust_equivalence() against this version's native "
+        "preprocessing before relying on the results."
+    )
+    if emit:
+        logger.warning(msg)
+        warnings.warn(msg, ExperimentalWarning, stacklevel=3)
+    return msg
+
+
 def _restore(backup: Path, target: Path) -> None:
     """Restore ``target`` from ``backup``; a failed h5py close can hold the file briefly."""
     import gc
@@ -559,10 +614,14 @@ def write_bundle(
     restore_mtime: bool = True,
     restamp_currency: bool = True,
     stamp_time: Optional[datetime] = None,
+    allow_file_version_mismatch: bool = False,
+    warn_on_mismatch: bool = True,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``geom_hdf`` in place, guarded, and return a receipt.
 
-    Preconditions: a supported ``File Version``, ``Complete Geometry=True``,
+    Preconditions: a supported ``File Version`` (or
+    ``allow_file_version_mismatch=True``, recorded in the receipt's
+    ``file_version`` and ``version_warning``), ``Complete Geometry=True``,
     every target dataset already present with the same dtype (no dataset is
     created; one is resized only where its ``maxshape`` allows), and the
     engine's area attributes equal to the file's. Products are validated
@@ -587,11 +646,11 @@ def write_bundle(
     for (area, ds), a in arrays.items():
         by_area.setdefault(area, {})[ds] = a
     fv, complete, _ = geometry_preconditions(geom_hdf)
-    if fv not in SUPPORTED_FILE_VERSIONS:
-        raise RustPreprocessError(
-            f"{geom_hdf.name}: File Version {fv!r} is not supported; the engine reproduces "
-            f"{', '.join(SUPPORTED_FILE_VERSIONS)} only"
-        )
+    rec["file_version"] = fv
+    rec["version_warning"] = check_file_version(
+        geom_hdf.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
+        emit=warn_on_mismatch,
+    )
     if not complete:
         raise RustPreprocessError(f"{geom_hdf.name}: Complete Geometry is not True")
     with h5py.File(geom_hdf, "r") as f:
@@ -1045,6 +1104,9 @@ class RustPreprocessResult:
         source_sha256: SHA-256 of the source geometry HDF before the run.
         elapsed_seconds: Wall time of the engine run and write-back.
         started_utc: ISO-8601 start time.
+        file_version: The source's ``File Version`` label (``""`` if missing).
+        version_warning: ``None`` for a supported label; otherwise the
+            warning issued because ``allow_file_version_mismatch=True``.
     """
 
     geometry_hdf: Path
@@ -1059,12 +1121,16 @@ class RustPreprocessResult:
     elapsed_seconds: float
     started_utc: str
     currency: Dict[str, Any] = field(default_factory=dict)
+    file_version: str = ""
+    version_warning: Optional[str] = None
     experimental: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema": "ras-commander-rust-preprocess/1",
             "experimental": True,
+            "file_version": self.file_version,
+            "version_warning": self.version_warning,
             "geometry_hdf": str(self.geometry_hdf),
             "source_geometry_hdf": str(self.source_geometry_hdf),
             "in_place": self.in_place,
@@ -1087,6 +1153,11 @@ class RustEquivalenceReport:
     ``verdict`` is ``equivalent`` (every dataset bitwise, within tolerance,
     or equal to one of several disagreeing native runs), ``not equivalent``,
     or ``refused`` (the engine refused the input; nothing was compared).
+
+    ``file_version`` is the staged geometry HDF's ``File Version`` label as
+    both sides received it. ``version_warning`` is ``None`` for a supported
+    label, otherwise the warning issued because
+    ``allow_file_version_mismatch=True``.
     """
 
     verdict: str
@@ -1114,6 +1185,8 @@ class RustEquivalenceReport:
     notes: List[str] = field(default_factory=list)
     currency: Dict[str, Any] = field(default_factory=dict)
     stage2_coverage: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    file_version: str = ""
+    version_warning: Optional[str] = None
 
     @property
     def equivalent(self) -> bool:
@@ -1145,6 +1218,8 @@ class RustEquivalenceReport:
             "project_folder": str(self.project_folder),
             "geometry": self.geometry,
             "hecras_version": self.hecras_version,
+            "file_version": self.file_version,
+            "version_warning": self.version_warning,
             "engine": self.engine.to_dict() if self.engine else None,
             "options": self.options,
             "tolerance": self.tolerance,
@@ -1192,7 +1267,10 @@ class RustEquivalenceReport:
             f"- Project: `{self.project_folder}`",
             f"- Geometry: `{self.geometry}`",
             f"- HEC-RAS (native side): {self.hecras_version}, via `RasMap.recompute_property_tables`",
+            f"- Geometry HDF File Version: `{self.file_version or 'missing'}`",
         ]
+        if self.version_warning:
+            lines += ["", f"> **File Version mismatch.** {self.version_warning}", ""]
         if self.engine:
             lines.append(f"- Engine: `{self.engine.version}`, sha256 `{self.engine.sha256}`")
         lines += [
@@ -1357,6 +1435,7 @@ def compute_rust_experimental(
     restamp_currency: bool = True,
     timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
     keep_bundle: bool = False,
+    allow_file_version_mismatch: bool = False,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
     _warn_experimental("compute_rust_experimental()")
@@ -1377,12 +1456,11 @@ def compute_rust_experimental(
         if target.exists():
             raise FileExistsError(f"out_path exists: {target}")
     fv, complete, areas = geometry_preconditions(src)
-    if fv not in SUPPORTED_FILE_VERSIONS:
-        raise RustPreprocessError(
-            f"{src.name}: File Version {fv!r} is not supported. Convert the geometry with native "
-            f"HEC-RAS {SUPPORTED_FILE_VERSIONS[0].split()[1]} first (for example "
-            "GeomPreprocessor.run_geometry_preprocessor on a project copy)."
-        )
+    version_warning = check_file_version(
+        src.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
+        hint=(f"Convert the geometry with native HEC-RAS {_label_hecras_version(SUPPORTED_FILE_VERSIONS[0])} "
+              "first (for example GeomPreprocessor.run_geometry_preprocessor on a project copy)."),
+    )
     if not complete:
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
     if not areas:
@@ -1402,7 +1480,9 @@ def compute_rust_experimental(
             shutil.copy2(src, target)
         try:
             receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
-                                   restamp_currency=restamp_currency)
+                                   restamp_currency=restamp_currency,
+                                   allow_file_version_mismatch=allow_file_version_mismatch,
+                                   warn_on_mismatch=False)
         except Exception:
             if not in_place:
                 target.unlink(missing_ok=True)
@@ -1422,7 +1502,8 @@ def compute_rust_experimental(
         source_geometry_hdf=src,
         in_place=in_place,
         engine=engine,
-        options={**options, "restamp_currency": restamp_currency},
+        options={**options, "restamp_currency": restamp_currency,
+                 "allow_file_version_mismatch": allow_file_version_mismatch},
         command=cmd,
         engine_report=report,
         writeback=receipt,
@@ -1430,6 +1511,8 @@ def compute_rust_experimental(
         source_sha256=source_sha,
         elapsed_seconds=time.perf_counter() - t0,
         started_utc=started,
+        file_version=fv,
+        version_warning=version_warning,
     )
 
 
@@ -1550,6 +1633,22 @@ def _long_faces(t: Mapping[str, np.ndarray]) -> np.ndarray:
     return np.flatnonzero(np.asarray(info)[:, 1] > LONG_FACE_POINTS)
 
 
+def _needs_native_conversion(
+    file_version: Optional[str], complete: Optional[bool], hecras_version: str, allow_mismatch: bool
+) -> bool:
+    """Whether the staged geometry HDF must be converted with native ``hecras_version``.
+
+    Always for an incomplete or missing HDF. Strictly, for any unsupported
+    label. With the opt-out, only when the label is not already the native
+    side's version (a 7.0.2 HDF validated against native 7.0.2 is used as is).
+    """
+    if not complete:
+        return True
+    if file_version in SUPPORTED_FILE_VERSIONS:
+        return False
+    return not allow_mismatch or _label_hecras_version(file_version) != str(hecras_version)
+
+
 def validate_rust_equivalence(
     project: Union[str, Path],
     geom: Union[str, int, Path],
@@ -1569,6 +1668,7 @@ def validate_rust_equivalence(
     max_ids: int = 20,
     keep_work: bool = True,
     timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
+    allow_file_version_mismatch: bool = False,
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
@@ -1608,7 +1708,7 @@ def validate_rust_equivalence(
     fv = complete = None
     if g_hdf.is_file():
         fv, complete, _ = geometry_preconditions(g_hdf)
-    if fv not in SUPPORTED_FILE_VERSIONS or not complete:
+    if _needs_native_conversion(fv, complete, hecras_version, allow_file_version_mismatch):
         plan = _plan_for_geom(sras, geom_num, plan_number)
         if plan is None:
             raise RustPreprocessError(
@@ -1620,12 +1720,19 @@ def validate_rust_equivalence(
         if not res.success:
             raise RustPreprocessError(f"native conversion of {geom_text.name} failed: {res.error or res.first_error_line}")
         fv, complete, _ = geometry_preconditions(g_hdf)
-        if fv not in SUPPORTED_FILE_VERSIONS or not complete:
+        if not complete:
             raise RustPreprocessError(
-                f"{g_hdf.name} after native conversion: File Version {fv!r}, complete={complete}; "
-                f"the engine reproduces {SUPPORTED_FILE_VERSIONS[0]} only")
+                f"{g_hdf.name} after native conversion: Complete Geometry is not True "
+                f"(File Version {fv!r})")
         notes.append(f"The geometry HDF was converted with native HEC-RAS {hecras_version} "
                      f"(geometry-only compute of plan {plan}) before both sides ran.")
+    version_warning = check_file_version(
+        g_hdf.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
+        hint=(f"Pass hecras_version=\"{_label_hecras_version(SUPPORTED_FILE_VERSIONS[0])}\" so the "
+              "staged copy is converted with that native version."),
+    )
+    if version_warning:
+        notes.append(version_warning)
     lap("stage")
     staged_hdf = work / f"staged_{g_hdf.name}"
     shutil.copy2(g_hdf, staged_hdf)
@@ -1635,6 +1742,7 @@ def validate_rust_equivalence(
         hecras_version=hecras_version, engine=engine, options=options,
         tolerance=dict(tolerance) if isinstance(tolerance, Mapping) else tolerance,
         work_dir=work, started_utc=started, notes=notes, timings=timings,
+        file_version=fv or "", version_warning=version_warning,
     )
 
     # 2. Rust side, on its own copy, first (it is fast and may refuse).
@@ -1650,14 +1758,17 @@ def validate_rust_equivalence(
         lap("rust")
         report.write(work)
         return report
-    receipt = write_bundle(rust_hdf, bundle, restore_mtime=True, restamp_currency=True)
+    receipt = write_bundle(rust_hdf, bundle, restore_mtime=True, restamp_currency=True,
+                           allow_file_version_mismatch=allow_file_version_mismatch,
+                           warn_on_mismatch=False)
     Path(receipt["backup"]).unlink(missing_ok=True)
     unwritten = sorted(set(poisoned) - {f"{a}/{d}" for a, v in receipt["areas"].items() for d in v["datasets"]})
     if unwritten:
         notes.append(f"Products the engine did not write (left NaN by isolation): {unwritten}")
     report.rust_geometry_hdf = rust_hdf
     report.options = {**options, "command": cmd, "isolate_inputs": isolate_inputs,
-                      "restamp_currency": True}
+                      "restamp_currency": True,
+                      "allow_file_version_mismatch": allow_file_version_mismatch}
     report.currency = receipt.get("currency", {})
     written_sets = {a: set(v["datasets"]) for a, v in receipt["areas"].items()}
     lap("rust")

@@ -381,3 +381,119 @@ def test_report_states_stage2_coverage_and_attribute_meaning(pair, tmp_path):
     assert "workstream P" in md and "**not compared**" in md and "does **not** compare" in md
     assert "(timestamp; expected)" in md
     assert rep.to_dict()["stage2_coverage"] == cov
+
+
+# ---------------------------------------------------------------------------
+# File Version gate (allow_file_version_mismatch)
+# ---------------------------------------------------------------------------
+
+RP_LOGGER = "ras_commander.geom._rust_preprocess"
+
+
+def _set_file_version(g: Path, value) -> None:
+    with h5py.File(g, "r+") as f:
+        if value is None:
+            del f.attrs["File Version"]
+        else:
+            f.attrs["File Version"] = np.bytes_(value)
+
+
+def _fake_engine(monkeypatch, tmp_path):
+    """Replace only the engine invocation: the 'engine' returns the file's own products."""
+    calls = []
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+        path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        calls.append(Path(geom_hdf))
+        _bundle_from(Path(geom_hdf), Path(out_bundle))
+        return {"areas": []}, ["ras-preprocess", "all", str(geom_hdf)]
+
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    return calls
+
+
+@pytest.mark.parametrize("label", ["HEC-RAS 7.0.2 November 2026", None])
+def test_compute_refuses_other_file_version_by_default(pair, tmp_path, monkeypatch, label):
+    _, src = pair
+    _set_file_version(src, label)
+    calls = _fake_engine(monkeypatch, tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.raises(RustPreprocessError, match="allow_file_version_mismatch=True"):
+            GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf")
+    assert calls == []  # refused before the engine runs
+    assert not (tmp_path / "o.g02.hdf").exists()
+
+
+@pytest.mark.parametrize("label", ["HEC-RAS 7.0.2 November 2026", None])
+def test_compute_opt_out_warns_and_proceeds(pair, tmp_path, monkeypatch, caplog, label):
+    _, src = pair
+    _set_file_version(src, label)
+    calls = _fake_engine(monkeypatch, tmp_path)
+    out = tmp_path / "o.g02.hdf"
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    with pytest.warns(ExperimentalWarning, match="results may differ"):
+        result = GeomPreprocessor.compute_rust_experimental(
+            src, out_path=out, allow_file_version_mismatch=True)
+    assert calls == [src.resolve()]
+    assert result.geometry_hdf == out.resolve() and out.is_file()
+    assert result.file_version == (label or "")
+    shown = repr(label) if label else "missing"
+    assert result.version_warning and shown in result.version_warning
+    assert src.name in result.version_warning
+    assert result.options["allow_file_version_mismatch"] is True
+    assert result.writeback["file_version"] == result.file_version
+    assert out.name in result.writeback["version_warning"]  # the receipt names the written copy
+    d = result.to_dict()
+    assert d["file_version"] == result.file_version and d["version_warning"] == result.version_warning
+    logged = [r.getMessage() for r in caplog.records if r.name == RP_LOGGER and r.levelname == "WARNING"]
+    assert sum("allow_file_version_mismatch=True" in m for m in logged) == 1  # logged once, not per step
+
+
+def test_compute_supported_version_records_no_warning(pair, tmp_path, monkeypatch):
+    _, src = pair
+    _as_701(src)
+    _fake_engine(monkeypatch, tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf")
+    assert result.file_version == rp.SUPPORTED_FILE_VERSIONS[0]
+    assert result.version_warning is None
+
+
+def test_write_bundle_opt_out_records_version(pair, tmp_path):
+    native, rust = pair
+    bundle = _bundle_from(native, tmp_path / "b")
+    with pytest.warns(ExperimentalWarning, match="File Version"):
+        receipt = rp.write_bundle(rust, bundle, allow_file_version_mismatch=True)
+    assert receipt["file_version"].startswith("HEC-RAS 6")
+    assert "results may differ" in receipt["version_warning"]
+
+
+def test_harness_conversion_decision():
+    v701 = rp.SUPPORTED_FILE_VERSIONS[0]
+    v702 = "HEC-RAS 7.0.2 November 2026"
+    v64 = "HEC-RAS 6.4 June 2023"
+    # Strict: anything but 7.0.1 is converted (and then checked again).
+    assert rp._needs_native_conversion(v701, True, "7.0.1", False) is False
+    assert rp._needs_native_conversion(v702, True, "7.0.2", False) is True
+    assert rp._needs_native_conversion(None, None, "7.0.1", True) is True
+    assert rp._needs_native_conversion(v701, False, "7.0.1", True) is True
+    # Opt-out: a label already matching the native side is used as is.
+    assert rp._needs_native_conversion(v702, True, "7.0.2", True) is False
+    assert rp._needs_native_conversion(v64, True, "7.0.2", True) is True
+    assert rp._needs_native_conversion(v64, True, "7.0.1", True) is True
+
+
+def test_report_records_file_version_warning(tmp_path):
+    msg = "g.g01.hdf: File Version 'HEC-RAS 7.0.2 November 2026' is not supported ... results may differ"
+    report = RustEquivalenceReport(
+        verdict="refused", project_folder=tmp_path, geometry="g.g01.hdf", hecras_version="7.0.2",
+        engine=None, options={"allow_file_version_mismatch": True}, tolerance=None,
+        file_version="HEC-RAS 7.0.2 November 2026", version_warning=msg)
+    j, m = report.write(tmp_path)
+    d = json.loads(j.read_text(encoding="utf-8"))
+    assert d["file_version"] == "HEC-RAS 7.0.2 November 2026" and d["version_warning"] == msg
+    md = m.read_text(encoding="utf-8")
+    assert "HEC-RAS 7.0.2 November 2026" in md and "File Version mismatch" in md
