@@ -13,11 +13,14 @@ so a regression in the argument form is caught rather than silently ignored.
 """
 
 from pathlib import Path
+import sys
 
 import pytest
 
+from ras_commander import RasPrj, init_ras_project
 from ras_commander.RasExamples import RasExamples
 from ras_commander.RasProcess import RasProcess
+from ras_commander.geom import GeomPipeNetwork
 h5py = pytest.importorskip("h5py")
 import numpy as np
 
@@ -102,3 +105,41 @@ def test_compute_geometry_missing_hdf_raises():
     """A missing geometry HDF is a caller error, not a silent no-op."""
     with pytest.raises(FileNotFoundError):
         RasProcess.compute_geometry("does_not_exist.g01.hdf")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows HEC-RAS 7.0.2")
+def test_compute_geometry_reports_davis_pipe_writer_failure(tmp_path):
+    """Reject a writer failure even when valid 2D tables remain on disk."""
+    version = "7.0.2"
+    if RasProcess.find_rasprocess(version) is None:
+        pytest.skip(f"HEC-RAS {version} is unavailable")
+    try:
+        project = RasExamples.extract_project("Davis", output_path=tmp_path)
+    except (FileNotFoundError, ValueError) as exc:
+        pytest.skip(f"Public Davis example unavailable: {exc}")
+    if project is None:
+        pytest.skip("Public Davis example unavailable")
+
+    ras = init_ras_project(project, version, ras_object=RasPrj(), load_results_summary=False)
+    geom = Path(ras.geom_df.loc[ras.geom_df["geom_number"] == "02", "hdf_path"].item())
+    valid = RasProcess.compute_geometry(geom, ras_object=ras, timeout=120)
+    assert valid["success"], (valid["stdout"], valid["stderr"])
+
+    # Seed the rejected shape in the disposable fixture. The pipe API updates
+    # dimensions and invalidates compiled pipe tables while preserving 2D tables.
+    with h5py.File(geom, "r+") as hdf:
+        dataset = hdf[GeomPipeNetwork.CONDUIT_ATTRIBUTES]
+        attributes = dataset[()]
+        index = np.flatnonzero(attributes["Name"] == b"134").item()
+        attributes["Shape"][index] = b"Conspan Arch"
+        dataset.id.write(
+            h5py.h5s.ALL, h5py.h5s.ALL, attributes, mtype=dataset.id.get_type(),
+        )
+    GeomPipeNetwork.set_conduit_dimensions(geom, {"134": (6, 13)}, create_backup=False)
+    result = RasProcess.compute_geometry(geom, ras_object=ras, timeout=120)
+
+    assert result["return_code"] == 0
+    assert "Geometry Writer Failed" in result["stderr"]
+    assert result["semantic_validation"]["success"] is True
+    assert result["success"] is False
+    assert result["error"].startswith("Error(s) found with Conduit")

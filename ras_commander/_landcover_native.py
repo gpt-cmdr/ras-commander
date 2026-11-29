@@ -32,6 +32,7 @@ from .dotnet.clr_bootstrap import find_hecras_install, load_clr
 from .LoggingConfig import get_logger
 from .RasUtils import RasUtils
 from .fast_hdf import read_attr, read_typed
+from ._rasprocess_messages import native_failure_message
 from ._spatial_extent import _normalize_extent_bounds
 
 logger = get_logger(__name__)
@@ -1633,10 +1634,15 @@ def _run_property_tables_worker(
         raise RuntimeError(
             "Native property-table computation exceeded 1800 seconds."
         ) from exc
-    if result.returncode != 0:
+    failure = native_failure_message(result.stdout or "", result.stderr or "")
+    if result.returncode != 0 or failure:
+        detail = (
+            failure or (result.stderr or result.stdout or "").strip()
+            or f"exit {result.returncode}"
+        )
         raise RuntimeError(
-            "Native property-table computation failed in the isolated HEC-RAS runtime: "
-            + (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+            "Native property-table computation failed in the isolated HEC-RAS runtime. "
+            + detail
         )
     if result.stdout:
         logger.info("%s", result.stdout.strip())

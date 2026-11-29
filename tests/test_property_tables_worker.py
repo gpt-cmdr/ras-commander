@@ -98,7 +98,7 @@ def test_worker_command_uses_direct_file_and_geometry_working_directory(
     )
 
 
-@pytest.mark.parametrize("failure", ["exit", "timeout"])
+@pytest.mark.parametrize("failure", ["exit", "timeout", "diagnostic"])
 def test_worker_failure_propagates_before_success_validation(
     tmp_path, monkeypatch, failure
 ):
@@ -109,6 +109,12 @@ def test_worker_failure_propagates_before_success_validation(
     def run(*args, **kwargs):
         if failure == "timeout":
             raise subprocess.TimeoutExpired(args[0], 1800)
+        if failure == "diagnostic":
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Computing Property Tables for Area\nProperty Tables error: native failure detail",
+                stderr="",
+            )
         return SimpleNamespace(returncode=1, stdout="", stderr="native failure detail")
 
     monkeypatch.setattr(native.subprocess, "run", run)

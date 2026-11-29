@@ -744,3 +744,55 @@ def test_flow_path_policy_rejects_invalid_fraction(value):
 
 def test_reach_length_policy_schema_version():
     assert SCHEMA_VERSION == "1.34"
+
+@pytest.mark.parametrize(
+    "returncode,stdout,stderr,updated,expected_error",
+    [
+        (0, "Geometry Writer Failed\n", "", True, "Geometry Writer Failed"),
+        (
+            0, "Writing Geometry...\n  LAYER=Error\nPROGRESS=0\nPROGRESS=-100\n",
+            "  Error(s) found with Conduit : 134 (FID:0)\n\nGeometry Writer Failed\n",
+            True, "Error(s) found with Conduit : 134 (FID:0)",
+        ),
+        (0, "LAYER=Error\n", "", True, "LAYER=Error"),
+        (0, "", "Progress\n  Error: invalid argument\n", True, "Error: invalid argument"),
+        (0, "Error Processing Geometry\n", "", True, "Error Processing Geometry"),
+        (
+            0, "Error completing geometry for computations:\n", "", True,
+            "Error completing geometry for computations:",
+        ),
+        (
+            0, "", "Unhandled Exception: System.ArgumentException: Invalid input\n",
+            True, "Unhandled Exception: System.ArgumentException: Invalid input",
+        ),
+        (1, "", "", True, "RasProcess exited with code 1"),
+        (0, "", "", False, "Geometry HDF was not updated"),
+        (
+            0, "Warning: Optional layer failed to load\nCompleted Writing Geometry\n",
+            "Warning: previously reported Error: ignored\n", True, None,
+        ),
+    ],
+)
+def test_rasprocess_compute_geometry_checks_native_result(
+    monkeypatch, tmp_path, returncode, stdout, stderr, updated, expected_error,
+):
+    import os
+
+    geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
+    executable = tmp_path / "RasProcess.exe"
+    monkeypatch.setattr(RasProcess, "find_rasprocess", lambda _: executable)
+
+    def run(*args, **kwargs):
+        if updated:
+            stat = geom.stat()
+            os.utime(geom, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(RasProcess, "_run_rasprocess", run)
+    result = RasProcess.compute_geometry(geom, ras_version="7.0.2")
+
+    assert result["semantic_validation"]["success"] is True
+    assert result["success"] is (expected_error is None)
+    assert result["error"] == expected_error
+    assert result["stdout"] == stdout
+    assert result["stderr"] == stderr

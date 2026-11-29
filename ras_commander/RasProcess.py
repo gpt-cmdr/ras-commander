@@ -109,6 +109,7 @@ class WineConfig:
 
 
 from ._ras_text import _normalize_ras_newlines, _write_ras_text, _write_ras_xml
+from ._rasprocess_messages import native_failure_message
 from .RasPrj import ras
 from .RasMap import RasMap
 from .RasBenefits import BenefitAreaConfig, RasBenefits
@@ -1383,6 +1384,15 @@ Step 5: Configure (optional — auto-detection usually works)
             )
 
     @staticmethod
+    def _geometry_hdf_state(path: Path) -> Optional[Tuple[int, int]]:
+        """Return size and modification time for a geometry HDF."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
     def _geometry_completion_semantics(geom_hdf_path: Path) -> Dict[str, Any]:
         """Inspect 1D completion layers and 2D property-table readiness."""
         evidence: Dict[str, Any] = {
@@ -1575,11 +1585,7 @@ Step 5: Configure (optional — auto-detection usually works)
         if semantic_stable_seconds < 0:
             raise ValueError("semantic_stable_seconds must be non-negative")
 
-        try:
-            before = geom_hdf_path.stat()
-            initial_signature = (before.st_size, before.st_mtime_ns)
-        except OSError:
-            initial_signature = None
+        initial_signature = RasProcess._geometry_hdf_state(geom_hdf_path)
 
         with tempfile.TemporaryDirectory(prefix="ras-geometry-") as log_directory, open(
             Path(log_directory) / "stdout.log", "w+", encoding="utf-8", errors="replace"
@@ -1616,11 +1622,7 @@ Step 5: Configure (optional — auto-detection usually works)
                     reader.seek(max(0, reader.tell() - 65536))
                     tail = reader.read().decode("utf-8", errors="replace")
                 terminal_message = tail.rstrip().endswith("Completed Writing Geometry")
-                try:
-                    stat = geom_hdf_path.stat()
-                    signature = (stat.st_size, stat.st_mtime_ns)
-                except OSError:
-                    signature = None
+                signature = RasProcess._geometry_hdf_state(geom_hdf_path)
                 fresh_geometry = signature is not None and signature != initial_signature
                 if semantics["success"] and terminal_message and fresh_geometry:
                     if signature == ready_signature:
@@ -1784,7 +1786,11 @@ Step 5: Configure (optional — auto-detection usually works)
             after,
             expected_attrs,
         )
-        passed = result.returncode == 0 and not mismatches
+        passed = (
+            result.returncode == 0
+            and native_failure_message(result.stdout or "", result.stderr or "") is None
+            and not mismatches
+        )
 
         return {
             "rasprocess_path": str(rasprocess),
@@ -1847,8 +1853,8 @@ Step 5: Configure (optional — auto-detection usually works)
         ``ExecuteWith`` implementation raises ``NotImplementedException``.
         ``CompleteGeometry`` is the working command. Its CLI key is
         ``GeomFilename`` (not the .NET property name ``GeometryFilename``).
-        RasProcess.exe can report argument errors on stderr while returning zero,
-        so this wrapper treats a leading ``Error:`` there as unsuccessful.
+        RasProcess.exe can report a native failure on either output stream
+        while returning exit code zero.
 
         Parameters
         ----------
@@ -1877,9 +1883,11 @@ Step 5: Configure (optional — auto-detection usually works)
         -------
         dict
             ``rasprocess_path``, ``command_args``, ``return_code``, ``stdout``,
-            ``stderr``, ``edge_lines_written`` (bool), ``interpolation_surface_written``
-            (bool), and ``success`` (return code 0, no ``Error:`` in stdout, and the
-            River Edge Lines group present afterward).
+            ``stderr``, ``edge_lines_written``, ``interpolation_surface_written``,
+            ``completion_mode``, ``semantic_validation``, ``owned_process_cleanup``,
+            ``success``, and ``error`` (``None`` on success). Success requires a
+            completed command, no native failure diagnostics, and valid geometry
+            completion artifacts in an updated HDF.
 
         Raises
         ------
@@ -1929,6 +1937,7 @@ Step 5: Configure (optional — auto-detection usually works)
             )
 
         logger.info(f"Running RasProcess.exe CompleteGeometry on {geom_hdf_path.name}")
+        initial_hdf_state = RasProcess._geometry_hdf_state(geom_hdf_path)
         completion_mode = "process_exit"
         owned_process_cleanup = None
         if _is_wine_helper_runtime():
@@ -1960,21 +1969,25 @@ Step 5: Configure (optional — auto-detection usually works)
             "interpolation_surface_written"
         ]
 
-        process_completed = (
-            result.returncode == 0 or completion_mode == "semantic_hdf_stable"
-        )
-        success = (
-            process_completed
-            and "Error:" not in stdout
-            and not stderr.lstrip().startswith("Error:")
-            and semantic_validation["success"]
-        )
-        if not success:
-            logger.warning(
-                f"CompleteGeometry did not fully succeed (rc={result.returncode}, "
-                f"mode={completion_mode}, semantics="
-                f"{semantic_validation['success']}). stdout: {stdout.strip()[:400]}"
-            )
+        error = native_failure_message(stdout, stderr)
+        if error is None:
+            final_hdf_state = RasProcess._geometry_hdf_state(geom_hdf_path)
+            if result.returncode != 0 and completion_mode != "semantic_hdf_stable":
+                detail = (stderr.strip() or stdout.strip()).splitlines()
+                error = f"RasProcess exited with code {result.returncode}"
+                if detail:
+                    error += f". {detail[-1]}"
+            elif not semantic_validation["success"]:
+                error = (
+                    semantic_validation["error"]
+                    or "Geometry HDF lacks required completion artifacts"
+                )
+            elif completion_mode != "semantic_hdf_stable" and (
+                final_hdf_state is None or final_hdf_state == initial_hdf_state
+            ):
+                error = "Geometry HDF was not updated"
+        if error is not None:
+            logger.warning("CompleteGeometry failed. %s", error)
 
         return {
             "rasprocess_path": str(rasprocess),
@@ -1987,7 +2000,8 @@ Step 5: Configure (optional — auto-detection usually works)
             "completion_mode": completion_mode,
             "semantic_validation": semantic_validation,
             "owned_process_cleanup": owned_process_cleanup,
-            "success": success,
+            "success": error is None,
+            "error": error,
         }
 
     @staticmethod
