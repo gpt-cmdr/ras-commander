@@ -43,6 +43,19 @@ def test_sampled_boundaries_require_advertised_engine_before_input_reads(tmp_pat
     assert not (tmp_path / "out.tif").exists()
 
 
+@pytest.mark.parametrize("extent,basis", [
+    ([0, 0, 1], "export"),
+    ([0, 0, float("inf"), 1], "export"),
+    ([1, 0, 0, 1], "export"),
+    ([0, 0, 1, 1], "stored_map"),
+])
+def test_invalid_effective_terrain_extent_refuses_before_reads(tmp_path, extent, basis):
+    with pytest.raises(ValueError, match="extent"):
+        RasFim.build_effective_terrain(
+            tmp_path / "missing.hdf", tmp_path / "out.tif", extent=extent, basis=basis,
+        )
+
+
 def test_source_groups_follow_proven_priority(tmp_path):
     hdf = _terrain(tmp_path, ["coarse", "channel"], priorities=[1, 0], vrt=["channel", "coarse"])
     info = RasFim.top_priority_terrain_source(hdf)

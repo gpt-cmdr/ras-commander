@@ -1408,6 +1408,7 @@ class RasFim:
         ras_object: Any = None,
         basis: str = "export",
         sample_terrain_boundaries: bool = False,
+        extent: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
@@ -1464,6 +1465,8 @@ class RasFim:
             sample_terrain_boundaries: Opt in to experimental polygon
                 perimeter sampling on the export basis. Requires a Fast-Map
                 executable that advertises terrain-sampled boundaries.
+            extent: Optional export bounds as xmin, ymin, xmax, ymax in the
+                terrain CRS. Fast-Map snaps the bounds outward to its export grid.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1537,6 +1540,7 @@ class RasFim:
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
             sample_terrain_boundaries=sample_terrain_boundaries,
+            extent=extent,
         )
 
     @staticmethod

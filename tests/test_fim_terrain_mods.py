@@ -244,6 +244,25 @@ def test_shape_z_with_boundary_elevations_carries_vertex_z(tmp_path):
     assert feature["rings"][0][1] == [10.0, 0.0]
 
 
+def test_writer_shape_z_requires_capability_and_explicit_xyz(tmp_path):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        g = _set_attr(_polygon(f["Modifications"], "Z", 0), "Use ShapeFile Z Elevations", 1)
+        ring = g["Polygon Points"][()]
+        del g["Polygon Points"]
+        points = g.create_dataset("Polygon Points", data=np.column_stack([ring, [3, 2, 1, 2, 3]]))
+        points.attrs["Column"] = [b"X", b"Y", b"Z"]
+    with pytest.raises(FimUnsupportedError, match="shapefile Z"):
+        _terrain_mods.read_layers(hdf)
+    feature = _terrain_mods.read_layers(hdf, allow_shape_z=True)[0]["features"][0]
+    assert feature["vertex_z"] == [3.0, 2.0, 1.0, 2.0, 3.0]
+    assert feature["generate_boundary"] is False
+    with h5py.File(hdf, "a") as f:
+        del f["Modifications/Z/Polygon Points"].attrs["Column"]
+    with pytest.raises(FimUnsupportedError, match="shapefile Z"):
+        _terrain_mods.read_layers(hdf, allow_shape_z=True)
+
+
 QUALIFIED_RELEASES = [
     # (label, Fast-Map 0.18.0 rule, rule with an engine advertising 6.7)
     ("6.6", "6.6", "6.6"), ("6.60", "6.6", "6.6"), ((6, 6, 0), "6.6", "6.6"),

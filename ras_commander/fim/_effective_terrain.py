@@ -37,6 +37,7 @@ The default stays the export.
 from __future__ import annotations
 
 import json
+from math import isfinite
 import os
 import shutil
 import tempfile
@@ -367,6 +368,7 @@ def build(
     ras_object=None,
     basis: str = BASIS_EXPORT,
     sample_terrain_boundaries: bool = False,
+    extent=None,
 ) -> dict:
     """Write the effective terrain GeoTIFF; return the receipt (also written as JSON)."""
     import rasterio
@@ -375,6 +377,16 @@ def build(
         raise ValueError(f"basis must be one of {BASES}, not {basis!r}")
     if sample_terrain_boundaries and basis != BASIS_EXPORT:
         raise ValueError("sample_terrain_boundaries requires basis='export'")
+    if extent is not None:
+        if basis != BASIS_EXPORT:
+            raise ValueError("extent requires basis='export'")
+        try:
+            xmin, ymin, xmax, ymax = map(float, extent)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("extent must contain xmin, ymin, xmax, ymax") from exc
+        extent = [xmin, ymin, xmax, ymax]
+        if not all(map(isfinite, extent)) or xmin >= xmax or ymin >= ymax:
+            raise ValueError("extent must be finite and nonempty")
 
     output_path = Path(output_path)
     if output_path.suffix.lower() not in (".tif", ".tiff"):
@@ -433,6 +445,7 @@ def build(
         # The engine's advertised release table, else the Fast-Map 0.18.0
         # mapping; a release without a rule is refused (RAS Mapper export).
         rules = record.get("hecras_versions")
+        polygon_caps = record.get("modifications", {}).get("supported", {}).get("polygon", {})
         if hecras_version is not None:
             version, version_basis = _terrain_mods.hecras_version_for(hecras_version, rules), "argument"
         else:
@@ -450,6 +463,7 @@ def build(
                 info["terrain_hdf"], rasmap_path, ras_object),
             hecras_version=version,
             sample_terrain_boundaries=sample_terrain_boundaries,
+            allow_shape_z=bool(polygon_caps.get("shape_z")),
         )
     v2 = engine_supports(engine, modifications=True)
     with rasterio.open(info["tif"]) as src:
@@ -509,6 +523,8 @@ def build(
         if basis != BASIS_EXPORT:
             # Only sent when asked for, so export requests stay as before.
             request["basis"] = basis
+        if extent is not None:
+            request["extent"] = extent
         request_path = work / "request.json"
         request_path.write_text(json.dumps(request, indent=1), encoding="utf-8")
         out_dir = work / "out"
