@@ -10,12 +10,18 @@ Cases:
 - Muncie g02 with a SetValue polygon modification crossing 195 faces: equivalent.
 - Muncie g02 with a rotated ellipse modification: equivalent (W-1 copied); the
   opt-in correction is reported separately.
+  Muncie g02 is a mixed 1D/2D model (a 1D reach with lateral structures to the
+  2D area), which the engine's geometry scope check refuses; these cases compare
+  the 2D tables only and pass ``allow_unqualified_components=MUNCIE_1D``.
 - Bald Eagle g09 with Composite LC on: equivalent (D-4 copied, with its notice);
   the D-4 and D-5 corrections are reported separately, with ``areas``.
 - compute_rust_experimental() into a copy equals native bitwise, source untouched,
   with Property Tables Last Computed restamped and the LC hash kept.
-- Muncie g02: a RasCmdr plan compute on the Rust tables reports them current and
-  does not recompute the geometry.
+- Muncie g02, mixed 1D/2D: compute_rust_experimental() and the harness refuse it
+  with its components, nothing is written, and native preprocessing (the
+  fallback the caller runs) succeeds.
+- Bald Eagle g09: a RasCmdr plan compute on the Rust tables reports them current
+  and does not recompute the geometry.
 """
 
 from __future__ import annotations
@@ -63,6 +69,10 @@ def hecras_701():
     if not (install / "Ras.exe").exists():
         pytest.skip("HEC-RAS 7.0.1 Ras.exe is not installed")
     return install
+
+
+# The components of Muncie g02 the engine refuses (engine geometry scope check).
+MUNCIE_1D = ("river-reaches", "cross-sections", "lateral-structures")
 
 
 def _tree_sha(folder: Path) -> dict:
@@ -137,7 +147,8 @@ def muncie_factory(engine, hecras_701, tmp_path_factory):
         src = RasExamples.extract_project("Muncie", output_path=root / "src")
         add(RasTerrainModWriter, src / "Terrain" / "Terrain.hdf", src / "Muncie.rasmap")
         return GeomPreprocessor.validate_rust_equivalence(src, "02", work_dir=root / "work", engine_exe=engine,
-                                                          hecras_version="7.0.1", **kw)
+                                                          hecras_version="7.0.1",
+                                                          allow_unqualified_components=MUNCIE_1D, **kw)
 
     return make
 
@@ -223,7 +234,8 @@ def muncie_v1_701(engine, hecras_701, tmp_path_factory):
     RasTerrainModWriter.add_modification_layer(
         src / "Terrain" / "Terrain.hdf", src / "Muncie.rasmap", _v1_levee_layer(946.34))
     report = GeomPreprocessor.validate_rust_equivalence(
-        src, "02", work_dir=root / "w701", engine_exe=engine, hecras_version="7.0.1", engine_compare=False)
+        src, "02", work_dir=root / "w701", engine_exe=engine, hecras_version="7.0.1", engine_compare=False,
+        allow_unqualified_components=MUNCIE_1D)
     return root, report
 
 
@@ -253,15 +265,59 @@ def test_muncie_groundline_system_v1_is_bitwise_against_702(muncie_v1_701, engin
     # not depend on the HEC-RAS 7.0.2 single-plan guard of run_geometry_preprocessor.
     report = GeomPreprocessor.validate_rust_equivalence(
         first.work_dir / "staged", "02", work_dir=root / "w702", engine_exe=engine,
-        hecras_version="7.0.2", engine_compare=False)
+        hecras_version="7.0.2", engine_compare=False, allow_unqualified_components=MUNCIE_1D)
     assert [n["id"] for n in report.notices] == [rp.V1_NOTICE_ID]
     assert report.verdict == "equivalent", report.to_markdown()
     assert all(c.bitwise for c in report.comparisons)
     assert report.expected_differences == []
 
 
-def test_muncie_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):
-    """A ras-commander plan compute treats the Rust tables as current and completes."""
+def test_muncie_mixed_1d_2d_is_refused_and_native_preprocesses_it(engine, hecras_701, tmp_path):
+    """Muncie g02 (1D reach, 61 cross sections, 2 lateral structures to a 2D area) is
+    refused by the engine's geometry scope check before anything is written; the caller
+    then preprocesses it natively, through RAS Commander."""
+    from ras_commander import init_ras_project
+    from ras_commander.RasPrj import RasPrj
+
+    src = RasExamples.extract_project("Muncie", output_path=tmp_path / "src")
+    before = _tree_sha(src)
+    # The harness stages and converts its own copy, then refuses before any comparison.
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "02", work_dir=tmp_path / "work", engine_exe=engine, hecras_version="7.0.1")
+    assert report.verdict == "refused" and report.comparisons == []
+    assert [c["id"] for c in report.refused_components] == list(MUNCIE_1D)
+    assert "`cross-sections`" in report.report_markdown.read_text(encoding="utf-8")
+    assert _tree_sha(src) == before
+
+    # The shipped geometry HDF is not complete: convert it natively (7.0.1) first, as
+    # compute_rust_experimental() requires a complete geometry.
+    ras = init_ras_project(src, "7.0.1", ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
+    assert GeomPreprocessor.run_geometry_preprocessor("03", ras_object=ras).success
+    ghdf = src / "Muncie.g02.hdf"
+    converted = hashlib.sha256(ghdf.read_bytes()).hexdigest()
+    out = tmp_path / "rust" / "Muncie.g02.hdf"
+    with pytest.warns(ExperimentalWarning):
+        with pytest.raises(rp.RustPreprocessRefusedError) as exc:
+            GeomPreprocessor.compute_rust_experimental(ghdf, out_path=out, engine_exe=engine)
+    err = exc.value
+    assert err.reason == "unqualified-geometry-components"
+    assert {c["id"]: c["count"] for c in err.components} == {
+        "river-reaches": 1, "cross-sections": 61, "lateral-structures": 2}
+    assert all(c["source"] == "hdf" for c in err.components)
+    assert "native HEC-RAS" in err.refusal and "nothing was written" in err.refusal
+    assert not out.exists() and not list(out.parent.glob("*"))
+    assert hashlib.sha256(ghdf.read_bytes()).hexdigest() == converted
+
+    # The fallback after the refusal: native preprocessing, through RAS Commander.
+    assert GeomPreprocessor.run_geometry_preprocessor("03", ras_object=ras).success
+
+
+def test_bald_eagle_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):
+    """A ras-commander plan compute treats the Rust tables as current and completes.
+
+    Bald Eagle g09 (one 2D area with an internal 2D/2D dam connection, the qualified
+    component) through plan p03, shortened to one hour with a one-hour 2D warm-up.
+    """
     from datetime import datetime, timedelta
 
     import h5py
@@ -271,12 +327,15 @@ def test_muncie_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):
     from ras_commander.RasPrj import RasPrj
     from ras_commander.hdf import HdfResultsPlan
 
-    src = RasExamples.extract_project("Muncie", output_path=tmp_path / "src")
+    src = RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path / "src")
     ras = init_ras_project(src, "7.0.1", ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     plan = "03"
-    start = datetime(1900, 1, 2)
-    RasPlan.update_simulation_date(plan, start, start + timedelta(hours=2), ras_object=ras)
-    phdf = src / "Muncie.p03.hdf"
+    start = datetime(1999, 1, 1, 12, 0)
+    RasPlan.update_simulation_date(plan, start, start + timedelta(hours=1), ras_object=ras)
+    # p03 ramps its 2D initial conditions up over 20 hours; one hour keeps each run short.
+    assert RasPlan.set_2d_flow_options(plan, mesh_name="BaldEagleCr", initial_conditions_time_hours=1.0,
+                                       ras_object=ras)
+    phdf = src / "BaldEagleDamBrk.p03.hdf"
     # Native first, as the harness stages a model: convert the geometry to 7.0.1, then
     # plan-compute twice. The first plan compute rebuilds the tables whatever they hold;
     # the second is the control, native accepting its own state.
@@ -285,10 +344,12 @@ def test_muncie_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):
         assert RasCmdr.compute_plan(plan, ras_object=ras, force_rerun=True)
     native_msgs = HdfResultsPlan.get_compute_messages(phdf)
     assert "Mesh property tables are current" in native_msgs, native_msgs
-    ghdf = src / "Muncie.g02.hdf"
+    ghdf = src / "BaldEagleDamBrk.g09.hdf"
     result = GeomPreprocessor.compute_rust_experimental(ghdf, in_place=True, engine_exe=engine)
     Path(result.writeback["backup"]).unlink(missing_ok=True)
-    assert result.currency["areas"]["2D Interior Area"][rp.LAST_COMPUTED_ATTR]["status"] == "restamped"
+    assert [c["id"] for c in result.engine_report["components"]] == ["2d-connections"]
+    assert result.engine_report["refused"] is None
+    assert result.currency["areas"]["BaldEagleCr"][rp.LAST_COMPUTED_ATTR]["status"] == "restamped"
     assert RasCurrency.is_geom_preprocessing_current(plan, ras)[0]
     datasets, attrs = rp._dataset_hashes(ghdf), rp._attribute_snapshot(ghdf)
 
@@ -300,5 +361,5 @@ def test_muncie_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):
     assert rp._dataset_hashes(ghdf) == datasets
     assert rp._attribute_snapshot(ghdf) == attrs
     with h5py.File(ghdf, "r") as fg, h5py.File(phdf, "r") as fp:
-        k = f"{rp.AREAS}/2D Interior Area/Cells Volume Elevation Values"
+        k = f"{rp.AREAS}/BaldEagleCr/Cells Volume Elevation Values"
         assert fp[k][()].tobytes() == fg[k][()].tobytes()

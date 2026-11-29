@@ -612,9 +612,10 @@ def test_engine_correction_options():
 def _engine_command(tmp_path, monkeypatch, options):
     seen = {}
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, env=None):
         seen["cmd"] = cmd
-        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [], "corrections": []}))
+        Path(cmd[cmd.index("--report") + 1]).write_text(
+            json.dumps({"notices": [], "corrections": [], "components": [], "refused": None}))
         return type("P", (), {"returncode": 0, "stderr": "", "stdout": ""})()
 
     monkeypatch.setattr(rp.subprocess, "run", fake_run)
@@ -834,9 +835,9 @@ def test_compute_passes_notices_through_and_logs_once(pair, tmp_path, monkeypatc
 def test_strict_mode_passes_engine_flag(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, env=None):
         seen["cmd"] = cmd
-        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [V1_NOTICE]}))
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [V1_NOTICE], "components": []}))
         return type("P", (), {"returncode": 0, "stderr": "ras-preprocess: notice: ...", "stdout": ""})()
 
     monkeypatch.setattr(rp.subprocess, "run", fake_run)
@@ -1062,3 +1063,157 @@ def test_v1_run_requires_the_rule_to_reproduce_the_notice(geom_hdf, chippewa_are
     entries = rp._classify_v1_run(geom_hdf, {AREA: t}, {AREA: rust}, comparisons, V1_NOTICE, 20, notes)
     assert entries == [] and any("no difference is classified as expected" in n for n in notes)
     assert all(c.status != "expected_difference" for c in comparisons)
+
+
+# ---------------------------------------------------------------------------
+# Geometry scope check: the engine refuses 1D, storage-area and pipe-network
+# components (exit code 3, a ``refused`` record); RAS Commander maps it to
+# RustPreprocessRefusedError and never falls back on its own.
+# ---------------------------------------------------------------------------
+
+SCOPE_COMPONENTS = [
+    {"id": "river-reaches", "label": "1D river reaches", "count": 1, "source": "hdf",
+     "location": "Geometry/River Centerlines/Attributes"},
+    {"id": "cross-sections", "label": "1D cross sections", "count": 61, "source": "hdf",
+     "location": "Geometry/Cross Sections/Attributes"},
+    {"id": "lateral-structures", "label": "lateral structures", "count": 2, "source": "hdf",
+     "location": "Geometry/Structures/Attributes Type=Lateral"},
+]
+SCOPE_MESSAGE = ("refused: M.g02.hdf: the geometry has components this engine is not qualified to "
+                 "preprocess: 1 1D river reaches [river-reaches] (...); 61 1D cross sections "
+                 "[cross-sections] (...); 2 lateral structures [lateral-structures] (...). The engine "
+                 "computes 2D flow-area tables only; preprocess this geometry with native HEC-RAS "
+                 "(nothing was written)")
+
+
+def _scope_report():
+    return {"status": "refused", "command": "all", "components": SCOPE_COMPONENTS,
+            "refused": {"reason": "unqualified-geometry-components", "message": SCOPE_MESSAGE,
+                        "components": SCOPE_COMPONENTS},
+            "unqualified_components_allowed": []}
+
+
+def _refusing_engine(monkeypatch, *, write_report=True, stdout=True):
+    seen = {}
+
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        seen["cmd"], seen["env"] = cmd, env
+        if write_report:
+            Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(_scope_report()))
+        return type("P", (), {"returncode": rp.ENGINE_EXIT_REFUSED,
+                              "stderr": "ras-preprocess: " + SCOPE_MESSAGE,
+                              "stdout": json.dumps(_scope_report()) if stdout else ""})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    return seen
+
+
+def _fake_info(tmp_path):
+    return rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+
+
+@pytest.mark.parametrize("write_report, stdout", [(True, True), (True, False), (False, True)])
+def test_scope_refusal_maps_to_refused_error_with_components(tmp_path, monkeypatch, write_report, stdout):
+    _refusing_engine(monkeypatch, write_report=write_report, stdout=stdout)
+    with pytest.raises(RustPreprocessRefusedError) as exc:
+        rp.run_engine(_fake_info(tmp_path), tmp_path / "M.g02.hdf", out_bundle=None,
+                      options=rp._engine_options("introsort", None, None))
+    err = exc.value
+    assert isinstance(err, RustPreprocessError)
+    assert err.reason == "unqualified-geometry-components"
+    assert [(c["id"], c["count"]) for c in err.components] == [
+        ("river-reaches", 1), ("cross-sections", 61), ("lateral-structures", 2)]
+    assert err.refusal == SCOPE_MESSAGE and "native HEC-RAS" in str(err)
+    assert err.report["status"] == "refused"
+    assert err.geometry_hdf == tmp_path / "M.g02.hdf"
+
+
+def test_scope_refusal_without_any_report_still_refuses(tmp_path, monkeypatch):
+    _refusing_engine(monkeypatch, write_report=False, stdout=False)
+    with pytest.raises(RustPreprocessRefusedError) as exc:
+        rp.run_engine(_fake_info(tmp_path), tmp_path / "M.g02.hdf", out_bundle=None,
+                      options=rp._engine_options("introsort", None, None))
+    assert exc.value.components == [] and exc.value.reason is None
+    assert "cross sections" in exc.value.refusal
+
+
+def test_engine_environment_never_lifts_the_scope_check(tmp_path, monkeypatch):
+    monkeypatch.setenv(rp.ENGINE_ALLOW_ENV, "all")
+    seen = _refusing_engine(monkeypatch)
+    with pytest.raises(RustPreprocessRefusedError):
+        rp.run_engine(_fake_info(tmp_path), tmp_path / "M.g02.hdf", out_bundle=None,
+                      options=rp._engine_options("introsort", None, None))
+    assert rp.ENGINE_ALLOW_ENV not in seen["env"]
+    assert "--allow-unqualified-component" not in seen["cmd"]
+
+
+def test_allow_unqualified_components_is_validated_and_passed(tmp_path, monkeypatch):
+    opts = rp._engine_options("introsort", None, None,
+                              allow_unqualified_components=["lateral-structures", "cross-sections",
+                                                            "cross-sections"])
+    assert opts["allow_unqualified_components"] == ["cross-sections", "lateral-structures"]
+    assert rp._engine_options("introsort", None, None)["allow_unqualified_components"] == []
+    assert rp._engine_options("introsort", None, None,
+                              allow_unqualified_components="all")["allow_unqualified_components"] == ["all"]
+    with pytest.raises(ValueError, match="unknown geometry components"):
+        rp._engine_options("introsort", None, None, allow_unqualified_components=["pipes"])
+    cmd = _engine_command(tmp_path, monkeypatch, opts)
+    flags = [cmd[i + 1] for i, c in enumerate(cmd) if c == "--allow-unqualified-component"]
+    assert flags == ["cross-sections", "lateral-structures"]
+    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) == {"2d-connections"}
+    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) <= set(rp.GEOMETRY_COMPONENTS)
+
+
+def test_engine_without_the_scope_check_is_an_error(tmp_path, monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [], "corrections": []}))
+        return type("P", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    with pytest.raises(RustPreprocessError, match="predates the engine's geometry scope check"):
+        rp.run_engine(_fake_info(tmp_path), tmp_path / "g.hdf", out_bundle=None,
+                      options=rp._engine_options("introsort", None, None))
+
+
+def test_compute_propagates_scope_refusal_and_writes_nothing(pair, tmp_path, monkeypatch):
+    """compute_rust_experimental raises the refusal unchanged (the same path as every
+    other engine refusal); the source is untouched and no output or bundle is left."""
+    _, src = pair
+    _as_701(src)
+    before = _sha(src)
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: _fake_info(tmp_path))
+    _refusing_engine(monkeypatch)
+    out = tmp_path / "out" / "o.g02.hdf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.raises(RustPreprocessRefusedError) as exc:
+            GeomPreprocessor.compute_rust_experimental(src, out_path=out)
+    assert [c["id"] for c in exc.value.components] == ["river-reaches", "cross-sections", "lateral-structures"]
+    assert not out.exists() and _sha(src) == before
+    assert not list(out.parent.glob("ras-preprocess-bundle-*"))
+
+
+def test_compute_without_2d_areas_is_a_refusal(tmp_path, monkeypatch):
+    g = tmp_path / "OneD.g01.hdf"
+    with h5py.File(g, "w") as f:
+        f.attrs["File Version"] = np.bytes_("HEC-RAS 7.0.1 June 2026")
+        f.create_group("Geometry").attrs["Complete Geometry"] = np.bytes_("True")
+    calls = _fake_engine(monkeypatch, tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.raises(RustPreprocessRefusedError, match="no 2D flow areas") as exc:
+            GeomPreprocessor.compute_rust_experimental(g, out_path=tmp_path / "o.g01.hdf")
+    assert exc.value.reason == "no-2d-flow-areas" and calls == []
+
+
+def test_harness_report_lists_refused_components(tmp_path):
+    report = RustEquivalenceReport(
+        verdict="refused", project_folder=tmp_path, geometry="Muncie.g02.hdf", hecras_version="7.0.1",
+        engine=None, options={}, tolerance=None, refusal=SCOPE_MESSAGE,
+        refused_components=SCOPE_COMPONENTS)
+    j, m = report.write(tmp_path)
+    d = json.loads(j.read_text(encoding="utf-8"))
+    assert d["verdict"] == "refused" and d["refused_components"] == SCOPE_COMPONENTS
+    md = m.read_text(encoding="utf-8")
+    assert "## Refused" in md and "`cross-sections` (1D cross sections) | 61" in md
+    assert "Preprocess this geometry with native HEC-RAS." in md

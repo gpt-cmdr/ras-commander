@@ -53,6 +53,8 @@ __all__ = [
     "D4_NOTICE_ID",
     "CORRECTIONS_ATTR",
     "ENGINE_CORRECTIONS",
+    "GEOMETRY_COMPONENTS",
+    "QUALIFIED_GEOMETRY_COMPONENTS",
     "ExperimentalWarning",
     "RustPreprocessError",
     "RustPreprocessNotFoundError",
@@ -195,6 +197,21 @@ def _native_timestamp(now: Optional[datetime] = None) -> str:
 
 # Engine messages that mean "input outside the qualified scope" rather than a
 # crash. The engine names each refused layer and form in the message.
+# Exit code of the engine's geometry scope refusal (1D, storage-area or
+# pipe-network components); its report carries a ``refused`` record.
+ENGINE_EXIT_REFUSED = 3
+# The engine reads this when --allow-unqualified-component is absent. RAS
+# Commander removes it from the engine's environment (see _engine_env).
+ENGINE_ALLOW_ENV = "RAS_PREPROCESS_ALLOW_UNQUALIFIED_COMPONENTS"
+# Component ids of the engine's scope check, in its report order. Only
+# "2d-connections" is qualified; any other found component is refused.
+GEOMETRY_COMPONENTS = (
+    "river-reaches", "cross-sections", "junctions", "bridges", "culverts", "multiple-openings",
+    "inline-structures", "lateral-structures", "storage-areas", "sa-connections", "2d-connections",
+    "other-structures", "pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations",
+)
+QUALIFIED_GEOMETRY_COMPONENTS = ("2d-connections",)
+
 _REFUSAL_MARKERS = (
     "refused",
     "refusing",
@@ -280,15 +297,35 @@ class RustPreprocessNotFoundError(FileNotFoundError):
 class RustPreprocessRefusedError(RustPreprocessError):
     """The engine refused an input outside its qualified scope.
 
+    Preprocess such a geometry with native HEC-RAS (for example
+    :meth:`GeomPreprocessor.run_geometry_preprocessor` or
+    ``RasMap.recompute_property_tables``). RAS Commander does not fall back
+    on its own: the caller chooses the native path.
+
     Attributes:
         refusal: The engine's message, which names what was refused (for
-            example each terrain-modification layer and its form).
+            example each terrain-modification layer and its form, or each
+            1D, storage-area or pipe-network component with its count).
         geometry_hdf: The geometry HDF that was refused.
+        reason: The engine's ``refused.reason``
+            (``"unqualified-geometry-components"`` for the geometry scope
+            check, or ``"no-2d-flow-areas"``), or ``None`` for a refusal the
+            engine names only on stderr.
+        components: The refused components as the engine reports them, one
+            dict per component with ``id`` (for example ``"cross-sections"``),
+            ``label``, ``count``, ``source`` (``"hdf"`` or ``"text"``) and
+            ``location``. Empty for other refusals.
+        report: The engine's JSON report of the refusal, when it wrote one.
     """
 
-    def __init__(self, refusal: str, geometry_hdf: Optional[Path] = None):
+    def __init__(self, refusal: str, geometry_hdf: Optional[Path] = None, *,
+                 reason: Optional[str] = None, components: Optional[Sequence[Mapping[str, Any]]] = None,
+                 report: Optional[Mapping[str, Any]] = None):
         self.refusal = refusal
         self.geometry_hdf = geometry_hdf
+        self.reason = reason
+        self.components = [dict(c) for c in components or ()]
+        self.report = dict(report) if report is not None else None
         where = f" ({geometry_hdf})" if geometry_hdf else ""
         super().__init__(f"Rust preprocessor refused the input{where}: {refusal}")
 
@@ -356,6 +393,37 @@ def resolve_engine(engine_exe: Union[str, Path, None] = None) -> RustEngineInfo:
     return RustEngineInfo(path=path, version=version, sha256=_sha256(path), source=source)
 
 
+def _scope_refusal(stdout: str, report_path: Path, geom_hdf: Path, stderr: str) -> RustPreprocessRefusedError:
+    """The geometry scope refusal (engine exit code 3) as an exception.
+
+    The engine writes the refusal report to ``--report`` and to stdout; the
+    ``refused`` record names each component with its count.
+    """
+    report: Optional[Dict[str, Any]] = None
+    texts = (report_path.read_text(encoding="utf-8") if report_path.is_file() else "", stdout or "")
+    for text in texts:
+        try:
+            report = json.loads(text)
+            break
+        except (ValueError, TypeError):
+            continue
+    record = (report or {}).get("refused") or {}
+    message = record.get("message") or stderr.removeprefix("ras-preprocess: ") or "geometry refused"
+    return RustPreprocessRefusedError(
+        message, geom_hdf, reason=record.get("reason"), components=record.get("components") or [], report=report)
+
+
+def _engine_env() -> Dict[str, str]:
+    """The engine's environment, without the variable that lifts the scope check.
+
+    Only :func:`validate_rust_equivalence` lifts the check, explicitly, with
+    ``allow_unqualified_components``; a stray environment variable never does.
+    """
+    env = dict(os.environ)
+    env.pop(ENGINE_ALLOW_ENV, None)
+    return env
+
+
 def _is_refusal(message: str) -> bool:
     low = message.lower()
     return any(m in low for m in _REFUSAL_MARKERS)
@@ -364,7 +432,7 @@ def _is_refusal(message: str) -> bool:
 def _engine_options(
     sort: str, units: Optional[str], threads: Optional[int],
     *, require_supported_version: bool = False, corrections: Sequence[str] = (),
-    hecras_workers: Optional[int] = None,
+    hecras_workers: Optional[int] = None, allow_unqualified_components: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Validated engine options. Every native defect is copied unless its correction is listed.
 
@@ -386,6 +454,13 @@ def _engine_options(
         raise ValueError(f"unknown engine corrections {unknown}; available: {sorted(ENGINE_CORRECTIONS)}")
     # Engine flag order, without duplicates.
     ordered = [c for c in ENGINE_CORRECTIONS if c in set(corrections)]
+    if isinstance(allow_unqualified_components, str):
+        allow_unqualified_components = [allow_unqualified_components]
+    allowed = sorted({str(c).strip() for c in allow_unqualified_components if str(c).strip()})
+    unknown_components = [c for c in allowed if c != "all" and c not in GEOMETRY_COMPONENTS]
+    if unknown_components:
+        raise ValueError(f"unknown geometry components {unknown_components}; "
+                         f"known: all, {', '.join(GEOMETRY_COMPONENTS)}")
     return {
         "sort": sort,
         "units": units,
@@ -393,6 +468,7 @@ def _engine_options(
         "hecras_workers": hecras_workers,
         "require_supported_version": bool(require_supported_version),
         "corrections": ordered,
+        "allow_unqualified_components": allowed,
     }
 
 
@@ -440,8 +516,10 @@ def run_engine(
     """Run ``ras-preprocess all`` and return its JSON report and the command.
 
     The engine opens ``geom_hdf`` read-only. Raises
-    :class:`RustPreprocessRefusedError` when the engine refuses the input and
-    :class:`RustPreprocessError` on any other failure.
+    :class:`RustPreprocessRefusedError` when the engine refuses the input
+    (the geometry scope check's exit code 3, with the refused components, or
+    a refusal named on stderr) and :class:`RustPreprocessError` on any other
+    failure, including an engine that predates the scope check.
     """
     geom_hdf = Path(geom_hdf)
     with tempfile.TemporaryDirectory(prefix="ras-preprocess-") as tmp:
@@ -463,13 +541,19 @@ def run_engine(
         # Opt-in corrections of unfixed native defects. The equivalence
         # harness's compared run never sets any: it compares uncorrected output.
         cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()]
+        # Validation only (validate_rust_equivalence): process the 2D tables of a
+        # geometry with these unqualified components instead of refusing it.
+        for c in options.get("allow_unqualified_components") or ():
+            cmd += ["--allow-unqualified-component", c]
         logger.info("Running experimental Rust preprocessor on %s", geom_hdf.name)
         logger.debug("Rust preprocessor command: %s", cmd)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_engine_env())
         except subprocess.TimeoutExpired as exc:
             raise RustPreprocessError(f"ras-preprocess timed out after {timeout} s on {geom_hdf}") from exc
         stderr = (proc.stderr or "").strip()
+        if proc.returncode == ENGINE_EXIT_REFUSED:
+            raise _scope_refusal(proc.stdout, report_path, geom_hdf, stderr.splitlines()[-1] if stderr else "")
         if proc.returncode != 0:
             message = stderr[-_STDERR_TAIL:] or f"exit code {proc.returncode}"
             message = message.removeprefix("ras-preprocess: ")
@@ -479,6 +563,11 @@ def run_engine(
         if not report_path.is_file():
             raise RustPreprocessError("ras-preprocess exited 0 but wrote no report")
         report = json.loads(report_path.read_text(encoding="utf-8"))
+    if "components" not in report:
+        raise RustPreprocessError(
+            f"{engine.path} predates the engine's geometry scope check (its report has no "
+            "'components'), so it does not refuse 1D, storage-area or pipe-network geometry; "
+            "use a newer ras-preprocess build")
     return report, cmd
 
 
@@ -1869,6 +1958,7 @@ class RustEquivalenceReport:
     engine_compare: Optional[Dict[str, Any]] = None
     labels: Dict[str, str] = field(default_factory=dict)
     refusal: Optional[str] = None
+    refused_components: List[Dict[str, Any]] = field(default_factory=list)
     work_dir: Optional[Path] = None
     native_geometry_hdfs: List[Path] = field(default_factory=list)
     rust_geometry_hdf: Optional[Path] = None
@@ -1928,6 +2018,7 @@ class RustEquivalenceReport:
             "tolerance": self.tolerance,
             "native_runs": self.native_runs,
             "refusal": self.refusal,
+            "refused_components": [dict(c) for c in self.refused_components],
             "summary": self.summary(),
             "comparisons": [cmp(c) for c in self.comparisons],
             "native_nondeterminism": self.native_nondeterminism,
@@ -1991,6 +2082,11 @@ class RustEquivalenceReport:
         if self.refusal:
             lines += ["## Refused", "", "The engine refused this input; nothing was compared:", "",
                       "```text", self.refusal, "```", ""]
+            if self.refused_components:
+                lines += ["| Component | Count | Read from |", "|---|---:|---|"]
+                lines += [f"| `{c.get('id')}` ({c.get('label')}) | {c.get('count')} | "
+                          f"{c.get('source')}: `{c.get('location')}` |" for c in self.refused_components]
+                lines += ["", "Preprocess this geometry with native HEC-RAS.", ""]
         if self.comparisons:
             lines += [
                 f"## Datasets ({s['datasets']} compared, {s['product_datasets']} products)", "",
@@ -2210,7 +2306,9 @@ def compute_rust_experimental(
     if not complete:
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
     if not areas:
-        raise RustPreprocessError(f"{src.name}: no 2D flow areas; the Rust preprocessor is 2D only")
+        raise RustPreprocessRefusedError(
+            "no 2D flow areas; the Rust preprocessor computes 2D flow-area tables only. Preprocess "
+            "this geometry with native HEC-RAS", src, reason="no-2d-flow-areas")
     options = _engine_options(sort, units, threads, require_supported_version=strict,
                               corrections=requested, hecras_workers=hecras_workers)
     engine = resolve_engine(engine_exe)
@@ -2481,6 +2579,7 @@ def validate_rust_equivalence(
     correct_rotated_ellipse_crossings: bool = False,
     correct_composite_mask: bool = False,
     correct_face_mann_overrides: bool = False,
+    allow_unqualified_components: Sequence[str] = (),
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
@@ -2495,7 +2594,12 @@ def validate_rust_equivalence(
     # no correction (ENGINE_CORRECTIONS) is requested for the compared run.
     # The native side is RAS Commander's 1-worker recompute, the engine's
     # default --hecras-workers, so D-4 is reproduced for it.
-    options = _engine_options(sort, units, threads, require_supported_version=strict)
+    # Qualification only: allow_unqualified_components lets the engine process the
+    # 2D tables of a geometry whose other components it would refuse.
+    allow = tuple([allow_unqualified_components] if isinstance(allow_unqualified_components, str)
+                  else allow_unqualified_components)
+    options = _engine_options(sort, units, threads, require_supported_version=strict,
+                              allow_unqualified_components=allow)
     requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
                                        composite_mask=correct_composite_mask,
                                        face_mann_overrides=correct_face_mann_overrides)
@@ -2586,6 +2690,7 @@ def validate_rust_equivalence(
         rust_report, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
     except RustPreprocessRefusedError as exc:
         report.verdict, report.refusal = "refused", exc.refusal
+        report.refused_components = list(exc.components)
         lap("rust")
         report.write(work)
         return report
@@ -2736,7 +2841,8 @@ def validate_rust_equivalence(
         # unless units is given, the root Units System.
         run_engine(engine, rust_hdf, out_bundle=corrected_bundle, timeout=timeout,
                    options=_engine_options(sort, "root" if units is None else units, threads,
-                                           corrections=STAGE2_CORRECTIONS))
+                                           corrections=STAGE2_CORRECTIONS,
+                                           allow_unqualified_components=allow))
         _, arrays = load_bundle(corrected_bundle)
         for area in sorted({a for a, _ in arrays}):
             cor = {d: v for (a, d), v in arrays.items() if a == area}
@@ -2763,7 +2869,7 @@ def validate_rust_equivalence(
         c_report, _ = run_engine(
             engine, rust_hdf, out_bundle=correction_bundle, timeout=timeout,
             options=_engine_options(sort, units, threads, require_supported_version=strict,
-                                    corrections=requested))
+                                    corrections=requested, allow_unqualified_components=allow))
         c_manifest, c_arrays = load_bundle(correction_bundle)
         report.corrections_requested = list(requested)
         report.corrections = engine_corrections(c_report, c_manifest)

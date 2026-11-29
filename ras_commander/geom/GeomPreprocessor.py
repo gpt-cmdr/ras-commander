@@ -39,7 +39,7 @@ import tempfile
 import time
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 from .._ras_text import _write_ras_text
 from ..ComputeResults import GeometryPreprocessResult
@@ -1851,7 +1851,20 @@ class GeomPreprocessor:
         attribute native recomputation changes; it cannot be reproduced
         exactly, so it keeps the source's value and an
         :class:`ExperimentalWarning` says so. No other attribute is written
-        or created. 1D and mixed-model preprocessing are out of scope.
+        or created.
+
+        Geometry scope: the engine computes 2D flow-area tables only, and
+        refuses (before writing anything) a geometry that also holds 1D river
+        reaches or cross sections, 1D bridges, culverts or multiple-opening
+        structures, inline or lateral structures, storage areas or their
+        connections, pipe networks, conduits or nodes, or pump stations. It
+        counts the authored records of each component in the geometry HDF
+        (falling back to the plain-text ``.g##`` when the HDF lacks a table),
+        so an empty placeholder group is not a component. 2D/2D connections
+        (both sides 2D flow areas) are in scope. The refusal raises
+        :class:`RustPreprocessRefusedError` with ``components`` (each id and
+        count); preprocess such a geometry with native HEC-RAS, for example
+        :meth:`run_geometry_preprocessor`. There is no automatic fallback.
 
         HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 and 7.0.2
         preprocessing. Geometry labeled ``"HEC-RAS 7.0.1 June 2026"`` or
@@ -1974,9 +1987,15 @@ class GeomPreprocessor:
 
         Raises:
             RustPreprocessNotFoundError: The engine executable was not found.
-            RustPreprocessRefusedError: The engine refused the input (for
-                example an unsupported terrain-modification form); the message
-                names what was refused. There is no fallback.
+            RustPreprocessRefusedError: The engine refused the input: a
+                geometry with 1D, storage-area or pipe-network components
+                (``exc.components`` lists each component's ``id`` and
+                ``count``; ``exc.reason`` is
+                ``"unqualified-geometry-components"``), a geometry without 2D
+                flow areas (``exc.reason == "no-2d-flow-areas"``), or an
+                unsupported terrain-modification form. The message names what
+                was refused. There is no automatic fallback: run native
+                preprocessing (:meth:`run_geometry_preprocessor`) instead.
             RustPreprocessError: Unsupported geometry ``File Version`` with
                 ``require_supported_version=True``, engine failure, or output
                 that failed validation.
@@ -2032,6 +2051,7 @@ class GeomPreprocessor:
         correct_rotated_ellipse_crossings: bool = False,
         correct_composite_mask: bool = False,
         correct_face_mann_overrides: bool = False,
+        allow_unqualified_components: Sequence[str] = (),
     ) -> "RustEquivalenceReport":
         """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
 
@@ -2171,10 +2191,22 @@ class GeomPreprocessor:
             correct_face_mann_overrides: Also run the engine with
                 ``--correct-face-mann-overrides`` (D-5) and report its effect
                 (informational).
+            allow_unqualified_components: Qualification only. Engine
+                component ids (for example ``("cross-sections",
+                "river-reaches", "lateral-structures")``, or ``"all"``) that the
+                engine processes the 2D tables of instead of refusing the
+                geometry (``--allow-unqualified-component``). The comparison
+                covers the 2D flow-area tables only; the components
+                themselves are never preprocessed by the engine.
+                :meth:`compute_rust_experimental` has no such option. Default:
+                none, so a geometry with 1D, storage-area or pipe-network
+                components gives ``verdict="refused"`` with
+                ``refused_components``.
 
         Returns:
             RustEquivalenceReport: ``verdict`` (``"equivalent"``,
-                ``"not equivalent"`` or ``"refused"``), per-dataset comparisons
+                ``"not equivalent"`` or ``"refused"``, with
+                ``refused_components`` for the geometry scope check), per-dataset comparisons
                 (``to_dataframe()``), labels, provenance, and the paths of the
                 JSON and markdown reports written to ``work_dir``.
 
@@ -2198,4 +2230,5 @@ class GeomPreprocessor:
             correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
             correct_composite_mask=correct_composite_mask,
             correct_face_mann_overrides=correct_face_mann_overrides,
+            allow_unqualified_components=allow_unqualified_components,
         )
