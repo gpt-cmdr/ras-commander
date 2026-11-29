@@ -37,6 +37,7 @@ The default stays the export.
 from __future__ import annotations
 
 import json
+from math import isfinite, ulp
 import os
 import shutil
 import tempfile
@@ -62,6 +63,7 @@ BASIS_EXPORT = "export"
 BASIS_STORED_MAP = "stored_map"
 BASES = (BASIS_EXPORT, BASIS_STORED_MAP)
 STORED_MAP_RULE_ID = "rasmapper-stored-map-terrain/1"
+_EXPORT_BASE_OVERVIEW = {"field": "base_overview", "scope": "single-source"}
 
 
 def _record(engine: Path):
@@ -90,6 +92,11 @@ def engine_supports(engine: Path, modifications: bool = False) -> bool:
         return (METHOD_ID_V2 in ids and isinstance(record.get("modifications"), dict)
                 and (schemas is None or SCHEMA_V2 in schemas))
     return bool(ids & {METHOD_ID, METHOD_ID_V2})
+
+
+def can_stage_shape_z(record: dict) -> bool:
+    """Whether the engine record advertises the single-ring XYZ polygon form."""
+    return bool(record.get("modifications", {}).get("supported", {}).get("polygon", {}).get("shape_z"))
 
 
 def engine_supports_basis(engine: Path, basis: str) -> bool:
@@ -170,7 +177,7 @@ def _write_mask(dataset, path: Path) -> list:
     return shape
 
 
-def _source_identities(engine: Path, sources: list, crs, identity: dict) -> None:
+def _source_identities(engine: Path, sources: list, crs, identity: dict, timeout=None) -> None:
     """Pin each lower-priority source's own WKT hash when its CRS equals the first's.
 
     RAS terrain sources often store the same CRS with different WKT text; the
@@ -199,10 +206,10 @@ def _source_identities(engine: Path, sources: list, crs, identity: dict) -> None
             continue
         if other is None or other != first:
             raise FimUnsupportedError(f"terrain source {path.name} is not in the first source's CRS")
-        info = _engine._json_stdout(
-            _engine.run_engine([str(engine), "terrain-info", str(path)], "terrain-info"),
-            "ras2fim-batch terrain-info",
-        )
+        command = [str(engine), "terrain-info", str(path)]
+        probe = (_engine.run_engine(command, "terrain-info") if timeout is None else
+                 _engine.run_engine(command, "terrain-info", timeout))
+        info = _engine._json_stdout(probe, "ras2fim-batch terrain-info")
         fnv = info.get("crs_wkt_fnv1a64")
         if kind == "geokeys":
             if info.get("geokeys") != identity["crs_geokeys"]:
@@ -353,6 +360,136 @@ def stage(info: dict, root: Path) -> dict:
     return {"sources": sources, "stitch_tin": stitch_tin}
 
 
+def _verify_crop(path: Path, extent: list[float]) -> None:
+    """Require the written TIFF to cover the requested bounds within one cell."""
+    import rasterio
+
+    with rasterio.open(path) as raster:
+        transform = raster.transform
+        cell = transform.a
+        if not isfinite(cell) or cell <= 0 or (transform.b, transform.d, transform.e) != (0, 0, -cell):
+            raise FimEngineError("effective-terrain returned an invalid crop grid")
+        bounds = raster.bounds
+    for i, (requested, actual) in enumerate(zip(extent, bounds)):
+        slack = max(8 * ulp(requested), 8 * ulp(actual), cell * 1e-8)
+        expansion = requested - actual if i < 2 else actual - requested
+        if not isfinite(actual) or not -slack <= expansion < cell:
+            raise FimEngineError("effective-terrain output does not match the requested extent")
+
+
+def _publish(produced: Path, output: Path, receipt: dict, work: Path) -> None:
+    """Serialize publication and retire the old receipt before changing the raster."""
+    sidecar = output.with_suffix(output.suffix + ".json")
+    staged = work / "receipt.json"
+    staged.write_text(json.dumps(receipt, indent=2, default=str), encoding="utf-8")
+    old_tif, old_receipt = work / "previous.tif", work / "previous.json"
+    # Keep the lock inode. Removing it would allow two processes to lock
+    # different files after one had opened the original inode.
+    with output.with_name(f".{output.name}.lock").open("a+b") as lock:
+        try:
+            lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise FimEngineError(f"effective-terrain output is locked: {output}") from exc
+        had_receipt = sidecar.exists()
+        if had_receipt:
+            os.replace(sidecar, old_receipt)
+        published = False
+        try:
+            if output.exists():
+                os.replace(output, old_tif)
+            os.replace(produced, output)
+            published = True
+            os.replace(staged, sidecar)
+        except OSError:
+            try:
+                if old_tif.exists():
+                    os.replace(old_tif, output)
+                elif published:
+                    output.unlink()
+                if had_receipt:
+                    os.replace(old_receipt, sidecar)
+            except OSError as exc:
+                raise FimEngineError(f"effective-terrain publication needs recovery in {work}") from exc
+            raise
+
+
+def _stage_base_overview(info: dict, source: dict, work: Path, factor: int) -> tuple[dict, int]:
+    """Materialize registered overview pixels and their corresponding native render mask."""
+    import h5py
+    import rasterio
+
+    path = source["path"]
+    with rasterio.open(path) as original:
+        transform = original.transform
+        width, height = original.width, original.height
+        bounds = original.bounds
+        cell = transform.a
+        if (original.driver != "GTiff" or original.dtypes != ("float32",)
+                or original.nodata != NODATA or not original.crs or not original.crs.is_projected
+                or abs(original.crs.linear_units_factor[1] - 1200 / 3937) > 1e-12
+                or not all(map(isfinite, transform)) or not isfinite(cell) or cell <= 0
+                or not isfinite(cell * factor) or transform.b != 0 or transform.d != 0
+                or transform.e != -cell or width % factor or height % factor
+                or width // factor < 2 or height // factor < 2 or len(original.files) != 1):
+            raise FimUnsupportedError(
+                "downsample_factor requires a self-contained north-up square Float32 terrain in "
+                "US survey feet on an exact export grid divisible by the requested factor"
+            )
+        registered_cell = max((bounds.right - bounds.left) / width, (bounds.top - bounds.bottom) / height)
+        if not isfinite(registered_cell * factor) or registered_cell <= 0:
+            raise FimUnsupportedError(
+                "experimental downsampling requires a finite, positive extent-derived cell size"
+            )
+        overviews = original.overviews(1)
+        crs = original.crs
+    with h5py.File(info["terrain_hdf"], "r") as hdf:
+        registered = hdf[f"Terrain/{info['source_groups'][0]}"]
+        levels = {key for key in registered if key.isdecimal()}
+        if (not overviews or overviews != [2**i for i in range(1, len(overviews) + 1)]
+                or levels != {str(i) for i in range(len(overviews) + 1)}):
+            raise FimUnsupportedError("terrain has no matching registered internal power-of-two overviews")
+        level = max(i for i, scale in enumerate(overviews, 1) if scale <= factor)
+        mask = registered.get(f"{level}/Mask")
+        scale = overviews[level - 1]
+        expected_width, expected_height = width // scale, height // scale
+        tiles = ((expected_width + 255) // 256) * ((expected_height + 255) // 256)
+        if not isinstance(mask, h5py.Dataset) or mask.shape != (tiles, _TILE_PIXELS):
+            raise FimUnsupportedError(f"terrain has no matching level-{level} render mask")
+        mask_name = "base-overview.u1"
+        mask_shape = _write_mask(mask, work / mask_name)
+
+    tif = work / "base-overview.tif"
+    expected_transform = rasterio.Affine(cell * scale, 0, transform.c, 0, -cell * scale, transform.f)
+    with rasterio.open(path, overview_level=level - 1) as overview:
+        if ((overview.width, overview.height) != (expected_width, expected_height)
+                or overview.transform != expected_transform
+                or overview.dtypes != ("float32",) or overview.crs != crs
+                or overview.nodata != NODATA or len(overview.files) != 1):
+            raise FimUnsupportedError(f"registered level-{level} overview does not preserve the source grid")
+        with rasterio.open(
+            tif, "w", driver="GTiff", width=expected_width, height=expected_height,
+            count=1, dtype="float32", crs=crs, transform=overview.transform, nodata=NODATA,
+            tiled=True, blockxsize=256, blockysize=256, compress="deflate", BIGTIFF="IF_SAFER",
+        ) as dst:
+            for _, window in dst.block_windows(1):
+                dst.write(overview.read(1, window=window), 1, window=window)
+    source["base_overview"] = {
+        "path": str(tif), "mask": {"path": mask_name, "dtype": "|u1", "shape": mask_shape},
+    }
+    return {
+        "origin_x": transform.c, "origin_y": transform.f, "cell_size": registered_cell * factor,
+        "width": width // factor, "height": height // factor,
+    }, level
+
+
 def build(
     terrain_hdf,
     output_path,
@@ -366,12 +503,38 @@ def build(
     hecras_version: Optional[str] = None,
     ras_object=None,
     basis: str = BASIS_EXPORT,
+    should_sample_terrain_boundaries: bool = False,
+    extent=None,
+    downsample_factor: int = 1,
 ) -> dict:
     """Write the effective terrain GeoTIFF; return the receipt (also written as JSON)."""
     import rasterio
 
     if basis not in BASES:
         raise ValueError(f"basis must be one of {BASES}, not {basis!r}")
+    if type(downsample_factor) is not int or downsample_factor not in (1, 2, 4, 8):
+        raise ValueError("downsample_factor must be one of 1, 2, 4, or 8")
+    if downsample_factor != 1 and (basis != BASIS_EXPORT or extent is not None):
+        raise ValueError("downsample_factor requires a full export with no extent")
+    if not isinstance(should_sample_terrain_boundaries, bool):
+        raise ValueError("sample_terrain_boundaries must be a Boolean")
+    if should_sample_terrain_boundaries and basis != BASIS_EXPORT:
+        raise ValueError("sample_terrain_boundaries requires basis='export'")
+    if extent is not None:
+        if basis != BASIS_EXPORT:
+            raise ValueError("extent requires basis='export'")
+        if isinstance(extent, (str, bytes)):
+            raise ValueError("extent must contain xmin, ymin, xmax, ymax")
+        try:
+            coordinates = tuple(extent)
+            if any(isinstance(value, (str, bytes, bool)) for value in coordinates):
+                raise ValueError("extent coordinates must be numeric")
+            xmin, ymin, xmax, ymax = map(float, coordinates)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("extent must contain xmin, ymin, xmax, ymax") from exc
+        extent = [xmin, ymin, xmax, ymax]
+        if not all(map(isfinite, extent)) or xmin >= xmax or ymin >= ymax:
+            raise ValueError("extent must be finite and nonempty")
 
     output_path = Path(output_path)
     if output_path.suffix.lower() not in (".tif", ".tiff"):
@@ -386,12 +549,30 @@ def build(
             f"engine lacks {METHOD_ID}; install ras-commander-fast-map with effective-terrain support "
             "or export the terrain through RAS Mapper"
         )
+    if should_sample_terrain_boundaries:
+        capability = (_record(engine) or {}).get("terrain_sampled_boundaries")
+        if (not isinstance(capability, dict)
+                or capability.get("request_field") != "sample_terrain_boundaries"
+                or capability.get("schema") != SCHEMA_V2
+                or capability.get("basis") != BASIS_EXPORT
+                or not engine_supports(engine, modifications=True)):
+            raise FimUnsupportedError(
+                "the engine does not advertise terrain-sampled polygon boundaries for export"
+            )
     if basis == BASIS_STORED_MAP and not engine_supports_basis(engine, basis):
         raise FimUnsupportedError(
             f"engine does not advertise the effective-terrain basis {basis!r} "
             f"({STORED_MAP_RULE_ID}); install a newer ras-commander-fast-map or use basis='export'"
         )
+    v2 = engine_supports(engine, modifications=True)
+    if downsample_factor != 1:
+        capability = (_record(engine) or {}).get("export_base_overview")
+        if (not v2 or not isinstance(capability, dict)
+                or any(capability.get(key) != value for key, value in _EXPORT_BASE_OVERVIEW.items())):
+            raise FimUnsupportedError("the engine does not advertise single-source export overviews")
     info = _terrain_scope.top_priority_source(terrain_hdf, rasmap_path)
+    if downsample_factor != 1 and len(info["sources"]) != 1:
+        raise FimUnsupportedError("downsample_factor requires exactly one registered terrain source")
     if (basis == BASIS_STORED_MAP and len(info["sources"]) != 1
             and not engine_composes_stored_map_sources(engine)):
         raise FimUnsupportedError(
@@ -436,8 +617,9 @@ def build(
             length_units=_terrain_mods.project_length_units(
                 info["terrain_hdf"], rasmap_path, ras_object),
             hecras_version=version,
+            should_sample_terrain_boundaries=should_sample_terrain_boundaries,
+            can_use_shape_z=can_stage_shape_z(record),
         )
-    v2 = engine_supports(engine, modifications=True)
     with rasterio.open(info["tif"]) as src:
         crs = src.crs
     # Asked of the engine only for a CRS that has no EPSG code (or no CRS at all).
@@ -455,6 +637,7 @@ def build(
     started = time.perf_counter()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".effective-terrain-", dir=output_path.parent))
+    is_published = False
     try:
         # Identities taken before staging, so an input edited during the build
         # is caught below and never recorded in its new state.
@@ -470,12 +653,13 @@ def build(
                           "source_identity": "untagged", "crs": declared.to_wkt()}
         else:
             identity = _engine.terrain_identity(engine, Path(info["tif"]), crs, terrain_crs_fnv1a64,
+                                                timeout=timeout,
                                                 **({"crs_any": True} if any_crs else {}))
             crs_record = ({"kind": "epsg", "code": int(identity["epsg"])} if identity["epsg"] is not None
                           else {"kind": "geokeys", "basis": "source_tiff_geokeys",
                                 "source_identity": "geokeys"})
         if v2 or declared is not None:
-            _source_identities(engine, staged["sources"], crs or declared, identity)
+            _source_identities(engine, staged["sources"], crs or declared, identity, timeout)
         request = {
             "schema": SCHEMA_V2 if v2 else SCHEMA,
             "sources": staged["sources"],
@@ -488,11 +672,19 @@ def build(
         }
         if v2:
             request["modification_layers"] = layers
+            if should_sample_terrain_boundaries:
+                request["sample_terrain_boundaries"] = True
             if layers and version != "7.0.1":
                 request["hecras_version"] = version
         if basis != BASIS_EXPORT:
             # Only sent when asked for, so export requests stay as before.
             request["basis"] = basis
+        if extent is not None:
+            request["extent"] = extent
+        if downsample_factor != 1:
+            source = staged["sources"][0]
+            request["grid"], base_level = _stage_base_overview(info, source, work, downsample_factor)
+            _source_identities(engine, [source, source["base_overview"]], crs, identity, timeout)
         request_path = work / "request.json"
         request_path.write_text(json.dumps(request, indent=1), encoding="utf-8")
         out_dir = work / "out"
@@ -522,7 +714,10 @@ def build(
             raise FimEngineError(
                 f"effective-terrain reported basis {reported_basis!r} for a {basis!r} request"
             )
-        os.replace(produced, output_path)
+        if downsample_factor != 1 and report.get("grid") != request["grid"]:
+            raise FimEngineError("effective-terrain reported an unexpected downsampled grid")
+        if extent is not None:
+            _verify_crop(produced, extent)
         receipt = {
             "schema": RECEIPT_SCHEMA,
             "method_id": method_id,
@@ -550,10 +745,14 @@ def build(
             "inputs": inputs,
             "engine_report": report,
         }
+        if downsample_factor != 1:
+            receipt.update(downsample_factor=downsample_factor, base_overview_level=base_level)
+        if extent is not None:
+            receipt["extent"] = extent
         receipt["engine_report"]["output"] = str(output_path)
-        output_path.with_suffix(output_path.suffix + ".json").write_text(
-            json.dumps(receipt, indent=2, default=str), encoding="utf-8"
-        )
+        _publish(produced, output_path, receipt, work)
+        is_published = True
         return receipt
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if is_published or not any((work / name).exists() for name in ("previous.tif", "previous.json")):
+            shutil.rmtree(work, ignore_errors=True)
