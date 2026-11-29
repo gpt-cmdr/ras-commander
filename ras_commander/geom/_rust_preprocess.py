@@ -4,7 +4,10 @@ The Rust engine (``ras-preprocess``, from the private
 ``gpt-cmdr/ras-commander-fast-preprocess`` repository) computes the 2D flow-area
 property tables that native HEC-RAS 7.0.1 preprocessing writes into a geometry
 HDF: face profiles, face-point elevations, Manning's n and classification
-families, face area-elevation tables and cell volume-elevation tables.
+families, face area-elevation tables and cell volume-elevation tables. The
+engine also reproduces HEC-RAS 7.0.2, which writes the same tables except where
+it fixed the 7.0.1 ground-line ``System Name`` defect (V-1); the engine always
+follows 7.0.2 there and reports a notice.
 
 This module is **experimental**. It is not a replacement for native
 preprocessing. Before any production use, prove equivalence on your own model
@@ -45,6 +48,9 @@ logger = get_logger(__name__)
 __all__ = [
     "ENGINE_ENV_VAR",
     "SUPPORTED_FILE_VERSIONS",
+    "CHECKED_HECRAS_VERSIONS",
+    "V1_NOTICE_ID",
+    "CORRECTIONS_ATTR",
     "ExperimentalWarning",
     "RustPreprocessError",
     "RustPreprocessNotFoundError",
@@ -57,10 +63,50 @@ __all__ = [
 
 ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_EXE"
 ENGINE_NAMES = ("ras-preprocess",)
-# The engine reproduces HEC-RAS 7.0.1 only. The write-back refuses any other
-# geometry HDF schema rather than guessing, unless the caller passes
-# ``allow_file_version_mismatch=True`` (see :func:`check_file_version`).
-SUPPORTED_FILE_VERSIONS = ("HEC-RAS 7.0.1 June 2026",)
+# The engine reproduces HEC-RAS 7.0.1 and 7.0.2 preprocessing (engine commit
+# f0a8b24 and later). Where 7.0.2 fixed a 7.0.1 defect (V-1), the engine
+# follows 7.0.2 and says so in a notice. A geometry HDF with another label is
+# processed with a warning; ``require_supported_version=True`` refuses it
+# instead (see :func:`check_file_version`).
+SUPPORTED_FILE_VERSIONS = ("HEC-RAS 7.0.1 June 2026", "HEC-RAS 7.0.2 October 2026")
+# HEC-RAS releases the engine has been checked against, newest first. The
+# equivalence harness uses the newest one installed as its native oracle.
+CHECKED_HECRAS_VERSIONS = ("7.0.2", "7.0.1")
+
+# Engine notice of defect V-1 (HEC-RAS 7.0.1 ground-line System Name systems).
+V1_NOTICE_ID = "hecras-7.0.1-groundline-system-name"
+V1_URL = "https://www.hec.usace.army.mil/confluence/rasdocs/rasrn/7.0.2/resolved-issues"
+V1_REASON = "HEC-RAS 7.0.1 defect V-1, fixed in 7.0.2"
+# The datasets V-1 can change (engine docs/native-defects.md V-1, workstream U
+# section 3): the Stage 1 face profiles and what is derived from them. Manning's
+# n, cell surface areas and classification families are not among them.
+V1_FACE_DATASETS = (
+    "Faces Profile Info", "Faces Profile Values",
+    "Faces Area Elevation Info", "Faces Area Elevation Values",
+    "Faces Minimum Elevation", "Faces Low Elevation Centroid",
+)
+V1_FACEPOINT_DATASETS = ("FacePoints Elevation",)
+V1_CELL_DATASETS = ("Cells Volume Elevation Info", "Cells Volume Elevation Values", "Cells Minimum Elevation")
+# The engine joins named ground lines into a system when one ends within this
+# distance (coordinate units) of the next one's start (engine ``fm.rs``).
+V1_SYSTEM_SEARCH_RADIUS = 60.0
+# A ground line's footprint is its centreline offset by Max Reach. The gate
+# allows 50 % more for the engine's mitred offset at bends.
+V1_GATE_FACTOR = 1.5
+
+# Opt-in engine corrections of native defects HEC-RAS has not fixed (engine
+# commit 45a5804 and later). Maps a correction name to its engine flag. The
+# engine lists the corrections that changed something in the report's and
+# manifest's ``corrections`` (always present, ``[]`` otherwise). The
+# equivalence harness always compares the uncorrected engine output with
+# native; a requested correction is run and reported separately.
+W1_CORRECTION = "rotated-ellipse-crossings"
+W1_CORRECTION_ID = "hecras-rotated-ellipse-face-crossings"
+ENGINE_CORRECTIONS: Dict[str, str] = {W1_CORRECTION: "--correct-rotated-ellipse-crossings"}
+# Root attribute marking a geometry HDF whose tables include an opt-in
+# correction (the ``;``-separated correction ids), as the engine's own
+# write-back marks it. Absent on native-equivalent output.
+CORRECTIONS_ATTR = "ras-commander Corrections"
 DEFAULT_ENGINE_TIMEOUT = 3600.0
 _STDERR_TAIL = 4000
 AREAS = "Geometry/2D Flow Areas"
@@ -142,6 +188,13 @@ _REFUSAL_MARKERS = (
 )
 
 KNOWN_NATIVE_BEHAVIOURS = {
+    "V-1": (
+        "HEC-RAS 7.0.1 obstructs Stage 1 face profiles with a ground-line layer's features "
+        "only up to the first System Name system of two or more members; HEC-RAS 7.0.2 fixed "
+        "this ('Line Terrain Modifications Not Applying Profile In Multiple Systems') and the "
+        "engine always follows 7.0.2. Against a native 7.0.1 oracle the faces at the skipped "
+        f"features differ, and so do the face points and cells next to them. {V1_URL}"
+    ),
     "D-4": (
         "Composite LC: native never clears the per-worker cell mask, so composite "
         "Manning's n and classification parameters mix in pixels of earlier cells. "
@@ -167,6 +220,12 @@ KNOWN_NATIVE_BEHAVIOURS = {
     ),
     "N-3": (
         "Stitch-edge order depends on a process-assigned CLR type id; observed stable."
+    ),
+    "W-1": (
+        "Rotated non-circular ellipse modifications: native takes the face crossing in the "
+        "ellipse's rotated frame and applies it to the unrotated face (unfixed in HEC-RAS 7.0.1 "
+        "and 7.0.2). The engine copies it by default; --correct-rotated-ellipse-crossings uses "
+        "the true crossings."
     ),
 }
 
@@ -271,7 +330,8 @@ def _is_refusal(message: str) -> bool:
 
 
 def _engine_options(
-    native_compatible: bool, sort: str, units: Optional[str], threads: Optional[int]
+    native_compatible: bool, sort: str, units: Optional[str], threads: Optional[int],
+    *, require_supported_version: bool = False, corrections: Sequence[str] = (),
 ) -> Dict[str, Any]:
     if sort not in ("introsort", "legacy"):
         raise ValueError("sort must be 'introsort' or 'legacy'")
@@ -279,11 +339,16 @@ def _engine_options(
         raise ValueError("units must be None, 'us', 'si' or 'root'")
     if threads is not None and (not isinstance(threads, int) or threads < 1):
         raise ValueError("threads must be a positive integer or None")
+    unknown = [c for c in corrections if c not in ENGINE_CORRECTIONS]
+    if unknown:
+        raise ValueError(f"unknown engine corrections {unknown}; available: {sorted(ENGINE_CORRECTIONS) or 'none yet'}")
     return {
         "mode": "native" if native_compatible else "corrected",
         "sort": sort,
         "units": units,
         "threads": threads,
+        "require_supported_version": bool(require_supported_version),
+        "corrections": list(corrections),
     }
 
 
@@ -315,6 +380,11 @@ def run_engine(
             cmd += ["--units", options["units"]]
         if options.get("threads"):
             cmd += ["--threads", str(options["threads"])]
+        if options.get("require_supported_version"):
+            cmd.append("--require-supported-version")
+        # Opt-in corrections of unfixed native defects (none exist yet). The
+        # equivalence harness never sets any: it compares uncorrected output.
+        cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()]
         logger.info("Running experimental Rust preprocessor on %s", geom_hdf.name)
         logger.debug("Rust preprocessor command: %s", cmd)
         try:
@@ -501,50 +571,165 @@ def _label_hecras_version(file_version: Optional[str]) -> Optional[str]:
     return None
 
 
+def resolve_version_policy(
+    require_supported_version: bool = False,
+    allow_file_version_mismatch: Optional[bool] = None,
+    *,
+    stacklevel: int = 3,
+) -> bool:
+    """Return whether an unsupported ``File Version`` must be refused.
+
+    ``require_supported_version`` is the current keyword. The older
+    ``allow_file_version_mismatch`` is still accepted, with a
+    :class:`DeprecationWarning`: ``False`` keeps its strict behaviour (refuse)
+    and ``True`` its permissive one (warn and proceed, now the default).
+    Contradictory values raise :class:`ValueError`.
+    """
+    if allow_file_version_mismatch is None:
+        return bool(require_supported_version)
+    warnings.warn(
+        "allow_file_version_mismatch is deprecated; an unsupported File Version now warns by "
+        "default. Pass require_supported_version=True to refuse it instead.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
+    strict = not bool(allow_file_version_mismatch)
+    if require_supported_version and not strict:
+        raise ValueError("require_supported_version=True contradicts allow_file_version_mismatch=True")
+    return strict or bool(require_supported_version)
+
+
 def check_file_version(
     name: str,
     file_version: Optional[str],
     *,
-    allow_file_version_mismatch: bool = False,
+    require_supported_version: bool = False,
     hint: str = "",
     emit: bool = True,
 ) -> Optional[str]:
     """Check a geometry HDF ``File Version`` against :data:`SUPPORTED_FILE_VERSIONS`.
 
     The label records the HEC-RAS version that created the geometry HDF. A
-    later native recompute reportedly does not update it, so it is not proof
-    of which preprocessor last ran. A missing label counts as a mismatch.
+    later native recompute does not update it, so it is not proof of which
+    preprocessor last ran. A missing label counts as unsupported.
 
-    Returns ``None`` for a supported label. For any other label, raises
-    :class:`RustPreprocessError` by default; with
-    ``allow_file_version_mismatch=True`` it returns the warning text instead,
-    after logging it at WARNING and emitting :class:`ExperimentalWarning`
-    (unless ``emit=False``).
+    Returns ``None`` for a supported label (HEC-RAS 7.0.1 or 7.0.2). For any
+    other label it returns the warning text, after logging it at WARNING and
+    emitting :class:`ExperimentalWarning` (unless ``emit=False``). With
+    ``require_supported_version=True`` it raises :class:`RustPreprocessError`
+    instead.
     """
     if file_version in SUPPORTED_FILE_VERSIONS:
         return None
     shown = repr(file_version) if file_version else "missing"
-    supported = ", ".join(SUPPORTED_FILE_VERSIONS)
-    if not allow_file_version_mismatch:
+    supported = " or ".join(repr(v) for v in SUPPORTED_FILE_VERSIONS)
+    if require_supported_version:
         raise RustPreprocessError(
-            f"{name}: File Version {shown} is not supported; the engine reproduces {supported} "
-            f"only. {hint + ' ' if hint else ''}To proceed anyway, pass "
-            "allow_file_version_mismatch=True; results may then differ from that HEC-RAS "
-            "version's native preprocessing."
+            f"{name}: File Version {shown} is not supported; the engine reproduces HEC-RAS "
+            f"7.0.1 and 7.0.2 geometry ({supported}). {hint + ' ' if hint else ''}"
+            "require_supported_version=True refuses other labels; without it the engine "
+            "proceeds with a warning, and results may differ from that HEC-RAS version's "
+            "native preprocessing."
         )
     msg = (
-        f"{name}: File Version {shown} is not {supported}; proceeding because "
-        "allow_file_version_mismatch=True. The Rust engine reproduces HEC-RAS 7.0.1 "
-        "preprocessing only, so its results may differ from this HEC-RAS version's native "
-        "preprocessing. The File Version label records the version that created the "
-        "geometry HDF, not the preprocessor that last ran. Establish equivalence with "
-        "GeomPreprocessor.validate_rust_equivalence() against this version's native "
-        "preprocessing before relying on the results."
+        f"{name}: File Version {shown} is not {supported}; proceeding with a warning. The "
+        "Rust engine reproduces HEC-RAS 7.0.1 and 7.0.2 preprocessing, so its results may "
+        "differ from this HEC-RAS version's native preprocessing. The File Version label "
+        "records the version that created the geometry HDF, not the preprocessor that last "
+        "ran. Establish equivalence with GeomPreprocessor.validate_rust_equivalence() "
+        "against this version's native preprocessing before relying on the results."
     )
     if emit:
         logger.warning(msg)
         warnings.warn(msg, ExperimentalWarning, stacklevel=3)
     return msg
+
+
+def default_hecras_version(installed: Optional[Mapping[str, Any]] = None) -> str:
+    """Newest HEC-RAS in :data:`CHECKED_HECRAS_VERSIONS` that is installed.
+
+    That is 7.0.2 when present, otherwise 7.0.1. ``installed`` defaults to
+    :meth:`RasUtils.discover_ras_versions`. Raises :class:`RustPreprocessError`
+    when neither is installed.
+    """
+    if installed is None:
+        from ..RasUtils import RasUtils
+
+        installed = RasUtils.discover_ras_versions()
+    for version in CHECKED_HECRAS_VERSIONS:
+        if version in installed:
+            return version
+    raise RustPreprocessError(
+        "No checked HEC-RAS version is installed for the native side "
+        f"({', '.join(CHECKED_HECRAS_VERSIONS)}); found {sorted(installed) or 'none'}. "
+        "Pass hecras_version explicitly."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Engine notices and corrections
+# ---------------------------------------------------------------------------
+
+
+def engine_notices(report: Optional[Mapping[str, Any]], manifest: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+    """The engine's ``notices`` (report first, else the bundle manifest), normalized.
+
+    Each notice is ``{"id", "message", "url", "layers"}``. An engine build
+    older than the notices feature yields ``[]``.
+    """
+    raw = None
+    for src in (report, manifest):
+        if isinstance(src, Mapping) and isinstance(src.get("notices"), list):
+            raw = src["notices"]
+            break
+    out: List[Dict[str, Any]] = []
+    for n in raw or []:
+        if not isinstance(n, Mapping):
+            continue
+        out.append({
+            "id": str(n.get("id", "")),
+            "message": str(n.get("message", "")),
+            "url": n.get("url"),
+            "layers": [str(x) for x in (n.get("layers") or [])],
+        })
+    return out
+
+
+def log_notices(notices: Sequence[Mapping[str, Any]], where: str) -> None:
+    """Log each distinct notice once at WARNING."""
+    seen = set()
+    for n in notices:
+        key = (n.get("id"), tuple(n.get("layers") or ()))
+        if key in seen:
+            continue
+        seen.add(key)
+        layers = ", ".join(n.get("layers") or []) or "none listed"
+        logger.warning("Rust preprocessor notice for %s [%s]: %s Affected layers: %s.",
+                       where, n.get("id"), n.get("message"), layers)
+
+
+def engine_corrections(report: Optional[Mapping[str, Any]], manifest: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+    """The engine's ``corrections`` (report first, else the bundle manifest).
+
+    Each entry is ``{"id", "name", "layers"}`` for an opt-in correction of a
+    native defect that changed this geometry's result. ``[]`` without a
+    correction flag, when the requested correction changed nothing, or from an
+    engine build older than the corrections feature.
+    """
+    for src in (report, manifest):
+        raw = src.get("corrections") if isinstance(src, Mapping) else None
+        if isinstance(raw, list):
+            return [dict(c) for c in raw if isinstance(c, Mapping)]
+    return []
+
+
+def log_corrections(corrections: Sequence[Mapping[str, Any]], where: str) -> None:
+    """Log at WARNING that the output departs from native, once per correction."""
+    for c in corrections:
+        logger.warning(
+            "Rust preprocessor correction for %s [%s]: %s changed the tables of layers %s. "
+            "These tables intentionally depart from native HEC-RAS preprocessing.",
+            where, c.get("id"), c.get("name") or c.get("id"), ", ".join(c.get("layers") or []) or "none listed")
 
 
 def _restore(backup: Path, target: Path) -> None:
@@ -614,14 +799,17 @@ def write_bundle(
     restore_mtime: bool = True,
     restamp_currency: bool = True,
     stamp_time: Optional[datetime] = None,
-    allow_file_version_mismatch: bool = False,
+    require_supported_version: bool = False,
     warn_on_mismatch: bool = True,
+    allow_file_version_mismatch: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``geom_hdf`` in place, guarded, and return a receipt.
 
-    Preconditions: a supported ``File Version`` (or
-    ``allow_file_version_mismatch=True``, recorded in the receipt's
-    ``file_version`` and ``version_warning``), ``Complete Geometry=True``,
+    Preconditions: a supported ``File Version`` (HEC-RAS 7.0.1 or 7.0.2; any
+    other label is written with a warning recorded in the receipt's
+    ``file_version`` and ``version_warning``, or refused with
+    ``require_supported_version=True``; ``allow_file_version_mismatch`` is
+    the deprecated spelling), ``Complete Geometry=True``,
     every target dataset already present with the same dtype (no dataset is
     created; one is resized only where its ``maxshape`` allows), and the
     engine's area attributes equal to the file's. Products are validated
@@ -645,12 +833,14 @@ def write_bundle(
     by_area: Dict[str, Dict[str, np.ndarray]] = {}
     for (area, ds), a in arrays.items():
         by_area.setdefault(area, {})[ds] = a
+    strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch)
     fv, complete, _ = geometry_preconditions(geom_hdf)
     rec["file_version"] = fv
     rec["version_warning"] = check_file_version(
-        geom_hdf.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
-        emit=warn_on_mismatch,
+        geom_hdf.name, fv, require_supported_version=strict, emit=warn_on_mismatch,
     )
+    rec["notices"] = engine_notices(None, manifest)
+    rec["corrections"] = engine_corrections(None, manifest)
     if not complete:
         raise RustPreprocessError(f"{geom_hdf.name}: Complete Geometry is not True")
     with h5py.File(geom_hdf, "r") as f:
@@ -705,6 +895,14 @@ def write_bundle(
                 kept = {k: _jsonable(g.attrs[k]) for k in NOT_RESTAMPED_ATTRS if k in g.attrs}
                 if kept:
                     currency["not_restamped"][area] = kept
+            # Corrected tables are marked; native-equivalent tables clear a stale mark.
+            marker_before = _decode(f.attrs[CORRECTIONS_ATTR]) if CORRECTIONS_ATTR in f.attrs else None
+            ids = ";".join(str(c.get("id", "")) for c in rec["corrections"])
+            if ids:
+                f.attrs[CORRECTIONS_ATTR] = np.bytes_(ids)
+            elif marker_before is not None:
+                del f.attrs[CORRECTIONS_ATTR]
+            rec["corrections_attribute"] = {"before": marker_before, "after": ids or None}
         with h5py.File(geom_hdf, "r") as f:
             for area, t in by_area.items():
                 g = f[f"{AREAS}/{area}"]
@@ -725,7 +923,8 @@ def write_bundle(
                    if v[LAST_COMPUTED_ATTR]["status"] == "restamped"}
         attrs_changed = sorted(k for k in attrs_before.keys() | attrs_after.keys()
                                if attrs_before.get(k) != attrs_after.get(k))
-        unexpected = [k for k in attrs_changed if k not in stamped]
+        marker = f"/@{CORRECTIONS_ATTR}"
+        unexpected = [k for k in attrs_changed if k not in stamped and k != marker]
         if unexpected:
             raise RustPreprocessError(f"attributes other than the currency stamps changed: {unexpected[:5]}")
         currency["attributes_changed"] = attrs_changed
@@ -775,7 +974,10 @@ class RustDatasetComparison:
         category: ``product`` (a preprocessing output) or ``input`` (topology
             and other datasets neither side should change).
         status: ``bitwise``, ``within_tolerance``, ``matches_other_native_run``,
-            ``different``, ``missing_native`` or ``missing_rust``.
+            ``expected_difference`` (every differing ID is explained by a
+            known HEC-RAS defect the engine follows the fix of, such as V-1
+            against a native 7.0.1 oracle), ``different``, ``missing_native``
+            or ``missing_rust``.
         passed: Whether the dataset counts as equivalent.
         values: Number of values compared.
         n_different: Values that are not bitwise equal.
@@ -1080,6 +1282,359 @@ def _jsonable(v: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Expected differences: defect V-1 against a native HEC-RAS 7.0.1 oracle
+# ---------------------------------------------------------------------------
+#
+# Method (conservative). HEC-RAS 7.0.1 obstructs Stage 1 face profiles with a
+# ground-line layer's features, in ID order, only up to and including the
+# first System Name system of two or more members; 7.0.2 and the engine use
+# every feature. The engine's notice names the layers where this changes the
+# result. A difference is explained only when all of these hold:
+#
+# 1. The native side is HEC-RAS 7.0.1 and the engine's V-1 notice fired.
+# 2. The dataset is one V-1 can change (V1_*_DATASETS): face profiles and the
+#    face tables, minima, low centroids, face-point elevations, cell volume
+#    tables and cell minima derived from them.
+# 3. Root faces: faces whose Faces Profile differs (values or point count) and
+#    whose face line comes within V1_GATE_FACTOR x Max Reach of a feature (or
+#    system) that 7.0.1 skipped. The skipped features are recomputed here from
+#    the terrain HDF with the engine's rule; if that does not reproduce every
+#    noticed layer, nothing is explained.
+# 4. Face datasets may differ only on root faces, face points only at the ends
+#    of root faces, and cells only next to root faces.
+# 5. An ``Info`` table is explained only through its count column, and only
+#    when both sides are contiguously packed (start offsets then follow from
+#    the counts).
+#
+# Every other difference, including one outside the gate in an otherwise
+# explained dataset, stays a mismatch and fails the run.
+
+
+def _contiguous(info: np.ndarray) -> bool:
+    info = np.asarray(info).astype(np.int64)
+    return info.shape[0] < 2 or bool(np.array_equal(info[1:, 0], info[:-1, 0] + info[:-1, 1]))
+
+
+def _differing_owners(name: str, native: Mapping[str, np.ndarray], rust: Mapping[str, np.ndarray]) -> Optional[np.ndarray]:
+    """Per owner (face, cell or face point): whether ``name`` differs bitwise. ``None`` if not decidable."""
+    if name not in native or name not in rust:
+        return None
+    a, b = np.asarray(native[name]), np.asarray(rust[name])
+    if name.endswith(" Info"):
+        if a.shape != b.shape or a.ndim != 2 or a.shape[1] < 2 or not (_contiguous(a) and _contiguous(b)):
+            return None
+        return a[:, 1] != b[:, 1]
+    info = name[: -len("Values")] + "Info" if name.endswith(" Values") else None
+    if info and info in native and info in rust:
+        ia, ib = np.asarray(native[info]).astype(np.int64), np.asarray(rust[info]).astype(np.int64)
+        if ia.shape != ib.shape or ia.ndim != 2 or a.shape[1:] != b.shape[1:]:
+            return None
+        mask = ia[:, 1] != ib[:, 1]
+        same = np.flatnonzero(~mask)
+        lengths = ia[same, 1]
+        total = int(lengths.sum())
+        if total:
+            within = np.arange(total) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+            ra = np.repeat(ia[same, 0], lengths) + within
+            rb = np.repeat(ib[same, 0], lengths) + within
+            if ra.max() >= a.shape[0] or rb.max() >= b.shape[0]:
+                return None
+            neq, _, _ = _value_diffs(a[ra], b[rb])
+            neq = np.asarray(neq).reshape(total, -1).any(axis=1)
+            mask[np.repeat(same, lengths)[neq]] = True
+        return mask
+    if a.shape != b.shape or a.ndim == 0:
+        return None
+    neq, _, _ = _value_diffs(a, b)
+    return np.asarray(neq).reshape(a.shape[0], -1).any(axis=1)
+
+
+def _pt_seg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ab = b - a
+    l2 = (ab * ab).sum(-1)
+    safe = np.where(l2 > 0, l2, 1.0)
+    t = np.where(l2 > 0, ((p - a) * ab).sum(-1) / safe, 0.0)
+    t = np.clip(t, 0.0, 1.0)[..., None]
+    return np.sqrt((((a + t * ab) - p) ** 2).sum(-1))
+
+
+def polyline_distance(line_a: np.ndarray, line_b: np.ndarray) -> float:
+    """Smallest distance between two polylines (``(n, 2)`` arrays); 0 where they cross."""
+    a = np.asarray(line_a, float)[:, :2]
+    b = np.asarray(line_b, float)[:, :2]
+    if len(a) == 1:
+        a = np.vstack([a, a])
+    if len(b) == 1:
+        b = np.vstack([b, b])
+    a0, a1 = a[:-1, None, :], a[1:, None, :]
+    b0, b1 = b[None, :-1, :], b[None, 1:, :]
+    r, sv, qp = a1 - a0, b1 - b0, b0 - a0
+
+    def cross(u, v):
+        return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+
+    den = cross(r, sv)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = cross(qp, sv) / den
+        u = cross(qp, r) / den
+    hit = (den != 0) & (t >= 0) & (t <= 1) & (u >= 0) & (u <= 1)
+    if hit.any():
+        return 0.0
+    d = np.minimum.reduce([_pt_seg(a0, b0, b1), _pt_seg(a1, b0, b1), _pt_seg(b0, a0, a1), _pt_seg(b1, a0, a1)])
+    return float(d.min())
+
+
+def ground_line_systems(features: Sequence[Mapping[str, Any]]) -> Tuple[List[Optional[int]], List[List[int]]]:
+    """Join named ground lines into systems as the engine does (``fm::ground_line_systems``).
+
+    Each feature is ``{name, elevation_type, tolerance, points}``. A named
+    feature joins the one whose start lies within
+    :data:`V1_SYSTEM_SEARCH_RADIUS` of its end (and back from its start), with
+    the same name, elevation type and float32 ``Elev Pt Tolerance`` bits.
+    """
+    n = len(features)
+    of: List[Optional[int]] = [None] * n
+    systems: List[List[int]] = []
+
+    def first(k):
+        return np.asarray(features[k]["points"][0], float)[:2]
+
+    def last(k):
+        return np.asarray(features[k]["points"][-1], float)[:2]
+
+    def tol_bits(k):
+        return np.float32(features[k].get("tolerance", np.nan)).tobytes()
+
+    for i in range(n):
+        name = str(features[i].get("name") or "").strip()
+        if of[i] is not None or not name:
+            continue
+        sid = len(systems)
+        chain = [i]
+        of[i] = sid
+
+        def joins(k, i=i, name=name):
+            return (k != i and of[k] is None and str(features[k].get("name") or "").strip() == name
+                    and features[k].get("elevation_type") == features[i].get("elevation_type")
+                    and tol_bits(k) == tol_bits(i))
+
+        for forward in (False, True):
+            pt = last(i) if forward else first(i)
+            while True:
+                best = None
+                for k in range(n):
+                    if not joins(k):
+                        continue
+                    d = float(np.hypot(*(pt - (first(k) if forward else last(k)))))
+                    if d < V1_SYSTEM_SEARCH_RADIUS and (best is None or d < best[1]):
+                        best = (k, d)
+                if best is None:
+                    break
+                k = best[0]
+                of[k] = sid
+                if forward:
+                    chain.append(k)
+                    pt = last(k)
+                else:
+                    chain.insert(0, k)
+                    pt = first(k)
+        systems.append(chain)
+    return of, systems
+
+
+def v1_skipped_features(features: Sequence[Mapping[str, Any]]) -> List[Tuple[np.ndarray, float]]:
+    """Centrelines and Max Reach of the features (or systems) HEC-RAS 7.0.1 left out of face profiles.
+
+    Rule (engine ``GroundLineSystemFix``): the cutoff is the last member, in ID
+    order, of the multi-member system whose first member comes first. A lone
+    feature after it, or a system whose last member is after it, was skipped.
+    Units that draw nothing (no finite positive Max Reach) are omitted.
+    """
+    of, systems = ground_line_systems(features)
+    multi = [m for m in systems if len(m) > 1]
+    if not multi:
+        return []
+    cutoff = max(min(multi, key=min))
+    out = []
+    for fi in range(len(features)):
+        if of[fi] is None:
+            members = [fi]
+        elif max(systems[of[fi]]) == fi:
+            members = systems[of[fi]]
+        else:
+            continue
+        if fi <= cutoff:
+            continue
+        reaches = [float(features[k].get("max_reach", np.nan)) for k in members]
+        reach = max((r for r in reaches if math.isfinite(r)), default=float("nan"))
+        if not (math.isfinite(reach) and reach > 0):
+            continue
+        pts = np.vstack([np.asarray(features[k]["points"], float)[:, :2] for k in members])
+        out.append((pts, reach))
+    return out
+
+
+def read_ground_line_features(terrain_hdf: Path, layer: str) -> Optional[List[Dict[str, Any]]]:
+    """Ground-line features of one terrain modification layer, in ID order, or ``None``."""
+    import h5py
+
+    with h5py.File(terrain_hdf, "r") as f:
+        g = f.get(f"Modifications/{layer}")
+        if not isinstance(g, h5py.Group) or _decode(g.attrs.get("Type", b"")) != "Levee":
+            return None
+        if not all(k in g for k in ("Attributes", "Polyline Info", "Polyline Points")):
+            return None
+        attrs = g["Attributes"][()]
+        info = np.asarray(g["Polyline Info"][()]).astype(np.int64)
+        pts = np.asarray(g["Polyline Points"][()], float)
+    names = attrs.dtype.names or ()
+
+    def col(row, key, default):
+        return row[key] if key in names else default
+
+    out = []
+    for i, row in enumerate(attrs):
+        start, count = int(info[i, 0]), int(info[i, 1])
+        out.append({
+            "name": _decode(col(row, "System Name", b"")).strip(),
+            "elevation_type": _decode(col(row, "Elevation Type", b"")),
+            "tolerance": float(col(row, "Elev Pt Tolerance", np.nan)),
+            "max_reach": float(col(row, "Max Reach", np.nan)),
+            "points": pts[start:start + count, :2],
+        })
+    return out
+
+
+def _terrain_for_area(geom_hdf: Path, area: str) -> Optional[Path]:
+    import h5py
+
+    with h5py.File(geom_hdf, "r") as f:
+        g = f.get(f"{AREAS}/{area}")
+        tf = _decode(g.attrs.get("Terrain Filename", b"")) if g is not None else ""
+        if not tf and "Geometry" in f:
+            tf = _decode(f["Geometry"].attrs.get("Terrain Filename", b""))
+    if not tf:
+        return None
+    p = Path(tf.replace("\\", "/"))
+    p = p if p.is_absolute() else (Path(geom_hdf).parent / p)
+    return p.resolve() if p.is_file() else None
+
+
+def face_polylines(t: Mapping[str, np.ndarray], faces: Sequence[int]) -> List[np.ndarray]:
+    """Face lines (end face points plus perimeter points) of ``faces``."""
+    fpi = np.asarray(t["Faces FacePoint Indexes"]).astype(np.int64)
+    xy = np.asarray(t["FacePoints Coordinate"], float)[:, :2]
+    pinfo = t.get("Faces Perimeter Info")
+    pvals = t.get("Faces Perimeter Values")
+    out = []
+    for j in faces:
+        mid = np.zeros((0, 2))
+        if pinfo is not None and pvals is not None and len(pinfo):
+            s0, n = int(pinfo[j][0]), int(pinfo[j][1])
+            if n > 0:
+                mid = np.asarray(pvals[s0:s0 + n], float)[:, :2]
+        out.append(np.vstack([xy[fpi[j, 0]], mid, xy[fpi[j, 1]]]))
+    return out
+
+
+def v1_face_gate(t: Mapping[str, np.ndarray], features: Sequence[Tuple[np.ndarray, float]]):
+    """Return ``in_gate(faces) -> bool mask``: face lines within the skipped features' reach."""
+    boxes = [(pts.min(0) - V1_GATE_FACTOR * r, pts.max(0) + V1_GATE_FACTOR * r) for pts, r in features]
+
+    def in_gate(faces: np.ndarray) -> np.ndarray:
+        faces = np.asarray(faces, dtype=np.int64)
+        out = np.zeros(faces.size, bool)
+        for k, line in enumerate(face_polylines(t, faces)):
+            lo, hi = line.min(0), line.max(0)
+            for (pts, r), (blo, bhi) in zip(features, boxes):
+                if (hi < blo).any() or (lo > bhi).any():
+                    continue
+                if polyline_distance(line, pts) <= V1_GATE_FACTOR * r:
+                    out[k] = True
+                    break
+        return out
+
+    return in_gate
+
+
+def classify_v1_differences(
+    area: str,
+    native: Mapping[str, np.ndarray],
+    rust: Mapping[str, np.ndarray],
+    comparisons: Sequence[RustDatasetComparison],
+    in_gate,
+    notice: Mapping[str, Any],
+    max_ids: int = 20,
+) -> List[Dict[str, Any]]:
+    """Mark the V-1 differences of one area as expected (see the method above).
+
+    ``in_gate(face_ids)`` returns which faces lie at a feature HEC-RAS 7.0.1
+    skipped. Comparisons whose differing IDs are all explained become
+    ``expected_difference`` and pass; partly explained ones stay failed and are
+    labeled. Returns one entry per dataset with explained IDs.
+    """
+    if "Faces FacePoint Indexes" not in native:
+        return []
+    n_faces = int(np.asarray(native["Faces FacePoint Indexes"]).shape[0])
+    profile = np.zeros(n_faces, bool)
+    for name in ("Faces Profile Values", "Faces Profile Info"):
+        m = _differing_owners(name, native, rust)
+        if m is not None and m.size == n_faces:
+            profile |= m
+    cand = np.flatnonzero(profile)
+    root = np.zeros(n_faces, bool)
+    if cand.size:
+        root[cand[np.asarray(in_gate(cand), bool)]] = True
+    allowed: Dict[str, np.ndarray] = {"face": root}
+    if "FacePoints Coordinate" in native:
+        fp = np.zeros(int(np.asarray(native["FacePoints Coordinate"]).shape[0]), bool)
+        ends = np.asarray(native["Faces FacePoint Indexes"]).astype(np.int64)[root].ravel()
+        fp[ends[(ends >= 0) & (ends < fp.size)]] = True
+        allowed["facepoint"] = fp
+    if "Faces Cell Indexes" in native:
+        cells = np.asarray(native["Faces Cell Indexes"]).astype(np.int64)[root].ravel()
+        allowed["cell"] = cells[cells >= 0]
+    kinds = {**{d: "face" for d in V1_FACE_DATASETS}, **{d: "facepoint" for d in V1_FACEPOINT_DATASETS},
+             **{d: "cell" for d in V1_CELL_DATASETS}}
+    url = notice.get("url") or V1_URL
+    entries: List[Dict[str, Any]] = []
+    for c in comparisons:
+        kind = kinds.get(c.dataset)
+        if c.area != area or kind is None or c.passed or c.status != "different" or c.category != "product":
+            continue
+        mask = _differing_owners(c.dataset, native, rust)
+        if mask is None or kind not in allowed:
+            c.labels.append("V-1 not classifiable (layout); reported as a mismatch")
+            continue
+        ok = allowed[kind]
+        if kind == "cell":
+            ok_mask = np.zeros(mask.size, bool)
+            ok_mask[ok[ok < mask.size]] = True
+        else:
+            ok_mask = ok if ok.size == mask.size else np.zeros(mask.size, bool)
+        explained = np.flatnonzero(mask & ok_mask)
+        unexplained = np.flatnonzero(mask & ~ok_mask)
+        if not explained.size:
+            continue
+        entry = {
+            "area": area, "dataset": c.dataset, "id_kind": kind, "defect": "V-1", "reason": V1_REASON,
+            "notice_id": notice.get("id", V1_NOTICE_ID), "url": url, "layers": list(notice.get("layers") or []),
+            "n_explained": int(explained.size), "n_unexplained": int(unexplained.size),
+            "ids": [int(i) for i in explained[:max_ids]],
+            "unexplained_ids": [int(i) for i in unexplained[:max_ids]],
+            "all_explained": not unexplained.size,
+        }
+        entries.append(entry)
+        if not unexplained.size:
+            c.status, c.passed = "expected_difference", True
+            c.labels.append(f"expected: {V1_REASON} ({url})")
+        else:
+            c.labels.append(f"V-1 explains {explained.size} of {int(mask.sum())} differing {kind}s; "
+                            f"{unexplained.size} unexplained")
+    return entries
+
+
+# ---------------------------------------------------------------------------
 # Results
 # ---------------------------------------------------------------------------
 
@@ -1105,8 +1660,18 @@ class RustPreprocessResult:
         elapsed_seconds: Wall time of the engine run and write-back.
         started_utc: ISO-8601 start time.
         file_version: The source's ``File Version`` label (``""`` if missing).
-        version_warning: ``None`` for a supported label; otherwise the
-            warning issued because ``allow_file_version_mismatch=True``.
+        version_warning: ``None`` for a supported label (HEC-RAS 7.0.1 or
+            7.0.2); otherwise the warning that was issued.
+        notices: The engine's notices, each ``{id, message, url, layers}``
+            (for example ``hecras-7.0.1-groundline-system-name`` when the
+            engine applied HEC-RAS 7.0.2's fix of defect V-1). Logged once at
+            WARNING.
+        corrections: Opt-in corrections of unfixed native defects that
+            changed the result (``{id, name, layers}``), from the engine
+            report; for example ``hecras-rotated-ellipse-face-crossings``
+            with ``correct_rotated_ellipse_crossings=True``. Empty for
+            native-equivalent output. When not empty, the written HDF carries
+            the root attribute ``ras-commander Corrections``.
     """
 
     geometry_hdf: Path
@@ -1123,6 +1688,8 @@ class RustPreprocessResult:
     currency: Dict[str, Any] = field(default_factory=dict)
     file_version: str = ""
     version_warning: Optional[str] = None
+    notices: List[Dict[str, Any]] = field(default_factory=list)
+    corrections: List[Dict[str, Any]] = field(default_factory=list)
     experimental: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1131,6 +1698,8 @@ class RustPreprocessResult:
             "experimental": True,
             "file_version": self.file_version,
             "version_warning": self.version_warning,
+            "notices": [dict(n) for n in self.notices],
+            "corrections": [dict(c) for c in self.corrections],
             "geometry_hdf": str(self.geometry_hdf),
             "source_geometry_hdf": str(self.source_geometry_hdf),
             "in_place": self.in_place,
@@ -1156,8 +1725,20 @@ class RustEquivalenceReport:
 
     ``file_version`` is the staged geometry HDF's ``File Version`` label as
     both sides received it. ``version_warning`` is ``None`` for a supported
-    label, otherwise the warning issued because
-    ``allow_file_version_mismatch=True``.
+    label (HEC-RAS 7.0.1 or 7.0.2), otherwise the warning that was issued.
+
+    ``notices`` are the engine's notices for the compared run.
+    ``expected_differences`` lists, per dataset, the differing IDs explained
+    by a known HEC-RAS defect the engine follows the fix of (today only V-1,
+    against a native 7.0.1 oracle); a dataset whose differences are all
+    explained has status ``expected_difference`` and passes.
+
+    The compared engine output is always uncorrected. With
+    ``correct_rotated_ellipse_crossings=True`` the harness also runs the
+    corrected engine: ``corrections`` lists what that run corrected, and
+    ``correction_effect`` compares its products with the uncorrected Rust
+    output (differing faces and largest difference). Neither affects the
+    verdict.
     """
 
     verdict: str
@@ -1187,6 +1768,10 @@ class RustEquivalenceReport:
     stage2_coverage: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     file_version: str = ""
     version_warning: Optional[str] = None
+    notices: List[Dict[str, Any]] = field(default_factory=list)
+    expected_differences: List[Dict[str, Any]] = field(default_factory=list)
+    corrections: List[Dict[str, Any]] = field(default_factory=list)
+    correction_effect: List[RustDatasetComparison] = field(default_factory=list)
 
     @property
     def equivalent(self) -> bool:
@@ -1220,6 +1805,9 @@ class RustEquivalenceReport:
             "hecras_version": self.hecras_version,
             "file_version": self.file_version,
             "version_warning": self.version_warning,
+            "notices": [dict(n) for n in self.notices],
+            "expected_differences": [dict(e) for e in self.expected_differences],
+            "corrections": [dict(c) for c in self.corrections],
             "engine": self.engine.to_dict() if self.engine else None,
             "options": self.options,
             "tolerance": self.tolerance,
@@ -1229,6 +1817,7 @@ class RustEquivalenceReport:
             "comparisons": [cmp(c) for c in self.comparisons],
             "native_nondeterminism": self.native_nondeterminism,
             "corrected_departure": [cmp(c) for c in self.corrected_departure],
+            "correction_effect": [cmp(c) for c in self.correction_effect],
             "attribute_differences": self.attribute_differences,
             "currency": self.currency,
             "stage2_coverage": self.stage2_coverage,
@@ -1251,6 +1840,8 @@ class RustEquivalenceReport:
             "datasets": len(self.comparisons),
             "product_datasets": len(products),
             "by_status": by,
+            "expected_differences": [f"{e['area']}/{e['dataset']}" for e in self.expected_differences
+                                     if e.get("all_explained")],
             "failed": [f"{c.area}/{c.dataset}" for c in self.failures()],
         }
 
@@ -1271,6 +1862,9 @@ class RustEquivalenceReport:
         ]
         if self.version_warning:
             lines += ["", f"> **File Version mismatch.** {self.version_warning}", ""]
+        for n in self.notices:
+            layers = ", ".join(f"`{x}`" for x in n.get("layers") or []) or "none listed"
+            lines += ["", f"> **Engine notice `{n.get('id')}`.** {n.get('message')} Affected layers: {layers}.", ""]
         if self.engine:
             lines.append(f"- Engine: `{self.engine.version}`, sha256 `{self.engine.sha256}`")
         lines += [
@@ -1300,6 +1894,18 @@ class RustEquivalenceReport:
                     f"{', '.join(c.labels) or '—'} |"
                 )
             lines.append("")
+        if self.expected_differences:
+            lines += ["## Expected differences (known HEC-RAS defects)", "",
+                      "The engine follows HEC-RAS 7.0.2's fix of these defects, so it is expected to "
+                      "differ from this native oracle here. Only IDs located at the affected "
+                      "features are explained; anything else stays a mismatch.", "",
+                      "| Area | Dataset | Defect | Explained | Unexplained | Explained IDs | Reference |",
+                      "|---|---|---|---:|---:|---|---|"]
+            for e in self.expected_differences:
+                ids = ", ".join(map(str, e["ids"][:8])) + (", …" if e["n_explained"] > 8 else "")
+                lines.append(f"| {e['area']} | {e['dataset']} | {e['reason']} | {e['n_explained']} {e['id_kind']} | "
+                             f"{e['n_unexplained']} | {ids or '—'} | {e['url']} |")
+            lines.append("")
         if self.native_nondeterminism:
             lines += ["## Native run-to-run differences", "",
                       "Native runs on identical copies disagreed on these datasets:", ""]
@@ -1316,6 +1922,20 @@ class RustEquivalenceReport:
             for c in self.corrected_departure:
                 lines.append(f"| {c.area} | {c.dataset} | {c.status} | {c.n_different:,} | "
                              f"{c.n_ids_different} {c.id_kind} |")
+            lines.append("")
+        if self.corrections or self.correction_effect:
+            ids = ", ".join(f"`{c.get('id')}` ({', '.join(c.get('layers') or []) or 'no layers'})"
+                            for c in self.corrections) or "none (the correction changed nothing)"
+            lines += ["## Opt-in correction effect (informational)", "",
+                      "The verdict above compares the uncorrected engine output with native. A separate "
+                      "engine run with the requested correction gave these differences from the "
+                      f"uncorrected output. Corrections applied: {ids}.", "",
+                      "| Area | Dataset | Status | Differing values | IDs differing | Max abs |",
+                      "|---|---|---|---:|---:|---:|"]
+            for c in self.correction_effect:
+                mad = "inf" if not math.isfinite(c.max_abs_diff) else f"{c.max_abs_diff:.6g}"
+                lines.append(f"| {c.area} | {c.dataset} | {c.status} | {c.n_different:,} | "
+                             f"{c.n_ids_different} {c.id_kind} | {mad} |")
             lines.append("")
         if self.attribute_differences:
             lines += ["## Area attribute differences (informational)", "",
@@ -1435,10 +2055,13 @@ def compute_rust_experimental(
     restamp_currency: bool = True,
     timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
     keep_bundle: bool = False,
-    allow_file_version_mismatch: bool = False,
+    require_supported_version: bool = False,
+    allow_file_version_mismatch: Optional[bool] = None,
+    correct_rotated_ellipse_crossings: bool = False,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
     _warn_experimental("compute_rust_experimental()")
+    strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     src = _as_geometry_hdf(geom).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"geometry HDF not found: {src}")
@@ -1457,15 +2080,16 @@ def compute_rust_experimental(
             raise FileExistsError(f"out_path exists: {target}")
     fv, complete, areas = geometry_preconditions(src)
     version_warning = check_file_version(
-        src.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
-        hint=(f"Convert the geometry with native HEC-RAS {_label_hecras_version(SUPPORTED_FILE_VERSIONS[0])} "
-              "first (for example GeomPreprocessor.run_geometry_preprocessor on a project copy)."),
+        src.name, fv, require_supported_version=strict,
+        hint=("Convert the geometry with native HEC-RAS 7.0.2 or 7.0.1 first (for example "
+              "GeomPreprocessor.run_geometry_preprocessor on a project copy)."),
     )
     if not complete:
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
     if not areas:
         raise RustPreprocessError(f"{src.name}: no 2D flow areas; the Rust preprocessor is 2D only")
-    options = _engine_options(native_compatible, sort, units, threads)
+    options = _engine_options(native_compatible, sort, units, threads, require_supported_version=strict,
+                              corrections=[W1_CORRECTION] if correct_rotated_ellipse_crossings else [])
     engine = resolve_engine(engine_exe)
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
@@ -1481,7 +2105,7 @@ def compute_rust_experimental(
         try:
             receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
                                    restamp_currency=restamp_currency,
-                                   allow_file_version_mismatch=allow_file_version_mismatch,
+                                   require_supported_version=strict,
                                    warn_on_mismatch=False)
         except Exception:
             if not in_place:
@@ -1497,13 +2121,18 @@ def compute_rust_experimental(
             shutil.rmtree(work, ignore_errors=True)
     if keep_bundle:
         receipt["bundle"] = str(bundle)
+    notices = engine_notices(report) or list(receipt.get("notices") or [])
+    log_notices(notices, src.name)
+    corrections = engine_corrections(report) or list(receipt.get("corrections") or [])
+    log_corrections(corrections, src.name)
     return RustPreprocessResult(
         geometry_hdf=target,
         source_geometry_hdf=src,
         in_place=in_place,
         engine=engine,
         options={**options, "restamp_currency": restamp_currency,
-                 "allow_file_version_mismatch": allow_file_version_mismatch},
+                 "allow_file_version_mismatch": not strict,
+                 "correct_rotated_ellipse_crossings": bool(correct_rotated_ellipse_crossings)},
         command=cmd,
         engine_report=report,
         writeback=receipt,
@@ -1513,6 +2142,8 @@ def compute_rust_experimental(
         started_utc=started,
         file_version=fv,
         version_warning=version_warning,
+        notices=notices,
+        corrections=corrections,
     )
 
 
@@ -1634,19 +2265,71 @@ def _long_faces(t: Mapping[str, np.ndarray]) -> np.ndarray:
 
 
 def _needs_native_conversion(
-    file_version: Optional[str], complete: Optional[bool], hecras_version: str, allow_mismatch: bool
+    file_version: Optional[str], complete: Optional[bool], hecras_version: str, strict: bool
 ) -> bool:
     """Whether the staged geometry HDF must be converted with native ``hecras_version``.
 
-    Always for an incomplete or missing HDF. Strictly, for any unsupported
-    label. With the opt-out, only when the label is not already the native
-    side's version (a 7.0.2 HDF validated against native 7.0.2 is used as is).
+    Always for an incomplete or missing HDF; never for a supported label
+    (HEC-RAS 7.0.1 or 7.0.2). An unsupported label is converted, unless it
+    already names the native side's version and the run is not strict (for
+    example a 7.1 HDF validated against native 7.1 is used as is).
     """
     if not complete:
         return True
     if file_version in SUPPORTED_FILE_VERSIONS:
         return False
-    return not allow_mismatch or _label_hecras_version(file_version) != str(hecras_version)
+    return strict or _label_hecras_version(file_version) != str(hecras_version)
+
+
+def _is_hecras_701(version: Optional[str]) -> bool:
+    return str(version or "").strip() == "7.0.1"
+
+
+def _classify_v1_run(
+    geom_hdf: Path,
+    native_arrays: Mapping[str, Mapping[str, np.ndarray]],
+    rust_arrays: Mapping[str, Mapping[str, np.ndarray]],
+    comparisons: Sequence[RustDatasetComparison],
+    notice: Mapping[str, Any],
+    max_ids: int,
+    notes: List[str],
+) -> List[Dict[str, Any]]:
+    """Expected V-1 differences of a run against native 7.0.1 (see ``classify_v1_differences``).
+
+    The skipped features are recomputed from each area's terrain. If any
+    noticed layer cannot be located, or the rule finds no skipped feature in
+    it, the engine and this check disagree and nothing is explained.
+    """
+    layers = [str(x) for x in notice.get("layers") or []]
+    per_area: Dict[str, List[Tuple[np.ndarray, float]]] = {}
+    reproduced: set = set()
+    for area in native_arrays:
+        if area not in rust_arrays:
+            continue
+        terrain = _terrain_for_area(geom_hdf, area)
+        if terrain is None:
+            continue
+        feats: List[Tuple[np.ndarray, float]] = []
+        for layer in layers:
+            fl = read_ground_line_features(terrain, layer)
+            skipped = v1_skipped_features(fl) if fl else []
+            if skipped:
+                reproduced.add(layer)
+                feats += skipped
+        if feats:
+            per_area[area] = feats
+    missing = [x for x in layers if x not in reproduced]
+    if missing or not layers:
+        notes.append(
+            f"Engine notice {V1_NOTICE_ID}: RAS Commander's check of the V-1 rule did not find skipped "
+            f"ground-line features in layers {missing or layers}, so no difference is classified as "
+            "expected; every difference is reported as a mismatch.")
+        return []
+    entries: List[Dict[str, Any]] = []
+    for area, feats in per_area.items():
+        entries += classify_v1_differences(area, native_arrays[area], rust_arrays[area], comparisons,
+                                           v1_face_gate(native_arrays[area], feats), notice, max_ids)
+    return entries
 
 
 def validate_rust_equivalence(
@@ -1655,7 +2338,7 @@ def validate_rust_equivalence(
     *,
     work_dir: Union[str, Path],
     engine_exe: Union[str, Path, None] = None,
-    hecras_version: str = "7.0.1",
+    hecras_version: Optional[str] = None,
     plan_number: Optional[str] = None,
     tolerance: Union[None, float, Mapping[str, float]] = None,
     native_repeats: int = 1,
@@ -1668,7 +2351,9 @@ def validate_rust_equivalence(
     max_ids: int = 20,
     keep_work: bool = True,
     timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
-    allow_file_version_mismatch: bool = False,
+    require_supported_version: bool = False,
+    allow_file_version_mismatch: Optional[bool] = None,
+    correct_rotated_ellipse_crossings: bool = False,
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
@@ -1676,9 +2361,22 @@ def validate_rust_equivalence(
     from .GeomPreprocessor import GeomPreprocessor
 
     _warn_experimental("validate_rust_equivalence()")
+    strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     if native_repeats < 1:
         raise ValueError("native_repeats must be >= 1")
-    options = _engine_options(True, sort, units, threads)
+    # Validation always compares the uncorrected engine output with native:
+    # no correction (ENGINE_CORRECTIONS) is ever requested here.
+    options = _engine_options(True, sort, units, threads, require_supported_version=strict)
+    version_notes: List[str] = []
+    if hecras_version is None:
+        hecras_version = default_hecras_version()
+        version_notes.append(f"Native side: HEC-RAS {hecras_version}, the newest checked version installed "
+                             f"(checked: {', '.join(CHECKED_HECRAS_VERSIONS)}).")
+    elif str(hecras_version) not in CHECKED_HECRAS_VERSIONS:
+        msg = (f"Native side: HEC-RAS {hecras_version} is not a checked version "
+               f"({', '.join(CHECKED_HECRAS_VERSIONS)}); differences may be version effects.")
+        logger.warning(msg)
+        version_notes.append(msg)
     engine = resolve_engine(engine_exe)
     src_folder, _ = _resolve_project(project)
     work = Path(work_dir).resolve()
@@ -1689,7 +2387,7 @@ def validate_rust_equivalence(
     work.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     timings: Dict[str, float] = {}
-    notes: List[str] = []
+    notes: List[str] = list(version_notes)
     t = time.perf_counter()
 
     def lap(key: str) -> None:
@@ -1708,7 +2406,7 @@ def validate_rust_equivalence(
     fv = complete = None
     if g_hdf.is_file():
         fv, complete, _ = geometry_preconditions(g_hdf)
-    if _needs_native_conversion(fv, complete, hecras_version, allow_file_version_mismatch):
+    if _needs_native_conversion(fv, complete, hecras_version, strict):
         plan = _plan_for_geom(sras, geom_num, plan_number)
         if plan is None:
             raise RustPreprocessError(
@@ -1727,9 +2425,8 @@ def validate_rust_equivalence(
         notes.append(f"The geometry HDF was converted with native HEC-RAS {hecras_version} "
                      f"(geometry-only compute of plan {plan}) before both sides ran.")
     version_warning = check_file_version(
-        g_hdf.name, fv, allow_file_version_mismatch=allow_file_version_mismatch,
-        hint=(f"Pass hecras_version=\"{_label_hecras_version(SUPPORTED_FILE_VERSIONS[0])}\" so the "
-              "staged copy is converted with that native version."),
+        g_hdf.name, fv, require_supported_version=strict,
+        hint='Pass hecras_version="7.0.2" or "7.0.1" so the staged copy is converted with that native version.',
     )
     if version_warning:
         notes.append(version_warning)
@@ -1752,23 +2449,27 @@ def validate_rust_equivalence(
     poisoned = _poison_products(rust_hdf) if isolate_inputs else []
     bundle = work / "rust_bundle"
     try:
-        _, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
+        rust_report, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
     except RustPreprocessRefusedError as exc:
         report.verdict, report.refusal = "refused", exc.refusal
         lap("rust")
         report.write(work)
         return report
     receipt = write_bundle(rust_hdf, bundle, restore_mtime=True, restamp_currency=True,
-                           allow_file_version_mismatch=allow_file_version_mismatch,
-                           warn_on_mismatch=False)
+                           require_supported_version=strict, warn_on_mismatch=False)
     Path(receipt["backup"]).unlink(missing_ok=True)
+    report.notices = engine_notices(rust_report) or list(receipt.get("notices") or [])
+    log_notices(report.notices, g_hdf.name)
+    if engine_corrections(rust_report) or receipt.get("corrections"):
+        raise RustPreprocessError("the uncorrected engine run reported corrections; it cannot serve as "
+                                  "the native-compatible side of the comparison")
     unwritten = sorted(set(poisoned) - {f"{a}/{d}" for a, v in receipt["areas"].items() for d in v["datasets"]})
     if unwritten:
         notes.append(f"Products the engine did not write (left NaN by isolation): {unwritten}")
     report.rust_geometry_hdf = rust_hdf
     report.options = {**options, "command": cmd, "isolate_inputs": isolate_inputs,
                       "restamp_currency": True,
-                      "allow_file_version_mismatch": allow_file_version_mismatch}
+                      "allow_file_version_mismatch": not strict}
     report.currency = receipt.get("currency", {})
     written_sets = {a: set(v["datasets"]) for a, v in receipt["areas"].items()}
     lap("rust")
@@ -1856,6 +2557,28 @@ def validate_rust_equivalence(
                 set(c.ids_different) & meta["long_faces"]):
             c.labels.append("L-1 long faces among differences")
             report.labels.setdefault("L-1", KNOWN_NATIVE_BEHAVIOURS["L-1"])
+    # Defects HEC-RAS fixed and the engine follows the fix of: expected
+    # differences against an oracle of the defective version only.
+    v1 = next((n for n in report.notices if n.get("id") == V1_NOTICE_ID), None)
+    if v1 is not None:
+        report.labels.setdefault("V-1", KNOWN_NATIVE_BEHAVIOURS["V-1"])
+        if _is_hecras_701(hecras_version):
+            saved = [(c, c.status, c.passed, list(c.labels)) for c in comparisons]
+            try:
+                report.expected_differences = _classify_v1_run(
+                    native_live, native_arrays, rust_arrays, comparisons, v1, max_ids, notes)
+            except Exception as exc:  # the classification may only ever explain less
+                for c, status, passed, labels in saved:
+                    c.status, c.passed, c.labels = status, passed, labels
+                logger.warning("V-1 classification failed; reporting every difference: %s", exc)
+                notes.append(f"V-1 classification failed ({exc}); every difference is reported as a mismatch.")
+                report.expected_differences = []
+            n_ok = sum(1 for e in report.expected_differences if e["all_explained"])
+            notes.append(f"Engine notice {V1_NOTICE_ID} against native HEC-RAS 7.0.1: {n_ok} dataset(s) "
+                         f"differ only where defect V-1 acts ({V1_REASON}; {V1_URL}).")
+        else:
+            notes.append(f"Engine notice {V1_NOTICE_ID}: native HEC-RAS {hecras_version} is not 7.0.1, so "
+                         "defect V-1 explains no difference here (7.0.2 includes the fix).")
     for a, meta in area_meta.items():
         if meta["long_faces"]:
             notes.append(f"{a}: {len(meta['long_faces'])} faces have more than {LONG_FACE_POINTS} profile "
@@ -1889,6 +2612,26 @@ def validate_rust_equivalence(
                          "and D-5 cannot act; corrected mode is expected to equal native here.")
         lap("rust_corrected")
 
+    # Optional: what an opt-in correction changes (informational; never compared to native).
+    correction_bundle = None
+    if correct_rotated_ellipse_crossings:
+        correction_bundle = work / "rust_bundle_rotated_ellipse_corrected"
+        c_report, _ = run_engine(
+            engine, rust_hdf, out_bundle=correction_bundle, timeout=timeout,
+            options=_engine_options(True, sort, units, threads, require_supported_version=strict,
+                                    corrections=[W1_CORRECTION]))
+        c_manifest, c_arrays = load_bundle(correction_bundle)
+        report.corrections = engine_corrections(c_report, c_manifest)
+        report.correction_effect = _correction_effect(rust_arrays, c_arrays, max_ids)
+        report.labels.setdefault("W-1", KNOWN_NATIVE_BEHAVIOURS["W-1"])
+        changed = [c for c in report.correction_effect if not c.bitwise]
+        notes.append(
+            "Opt-in correction --correct-rotated-ellipse-crossings (defect W-1) was run separately; "
+            + (f"it changed {len(changed)} dataset(s) of the uncorrected output (see the correction "
+               "effect section). The verdict compares the uncorrected output only."
+               if changed else "it changed nothing on this geometry."))
+        lap("rust_rotated_ellipse_corrected")
+
     # Optional: the engine's own --compare against native run 1.
     if engine_compare:
         try:
@@ -1903,13 +2646,32 @@ def validate_rust_equivalence(
         kept = work / f"rust_{g_hdf.name}"
         shutil.copy2(rust_hdf, kept)
         report.rust_geometry_hdf = kept
-        for folder in (staged, rust_proj, native_proj, bundle, corrected_bundle):
+        for folder in (staged, rust_proj, native_proj, bundle, corrected_bundle, correction_bundle):
             if folder is not None:
                 shutil.rmtree(folder, ignore_errors=True)
         notes.append("Project copies were removed (keep_work=False); the geometry HDFs were kept.")
     report.write(work)
     logger.info("Rust preprocessing equivalence for %s: %s", g_hdf.name, report.verdict)
     return report
+
+
+def _correction_effect(
+    rust_arrays: Mapping[str, Mapping[str, np.ndarray]],
+    corrected: Mapping[Tuple[str, str], np.ndarray],
+    max_ids: int,
+) -> List[RustDatasetComparison]:
+    """Compare a corrected engine bundle with the uncorrected Rust output, per dataset."""
+    out: List[RustDatasetComparison] = []
+    for area in sorted({a for a, _ in corrected}):
+        cor = {d: v for (a, d), v in corrected.items() if a == area}
+        base = rust_arrays.get(area, {})
+        # Topology the bundle does not carry comes from the uncorrected side.
+        rows = compare_area_arrays(area, base, {**{k: v for k, v in base.items() if k not in cor}, **cor},
+                                   datasets=sorted(cor), max_ids=max_ids)
+        for c in rows:
+            c.labels.append("correction effect vs uncorrected (informational)")
+        out += rows
+    return out
 
 
 def _stage2_coverage(

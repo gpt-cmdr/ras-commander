@@ -73,7 +73,7 @@ def be09_report(engine, hecras_701, tmp_path_factory):
     src = RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=root / "src")
     before = _tree_sha(src)
     report = GeomPreprocessor.validate_rust_equivalence(
-        src, "09", work_dir=root / "work", engine_exe=engine, native_repeats=2)
+        src, "09", work_dir=root / "work", engine_exe=engine, native_repeats=2, hecras_version="7.0.1")
     return src, before, report
 
 
@@ -128,11 +128,12 @@ def test_compute_rust_experimental_matches_native(be09_report, engine, tmp_path)
 def muncie_factory(engine, hecras_701, tmp_path_factory):
     from ras_commander.terrain.RasTerrainModWriter import RasTerrainModWriter
 
-    def make(tag: str, add):
+    def make(tag: str, add, **kw):
         root = tmp_path_factory.mktemp(f"rust_{tag}")
         src = RasExamples.extract_project("Muncie", output_path=root / "src")
         add(RasTerrainModWriter, src / "Terrain" / "Terrain.hdf", src / "Muncie.rasmap")
-        return GeomPreprocessor.validate_rust_equivalence(src, "02", work_dir=root / "work", engine_exe=engine)
+        return GeomPreprocessor.validate_rust_equivalence(src, "02", work_dir=root / "work", engine_exe=engine,
+                                                          hecras_version="7.0.1", **kw)
 
     return make
 
@@ -145,14 +146,86 @@ def test_muncie_polygon_modification_crossing_faces_equivalent(muncie_factory):
     assert all(c.bitwise for c in report.comparisons)
 
 
-def test_muncie_rotated_ellipse_is_refused(muncie_factory):
+def test_muncie_rotated_ellipse_native_and_corrected(muncie_factory):
+    """Engine 45a5804+: the uncorrected output reproduces native defect W-1; the opt-in
+    correction is run separately and only reported."""
     report = muncie_factory("muncie_ellipse", lambda W, terrain, rasmap: W.add_ellipse_modification(
         terrain, rasmap, name="Basin", mode="set_value",
         ellipses=[{"center": (408050.0, 1803000.0), "radius_x": 200.0, "radius_y": 80.0,
-                   "rotation": 30.0, "elevation": 930.0}]))
-    assert report.verdict == "refused"
-    assert "Basin" in report.refusal and "rotated ellipse" in report.refusal
-    assert report.comparisons == [] and report.report_markdown.is_file()
+                   "rotation": 30.0, "elevation": 930.0}]), correct_rotated_ellipse_crossings=True)
+    assert report.verdict == "equivalent", report.to_markdown()
+    assert all(c.bitwise for c in report.comparisons)
+    assert [c["id"] for c in report.corrections] == [rp.W1_CORRECTION_ID]
+    assert report.corrections[0]["layers"] == ["Basin"]
+    changed = {c.dataset: c for c in report.correction_effect if not c.bitwise}
+    assert "Faces Profile Values" in changed and changed["Faces Profile Values"].n_ids_different > 0
+    assert "Opt-in correction effect" in report.report_markdown.read_text(encoding="utf-8")
+
+
+def _v1_levee_layer(crest: float) -> dict:
+    """A levee layer whose third feature follows a two-member System Name system.
+
+    HEC-RAS 7.0.1 leaves that feature out of the face profiles (defect V-1);
+    HEC-RAS 7.0.2 and the engine apply it.
+    """
+    def feat(pts, system):
+        length = sum(((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5 for a, b in zip(pts, pts[1:]))
+        return {"elevation_type": "SetIfHigher", "top_width": 10.0, "left_slope": 3.0, "right_slope": 3.0,
+                "max_reach": 60.0, "points": pts, "profile": [[0.0, crest], [length, crest]],
+                "system_name": system, "transition_percent": None, "elev_pt_tolerance": 50.0}
+
+    y1, y2 = 1802420.0, 1803620.0
+    return {"kind": "ground_line", "name": "V1Levees", "subtype": "levee", "features": [
+        feat([[405706.0, y1], [408608.0, y1]], "SysA"),
+        feat([[408613.0, y1], [411511.0, y1]], "SysA"),
+        feat([[405706.0, y2], [411511.0, y2]], ""),
+    ]}
+
+
+@pytest.fixture(scope="module")
+def muncie_v1_701(engine, hecras_701, tmp_path_factory):
+    from ras_commander.terrain.RasTerrainModWriter import RasTerrainModWriter
+
+    root = tmp_path_factory.mktemp("rust_muncie_v1")
+    src = RasExamples.extract_project("Muncie", output_path=root / "src")
+    RasTerrainModWriter.add_modification_layer(
+        src / "Terrain" / "Terrain.hdf", src / "Muncie.rasmap", _v1_levee_layer(946.34))
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "02", work_dir=root / "w701", engine_exe=engine, hecras_version="7.0.1", engine_compare=False)
+    return root, report
+
+
+def test_muncie_groundline_system_v1_is_expected_against_701(muncie_v1_701):
+    _, report = muncie_v1_701
+    assert [n["id"] for n in report.notices] == [rp.V1_NOTICE_ID]
+    assert report.notices[0]["layers"] == ["V1Levees"]
+    assert report.verdict == "equivalent", report.to_markdown()
+    statuses = {c.dataset: c.status for c in report.comparisons}
+    assert statuses["Faces Profile Values"] == "expected_difference"
+    assert statuses["Cells Center Manning's n"] == "bitwise"  # V-1 never touches Manning's n
+    assert report.expected_differences and all(e["all_explained"] for e in report.expected_differences)
+    assert all(e["url"] == rp.V1_URL and e["reason"] == rp.V1_REASON for e in report.expected_differences)
+    md = report.report_markdown.read_text(encoding="utf-8")
+    assert "Expected differences" in md and rp.V1_URL in md
+
+
+def test_muncie_groundline_system_v1_is_bitwise_against_702(muncie_v1_701, engine):
+    from ras_commander.dotnet.clr_bootstrap import find_hecras_install
+
+    try:
+        find_hecras_install("7.0.2")
+    except FileNotFoundError:
+        pytest.skip("HEC-RAS 7.0.2 is not installed")
+    root, first = muncie_v1_701
+    # The 7.0.1-converted staged copy needs no plan conversion, so this run does
+    # not depend on the HEC-RAS 7.0.2 single-plan guard of run_geometry_preprocessor.
+    report = GeomPreprocessor.validate_rust_equivalence(
+        first.work_dir / "staged", "02", work_dir=root / "w702", engine_exe=engine,
+        hecras_version="7.0.2", engine_compare=False)
+    assert [n["id"] for n in report.notices] == [rp.V1_NOTICE_ID]
+    assert report.verdict == "equivalent", report.to_markdown()
+    assert all(c.bitwise for c in report.comparisons)
+    assert report.expected_differences == []
 
 
 def test_muncie_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_path):

@@ -1,6 +1,6 @@
 ---
 title: Experimental Rust Geometry Preprocessing
-description: Run the experimental Rust 2D geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 preprocessing on your own model with the built-in validation harness.
+description: Run the experimental Rust 2D geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
 ---
 # Experimental Rust geometry preprocessing
 
@@ -14,8 +14,8 @@ description: Run the experimental Rust 2D geometry preprocessor and prove its eq
     hydraulic review.
 
 RAS Commander can run an external Rust engine, `ras-preprocess`, that
-computes the 2D flow-area property tables native HEC-RAS 7.0.1 writes into
-a geometry HDF. It also provides a harness that runs native preprocessing and
+computes the 2D flow-area property tables native HEC-RAS 7.0.1 and 7.0.2
+write into a geometry HDF. It also provides a harness that runs native preprocessing and
 the engine side by side on copies of your model and compares every result.
 Both entry points are static methods of `GeomPreprocessor`. Every call emits
 `ExperimentalWarning`.
@@ -27,7 +27,7 @@ Both entry points are static methods of `GeomPreprocessor`. Every call emits
 
 ## What the engine computes
 
-For every 2D flow area of a complete HEC-RAS 7.0.1 geometry HDF, the engine
+For every 2D flow area of a complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF, the engine
 computes the products of the four native preprocessing stages:
 
 1. face profiles (`Faces Profile Info`/`Values`) and `FacePoints Elevation`,
@@ -60,8 +60,9 @@ downloaded. The harness records the executable path, its
 
 ## Qualify the engine on your model
 
-`validate_rust_equivalence()` needs HEC-RAS 7.0.1 on Windows for the native
-side. HEC-RAS runs only through RAS Commander APIs. The source project is
+`validate_rust_equivalence()` needs HEC-RAS 7.0.2 or 7.0.1 on Windows for
+the native side. By default it uses the newest of the two that is installed;
+pass `hecras_version` to choose. HEC-RAS runs only through RAS Commander APIs. The source project is
 never written; every step works on copies inside `work_dir`.
 
 ```python
@@ -85,7 +86,8 @@ The harness runs four steps:
    HDFs. If the geometry HDF is missing, incomplete or from another HEC-RAS
    version, convert it with `GeomPreprocessor.run_geometry_preprocessor()`
    (geometry-only compute of `plan_number`, or of the first plan that uses the
-   geometry). Both sides then start from the same 7.0.1 mesh.
+   geometry) with the native side's HEC-RAS version. Both sides then start
+   from the same mesh.
 2. **Rust.** Copy the staged project to `work_dir/rust`. Overwrite every stored
    floating-point product with NaN, run the engine in native-compatible mode,
    and write its products back through the guarded writer described
@@ -114,7 +116,7 @@ Each dataset row reports:
 
 | Column | Meaning |
 |---|---|
-| `status` | `bitwise`, `within_tolerance`, `matches_other_native_run`, `different`, `missing_native` or `missing_rust` |
+| `status` | `bitwise`, `within_tolerance`, `matches_other_native_run`, `expected_difference` (every difference is explained by a HEC-RAS defect whose fix the engine follows; see [HEC-RAS version compatibility](#hec-ras-version-compatibility)), `different`, `missing_native` or `missing_rust` |
 | `n_different`, `max_abs_diff`, `max_ulp` | Values not bitwise equal; largest absolute difference in dataset units; largest float32 units-in-the-last-place distance |
 | `id_kind`, `n_ids_different`, `ids_different` | Cells, faces or face points with any difference, and the first of them (`max_ids`, default 20) |
 | `labels` | Known native behaviours that bear on the dataset (see [Known native defects](#known-native-defects)) |
@@ -182,7 +184,7 @@ is `equivalent` for the same engine build and options.
 
 ```python
 result = GeomPreprocessor.compute_rust_experimental(
-    r"C:\Work\model\Model.g09.hdf",           # complete HEC-RAS 7.0.1 geometry HDF
+    r"C:\Work\model\Model.g09.hdf",           # complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF
     out_path=r"C:\Work\model-rust\Model.g09.hdf",
     engine_exe=r"C:\Tools\ras-preprocess.exe",
 )
@@ -194,7 +196,7 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   `in_place=True` writes the source itself, keeping a
   `<name>.pre-rust.bak` backup beside it.
 - **Default mode: `native_compatible=True`.** It reproduces native HEC-RAS
-  7.0.1, including defects D-4 and D-5, and it is the mode the harness
+  7.0.1 and 7.0.2, including defects D-4 and D-5, and it is the mode the harness
   qualifies, so a qualified model gets the tables the harness proved. The
   engine's own default is its corrected mode; RAS Commander does not use it
   unless you pass `native_compatible=False`, which departs from native
@@ -204,8 +206,10 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   [Currency attributes](#currency-attributes). The choice is recorded in
   `result.options["restamp_currency"]`, and `result.currency` holds the
   stamp and each area's before and after value.
-- The writer refuses any `File Version` other than `HEC-RAS 7.0.1 June 2026`
-  and any geometry that is not `Complete Geometry=True`. It writes only
+- The writer warns about any `File Version` other than
+  `HEC-RAS 7.0.1 June 2026` or `HEC-RAS 7.0.2 October 2026` (it refuses one
+  with `require_supported_version=True`), and refuses any geometry that is not
+  `Complete Geometry=True`. It writes only
   datasets that already exist and never creates a dataset or an attribute.
   The only attribute it writes is the currency stamp above. Before writing,
   it validates the products: finite, positive cell
@@ -218,8 +222,8 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   currency stamps changed. The file is restored from its backup on any
   failure.
 - The result records the engine path, version and SHA-256, the options, the
-  exact command, the engine's report, the write-back receipt and the source
-  SHA-256.
+  exact command, the engine's report and notices, the write-back receipt and
+  the source SHA-256.
 
 ## Currency attributes
 
@@ -293,65 +297,179 @@ tables that differ from native.
 
 ## HEC-RAS version compatibility
 
-The engine reproduces HEC-RAS 7.0.1 preprocessing only. Both entry points
-read the geometry HDF's root `File Version` attribute and, by default,
-refuse any value other than `HEC-RAS 7.0.1 June 2026`. A missing attribute
-counts as a mismatch. The refusal is a `RustPreprocessError` raised before
-the engine runs, and its message names the opt-out.
+The engine reproduces HEC-RAS 7.0.1 and 7.0.2 preprocessing (engine commit
+`f0a8b24` and later). Native 7.0.2 writes the same 2D geometry tables as 7.0.1,
+except where 7.0.2 fixed a 7.0.1 defect. There the engine follows 7.0.2; it
+has no 7.0.1 mode. Today the only such defect is V-1, described
+[below](#defect-v-1-line-modifications-grouped-by-system-name).
 
-To run on a geometry HDF with another label, pass
-`allow_file_version_mismatch=True`:
+### File Version labels
+
+Both entry points read the geometry HDF's root `File Version` attribute.
+
+| Label | Behavior |
+|---|---|
+| `HEC-RAS 7.0.1 June 2026`, `HEC-RAS 7.0.2 October 2026` | Accepted without a warning. |
+| Any other label, or none | Processed with a warning. RAS Commander logs a WARNING and emits an `ExperimentalWarning` that names the file and its label and says the results may differ from that version's native preprocessing. |
+| Any other label, or none, with `require_supported_version=True` | Refused with `RustPreprocessError` before the engine runs. The engine also receives `--require-supported-version`. |
 
 ```python
 result = GeomPreprocessor.compute_rust_experimental(
     r"C:\Work\copy\Model.g01.hdf",
     out_path=r"C:\Work\copy\rust\Model.g01.hdf",
-    allow_file_version_mismatch=True,
 )
 print(result.file_version)       # the source's File Version label
-print(result.version_warning)    # None for 7.0.1; otherwise the warning text
+print(result.version_warning)    # None for 7.0.1 or 7.0.2; otherwise the warning text
+print(result.notices)            # engine notices, for example V-1 (see below)
 ```
 
-With the opt-out, RAS Commander logs a WARNING and emits an
-`ExperimentalWarning` naming the file and its `File Version`, and stating
-that the results may differ from that HEC-RAS version's native
-preprocessing. The same text is stored in `version_warning`, and the label in
-`file_version`, on `RustPreprocessResult` and in its `to_dict()` output. In
-`validate_rust_equivalence()`, the flag is also recorded in `report.options`,
-the warning is added to the report notes, and both the JSON and markdown
-reports show the label and the warning. The harness uses a staged geometry
-HDF already labeled with the native side's `hecras_version` (for example
-7.0.2 against native 7.0.2) as is. It converts any other label with native
-`hecras_version` first, as in strict mode.
+The warning text is stored in `version_warning` and the label in
+`file_version`, on `RustPreprocessResult`, `RustEquivalenceReport` and their
+`to_dict()` output. The harness also adds the warning to the report notes and
+shows it in both written reports.
 
-The `File Version` label records the HEC-RAS version that created the
-geometry HDF. A later native recompute reportedly does not update it, so the
-label is not proof of which preprocessor last ran. For a version other than
-7.0.1, run `validate_rust_equivalence()` with `hecras_version` set to that
-version and `allow_file_version_mismatch=True`. The comparison against that
-version's native preprocessing is what establishes equivalence; the opt-out
-alone establishes nothing.
+`allow_file_version_mismatch` is the deprecated spelling of the strict
+switch. It still works and emits a `DeprecationWarning`:
+`allow_file_version_mismatch=False` behaves as
+`require_supported_version=True`, and `allow_file_version_mismatch=True` is
+now the default behavior.
 
-A HEC-RAS 7.0.2 qualification of the engine is in progress separately. Until
-it is published, treat every non-7.0.1 run as unqualified. For any version,
-the side-by-side harness remains the preferred proof of equivalence before
-any production use.
+The label records the HEC-RAS version that created, or last fully rewrote,
+the geometry HDF. A RAS Mapper property-table recompute does not update it, so
+the label is not proof of which preprocessor last ran.
+
+### Native version in the harness
+
+`validate_rust_equivalence(hecras_version=None)` uses the newest checked
+HEC-RAS installed: 7.0.2 when present, otherwise 7.0.1. The choice is
+recorded in the report notes. An explicit `hecras_version` still selects the
+native side; a version other than 7.0.1 or 7.0.2 runs with a WARNING that it is
+unchecked.
+
+A staged geometry HDF labeled 7.0.1 or 7.0.2 is used as is, whichever native
+version runs. Any other label is first converted with native `hecras_version`
+through `GeomPreprocessor.run_geometry_preprocessor()`. HEC-RAS 7.0.2 ignores
+the `-c` plan argument of `Ras.exe` and computes every plan in the project.
+A 7.0.2 conversion therefore needs the single-plan guard in
+`run_geometry_preprocessor()` (pull request #904). Until that change is in your
+installed RAS Commander, convert the geometry with 7.0.1, or pass
+`hecras_version="7.0.1"`, when the source label is older than 7.0.1. The
+native comparison itself uses `RasMap.recompute_property_tables()`, which does
+not launch `Ras.exe`.
+
+### Engine notices
+
+The engine reports facts about how it treated a geometry as notices. Each
+notice is a mapping with `id`, `message`, `url` and `layers`. RAS Commander
+passes them through as `result.notices` and `report.notices`, includes them in
+`to_dict()` and the markdown report, and logs each distinct notice once at
+WARNING.
+
+### Defect V-1: line modifications grouped by System Name
+
+HEC-RAS 7.0.1 applies a ground-line terrain-modification layer (levees and
+channels) to the Stage 1 face profiles only up to and including the first
+`System Name` system with two or more members, in feature-ID order. Later
+features that are not members of that system leave the face profiles on the
+unmodified terrain, although 7.0.1 still draws them into the cell tables.
+HEC-RAS 7.0.2 fixed this. Its release notes list the fix under Resolved
+Issues as "Line Terrain Modifications Not Applying Profile In Multiple
+Systems" ([HEC-RAS 7.0.2 Resolved Issues](https://www.hec.usace.army.mil/confluence/rasdocs/rasrn/7.0.2/resolved-issues)).
+
+When the fix changes a geometry's result, the engine reports the notice
+`hecras-7.0.1-groundline-system-name` and names the affected layers. The
+results then match native 7.0.2 and can differ from native 7.0.1 on those
+layers. A geometry without a multi-member system is not affected.
+
+Against a native 7.0.1 oracle, the harness reports the differences V-1 can
+produce as **expected differences**. They are listed under
+`report.expected_differences` and in their own report section, with the
+reason "HEC-RAS 7.0.1 defect V-1, fixed in 7.0.2" and the link above. The
+classification explains a difference only when all of these hold:
+
+1. The native side is HEC-RAS 7.0.1 and the engine's V-1 notice fired.
+2. The dataset is one that V-1 can change: `Faces Profile Info`/`Values`,
+   `Faces Area Elevation Info`/`Values`, `Faces Minimum Elevation`,
+   `Faces Low Elevation Centroid`, `FacePoints Elevation`,
+   `Cells Volume Elevation Info`/`Values` and `Cells Minimum Elevation`.
+   Manning's n, cell surface areas and the classification families are never
+   explained.
+3. The face's profile differs, and its face line comes within 1.5 times
+   `Max Reach` of a ground-line feature, or system, that 7.0.1 skipped. RAS
+   Commander finds the skipped features from the terrain HDF with the
+   engine's rule. If that rule finds no skipped feature in a layer the notice
+   names, nothing is explained.
+4. Other face datasets may differ only on those faces. Face points may differ
+   only at their ends, and cells only next to them. An `Info` table is
+   explained only through its count column, and only when both sides are
+   packed contiguously.
+
+A dataset whose differences are all explained has status
+`expected_difference` and passes. Any other difference, including one outside
+the gate in an otherwise explained dataset, stays a mismatch and fails the
+run. Against native 7.0.2 nothing is expected to differ, and V-1 explains
+nothing.
+
+### Results on 2026-11-29
+
+These runs used `ras-preprocess 0.1.0` built from engine commits `f0a8b24`
+(SHA-256 `90b2db26…a4bef82d`) and `45a5804` (SHA-256 `90d96e1e…0ddbe1cb`),
+with identical results on both, on Muncie g02 from `RasExamples`:
+
+| Case | Native side | Datasets | Verdict |
+|---|---|---|---|
+| Muncie g02 | 7.0.1 | 28, all bitwise | equivalent |
+| Muncie g02 (7.0.1-converted copy) | 7.0.2 (default selection) | 28, all bitwise | equivalent |
+| Muncie g02 with a levee layer: a two-member `System Name` system, then a lone levee | 7.0.1 | 19 bitwise, 9 `expected_difference` (155 faces, 51 face points, 32 cells; 0 unexplained); V-1 notice for `V1Levees` | equivalent |
+| The same geometry | 7.0.2 | 28, all bitwise; V-1 notice for `V1Levees` | equivalent |
+| Muncie g02 with a rotated ellipse (30°, 200 × 80 ft), `correct_rotated_ellipse_crossings=True` (engine `45a5804`) | 7.0.1 | 28, all bitwise (uncorrected output); the correction, run separately, changed 32 face profiles (largest 42.08 ft), 16 face minima, 18 face points and 8 cells (largest 12.38 ft) | equivalent |
+
+### Opt-in engine corrections
+
+Native defects that HEC-RAS has not fixed are copied by default, so the
+engine's default output stays native-equivalent. The engine offers opt-in
+corrections for them (engine commit `45a5804` and later). Today there is one:
+
+| Defect | Native behavior (HEC-RAS 7.0.1 and 7.0.2) | Opt-in correction |
+|---|---|---|
+| W-1 | For a rotated non-circular ellipse modification, the face crossing is found in the ellipse's rotated frame and applied to the unrotated face, so interval ends move along the face and faces the ellipse does not reach can get an interval. | `correct_rotated_ellipse_crossings=True` (engine flag `--correct-rotated-ellipse-crossings`): Stage 1 uses the true crossings. Circles and unrotated ellipses are unchanged. |
+
+In `compute_rust_experimental()`, `correct_rotated_ellipse_crossings=True`
+passes the flag. When the correction changes the result, the engine lists it
+in its `corrections` field (`id` `hecras-rotated-ellipse-face-crossings`, with
+the affected layers). RAS Commander passes that list through as
+`result.corrections`, logs a WARNING that the tables depart from native, and
+writes the root attribute `ras-commander Corrections` (the `;`-separated ids)
+into the output geometry HDF. A file without that attribute holds
+native-equivalent tables; a later write without a correction removes a stale
+attribute. Both changes are listed in the write-back receipt.
+
+`validate_rust_equivalence()` always compares the uncorrected engine output
+with native. With `correct_rotated_ellipse_crossings=True` it also runs the
+engine with the correction and reports, without effect on the verdict, what
+the correction changed relative to the uncorrected output:
+`report.correction_effect` (per dataset, the differing faces or cells and the
+largest absolute difference), `report.corrections`, and an "Opt-in correction
+effect" section in the markdown report.
+
+For any version, the side-by-side harness remains the preferred proof of
+equivalence before any production use.
 
 ## Supported and refused inputs
 
-The engine reproduces HEC-RAS 7.0.1 only. It refuses inputs whose native
+The engine reproduces HEC-RAS 7.0.1 and 7.0.2. It refuses inputs whose native
 rules it does not reproduce and names what it refused. RAS Commander raises
 `RustPreprocessRefusedError` and never falls back to another method. The
 harness reports such a case as `refused`.
 
 | Input | Status |
 |---|---|
-| Geometry HDF | Complete HEC-RAS 7.0.1 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. Other labels need the opt-out (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
+| Geometry HDF | Complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. Other labels run with a warning (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
 | Terrain | Registered HEC-RAS terrain HDF with tiled, north-up GeoTIFF sources with square tiles, including stitch TINs. Other layouts are refused. |
 | Layer associations | Land cover, infiltration, percent impervious and sediment bed material, resolved from the geometry HDF's association attributes. Native HEC-RAS can also resolve a stale association through the `.rasmap`; the engine refuses it and names the missing file. Repair the association first. |
 | Manning's n | Point sampling, `LCMann Table` overrides, calibration regions, Composite LC and Multiple Face Mann n (with D-4 and D-5; see below). |
-| Terrain modifications (the terrain HDF's `/Modifications`) | Supported, including modifications that cross faces: constant-value polygons, polygons with control points, circles and unrotated ellipses (SetValue, SetIfHigher, SetIfLower), and channel and levee ground lines with profiles. |
-| Refused modifications | Rotated non-circular ellipses; Encroachment Polygon, Levee1, Pier, Tree, Rectangle and Triangle types; polygons whose elevations come from their vertex Z values; named ground-line systems that have layer control points. A terrain with one refused layer is refused as a whole. |
+| Terrain modifications (the terrain HDF's `/Modifications`) | Supported, including modifications that cross faces: constant-value polygons, polygons with control points, circles and ellipses (SetValue, SetIfHigher, SetIfLower; rotated ellipses with engine `45a5804` or later, reproducing defect W-1), and channel and levee ground lines with profiles, including `System Name` systems (V-1). |
+| Refused modifications | Rotated non-circular ellipses with engines older than `45a5804`; Encroachment Polygon, Levee1, Pier, Tree, Rectangle and Triangle types; polygons whose elevations come from their vertex Z values; named ground-line systems that have layer control points. A terrain with one refused layer is refused as a whole. |
 
 The engine's qualification beyond these example projects is recorded in its
 own repository. It covered the RasExamples 2D geometries, eBFE models and
@@ -373,6 +491,8 @@ labels these cases in its report rather than hiding them.
 | N-1 | Polygon modifications with control points | A race on a shared quadtree: some native runs give different values on faces and cells crossing the polygon, or stop in Stage 1. | The uncorrupted result | Same; repeat native runs to expose it |
 | N-2 | Stage 1 tile-piece order | Under the default .NET thread pool, the order of tied profile points follows thread scheduling. | Ascending tile order, which equals native under RAS Commander's one-worker pool | Same |
 | N-3 | Stitch-TIN edge order | Depends on a process-assigned runtime type id. Observed stable. | The observed value | Same |
+| W-1 | Rotated non-circular ellipse modifications | The face crossing is taken in the ellipse's rotated frame. Unfixed in HEC-RAS 7.0.1 and 7.0.2. | Reproduced; `--correct-rotated-ellipse-crossings` corrects it | Reproduced; opt in with `correct_rotated_ellipse_crossings=True` (see [Opt-in engine corrections](#opt-in-engine-corrections)) |
+| V-1 | Ground-line systems (`System Name`) | HEC-RAS 7.0.1 leaves features after the first multi-member system out of the face profiles. Fixed in HEC-RAS 7.0.2. | The 7.0.2 rule, with a notice | Same; no 7.0.1 mode. The harness reports the differences as expected against native 7.0.1 |
 
 Defects D-1 to D-3 concern the property-table currency hash, Green-Ampt
 optional variables and overlapping calibration regions. The engine keeps
@@ -389,8 +509,8 @@ cannot expose native nondeterminism.
 
 ## Limitations
 
-- **One HEC-RAS version and one native producer.** The native reference is
-  HEC-RAS 7.0.1 RAS Mapper recomputation (`RasMap.recompute_property_tables`).
+- **Two HEC-RAS versions and one native producer.** The native reference is
+  HEC-RAS 7.0.1 or 7.0.2 RAS Mapper recomputation (`RasMap.recompute_property_tables`).
   Comparison against the plan-compute preprocessor is out of scope for this
   feature; it is being prepared separately. The harness does not run the
   unsteady solver.
@@ -420,7 +540,7 @@ cannot expose native nondeterminism.
 |---|---|
 | `RustPreprocessNotFoundError` | The engine executable cannot be located |
 | `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message |
-| `RustPreprocessError` | Unsupported geometry `File Version` (without `allow_file_version_mismatch=True`) or state, engine failure, failed product validation, or an unrecomputed native value in the harness |
+| `RustPreprocessError` | Unsupported geometry `File Version` with `require_supported_version=True`, unsupported geometry state, engine failure, failed product validation, an unrecomputed native value in the harness, or no checked HEC-RAS installed when `hecras_version` is not given |
 
 See the [geometry API reference](../api/geometry.md#experimental-rust-geometry-preprocessing)
 for signatures and result classes.

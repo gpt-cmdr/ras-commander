@@ -1821,12 +1821,14 @@ class GeomPreprocessor:
         restamp_currency: bool = True,
         timeout: Optional[float] = 3600.0,
         keep_bundle: bool = False,
-        allow_file_version_mismatch: bool = False,
+        require_supported_version: bool = False,
+        allow_file_version_mismatch: Optional[bool] = None,
+        correct_rotated_ellipse_crossings: bool = False,
     ) -> "RustPreprocessResult":
         """EXPERIMENTAL: compute 2D property tables with the Rust preprocessor.
 
-        Runs the external ``ras-preprocess`` engine on a HEC-RAS 7.0.1 geometry
-        HDF and writes its 2D flow-area products (face profiles, face-point
+        Runs the external ``ras-preprocess`` engine on a HEC-RAS 7.0.1 or 7.0.2
+        geometry HDF and writes its 2D flow-area products (face profiles, face-point
         elevations, Manning's n and classification families, face area tables
         and cell volume tables) into a copy of that HDF. This is not a
         drop-in replacement for native preprocessing: prove equivalence on your
@@ -1848,23 +1850,43 @@ class GeomPreprocessor:
         :class:`ExperimentalWarning` says so. No other attribute is written
         or created. 1D and mixed-model preprocessing are out of scope.
 
-        HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 preprocessing
-        only, so by default a geometry HDF whose ``File Version`` attribute is
-        not ``"HEC-RAS 7.0.1 June 2026"`` (or is missing) is refused before
-        the engine runs. ``allow_file_version_mismatch=True`` proceeds anyway:
-        a WARNING names the file and its ``File Version``, states that the
-        results may differ from that version's native preprocessing, and is
-        recorded in ``result.file_version`` and ``result.version_warning``.
-        The ``File Version`` label records the HEC-RAS version that created
-        the geometry HDF; a later native recompute reportedly does not update
-        it, so the label is not proof of which preprocessor last ran. For
-        other versions, :meth:`validate_rust_equivalence` against that
-        version's native preprocessing is the way to establish equivalence.
+        HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 and 7.0.2
+        preprocessing. Geometry labeled ``"HEC-RAS 7.0.1 June 2026"`` or
+        ``"HEC-RAS 7.0.2 October 2026"`` (root ``File Version``) runs without
+        a warning. Any other label, or none, runs with a WARNING (logged and
+        emitted as :class:`ExperimentalWarning`) that names the file and its
+        label and says the results may differ from that version's native
+        preprocessing; it is recorded in ``result.file_version`` and
+        ``result.version_warning``. ``require_supported_version=True`` refuses
+        such a file before the engine runs instead. The label records the
+        HEC-RAS version that created the geometry HDF, not the preprocessor
+        that last ran. :meth:`validate_rust_equivalence` against a version's
+        native preprocessing is the way to establish equivalence.
+
+        Where HEC-RAS 7.0.2 fixed a 7.0.1 defect, the engine always follows
+        7.0.2. Today that is defect V-1 (line terrain modifications grouped
+        by ``System Name``): when the fix changes this geometry's result the
+        engine reports a notice (id ``hecras-7.0.1-groundline-system-name``)
+        that names the affected layers. Notices are in ``result.notices``
+        and are logged once at WARNING; the results then match 7.0.2 and can
+        differ from 7.0.1 output on those layers.
+
+        Native defects HEC-RAS has not fixed are copied by default. The
+        engine offers opt-in corrections; today
+        ``correct_rotated_ellipse_crossings=True`` corrects defect W-1
+        (rotated non-circular ellipse modifications: native takes the face
+        crossing in the ellipse's rotated frame). Corrected tables depart
+        from native HEC-RAS on purpose: the corrections that changed the
+        result are in ``result.corrections``, logged at WARNING, and the
+        written HDF gets the root attribute ``ras-commander Corrections``
+        (the ``;``-separated correction ids). A write without a correction
+        removes a stale mark.
 
         Args:
             geom: Geometry HDF (``.g##.hdf``) or plain-text ``.g##`` path.
-                It must be a complete HEC-RAS 7.0.1 geometry HDF with 2D areas
-                (see ``allow_file_version_mismatch``).
+                It must be a complete geometry HDF with 2D areas, normally
+                written by HEC-RAS 7.0.1 or 7.0.2 (see
+                ``require_supported_version``).
             engine_exe: ``ras-preprocess`` executable. Default: the
                 ``RAS_COMMANDER_PREPROCESS_EXE`` environment variable, then
                 ``PATH``. The engine is not distributed with RAS Commander.
@@ -1874,7 +1896,8 @@ class GeomPreprocessor:
             threads: Engine worker threads (default: all logical CPUs; the
                 output does not depend on the thread count).
             native_compatible: ``True`` (default) reproduces native HEC-RAS
-                7.0.1 bitwise, including defects D-4 and D-5; this is the mode
+                7.0.1/7.0.2 bitwise, including defects D-4 and D-5 (and
+                following 7.0.2 for V-1); this is the mode
                 :meth:`validate_rust_equivalence` qualifies. ``False`` uses the
                 engine's corrected mode, which departs from native where those
                 defects act.
@@ -1890,26 +1913,36 @@ class GeomPreprocessor:
                 ``result.currency`` and ``result.options``.
             timeout: Engine time limit in seconds.
             keep_bundle: Keep the engine's raw output bundle.
-            allow_file_version_mismatch: ``False`` (default) refuses a
-                geometry HDF whose ``File Version`` is not HEC-RAS 7.0.1 or is
-                missing. ``True`` proceeds with a logged WARNING and an
-                :class:`ExperimentalWarning`; results may differ from that
-                HEC-RAS version's native preprocessing.
+            require_supported_version: ``False`` (default) runs a geometry
+                HDF with an unsupported or missing ``File Version`` with a
+                WARNING. ``True`` refuses it with :class:`RustPreprocessError`
+                before the engine runs (and passes the engine's
+                ``--require-supported-version``).
+            allow_file_version_mismatch: Deprecated spelling, kept for
+                compatibility (emits :class:`DeprecationWarning`). ``False``
+                means ``require_supported_version=True``; ``True`` means the
+                default.
+            correct_rotated_ellipse_crossings: Pass the engine's
+                ``--correct-rotated-ellipse-crossings`` (defect W-1). Default
+                ``False`` (native-equivalent). The harness qualifies only the
+                uncorrected output.
 
         Returns:
             RustPreprocessResult: Output path and provenance: engine path,
                 version and SHA-256, options, command, engine report, write-back
                 receipt (per-dataset validation and before/after hashes),
-                currency-attribute provenance, the source SHA-256, and the
-                source ``file_version`` with any ``version_warning``.
+                currency-attribute provenance, the source SHA-256, the
+                source ``file_version`` with any ``version_warning``, the
+                engine's ``notices`` and its ``corrections`` (empty for
+                native-equivalent output).
 
         Raises:
             RustPreprocessNotFoundError: The engine executable was not found.
             RustPreprocessRefusedError: The engine refused the input (for
                 example an unsupported terrain-modification form); the message
                 names what was refused. There is no fallback.
-            RustPreprocessError: Unsupported geometry ``File Version`` (unless
-                ``allow_file_version_mismatch=True``), engine failure, or output
+            RustPreprocessError: Unsupported geometry ``File Version`` with
+                ``require_supported_version=True``, engine failure, or output
                 that failed validation.
 
         Example:
@@ -1929,7 +1962,9 @@ class GeomPreprocessor:
             units=units, restore_mtime=restore_mtime,
             restamp_currency=restamp_currency, timeout=timeout,
             keep_bundle=keep_bundle,
+            require_supported_version=require_supported_version,
             allow_file_version_mismatch=allow_file_version_mismatch,
+            correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
         )
 
     @staticmethod
@@ -1940,7 +1975,7 @@ class GeomPreprocessor:
         *,
         work_dir: Union[str, Path],
         engine_exe: Union[str, Path, None] = None,
-        hecras_version: str = "7.0.1",
+        hecras_version: Optional[str] = None,
         plan_number: Optional[str] = None,
         tolerance: Union[None, float, dict] = None,
         native_repeats: int = 1,
@@ -1953,7 +1988,9 @@ class GeomPreprocessor:
         max_ids: int = 20,
         keep_work: bool = True,
         timeout: Optional[float] = 3600.0,
-        allow_file_version_mismatch: bool = False,
+        require_supported_version: bool = False,
+        allow_file_version_mismatch: Optional[bool] = None,
+        correct_rotated_ellipse_crossings: bool = False,
     ) -> "RustEquivalenceReport":
         """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
 
@@ -1964,9 +2001,12 @@ class GeomPreprocessor:
 
         1. **Stage.** Copy the project into ``work_dir/staged`` (plan result
            HDFs are not copied). If its geometry HDF is not a complete
-           HEC-RAS 7.0.1 HDF, convert it with
-           :meth:`run_geometry_preprocessor` (``plan_number`` or the first
-           plan that uses the geometry). The source project is never written.
+           HEC-RAS 7.0.1 or 7.0.2 HDF, convert it with native
+           ``hecras_version`` through :meth:`run_geometry_preprocessor`
+           (``plan_number`` or the first plan that uses the geometry). The
+           source project is never written. On HEC-RAS 7.0.2, which ignores
+           the ``-c`` plan argument, that conversion relies on the
+           single-plan guard of :meth:`run_geometry_preprocessor`.
         2. **Rust.** Copy the staged project to ``work_dir/rust``, overwrite
            its stored float products with NaN (``isolate_inputs``, so the
            engine provably uses none of them), run the engine in
@@ -2000,20 +2040,37 @@ class GeomPreprocessor:
         compared. The native reference is RAS Mapper recomputation only;
         comparison against the plan-compute preprocessor is out of scope here.
 
-        HEC-RAS version: by default the staged geometry HDF must carry
-        ``File Version`` ``"HEC-RAS 7.0.1 June 2026"`` after any native
-        conversion; anything else (or a missing label) raises. With
-        ``allow_file_version_mismatch=True`` the harness proceeds, logs a
-        WARNING, and records the label and warning in ``report.file_version``,
-        ``report.version_warning``, the notes and both written reports. A
-        geometry HDF already labeled with ``hecras_version`` (for example
-        7.0.2 against native 7.0.2) is then used as is; any other label is
-        first converted with native ``hecras_version``. The ``File Version``
-        label records the HEC-RAS version that created the geometry HDF; a
-        later native recompute reportedly does not update it, so the label is
-        not proof of which preprocessor last ran. This harness, run against
-        that version's native preprocessing, is the way to establish
-        equivalence for a version other than 7.0.1.
+        HEC-RAS version: the native side is ``hecras_version``; by default
+        the newest checked HEC-RAS installed (7.0.2 when present, otherwise
+        7.0.1), recorded in the notes. A staged geometry HDF labeled HEC-RAS
+        7.0.1 or 7.0.2 is used as is. Any other label is first converted with
+        native ``hecras_version``, unless it already names that version (then
+        it is used with a WARNING recorded in ``report.version_warning``, the
+        notes and both written reports). ``require_supported_version=True``
+        always converts such a label and raises if the result is still
+        unsupported. The label records the HEC-RAS version that created the
+        geometry HDF, not the preprocessor that last ran.
+
+        Engine notices are in ``report.notices``, logged once at WARNING.
+        Against a native HEC-RAS 7.0.1 oracle, when the engine's V-1 notice
+        (``hecras-7.0.1-groundline-system-name``) fired, the differences that
+        defect can produce are reported as expected differences ("HEC-RAS
+        7.0.1 defect V-1, fixed in 7.0.2", with HEC's release-notes link) in
+        ``report.expected_differences``, separate from real mismatches. Only
+        face-profile differences on faces within reach of a ground-line
+        feature 7.0.1 skipped, and the face tables, face points and cells
+        that derive from those faces, are explained; a dataset whose
+        differences are all explained has status ``expected_difference`` and
+        passes. Anything else still fails. Against native 7.0.2 nothing is
+        expected to differ.
+
+        The harness always compares the uncorrected engine output with
+        native. With ``correct_rotated_ellipse_crossings=True`` it also runs
+        the engine with that correction (defect W-1) and reports, separately
+        and without effect on the verdict, what it changed relative to the
+        uncorrected output: ``report.correction_effect`` (per dataset, the
+        differing faces or cells and the largest difference) and
+        ``report.corrections``.
 
         Args:
             project: Project folder or ``.prj`` file. Not modified.
@@ -2022,10 +2079,11 @@ class GeomPreprocessor:
                 the project folder.
             engine_exe: ``ras-preprocess`` executable (else
                 ``RAS_COMMANDER_PREPROCESS_EXE``, then ``PATH``).
-            hecras_version: Native HEC-RAS version. The engine reproduces
-                7.0.1 only; other versions need
-                ``allow_file_version_mismatch=True``.
-            plan_number: Plan used for native 7.0.1 conversion, if needed.
+            hecras_version: Native HEC-RAS version. ``None`` (default) uses
+                the newest checked version installed: ``"7.0.2"`` when
+                present, otherwise ``"7.0.1"``. Other versions are allowed and
+                noted as unchecked.
+            plan_number: Plan used for native conversion, if needed.
             tolerance: ``None`` (bitwise, the default), an absolute tolerance
                 for floating-point values in dataset units (for example
                 ``0.01`` ft), or a mapping by dataset path or leaf name with an
@@ -2048,9 +2106,16 @@ class GeomPreprocessor:
             keep_work: Keep the project copies (the geometry HDFs and reports
                 are always kept).
             timeout: Engine time limit in seconds per run.
-            allow_file_version_mismatch: ``False`` (default) refuses a staged
-                geometry HDF whose ``File Version`` is not HEC-RAS 7.0.1.
-                ``True`` proceeds with a logged WARNING recorded in the report.
+            require_supported_version: ``True`` refuses a staged geometry HDF
+                whose ``File Version`` is still not HEC-RAS 7.0.1 or 7.0.2
+                after native conversion. ``False`` (default) proceeds with a
+                WARNING recorded in the report.
+            allow_file_version_mismatch: Deprecated spelling (emits
+                :class:`DeprecationWarning`); ``False`` means
+                ``require_supported_version=True``.
+            correct_rotated_ellipse_crossings: Also run the engine with
+                ``--correct-rotated-ellipse-crossings`` and report its effect
+                (informational).
 
         Returns:
             RustEquivalenceReport: ``verdict`` (``"equivalent"``,
@@ -2060,7 +2125,8 @@ class GeomPreprocessor:
 
         Raises:
             RustPreprocessNotFoundError: The engine executable was not found.
-            RustPreprocessError: Staging, conversion or engine failure.
+            RustPreprocessError: Staging, conversion or engine failure, or no
+                checked HEC-RAS installed when ``hecras_version`` is ``None``.
             RuntimeError: Native recomputation failed.
         """
         from ._rust_preprocess import validate_rust_equivalence
@@ -2072,5 +2138,7 @@ class GeomPreprocessor:
             include_corrected=include_corrected, engine_compare=engine_compare,
             threads=threads, sort=sort, units=units, isolate_inputs=isolate_inputs,
             max_ids=max_ids, keep_work=keep_work, timeout=timeout,
+            require_supported_version=require_supported_version,
             allow_file_version_mismatch=allow_file_version_mismatch,
+            correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
         )

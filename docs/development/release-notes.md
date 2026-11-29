@@ -42,6 +42,20 @@ alone does not identify a development checkout.
   workstream P lands. Comparison against the plan-compute preprocessor is out
   of scope here. See
   [Experimental Rust geometry preprocessing](../user-guide/experimental-rust-geometry-preprocessing.md).
+  HEC-RAS 7.0.2: geometry labeled 7.0.1 or 7.0.2 is accepted, and any other
+  label now runs with a warning; `require_supported_version=True` refuses it
+  (`allow_file_version_mismatch` is deprecated). The harness's native side
+  defaults to the newest checked HEC-RAS installed (7.0.2, else 7.0.1). Engine
+  notices are passed through as `notices` and logged once. Against native
+  7.0.1, differences from defect V-1 (line terrain modifications grouped by
+  `System Name`, fixed in 7.0.2) are reported as expected differences, located
+  to the affected faces, separate from real mismatches. With engine `45a5804`
+  or later, `correct_rotated_ellipse_crossings=True` opts in to the engine's
+  correction of defect W-1 (rotated ellipses); corrected output is listed in
+  `result.corrections` and marked with the root attribute
+  `ras-commander Corrections`, and the harness reports the correction's effect
+  separately while still comparing the uncorrected output. See
+  [HEC-RAS version compatibility](../user-guide/experimental-rust-geometry-preprocessing.md#hec-ras-version-compatibility).
 
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and

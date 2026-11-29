@@ -179,12 +179,17 @@ def _as_701(g: Path) -> None:
         f.attrs["File Version"] = np.bytes_(rp.SUPPORTED_FILE_VERSIONS[0])
 
 
-def test_write_bundle_refuses_other_file_versions(pair, tmp_path):
+def test_write_bundle_strict_refuses_other_file_versions(pair, tmp_path):
     native, rust = pair
     bundle = _bundle_from(native, tmp_path / "b")
     before = _sha(rust)
     with pytest.raises(RustPreprocessError, match="File Version"):
-        rp.write_bundle(rust, bundle)
+        rp.write_bundle(rust, bundle, require_supported_version=True)
+    assert _sha(rust) == before
+    # The deprecated strict spelling keeps working.
+    with pytest.warns(DeprecationWarning, match="allow_file_version_mismatch"):
+        with pytest.raises(RustPreprocessError, match="File Version"):
+            rp.write_bundle(rust, bundle, allow_file_version_mismatch=False)
     assert _sha(rust) == before
 
 
@@ -278,9 +283,11 @@ def test_compute_guards_and_warning(geom_hdf, tmp_path):
         warnings.simplefilter("ignore", ExperimentalWarning)
         with pytest.raises(ValueError, match="in_place"):
             GeomPreprocessor.compute_rust_experimental(geom_hdf, out_path=geom_hdf)
-        # The shipped Chippewa HDF is HEC-RAS 6.4: refused before the engine is even located.
+        # The shipped Chippewa HDF is HEC-RAS 6.4: strict mode refuses it before the
+        # engine is even located.
         with pytest.raises(RustPreprocessError, match="File Version"):
-            GeomPreprocessor.compute_rust_experimental(geom_hdf, out_path=tmp_path / "o.g02.hdf")
+            GeomPreprocessor.compute_rust_experimental(
+                geom_hdf, out_path=tmp_path / "o.g02.hdf", require_supported_version=True)
         with pytest.raises(ValueError, match="sort"):
             rp._engine_options(True, "quick", None, None)
 
@@ -384,7 +391,7 @@ def test_report_states_stage2_coverage_and_attribute_meaning(pair, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# File Version gate (allow_file_version_mismatch)
+# File Version gate (require_supported_version; allow_file_version_mismatch deprecated)
 # ---------------------------------------------------------------------------
 
 RP_LOGGER = "ras_commander.geom._rust_preprocess"
@@ -413,29 +420,67 @@ def _fake_engine(monkeypatch, tmp_path):
     return calls
 
 
-@pytest.mark.parametrize("label", ["HEC-RAS 7.0.2 November 2026", None])
-def test_compute_refuses_other_file_version_by_default(pair, tmp_path, monkeypatch, label):
+V702 = "HEC-RAS 7.0.2 October 2026"
+OTHER_LABEL = "HEC-RAS 7.1 March 2027"
+
+
+def test_supported_labels_are_701_and_702():
+    assert rp.SUPPORTED_FILE_VERSIONS == ("HEC-RAS 7.0.1 June 2026", V702)
+    for label in rp.SUPPORTED_FILE_VERSIONS:
+        assert rp.check_file_version("g.hdf", label) is None
+        assert rp.check_file_version("g.hdf", label, require_supported_version=True) is None
+
+
+@pytest.mark.parametrize("label", [OTHER_LABEL, "HEC-RAS 7.0.2 November 2026", "HEC-RAS 6.6 July 2024", None])
+def test_check_file_version_warns_by_default_and_strict_refuses(label, caplog):
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    with pytest.warns(ExperimentalWarning, match="results may"):
+        msg = rp.check_file_version("g.hdf", label)
+    assert msg and (repr(label) if label else "missing") in msg
+    assert sum("proceeding with a warning" in r.getMessage() for r in caplog.records) == 1
+    with pytest.raises(RustPreprocessError, match="require_supported_version=True"):
+        rp.check_file_version("g.hdf", label, require_supported_version=True)
+
+
+def test_version_policy_backward_compatibility():
+    assert rp.resolve_version_policy() is False
+    assert rp.resolve_version_policy(True) is True
+    with pytest.warns(DeprecationWarning):
+        assert rp.resolve_version_policy(False, False) is True   # old strict default, explicit
+    with pytest.warns(DeprecationWarning):
+        assert rp.resolve_version_policy(False, True) is False   # old opt-out: now the default
+    with pytest.warns(DeprecationWarning):
+        with pytest.raises(ValueError, match="contradicts"):
+            rp.resolve_version_policy(True, True)
+
+
+@pytest.mark.parametrize("label", [OTHER_LABEL, None])
+def test_compute_strict_refuses_other_file_version(pair, tmp_path, monkeypatch, label):
     _, src = pair
     _set_file_version(src, label)
     calls = _fake_engine(monkeypatch, tmp_path)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        with pytest.raises(RustPreprocessError, match="allow_file_version_mismatch=True"):
-            GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf")
+        with pytest.raises(RustPreprocessError, match="require_supported_version=True"):
+            GeomPreprocessor.compute_rust_experimental(
+                src, out_path=tmp_path / "o.g02.hdf", require_supported_version=True)
+        with pytest.warns(DeprecationWarning):
+            with pytest.raises(RustPreprocessError, match="File Version"):
+                GeomPreprocessor.compute_rust_experimental(
+                    src, out_path=tmp_path / "o.g02.hdf", allow_file_version_mismatch=False)
     assert calls == []  # refused before the engine runs
     assert not (tmp_path / "o.g02.hdf").exists()
 
 
-@pytest.mark.parametrize("label", ["HEC-RAS 7.0.2 November 2026", None])
-def test_compute_opt_out_warns_and_proceeds(pair, tmp_path, monkeypatch, caplog, label):
+@pytest.mark.parametrize("label", [OTHER_LABEL, None])
+def test_compute_other_label_warns_and_proceeds(pair, tmp_path, monkeypatch, caplog, label):
     _, src = pair
     _set_file_version(src, label)
     calls = _fake_engine(monkeypatch, tmp_path)
     out = tmp_path / "o.g02.hdf"
     caplog.set_level("WARNING", logger=RP_LOGGER)
     with pytest.warns(ExperimentalWarning, match="results may differ"):
-        result = GeomPreprocessor.compute_rust_experimental(
-            src, out_path=out, allow_file_version_mismatch=True)
+        result = GeomPreprocessor.compute_rust_experimental(src, out_path=out)
     assert calls == [src.resolve()]
     assert result.geometry_hdf == out.resolve() and out.is_file()
     assert result.file_version == (label or "")
@@ -443,57 +488,429 @@ def test_compute_opt_out_warns_and_proceeds(pair, tmp_path, monkeypatch, caplog,
     assert result.version_warning and shown in result.version_warning
     assert src.name in result.version_warning
     assert result.options["allow_file_version_mismatch"] is True
+    assert result.options["require_supported_version"] is False
     assert result.writeback["file_version"] == result.file_version
     assert out.name in result.writeback["version_warning"]  # the receipt names the written copy
     d = result.to_dict()
     assert d["file_version"] == result.file_version and d["version_warning"] == result.version_warning
     logged = [r.getMessage() for r in caplog.records if r.name == RP_LOGGER and r.levelname == "WARNING"]
-    assert sum("allow_file_version_mismatch=True" in m for m in logged) == 1  # logged once, not per step
+    assert sum("proceeding with a warning" in m for m in logged) == 1  # logged once, not per step
 
 
-def test_compute_supported_version_records_no_warning(pair, tmp_path, monkeypatch):
+@pytest.mark.parametrize("label", list(rp.SUPPORTED_FILE_VERSIONS))
+def test_compute_supported_version_records_no_warning(pair, tmp_path, monkeypatch, label):
     _, src = pair
-    _as_701(src)
+    _set_file_version(src, label)
     _fake_engine(monkeypatch, tmp_path)
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ExperimentalWarning)
-        result = GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf")
-    assert result.file_version == rp.SUPPORTED_FILE_VERSIONS[0]
+        warnings.simplefilter("error", ExperimentalWarning)
+        warnings.filterwarnings("ignore", "compute_rust_experimental", ExperimentalWarning)
+        warnings.filterwarnings("ignore", ".*LC Hash", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(
+            src, out_path=tmp_path / "o.g02.hdf", require_supported_version=True)
+    assert result.file_version == label
     assert result.version_warning is None
+    assert result.notices == [] and result.corrections == []
 
 
 def test_write_bundle_opt_out_records_version(pair, tmp_path):
     native, rust = pair
     bundle = _bundle_from(native, tmp_path / "b")
     with pytest.warns(ExperimentalWarning, match="File Version"):
-        receipt = rp.write_bundle(rust, bundle, allow_file_version_mismatch=True)
+        receipt = rp.write_bundle(rust, bundle)
     assert receipt["file_version"].startswith("HEC-RAS 6")
     assert "results may differ" in receipt["version_warning"]
 
 
 def test_harness_conversion_decision():
     v701 = rp.SUPPORTED_FILE_VERSIONS[0]
-    v702 = "HEC-RAS 7.0.2 November 2026"
+    v71 = OTHER_LABEL
     v64 = "HEC-RAS 6.4 June 2023"
-    # Strict: anything but 7.0.1 is converted (and then checked again).
-    assert rp._needs_native_conversion(v701, True, "7.0.1", False) is False
-    assert rp._needs_native_conversion(v702, True, "7.0.2", False) is True
-    assert rp._needs_native_conversion(None, None, "7.0.1", True) is True
-    assert rp._needs_native_conversion(v701, False, "7.0.1", True) is True
-    # Opt-out: a label already matching the native side is used as is.
-    assert rp._needs_native_conversion(v702, True, "7.0.2", True) is False
-    assert rp._needs_native_conversion(v64, True, "7.0.2", True) is True
-    assert rp._needs_native_conversion(v64, True, "7.0.1", True) is True
+    for strict in (False, True):
+        # Supported labels are used as is, whichever native version runs.
+        for label in (v701, V702):
+            for native in ("7.0.1", "7.0.2"):
+                assert rp._needs_native_conversion(label, True, native, strict) is False
+        # Incomplete or missing HDFs are always converted.
+        assert rp._needs_native_conversion(None, None, "7.0.2", strict) is True
+        assert rp._needs_native_conversion(v701, False, "7.0.1", strict) is True
+        assert rp._needs_native_conversion(v64, True, "7.0.2", strict) is True
+    # Not strict: an unsupported label already naming the native version is used as is.
+    assert rp._needs_native_conversion(v71, True, "7.1", False) is False
+    assert rp._needs_native_conversion(v71, True, "7.1", True) is True
+
+
+def test_default_native_version_prefers_newest_checked():
+    assert rp.default_hecras_version({"6.6": "x", "7.0.1": "y", "7.0.2": "z"}) == "7.0.2"
+    assert rp.default_hecras_version({"6.6": "x", "7.0.1": "y"}) == "7.0.1"
+    with pytest.raises(RustPreprocessError, match="hecras_version"):
+        rp.default_hecras_version({"6.6": "x", "7.0": "y"})
+    assert rp.CHECKED_HECRAS_VERSIONS == ("7.0.2", "7.0.1")
+
+
+# ---------------------------------------------------------------------------
+# Engine notices and corrections
+# ---------------------------------------------------------------------------
+
+V1_NOTICE = {
+    "id": rp.V1_NOTICE_ID,
+    "message": "This geometry has line terrain modifications grouped by System Name. ... " + rp.V1_URL,
+    "url": rp.V1_URL,
+    "layers": ["Levees"],
+}
+
+
+def test_engine_notices_report_then_manifest():
+    assert rp.engine_notices({"notices": []}) == []
+    assert rp.engine_notices({}) == []  # an engine without notices
+    assert rp.engine_notices({"notices": [V1_NOTICE]}) == [V1_NOTICE]
+    assert rp.engine_notices(None, {"notices": [V1_NOTICE]}) == [V1_NOTICE]
+    assert rp.engine_corrections({"notices": []}) == []
+    assert rp.engine_corrections({"corrections": [{"id": "x"}]}) == [{"id": "x"}]
+
+
+W1_CORR = {"id": "hecras-rotated-ellipse-face-crossings", "name": "rotated-ellipse face crossings",
+           "layers": ["Basin"]}
+
+
+def test_engine_correction_options():
+    assert rp.ENGINE_CORRECTIONS == {"rotated-ellipse-crossings": "--correct-rotated-ellipse-crossings"}
+    with pytest.raises(ValueError, match="corrections"):
+        rp._engine_options(True, "introsort", None, None, corrections=["made-up"])
+    assert rp._engine_options(True, "introsort", None, None)["corrections"] == []
+    opts = rp._engine_options(True, "introsort", None, None, corrections=[rp.W1_CORRECTION])
+    assert opts["corrections"] == [rp.W1_CORRECTION]
+    assert rp.engine_corrections(None, {"corrections": [W1_CORR]}) == [W1_CORR]
+
+
+def _fake_engine_with(monkeypatch, tmp_path, corrections):
+    seen = []
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+        path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        seen.append(dict(options))
+        _bundle_from(Path(geom_hdf), Path(out_bundle))
+        corr = corrections if options.get("corrections") else []
+        m = json.loads((Path(out_bundle) / "manifest.json").read_text())
+        m["corrections"] = corr
+        (Path(out_bundle) / "manifest.json").write_text(json.dumps(m))
+        return {"areas": [], "notices": [], "corrections": corr}, ["ras-preprocess"]
+
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    return seen
+
+
+def test_compute_with_correction_marks_the_file(pair, tmp_path, monkeypatch, caplog):
+    _, src = pair
+    _as_701(src)
+    seen = _fake_engine_with(monkeypatch, tmp_path, [W1_CORR])
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    out = tmp_path / "o.g02.hdf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(
+            src, out_path=out, correct_rotated_ellipse_crossings=True)
+    assert seen[0]["corrections"] == [rp.W1_CORRECTION]
+    assert result.corrections == [W1_CORR] and result.to_dict()["corrections"] == [W1_CORR]
+    assert result.options["correct_rotated_ellipse_crossings"] is True
+    with h5py.File(out, "r") as f:
+        assert rp._decode(f.attrs[rp.CORRECTIONS_ATTR]) == W1_CORR["id"]
+    assert f"/@{rp.CORRECTIONS_ATTR}" in result.currency["attributes_changed"]
+    assert any("depart from native" in r.getMessage() for r in caplog.records)
+    # A later native-equivalent write into the same file clears the stale mark.
+    _fake_engine_with(monkeypatch, tmp_path, [W1_CORR])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        again = GeomPreprocessor.compute_rust_experimental(out, in_place=True)
+    Path(again.writeback["backup"]).unlink(missing_ok=True)
+    assert again.corrections == []
+    with h5py.File(out, "r") as f:
+        assert rp.CORRECTIONS_ATTR not in f.attrs
+    assert again.writeback["corrections_attribute"] == {"before": W1_CORR["id"], "after": None}
+
+
+def test_compute_without_correction_writes_no_mark(pair, tmp_path, monkeypatch):
+    _, src = pair
+    _as_701(src)
+    seen = _fake_engine_with(monkeypatch, tmp_path, [W1_CORR])
+    out = tmp_path / "o.g02.hdf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(src, out_path=out)
+    assert seen[0]["corrections"] == [] and result.corrections == []
+    assert result.options["correct_rotated_ellipse_crossings"] is False
+    with h5py.File(out, "r") as f:
+        assert rp.CORRECTIONS_ATTR not in f.attrs
+
+
+def test_correction_effect_reports_faces_and_max_difference(chippewa_area):
+    t = chippewa_area
+    corrected = {(AREA, "Faces Minimum Elevation"): _bump(t, "Faces Minimum Elevation", {3, 7}, 0.25),
+                 (AREA, "Cells Minimum Elevation"): np.asarray(t["Cells Minimum Elevation"])}
+    eff = rp._correction_effect({AREA: t}, corrected, 20)
+    by = _by_name(eff)
+    fm = by["Faces Minimum Elevation"]
+    assert fm.status == "different" and fm.ids_different == [3, 7] and fm.id_kind == "face"
+    assert fm.max_abs_diff == pytest.approx(0.25)
+    assert by["Cells Minimum Elevation"].bitwise
+    report = RustEquivalenceReport(
+        verdict="equivalent", project_folder=Path("."), geometry="g.g01.hdf", hecras_version="7.0.2",
+        engine=None, options={}, tolerance=None, corrections=[W1_CORR], correction_effect=eff)
+    md = report.to_markdown()
+    assert "Opt-in correction effect" in md and W1_CORR["id"] in md
+    assert report.to_dict()["correction_effect"][0]["dataset"] in {"Cells Minimum Elevation", "Faces Minimum Elevation"}
+
+
+def test_compute_passes_notices_through_and_logs_once(pair, tmp_path, monkeypatch, caplog):
+    _, src = pair
+    _as_701(src)
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+        path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        _bundle_from(Path(geom_hdf), Path(out_bundle))
+        return {"areas": [], "notices": [V1_NOTICE, V1_NOTICE]}, ["ras-preprocess"]
+
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf")
+    assert result.notices == [V1_NOTICE, V1_NOTICE]
+    assert result.to_dict()["notices"] == result.notices
+    logged = [r.getMessage() for r in caplog.records if rp.V1_NOTICE_ID in r.getMessage()]
+    assert len(logged) == 1 and "Levees" in logged[0]
+
+
+def test_strict_mode_passes_engine_flag(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, capture_output, text, timeout):
+        seen["cmd"] = cmd
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [V1_NOTICE]}))
+        return type("P", (), {"returncode": 0, "stderr": "ras-preprocess: notice: ...", "stdout": ""})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+    opts = rp._engine_options(True, "introsort", None, None, require_supported_version=True)
+    report, cmd = rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None, options=opts)
+    assert "--require-supported-version" in cmd and "--target-ras-version" not in cmd
+    assert rp.engine_notices(report) == [V1_NOTICE]
+    _, cmd = rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None,
+                           options=rp._engine_options(True, "introsort", None, None))
+    assert "--require-supported-version" not in cmd
 
 
 def test_report_records_file_version_warning(tmp_path):
-    msg = "g.g01.hdf: File Version 'HEC-RAS 7.0.2 November 2026' is not supported ... results may differ"
+    msg = f"g.g01.hdf: File Version '{OTHER_LABEL}' is not ... results may differ"
     report = RustEquivalenceReport(
         verdict="refused", project_folder=tmp_path, geometry="g.g01.hdf", hecras_version="7.0.2",
         engine=None, options={"allow_file_version_mismatch": True}, tolerance=None,
-        file_version="HEC-RAS 7.0.2 November 2026", version_warning=msg)
+        file_version=OTHER_LABEL, version_warning=msg, notices=[V1_NOTICE])
     j, m = report.write(tmp_path)
     d = json.loads(j.read_text(encoding="utf-8"))
-    assert d["file_version"] == "HEC-RAS 7.0.2 November 2026" and d["version_warning"] == msg
+    assert d["file_version"] == OTHER_LABEL and d["version_warning"] == msg
+    assert d["notices"] == [V1_NOTICE] and d["corrections"] == [] and d["expected_differences"] == []
+    assert d["correction_effect"] == []
     md = m.read_text(encoding="utf-8")
-    assert "HEC-RAS 7.0.2 November 2026" in md and "File Version mismatch" in md
+    assert OTHER_LABEL in md and "File Version mismatch" in md
+    assert rp.V1_NOTICE_ID in md and "`Levees`" in md
+
+
+# ---------------------------------------------------------------------------
+# Expected differences: V-1 against a native 7.0.1 oracle
+# ---------------------------------------------------------------------------
+
+
+def _feature(name, pts, reach=20.0, et="Use Profile", tol=0.5):
+    return {"name": name, "elevation_type": et, "tolerance": tol, "max_reach": reach,
+            "points": np.asarray(pts, float)}
+
+
+def test_v1_skipped_features_follow_the_engine_rule():
+    # ID order: lone 0, system "A" = 1 -> 2 (end of 1 meets start of 2), lone 3, system "B" = 4 -> 5.
+    feats = [
+        _feature("", [[0, 0], [100, 0]]),
+        _feature("A", [[0, 50], [100, 50]]),
+        _feature("A", [[110, 50], [200, 50]]),     # starts 10 ft from feature 1's end
+        _feature("", [[0, 200], [100, 200]], reach=7.0),
+        _feature("B", [[0, 300], [100, 300]]),
+        _feature("B", [[100, 300], [200, 300]], reach=30.0),
+    ]
+    of, systems = rp.ground_line_systems(feats)
+    assert of == [None, 0, 0, None, 1, 1] and systems == [[1, 2], [4, 5]]
+    skipped = rp.v1_skipped_features(feats)
+    # Cutoff = feature 2 (last member of the first multi-member system): 3 and system B are skipped.
+    assert [r for _, r in skipped] == [7.0, 30.0]
+    assert len(skipped[1][0]) == 4  # both members' points
+    # Same name but too far apart: not one system, so nothing is skipped.
+    far = [feats[0], feats[1], _feature("A", [[300, 50], [400, 50]]), feats[3]]
+    assert rp.v1_skipped_features(far) == []
+    # Different Elev Pt Tolerance: not joined either.
+    tol = [feats[1], _feature("A", [[110, 50], [200, 50]], tol=1.0), feats[3]]
+    assert rp.v1_skipped_features(tol) == []
+
+
+def test_polyline_distance():
+    assert rp.polyline_distance(np.array([[0, -1], [0, 1]]), np.array([[-1, 0], [1, 0]])) == 0.0
+    assert rp.polyline_distance(np.array([[0, 5], [10, 5]]), np.array([[0, 0], [10, 0]])) == pytest.approx(5.0)
+    assert rp.polyline_distance(np.array([[13, 4], [20, 4]]), np.array([[0, 0], [10, 0]])) == pytest.approx(5.0)
+
+
+def _perturb_profiles(t, faces, dz=1.0, add_point=()):
+    """Copy of an area's arrays with face profiles of ``faces`` changed (optionally one point added)."""
+    out = dict(t)
+    info = np.asarray(t["Faces Profile Info"]).copy()
+    vals = np.asarray(t["Faces Profile Values"])
+    pieces, starts = [], []
+    pos = 0
+    for j in range(info.shape[0]):
+        s0, n = int(info[j, 0]), int(info[j, 1])
+        seg = vals[s0:s0 + n].copy()
+        if j in faces:
+            seg[:, 1] += np.float32(dz)
+        if j in add_point:
+            seg = np.vstack([seg, seg[-1:]])
+        pieces.append(seg)
+        starts.append((pos, len(seg)))
+        pos += len(seg)
+    out["Faces Profile Values"] = np.vstack(pieces).astype(vals.dtype)
+    out["Faces Profile Info"] = np.asarray(starts, dtype=info.dtype)
+    return out
+
+
+def _bump(t, name, ids, dz=0.5):
+    a = np.asarray(t[name]).copy()
+    a[list(ids)] = a[list(ids)] + np.asarray(dz, a.dtype)
+    return a
+
+
+@pytest.fixture(scope="module")
+def chippewa_area(geom_hdf):
+    """The real Chippewa mesh. Its HEC-RAS 6.4 HDF has no face profiles or face-point
+    elevations, so those two products are added, packed as HEC-RAS 7 packs them."""
+    with h5py.File(geom_hdf, "r") as f:
+        t = rp._read_area(f, AREA)
+    n_faces = len(t["Faces FacePoint Indexes"])
+    if "Faces Profile Info" not in t:
+        counts = np.full(n_faces, 3, np.int32)
+        starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int32)
+        t["Faces Profile Info"] = np.stack([starts, counts], axis=1)
+        st = np.tile(np.array([0.0, 5.0, 10.0], np.float32), n_faces)
+        z = np.repeat(np.asarray(t["Faces Minimum Elevation"], np.float32), 3)
+        t["Faces Profile Values"] = np.stack([st, z], axis=1).astype(np.float32)
+    if "FacePoints Elevation" not in t:
+        t["FacePoints Elevation"] = np.zeros(len(t["FacePoints Coordinate"]), np.float32)
+    return t
+
+
+def _v1_case(t, root, extra_face=None):
+    rust = _perturb_profiles(t, set(root) | ({extra_face} if extra_face is not None else set()),
+                             add_point={root[0]})
+    fpi = np.asarray(t["Faces FacePoint Indexes"])
+    fci = np.asarray(t["Faces Cell Indexes"])
+    rust["Faces Minimum Elevation"] = _bump(t, "Faces Minimum Elevation", root)
+    rust["FacePoints Elevation"] = _bump(t, "FacePoints Elevation", {int(fpi[root[0], 0])})
+    cell = int(fci[root[0], 0])
+    rust["Cells Minimum Elevation"] = _bump(t, "Cells Minimum Elevation", {cell}, 0.01)
+    return rust, cell
+
+
+def _gate(faces_in_gate):
+    return lambda faces: np.isin(np.asarray(faces), list(faces_in_gate))
+
+
+def test_v1_all_explained_differences_pass(chippewa_area):
+    t = chippewa_area
+    root = [10, 11, 12]
+    rust, _ = _v1_case(t, root)
+    comparisons = rp.compare_area_arrays(AREA, t, rust)
+    assert any(not c.passed for c in comparisons)
+    entries = rp.classify_v1_differences(AREA, t, rust, comparisons, _gate(root), V1_NOTICE)
+    by = _by_name(comparisons)
+    for name in ("Faces Profile Values", "Faces Profile Info", "Faces Minimum Elevation",
+                 "FacePoints Elevation", "Cells Minimum Elevation"):
+        assert by[name].status == "expected_difference" and by[name].passed, name
+        assert any("defect V-1, fixed in 7.0.2" in label for label in by[name].labels)
+    assert all(c.passed for c in comparisons)
+    assert {e["dataset"] for e in entries} >= {"Faces Profile Values", "Cells Minimum Elevation"}
+    e = next(e for e in entries if e["dataset"] == "Faces Profile Values")
+    assert e["ids"] == root and e["all_explained"] and e["url"] == rp.V1_URL and e["layers"] == ["Levees"]
+
+
+def test_v1_outside_the_gate_stays_a_mismatch(chippewa_area):
+    t = chippewa_area
+    root = [10, 11, 12]
+    rust, _ = _v1_case(t, root, extra_face=500)
+    comparisons = rp.compare_area_arrays(AREA, t, rust)
+    entries = rp.classify_v1_differences(AREA, t, rust, comparisons, _gate(root), V1_NOTICE)
+    by = _by_name(comparisons)
+    prof = by["Faces Profile Values"]
+    assert prof.status == "different" and not prof.passed
+    assert any("1 unexplained" in label for label in prof.labels)
+    e = next(e for e in entries if e["dataset"] == "Faces Profile Values")
+    assert e["n_explained"] == 3 and e["unexplained_ids"] == [500] and not e["all_explained"]
+    # Derived datasets confined to the root faces are still explained.
+    assert by["Faces Minimum Elevation"].status == "expected_difference"
+
+
+def test_v1_derived_difference_without_a_profile_difference_is_unexplained(chippewa_area):
+    t = chippewa_area
+    root = [10, 11, 12]
+    rust, cell = _v1_case(t, root)
+    # A cell minimum and a Manning's n value change far from the root faces.
+    fci = np.asarray(t["Faces Cell Indexes"])
+    far = next(c for c in range(len(t["Cells Minimum Elevation"])) if c not in set(fci[root].ravel()))
+    rust["Cells Minimum Elevation"] = _bump(rust, "Cells Minimum Elevation", {far}, 0.01)
+    rust["Cells Center Manning's n"] = _bump(t, "Cells Center Manning's n", {far}, 0.01)
+    comparisons = rp.compare_area_arrays(AREA, t, rust)
+    rp.classify_v1_differences(AREA, t, rust, comparisons, _gate(root), V1_NOTICE)
+    by = _by_name(comparisons)
+    assert by["Cells Minimum Elevation"].status == "different"
+    assert by["Cells Center Manning's n"].status == "different"  # V-1 never touches Manning's n
+    assert not any("V-1" in label for label in by["Cells Center Manning's n"].labels)
+
+
+def test_v1_nothing_in_gate_explains_nothing(chippewa_area):
+    t = chippewa_area
+    rust, _ = _v1_case(t, [10, 11, 12])
+    comparisons = rp.compare_area_arrays(AREA, t, rust)
+    entries = rp.classify_v1_differences(AREA, t, rust, comparisons, _gate([]), V1_NOTICE)
+    assert entries == []
+    assert all(c.status != "expected_difference" for c in comparisons)
+
+
+def test_v1_face_gate_uses_face_lines(chippewa_area):
+    t = chippewa_area
+    lines = rp.face_polylines(t, [10])
+    mid = lines[0].mean(axis=0)
+    feature = (np.array([mid - [1.0, 0.0], mid + [1.0, 0.0]]), 2.0)
+    gate = rp.v1_face_gate(t, [feature])
+    mask = gate(np.arange(len(t["Faces FacePoint Indexes"])))
+    assert mask[10]
+    assert mask.sum() < 50  # local, not the whole mesh
+
+
+def test_report_lists_expected_differences(tmp_path):
+    entry = {"area": AREA, "dataset": "Faces Profile Values", "id_kind": "face", "defect": "V-1",
+             "reason": rp.V1_REASON, "notice_id": rp.V1_NOTICE_ID, "url": rp.V1_URL, "layers": ["Levees"],
+             "n_explained": 3, "n_unexplained": 0, "ids": [10, 11, 12], "unexplained_ids": [],
+             "all_explained": True}
+    report = RustEquivalenceReport(
+        verdict="equivalent", project_folder=tmp_path, geometry="g.g01.hdf", hecras_version="7.0.1",
+        engine=None, options={}, tolerance=None, notices=[V1_NOTICE], expected_differences=[entry])
+    assert report.summary()["expected_differences"] == [f"{AREA}/Faces Profile Values"]
+    md = report.to_markdown()
+    assert "Expected differences" in md and rp.V1_REASON in md and rp.V1_URL in md
+
+
+def test_v1_run_requires_the_rule_to_reproduce_the_notice(geom_hdf, chippewa_area):
+    # Chippewa has no ground-line layer named in the notice: nothing may be explained.
+    t = chippewa_area
+    rust, _ = _v1_case(t, [10, 11, 12])
+    comparisons = rp.compare_area_arrays(AREA, t, rust)
+    notes = []
+    entries = rp._classify_v1_run(geom_hdf, {AREA: t}, {AREA: rust}, comparisons, V1_NOTICE, 20, notes)
+    assert entries == [] and any("no difference is classified as expected" in n for n in notes)
+    assert all(c.status != "expected_difference" for c in comparisons)
