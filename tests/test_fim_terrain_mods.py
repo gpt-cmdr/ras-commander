@@ -345,6 +345,20 @@ def test_forms_the_engine_refuses_are_refused_first(tmp_path, build, reason, ver
 
 
 @pytest.mark.parametrize("version", ["6.6", "6.7", "7.0.1"])
+def test_opt_in_stages_terrain_sampled_boundary(tmp_path, version):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        polygon = _polygon(f["Modifications"], "Sampled", 0, gen=1)
+        _control_point_group(polygon, [[5.0, 5.0]], [41.0])
+    layer, = _terrain_mods.read_layers(
+        hdf, hecras_version=version, sample_terrain_boundaries=True,
+    )
+    assert layer["features"][0]["generate_boundary"] is True
+    assert layer["features"][0]["profile"] == []
+    assert layer["control_points"][0]["elevation"] == 41.0
+
+
+@pytest.mark.parametrize("version", ["6.6", "6.7", "7.0.1"])
 def test_perimeter_control_point_outside_the_ring_sets_the_boundary(tmp_path, version):
     """The only boundary form the 6.6 rule accepts: a control point outside the
     ring within Elev Pt Tolerance (inside points are mass points)."""

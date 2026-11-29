@@ -366,12 +366,15 @@ def build(
     hecras_version: Optional[str] = None,
     ras_object=None,
     basis: str = BASIS_EXPORT,
+    sample_terrain_boundaries: bool = False,
 ) -> dict:
     """Write the effective terrain GeoTIFF; return the receipt (also written as JSON)."""
     import rasterio
 
     if basis not in BASES:
         raise ValueError(f"basis must be one of {BASES}, not {basis!r}")
+    if sample_terrain_boundaries and basis != BASIS_EXPORT:
+        raise ValueError("sample_terrain_boundaries requires basis='export'")
 
     output_path = Path(output_path)
     if output_path.suffix.lower() not in (".tif", ".tiff"):
@@ -386,6 +389,16 @@ def build(
             f"engine lacks {METHOD_ID}; install ras-commander-fast-map with effective-terrain support "
             "or export the terrain through RAS Mapper"
         )
+    if sample_terrain_boundaries:
+        capability = (_record(engine) or {}).get("terrain_sampled_boundaries")
+        if (not isinstance(capability, dict)
+                or capability.get("request_field") != "sample_terrain_boundaries"
+                or capability.get("schema") != SCHEMA_V2
+                or capability.get("basis") != BASIS_EXPORT
+                or not engine_supports(engine, modifications=True)):
+            raise FimUnsupportedError(
+                "the engine does not advertise terrain-sampled polygon boundaries for export"
+            )
     if basis == BASIS_STORED_MAP and not engine_supports_basis(engine, basis):
         raise FimUnsupportedError(
             f"engine does not advertise the effective-terrain basis {basis!r} "
@@ -436,6 +449,7 @@ def build(
             length_units=_terrain_mods.project_length_units(
                 info["terrain_hdf"], rasmap_path, ras_object),
             hecras_version=version,
+            sample_terrain_boundaries=sample_terrain_boundaries,
         )
     v2 = engine_supports(engine, modifications=True)
     with rasterio.open(info["tif"]) as src:
@@ -488,6 +502,8 @@ def build(
         }
         if v2:
             request["modification_layers"] = layers
+            if sample_terrain_boundaries:
+                request["sample_terrain_boundaries"] = True
             if layers and version != "7.0.1":
                 request["hecras_version"] = version
         if basis != BASIS_EXPORT:

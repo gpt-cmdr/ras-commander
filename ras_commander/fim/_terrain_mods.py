@@ -346,7 +346,8 @@ def _perimeter_control_points(ring, control_points, shape_z, tolerance) -> int:
     return count
 
 
-def _polygon_layer(name, group, priority, length_units, hecras_version) -> dict:
+def _polygon_layer(name, group, priority, length_units, hecras_version, *,
+                   sample_terrain_boundaries=False) -> dict:
     control_points = _control_points(group, name)
     attrs = group["Attributes"][()]
     info = group["Polygon Info"][()]
@@ -391,7 +392,7 @@ def _polygon_layer(name, group, priority, length_units, hecras_version) -> dict:
             rings.append(ring.tolist())
             if z_column is not None:
                 vertex_z.extend(block[:, z_column].tolist())
-        if generate and part_count == 1 and not _perimeter_control_points(
+        if generate and not sample_terrain_boundaries and part_count == 1 and not _perimeter_control_points(
                 rings[0], control_points, shape_z, _float(row, "Elev Pt Tolerance")):
             # As the engine decides: only a control point outside the ring and
             # within Elev Pt Tolerance sets a boundary elevation; one inside the
@@ -683,7 +684,8 @@ def has_layers(terrain_hdf) -> bool:
 
 
 def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
-                hecras_version: str = "7.0.1") -> list:
+                hecras_version: str = "7.0.1", *,
+                sample_terrain_boundaries: bool = False) -> list:
     """Every modification layer of ``terrain_hdf`` as engine request layers.
 
     Args:
@@ -694,6 +696,8 @@ def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
         hecras_version: An engine rule from :data:`HECRAS_VERSIONS` (see
             :func:`hecras_version_for`); forms the engine refuses under that
             rule are refused here.
+        sample_terrain_boundaries: Stage polygons that require experimental
+            terrain sampling when the calling engine advertises support.
 
     Raises:
         FimUnsupportedError: a layer or feature is not a qualified form.
@@ -735,7 +739,10 @@ def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
             if kind == "Levee":
                 staged = _ground_line_layer(name, layer, priority, length_units, hecras_version)
             elif kind == "Polygon":
-                staged = _polygon_layer(name, layer, priority, length_units, hecras_version)
+                staged = _polygon_layer(
+                    name, layer, priority, length_units, hecras_version,
+                    sample_terrain_boundaries=sample_terrain_boundaries,
+                )
             else:
                 staged = _ellipse_layer(name, layer, priority)
             if staged["features"]:

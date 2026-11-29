@@ -1407,13 +1407,14 @@ class RasFim:
         hecras_version: Optional[str] = None,
         ras_object: Any = None,
         basis: str = "export",
+        sample_terrain_boundaries: bool = False,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
         Writes the float32 grid ``RasTerrain.export_rasmapper_terrain(
         downsample_factor=1, rasterize_modifications=False)`` obtains from
-        RasMapperLib, without HEC-RAS: stitch TIN first, then the sources in
-        proven priority order (``Priority`` attributes or the terrain VRT),
+        RasMapperLib, without HEC-RAS. The sources are sampled in proven
+        priority order (``Priority`` attributes or the terrain VRT),
         each answering where its four surrounding pixel centres are valid and
         in its level-0 footprint, rounded to binary32 and 1/32 as RAS Mapper
         stores terrain. Output: 256 x 256 tiled DEFLATE GeoTIFF, nodata
@@ -1460,6 +1461,9 @@ class RasFim:
                 ``reason`` ``"unqualified_hecras_version"``.
             ras_object: Optional initialized RAS project whose HEC-RAS
                 version selects ``hecras_version``.
+            sample_terrain_boundaries: Opt in to experimental polygon
+                perimeter sampling on the export basis. Requires a Fast-Map
+                executable that advertises terrain-sampled boundaries.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1532,6 +1536,7 @@ class RasFim:
             threads=threads, max_working_mib=max_working_mib, timeout=timeout,
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
+            sample_terrain_boundaries=sample_terrain_boundaries,
         )
 
     @staticmethod

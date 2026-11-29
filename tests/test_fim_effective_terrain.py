@@ -32,6 +32,17 @@ def _engine_with_method():
         return False
 
 
+def test_sampled_boundaries_require_advertised_engine_before_input_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(_effective_terrain._engine, "find_engine", lambda _: Path("engine"))
+    monkeypatch.setattr(_effective_terrain, "engine_supports", lambda *a, **kw: True)
+    monkeypatch.setattr(_effective_terrain, "_record", lambda _: {})
+    with pytest.raises(FimUnsupportedError, match="does not advertise terrain-sampled"):
+        RasFim.build_effective_terrain(
+            tmp_path / "missing.hdf", tmp_path / "out.tif", sample_terrain_boundaries=True,
+        )
+    assert not (tmp_path / "out.tif").exists()
+
+
 def test_source_groups_follow_proven_priority(tmp_path):
     hdf = _terrain(tmp_path, ["coarse", "channel"], priorities=[1, 0], vrt=["channel", "coarse"])
     info = RasFim.top_priority_terrain_source(hdf)
