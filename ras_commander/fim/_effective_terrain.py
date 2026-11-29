@@ -94,6 +94,11 @@ def engine_supports(engine: Path, modifications: bool = False) -> bool:
     return bool(ids & {METHOD_ID, METHOD_ID_V2})
 
 
+def can_stage_shape_z(record: dict) -> bool:
+    """Whether the engine record advertises the single-ring XYZ polygon form."""
+    return bool(record.get("modifications", {}).get("supported", {}).get("polygon", {}).get("shape_z"))
+
+
 def engine_supports_basis(engine: Path, basis: str) -> bool:
     """Whether ``engine`` builds the effective terrain on ``basis``.
 
@@ -439,9 +444,9 @@ def _stage_base_overview(info: dict, source: dict, work: Path, factor: int) -> t
                 "US survey feet on an exact export grid divisible by the requested factor"
             )
         registered_cell = max((bounds.right - bounds.left) / width, (bounds.top - bounds.bottom) / height)
-        if registered_cell != cell:
+        if not isfinite(registered_cell * factor) or registered_cell <= 0:
             raise FimUnsupportedError(
-                "experimental downsampling requires equal affine and extent-derived cell sizes"
+                "experimental downsampling requires a finite, positive extent-derived cell size"
             )
         overviews = original.overviews(1)
         crs = original.crs
@@ -480,7 +485,7 @@ def _stage_base_overview(info: dict, source: dict, work: Path, factor: int) -> t
         "path": str(tif), "mask": {"path": mask_name, "dtype": "|u1", "shape": mask_shape},
     }
     return {
-        "origin_x": transform.c, "origin_y": transform.f, "cell_size": cell * factor,
+        "origin_x": transform.c, "origin_y": transform.f, "cell_size": registered_cell * factor,
         "width": width // factor, "height": height // factor,
     }, level
 
@@ -596,7 +601,6 @@ def build(
         # The engine's advertised release table, else the Fast-Map 0.18.0
         # mapping; a release without a rule is refused (RAS Mapper export).
         rules = record.get("hecras_versions")
-        polygon_caps = record.get("modifications", {}).get("supported", {}).get("polygon", {})
         if hecras_version is not None:
             version, version_basis = _terrain_mods.hecras_version_for(hecras_version, rules), "argument"
         else:
@@ -614,7 +618,7 @@ def build(
                 info["terrain_hdf"], rasmap_path, ras_object),
             hecras_version=version,
             should_sample_terrain_boundaries=should_sample_terrain_boundaries,
-            can_use_shape_z=bool(polygon_caps.get("shape_z")),
+            can_use_shape_z=can_stage_shape_z(record),
         )
     with rasterio.open(info["tif"]) as src:
         crs = src.crs

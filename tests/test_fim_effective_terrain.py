@@ -312,17 +312,8 @@ def test_publication_refuses_overlapping_writer(tmp_path, monkeypatch):
     assert json.loads(sidecar.read_text()) == {"writer": "first"}
 
 
-def test_overview_refuses_fractional_registration_with_unqualified_grid(tmp_path):
-    path = tmp_path / "fractional.tif"
-    with rasterio.open(path, "w", driver="GTiff", width=64, height=32, count=1, dtype="float32",
-                       crs="EPSG:2275", transform=rasterio.Affine(3.28, 0, 740000, 0, -3.28, 3800000),
-                       nodata=-9999):
-        pass
-    with pytest.raises(FimUnsupportedError, match="equal affine and extent-derived cell sizes"):
-        _effective_terrain._stage_base_overview({}, {"path": path}, tmp_path, 2)
-
-
-def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cell", [4.0, 3.28])
+def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, monkeypatch, cell):
     from types import SimpleNamespace
 
     from rasterio.enums import Resampling
@@ -333,10 +324,13 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
     values = np.arange(64 * 32, dtype=np.float32).reshape(32, 64)
     with rasterio.open(
         original, "w", driver="GTiff", width=64, height=32, count=1, dtype="float32",
-        crs="EPSG:2275", transform=from_origin(740000, 3800000, 4, 4), nodata=-9999,
+        crs="EPSG:2275", transform=from_origin(740000, 3800000, cell, cell), nodata=-9999,
     ) as dataset:
         dataset.write(values, 1)
         dataset.build_overviews([2], Resampling.average)
+    registered_cell = max(((740000 + 64 * cell) - 740000) / 64, (3800000 - (3800000 - 32 * cell)) / 32)
+    if cell != 4.0:
+        assert cell != registered_cell
     with h5py.File(hdf, "a") as file:
         registered = file["Terrain/T.only"].create_group("1")
         mask = np.full((1, 65536), 3, dtype=np.uint8)
@@ -353,7 +347,7 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
         request = json.loads(request_path.read_text(encoding="utf-8"))
         assert request["schema"] == S2
         assert request["grid"] == {"origin_x": 740000, "origin_y": 3800000, "width": 16,
-                                    "height": 8, "cell_size": 16}
+                                    "height": 8, "cell_size": registered_cell * 4}
         source = request["sources"][0]
         assert Path(source["path"]) == original
         staged = source["base_overview"]
@@ -361,7 +355,7 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
         with rasterio.open(staged["path"]) as dataset:
             with rasterio.open(original, overview_level=0) as reference:
                 np.testing.assert_array_equal(dataset.read(1), reference.read(1))
-            assert dataset.transform.a == 8
+            assert dataset.transform.a == cell * 2
         out.mkdir()
         (out / "effective_terrain.tif").write_bytes(b"tif")
         (out / "report.json").write_text(json.dumps({"status": "complete", "grid": request["grid"]}))

@@ -68,6 +68,30 @@ def test_public_api_is_exported():
     assert RasFim.TERRAIN_MODIFICATIONS_SCHEMA == "ras-commander-terrain-modifications/1"
 
 
+@pytest.mark.parametrize("advertises_shape_z", [False, True])
+def test_shape_z_preflight_matches_engine_capability(tmp_path, monkeypatch, advertises_shape_z):
+    from ras_commander.fim import _engine
+
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as file:
+        g = _set_attr(_polygon(file["Modifications"], "XYZ", 0), "Use ShapeFile Z Elevations", 1)
+        ring = g["Polygon Points"][()]
+        del g["Polygon Points"]
+        points = g.create_dataset("Polygon Points", data=np.column_stack([ring, [3, 2, 1, 2, 3]]))
+        points.attrs["Column"] = [b"X", b"Y", b"Z"]
+    polygon = {"shape_z": "single-ring vertex elevations"} if advertises_shape_z else {}
+    method = {"method_id": "rasmapper-effective-terrain/2", "modifications": {"supported": {"polygon": polygon}}}
+    monkeypatch.setattr(_engine, "find_engine", lambda path: tmp_path / path)
+    monkeypatch.setattr(_engine, "engine_method", lambda path: {"effective_terrain": method})
+    result = RasFim.read_terrain_modifications(hdf, engine_path="engine.exe")
+    if advertises_shape_z:
+        assert result["status"] == "staged"
+        assert result["layers"][0]["features"][0]["vertex_z"] == [3, 2, 1, 2, 3]
+    else:
+        assert result["status"] == "refused"
+        assert "shapefile Z" in result["refusal"]
+
+
 @pytest.mark.parametrize("units_line, units, version, expected", [
     ("English Units", "feet", "7.00", "7.0.1"),
     ("English Units", "feet", "7.02", "7.0.1"),
@@ -78,7 +102,7 @@ def test_matches_the_private_reader_and_documented_shape(tmp_path, monkeypatch, 
                                                          version, expected):
     # The Fast-Map 0.18.0 mapping (no advertised table); the 6.7 rule of newer
     # engines is covered by test_engine_table_selects_the_6_7_rule.
-    monkeypatch.setattr(RasFim, "_engine_hecras_versions", staticmethod(lambda path=None: None))
+    monkeypatch.setattr(RasFim, "_engine_effective_terrain_record", staticmethod(lambda path=None: {}))
     hdf = _project(tmp_path, units_line, version)
     _qualified(hdf)
     record = RasFim.read_terrain_modifications(hdf)
@@ -180,7 +204,7 @@ def test_refusals_carry_the_private_readers_reason(tmp_path, build, reason, vers
 
 @pytest.mark.parametrize("version", ["6.50", "6.41", "7.10", "5.07"])
 def test_unqualified_project_release_is_refused(tmp_path, monkeypatch, version):
-    monkeypatch.setattr(RasFim, "_engine_hecras_versions", staticmethod(lambda path=None: None))
+    monkeypatch.setattr(RasFim, "_engine_effective_terrain_record", staticmethod(lambda path=None: {}))
     hdf = _project(tmp_path, "English Units", version)
     _qualified(hdf)
     record = RasFim.read_terrain_modifications(hdf)
@@ -212,16 +236,16 @@ def test_engine_table_selects_the_6_7_rule(tmp_path, monkeypatch):
 
     def advertised(path=None):
         seen.append(path)
-        return table
+        return {"hecras_versions": table}
 
-    monkeypatch.setattr(RasFim, "_engine_hecras_versions", staticmethod(advertised))
+    monkeypatch.setattr(RasFim, "_engine_effective_terrain_record", staticmethod(advertised))
     record = RasFim.read_terrain_modifications(hdf, engine_path="engine.exe")
     assert record["status"] == "staged" and record["hecras_version"] == "6.7"
     assert seen == ["engine.exe"]
     assert RasFim.read_terrain_modifications(hdf, hecras_version="6.7 Beta 4")["hecras_version"] == "6.7"
     assert RasFim.read_terrain_modifications(hdf, hecras_version="7.0.2")["hecras_version"] == "7.0.1"
     # Without a table (Fast-Map 0.18.0) 6.7 takes the 6.6 rule.
-    monkeypatch.setattr(RasFim, "_engine_hecras_versions", staticmethod(lambda path=None: None))
+    monkeypatch.setattr(RasFim, "_engine_effective_terrain_record", staticmethod(lambda path=None: {}))
     assert RasFim.read_terrain_modifications(hdf)["hecras_version"] == "6.6"
 
 

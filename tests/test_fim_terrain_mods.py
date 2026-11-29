@@ -654,7 +654,7 @@ def test_real_engine_accepts_every_staged_field(tmp_path, version):
     Release labels map to the rule the installed engine advertises (6.7: the
     6.7 rule, or 6.6 with Fast-Map 0.18.0; 7.0.2: 7.0.1)."""
     rasterio = pytest.importorskip("rasterio")
-    rule = _terrain_mods.hecras_version_for(version, RasFim._engine_hecras_versions())
+    rule = _terrain_mods.hecras_version_for(version, RasFim._engine_effective_terrain_record().get("hecras_versions"))
     hdf = _terrain(tmp_path, ["only"], priorities=[0])
     x0, y0 = 500000.0, 4000000.0
     with h5py.File(hdf, "a") as f:
