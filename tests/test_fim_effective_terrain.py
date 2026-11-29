@@ -56,6 +56,23 @@ def test_invalid_effective_terrain_extent_refuses_before_reads(tmp_path, extent,
         )
 
 
+def test_downsample_refuses_older_engine_before_reads(tmp_path, monkeypatch):
+    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {}}, V2)
+    with pytest.raises(FimUnsupportedError, match="does not advertise single-source export overviews"):
+        RasFim.build_effective_terrain(tmp_path / "missing.hdf", tmp_path / "out.tif", downsample_factor=2)
+
+
+@pytest.mark.parametrize("factor,basis,extent", [
+    (True, "export", None), (3, "export", None), (2, "stored_map", None), (2, "export", [0, 0, 1, 1]),
+])
+def test_invalid_downsample_request_refuses_before_reads(tmp_path, factor, basis, extent):
+    with pytest.raises(ValueError, match="downsample_factor"):
+        RasFim.build_effective_terrain(
+            tmp_path / "missing.hdf", tmp_path / "out.tif", basis=basis, extent=extent,
+            downsample_factor=factor,
+        )
+
+
 def test_source_groups_follow_proven_priority(tmp_path):
     hdf = _terrain(tmp_path, ["coarse", "channel"], priorities=[1, 0], vrt=["channel", "coarse"])
     info = RasFim.top_priority_terrain_source(hdf)
@@ -185,6 +202,64 @@ def _fake_engine(monkeypatch, record, reported):
 
 V1, V2 = _effective_terrain.METHOD_ID, _effective_terrain.METHOD_ID_V2
 S1, S2 = _effective_terrain.SCHEMA, _effective_terrain.SCHEMA_V2
+
+
+def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_origin
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0], mask_tiles=1)
+    original = tmp_path / "T.only.tif"
+    values = np.arange(64 * 32, dtype=np.float32).reshape(32, 64)
+    with rasterio.open(
+        original, "w", driver="GTiff", width=64, height=32, count=1, dtype="float32",
+        crs="EPSG:2275", transform=from_origin(740000, 3800000, 4, 4), nodata=-9999,
+    ) as dataset:
+        dataset.write(values, 1)
+        dataset.build_overviews([2], Resampling.average)
+    with h5py.File(hdf, "a") as file:
+        registered = file["Terrain/T.only"].create_group("1")
+        mask = np.full((1, 65536), 3, dtype=np.uint8)
+        registered.create_dataset("Mask", data=mask)
+
+    capability = {"field": "base_overview", "scope": "single-source"}
+    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {}, "export_base_overview": capability}, V2)
+
+    def run_engine(args, what, timeout=None):
+        if what == "terrain-info":
+            return SimpleNamespace(returncode=0, stdout='{"epsg":2275}', stderr="")
+        request_path, out = Path(args[2]), Path(args[3])
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        assert request["schema"] == S2
+        assert request["grid"] == {"origin_x": 740000, "origin_y": 3800000, "width": 16,
+                                    "height": 8, "cell_size": 16}
+        source = request["sources"][0]
+        assert Path(source["path"]) == original
+        staged = source["base_overview"]
+        assert (request_path.parent / staged["mask"]["path"]).read_bytes() == mask.tobytes()
+        with rasterio.open(staged["path"]) as dataset:
+            with rasterio.open(original, overview_level=0) as reference:
+                np.testing.assert_array_equal(dataset.read(1), reference.read(1))
+            assert dataset.transform.a == 8
+        out.mkdir()
+        (out / "effective_terrain.tif").write_bytes(b"tif")
+        (out / "report.json").write_text(json.dumps({"status": "complete", "grid": request["grid"]}))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
+    output = tmp_path / "out.tif"
+    report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4)
+    assert report["downsample_factor"] == 4
+    assert report["base_overview_level"] == 1
+    assert output.is_file()
+
+    with h5py.File(hdf, "a") as file:
+        del file["Terrain/T.only/1/Mask"]
+    with pytest.raises(FimUnsupportedError, match="level-1 render mask"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "missing-mask.tif", downsample_factor=4)
+    assert not (tmp_path / "missing-mask.tif").exists()
 
 
 @pytest.mark.parametrize("record, reported, schema", [

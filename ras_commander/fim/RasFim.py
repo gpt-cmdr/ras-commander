@@ -1409,6 +1409,7 @@ class RasFim:
         basis: str = "export",
         sample_terrain_boundaries: bool = False,
         extent: Optional[Sequence[float]] = None,
+        downsample_factor: int = 1,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
@@ -1467,6 +1468,11 @@ class RasFim:
                 executable that advertises terrain-sampled boundaries.
             extent: Optional export bounds as xmin, ymin, xmax, ymax in the
                 terrain CRS. Fast-Map snaps the bounds outward to its export grid.
+            downsample_factor: Experimental full-export factors 2, 4, or 8.
+                Requires one aligned source in US survey feet with registered
+                internal TIFF overviews and a compatible Fast-Map engine.
+                The base uses a registered overview and polygon boundary
+                sampling uses the original terrain. The default is 1.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1512,11 +1518,12 @@ class RasFim:
         densified in the project's unit system (``SI Units`` in the ``.prj``
         beside ``rasmap_path`` means meters). Qualified against HEC-RAS 6.6,
         6.7 (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2 exports. The engine refuses the
-        remaining forms (boundary elevations sampled from the terrain,
-        shape-Z polygons, polygons with more than one ring (holes or several
+        remaining forms (polygons with more than one ring (holes or several
         parts; refused before the engine runs, ``reason`` ``multi_ring_polygon``), named ground lines
         with control points or a NaN template, named ground lines under 6.6 or 6.7,
-        other RAS layer types), so the caller uses the RAS Mapper export. An
+        other RAS layer types), so the caller uses the RAS Mapper export.
+        Single-ring shape-Z polygons require the corresponding engine capability.
+        Terrain-sampled boundaries require ``sample_terrain_boundaries=True``. An
         engine advertising only ``/1`` refuses every modified terrain. Layer types RAS Mapper ignores (for example
         ``Type=Channel`` from older ras-commander writers) are skipped, and
         when ``rasmap_path`` is given without an ``ElevationModificationGroup``
@@ -1540,7 +1547,7 @@ class RasFim:
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
             sample_terrain_boundaries=sample_terrain_boundaries,
-            extent=extent,
+            extent=extent, downsample_factor=downsample_factor,
         )
 
     @staticmethod
