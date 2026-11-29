@@ -254,13 +254,13 @@ def test_writer_shape_z_requires_capability_and_explicit_xyz(tmp_path):
         points.attrs["Column"] = [b"X", b"Y", b"Z"]
     with pytest.raises(FimUnsupportedError, match="shapefile Z"):
         _terrain_mods.read_layers(hdf)
-    feature = _terrain_mods.read_layers(hdf, allow_shape_z=True)[0]["features"][0]
+    feature = _terrain_mods.read_layers(hdf, can_use_shape_z=True)[0]["features"][0]
     assert feature["vertex_z"] == [3.0, 2.0, 1.0, 2.0, 3.0]
     assert feature["generate_boundary"] is False
     with h5py.File(hdf, "a") as f:
         del f["Modifications/Z/Polygon Points"].attrs["Column"]
     with pytest.raises(FimUnsupportedError, match="shapefile Z"):
-        _terrain_mods.read_layers(hdf, allow_shape_z=True)
+        _terrain_mods.read_layers(hdf, can_use_shape_z=True)
 
 
 QUALIFIED_RELEASES = [
@@ -370,7 +370,7 @@ def test_opt_in_stages_terrain_sampled_boundary(tmp_path, version):
         polygon = _polygon(f["Modifications"], "Sampled", 0, gen=1)
         _control_point_group(polygon, [[5.0, 5.0]], [41.0])
     layer, = _terrain_mods.read_layers(
-        hdf, hecras_version=version, sample_terrain_boundaries=True,
+        hdf, hecras_version=version, should_sample_terrain_boundaries=True,
     )
     assert layer["features"][0]["generate_boundary"] is True
     assert layer["features"][0]["profile"] == []

@@ -1471,6 +1471,7 @@ class RasFim:
             downsample_factor: Experimental full-export factors 2, 4, or 8.
                 Requires one aligned source in US survey feet with registered
                 internal TIFF overviews and a compatible Fast-Map engine.
+                The affine and extent-derived cell sizes must agree exactly.
                 The base uses a registered overview and polygon boundary
                 sampling uses the original terrain. The default is 1.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
@@ -1546,7 +1547,7 @@ class RasFim:
             threads=threads, max_working_mib=max_working_mib, timeout=timeout,
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
-            sample_terrain_boundaries=sample_terrain_boundaries,
+            should_sample_terrain_boundaries=sample_terrain_boundaries,
             extent=extent, downsample_factor=downsample_factor,
         )
 

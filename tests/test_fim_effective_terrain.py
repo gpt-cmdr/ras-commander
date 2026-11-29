@@ -5,8 +5,9 @@ installed ``ras2fim-batch`` (skipped when it lacks the method). Conformance to
 RAS Mapper's export is qualified in ras-commander-fast-map
 (``scripts/qualify_effective_terrain.py``); set
 RAS_COMMANDER_FIM_EFFECTIVE_TERRAIN_CASE to a JSON document with
-``terrain_hdf`` and ``export`` (a 1x ``RasTerrain.export_rasmapper_terrain``)
-to re-run it through RasFim.
+``terrain_hdf`` and ``export`` (a retained native export), or a list of such
+cases, to re-run them through RasFim. Cases can provide public keyword
+arguments in ``build_options`` and require ``exact_bits`` for valid values.
 """
 
 import json
@@ -20,8 +21,9 @@ h5py = pytest.importorskip("h5py")
 rasterio = pytest.importorskip("rasterio")
 
 from ras_commander.fim import RasFim, _effective_terrain  # noqa: E402
-from ras_commander.fim.errors import FimUnsupportedError  # noqa: E402
+from ras_commander.fim.errors import FimEngineError, FimUnsupportedError  # noqa: E402
 
+from test_fim_terrain_mods import _polygon  # noqa: E402
 from test_fim_terrain_scope_adr_velocity import _terrain  # noqa: E402
 
 
@@ -43,7 +45,18 @@ def test_sampled_boundaries_require_advertised_engine_before_input_reads(tmp_pat
     assert not (tmp_path / "out.tif").exists()
 
 
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_sampled_boundaries_requires_a_boolean(tmp_path, value):
+    with pytest.raises(ValueError, match="must be a Boolean"):
+        RasFim.build_effective_terrain(
+            tmp_path / "missing.hdf", tmp_path / "out.tif", sample_terrain_boundaries=value,
+        )
+
+
 @pytest.mark.parametrize("extent,basis", [
+    ("1234", "export"),
+    (b"1234", "export"),
+    (["0", "0", "1", "1"], "export"),
     ([0, 0, 1], "export"),
     ([0, 0, float("inf"), 1], "export"),
     ([1, 0, 0, 1], "export"),
@@ -162,16 +175,21 @@ _CASE = os.environ.get("RAS_COMMANDER_FIM_EFFECTIVE_TERRAIN_CASE")
 
 @pytest.mark.skipif(not _CASE, reason="set RAS_COMMANDER_FIM_EFFECTIVE_TERRAIN_CASE for real qualification")
 def test_real_terrain_matches_the_rasmapper_export(tmp_path):
-    case = json.loads(Path(_CASE).read_text(encoding="utf-8"))
-    out = tmp_path / "effective.tif"
-    RasFim.build_effective_terrain(case["terrain_hdf"], out, threads=4, max_working_mib=6144)
-    mask_diff = 0
-    with rasterio.open(out) as a, rasterio.open(case["export"]) as b:
-        assert (a.width, a.height) == (b.width, b.height)
-        for _, window in b.block_windows(1):
-            x, y = a.read(1, window=window), b.read(1, window=window)
-            mask_diff += int(((x != a.nodata) != (y != b.nodata)).sum())
-    assert mask_diff == 0
+    suite = json.loads(Path(_CASE).read_text(encoding="utf-8"))
+    for index, case in enumerate(suite if isinstance(suite, list) else [suite]):
+        out = tmp_path / f"effective-{index}.tif"
+        options = dict(threads=4, max_working_mib=6144) | case.get("build_options", {})
+        RasFim.build_effective_terrain(case["terrain_hdf"], out, **options)
+        with rasterio.open(out) as a, rasterio.open(case["export"]) as b:
+            assert (a.shape, a.transform, a.crs, a.nodata, a.dtypes) == (
+                b.shape, b.transform, b.crs, b.nodata, b.dtypes,
+            )
+            for _, window in b.block_windows(1):
+                mask = b.read_masks(1, window=window) != 0
+                np.testing.assert_array_equal(a.read_masks(1, window=window) != 0, mask)
+                if case.get("exact_bits"):
+                    x, y = a.read(1, window=window), b.read(1, window=window)
+                    np.testing.assert_array_equal(x[mask].view("u4"), y[mask].view("u4"))
 
 
 def _fake_engine(monkeypatch, record, reported):
@@ -204,6 +222,106 @@ V1, V2 = _effective_terrain.METHOD_ID, _effective_terrain.METHOD_ID_V2
 S1, S2 = _effective_terrain.SCHEMA, _effective_terrain.SCHEMA_V2
 
 
+@pytest.mark.parametrize("ignore_extent", [False, True])
+def test_public_sampled_polygon_crop_verifies_output(tmp_path, monkeypatch, ignore_extent):
+    from types import SimpleNamespace
+
+    from rasterio.transform import from_origin
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0])
+    with h5py.File(hdf, "a") as file:
+        _polygon(file.create_group("Modifications"), "Pad", 0, gen=1)
+    capability = {"request_field": "sample_terrain_boundaries", "schema": S2, "basis": "export"}
+    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {},
+                              "terrain_sampled_boundaries": capability}, V2)
+    extent = [500011, 3999951, 500029, 3999989]
+
+    def run_engine(args, what, timeout=None):
+        request_path, out = Path(args[2]), Path(args[3])
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        assert request["schema"] == S2
+        assert request["sample_terrain_boundaries"] is True
+        assert request["extent"] == extent
+        [layer] = request["modification_layers"]
+        assert layer["kind"] == "polygon" and layer["name"] == "Pad"
+        assert layer["features"][0]["generate_boundary"]
+        out.mkdir()
+        origin = (500000, 4000000) if ignore_extent else (500010, 3999990)
+        width, height = (300, 260) if ignore_extent else (10, 20)
+        with rasterio.open(out / "effective_terrain.tif", "w", driver="GTiff", width=width,
+                           height=height, count=1, dtype="float32", transform=from_origin(*origin, 2, 2)):
+            pass
+        (out / "report.json").write_text(json.dumps({"status": "complete", "method_id": V2}))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
+    output = tmp_path / "out.tif"
+    if ignore_extent:
+        with pytest.raises(FimEngineError, match="does not match the requested extent"):
+            RasFim.build_effective_terrain(hdf, output, extent=extent, sample_terrain_boundaries=True)
+        assert not output.exists()
+    else:
+        receipt = RasFim.build_effective_terrain(hdf, output, extent=extent, sample_terrain_boundaries=True)
+        assert output.is_file() and receipt["extent"] == extent
+
+
+def test_failed_publication_restores_previous_raster_and_receipt(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    produced = work / "result.tif"
+    output = tmp_path / "terrain.tif"
+    sidecar = tmp_path / "terrain.tif.json"
+    produced.write_bytes(b"new terrain")
+    output.write_bytes(b"old terrain")
+    sidecar.write_bytes(b"old receipt")
+    replace = os.replace
+
+    def fail_receipt(source, destination):
+        if Path(source) == work / "receipt.json" and destination == sidecar:
+            assert not sidecar.exists()
+            assert output.read_bytes() == b"new terrain"
+            raise PermissionError("receipt blocked")
+        return replace(source, destination)
+
+    monkeypatch.setattr(_effective_terrain.os, "replace", fail_receipt)
+    with pytest.raises(PermissionError, match="receipt blocked"):
+        _effective_terrain._publish(produced, output, {"new": True}, work)
+    assert output.read_bytes() == b"old terrain"
+    assert sidecar.read_bytes() == b"old receipt"
+
+
+def test_publication_refuses_overlapping_writer(tmp_path, monkeypatch):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    output = tmp_path / "terrain.tif"
+    sidecar = tmp_path / "terrain.tif.json"
+    for work in (first, second):
+        work.mkdir()
+        (work / "result.tif").write_bytes(work.name.encode())
+    replace = os.replace
+
+    def try_second_writer(source, destination):
+        if Path(source) == first / "receipt.json" and destination == sidecar:
+            with pytest.raises(FimEngineError, match="output is locked"):
+                _effective_terrain._publish(second / "result.tif", output, {"writer": "second"}, second)
+        return replace(source, destination)
+
+    monkeypatch.setattr(_effective_terrain.os, "replace", try_second_writer)
+    _effective_terrain._publish(first / "result.tif", output, {"writer": "first"}, first)
+    assert output.read_bytes() == b"first"
+    assert json.loads(sidecar.read_text()) == {"writer": "first"}
+
+
+def test_overview_refuses_fractional_registration_with_unqualified_grid(tmp_path):
+    path = tmp_path / "fractional.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=64, height=32, count=1, dtype="float32",
+                       crs="EPSG:2275", transform=rasterio.Affine(3.28, 0, 740000, 0, -3.28, 3800000),
+                       nodata=-9999):
+        pass
+    with pytest.raises(FimUnsupportedError, match="equal affine and extent-derived cell sizes"):
+        _effective_terrain._stage_base_overview({}, {"path": path}, tmp_path, 2)
+
+
 def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -229,6 +347,7 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
 
     def run_engine(args, what, timeout=None):
         if what == "terrain-info":
+            assert timeout == 15
             return SimpleNamespace(returncode=0, stdout='{"epsg":2275}', stderr="")
         request_path, out = Path(args[2]), Path(args[3])
         request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -250,7 +369,7 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
 
     monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
     output = tmp_path / "out.tif"
-    report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4)
+    report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15)
     assert report["downsample_factor"] == 4
     assert report["base_overview_level"] == 1
     assert output.is_file()
