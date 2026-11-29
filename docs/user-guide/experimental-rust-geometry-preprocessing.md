@@ -89,7 +89,7 @@ The harness runs four steps:
    geometry) with the native side's HEC-RAS version. Both sides then start
    from the same mesh.
 2. **Rust.** Copy the staged project to `work_dir/rust`. Overwrite every stored
-   floating-point product with NaN, run the engine in native-compatible mode,
+   floating-point product with NaN, run the engine without any correction,
    and write its products back through the guarded writer described
    [below](#use-the-products), restamping `Property Tables Last Computed`
    as `compute_rust_experimental()` does. Overwriting the stored products shows that the
@@ -148,8 +148,10 @@ The report also attaches:
   The engine's workstream P (in progress) adds Stage 2 infiltration and
   impervious coverage to `--compare` and the harness; until then, reports do
   not cover those arrays through the engine's own check;
-- with `include_corrected=True`, the corrected mode's departure from native
-  (D-4, D-5) as a separate table that does not affect the verdict.
+- with `include_corrected=True`, the departure from native of the D-4 and D-5
+  corrections together (with `units="root"` unless `units` is given, the
+  engine's former corrected mode) as a separate table that does not affect
+  the verdict.
 
 The JSON (`rust_equivalence_report.json`) and markdown
 (`rust_equivalence_report.md`) files in `work_dir` are the evidence to keep.
@@ -195,12 +197,21 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   relative to it. The products go into a copy at `out_path`.
   `in_place=True` writes the source itself, keeping a
   `<name>.pre-rust.bak` backup beside it.
-- **Default mode: `native_compatible=True`.** It reproduces native HEC-RAS
-  7.0.1 and 7.0.2, including defects D-4 and D-5, and it is the mode the harness
-  qualifies, so a qualified model gets the tables the harness proved. The
-  engine's own default is its corrected mode; RAS Commander does not use it
-  unless you pass `native_compatible=False`, which departs from native
-  wherever those defects act.
+- **Native HEC-RAS is the default.** Without a correction argument the engine
+  reproduces native HEC-RAS 7.0.1 and 7.0.2, including the unfixed defects
+  D-4, D-5 and W-1. This is the output the harness qualifies, so a qualified
+  model gets the tables the harness proved. Each defect has its own opt-in
+  correction (see [Opt-in engine corrections](#opt-in-engine-corrections)).
+  RAS Commander passes each correction as its own engine flag and never
+  passes the engine's hidden `--mode` alias.
+- **`native_compatible` is deprecated.** It still works and emits a
+  `DeprecationWarning` when given. `native_compatible=False` means
+  `correct_composite_mask=True`, `correct_face_mann_overrides=True` and
+  `units="root"` (unless `units` is given), exactly the engine's former
+  `--mode corrected`. `native_compatible=True` adds nothing. The argument
+  was deprecated rather than kept because one switch for two independent
+  defects cannot express the engine's per-defect corrections, and because
+  native output is now the default of both the engine and RAS Commander.
 - **`restamp_currency=True` (the default)** sets each written area's
   `Property Tables Last Computed` the way native recomputation does. See
   [Currency attributes](#currency-attributes). The choice is recorded in
@@ -360,10 +371,15 @@ not launch `Ras.exe`.
 ### Engine notices
 
 The engine reports facts about how it treated a geometry as notices. Each
-notice is a mapping with `id`, `message`, `url` and `layers`. RAS Commander
-passes them through as `result.notices` and `report.notices`, includes them in
-`to_dict()` and the markdown report, and logs each distinct notice once at
-WARNING.
+notice is a mapping with `id`, `message`, `url` and `layers`. A notice about
+2D flow areas also has `areas`. RAS Commander passes them through as
+`result.notices` and `report.notices`, includes them in `to_dict()` and the
+markdown report, and logs each distinct notice once at WARNING.
+
+| Notice id | When | Extra fields |
+|---|---|---|
+| `hecras-7.0.1-groundline-system-name` | The HEC-RAS 7.0.2 fix of defect V-1 changed the result (see below). | `layers` |
+| `hecras-composite-mask-worker-dependent` | An area uses Composite LC and D-4 is not corrected. HEC-RAS's own composite values depend on the cell order and the RAS Mapper worker count; the results reproduce HEC-RAS run with `hecras_workers` worker threads. | `areas`, `hecras_workers` |
 
 ### Defect V-1: line modifications grouped by System Name
 
@@ -414,7 +430,10 @@ nothing.
 
 These runs used `ras-preprocess 0.1.0` built from engine commits `f0a8b24`
 (SHA-256 `90b2db26…a4bef82d`) and `45a5804` (SHA-256 `90d96e1e…0ddbe1cb`),
-with identical results on both, on Muncie g02 from `RasExamples`:
+with identical results on both, on Muncie g02 from `RasExamples`. The
+Composite LC row used a clean build of engine `511fcb9` (SHA-256
+`6f2c936b…e467845c`), on which every other row's integration test also
+passed:
 
 | Case | Native side | Datasets | Verdict |
 |---|---|---|---|
@@ -423,34 +442,50 @@ with identical results on both, on Muncie g02 from `RasExamples`:
 | Muncie g02 with a levee layer: a two-member `System Name` system, then a lone levee | 7.0.1 | 19 bitwise, 9 `expected_difference` (155 faces, 51 face points, 32 cells; 0 unexplained); V-1 notice for `V1Levees` | equivalent |
 | The same geometry | 7.0.2 | 28, all bitwise; V-1 notice for `V1Levees` | equivalent |
 | Muncie g02 with a rotated ellipse (30°, 200 × 80 ft), `correct_rotated_ellipse_crossings=True` (engine `45a5804`) | 7.0.1 | 28, all bitwise (uncorrected output); the correction, run separately, changed 32 face profiles (largest 42.08 ft), 16 face minima, 18 face points and 8 cells (largest 12.38 ft) | equivalent |
+| BaldEagleCrkMulti2D g09 with Composite LC turned on, `correct_composite_mask=True` and `correct_face_mann_overrides=True` (engine `511fcb9`) | 7.0.1 | all bitwise (uncorrected output, D-4 copied for 1 worker); D-4 notice for `BaldEagleCr`. The corrections, run separately, recorded only `hecras-composite-mask-stale` (Multiple Face Mann n is off, so D-5 cannot act) and changed 7 datasets, including 2,184 cells' Manning's n (largest 0.0170) | equivalent |
 
 ### Opt-in engine corrections
 
 Native defects that HEC-RAS has not fixed are copied by default, so the
-engine's default output stays native-equivalent. The engine offers opt-in
-corrections for them (engine commit `45a5804` and later). Today there is one:
+engine's default output stays native-equivalent. Each has its own opt-in
+correction (W-1 from engine commit `45a5804`, D-4 and D-5 from `511fcb9`):
 
-| Defect | Native behavior (HEC-RAS 7.0.1 and 7.0.2) | Opt-in correction |
-|---|---|---|
-| W-1 | For a rotated non-circular ellipse modification, the face crossing is found in the ellipse's rotated frame and applied to the unrotated face, so interval ends move along the face and faces the ellipse does not reach can get an interval. | `correct_rotated_ellipse_crossings=True` (engine flag `--correct-rotated-ellipse-crossings`): Stage 1 uses the true crossings. Circles and unrotated ellipses are unchanged. |
+| Defect | Native behavior (HEC-RAS 7.0.1 and 7.0.2) | Opt-in correction | Correction record |
+|---|---|---|---|
+| W-1 | For a rotated non-circular ellipse modification, the face crossing is found in the ellipse's rotated frame and applied to the unrotated face, so interval ends move along the face and faces the ellipse does not reach can get an interval. | `correct_rotated_ellipse_crossings=True` (engine flag `--correct-rotated-ellipse-crossings`): Stage 1 uses the true crossings. Circles and unrotated ellipses are unchanged. | `hecras-rotated-ellipse-face-crossings`, with `layers` |
+| D-4 | Composite LC: the per-worker cell mask is never cleared, so a cell's composite Manning's n and land-cover parameters include pixels set by earlier cells in its 4,000-cell chunk. The result depends on the cell order and the RAS Mapper worker count. | `correct_composite_mask=True` (engine flag `--correct-composite-mask`): every cell starts from an empty mask. | `hecras-composite-mask-stale`, with `areas` |
+| D-5 | Multiple Face Mann n: the face base table loses the `LCMann Table` overrides when the calibration table's row count differs from the land-cover class count. | `correct_face_mann_overrides=True` (engine flag `--correct-face-mann-overrides`): the overrides apply whatever the row count. | `hecras-face-mann-base-overrides`, with `areas` |
 
-In `compute_rust_experimental()`, `correct_rotated_ellipse_crossings=True`
-passes the flag. When the correction changes the result, the engine lists it
-in its `corrections` field (`id` `hecras-rotated-ellipse-face-crossings`, with
-the affected layers). RAS Commander passes that list through as
-`result.corrections`, logs a WARNING that the tables depart from native, and
-writes the root attribute `ras-commander Corrections` (the `;`-separated ids)
-into the output geometry HDF. A file without that attribute holds
-native-equivalent tables; a later write without a correction removes a stale
-attribute. Both changes are listed in the write-back receipt.
+`compute_rust_experimental()` passes the flag of each correction you request.
+When a correction changes the result, the engine lists it in its
+`corrections` field with the layers (W-1) or 2D areas (D-4, D-5) it changed.
+RAS Commander passes that list through as `result.corrections`, logs a
+WARNING that the tables depart from native, and writes the root attribute
+`ras-commander Corrections` (the `;`-separated ids) into the output geometry
+HDF. A file without that attribute holds native-equivalent tables; a later
+write without a correction removes a stale attribute. Both changes are
+listed in the write-back receipt. A requested correction that changes
+nothing (for example D-5 on a geometry with Multiple Face Mann n off) is not
+listed.
+
+**D-4 and the RAS Mapper worker count.** Without the D-4 correction, the
+engine reproduces native for a stated RAS Mapper worker-thread limit,
+`hecras_workers` (engine flag `--hecras-workers`, default 1, the limit
+`RasMap.recompute_property_tables()` uses). The engine reproduces 1 to 4
+workers. Above 4 it refuses a geometry with a Composite LC area
+(`RustPreprocessRefusedError`) unless `correct_composite_mask=True`; on a
+geometry without Composite LC the value has no effect. Each Composite LC
+area gets the notice `hecras-composite-mask-worker-dependent`.
 
 `validate_rust_equivalence()` always compares the uncorrected engine output
-with native. With `correct_rotated_ellipse_crossings=True` it also runs the
-engine with the correction and reports, without effect on the verdict, what
-the correction changed relative to the uncorrected output:
-`report.correction_effect` (per dataset, the differing faces or cells and the
-largest absolute difference), `report.corrections`, and an "Opt-in correction
-effect" section in the markdown report.
+with native, which RAS Commander recomputes with one worker. With any of
+`correct_rotated_ellipse_crossings`, `correct_composite_mask` or
+`correct_face_mann_overrides` it also runs the engine once with every
+requested correction and reports, without effect on the verdict, what they
+changed relative to the uncorrected output: `report.correction_effect` (per
+dataset, the differing faces or cells and the largest absolute difference),
+`report.corrections` (the engine's records), `report.corrections_requested`,
+and an "Opt-in correction effect" section in the markdown report.
 
 For any version, the side-by-side harness remains the preferred proof of
 equivalence before any production use.
@@ -478,15 +513,17 @@ register below explains.
 
 ## Known native defects
 
-Native HEC-RAS 7.0.1 preprocessing has defects that the engine corrects by
-default. Each correction has a native-compatible mode for bitwise
-comparison with HEC-RAS. RAS Commander uses that mode by default. The harness
-labels these cases in its report rather than hiding them.
+Native HEC-RAS preprocessing has defects. A defect HEC-RAS has not fixed is
+copied by default, with its own opt-in correction. A defect whose native
+output is not reproducible (a race) cannot be copied; the engine gives the
+deterministic, uncorrupted result. A defect HEC-RAS fixed is always followed,
+with a notice. RAS Commander uses the engine's defaults. The harness labels
+these cases in its report rather than hiding them.
 
-| ID | Where | Native behavior | Engine default | RAS Commander default (native-compatible) |
+| ID | Where | Native behavior | Engine default | RAS Commander default |
 |---|---|---|---|---|
-| D-4 | Composite LC (cell-average Manning's n and classification parameters) | The per-worker cell mask is never cleared, so a cell's average includes pixels set by earlier cells in its 4,000-cell chunk. About one cell in nine changes on the Bald Eagle Composite LC fixture. Native output depends on the worker limit. | Corrected (empty mask per cell) | Reproduced; equals native at worker limits 1, 2 and 4. `RasMap.recompute_property_tables()` runs one worker. |
-| D-5 | Multiple Face Mann n | Base `LCMann Table` overrides are dropped from face profiles when the calibration-table row count differs from the land-cover class count. | Corrected (overrides applied) | Reproduced |
+| D-4 | Composite LC (cell-average Manning's n and classification parameters) | The per-worker cell mask is never cleared, so a cell's average includes pixels set by earlier cells in its 4,000-cell chunk. About one cell in nine changes on the Bald Eagle Composite LC fixture. Native output depends on the worker limit. Unfixed in HEC-RAS 7.0.1 and 7.0.2. | Reproduced for `--hecras-workers` 1 to 4 (default 1), with a notice; `--correct-composite-mask` corrects it | Reproduced; `RasMap.recompute_property_tables()` runs one worker. Opt in with `correct_composite_mask=True` |
+| D-5 | Multiple Face Mann n | Base `LCMann Table` overrides are dropped from face profiles when the calibration-table row count differs from the land-cover class count. Unfixed in HEC-RAS 7.0.1 and 7.0.2. | Reproduced; `--correct-face-mann-overrides` corrects it | Reproduced; opt in with `correct_face_mann_overrides=True` |
 | L-1 | Faces with more than 1,000 profile points | Native integrates them with an unsynchronized parallel loop, so its output is not reproducible. | Deterministic serial integration | Same; the harness lists such faces |
 | N-1 | Polygon modifications with control points | A race on a shared quadtree: some native runs give different values on faces and cells crossing the polygon, or stop in Stage 1. | The uncorrupted result | Same; repeat native runs to expose it |
 | N-2 | Stage 1 tile-piece order | Under the default .NET thread pool, the order of tied profile points follows thread scheduling. | Ascending tile order, which equals native under RAS Commander's one-worker pool | Same |

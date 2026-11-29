@@ -1814,7 +1814,7 @@ class GeomPreprocessor:
         out_path: Union[str, Path, None] = None,
         in_place: bool = False,
         threads: Optional[int] = None,
-        native_compatible: bool = True,
+        native_compatible: Optional[bool] = None,
         sort: str = "introsort",
         units: Optional[str] = None,
         restore_mtime: bool = True,
@@ -1824,6 +1824,9 @@ class GeomPreprocessor:
         require_supported_version: bool = False,
         allow_file_version_mismatch: Optional[bool] = None,
         correct_rotated_ellipse_crossings: bool = False,
+        correct_composite_mask: bool = False,
+        correct_face_mann_overrides: bool = False,
+        hecras_workers: Optional[int] = None,
     ) -> "RustPreprocessResult":
         """EXPERIMENTAL: compute 2D property tables with the Rust preprocessor.
 
@@ -1871,16 +1874,35 @@ class GeomPreprocessor:
         and are logged once at WARNING; the results then match 7.0.2 and can
         differ from 7.0.1 output on those layers.
 
-        Native defects HEC-RAS has not fixed are copied by default. The
-        engine offers opt-in corrections; today
-        ``correct_rotated_ellipse_crossings=True`` corrects defect W-1
-        (rotated non-circular ellipse modifications: native takes the face
-        crossing in the ellipse's rotated frame). Corrected tables depart
-        from native HEC-RAS on purpose: the corrections that changed the
-        result are in ``result.corrections``, logged at WARNING, and the
-        written HDF gets the root attribute ``ras-commander Corrections``
-        (the ``;``-separated correction ids). A write without a correction
-        removes a stale mark.
+        Native defects HEC-RAS has not fixed (in 7.0.1 or 7.0.2) are copied
+        by default, so the output matches native. Each has its own opt-in
+        correction:
+
+        - ``correct_rotated_ellipse_crossings=True``: defect W-1 (rotated
+          non-circular ellipse modifications: native takes the face
+          crossing in the ellipse's rotated frame). Recorded as
+          ``hecras-rotated-ellipse-face-crossings`` with the ``layers`` it
+          changed.
+        - ``correct_composite_mask=True``: defect D-4 (Composite LC: native
+          never clears its per-worker cell mask, so composite Manning's n
+          and land-cover parameters depend on cell order and on the RAS
+          Mapper worker count). Recorded as ``hecras-composite-mask-stale``
+          with the 2D ``areas`` it changed.
+        - ``correct_face_mann_overrides=True``: defect D-5 (Multiple Face
+          Mann n: the face base table loses ``LCMann Table`` overrides when
+          the calibration table's row count differs from the class count).
+          Recorded as ``hecras-face-mann-base-overrides`` with ``areas``.
+
+        Without the D-4 correction, the engine reproduces native for
+        ``hecras_workers`` RAS Mapper worker threads (default 1, the count
+        RAS Commander's native recompute uses) and gives the notice
+        ``hecras-composite-mask-worker-dependent`` (with ``areas`` and
+        ``hecras_workers``) on each Composite LC area. Corrected tables
+        depart from native HEC-RAS on purpose: the corrections that changed
+        the result are in ``result.corrections``, logged at WARNING, and
+        the written HDF gets the root attribute ``ras-commander
+        Corrections`` (the ``;``-separated correction ids). A write without
+        a correction removes a stale mark.
 
         Args:
             geom: Geometry HDF (``.g##.hdf``) or plain-text ``.g##`` path.
@@ -1895,16 +1917,18 @@ class GeomPreprocessor:
                 kept beside it as ``<name>.pre-rust.bak``).
             threads: Engine worker threads (default: all logical CPUs; the
                 output does not depend on the thread count).
-            native_compatible: ``True`` (default) reproduces native HEC-RAS
-                7.0.1/7.0.2 bitwise, including defects D-4 and D-5 (and
-                following 7.0.2 for V-1); this is the mode
-                :meth:`validate_rust_equivalence` qualifies. ``False`` uses the
-                engine's corrected mode, which departs from native where those
-                defects act.
+            native_compatible: Deprecated (emits :class:`DeprecationWarning`
+                when given). Native HEC-RAS is now the default and each
+                correction is its own argument. ``False`` means
+                ``correct_composite_mask=True``,
+                ``correct_face_mann_overrides=True`` and ``units="root"``
+                (unless ``units`` is given), exactly the engine's former
+                corrected mode; ``True`` adds nothing.
             sort: Stage 1 sort tie order, ``introsort`` (fresh RASMapper and
                 plan-compute producers) or ``legacy``.
-            units: Stage 3 conveyance constant: ``None`` (engine default for
-                the mode), ``us``, ``si`` or ``root``.
+            units: Stage 3 conveyance constant: ``None`` (the engine
+                default, ``us``, which native HEC-RAS applies), ``us``,
+                ``si`` or ``root``.
             restore_mtime: Restore the geometry HDF's modification time after
                 writing.
             restamp_currency: Restamp ``Property Tables Last Computed`` on
@@ -1926,6 +1950,18 @@ class GeomPreprocessor:
                 ``--correct-rotated-ellipse-crossings`` (defect W-1). Default
                 ``False`` (native-equivalent). The harness qualifies only the
                 uncorrected output.
+            correct_composite_mask: Pass the engine's
+                ``--correct-composite-mask`` (defect D-4). Default ``False``.
+            correct_face_mann_overrides: Pass the engine's
+                ``--correct-face-mann-overrides`` (defect D-5). Default
+                ``False``.
+            hecras_workers: The RAS Mapper worker-thread limit whose D-4
+                (Composite LC) result to reproduce, passed as
+                ``--hecras-workers``. ``None`` (default) uses the engine's
+                default, 1. The engine reproduces 1 to 4; above 4 it refuses
+                a Composite LC area (:class:`RustPreprocessRefusedError`)
+                unless ``correct_composite_mask=True``. It has no other
+                effect on the output.
 
         Returns:
             RustPreprocessResult: Output path and provenance: engine path,
@@ -1965,6 +2001,9 @@ class GeomPreprocessor:
             require_supported_version=require_supported_version,
             allow_file_version_mismatch=allow_file_version_mismatch,
             correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+            correct_composite_mask=correct_composite_mask,
+            correct_face_mann_overrides=correct_face_mann_overrides,
+            hecras_workers=hecras_workers,
         )
 
     @staticmethod
@@ -1991,6 +2030,8 @@ class GeomPreprocessor:
         require_supported_version: bool = False,
         allow_file_version_mismatch: Optional[bool] = None,
         correct_rotated_ellipse_crossings: bool = False,
+        correct_composite_mask: bool = False,
+        correct_face_mann_overrides: bool = False,
     ) -> "RustEquivalenceReport":
         """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
 
@@ -2009,8 +2050,9 @@ class GeomPreprocessor:
            single-plan guard of :meth:`run_geometry_preprocessor`.
         2. **Rust.** Copy the staged project to ``work_dir/rust``, overwrite
            its stored float products with NaN (``isolate_inputs``, so the
-           engine provably uses none of them), run the engine in
-           native-compatible mode and write its products back, restamping
+           engine provably uses none of them), run the engine without any
+           correction (native HEC-RAS defects copied) and write its products
+           back, restamping
            ``Property Tables Last Computed`` as
            :meth:`compute_rust_experimental` does.
         3. **Native.** Copy the staged project to ``work_dir/native`` and run
@@ -2024,10 +2066,13 @@ class GeomPreprocessor:
            tables are compared per owner). Topology datasets are compared
            too and must be identical.
 
-        Known native behaviours are labeled, never hidden: D-4 (Composite LC)
-        and D-5 (Multiple Face Mann n) are reproduced by native-compatible
-        mode; with ``include_corrected=True`` the corrected mode's departure is
-        reported separately and does not affect the verdict. With
+        Known native behaviours are labeled, never hidden: D-4 (Composite LC,
+        reproduced for RAS Commander's 1-worker recompute) and D-5 (Multiple
+        Face Mann n) are copied by the compared engine run; with
+        ``include_corrected=True`` the departure from native of both
+        corrections together (with ``units="root"`` unless ``units`` is
+        given, the engine's former corrected mode) is reported separately
+        and does not affect the verdict. With
         ``native_repeats > 1``, datasets on which native runs disagree are
         labeled N-1/N-2, and a Rust dataset equal to any native run passes.
         Faces with more than 1,000 profile points (L-1) are listed.
@@ -2065,12 +2110,15 @@ class GeomPreprocessor:
         expected to differ.
 
         The harness always compares the uncorrected engine output with
-        native. With ``correct_rotated_ellipse_crossings=True`` it also runs
-        the engine with that correction (defect W-1) and reports, separately
-        and without effect on the verdict, what it changed relative to the
-        uncorrected output: ``report.correction_effect`` (per dataset, the
-        differing faces or cells and the largest difference) and
-        ``report.corrections``.
+        native. With any of ``correct_rotated_ellipse_crossings`` (W-1),
+        ``correct_composite_mask`` (D-4) or ``correct_face_mann_overrides``
+        (D-5) it also runs the engine once with every requested correction
+        and reports, separately and without effect on the verdict, what they
+        changed relative to the uncorrected output:
+        ``report.correction_effect`` (per dataset, the differing faces or
+        cells and the largest difference), ``report.corrections`` (the
+        engine's records, with ``layers`` or ``areas``) and
+        ``report.corrections_requested``.
 
         Args:
             project: Project folder or ``.prj`` file. Not modified.
@@ -2090,7 +2138,8 @@ class GeomPreprocessor:
                 optional ``"*"`` default. Integer datasets are always exact.
             native_repeats: Native runs (>= 1); more runs detect native
                 nondeterminism.
-            include_corrected: Also run corrected mode and report its
+            include_corrected: Also run the engine with both D-4 and D-5
+                corrected (the former corrected mode) and report its
                 departure from native (informational).
             engine_compare: Also run the engine's ``--compare`` against native
                 run 1 and attach its per-stage parity report.
@@ -2115,6 +2164,12 @@ class GeomPreprocessor:
                 ``require_supported_version=True``.
             correct_rotated_ellipse_crossings: Also run the engine with
                 ``--correct-rotated-ellipse-crossings`` and report its effect
+                (informational).
+            correct_composite_mask: Also run the engine with
+                ``--correct-composite-mask`` (D-4) and report its effect
+                (informational).
+            correct_face_mann_overrides: Also run the engine with
+                ``--correct-face-mann-overrides`` (D-5) and report its effect
                 (informational).
 
         Returns:
@@ -2141,4 +2196,6 @@ class GeomPreprocessor:
             require_supported_version=require_supported_version,
             allow_file_version_mismatch=allow_file_version_mismatch,
             correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+            correct_composite_mask=correct_composite_mask,
+            correct_face_mann_overrides=correct_face_mann_overrides,
         )

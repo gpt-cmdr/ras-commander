@@ -8,7 +8,10 @@ is absent. The engine is not distributed with RAS Commander: point
 Cases:
 - Bald Eagle g09 (19,597 cells, SCS infiltration and impervious): equivalent.
 - Muncie g02 with a SetValue polygon modification crossing 195 faces: equivalent.
-- Muncie g02 with a rotated ellipse modification: refused, naming the layer.
+- Muncie g02 with a rotated ellipse modification: equivalent (W-1 copied); the
+  opt-in correction is reported separately.
+- Bald Eagle g09 with Composite LC on: equivalent (D-4 copied, with its notice);
+  the D-4 and D-5 corrections are reported separately, with ``areas``.
 - compute_rust_experimental() into a copy equals native bitwise, source untouched,
   with Property Tables Last Computed restamped and the LC hash kept.
 - Muncie g02: a RasCmdr plan compute on the Rust tables reports them current and
@@ -110,7 +113,8 @@ def test_compute_rust_experimental_matches_native(be09_report, engine, tmp_path)
         result = GeomPreprocessor.compute_rust_experimental(native_live, out_path=out, engine_exe=engine)
     assert result.geometry_hdf == out and not result.in_place
     assert result.source_sha256 == source_sha == hashlib.sha256(native_live.read_bytes()).hexdigest()
-    assert result.options["mode"] == "native"
+    assert result.options["corrections"] == [] and "--mode" not in result.command
+    assert result.engine_report.get("mode") == "native"
     assert result.engine.sha256 == report.engine.sha256
     assert result.writeback["datasets_written"] >= 12
     # Currency: Last Computed restamped in native's format; the LC hash kept and reported.
@@ -160,6 +164,34 @@ def test_muncie_rotated_ellipse_native_and_corrected(muncie_factory):
     changed = {c.dataset: c for c in report.correction_effect if not c.bitwise}
     assert "Faces Profile Values" in changed and changed["Faces Profile Values"].n_ids_different > 0
     assert "Opt-in correction effect" in report.report_markdown.read_text(encoding="utf-8")
+
+
+def test_bald_eagle_composite_lc_copies_d4_and_reports_correction(engine, hecras_701, tmp_path_factory):
+    """Engine 511fcb9+: with Composite LC on, the uncorrected output copies native defect
+    D-4 (1 RAS Mapper worker) with a notice naming the area; the requested D-4 and D-5
+    corrections are run separately and recorded with ``areas``."""
+    from ras_commander.geom import GeomStorage
+
+    root = tmp_path_factory.mktemp("rust_be09_clc")
+    src = RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=root / "src")
+    GeomStorage.set_2d_flow_area_settings(src / "BaldEagleDamBrk.g09", "BaldEagleCr",
+                                          composite_classification=True, create_backup=False)
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "09", work_dir=root / "work", engine_exe=engine, hecras_version="7.0.1", engine_compare=False,
+        correct_composite_mask=True, correct_face_mann_overrides=True)
+    d4 = [n for n in report.notices if n["id"] == rp.D4_NOTICE_ID]
+    assert len(d4) == 1 and d4[0]["areas"] == ["BaldEagleCr"] and d4[0]["hecras_workers"] == 1
+    assert report.verdict == "equivalent", report.to_markdown()
+    assert "--mode" not in report.options["command"]
+    # Multiple Face Mann n is off, so D-5 cannot act and is not recorded.
+    assert [c["id"] for c in report.corrections] == [rp.D4_CORRECTION_ID]
+    assert report.corrections[0]["areas"] == ["BaldEagleCr"] and "layers" not in report.corrections[0]
+    assert report.corrections_requested == [rp.D4_CORRECTION, rp.D5_CORRECTION]
+    changed = {c.dataset: c for c in report.correction_effect if not c.bitwise}
+    assert changed["Cells Center Manning's n"].n_ids_different > 0
+    assert {"D-4", "D-5"} <= set(report.labels)
+    md = report.report_markdown.read_text(encoding="utf-8")
+    assert "Opt-in correction effect" in md and "2D areas `BaldEagleCr`" in md
 
 
 def _v1_levee_layer(crest: float) -> dict:

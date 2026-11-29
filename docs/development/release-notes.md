@@ -27,7 +27,7 @@ alone does not identify a development checkout.
   preprocessing: qualify the engine on your own model first. On
   BaldEagleCrkMulti2D g09 and on Muncie g02 with a polygon terrain modification,
   every product was bitwise equal to native; a rotated-ellipse modification was
-  refused with the layer named. `native_compatible=True` is the default, so a
+  refused with the layer named. Native HEC-RAS output is the default, so a
   qualified model gets the tables the harness proved. With
   `restamp_currency=True` (the default), the write-back sets
   `Property Tables Last Computed` as native HEC-RAS 7.0.1 does: local time,
@@ -54,7 +54,16 @@ alone does not identify a development checkout.
   correction of defect W-1 (rotated ellipses); corrected output is listed in
   `result.corrections` and marked with the root attribute
   `ras-commander Corrections`, and the harness reports the correction's effect
-  separately while still comparing the uncorrected output. See
+  separately while still comparing the uncorrected output. With engine
+  `511fcb9` or later, `correct_composite_mask=True` (defect D-4, Composite LC)
+  and `correct_face_mann_overrides=True` (defect D-5, Multiple Face Mann n)
+  opt in the same way; their records name the 2D `areas` they changed, and
+  `hecras_workers` states the RAS Mapper worker count (1 to 4, default 1)
+  whose D-4 result is reproduced, with the notice
+  `hecras-composite-mask-worker-dependent` on Composite LC areas. RAS Commander
+  now passes each correction as its own engine flag instead of `--mode`.
+  `native_compatible` is deprecated (`DeprecationWarning`): `False` still means
+  both Stage 2 corrections and `units="root"`. See
   [HEC-RAS version compatibility](../user-guide/experimental-rust-geometry-preprocessing.md#hec-ras-version-compatibility).
 
 - **Constant precipitation now runs on unsteady files without meteorology

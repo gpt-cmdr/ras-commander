@@ -289,7 +289,7 @@ def test_compute_guards_and_warning(geom_hdf, tmp_path):
             GeomPreprocessor.compute_rust_experimental(
                 geom_hdf, out_path=tmp_path / "o.g02.hdf", require_supported_version=True)
         with pytest.raises(ValueError, match="sort"):
-            rp._engine_options(True, "quick", None, None)
+            rp._engine_options("quick", None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -573,14 +573,162 @@ W1_CORR = {"id": "hecras-rotated-ellipse-face-crossings", "name": "rotated-ellip
            "layers": ["Basin"]}
 
 
+D4_CORR = {"id": "hecras-composite-mask-stale", "name": "Composite LC cell mask", "areas": ["BaldEagleCr"]}
+D5_CORR = {"id": "hecras-face-mann-base-overrides", "name": "Multiple Face Mann n base overrides",
+           "areas": ["BaldEagleCr"]}
+D4_NOTICE = {"id": "hecras-composite-mask-worker-dependent",
+             "message": "This geometry uses Composite LC Manning's n. ...", "areas": ["BaldEagleCr"],
+             "hecras_workers": 2}
+
+
 def test_engine_correction_options():
-    assert rp.ENGINE_CORRECTIONS == {"rotated-ellipse-crossings": "--correct-rotated-ellipse-crossings"}
+    assert rp.ENGINE_CORRECTIONS == {
+        "rotated-ellipse-crossings": "--correct-rotated-ellipse-crossings",
+        "composite-mask": "--correct-composite-mask",
+        "face-mann-overrides": "--correct-face-mann-overrides",
+    }
+    assert rp.CORRECTION_IDS[rp.D4_CORRECTION] == D4_CORR["id"]
+    assert rp.CORRECTION_IDS[rp.D5_CORRECTION] == D5_CORR["id"]
+    assert {"W-1", "D-4", "D-5"} <= set(rp.KNOWN_NATIVE_BEHAVIOURS)
+    assert "--correct-composite-mask" in rp.KNOWN_NATIVE_BEHAVIOURS["D-4"]
+    assert "--correct-face-mann-overrides" in rp.KNOWN_NATIVE_BEHAVIOURS["D-5"]
     with pytest.raises(ValueError, match="corrections"):
-        rp._engine_options(True, "introsort", None, None, corrections=["made-up"])
-    assert rp._engine_options(True, "introsort", None, None)["corrections"] == []
-    opts = rp._engine_options(True, "introsort", None, None, corrections=[rp.W1_CORRECTION])
+        rp._engine_options("introsort", None, None, corrections=["made-up"])
+    assert rp._engine_options("introsort", None, None)["corrections"] == []
+    opts = rp._engine_options("introsort", None, None, corrections=[rp.W1_CORRECTION])
     assert opts["corrections"] == [rp.W1_CORRECTION]
+    # Engine flag order, duplicates dropped; no mode is recorded.
+    opts = rp._engine_options("introsort", None, None, corrections=[
+        rp.D5_CORRECTION, rp.W1_CORRECTION, rp.D4_CORRECTION, rp.D5_CORRECTION])
+    assert opts["corrections"] == [rp.W1_CORRECTION, rp.D4_CORRECTION, rp.D5_CORRECTION]
+    assert "mode" not in opts and opts["hecras_workers"] is None
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="hecras_workers"):
+            rp._engine_options("introsort", None, None, hecras_workers=bad)
+    assert rp._engine_options("introsort", None, None, hecras_workers=8)["hecras_workers"] == 8
     assert rp.engine_corrections(None, {"corrections": [W1_CORR]}) == [W1_CORR]
+
+
+def _engine_command(tmp_path, monkeypatch, options):
+    seen = {}
+
+    def fake_run(cmd, capture_output, text, timeout):
+        seen["cmd"] = cmd
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"notices": [], "corrections": []}))
+        return type("P", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+    _, cmd = rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None, options=options)
+    assert cmd == seen["cmd"]
+    return cmd
+
+
+def test_command_uses_explicit_flags_never_mode(tmp_path, monkeypatch):
+    cmd = _engine_command(tmp_path, monkeypatch, rp._engine_options("introsort", None, None))
+    assert "--mode" not in cmd and "--units" not in cmd and "--hecras-workers" not in cmd
+    assert not [c for c in cmd if c.startswith("--correct-")]
+    assert cmd[cmd.index("--sort") + 1] == "introsort"
+    cmd = _engine_command(tmp_path, monkeypatch, rp._engine_options(
+        "legacy", "root", 3, hecras_workers=2,
+        corrections=[rp.D5_CORRECTION, rp.D4_CORRECTION, rp.W1_CORRECTION]))
+    assert "--mode" not in cmd
+    assert cmd[cmd.index("--units") + 1] == "root" and cmd[cmd.index("--threads") + 1] == "3"
+    assert cmd[cmd.index("--hecras-workers") + 1] == "2"
+    assert [c for c in cmd if c.startswith("--correct-")] == [
+        "--correct-rotated-ellipse-crossings", "--correct-composite-mask", "--correct-face-mann-overrides"]
+
+
+def test_native_compatible_is_deprecated_and_maps_to_former_corrected_mode():
+    assert rp._resolve_native_compatible(None, False, False, None) == (False, False, None)
+    assert rp._resolve_native_compatible(None, True, False, "us") == (True, False, "us")
+    with pytest.warns(DeprecationWarning, match="native_compatible"):
+        assert rp._resolve_native_compatible(False, False, False, None) == (True, True, "root")
+    with pytest.warns(DeprecationWarning):
+        assert rp._resolve_native_compatible(False, False, False, "si") == (True, True, "si")
+    with pytest.warns(DeprecationWarning):
+        assert rp._resolve_native_compatible(True, False, True, None) == (False, True, None)
+
+
+@pytest.mark.parametrize("kwargs, corrections, units", [
+    ({}, [], None),
+    ({"correct_composite_mask": True}, ["composite-mask"], None),
+    ({"correct_face_mann_overrides": True, "correct_rotated_ellipse_crossings": True},
+     ["rotated-ellipse-crossings", "face-mann-overrides"], None),
+    ({"native_compatible": False}, ["composite-mask", "face-mann-overrides"], "root"),
+    ({"native_compatible": False, "units": "us"}, ["composite-mask", "face-mann-overrides"], "us"),
+])
+def test_compute_passes_requested_corrections(pair, tmp_path, monkeypatch, kwargs, corrections, units):
+    _, src = pair
+    _as_701(src)
+    seen = _fake_engine_with(monkeypatch, tmp_path, [])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        result = GeomPreprocessor.compute_rust_experimental(
+            src, out_path=tmp_path / "o.g02.hdf", hecras_workers=3, **kwargs)
+    assert seen[0]["corrections"] == corrections and seen[0]["units"] == units
+    assert seen[0]["hecras_workers"] == 3 and "mode" not in seen[0]
+    assert result.options["correct_composite_mask"] is ("composite-mask" in corrections)
+    assert result.options["correct_face_mann_overrides"] is ("face-mann-overrides" in corrections)
+
+
+def test_compute_native_compatible_warns_deprecation(pair, tmp_path, monkeypatch):
+    _, src = pair
+    _as_701(src)
+    _fake_engine_with(monkeypatch, tmp_path, [])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.warns(DeprecationWarning, match="native_compatible"):
+            GeomPreprocessor.compute_rust_experimental(src, out_path=tmp_path / "o.g02.hdf",
+                                                       native_compatible=False)
+
+
+def test_stage2_correction_records_name_areas(pair, tmp_path, monkeypatch, caplog):
+    _, src = pair
+    _as_701(src)
+    _fake_engine_with(monkeypatch, tmp_path, [D4_CORR, D5_CORR])
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    out = tmp_path / "o.g02.hdf"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        result = GeomPreprocessor.compute_rust_experimental(
+            src, out_path=out, correct_composite_mask=True, correct_face_mann_overrides=True)
+    assert result.corrections == [D4_CORR, D5_CORR]
+    with h5py.File(out, "r") as f:
+        assert rp._decode(f.attrs[rp.CORRECTIONS_ATTR]) == f"{D4_CORR['id']};{D5_CORR['id']}"
+    logged = [r.getMessage() for r in caplog.records if "depart from native" in r.getMessage()]
+    assert len(logged) == 2 and all("2D areas BaldEagleCr" in m for m in logged)
+    assert "none listed" not in " ".join(logged)
+    assert rp.affected_scope(W1_CORR) == "layers Basin"
+    assert rp.affected_scope({"id": "x"}) == "none listed"
+
+
+def test_d4_notice_keeps_areas_and_workers(caplog):
+    got = rp.engine_notices({"notices": [D4_NOTICE, V1_NOTICE]})
+    assert got[0] == {**D4_NOTICE, "url": None, "layers": []}
+    assert got[1] == V1_NOTICE and "areas" not in got[1]
+    caplog.set_level("WARNING", logger=RP_LOGGER)
+    rp.log_notices(got + got, "g.g01.hdf")
+    msgs = [r.getMessage() for r in caplog.records if rp.D4_NOTICE_ID in r.getMessage()]
+    assert len(msgs) == 1 and "2D areas BaldEagleCr" in msgs[0]
+    report = RustEquivalenceReport(
+        verdict="equivalent", project_folder=Path("."), geometry="g.g01.hdf", hecras_version="7.0.2",
+        engine=None, options={}, tolerance=None, notices=got,
+        corrections=[D4_CORR], corrections_requested=[rp.D4_CORRECTION, rp.D5_CORRECTION])
+    md = report.to_markdown()
+    assert rp.D4_NOTICE_ID in md and "2D areas `BaldEagleCr`" in md
+    assert "`--correct-composite-mask`" in md and "`--correct-face-mann-overrides`" in md
+    assert f"`{D4_CORR['id']}` (2D areas `BaldEagleCr`)" in md
+    d = report.to_dict()
+    assert d["corrections_requested"] == ["composite-mask", "face-mann-overrides"]
+    assert d["notices"][0]["hecras_workers"] == 2
+
+
+def test_worker_refusal_is_a_refusal():
+    msg = ("Composite LC with 8 HEC-RAS worker threads: native's cell partition is reproduced for 1 to 4 "
+           "workers only (defect D-4; ...); use a worker count of 1 to 4, or --correct-composite-mask")
+    assert rp._is_refusal(msg)
 
 
 def _fake_engine_with(monkeypatch, tmp_path, corrections):
@@ -693,12 +841,12 @@ def test_strict_mode_passes_engine_flag(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rp.subprocess, "run", fake_run)
     eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
-    opts = rp._engine_options(True, "introsort", None, None, require_supported_version=True)
+    opts = rp._engine_options("introsort", None, None, require_supported_version=True)
     report, cmd = rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None, options=opts)
     assert "--require-supported-version" in cmd and "--target-ras-version" not in cmd
     assert rp.engine_notices(report) == [V1_NOTICE]
     _, cmd = rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None,
-                           options=rp._engine_options(True, "introsort", None, None))
+                           options=rp._engine_options("introsort", None, None))
     assert "--require-supported-version" not in cmd
 
 

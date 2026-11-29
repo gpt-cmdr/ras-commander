@@ -50,7 +50,9 @@ __all__ = [
     "SUPPORTED_FILE_VERSIONS",
     "CHECKED_HECRAS_VERSIONS",
     "V1_NOTICE_ID",
+    "D4_NOTICE_ID",
     "CORRECTIONS_ATTR",
+    "ENGINE_CORRECTIONS",
     "ExperimentalWarning",
     "RustPreprocessError",
     "RustPreprocessNotFoundError",
@@ -94,15 +96,39 @@ V1_SYSTEM_SEARCH_RADIUS = 60.0
 # allows 50 % more for the engine's mitred offset at bends.
 V1_GATE_FACTOR = 1.5
 
-# Opt-in engine corrections of native defects HEC-RAS has not fixed (engine
-# commit 45a5804 and later). Maps a correction name to its engine flag. The
-# engine lists the corrections that changed something in the report's and
-# manifest's ``corrections`` (always present, ``[]`` otherwise). The
+# Opt-in engine corrections of native defects HEC-RAS has not fixed (W-1 from
+# engine commit 45a5804, D-4 and D-5 from 511fcb9). Maps a correction name to
+# its engine flag. The engine copies each defect by default and lists the
+# corrections that changed something in the report's and manifest's
+# ``corrections`` (always present, ``[]`` otherwise): W-1 entries name the
+# ``layers`` they changed, D-4 and D-5 entries the 2D ``areas``. The
 # equivalence harness always compares the uncorrected engine output with
-# native; a requested correction is run and reported separately.
+# native; requested corrections are run and reported separately.
 W1_CORRECTION = "rotated-ellipse-crossings"
 W1_CORRECTION_ID = "hecras-rotated-ellipse-face-crossings"
-ENGINE_CORRECTIONS: Dict[str, str] = {W1_CORRECTION: "--correct-rotated-ellipse-crossings"}
+D4_CORRECTION = "composite-mask"
+D4_CORRECTION_ID = "hecras-composite-mask-stale"
+D5_CORRECTION = "face-mann-overrides"
+D5_CORRECTION_ID = "hecras-face-mann-base-overrides"
+ENGINE_CORRECTIONS: Dict[str, str] = {
+    W1_CORRECTION: "--correct-rotated-ellipse-crossings",
+    D4_CORRECTION: "--correct-composite-mask",
+    D5_CORRECTION: "--correct-face-mann-overrides",
+}
+# Correction name -> engine correction id and the native defect it corrects.
+CORRECTION_IDS: Dict[str, str] = {
+    W1_CORRECTION: W1_CORRECTION_ID, D4_CORRECTION: D4_CORRECTION_ID, D5_CORRECTION: D5_CORRECTION_ID,
+}
+CORRECTION_DEFECTS: Dict[str, str] = {W1_CORRECTION: "W-1", D4_CORRECTION: "D-4", D5_CORRECTION: "D-5"}
+# The corrections the engine's former ``--mode corrected`` turned on (with
+# ``--units root``), which ``native_compatible=False`` still means.
+STAGE2_CORRECTIONS = (D4_CORRECTION, D5_CORRECTION)
+# D-4: the engine reproduces native's Composite LC result for a stated RAS
+# Mapper worker-thread limit (``--hecras-workers``, default 1, the limit RAS
+# Commander's native recompute uses). It reproduces 1 to 4 and refuses
+# Composite LC areas above that unless D-4 is corrected. This notice fires on
+# Composite LC areas when D-4 is not corrected.
+D4_NOTICE_ID = "hecras-composite-mask-worker-dependent"
 # Root attribute marking a geometry HDF whose tables include an opt-in
 # correction (the ``;``-separated correction ids), as the engine's own
 # write-back marks it. Absent on native-equivalent output.
@@ -185,6 +211,9 @@ _REFUSAL_MARKERS = (
     # through the .rasmap, as native does).
     "does not resolve layers",
     "which does not exist",
+    # D-4 with a RAS Mapper worker count whose native partition is not
+    # reproduced (--hecras-workers above 4 on a Composite LC area).
+    "cell partition is reproduced for",
 )
 
 KNOWN_NATIVE_BEHAVIOURS = {
@@ -197,14 +226,17 @@ KNOWN_NATIVE_BEHAVIOURS = {
     ),
     "D-4": (
         "Composite LC: native never clears the per-worker cell mask, so composite "
-        "Manning's n and classification parameters mix in pixels of earlier cells. "
-        "Native-compatible mode reproduces native at worker limits 1, 2 and 4 "
-        "(RAS Commander's recompute uses 1); corrected mode clears it."
+        "Manning's n and classification parameters mix in pixels of earlier cells, and "
+        "the result depends on cell order and the RAS Mapper worker count (unfixed in "
+        "HEC-RAS 7.0.1 and 7.0.2). The engine copies it by default for hecras_workers "
+        "1 to 4 (default 1, the limit RAS Commander's recompute uses) and gives notice "
+        f"{D4_NOTICE_ID}; --correct-composite-mask clears the mask for every cell."
     ),
     "D-5": (
         "Multiple Face Mann n: native drops LCMann Table base overrides from the "
         "face profiles when the calibration-table row count differs from the class "
-        "count. Native-compatible mode reproduces the drop; corrected mode applies them."
+        "count (unfixed in HEC-RAS 7.0.1 and 7.0.2). The engine copies the drop by "
+        "default; --correct-face-mann-overrides applies the overrides."
     ),
     "L-1": (
         f"Faces with more than {LONG_FACE_POINTS} profile points: native integrates "
@@ -330,26 +362,70 @@ def _is_refusal(message: str) -> bool:
 
 
 def _engine_options(
-    native_compatible: bool, sort: str, units: Optional[str], threads: Optional[int],
+    sort: str, units: Optional[str], threads: Optional[int],
     *, require_supported_version: bool = False, corrections: Sequence[str] = (),
+    hecras_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Validated engine options. Every native defect is copied unless its correction is listed.
+
+    The engine's hidden ``--mode`` alias is never passed: each correction is
+    its own flag, and ``units`` is passed only when given (the engine's
+    default is ``us``).
+    """
     if sort not in ("introsort", "legacy"):
         raise ValueError("sort must be 'introsort' or 'legacy'")
     if units not in (None, "us", "si", "root"):
         raise ValueError("units must be None, 'us', 'si' or 'root'")
-    if threads is not None and (not isinstance(threads, int) or threads < 1):
+    if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads < 1):
         raise ValueError("threads must be a positive integer or None")
+    if hecras_workers is not None and (
+            isinstance(hecras_workers, bool) or not isinstance(hecras_workers, int) or hecras_workers < 1):
+        raise ValueError("hecras_workers must be a positive integer or None")
     unknown = [c for c in corrections if c not in ENGINE_CORRECTIONS]
     if unknown:
-        raise ValueError(f"unknown engine corrections {unknown}; available: {sorted(ENGINE_CORRECTIONS) or 'none yet'}")
+        raise ValueError(f"unknown engine corrections {unknown}; available: {sorted(ENGINE_CORRECTIONS)}")
+    # Engine flag order, without duplicates.
+    ordered = [c for c in ENGINE_CORRECTIONS if c in set(corrections)]
     return {
-        "mode": "native" if native_compatible else "corrected",
         "sort": sort,
         "units": units,
         "threads": threads,
+        "hecras_workers": hecras_workers,
         "require_supported_version": bool(require_supported_version),
-        "corrections": list(corrections),
+        "corrections": ordered,
     }
+
+
+def _requested_corrections(
+    *, rotated_ellipse_crossings: bool = False, composite_mask: bool = False, face_mann_overrides: bool = False,
+) -> List[str]:
+    flags = {W1_CORRECTION: rotated_ellipse_crossings, D4_CORRECTION: composite_mask,
+             D5_CORRECTION: face_mann_overrides}
+    return [name for name, on in flags.items() if on]
+
+
+def _resolve_native_compatible(
+    native_compatible: Optional[bool], composite_mask: bool, face_mann_overrides: bool,
+    units: Optional[str], *, stacklevel: int = 3,
+) -> Tuple[bool, bool, Optional[str]]:
+    """Map the deprecated ``native_compatible`` onto the explicit corrections.
+
+    ``False`` means exactly what the engine's former ``--mode corrected``
+    meant: both Stage 2 corrections (D-4, D-5) and ``units="root"`` unless
+    ``units`` is given. ``True`` adds nothing, like ``--mode native``. Any
+    explicit value emits :class:`DeprecationWarning`.
+    """
+    if native_compatible is None:
+        return composite_mask, face_mann_overrides, units
+    warnings.warn(
+        "native_compatible is deprecated: native HEC-RAS is the default, and each correction is "
+        "its own argument. native_compatible=False means correct_composite_mask=True, "
+        "correct_face_mann_overrides=True and units='root'.",
+        DeprecationWarning, stacklevel=stacklevel,
+    )
+    if native_compatible:
+        return composite_mask, face_mann_overrides, units
+    return True, True, "root" if units is None else units
 
 
 def run_engine(
@@ -375,15 +451,17 @@ def run_engine(
             cmd += ["--out", str(out_bundle)]
         if compare:
             cmd.append("--compare")
-        cmd += ["--mode", options["mode"], "--sort", options["sort"]]
+        cmd += ["--sort", options["sort"]]
         if options.get("units"):
             cmd += ["--units", options["units"]]
         if options.get("threads"):
             cmd += ["--threads", str(options["threads"])]
+        if options.get("hecras_workers"):
+            cmd += ["--hecras-workers", str(options["hecras_workers"])]
         if options.get("require_supported_version"):
             cmd.append("--require-supported-version")
-        # Opt-in corrections of unfixed native defects (none exist yet). The
-        # equivalence harness never sets any: it compares uncorrected output.
+        # Opt-in corrections of unfixed native defects. The equivalence
+        # harness's compared run never sets any: it compares uncorrected output.
         cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()]
         logger.info("Running experimental Rust preprocessor on %s", geom_hdf.name)
         logger.debug("Rust preprocessor command: %s", cmd)
@@ -674,8 +752,10 @@ def default_hecras_version(installed: Optional[Mapping[str, Any]] = None) -> str
 def engine_notices(report: Optional[Mapping[str, Any]], manifest: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
     """The engine's ``notices`` (report first, else the bundle manifest), normalized.
 
-    Each notice is ``{"id", "message", "url", "layers"}``. An engine build
-    older than the notices feature yields ``[]``.
+    Each notice is ``{"id", "message", "url", "layers"}``, plus ``areas``
+    when the engine names 2D areas instead of layers, and ``hecras_workers``
+    for the D-4 notice (``hecras-composite-mask-worker-dependent``). An
+    engine build older than the notices feature yields ``[]``.
     """
     raw = None
     for src in (report, manifest):
@@ -686,33 +766,48 @@ def engine_notices(report: Optional[Mapping[str, Any]], manifest: Optional[Mappi
     for n in raw or []:
         if not isinstance(n, Mapping):
             continue
-        out.append({
+        entry: Dict[str, Any] = {
             "id": str(n.get("id", "")),
             "message": str(n.get("message", "")),
             "url": n.get("url"),
             "layers": [str(x) for x in (n.get("layers") or [])],
-        })
+        }
+        if n.get("areas") is not None:
+            entry["areas"] = [str(x) for x in (n.get("areas") or [])]
+        if n.get("hecras_workers") is not None:
+            entry["hecras_workers"] = n.get("hecras_workers")
+        out.append(entry)
     return out
+
+
+def affected_scope(record: Mapping[str, Any]) -> str:
+    """``layers X, Y`` or ``2D areas A`` for a notice or correction record."""
+    parts = []
+    if record.get("layers"):
+        parts.append("layers " + ", ".join(map(str, record["layers"])))
+    if record.get("areas"):
+        parts.append("2D areas " + ", ".join(map(str, record["areas"])))
+    return "; ".join(parts) or "none listed"
 
 
 def log_notices(notices: Sequence[Mapping[str, Any]], where: str) -> None:
     """Log each distinct notice once at WARNING."""
     seen = set()
     for n in notices:
-        key = (n.get("id"), tuple(n.get("layers") or ()))
+        key = (n.get("id"), tuple(n.get("layers") or ()), tuple(n.get("areas") or ()))
         if key in seen:
             continue
         seen.add(key)
-        layers = ", ".join(n.get("layers") or []) or "none listed"
-        logger.warning("Rust preprocessor notice for %s [%s]: %s Affected layers: %s.",
-                       where, n.get("id"), n.get("message"), layers)
+        logger.warning("Rust preprocessor notice for %s [%s]: %s Affected %s.",
+                       where, n.get("id"), n.get("message"), affected_scope(n))
 
 
 def engine_corrections(report: Optional[Mapping[str, Any]], manifest: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
     """The engine's ``corrections`` (report first, else the bundle manifest).
 
-    Each entry is ``{"id", "name", "layers"}`` for an opt-in correction of a
-    native defect that changed this geometry's result. ``[]`` without a
+    Each entry is ``{"id", "name", "layers"}`` (W-1) or ``{"id", "name",
+    "areas"}`` (D-4, D-5) for an opt-in correction of a native defect that
+    changed this geometry's result, as the engine wrote it. ``[]`` without a
     correction flag, when the requested correction changed nothing, or from an
     engine build older than the corrections feature.
     """
@@ -727,9 +822,9 @@ def log_corrections(corrections: Sequence[Mapping[str, Any]], where: str) -> Non
     """Log at WARNING that the output departs from native, once per correction."""
     for c in corrections:
         logger.warning(
-            "Rust preprocessor correction for %s [%s]: %s changed the tables of layers %s. "
+            "Rust preprocessor correction for %s [%s]: %s changed the tables of %s. "
             "These tables intentionally depart from native HEC-RAS preprocessing.",
-            where, c.get("id"), c.get("name") or c.get("id"), ", ".join(c.get("layers") or []) or "none listed")
+            where, c.get("id"), c.get("name") or c.get("id"), affected_scope(c))
 
 
 def _restore(backup: Path, target: Path) -> None:
@@ -1639,6 +1734,16 @@ def classify_v1_differences(
 # ---------------------------------------------------------------------------
 
 
+def _md_scope(record: Mapping[str, Any]) -> str:
+    """Markdown form of :func:`affected_scope`."""
+    parts = []
+    if record.get("layers"):
+        parts.append("layers " + ", ".join(f"`{x}`" for x in record["layers"]))
+    if record.get("areas"):
+        parts.append("2D areas " + ", ".join(f"`{x}`" for x in record["areas"]))
+    return "; ".join(parts) or "none listed"
+
+
 @dataclass
 class RustPreprocessResult:
     """Result of :func:`compute_rust_experimental`.
@@ -1648,7 +1753,8 @@ class RustPreprocessResult:
         source_geometry_hdf: The geometry HDF the engine read.
         in_place: Whether the source itself was written.
         engine: Engine provenance.
-        options: Engine options (mode, sort, units, threads).
+        options: Engine options (sort, units, threads, hecras_workers, the
+            requested ``corrections``) and the ``correct_*`` switches.
         command: The exact engine command.
         engine_report: The engine's JSON report (per-area timings and counts).
         writeback: Write-back receipt (validation, dataset hashes, SHA-256).
@@ -1663,13 +1769,18 @@ class RustPreprocessResult:
         version_warning: ``None`` for a supported label (HEC-RAS 7.0.1 or
             7.0.2); otherwise the warning that was issued.
         notices: The engine's notices, each ``{id, message, url, layers}``
-            (for example ``hecras-7.0.1-groundline-system-name`` when the
-            engine applied HEC-RAS 7.0.2's fix of defect V-1). Logged once at
-            WARNING.
+            and, where the engine names 2D areas, ``areas`` (for example
+            ``hecras-7.0.1-groundline-system-name`` when the engine applied
+            HEC-RAS 7.0.2's fix of defect V-1, or
+            ``hecras-composite-mask-worker-dependent`` with ``areas`` and
+            ``hecras_workers`` on Composite LC areas when D-4 is not
+            corrected). Logged once at WARNING.
         corrections: Opt-in corrections of unfixed native defects that
-            changed the result (``{id, name, layers}``), from the engine
-            report; for example ``hecras-rotated-ellipse-face-crossings``
-            with ``correct_rotated_ellipse_crossings=True``. Empty for
+            changed the result, from the engine report:
+            ``{id, name, layers}`` for W-1
+            (``hecras-rotated-ellipse-face-crossings``) and
+            ``{id, name, areas}`` for D-4 (``hecras-composite-mask-stale``)
+            and D-5 (``hecras-face-mann-base-overrides``). Empty for
             native-equivalent output. When not empty, the written HDF carries
             the root attribute ``ras-commander Corrections``.
     """
@@ -1733,12 +1844,14 @@ class RustEquivalenceReport:
     against a native 7.0.1 oracle); a dataset whose differences are all
     explained has status ``expected_difference`` and passes.
 
-    The compared engine output is always uncorrected. With
-    ``correct_rotated_ellipse_crossings=True`` the harness also runs the
-    corrected engine: ``corrections`` lists what that run corrected, and
-    ``correction_effect`` compares its products with the uncorrected Rust
-    output (differing faces and largest difference). Neither affects the
-    verdict.
+    The compared engine output is always uncorrected. With any of
+    ``correct_rotated_ellipse_crossings``, ``correct_composite_mask`` or
+    ``correct_face_mann_overrides`` the harness also runs the engine once
+    with every requested correction: ``corrections`` lists what that run
+    corrected (with ``layers`` or ``areas``), ``corrections_requested`` the
+    requested correction names, and ``correction_effect`` compares its
+    products with the uncorrected Rust output (differing IDs and largest
+    difference). None of these affects the verdict.
     """
 
     verdict: str
@@ -1772,6 +1885,7 @@ class RustEquivalenceReport:
     expected_differences: List[Dict[str, Any]] = field(default_factory=list)
     corrections: List[Dict[str, Any]] = field(default_factory=list)
     correction_effect: List[RustDatasetComparison] = field(default_factory=list)
+    corrections_requested: List[str] = field(default_factory=list)
 
     @property
     def equivalent(self) -> bool:
@@ -1808,6 +1922,7 @@ class RustEquivalenceReport:
             "notices": [dict(n) for n in self.notices],
             "expected_differences": [dict(e) for e in self.expected_differences],
             "corrections": [dict(c) for c in self.corrections],
+            "corrections_requested": list(self.corrections_requested),
             "engine": self.engine.to_dict() if self.engine else None,
             "options": self.options,
             "tolerance": self.tolerance,
@@ -1863,8 +1978,7 @@ class RustEquivalenceReport:
         if self.version_warning:
             lines += ["", f"> **File Version mismatch.** {self.version_warning}", ""]
         for n in self.notices:
-            layers = ", ".join(f"`{x}`" for x in n.get("layers") or []) or "none listed"
-            lines += ["", f"> **Engine notice `{n.get('id')}`.** {n.get('message')} Affected layers: {layers}.", ""]
+            lines += ["", f"> **Engine notice `{n.get('id')}`.** {n.get('message')} Affected {_md_scope(n)}.", ""]
         if self.engine:
             lines.append(f"- Engine: `{self.engine.version}`, sha256 `{self.engine.sha256}`")
         lines += [
@@ -1923,13 +2037,14 @@ class RustEquivalenceReport:
                 lines.append(f"| {c.area} | {c.dataset} | {c.status} | {c.n_different:,} | "
                              f"{c.n_ids_different} {c.id_kind} |")
             lines.append("")
-        if self.corrections or self.correction_effect:
-            ids = ", ".join(f"`{c.get('id')}` ({', '.join(c.get('layers') or []) or 'no layers'})"
-                            for c in self.corrections) or "none (the correction changed nothing)"
+        if self.corrections or self.correction_effect or self.corrections_requested:
+            requested = ", ".join(f"`{ENGINE_CORRECTIONS.get(n, n)}`" for n in self.corrections_requested) or "not recorded"
+            ids = ", ".join(f"`{c.get('id')}` ({_md_scope(c)})"
+                            for c in self.corrections) or "none (the requested corrections changed nothing)"
             lines += ["## Opt-in correction effect (informational)", "",
                       "The verdict above compares the uncorrected engine output with native. A separate "
-                      "engine run with the requested correction gave these differences from the "
-                      f"uncorrected output. Corrections applied: {ids}.", "",
+                      "engine run with the requested corrections gave these differences from the "
+                      f"uncorrected output. Requested: {requested}. Corrections applied: {ids}.", "",
                       "| Area | Dataset | Status | Differing values | IDs differing | Max abs |",
                       "|---|---|---|---:|---:|---:|"]
             for c in self.correction_effect:
@@ -2048,7 +2163,7 @@ def compute_rust_experimental(
     out_path: Union[str, Path, None] = None,
     in_place: bool = False,
     threads: Optional[int] = None,
-    native_compatible: bool = True,
+    native_compatible: Optional[bool] = None,
     sort: str = "introsort",
     units: Optional[str] = None,
     restore_mtime: bool = True,
@@ -2058,10 +2173,18 @@ def compute_rust_experimental(
     require_supported_version: bool = False,
     allow_file_version_mismatch: Optional[bool] = None,
     correct_rotated_ellipse_crossings: bool = False,
+    correct_composite_mask: bool = False,
+    correct_face_mann_overrides: bool = False,
+    hecras_workers: Optional[int] = None,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
     _warn_experimental("compute_rust_experimental()")
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
+    correct_composite_mask, correct_face_mann_overrides, units = _resolve_native_compatible(
+        native_compatible, correct_composite_mask, correct_face_mann_overrides, units, stacklevel=5)
+    requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+                                       composite_mask=correct_composite_mask,
+                                       face_mann_overrides=correct_face_mann_overrides)
     src = _as_geometry_hdf(geom).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"geometry HDF not found: {src}")
@@ -2088,8 +2211,8 @@ def compute_rust_experimental(
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
     if not areas:
         raise RustPreprocessError(f"{src.name}: no 2D flow areas; the Rust preprocessor is 2D only")
-    options = _engine_options(native_compatible, sort, units, threads, require_supported_version=strict,
-                              corrections=[W1_CORRECTION] if correct_rotated_ellipse_crossings else [])
+    options = _engine_options(sort, units, threads, require_supported_version=strict,
+                              corrections=requested, hecras_workers=hecras_workers)
     engine = resolve_engine(engine_exe)
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
@@ -2132,7 +2255,9 @@ def compute_rust_experimental(
         engine=engine,
         options={**options, "restamp_currency": restamp_currency,
                  "allow_file_version_mismatch": not strict,
-                 "correct_rotated_ellipse_crossings": bool(correct_rotated_ellipse_crossings)},
+                 "correct_rotated_ellipse_crossings": bool(correct_rotated_ellipse_crossings),
+                 "correct_composite_mask": bool(correct_composite_mask),
+                 "correct_face_mann_overrides": bool(correct_face_mann_overrides)},
         command=cmd,
         engine_report=report,
         writeback=receipt,
@@ -2354,6 +2479,8 @@ def validate_rust_equivalence(
     require_supported_version: bool = False,
     allow_file_version_mismatch: Optional[bool] = None,
     correct_rotated_ellipse_crossings: bool = False,
+    correct_composite_mask: bool = False,
+    correct_face_mann_overrides: bool = False,
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
@@ -2365,8 +2492,15 @@ def validate_rust_equivalence(
     if native_repeats < 1:
         raise ValueError("native_repeats must be >= 1")
     # Validation always compares the uncorrected engine output with native:
-    # no correction (ENGINE_CORRECTIONS) is ever requested here.
-    options = _engine_options(True, sort, units, threads, require_supported_version=strict)
+    # no correction (ENGINE_CORRECTIONS) is requested for the compared run.
+    # The native side is RAS Commander's 1-worker recompute, the engine's
+    # default --hecras-workers, so D-4 is reproduced for it.
+    options = _engine_options(sort, units, threads, require_supported_version=strict)
+    requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+                                       composite_mask=correct_composite_mask,
+                                       face_mann_overrides=correct_face_mann_overrides)
+    # Validated before any copy or native run.
+    _engine_options(sort, units, threads, corrections=requested)
     version_notes: List[str] = []
     if hecras_version is None:
         hecras_version = default_hecras_version()
@@ -2579,6 +2713,13 @@ def validate_rust_equivalence(
         else:
             notes.append(f"Engine notice {V1_NOTICE_ID}: native HEC-RAS {hecras_version} is not 7.0.1, so "
                          "defect V-1 explains no difference here (7.0.2 includes the fix).")
+    d4 = next((n for n in report.notices if n.get("id") == D4_NOTICE_ID), None)
+    if d4 is not None:
+        report.labels.setdefault("D-4", KNOWN_NATIVE_BEHAVIOURS["D-4"])
+        notes.append(
+            f"Engine notice {D4_NOTICE_ID} ({affected_scope(d4)}): the compared engine output copies "
+            f"defect D-4 for {d4.get('hecras_workers', 1)} RAS Mapper worker thread(s); the native side "
+            "is RAS Commander's recompute, which uses 1.")
     for a, meta in area_meta.items():
         if meta["long_faces"]:
             notes.append(f"{a}: {len(meta['long_faces'])} faces have more than {LONG_FACE_POINTS} profile "
@@ -2591,8 +2732,11 @@ def validate_rust_equivalence(
     corrected_bundle = None
     if include_corrected:
         corrected_bundle = work / "rust_bundle_corrected"
-        run_engine(engine, rust_hdf, out_bundle=corrected_bundle,
-                   options=_engine_options(False, sort, units, threads), timeout=timeout)
+        # The engine's former --mode corrected: both Stage 2 corrections and,
+        # unless units is given, the root Units System.
+        run_engine(engine, rust_hdf, out_bundle=corrected_bundle, timeout=timeout,
+                   options=_engine_options(sort, "root" if units is None else units, threads,
+                                           corrections=STAGE2_CORRECTIONS))
         _, arrays = load_bundle(corrected_bundle)
         for area in sorted({a for a, _ in arrays}):
             cor = {d: v for (a, d), v in arrays.items() if a == area}
@@ -2612,25 +2756,32 @@ def validate_rust_equivalence(
                          "and D-5 cannot act; corrected mode is expected to equal native here.")
         lap("rust_corrected")
 
-    # Optional: what an opt-in correction changes (informational; never compared to native).
+    # Optional: what the opt-in corrections change (informational; never compared to native).
     correction_bundle = None
-    if correct_rotated_ellipse_crossings:
-        correction_bundle = work / "rust_bundle_rotated_ellipse_corrected"
+    if requested:
+        correction_bundle = work / "rust_bundle_opt_in_corrected"
         c_report, _ = run_engine(
             engine, rust_hdf, out_bundle=correction_bundle, timeout=timeout,
-            options=_engine_options(True, sort, units, threads, require_supported_version=strict,
-                                    corrections=[W1_CORRECTION]))
+            options=_engine_options(sort, units, threads, require_supported_version=strict,
+                                    corrections=requested))
         c_manifest, c_arrays = load_bundle(correction_bundle)
+        report.corrections_requested = list(requested)
         report.corrections = engine_corrections(c_report, c_manifest)
         report.correction_effect = _correction_effect(rust_arrays, c_arrays, max_ids)
-        report.labels.setdefault("W-1", KNOWN_NATIVE_BEHAVIOURS["W-1"])
+        for name in requested:
+            defect = CORRECTION_DEFECTS[name]
+            report.labels.setdefault(defect, KNOWN_NATIVE_BEHAVIOURS[defect])
         changed = [c for c in report.correction_effect if not c.bitwise]
+        flags = ", ".join(f"{ENGINE_CORRECTIONS[n]} (defect {CORRECTION_DEFECTS[n]})" for n in requested)
+        applied = {c.get("id") for c in report.corrections}
+        unchanged = [ENGINE_CORRECTIONS[n] for n in requested if CORRECTION_IDS[n] not in applied]
         notes.append(
-            "Opt-in correction --correct-rotated-ellipse-crossings (defect W-1) was run separately; "
-            + (f"it changed {len(changed)} dataset(s) of the uncorrected output (see the correction "
+            f"Opt-in correction(s) {flags} were run separately, together; "
+            + (f"they changed {len(changed)} dataset(s) of the uncorrected output (see the correction "
                "effect section). The verdict compares the uncorrected output only."
-               if changed else "it changed nothing on this geometry."))
-        lap("rust_rotated_ellipse_corrected")
+               if changed else "they changed nothing on this geometry.")
+            + (f" The engine recorded no change for {', '.join(unchanged)}." if unchanged and changed else ""))
+        lap("rust_opt_in_corrected")
 
     # Optional: the engine's own --compare against native run 1.
     if engine_compare:
