@@ -186,6 +186,17 @@ alone does not identify a development checkout.
   (hec-downloads release 1.0.48). That archive wraps its categories in a
   `7.0.2 Examples/` folder, which the index and `extract_project()` now skip.
   The default version stays 7.0.
+- **`RasCmdr.compute_plan()` fails when HEC-RAS reports data errors or writes no
+  result.** HEC-RAS writes `<project>.p##.data_errors.txt` and exits 0 without
+  computing when plan input is invalid. `compute_plan()` returned `success=True`
+  for such a run when `verify=False`. Example: a 1D plan switched to the finite
+  volume method whose upstream flow hydrograph has no energy slope (HEC-RAS
+  7.0.2). A non-empty data-errors file that the run writes, even with unchanged text, fails it with
+  `failure_stage="data_errors"`; its text is logged and stored in
+  `execution_details["data_errors"]`. With `verify=False`, a zero exit that
+  leaves no result file fails with `failure_stage="result_missing"`. Data
+  errors are checked before the plan HDF completion evidence, so a rejected run
+  is reported once, as data errors.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

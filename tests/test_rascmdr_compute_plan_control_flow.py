@@ -144,6 +144,30 @@ def _cancellation_outcome(quiescence_confirmed=True):
     )
 
 
+def _write_synthetic_plan_result(ras_obj, plan_number):
+    """Write a stand-in result where the selected engine writes its result.
+
+    ``compute_plan()`` rejects a zero-exit run that leaves no result file, so
+    launcher doubles that model a successful run must leave one behind. A plan
+    HDF must also pass the completion check, so it is a minimal finished HDF.
+    """
+    from ras_commander.ExecutionArtifacts import (
+        get_plan_result_artifact_paths,
+        infer_execution_result_format,
+    )
+
+    paths = get_plan_result_artifact_paths(plan_number, ras_object=ras_obj)
+    target = (
+        paths.hdf
+        if infer_execution_result_format(ras_obj) == "hdf"
+        else paths.legacy_output
+    )
+    if target == paths.hdf:
+        return write_minimal_plan_hdf(target)
+    target.write_bytes(b"synthetic plan result")
+    return target
+
+
 def _patch_compute_launcher(
     monkeypatch,
     tmp_path,
@@ -151,8 +175,12 @@ def _patch_compute_launcher(
     *,
     returncode=0,
     on_wait=None,
+    result_plan=None,
 ):
-    """Install an exact-path, immediate fake for compute_plan launch tests."""
+    """Install an exact-path, immediate fake for compute_plan launch tests.
+
+    With ``result_plan``, a zero-exit wait writes that plan's result file.
+    """
     executable = tmp_path / "Ras.exe"
     executable.write_bytes(b"synthetic ras executable")
     ras_obj.ras_exe_path = executable
@@ -170,6 +198,8 @@ def _patch_compute_launcher(
             del timeout
             if on_wait is not None:
                 on_wait()
+            if result_plan is not None and self.returncode == 0:
+                _write_synthetic_plan_result(ras_obj, result_plan)
             return self.returncode
 
         def poll(self):
@@ -367,7 +397,7 @@ def test_compute_plan_sets_current_plan_for_legacy_project_only_launch(
     selected_plans = []
     ras_obj.set_current_plan = selected_plans.append
     commands = []
-    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj, result_plan="03")
     launcher = rascmdr_module.subprocess.Popen
 
     monkeypatch.setattr(
@@ -949,6 +979,7 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
         tmp_path,
         ras_obj,
         on_wait=complete_run,
+        result_plan="01",
     )
 
     return ras_obj, calls
@@ -1009,6 +1040,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
 
         def wait(self, timeout=None):
             wait_timeouts.append(timeout)
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1060,6 +1092,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
     assert monitor_calls == ([7654] if with_callback else [])
     assert ras_obj.process_inspection_calls == [("01", ras_obj)]
     assert result.success is True
+    hdf_size_bytes = (tmp_path / "TestProject.p01.hdf").stat().st_size
     assert result.execution_details == {
         "execution_api": "ras_cmdr",
         "engine_kind": "executable",
@@ -1108,26 +1141,35 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
             ras_object=ras_obj,
             include_message_sidecars=False,
         ).to_dict(),
-        # The launcher double writes no HDF: recorded, not judged.
+        # The launcher double writes a minimal finished plan HDF, so the
+        # completion check passes; it has no output clock to judge.
         "completion_evidence": {
             "result_hdf": "TestProject.p01.hdf",
-            "hdf_exists": False,
-            "hdf_size_bytes": None,
-            "hdf_readable": None,
+            "hdf_exists": True,
+            "hdf_size_bytes": hdf_size_bytes,
+            "hdf_readable": True,
             "hdf_open_error": None,
-            "plan_information_present": None,
-            "compute_messages_present": None,
+            "plan_information_present": True,
+            "compute_messages_present": True,
             "compute_messages_error": None,
-            "complete_process_record": None,
-            "simulation_window": None,
-            "complete": None,
+            "complete_process_record": True,
+            "simulation_window": {
+                "status": "unsupported",
+                "reason": "unknown_result_layout",
+                "declared_end": None,
+                "observed_end": None,
+                "row_count": 0,
+                "output_interval_seconds": None,
+                "output_interval_source": None,
+                "shortfall_seconds": None,
+                "window_complete": None,
+                "detail": "output clock not judged (unknown_result_layout)",
+            },
+            "complete": True,
             "failure_reason": None,
             "failure_detail": None,
-            "note": (
-                "no plan HDF (TestProject.p01.hdf) to judge; verify=True "
-                "requires one"
-            ),
-            "hdf_updated_by_run": None,
+            "note": None,
+            "hdf_updated_by_run": True,
         },
     }
 
@@ -1161,6 +1203,7 @@ def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
 
         def wait(self, timeout=None):
             del timeout
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1325,6 +1368,7 @@ def test_compute_plan_emits_detached_post_launch_identity_payload(
 
         def wait(self, timeout=None):
             events.append(("wait", timeout))
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1423,6 +1467,7 @@ def test_compute_plan_uses_one_deadline_across_monitor_and_launcher_wait(
         def wait(self, timeout=None):
             waits.append(timeout)
             clock["now"] += 2.0
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1469,6 +1514,7 @@ def test_compute_plan_starts_runtime_deadline_after_prelaunch_preparation(
 
         def wait(self, timeout=None):
             waits.append(timeout)
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -2368,7 +2414,7 @@ def test_compute_plan_success_logging_is_concise(monkeypatch, tmp_path, caplog):
         "enable_detailed_logging",
         staticmethod(lambda plan_path: None),
     )
-    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj, result_plan="01")
     # This is a logging test around a synthetic launcher, so process discovery
     # must not depend on another user's live RasUnsteady.exe session.
     monkeypatch.setattr(
@@ -4119,6 +4165,7 @@ def test_compute_plan_openmp_override_reaches_only_engine_environment(monkeypatc
             launches.append(kwargs)
 
         def wait(self, timeout=None):
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -4586,3 +4633,150 @@ def test_compute_plan_reports_incomplete_hdf_after_nonzero_exit(
     evidence = details["completion_evidence"]
     assert evidence["failure_reason"] == "result_hdf_unreadable"
     assert "result_hdf_unreadable" in result.failure_reason
+
+
+# HEC-RAS 7.0.2 text for a finite-volume plan whose upstream flow hydrograph
+# has no energy slope (JunctionHydraulics example, plan 04).
+_FV_DATA_ERRORS_TEXT = (
+    "Boundary at River: Split  Reach: Upper  RS: 101\n"
+    "      Upstream flow hydrographs require an energy slope when computing "
+    "with the finite volume methodology. This slope can be set on the flow "
+    "hydrograph boundary editor.\n"
+)
+
+
+def _data_errors_scenario(monkeypatch, tmp_path, *, returncode=0, write_result=False):
+    """Launch plan 01 with a launcher that writes data errors and exits."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    data_errors = tmp_path / "TestProject.p01.data_errors.txt"
+
+    def write_data_errors():
+        calls["ran"] = True
+        data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        returncode=returncode,
+        on_wait=write_data_errors,
+        result_plan="01" if write_result else None,
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+    return ras_obj, calls
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_fails_when_hec_ras_writes_data_errors(
+    monkeypatch,
+    tmp_path,
+    caplog,
+    verify,
+):
+    """A zero exit with a new data-errors file and no HDF is a failed run."""
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.RasCmdr"):
+        result = RasCmdr.compute_plan(
+            "01",
+            force_rerun=True,
+            verify=verify,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "data_errors"
+    assert details["failure_type"] == "PlanDataErrorsError"
+    assert "Boundary at River: Split" in details["failure_detail"]
+    assert details["data_errors"]["file_name"] == "TestProject.p01.data_errors.txt"
+    assert "require an energy slope" in details["data_errors"]["text"]
+    assert details["data_errors"]["truncated"] is False
+    assert "require an energy slope" in caplog.text
+
+
+def test_compute_plan_ignores_unchanged_data_errors_from_an_earlier_run(
+    monkeypatch,
+    tmp_path,
+):
+    """A data-errors file left by an earlier run does not fail a good run."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    stale = tmp_path / "TestProject.p01.data_errors.txt"
+    stale.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is True
+    assert "data_errors" not in result.execution_details
+    assert result.execution_details["failure_stage"] is None
+
+
+def test_compute_plan_fails_when_zero_exit_writes_no_result(
+    monkeypatch,
+    tmp_path,
+):
+    """Without verify, a zero exit that writes no plan HDF is not success."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=lambda: calls.__setitem__("ran", True),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "result_missing"
+    assert result.execution_details["failure_type"] == "PlanResultMissingError"
+    assert "TestProject.p01.hdf was not written" in (
+        result.execution_details["failure_detail"]
+    )
+
+
+def test_compute_plan_records_data_errors_on_nonzero_launcher_exit(
+    monkeypatch,
+    tmp_path,
+):
+    """A nonzero exit still fails, and the data errors are recorded."""
+    ras_obj, _calls = _data_errors_scenario(monkeypatch, tmp_path, returncode=1)
+    monkeypatch.setattr(
+        RasCmdr,
+        "_wait_for_async_plan_completion",
+        staticmethod(lambda *_args, **_kwargs: None),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "launcher_exit"
+    assert "require an energy slope" in details["data_errors"]["text"]

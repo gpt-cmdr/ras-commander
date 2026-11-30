@@ -253,11 +253,42 @@ if not result:
         print(evidence["failure_reason"], evidence["simulation_window"])
 ```
 
-Without `verify=True`, a run that writes no plan HDF, or whose compute messages
-or output clock cannot be read, is recorded but not failed, as before.
+Without `verify=True`, a run whose compute messages or output clock cannot be
+read is recorded but not failed, as before. A zero exit that writes no plan HDF
+fails as a missing result; see [Data errors and missing results](#data-errors-and-missing-results).
 `verify=True` still requires a current plan HDF with a `Complete Process`
 record and no compute-message errors, and it also applies the output-window
 check. Legacy `.O##` runs are not inspected by this check.
+
+### Data errors and missing results
+
+When HEC-RAS rejects plan input, it writes `<project>.p##.data_errors.txt`,
+exits 0, and computes nothing. `compute_plan()` checks for that file after the
+solver stops. A file that this run created or changed and that is not empty
+fails the run, with or without `verify`:
+
+- `success` is `False`, `failure_stage` is `"data_errors"`, and `failure_type`
+  is `"PlanDataErrorsError"`;
+- `execution_details["data_errors"]` holds `file_name`, the file `text` (up to
+  20,000 characters), and `truncated`; and
+- the file text is logged at ERROR level.
+
+A data-errors file left by an earlier run and unchanged by this run is ignored.
+After a nonzero launcher exit, the file text is still logged and recorded.
+HEC-RAS writes no plan HDF for a rejected run, so data errors are checked
+before the plan HDF completion evidence above; a run is reported once, by its
+first failing check.
+
+With `verify=False`, a zero exit that leaves no result file (`.p##.hdf`, or
+`.O##` for legacy engines) also fails, with `failure_stage="result_missing"` and
+`failure_type="PlanResultMissingError"`. With `verify=True`, result verification
+already requires a complete, current result.
+
+```python
+result = RasCmdr.compute_plan("04", dest_folder="run_fv", force_rerun=True)
+if not result.success and result.execution_details["failure_stage"] == "data_errors":
+    print(result.execution_details["data_errors"]["text"])
+```
 
 `completion_verified` is independent of overall `ComputeResult.success`. For
 example, a complete HDF may verify and then result-family finalization may fail;
