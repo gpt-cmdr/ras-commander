@@ -771,6 +771,183 @@ class RasPlan:
             ras_obj.flow_df = ras_obj.get_flow_entries()
             ras_obj.unsteady_df = ras_obj.get_unsteady_entries()
 
+    # Values HEC-RAS 7.0.x writes for ``UNET 1D Methodology=``.
+    _1D_METHODOLOGIES = ("Finite Difference", "Finite Volume")
+    # ``Computation Reproducibility Mode=`` values, in GUI order.
+    _REPRODUCIBILITY_MODES = {
+        0: "Hydraulics Accurate (fastest)",
+        1: "More Reproducible (medium)",
+        2: "Most Reproducible (slowest)",
+    }
+
+    @staticmethod
+    def _set_default_scope_plan_key(lines, key: str, value_text: str):
+        """Set every ``key=`` line, or insert one before the first named 2D area.
+
+        Lines inside a description block are left alone. A missing key goes
+        before the first ``UNET D2 Name=`` section, so it applies to the plan
+        default rather than to one 2D area, or at the end of the file.
+        """
+        updated = list(lines)
+        found = False
+        insert_at = len(lines)
+        for index, line_key, _ in _iter_plan_key_lines(lines):
+            if line_key == "UNET D2 Name" and insert_at == len(lines):
+                insert_at = index
+            if line_key == key:
+                updated[index] = f"{key}={value_text}\n"
+                found = True
+        if not found:
+            if insert_at and not updated[insert_at - 1].endswith(("\n", "\r")):
+                updated[insert_at - 1] += "\n"
+            updated.insert(insert_at, f"{key}={value_text}\n")
+        return updated
+
+    @staticmethod
+    def _write_default_scope_plan_key(
+        plan_number: Union[str, Number, Path],
+        key: str,
+        value_text: str,
+        ras_object,
+        refresh_dataframes: bool,
+    ) -> None:
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if not plan_file_path:
+            raise FileNotFoundError(
+                f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
+                f"See: https://rascommander.info/ras/user-guide/plan-execution/"
+            )
+        try:
+            RasUtils.update_file(
+                plan_file_path,
+                RasPlan._set_default_scope_plan_key,
+                key,
+                value_text,
+            )
+        except Exception as e:
+            raise IOError(f"Failed to update '{key}' in plan file: {e}")
+        if refresh_dataframes:
+            ras_obj.plan_df = ras_obj.get_plan_entries()
+
+    @staticmethod
+    @log_call
+    def set_1d_methodology(
+        plan_number: Union[str, Number, Path],
+        methodology: str,
+        ras_object=None,
+        *,
+        refresh_dataframes: bool = True,
+    ) -> None:
+        """
+        Select the 1D unsteady solution method in a plan file.
+
+        Writes ``UNET 1D Methodology=Finite Difference`` or
+        ``UNET 1D Methodology=Finite Volume``, the values HEC-RAS 7.0 example
+        plans and the Unsteady Flow Analysis options use.
+
+        Parameters:
+        plan_number (Union[str, Number, Path]): Plan number (e.g., '02') or full path to the plan file
+        methodology (str): ``"Finite Difference"`` or ``"Finite Volume"`` (case-insensitive)
+        ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
+        refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+
+        Returns:
+        None
+
+        Raises:
+        ValueError: If ``methodology`` is not one of the two supported values.
+        FileNotFoundError: If the plan file cannot be found.
+
+        Notes:
+        HEC-RAS 7.0.2 rejects a finite volume plan whose upstream flow
+        hydrograph has no energy slope. It writes ``<project>.p##.data_errors.txt``
+        and computes nothing. Set the slope with
+        ``RasUnsteady.set_flow_hydrograph_slope()`` before computing.
+
+        Example:
+        >>> RasPlan.set_1d_methodology('04', 'Finite Volume')
+        """
+        if not isinstance(methodology, str):
+            raise ValueError(
+                f"methodology must be one of {RasPlan._1D_METHODOLOGIES}"
+            )
+        normalized = " ".join(methodology.split()).lower()
+        matches = [
+            value for value in RasPlan._1D_METHODOLOGIES
+            if value.lower() == normalized
+        ]
+        if not matches:
+            raise ValueError(
+                f"methodology must be one of {RasPlan._1D_METHODOLOGIES}, "
+                f"got {methodology!r}"
+            )
+        RasPlan._write_default_scope_plan_key(
+            plan_number,
+            "UNET 1D Methodology",
+            matches[0],
+            ras_object,
+            refresh_dataframes,
+        )
+
+    @staticmethod
+    @log_call
+    def set_computation_reproducibility_mode(
+        plan_number: Union[str, Number, Path],
+        mode: int,
+        ras_object=None,
+        *,
+        refresh_dataframes: bool = True,
+    ) -> None:
+        """
+        Set the plan's ``Computation Reproducibility Mode=`` option.
+
+        HEC-RAS 7.0.2 offers three choices, stored as 0, 1 and 2 in GUI order:
+
+        - ``0``: Hydraulics Accurate (fastest), the default
+        - ``1``: More Reproducible (medium)
+        - ``2``: Most Reproducible (slowest)
+
+        Parameters:
+        plan_number (Union[str, Number, Path]): Plan number (e.g., '02') or full path to the plan file
+        mode (int): 0, 1 or 2
+        ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
+        refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+
+        Returns:
+        None
+
+        Raises:
+        ValueError: If ``mode`` is not 0, 1 or 2.
+        FileNotFoundError: If the plan file cannot be found.
+
+        Notes:
+        With mode 2, HEC-RAS 7.0.2 logs "Conditional Numerical Reproducibility
+        mode enabled" and records ``Reproducibility Mode=2`` in the plan HDF
+        ``Plan Data/Plan Parameters`` attributes. The plan's core count still
+        applies; use ``set_num_cores()`` to fix it.
+
+        Example:
+        >>> RasPlan.set_computation_reproducibility_mode('19', 2)
+        """
+        if (
+            isinstance(mode, bool)
+            or not isinstance(mode, Integral)
+            or int(mode) not in RasPlan._REPRODUCIBILITY_MODES
+        ):
+            raise ValueError(
+                "mode must be 0 (Hydraulics Accurate), 1 (More Reproducible) "
+                f"or 2 (Most Reproducible), got {mode!r}"
+            )
+        RasPlan._write_default_scope_plan_key(
+            plan_number,
+            "Computation Reproducibility Mode",
+            str(int(mode)),
+            ras_object,
+            refresh_dataframes,
+        )
+
     @staticmethod
     @log_call
     def set_geom_preprocessor(file_path, run_htab, use_ib_tables, ras_object=None):

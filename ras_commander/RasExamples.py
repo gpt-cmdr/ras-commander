@@ -178,7 +178,7 @@ class RasExamples:
     """
     base_url = 'https://github.com/HydrologicEngineeringCenter/hec-downloads/releases/download/'
     valid_versions = [
-            "7.0", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
+            "7.0.2", "7.0", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
             "5.0.7", "5.0.6", "5.0.5", "5.0.4", "5.0.3", "5.0.1", "5.0",
             "4.1", "4.0", "3.1.3", "3.1.2", "3.1.1", "3.0", "2.2"
         ]
@@ -195,6 +195,9 @@ class RasExamples:
         "6.5": ("1.0.31", "Example_Projects_6_5.zip"),
         "6.6": ("1.0.33", "Example_Projects_6_6.zip"),
         "7.0": ("1.0.45", "Example_Projects_7_0.zip"),
+        # Release 1.0.48 asset digest (GitHub):
+        # sha256:5f6da1e2b718cb86cca35a18bc7ddd9f77be775ad6f706d4456fdf9db22411d0
+        "7.0.2": ("1.0.48", "Example_Projects_7_0_2.zip"),
     }
 
     # User data directory for ZIP files and CSV cache (writable without admin)

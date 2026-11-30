@@ -14,6 +14,7 @@ examples_module = importlib.import_module("ras_commander.RasExamples")
     ("6.4.1", "1.0.28/HEC-RAS_64_Example_Projects.zip"),
     ("6.6", "1.0.33/Example_Projects_6_6.zip"),
     ("7.0", "1.0.45/Example_Projects_7_0.zip"),
+    ("7.0.2", "1.0.48/Example_Projects_7_0_2.zip"),
 ])
 def test_hosted_versions_download_their_own_asset(tmp_path, monkeypatch, version, suffix):
     requested = []
