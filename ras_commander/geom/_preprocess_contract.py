@@ -313,14 +313,16 @@ def snapshot(
     # ordinary cross-section type 1 is understood in the structure-free scope.
     from .GeomParser import GeomParser
 
-    unsupported_sections = any(
+    section_types = {
         GeomParser.extract_keyword_value(line, "Type RM Length L Ch R")
         .split(",", 1)[0]
         .strip()
-        != "1"
         for line in lines
         if line.startswith("Type RM Length L Ch R =")
-    )
+    }
+    unsupported_sections = bool(section_types - {"1"})
+    # Only 1D culverts, bridges and multiple openings have family curves here.
+    result["requires_1d_structure_curves"] = bool(section_types & {"2", "3", "4"})
     # Metadata helper includes storage areas; only authored Is2D=-1 blocks belong
     # in the required mesh contract, including an invalid empty seed block.
     from .GeomStorage import GeomStorage
@@ -1253,11 +1255,10 @@ def validate(
                     path, "Internal Faces", count, "Reference Line ID", "Face Index"
                 )
                 pair(path, "Terrain Profiles", count, 2)
-            elif path.endswith("Structures"):
-                if f"{path}/Property Tables" not in hdf or not len(
-                    hdf[f"{path}/Property Tables"]
-                ):
-                    missing.append(f"{path}/Property Tables")
+        if expected.get("requires_1d_structure_curves"):
+            path = "Geometry/Structures/Property Tables"
+            if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
+                missing.append(path)
         if expected["manning_regions"]:
             path = "Geometry/Land Cover (Manning's n)"
             changed.extend(
