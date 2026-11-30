@@ -36,6 +36,10 @@ _CULVERT_TAXONOMY_SHAPES = {
     int(shape["code"]): shape
     for shape in _CULVERT_TAXONOMY["shapes"]
 }
+_DIAMETER_SHAPES = frozenset(
+    code for code, shape in _CULVERT_TAXONOMY_SHAPES.items()
+    if shape["dimension_model"]["gui_mode"] == "diameter"
+)
 
 
 def _shape_name_lookup() -> Dict[str, int]:
@@ -725,7 +729,7 @@ class GeomCulvert:
         data['ShapeName'] = GeomCulvert.CULVERT_SHAPES.get(shape, f'Unknown ({shape})' if shape is not None else None)
         first_dimension = GeomCulvert._parse_float(parts[1]) if len(parts) > 1 else None
         second_dimension = GeomCulvert._parse_float(parts[2]) if len(parts) > 2 else None
-        if shape in (1, 6):
+        if shape in _DIAMETER_SHAPES:
             # The public Span field carries the diameter for these shapes.
             data['Span'], data['Rise'] = first_dimension, second_dimension
         else:
@@ -875,7 +879,7 @@ class GeomCulvert:
         """Format a normalized culvert record into HEC-RAS geometry lines."""
         is_multiple = record['RecordType'] == 'Multiple Barrel Culv'
         dimensions = (record['Span'], record['Rise'])
-        if record['Shape'] not in (1, 6):
+        if record['Shape'] not in _DIAMETER_SHAPES:
             dimensions = (record['Rise'], record['Span'])
 
         if is_multiple:
