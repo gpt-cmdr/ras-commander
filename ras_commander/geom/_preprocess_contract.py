@@ -524,7 +524,6 @@ def invalidate_products(hdf_path: Path) -> list[str]:
             "Geometry/GeomPreprocess",
             "Geometry/Cross Sections/Property Tables",
             "Geometry/Cross Sections/Flow Distribution",
-            "Geometry/Structures/Property Tables",
         ]
         for path in ("Geometry/Boundary Condition Lines", "Geometry/Reference Lines"):
             paths.extend(

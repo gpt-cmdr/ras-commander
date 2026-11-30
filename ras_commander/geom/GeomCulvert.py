@@ -1200,6 +1200,7 @@ class GeomCulvert:
 
             modified_lines = lines[:replace_start] + new_lines + lines[replace_end:]
 
+            GeomParser._stamp_structure_node(modified_lines, bridge_idx)
             _write_ras_text(geom_file, "".join(modified_lines), encoding="utf-8")
 
             result = {

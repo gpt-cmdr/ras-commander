@@ -21,7 +21,11 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
     share.mkdir()
 
     (source / "TestProject.prj").write_text("Proj Title=Test\n", encoding="utf-8")
-    (source / "TestProject.p01").write_text("Plan Title=Test\n", encoding="utf-8")
+    original_plan = (
+        b"Plan Title=Test\r\nGeom File=g01\r\nRun HTab=0\r\n"
+        b"UNET Use Existing IB Tables=-1\r\n"
+    )
+    (source / "TestProject.p01").write_bytes(original_plan)
     source_geom = source / "TestProject.g01.hdf"
     source_geom.write_text("source geometry association", encoding="utf-8")
     source_geompre = source / "TestProject.c01"
@@ -56,7 +60,6 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
         staged_geom = staged_plan.with_name("TestProject.g01.hdf")
         staged_geompre = staged_plan.with_name("TestProject.c01")
         assert staged_geom.read_text(encoding="utf-8") == "source geometry association"
-        staged_geom.write_text("staged tables cleared in place", encoding="utf-8")
         staged_geompre.unlink()
         cleared["plan"] = staged_plan
 
@@ -66,7 +69,9 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
         staged = staged_projects[0]
         assert (staged / "TestProject.g01.hdf").read_text(
             encoding="utf-8"
-        ) == "staged tables cleared in place"
+        ) == "source geometry association"
+        assert psexec_module.RasPlan.get_use_existing_ib_tables(staged / "TestProject.p01") is False
+        assert b"Run HTab= -1 " in (staged / "TestProject.p01").read_bytes()
         assert not (staged / "TestProject.c01").exists()
         (staged / "TestProject.p01.hdf").write_text(
             "completed result", encoding="utf-8"
@@ -110,10 +115,9 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
         BcoMonitor, "enable_detailed_logging", staticmethod(lambda path: None)
     )
     monkeypatch.setattr(
-        psexec_module,
-        "RasPlan",
-        SimpleNamespace(set_num_cores=lambda *args, **kwargs: None),
-        raising=False,
+        psexec_module.RasPlan,
+        "set_num_cores",
+        staticmethod(lambda *args, **kwargs: None),
     )
     monkeypatch.setattr(
         psexec_module, "convert_unc_to_local_path", lambda value, *_: str(value)
@@ -142,6 +146,8 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
     assert success is True
     assert currency_calls["count"] == 0
     assert "plan" in cleared
+    assert cleared["plan"].read_bytes() == original_plan
+    assert (source / "TestProject.p01").read_bytes() == original_plan
     assert not cleared["plan"].with_name("TestProject.O01").exists()
     assert source_geom.read_text(encoding="utf-8") == "source geometry association"
     assert source_geompre.read_text(encoding="utf-8") == "source preprocessor"

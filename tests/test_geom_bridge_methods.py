@@ -103,7 +103,14 @@ def test_set_hydraulic_methods_exact_before_after_file_change(tmp_path):
         weir_coefficient=3.1,
     )
 
-    assert geom_file.read_text(encoding="utf-8") == expected_after
+    actual = geom_file.read_text(encoding="utf-8")
+    actual, stamps = re.subn(
+        r"(?m)^Node Last Edited Time=[A-Z][a-z]{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\n",
+        "",
+        actual,
+    )
+    assert stamps == 1
+    assert actual == expected_after
     assert result["br_coef_before"] == "BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,1,"
     assert result["br_coef_after"] == "BR Coef=-1 , 0 , -1 ,1.05, 0 ,,0.36,0.72,-1,1.33,2,"
     assert result["deck_line_before"] == "30,40,2.6,0, 0, 0, , , 0.95, 0, 0,0,,"

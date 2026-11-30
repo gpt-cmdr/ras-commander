@@ -221,14 +221,12 @@ def project_run(
         get_geom_entries=lambda: pd.DataFrame(),
     )
     monkeypatch.setattr(GP, "_resolve_plan_path", lambda *args: plan)
-    references = iter(("01", "02" if changed_reference else "01"))
-    monkeypatch.setattr(GP, "_resolve_geometry_number", lambda *args: next(references))
+    if changed_reference:
+        references = iter(("01", "02"))
+        monkeypatch.setattr(GP, "_resolve_geometry_number", lambda *args: next(references))
     monkeypatch.setattr(GP, "_resolve_flow_type", lambda *args: "unsteady_2d")
     monkeypatch.setattr(
         module.BcoMonitor, "enable_detailed_logging", lambda *args: None
-    )
-    monkeypatch.setattr(
-        module.RasPlan, "set_geom_preprocessor", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
         GP, "_read_compute_messages", lambda *args, **kwargs: ([], messages)
@@ -246,6 +244,8 @@ def project_run(
     killed = []
 
     def launch(*args, **kwargs):
+        assert module.RasPlan.get_use_existing_ib_tables(plan) is False
+        assert b"Run HTab= -1 " in plan.read_bytes()
         kwargs["stdout"].write(stdout.encode())
         kwargs["stdout"].flush()
         assert kwargs["shell"] is False

@@ -2209,6 +2209,7 @@ class GeomBridge:
                 backup_path = GeomParser.create_backup(geom_file)
                 logger.debug(f"Created backup: {backup_path}")
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             after = GeomBridge.get_hydraulic_methods(
@@ -2738,6 +2739,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_deck_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -2849,6 +2851,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -2962,6 +2965,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3075,6 +3079,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3175,6 +3180,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3358,7 +3364,7 @@ class GeomBridge:
                 lines_inserted = len(new_htab_lines)
                 logger.debug(f"Inserted {lines_inserted} new HTAB lines at line {insert_idx}")
 
-            # Write modified file
+            GeomParser._stamp_structure_node(lines, struct_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             logger.debug(f"Successfully wrote HTAB parameters for {river}/{reach}/RS {rs}")
@@ -3707,6 +3713,7 @@ class GeomBridge:
                     lines = lines[:struct_end_idx] + new_htab_lines + lines[struct_end_idx:]
                     detail['action'] = 'inserted'
 
+                GeomParser._stamp_structure_node(lines, marker_idx)
                 structures_detail.append(detail)
 
                 if struct_type == 'bridge':

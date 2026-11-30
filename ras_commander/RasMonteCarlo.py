@@ -2200,9 +2200,10 @@ class RasMonteCarlo:
            geometry and the apply_fn writes collide.
         2. Run a native HEC-RAS geometry/plan computation after changing the
            text geometry. ``clear_geompre=True`` may be used to remove the
-           corresponding ``.c##`` cache. A fresh ``.g##`` modification time
-           already bypasses the smart results skip for a cloned Manning-table
-           change.
+           corresponding ``.c##`` cache, but ras-commander no longer deletes
+           selected datasets inside ``.g##.hdf``. ``force_geompre`` is not
+           needed for a cloned Manning-table change because the fresh ``.g##``
+           mtime already defeats the smart results skip.
 
         Without both, the ensemble runs but shows ZERO roughness sensitivity
         (identical per-cell n / WSE across all samples).
