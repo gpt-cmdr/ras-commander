@@ -14,6 +14,32 @@ alone does not identify a development checkout.
   where HEC-RAS can stop at a modal dialog that cannot be dismissed. The
   warning names the cause and recommends an interactive session or
   `max_runtime`. The launch itself is unchanged.
+- **Column correction: `boundaries_df` location columns now match the
+  `Boundary Location=` fields (#911).** Code that read the shifted columns must
+  change. Through 0.124.0, 1D rows put the reach in `river_station`, the river
+  station in `storage_area_name`, and field 4 in `pump_station_name`, so a
+  storage-area boundary never filled `storage_area_name`. Each column now holds
+  its documented field:
+
+  | Column | Field | Content |
+  |---|---|---|
+  | `river` (new) | 1 | River |
+  | `reach` (new) | 2 | Reach |
+  | `river_station` | 3 | River station (was the reach) |
+  | `downstream_river_station` (new) | 4 | Downstream river station of uniform lateral inflow and groundwater interflow BCs |
+  | `structure_name` (new) | 5 | Structure or SA/2D connection of gate and rule BCs |
+  | `storage_area_name` | 6 | Storage area or 2D flow area (was the river station) |
+  | `pump_station_name` | 7 | Pump station (was field 4) |
+  | `area_2d` | 6 | Unchanged; same value as `storage_area_name` |
+  | `bc_line_name` | 8 | Unchanged |
+
+  `river_reach_name` still holds the river and is kept as an alias of `river`.
+  To migrate, replace `reach=row['river_station']` with `reach=row['reach']`
+  and `station=row['storage_area_name']` with `station=row['river_station']`.
+  Notebooks 312 and 320 are updated. `RasMonteCarlo` boundary-name matching
+  now checks `river` and `reach` against `boundaries_df`, as it already did
+  against the unsteady file. `schemas.SCHEMA_VERSION` is now 1.35.
+
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
