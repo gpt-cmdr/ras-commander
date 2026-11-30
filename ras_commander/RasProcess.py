@@ -109,7 +109,7 @@ class WineConfig:
 
 
 from ._ras_text import _normalize_ras_newlines, _write_ras_text, _write_ras_xml
-from ._rasprocess_messages import native_failure_message
+from ._rasprocess_messages import native_failure_message, native_warning_messages
 from .RasPrj import ras
 from .RasMap import RasMap
 from .RasBenefits import BenefitAreaConfig, RasBenefits
@@ -1885,9 +1885,11 @@ Step 5: Configure (optional — auto-detection usually works)
             ``rasprocess_path``, ``command_args``, ``return_code``, ``stdout``,
             ``stderr``, ``edge_lines_written``, ``interpolation_surface_written``,
             ``completion_mode``, ``semantic_validation``, ``owned_process_cleanup``,
-            ``success``, and ``error`` (``None`` on success). Success requires a
-            completed command, no native failure diagnostics, and valid geometry
-            completion artifacts in an updated HDF.
+            ``success``, ``error`` (``None`` on success), and ``warnings``.
+            Success requires a completed command, no native failure diagnostics,
+            and valid geometry completion artifacts in an updated HDF.
+            ``warnings`` lists each record HEC-RAS labels ``WARNING:``, with its
+            detail lines joined by `` | ``; warnings do not fail the call.
 
         Raises
         ------
@@ -1983,11 +1985,20 @@ Step 5: Configure (optional — auto-detection usually works)
                     or "Geometry HDF lacks required completion artifacts"
                 )
             elif completion_mode != "semantic_hdf_stable" and (
-                final_hdf_state is None or final_hdf_state == initial_hdf_state
+                initial_hdf_state is None
+                or final_hdf_state is None
+                or final_hdf_state == initial_hdf_state
             ):
                 error = "Geometry HDF was not updated"
         if error is not None:
             logger.warning("CompleteGeometry failed. %s", error)
+        native_warnings = native_warning_messages(stderr, stdout)
+        if native_warnings:
+            logger.warning(
+                "CompleteGeometry reported %d HEC-RAS warning(s): %s",
+                len(native_warnings),
+                "; ".join(native_warnings),
+            )
 
         return {
             "rasprocess_path": str(rasprocess),
@@ -2002,6 +2013,7 @@ Step 5: Configure (optional — auto-detection usually works)
             "owned_process_cleanup": owned_process_cleanup,
             "success": error is None,
             "error": error,
+            "warnings": native_warnings,
         }
 
     @staticmethod

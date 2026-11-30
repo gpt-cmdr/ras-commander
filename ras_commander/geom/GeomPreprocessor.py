@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Union
 
 from .._ras_text import _write_ras_text
+from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
@@ -512,6 +513,13 @@ class GeomPreprocessor:
             )
             parsed = ResultsParser.parse_compute_messages(native_messages)
             blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
+            native_warnings = list(dict.fromkeys(native_warning_messages(native_messages)))
+            if native_warnings:
+                logger.warning(
+                    "HEC-RAS reported %d geometry warning(s): %s",
+                    len(native_warnings),
+                    "; ".join(native_warnings),
+                )
 
             errors = []
             if timed_out:
@@ -587,6 +595,7 @@ class GeomPreprocessor:
                 first_error_line=parsed["first_error_line"]
                 or (blocking_lines[0] if blocking_lines else None),
                 error="; ".join(errors) if errors else None,
+                warnings=native_warnings,
             )
 
         except Exception as exc:
@@ -1371,11 +1380,14 @@ class GeomPreprocessor:
 
     @staticmethod
     def _find_blocking_message_lines(messages: str) -> List[str]:
-        """Find message lines that indicate broken project assembly."""
+        """Find message lines that indicate broken project assembly.
+
+        Lines in a record HEC-RAS labels ``WARNING:`` are warnings, not
+        blocking failures.
+        """
         blocking_lines = []
-        for line in messages.splitlines():
-            stripped = line.strip()
-            if not stripped:
+        for stripped, warning_block in iter_native_lines(messages):
+            if not stripped or warning_block is not None:
                 continue
             if any(pattern.search(stripped) for pattern in GEOMETRY_PREPROCESSOR_BLOCKING_PATTERNS):
                 # Avoid common non-blocking metric text.

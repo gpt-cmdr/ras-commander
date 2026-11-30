@@ -3537,9 +3537,20 @@ class RasCmdr:
                     if geom_hdf_path is not None and Path(geom_hdf_path).exists():
                         try:
                             from .RasProcess import RasProcess
-                            RasProcess.compute_geometry(
+                            geometry_result = RasProcess.compute_geometry(
                                 geom_hdf_path, ras_object=compute_ras
                             )
+                            if not geometry_result.get("success", False):
+                                # The plan run below repeats full geometry
+                                # writing because .c## files were cleared, and
+                                # its compute messages are verified afterward.
+                                logger.warning(
+                                    "RasProcess geometry rebuild failed for plan %s: %s. "
+                                    "Continuing; the plan's own geometry preprocessing "
+                                    "and compute-message verification decide the run.",
+                                    plan_number,
+                                    geometry_result.get("error"),
+                                )
                         except Exception as e:
                             logger.debug(
                                 f"RasProcess geometry rebuild unavailable for plan {plan_number} "

@@ -745,6 +745,34 @@ def test_flow_path_policy_rejects_invalid_fraction(value):
 def test_reach_length_policy_schema_version():
     assert SCHEMA_VERSION == "1.34"
 
+
+def _use_native_windows_route(monkeypatch):
+    """Route compute_geometry through the patched _run_rasprocess on any host."""
+    rasprocess_module = __import__(
+        "ras_commander.RasProcess", fromlist=["_is_wine_helper_runtime"]
+    )
+    monkeypatch.setattr(rasprocess_module, "_is_wine_helper_runtime", lambda: False)
+
+
+# RasProcess.exe CompleteGeometry output from HEC-RAS 7.0.2 on the public Davis
+# example after pipe node 4 became a Culvert Opening that keeps its base area.
+CULVERT_OPENING_WARNING_LOG = (
+    "Writing Geometry...\r\n"
+    "  Terrain: Terrain (1)\r\n"
+    "WARNING:   Warnings(s) found with Node : O15-DMH016 (FID:4)\r\n"
+    "   Node Type: Has a base area > 0, but Culvert Opening cannot have a base "
+    "area of > 0.  Ignoring base area\r\n"
+    "   Top Inlet Type: Top Inlets are incompatible with Node Type: Culvert "
+    "Opening - Ignoring Top Inlet.\r\n"
+    "\r\n"
+    "\r\n"
+    "  area2: Mesh property tables are current.\r\n"
+    "Computing Pipe Network 'Davis' tables: Property tables do not exist.\r\n"
+    "LAYER=Processing Face Tables (1/3) (Davis)\r\n"
+    "PROGRESS=0\r\n"
+    "Completed Writing Geometry\r\n"
+)
+
 @pytest.mark.parametrize(
     "returncode,stdout,stderr,updated,expected_error",
     [
@@ -771,6 +799,16 @@ def test_reach_length_policy_schema_version():
             0, "Warning: Optional layer failed to load\nCompleted Writing Geometry\n",
             "Warning: previously reported Error: ignored\n", True, None,
         ),
+        (0, CULVERT_OPENING_WARNING_LOG, "", True, None),
+        (
+            0,
+            "WARNING:   Warnings(s) found with Node : O15-DMH016 (FID:4)\n"
+            "   Node Type: Culvert Opening cannot have a base area of > 0.\n"
+            "  Error(s) found with Conduit : 134 (FID:0)\n"
+            "   Shape: This field only allows the following values: Circular\n"
+            "\nGeometry Writer Failed\n",
+            "", True, "Error(s) found with Conduit : 134 (FID:0)",
+        ),
     ],
 )
 def test_rasprocess_compute_geometry_checks_native_result(
@@ -781,6 +819,7 @@ def test_rasprocess_compute_geometry_checks_native_result(
     geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
     executable = tmp_path / "RasProcess.exe"
     monkeypatch.setattr(RasProcess, "find_rasprocess", lambda _: executable)
+    _use_native_windows_route(monkeypatch)
 
     def run(*args, **kwargs):
         if updated:
@@ -796,3 +835,52 @@ def test_rasprocess_compute_geometry_checks_native_result(
     assert result["error"] == expected_error
     assert result["stdout"] == stdout
     assert result["stderr"] == stderr
+
+
+def test_rasprocess_compute_geometry_surfaces_native_warning(monkeypatch, tmp_path, caplog):
+    """A record HEC-RAS labels WARNING is reported without failing the call."""
+    import logging
+    import os
+
+    geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
+    monkeypatch.setattr(RasProcess, "find_rasprocess", lambda _: tmp_path / "RasProcess.exe")
+    _use_native_windows_route(monkeypatch)
+
+    def run(*args, **kwargs):
+        stat = geom.stat()
+        os.utime(geom, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        return SimpleNamespace(returncode=0, stdout=CULVERT_OPENING_WARNING_LOG, stderr="")
+
+    monkeypatch.setattr(RasProcess, "_run_rasprocess", run)
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasProcess"):
+        result = RasProcess.compute_geometry(geom, ras_version="7.0.2")
+
+    assert result["success"] is True
+    assert result["error"] is None
+    assert result["warnings"] == [
+        "WARNING:   Warnings(s) found with Node : O15-DMH016 (FID:4) | "
+        "Node Type: Has a base area > 0, but Culvert Opening cannot have a base "
+        "area of > 0.  Ignoring base area | "
+        "Top Inlet Type: Top Inlets are incompatible with Node Type: Culvert "
+        "Opening - Ignoring Top Inlet."
+    ]
+    assert "1 HEC-RAS warning(s)" in caplog.text
+
+
+def test_rasprocess_compute_geometry_requires_known_baseline(monkeypatch, tmp_path):
+    """An unreadable starting HDF state is not evidence of an update."""
+    geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
+    monkeypatch.setattr(RasProcess, "find_rasprocess", lambda _: tmp_path / "RasProcess.exe")
+    _use_native_windows_route(monkeypatch)
+    states = iter([None, (1, 2)])
+    monkeypatch.setattr(RasProcess, "_geometry_hdf_state", lambda _path: next(states))
+    monkeypatch.setattr(
+        RasProcess,
+        "_run_rasprocess",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    result = RasProcess.compute_geometry(geom, ras_version="7.0.2")
+
+    assert result["success"] is False
+    assert result["error"] == "Geometry HDF was not updated"

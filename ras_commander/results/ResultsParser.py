@@ -9,6 +9,7 @@ from typing import Dict, Optional
 import re
 
 from ..LoggingConfig import get_logger, log_call
+from .._rasprocess_messages import iter_native_lines
 
 logger = get_logger(__name__)
 
@@ -142,14 +143,17 @@ class ResultsParser:
                 - warning_count (int): Number of lines with warning keywords
                 - first_error_line (str or None): First line containing error (truncated to 200 chars)
                 - diagnostics (list[dict]): Reason-coded warning/fatal diagnostics
-                  classified separately from generic warning and error keywords
+                  classified separately from generic warning and error keywords.
+                  A HEC-RAS ``WARNING:`` record and its more deeply indented
+                  detail lines form one ``hec_ras_labeled_warning`` entry with a
+                  ``details`` list. Words such as "cannot" in that record do
+                  not make it an error; an explicit native failure line, such
+                  as ``Geometry Writer Failed``, still does.
 
         Example:
             >>> result = ResultsParser.parse_compute_messages("Complete Process\\nWarning: High velocity")
-            >>> result
-            {'completed': True, 'has_errors': False, 'has_warnings': True,
-             'error_count': 0, 'warning_count': 1, 'first_error_line': None,
-             'diagnostics': []}
+            >>> result['has_errors'], result['warning_count']
+            (False, 1)
         """
         if not messages:
             return {
@@ -165,14 +169,12 @@ class ResultsParser:
         # Check for an exact completion record, not a misleading substring.
         completed = ResultsParser._has_complete_process_record(messages)
 
-        # Split into lines for analysis
-        lines = messages.split('\n')
-
         # Count errors and warnings
         error_count = 0
         warning_count = 0
         first_error_line = None
         diagnostics = []
+        labeled_warnings = {}
 
         # Compile error patterns
         error_patterns = [re.compile(pattern, re.IGNORECASE) for pattern in ResultsParser.ERROR_PATTERNS]
@@ -192,8 +194,7 @@ class ResultsParser:
             re.IGNORECASE
         )
 
-        for line in lines:
-            line_stripped = line.strip()
+        for line_stripped, warning_block in iter_native_lines(messages):
             if not line_stripped:
                 continue
 
@@ -228,6 +229,25 @@ class ResultsParser:
                     'severity': 'warning',
                     'message': line_stripped,
                 })
+                continue
+
+            # HEC-RAS labels validation warnings with ``WARNING:`` and indents
+            # their details. Use that severity label, not keywords such as
+            # "cannot" in the details. An explicit failure ends the block.
+            if warning_block is not None:
+                diagnostic = labeled_warnings.get(warning_block)
+                if diagnostic is None:
+                    warning_count += 1
+                    diagnostic = {
+                        'reason_code': 'hec_ras_labeled_warning',
+                        'severity': 'warning',
+                        'message': line_stripped,
+                        'details': [],
+                    }
+                    labeled_warnings[warning_block] = diagnostic
+                    diagnostics.append(diagnostic)
+                else:
+                    diagnostic['details'].append(line_stripped)
                 continue
 
             # Check for errors with exclusion filtering
