@@ -40,3 +40,37 @@ def test_hosted_versions_download_their_own_asset(tmp_path, monkeypatch, version
 def test_installer_only_versions_explain_where_examples_are(version):
     with pytest.raises(ValueError, match="ship inside the installer"):
         RasExamples.get_example_projects(version)
+
+
+@pytest.mark.parametrize("wrapper", ["", "7.0.2 Examples/"])
+def test_extract_project_reads_archives_with_and_without_a_wrapper_folder(
+    tmp_path, monkeypatch, wrapper
+):
+    """HEC's 7.0.2 archive adds a top-level "7.0.2 Examples/" folder."""
+    import zipfile
+
+    archive = tmp_path / "Example_Projects.zip"
+    members = [
+        "1D Unsteady Flow Hydraulics/JunctionHydraulics/JunctionHydraulics.prj",
+        "1D Unsteady Flow Hydraulics/JunctionHydraulics/JunctionHydraulics.p04",
+        "2D Unsteady Flow Hydraulics/Muncie/Muncie.prj",
+    ]
+    with zipfile.ZipFile(archive, "w") as zf:
+        for member in members:
+            zf.writestr(wrapper + member, "Proj Title=x\n")
+    monkeypatch.setattr(RasExamples, "_zip_file_path", archive)
+    monkeypatch.setattr(RasExamples, "csv_file_path", tmp_path / "index.csv")
+    monkeypatch.setattr(RasExamples, "_folder_df", None)
+    RasExamples._load_project_data()
+
+    assert set(RasExamples._folder_df["Category"]) == {
+        "1D Unsteady Flow Hydraulics",
+        "2D Unsteady Flow Hydraulics",
+    }
+    extracted = RasExamples.extract_project(
+        "JunctionHydraulics", output_path=tmp_path / "out"
+    )
+    assert sorted(p.name for p in extracted.iterdir()) == [
+        "JunctionHydraulics.p04",
+        "JunctionHydraulics.prj",
+    ]
