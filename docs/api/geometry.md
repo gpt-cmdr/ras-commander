@@ -426,14 +426,21 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomBridge.get_approach_sections(geom, river, reach, station)` - Get approach sections
 - `GeomBridge.get_coefficients(geom, river, reach, station)` - Get coefficients
 - `GeomBridge.get_hydraulic_methods(geom, river, reach, station)` - Get bridge low-flow/high-flow method selections from `Bridge Culvert-`, `Deck Dist Width WeirC`, `BR Coef=`, and `WSPro=` records
-- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=...)` - Set bridge modeling approach method selections and related coefficients
+- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=..., wspro=...)` - Set bridge modeling approach method selections, related coefficients, and named WSPRO inputs
 - `GeomBridge.get_htab(geom, river, reach, station)` - Get HTAB settings
 
 Accepted `low_flow_method` values are `energy`, `momentum`, `yarnell`, and `wspro`.
 Accepted `high_flow_method` values are `energy` and `pressure_weir`.
 Optional compute flags are `use_energy`, `use_momentum`, `use_yarnell`, and `use_wspro`.
 Optional coefficient fields include `momentum_cd`, `yarnell_k`, `pressure_flow_submerged_inlet_cd`, `pressure_flow_submerged_inlet_outlet_cd`, and positive `weir_coefficient`.
-Unsupported combinations, such as disabling the selected low-flow method or selecting Momentum/Yarnell without an existing or supplied coefficient, raise `ValueError`.
+Optional `wspro` is a dictionary of named WSPRO inputs, using the keys that `get_hydraulic_methods()` returns under `wspro`; it is merged into the opening's existing `WSPro=` record.
+Unsupported combinations, such as disabling the selected low-flow method, raise `ValueError`. HEC-RAS checks the inputs of every computed low-flow method, so the setter applies these checks when a call selects or enables a method:
+
+- Momentum requires `momentum_cd`, and Yarnell requires `yarnell_k`, from the call or the existing record.
+- WSPRO requires the left and right embankment top elevations, the left and right abutment toe elevations, the embankment top width (`bridge_opening_width`), and an abutment type from 1 to 4.
+- WSPRO abutment type 3 also requires `abutment_slope`. Angular wing walls require length (`wing_wall_width`) and angle; rounded wing walls require length and radius. Straight guide banks require length, offset, and skew (`guide_bank_angle`); elliptical guide banks require length and offset.
+
+The refusal names each missing input. The checks follow the WSPRO data description in the HEC-RAS 6.1 User's Manual ([Entering and Editing Bridge Data](https://www.hec.usace.army.mil/confluence/rasdocs/rasum/6.1/entering-and-editing-geometric-data/bridges-and-culverts/entering-and-editing-bridge-data)) and the data errors that HEC-RAS 7.0.2 geometry preprocessing reported for the Bridge Hydraulics example. No WSPRO value is defaulted, because the inputs describe the physical bridge. `validate=False` skips the checks.
 
 ### Culvert Methods
 

@@ -193,3 +193,284 @@ def test_get_hydraulic_methods_reads_real_bridge_example():
     assert methods["coefficients"]["weir_coefficient"] == pytest.approx(2.6)
     assert methods["coefficients"]["submerged_inlet_cd"] == pytest.approx(0.34)
     assert methods["coefficients"]["submerged_inlet_outlet_cd"] == pytest.approx(0.7)
+
+
+# WSPRO inputs for the Kentwood bridge (RS 5.4) of the HEC-RAS Bridge
+# Hydraulics example. The embankment tops are the deck high chord (216.93 ft),
+# the abutment toes are the approach ground at the opening edges (stations 450
+# and 647), and the embankment top width is the deck width (40 ft).
+KENTWOOD_WSPRO = {
+    "left_top_elevation": 216.93,
+    "right_top_elevation": 216.93,
+    "left_toe_elevation": 213.4,
+    "right_toe_elevation": 213.5,
+    "abutment_type": 1,
+    "bridge_opening_width": 40.0,
+}
+KENTWOOD = ("Beaver Creek", "Kentwood", "5.4")
+WSPRO_STUB = "WSPro=,,,, 1 ,,,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 "
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"low_flow_method": "wspro"},
+        {"use_wspro": True},
+        {"low_flow_method": "wspro", "use_energy": False, "use_wspro": True},
+    ],
+    ids=["selected", "enabled", "selected-only"],
+)
+def test_set_hydraulic_methods_refuses_wspro_without_required_inputs(tmp_path, kwargs):
+    """HEC-RAS 7.0.2 rejects these WSPRO records; the setter must not write them."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    before_text = geom_file.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError) as excinfo:
+        GeomBridge.set_hydraulic_methods(geom_file, *KENTWOOD, create_backup=False, **kwargs)
+
+    message = str(excinfo.value)
+    for name in (
+        "left_top_elevation",
+        "right_top_elevation",
+        "left_toe_elevation",
+        "right_toe_elevation",
+        "bridge_opening_width (top width of the embankment)",
+    ):
+        assert name in message
+    assert "abutment_slope" not in message
+    assert geom_file.read_text(encoding="utf-8") == before_text
+
+
+def test_set_hydraulic_methods_writes_wspro_inputs(tmp_path):
+    geom_file = _write_bridge_fixture(tmp_path)
+    before_text = geom_file.read_text(encoding="utf-8")
+    expected_wspro = (
+        "WSPro=216.93,216.93,213.4,213.5, 1 ,,40,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 "
+    )
+    expected_br_coef = "BR Coef=0 , 0 , 0 ,, -1 ,,0.34,0.7,0,,3,"
+
+    result = GeomBridge.set_hydraulic_methods(
+        geom_file,
+        *KENTWOOD,
+        low_flow_method="wspro",
+        use_energy=False,
+        wspro=KENTWOOD_WSPRO,
+        create_backup=False,
+    )
+
+    expected_text = before_text.replace(WSPRO_STUB, expected_wspro).replace(
+        "BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,1,", expected_br_coef
+    )
+    assert geom_file.read_text(encoding="utf-8") == expected_text
+    assert result["wspro_before"] == WSPRO_STUB
+    assert result["wspro_after"] == expected_wspro
+    assert result["br_coef_after"] == expected_br_coef
+    assert result["low_flow_method"] == "wspro"
+    wspro = result["after"]["wspro"]
+    for name, value in KENTWOOD_WSPRO.items():
+        assert wspro[name] == pytest.approx(value)
+    assert wspro["centroid_station"] is None
+    assert result["after"]["enabled_low_flow_methods"] == {
+        "energy": False,
+        "momentum": False,
+        "yarnell": False,
+        "wspro": True,
+    }
+
+
+def test_set_hydraulic_methods_wspro_inputs_without_method_change(tmp_path):
+    """Supplying inputs alone updates WSPro= and leaves BR Coef= unchanged."""
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    result = GeomBridge.set_hydraulic_methods(
+        geom_file,
+        *KENTWOOD,
+        wspro={"left_top_elevation": 217.5, "centroid_station": 548.5},
+        create_backup=False,
+    )
+
+    assert result["br_coef_after"] == result["br_coef_before"]
+    assert result["wspro_after"].startswith("WSPro=217.5,,,, 1 ,,,548.5, 0 ,")
+    assert result["after"]["wspro"]["centroid_station"] == pytest.approx(548.5)
+
+
+@pytest.mark.parametrize(
+    ("extra", "missing", "absent"),
+    [
+        ({"abutment_type": 3}, ["abutment_slope (slope of the abutments)"], []),
+        ({"abutment_type": 2}, [], ["abutment_slope"]),
+        ({"abutment_type": 4}, [], ["abutment_slope"]),
+        (
+            {"wing_wall_type": 1},
+            ["wing_wall_width (length of the wing walls)", "wing_wall_angle"],
+            ["wing_wall_radius"],
+        ),
+        (
+            {"wing_wall_type": 2},
+            ["wing_wall_width", "wing_wall_radius"],
+            ["wing_wall_angle"],
+        ),
+        (
+            {"guide_bank_type": 1},
+            ["guide_bank_length", "guide_bank_offset", "guide_bank_angle (skew"],
+            [],
+        ),
+        (
+            {"guide_bank_type": 2},
+            ["guide_bank_length", "guide_bank_offset"],
+            ["guide_bank_angle"],
+        ),
+        ({"abutment_type": 5}, ["abutment_type must be one of [1, 2, 3, 4]"], []),
+        ({"wing_wall_type": 3}, ["wing_wall_type must be one of [0, 1, 2]"], []),
+        ({"abutment_type": None}, ["abutment_type (abutment type)"], []),
+    ],
+)
+def test_set_hydraulic_methods_wspro_conditional_inputs(tmp_path, extra, missing, absent):
+    """Conditional WSPRO inputs follow the HEC-RAS 7.0.2 data checks."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    inputs = {**KENTWOOD_WSPRO, **extra}
+
+    if not missing:
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, low_flow_method="wspro", wspro=inputs, create_backup=False
+        )
+        return
+
+    before_text = geom_file.read_text(encoding="utf-8")
+    with pytest.raises(ValueError) as excinfo:
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, low_flow_method="wspro", wspro=inputs, create_backup=False
+        )
+    message = str(excinfo.value)
+    for text in missing:
+        assert text in message
+    for text in absent:
+        assert text not in message
+    assert geom_file.read_text(encoding="utf-8") == before_text
+
+
+def test_set_hydraulic_methods_rejects_bad_wspro_arguments(tmp_path):
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="Unknown WSPRO input"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, wspro={"left_top": 216.93}, create_backup=False
+        )
+    with pytest.raises(ValueError, match="integer code"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, wspro={"abutment_type": 1.5}, create_backup=False
+        )
+
+    no_record = tmp_path / "no_wspro.g01"
+    no_record.write_text(
+        BRIDGE_FIXTURE_TEXT.replace(WSPRO_STUB + "\n", ""), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="existing WSPro= record"):
+        GeomBridge.set_hydraulic_methods(
+            no_record, *KENTWOOD, wspro=KENTWOOD_WSPRO, create_backup=False
+        )
+    with pytest.raises(ValueError, match="existing WSPro= record"):
+        GeomBridge.set_hydraulic_methods(no_record, *KENTWOOD, use_wspro=True, create_backup=False)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"use_momentum": True}, "use_momentum=True requires momentum_cd"),
+        ({"use_yarnell": True}, "use_yarnell=True requires yarnell_k"),
+    ],
+)
+def test_set_hydraulic_methods_refuses_enabled_method_without_coefficient(
+    tmp_path, kwargs, message
+):
+    """HEC-RAS checks the coefficient of every computed low-flow method."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    before_text = geom_file.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        GeomBridge.set_hydraulic_methods(geom_file, *KENTWOOD, create_backup=False, **kwargs)
+    assert geom_file.read_text(encoding="utf-8") == before_text
+
+    GeomBridge.set_hydraulic_methods(
+        geom_file, *KENTWOOD, create_backup=False, momentum_cd=2.0, yarnell_k=1.05, **kwargs
+    )
+
+
+def test_set_hydraulic_methods_validate_false_still_writes_incomplete_wspro(tmp_path):
+    """validate=False keeps its documented escape hatch."""
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    result = GeomBridge.set_hydraulic_methods(
+        geom_file, *KENTWOOD, low_flow_method="wspro", validate=False, create_backup=False
+    )
+
+    assert result["low_flow_method"] == "wspro"
+    assert result["wspro_after"] == WSPRO_STUB
+
+
+def _hecras_702_exe():
+    from ras_commander.dotnet.clr_bootstrap import find_hecras_install
+
+    try:
+        install = find_hecras_install("7.0.2")
+    except FileNotFoundError:
+        pytest.skip("HEC-RAS 7.0.2 is not installed")
+    ras_exe = install / "Ras.exe"
+    if not ras_exe.exists():
+        pytest.skip("HEC-RAS 7.0.2 Ras.exe is not installed")
+    return ras_exe
+
+
+def _preprocess_kentwood(project_root: Path, ras_exe: Path, **method_kwargs):
+    from ras_commander import RasPlan, RasPrj, init_ras_project
+    from ras_commander.geom import GeomPreprocessor
+
+    ras = RasPrj()
+    init_ras_project(project_root, str(ras_exe), ras_object=ras, hide_intro=True)
+    plan = ras.plan_df.iloc[0]
+    geom_file = Path(RasPlan.get_geom_path(plan["geometry_number"], ras_object=ras))
+    GeomBridge.set_hydraulic_methods(
+        geom_file,
+        *KENTWOOD,
+        low_flow_method="wspro",
+        high_flow_method="energy",
+        use_energy=False,
+        use_momentum=False,
+        use_yarnell=False,
+        use_wspro=True,
+        create_backup=False,
+        **method_kwargs,
+    )
+    result = GeomPreprocessor.run_geometry_preprocessor(
+        plan["plan_number"], ras_object=ras, max_wait=900, geometry_only=True
+    )
+    errors = sorted(project_root.glob("*.data_errors.txt"))
+    error_text = "".join(path.read_text(errors="replace") for path in errors)
+    return result, error_text
+
+
+@pytest.mark.integration
+@pytest.mark.real_ras
+@pytest.mark.destructive_copy
+def test_wspro_bridge_set_through_api_preprocesses_in_hecras_702(tmp_path):
+    """A WSPRO-only Kentwood bridge authored through the API passes 7.0.2 checks.
+
+    The control copy writes the same selection with ``validate=False`` and no
+    WSPRO inputs, which is the record the setter produced before it required
+    them. HEC-RAS must reject that record, so the passing copy demonstrates
+    that the supplied inputs, not the method selection, satisfy the engine.
+    """
+    ras_exe = _hecras_702_exe()
+    try:
+        control = RasExamples.extract_project("Bridge Hydraulics", output_path=tmp_path / "control")
+        authored = RasExamples.extract_project("Bridge Hydraulics", output_path=tmp_path / "wspro")
+    except Exception as exc:  # download or archive unavailable
+        pytest.skip(f"Bridge Hydraulics example unavailable: {exc}")
+
+    failed, failed_errors = _preprocess_kentwood(control, ras_exe, validate=False)
+    assert not failed.success
+    assert "WSPro method selected for low flow" in failed_errors
+
+    passed, passed_errors = _preprocess_kentwood(authored, ras_exe, wspro=KENTWOOD_WSPRO)
+    assert passed.success, passed
+    assert passed_errors == ""
