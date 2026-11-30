@@ -928,6 +928,7 @@ def test_7x_results_file_is_not_invalidated(tmp_path, group):
         (2, "Bridge Culvert-", True),
         (3, "Bridge Culvert-", True),
         (4, "Bridge Culvert-", True),
+        (4, "", True),
         (5, "IW Pilot Flow=0", False),
         (6, "Lat Struct=", False),
     ],
