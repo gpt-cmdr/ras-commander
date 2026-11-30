@@ -3083,9 +3083,9 @@ class RasCmdr:
                 Set to True when geometry has been modified to force recomputation of preprocessor files.
             force_geompre (bool, optional): Force full geometry reprocessing. Defaults to False.
                 Clears .c## files and requests native complete-geometry processing via
-                RasProcess.exe before running the plan. The geometry HDF is preserved:
-                ras-commander does not selectively delete solver-owned datasets, and the
-                land-cover and terrain associations remain intact.
+                RasProcess.exe before running the plan. Backs up the geometry HDF and
+                invalidates cached structure curves when present. Land cover and terrain
+                associations remain in the active geometry HDF.
                 Implies force_rerun: the currency check compares only .p##/.g##/.u## mtimes against
                 the results HDF, so it cannot detect changes to land-cover sidecars. Skipping
                 would silently drop the reprocessing request. The RasProcess.exe request is
@@ -3522,10 +3522,11 @@ class RasCmdr:
 
             # Handle geometry preprocessor clearing
             if force_geompre:
-                # Preserve the geometry HDF and its associations. Clear only .c##
-                # files, then ask HEC-RAS to perform complete geometry processing.
+                # Keep the geometry HDF and its authored associations available for
+                # native preprocessing. Its structure curves have a separate cache.
                 from .RasCurrency import RasCurrency
                 from .geom import GeomPreprocessor
+                geom_hdf_path = None
                 try:
                     geom_hdf_path = RasCurrency.get_geom_hdf_path(plan_number, compute_ras)
                     GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
@@ -3547,6 +3548,20 @@ class RasCmdr:
                             )
                 except Exception as e:
                     logger.error(f"Error force-clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
+                if geom_hdf_path is not None:
+                    try:
+                        curve_backup = GeomPreprocessor._invalidate_structure_curves(
+                            Path(geom_hdf_path)
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        _execution_details.update(
+                            failure_stage="structure_curve_invalidation",
+                            failure_type=type(exc).__name__,
+                            failure_detail=str(exc),
+                        )
+                        raise
+                    if curve_backup is not None:
+                        _execution_details["structure_curve_backup"] = str(curve_backup)
             elif clear_geompre:
                 # Original behavior - only clear .c## files
                 from .geom import GeomPreprocessor

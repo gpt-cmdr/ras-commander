@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 import warnings
 from pathlib import Path
 from typing import Any, List, Optional, Union
@@ -138,7 +139,8 @@ class GeomPreprocessor:
             max_wait: Positive time budget in seconds, including setup and all
                 observed native children. Expiry returns a failed result.
             force: If True, set ``Run HTab=-1`` and
-                ``UNET Use Existing IB Tables=-1`` before running.
+                ``UNET Use Existing IB Tables=-1`` before running. Back up
+                the geometry HDF before invalidating cached structure curves.
             clear_messages: Delete stale compute-message files before running.
             clear_geompre: Delete stale ``.c##`` files before running.
             geometry_only: If True, temporarily disables unsteady flow,
@@ -295,9 +297,6 @@ class GeomPreprocessor:
             invalidated_products = []
             geometry_backup_path = None
             if (clear_geompre or qualified_areas) and geometry_hdf_path.exists():
-                import shutil
-                import uuid
-
                 geometry_backup_path = geometry_hdf_path.with_name(
                     geometry_hdf_path.name + f".preprocess-{uuid.uuid4().hex}.bak"
                 )
@@ -368,6 +367,15 @@ class GeomPreprocessor:
                         invalidated_products = invalidate_products(geometry_hdf_path)
                         completion_contract["invalidated_products"] = invalidated_products
                     GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
+                if force and not qualified_areas:
+                    curve_backup = GeomPreprocessor._invalidate_structure_curves(
+                        geometry_hdf_path, backup_path=geometry_backup_path,
+                    )
+                    if curve_backup is not None:
+                        geometry_backup_path = curve_backup
+                        invalidated_products.append(GeomPreprocessor._STRUCTURE_CURVES)
+                        completion_contract["geometry_backup_path"] = str(curve_backup)
+                        completion_contract["invalidated_products"] = invalidated_products
                 process = subprocess.Popen(
                     command_text,
                     cwd=str(project_folder),
@@ -984,6 +992,62 @@ class GeomPreprocessor:
                     "GEOMETRY_HDF_OPEN: close the geometry HDF handle before preprocessing"
                 )
 
+    _STRUCTURE_CURVES = "Geometry/Structures/Property Tables"
+
+    @staticmethod
+    def _invalidate_structure_curves(
+        path: Path, *, backup_path: Optional[Path] = None,
+    ) -> Optional[Path]:
+        """Back up a geometry HDF and remove its derived structure-curve group."""
+        import h5py
+
+        if not path.is_file() or not h5py.is_hdf5(path):
+            return None
+        GeomPreprocessor._require_closed_geometry_hdf(path)
+        curves_path = GeomPreprocessor._STRUCTURE_CURVES
+        original_stat = path.stat()
+        with h5py.File(path, "r") as hdf:
+            curves = hdf.get(curves_path)
+            if curves is None:
+                return None
+            file_type = GeomPreprocessor._decode_hdf_attribute(read_attr(hdf, "File Type", None))
+            version = GeomPreprocessor._decode_hdf_attribute(read_attr(hdf, "File Version", None))
+            geometry_only_results = file_type == "HEC-RAS Results" and not any(
+                key in hdf for key in ("Results", "Event Conditions", "Plan Data")
+            )
+            if (
+                (file_type != "HEC-RAS Geometry" and not geometry_only_results)
+                or not GeomPreprocessor._LEGACY_GEOMETRY_HDF_PATTERN.search(path.name)
+                or re.match(r"^HEC-RAS [567]\.\d+(?:\.\d+)?\b", version) is None
+                or not isinstance(curves, h5py.Group)
+            ):
+                raise ValueError(f"Unsupported geometry HDF structure-curve cache in {path.name}")
+            if not len(curves):
+                return None
+
+        if backup_path is None:
+            backup_path = path.with_name(
+                f"{path.name}.structure-curves-{uuid.uuid4().hex}.bak"
+            )
+            shutil.copy2(path, backup_path)
+        try:
+            current_stat = path.stat()
+            if (
+                not os.path.samestat(original_stat, current_stat)
+                or original_stat.st_mtime_ns != current_stat.st_mtime_ns
+                or original_stat.st_size != current_stat.st_size
+            ):
+                raise RuntimeError("Geometry HDF changed while preparing the backup")
+            with h5py.File(path, "r+") as hdf:
+                del hdf[curves_path]
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not invalidate structure curves in {path.name}. "
+                f"Original geometry HDF backup is at {backup_path}."
+            ) from exc
+        logger.debug("Invalidated structure curves in %s. Backup at %s", path.name, backup_path)
+        return backup_path
+
     @staticmethod
     def _geometry_hdf_inventory(path: Path) -> dict:
         """Snapshot object kinds and attribute names, closing the file on return."""
@@ -1560,9 +1624,9 @@ class GeomPreprocessor:
         closed. A non-overwriting full-file backup is created before any
         dataset is removed.
 
-        ``force_geompre`` does not call this recovery utility. It preserves the
-        geometry HDF, bypasses the smart results skip, clears ``.c##`` files,
-        and requests native complete-geometry processing instead.
+        ``force_geompre`` bypasses the smart results skip, clears ``.c##`` files,
+        and requests native complete-geometry processing. It uses a narrower
+        invalidation path for the structure family-curve group.
 
         Args:
             geom_hdf_path: Existing HEC-RAS geometry HDF.

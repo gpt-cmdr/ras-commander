@@ -2164,8 +2164,8 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
 ):
     """force_geompre clears .c## files and requests native geometry processing.
 
-    It must not delete or selectively mutate the .g##.hdf: those actions can
-    destroy solver-owned data or the land-cover / terrain association.
+    Keep the .g##.hdf available for the native rebuild and retain its
+    land-cover and terrain associations.
     """
     from ras_commander.RasCurrency import RasCurrency
 
@@ -4050,3 +4050,57 @@ def test_compute_plan_openmp_override_reaches_only_engine_environment(monkeypatc
     assert shim_environment['KMP_AFFINITY'] == 'compact'
     assert rascmdr_module.os.environ['KMP_AFFINITY'] == 'scatter'
     assert result.execution_details['openmp_environment_overrides'] == {'KMP_AFFINITY': 'disabled'}
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_compute_plan_invalidates_only_forced_structure_curves(monkeypatch, tmp_path, force):
+    import h5py
+    from ras_commander.RasCurrency import RasCurrency
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    geometry = RasCurrency.get_geom_hdf_path("01", ras_obj)
+    table = "Geometry/Structures/Property Tables/Example Bridge"
+    with h5py.File(geometry, "w") as hdf:
+        hdf.attrs["File Type"] = "HEC-RAS Results"
+        hdf.attrs["File Version"] = "HEC-RAS 6.4.1 June 2023"
+        hdf.create_dataset(f"{table}/Values", data=[[1.0, 2.0]])
+        hdf.create_dataset("Geometry/Structures/Attributes", data=[0])
+        hdf["Geometry"].attrs["Terrain Filename"] = "Terrain.hdf"
+    original = geometry.read_bytes()
+
+    result = RasCmdr.compute_plan(
+        "01", ras_object=ras_obj, force_rerun=True, force_geompre=force,
+        clear_geompre=not force, dialog_watchdog=False,
+    )
+    assert result.success and calls["ran"]
+    with h5py.File(geometry, "r") as hdf:
+        assert (table in hdf) is not force
+        assert "Geometry/Structures/Attributes" in hdf
+        assert hdf["Geometry"].attrs["Terrain Filename"] == "Terrain.hdf"
+    backups = list(tmp_path.glob("*.structure-curves-*.bak"))
+    assert len(backups) == int(force)
+    if force:
+        assert backups[0].read_bytes() == original
+
+
+def test_force_geompre_rejects_plan_results_as_geometry_cache(monkeypatch, tmp_path):
+    import h5py
+    from ras_commander.RasCurrency import RasCurrency
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    geometry = RasCurrency.get_geom_hdf_path("01", ras_obj)
+    with h5py.File(geometry, "w") as hdf:
+        hdf.attrs["File Type"] = "HEC-RAS Results"
+        hdf.attrs["File Version"] = "HEC-RAS 7.0.2 October 2026"
+        hdf.create_dataset("Geometry/Structures/Property Tables/Example/Values", data=[[1.0, 2.0]])
+        hdf.create_group("Results")
+    original = geometry.read_bytes()
+
+    result = RasCmdr.compute_plan(
+        "01", ras_object=ras_obj, force_geompre=True, dialog_watchdog=False,
+    )
+
+    assert not result.success and not calls["ran"]
+    assert result.execution_details["failure_stage"] == "structure_curve_invalidation"
+    assert geometry.read_bytes() == original
+    assert not list(tmp_path.glob("*.structure-curves-*.bak"))
