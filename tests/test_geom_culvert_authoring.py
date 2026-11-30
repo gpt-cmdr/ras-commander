@@ -723,3 +723,22 @@ def test_adjacent_cross_sections_coordinate_ineffective_flow_updates(tmp_path):
     assert dn_df["left_station"].tolist() == [0.0, 65.0]
     assert up_flags == [True, False]
     assert dn_flags == [False, True]
+
+@pytest.mark.parametrize("barrels", [1, 2])
+def test_box_culvert_dimensions_match_native_record_order(tmp_path, barrels):
+    geom_file = _write_geometry(tmp_path, _real_world_culvert_text())
+    location = ("Test River", "Reach 1", "100")
+
+    box = GeomCulvert.get_culverts(geom_file, *location).iloc[1]
+    # HEC Applications Guide Example 4 specifies a 5 ft span and 3 ft rise.
+    assert (box["Span"], box["Rise"]) == (5, 3)
+
+    GeomCulvert.set_culvert(
+        geom_file, *location, culvert_name="Box", Span=7, Rise=4,
+        NumBarrels=barrels, BarrelStations=[(988.5, 988.5), (1011.5, 1011.5)][:barrels],
+        RecordType="Culvert" if barrels == 1 else "Multiple Barrel Culv",
+    )
+
+    records = geom_file.read_text().splitlines()
+    prefix = "Culvert=" if barrels == 1 else "Multiple Barrel Culv="
+    assert any(line.startswith(prefix + "2,4,7,") for line in records)

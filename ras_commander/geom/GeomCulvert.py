@@ -723,8 +723,13 @@ class GeomCulvert:
         shape = GeomCulvert._parse_int(parts[0]) if len(parts) > 0 else None
         data['Shape'] = shape
         data['ShapeName'] = GeomCulvert.CULVERT_SHAPES.get(shape, f'Unknown ({shape})' if shape is not None else None)
-        data['Span'] = GeomCulvert._parse_float(parts[1]) if len(parts) > 1 else None
-        data['Rise'] = GeomCulvert._parse_float(parts[2]) if len(parts) > 2 else None
+        first_dimension = GeomCulvert._parse_float(parts[1]) if len(parts) > 1 else None
+        second_dimension = GeomCulvert._parse_float(parts[2]) if len(parts) > 2 else None
+        if shape in (1, 6):
+            # The public Span field carries the diameter for these shapes.
+            data['Span'], data['Rise'] = first_dimension, second_dimension
+        else:
+            data['Rise'], data['Span'] = first_dimension, second_dimension
         data['Length'] = GeomCulvert._parse_float(parts[3]) if len(parts) > 3 else None
         data['ManningsN'] = GeomCulvert._parse_float(parts[4]) if len(parts) > 4 else None
         data['EntranceLoss'] = GeomCulvert._parse_float(parts[5]) if len(parts) > 5 else None
@@ -869,12 +874,14 @@ class GeomCulvert:
     def _format_culvert_record(record: Dict[str, Any]) -> List[str]:
         """Format a normalized culvert record into HEC-RAS geometry lines."""
         is_multiple = record['RecordType'] == 'Multiple Barrel Culv'
+        dimensions = (record['Span'], record['Rise'])
+        if record['Shape'] not in (1, 6):
+            dimensions = (record['Rise'], record['Span'])
 
         if is_multiple:
             fields = [
                 record['Shape'],
-                record['Span'],
-                record['Rise'],
+                *dimensions,
                 record['Length'],
                 record['ManningsN'],
                 record['EntranceLoss'],
@@ -901,8 +908,7 @@ class GeomCulvert:
         else:
             fields = [
                 record['Shape'],
-                record['Span'],
-                record['Rise'],
+                *dimensions,
                 record['Length'],
                 record['ManningsN'],
                 record['EntranceLoss'],
@@ -959,8 +965,8 @@ class GeomCulvert:
             - CulvertName: Culvert identifier (e.g., "Culvert #1")
             - Shape: Shape code (1=Circular, 2=Box, etc.)
             - ShapeName: Human-readable shape name
-            - Span: Width/diameter (feet or meters)
-            - Rise: Height (feet or meters)
+            - Span: Inside width, or diameter for circular and semi-circular shapes (feet or meters)
+            - Rise: Inside height (feet or meters) for shapes defined by a span and rise
             - Length: Culvert length
             - ManningsN: Manning's roughness coefficient
             - EntranceLoss: Entrance loss coefficient (Ke)
