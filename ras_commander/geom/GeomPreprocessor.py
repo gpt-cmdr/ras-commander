@@ -39,6 +39,7 @@ import warnings
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
+from .._data_errors import log_data_errors, read_data_errors, summarize_data_errors
 from .._ras_text import _write_ras_text
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
@@ -175,7 +176,10 @@ class GeomPreprocessor:
                 Structure-free geometry always receives the complete product checks.
 
         Returns:
-            GeometryPreprocessResult: Bool-compatible validation result.
+            GeometryPreprocessResult: Bool-compatible validation result. When
+            the run writes ``<project>.p##.data_errors.txt`` (HEC-RAS rejected
+            the model data), its entries lead ``error`` as
+            ``HEC_RAS_DATA_ERRORS: ...`` and are kept in ``data_errors``.
         """
         start_time = time.time()
         ras_obj = ras_object or ras
@@ -563,8 +567,16 @@ class GeomPreprocessor:
             )
             parsed = ResultsParser.parse_compute_messages(native_messages)
             blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
+            # HEC-RAS records why it rejected the model data only in
+            # <project>.p##.data_errors.txt; compute messages stay silent.
+            data_errors_file, data_errors = read_data_errors(
+                project_folder, project_name, plan_num, modified_after=start_time
+            )
 
             errors = []
+            if data_errors:
+                log_data_errors(data_errors_file, data_errors)
+                errors.append("HEC_RAS_DATA_ERRORS: " + summarize_data_errors(data_errors))
             if timed_out:
                 errors.append(f"Timed out after {max_wait} seconds")
             if child_monitor["timed_out"]:
@@ -635,11 +647,14 @@ class GeomPreprocessor:
                 signal_detected=signal_detected,
                 compute_message_paths=existing_message_paths,
                 artifact_paths=artifact_paths,
-                error_count=parsed["error_count"] + len(blocking_lines),
+                error_count=parsed["error_count"] + len(blocking_lines) + len(data_errors),
                 warning_count=parsed["warning_count"],
-                first_error_line=parsed["first_error_line"]
+                first_error_line=(data_errors[0] if data_errors else None)
+                or parsed["first_error_line"]
                 or (blocking_lines[0] if blocking_lines else None),
                 error="; ".join(errors) if errors else None,
+                data_errors=data_errors,
+                data_errors_path=data_errors_file,
             )
 
         except Exception as exc:

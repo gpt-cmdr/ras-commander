@@ -1834,6 +1834,41 @@ class RasCmdr:
         return True
 
     @staticmethod
+    def _record_data_errors(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+    ) -> list[str]:
+        """Attach a fresh ``.p##.data_errors.txt`` report to a failed run.
+
+        HEC-RAS records why it rejected the model data only in that file, so
+        a failed run otherwise reports just a verification failure. Adds
+        ``data_errors`` to ``execution_details``, appends a summary to
+        ``failure_detail`` and logs it at ERROR. Never raises.
+        """
+        from ._data_errors import log_data_errors, read_data_errors, summarize_data_errors
+
+        try:
+            path, messages = read_data_errors(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+                modified_after=start_time,
+            )
+        except Exception as exc:  # diagnostics must not mask the failure
+            logger.debug("Could not read HEC-RAS data errors: %s", exc)
+            return []
+        if not messages:
+            return []
+        log_data_errors(path, messages)
+        execution_details["data_errors"] = list(messages)
+        summary = "HEC-RAS data errors: " + summarize_data_errors(messages)
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return messages
+
+    @staticmethod
     def _verify_result(
         plan_number: Union[str, Number],
         ras_object: 'RasPrj',
@@ -3230,6 +3265,10 @@ class RasCmdr:
                 messages for errors.
             - Execution failures are returned as
                 ``ComputeResult(success=False)`` with structured failure evidence.
+                A fresh ``<project>.p##.data_errors.txt`` written by the run
+                (HEC-RAS rejected the model data) fails the run regardless of
+                ``verify``; its entries are in ``execution_details["data_errors"]``
+                and ``failure_detail``.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4322,6 +4361,17 @@ class RasCmdr:
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False
+
+            # HEC-RAS stops on rejected model data and explains why only in a
+            # fresh .p##.data_errors.txt. Without verify=True such a run would
+            # otherwise be reported as an unverified success.
+            if _did_execute and 'compute_ras' in locals():
+                if RasCmdr._record_data_errors(
+                    compute_ras, plan_number, start_time, _execution_details
+                ) and _success:
+                    _success = False
+                    _execution_details["failure_stage"] = "hec_ras_data_errors"
+                    _execution_details["failure_type"] = "HecRasDataError"
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes

@@ -9,6 +9,19 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **HEC-RAS data errors are reported.** When HEC-RAS rejects the model data it
+  writes `<project>.p##.data_errors.txt` in the project folder and nothing else
+  says why. `GeomPreprocessor.run_geometry_preprocessor()` now reads a report
+  written by the run: its entries, each prefixed with the location, lead the
+  error (`HEC_RAS_DATA_ERRORS: ...`), set `first_error_line`, are logged at
+  ERROR and are kept in the new `data_errors` and `data_errors_path` result
+  fields. Before, a bridge with `BC Use User HTab Curves= -1` and no user curve
+  (Bridge Hydraulics, HEC-RAS 7.0.2) reported only
+  `GEOMETRY_PRODUCTS_INCOMPLETE`. `RasCmdr.compute_plan()` adds the entries to
+  `execution_details["data_errors"]` and `failure_detail`, and a run that
+  produces such a report now fails with `failure_stage="hec_ras_data_errors"`:
+  with the default `verify=False` it used to return an unverified success
+  although HEC-RAS wrote no results.
 - **Cross-section HTAB authoring writes the record HEC-RAS reads.**
   `GeomCrossSection.set_xs_htab_params()`, `set_all_xs_htab_params()` and
   `optimize_xs_htab_from_results()` now write the native
