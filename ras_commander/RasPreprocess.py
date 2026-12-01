@@ -173,6 +173,7 @@ class RasPreprocess:
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
+        dialog_watchdog: bool = True,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -238,6 +239,16 @@ class RasPreprocess:
             precipitation_repair_timeout: Seconds allowed for each repair
                 attempt. Defaults to ``max_wait``, which already bounds the
                 full preprocessing run that includes this step.
+            dialog_watchdog: Run a :class:`DialogWatchdog` from just before
+                the HEC-RAS launch until preprocessing returns, as
+                ``RasCmdr.compute_plan`` does (default True). It logs and
+                dismisses modal Windows dialogs (``#32770``) raised by
+                HEC-RAS processes, such as the HEC-RAS 7.0.2 notice that
+                runtime conversion of energy-method bridges to lidded cross
+                sections has been discontinued, which otherwise blocks
+                preprocessing until ``max_wait`` expires. It never accepts
+                the TCU wizard; see ``accept_tcu``. Requires pywin32; without
+                it a warning is logged and preprocessing proceeds unwatched.
 
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.
@@ -260,7 +271,16 @@ class RasPreprocess:
         # every exit, including exceptions, so the launch lifecycle runs inside
         # one owned try/finally. Result paths release it through make_result;
         # this finally covers only exits that never built a result.
+        if not isinstance(dialog_watchdog, bool):
+            raise ValueError("dialog_watchdog must be a bool")
         lifecycle = SinglePlanLaunchLifecycle()
+        # Created here and started just before the launch, so every exit path
+        # below stops it after owned processes have been stopped.
+        watchdog = None
+        if dialog_watchdog:
+            from .RasDialogWatchdog import DialogWatchdog
+
+            watchdog = DialogWatchdog()
         try:
             return RasPreprocess._preprocess_plan_lifecycle(
                 plan_number,
@@ -273,10 +293,15 @@ class RasPreprocess:
                 precipitation_repair_attempts=precipitation_repair_attempts,
                 precipitation_repair_timeout=precipitation_repair_timeout,
                 lifecycle=lifecycle,
+                watchdog=watchdog,
             )
         finally:
-            if lifecycle.pending:
-                lifecycle.finish()
+            try:
+                if lifecycle.pending:
+                    lifecycle.finish()
+            finally:
+                if watchdog is not None:
+                    watchdog.stop()
 
     @staticmethod
     def _preprocess_plan_lifecycle(
@@ -291,6 +316,7 @@ class RasPreprocess:
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
         lifecycle: SinglePlanLaunchLifecycle,
+        watchdog=None,
     ) -> PreprocessResult:
         """Run one owned preprocessing launch; see :meth:`preprocess_plan`."""
         if not isinstance(require_linux_solver_ready, bool):
@@ -517,7 +543,11 @@ class RasPreprocess:
         logger.info("Starting HEC-RAS preprocessing for plan %s", plan_num)
         logger.debug(f"Command: {cmd}")
 
-        # Launch HEC-RAS
+        # Launch HEC-RAS. The watchdog runs from here until preprocess_plan
+        # returns, so modal dialogs from Ras.exe, its RasProcess.exe children
+        # and any CompletePreProcess repair cannot block until max_wait.
+        if watchdog is not None:
+            watchdog.start()
         try:
             process = subprocess.Popen(
                 cmd,
@@ -549,6 +579,8 @@ class RasPreprocess:
             return process.poll() is not None and not surviving
 
         lifecycle.prove_quiescent = _owned_launch_quiescent
+        if watchdog is not None:
+            watchdog.add_pid(process.pid)
 
         launch_create_time = None
         if accept_tcu:
