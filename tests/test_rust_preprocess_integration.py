@@ -421,3 +421,38 @@ def test_davis_pipe_tables_match_native_after_702_conversion(engine, hecras_702,
             work / "staged" / report.geometry, out_path=out, engine_exe=engine)
     assert [c["id"] for c in exc.value.components] == ["pump-stations"]
     assert not out.exists()
+
+
+XS_FIXTURES = Path(os.environ.get("RAS_PREPROCESS_XS_FIXTURES", r"H:\Testing\fast-preprocess\fixtures-1d"))
+
+
+def test_1d_fixture_write_back_equals_native_tables(engine, tmp_path):
+    """Engine only, no HEC-RAS: the D1 Bald Eagle fixture (1D-only, 7.0.2, native tables stored).
+
+    compute_rust_experimental() writes the engine's 1D tables into a copy through the
+    engine's own 1D writer; every written dataset equals the native one in the source.
+    The fixture is read-only: it is copied to a local folder first.
+    """
+    import h5py
+
+    fixture = XS_FIXTURES / "eagle" / "BaldEagle.g01.hdf"
+    if not fixture.is_file():
+        pytest.skip(f"D1 fixture not found: {fixture}")
+    src = tmp_path / "src" / fixture.name
+    src.parent.mkdir()
+    shutil.copy2(fixture, src)
+    if fixture.with_suffix("").is_file():  # plain-text geometry (junction endpoint order)
+        shutil.copy2(fixture.with_suffix(""), src.with_suffix(""))
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    out = tmp_path / "rust" / fixture.name
+    result = GeomPreprocessor.compute_rust_experimental(src, out_path=out, engine_exe=engine)
+    assert result.refused is None
+    assert {c["id"] for c in result.components} >= {"river-reaches", "cross-sections"}
+    written = result.writeback["component_datasets"]["1d"]
+    assert len(written) == 25
+    with h5py.File(src, "r") as fs, h5py.File(out, "r") as fo:
+        for path in written:
+            assert fo[path].dtype == fs[path].dtype and fo[path].shape == fs[path].shape, path
+            assert fo[path][()].tobytes() == fs[path][()].tobytes(), path
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
+    assert result.writeback["backup"] is None

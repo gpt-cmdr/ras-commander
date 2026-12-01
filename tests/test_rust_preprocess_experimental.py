@@ -1228,3 +1228,137 @@ def test_harness_report_lists_refused_components(tmp_path):
     md = m.read_text(encoding="utf-8")
     assert "## Refused" in md and "`cross-sections` (1D cross sections) | 61" in md
     assert "Preprocess this geometry with native HEC-RAS." in md
+
+
+# --- 1D and pipe components (engine 1D cross sections and 7.0.2 pipe networks) ---
+
+
+def _one_d_file(path: Path, *, sections: int = 3, label: str = V702) -> Path:
+    """A minimal 1D-only geometry HDF: authored cross sections and stored 1D products."""
+    with h5py.File(path, "w") as f:
+        f.attrs["File Version"] = np.bytes_(label)
+        g = f.create_group("Geometry")
+        g.attrs["Complete Geometry"] = np.bytes_("True")
+        g.create_dataset("Cross Sections/Attributes", data=np.zeros(sections, dtype=[("RS", "S8")]))
+        g.create_dataset("Cross Sections/Property Tables/XSEC Value", data=np.arange(12, dtype="f4").reshape(4, 3))
+        g.create_dataset("Cross Sections/Property Tables/XSEC Info", data=np.zeros((sections, 2), "i4"))
+        fd = g.create_dataset("Cross Sections/Flow Distribution/Area", data=np.ones((2, 5), "f4"))
+        fd[0, 4] = np.nan  # a NaN the native tables carry
+        g.create_dataset("GeomPreprocess/XSEC Properties/ZMN", data=np.ones(sections, "f4"))
+    return path
+
+
+def test_poisoning_handles_1d_only_geometry(tmp_path):
+    g = _one_d_file(tmp_path / "OneD.g01.hdf")
+    assert rp._poison_products(g) == [] and rp._nan_masks(g) == {}
+    paths = rp._one_d_product_paths(g)
+    assert sorted(paths) == [
+        "Geometry/Cross Sections/Flow Distribution/Area",
+        "Geometry/Cross Sections/Property Tables/XSEC Value",
+        "Geometry/GeomPreprocess/XSEC Properties/ZMN",
+    ]  # integer tables are left alone
+    masks = rp._nan_masks_paths(g, paths)
+    assert rp._poison_paths(g, paths) == paths
+    stale = rp._unrecomputed_paths(g, paths, masks)
+    assert len(stale) == 3 and all("values" in s for s in stale)
+    with h5py.File(g, "r+") as f:
+        d = f["Geometry/Cross Sections/Flow Distribution/Area"]
+        d[...] = 1.0
+        d[0, 4] = np.nan  # the stored NaN does not count as unrecomputed
+        del f["Geometry/GeomPreprocess/XSEC Properties/ZMN"]
+    stale = rp._unrecomputed_paths(g, paths, masks)
+    assert not any("Flow Distribution/Area" in s for s in stale)
+    assert "Geometry/GeomPreprocess/XSEC Properties/ZMN (missing)" in stale
+
+
+def test_rebuild_pipes_flag_only_with_a_bundle(tmp_path, monkeypatch):
+    options = rp._engine_options("introsort", None, None, rebuild_pipes=True)
+    assert "--rebuild-pipes" not in _engine_command(tmp_path, monkeypatch, options)
+    seen = {}
+
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        seen["cmd"] = cmd
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"components": [], "refused": None}))
+        return type("P", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+    rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=tmp_path / "b", options=options)
+    assert "--rebuild-pipes" in seen["cmd"]
+
+
+def test_one_d_refusal_surfaces_the_engine_records(tmp_path, monkeypatch):
+    """The engine's whole-geometry 1D refusal (exit 3, reason 1d-tables-refused) keeps its records."""
+    report = {"status": "refused", "components": [{"id": "cross-sections", "count": 1808}],
+              "refused": {"reason": "1d-tables-refused",
+                          "message": "refused: g: reach cell 172 (nothing was written)",
+                          "items": ["reach cell 172: vertical face"]}}
+
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        return type("P", (), {"returncode": rp.ENGINE_EXIT_REFUSED, "stdout": json.dumps(report),
+                              "stderr": "ras-preprocess: refused: g: reach cell 172 (nothing was written)"})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+    with pytest.raises(RustPreprocessRefusedError) as exc:
+        rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=tmp_path / "b",
+                      options=rp._engine_options("introsort", None, None))
+    assert exc.value.reason == "1d-tables-refused"
+    assert exc.value.report["refused"]["items"] == ["reach cell 172: vertical face"]
+    assert exc.value.report["components"] == report["components"]
+
+
+def test_result_and_report_expose_components_and_refused(tmp_path):
+    components = [{"id": "cross-sections", "label": "1D cross sections", "count": 178, "source": "hdf",
+                   "location": "Geometry/Cross Sections/Attributes"}]
+    result = rp.RustPreprocessResult(
+        geometry_hdf=tmp_path / "g.hdf", source_geometry_hdf=tmp_path / "s.hdf", in_place=False,
+        engine=rp.RustEngineInfo(path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"),
+        options={}, command=[], engine_report={"components": components, "refused": None},
+        writeback={}, currency={}, source_sha256="0", elapsed_seconds=0.0, started_utc="")
+    assert result.components == components and result.refused is None
+    d = result.to_dict()
+    assert d["components"] == components and d["refused"] is None
+    report = RustEquivalenceReport(
+        verdict="equivalent", project_folder=tmp_path, geometry="g.hdf", hecras_version="7.0.2",
+        engine=None, options={"allow_unqualified_components": []}, tolerance=None, components=components)
+    j, m = report.write(tmp_path)
+    assert json.loads(j.read_text(encoding="utf-8"))["components"] == components
+    assert "`cross-sections` (1D cross sections) | 178" in m.read_text(encoding="utf-8")
+
+
+def test_component_write_needs_the_engine_scripts(tmp_path, monkeypatch):
+    g = _one_d_file(tmp_path / "OneD.g01.hdf")
+    bundle = tmp_path / "bundle"
+    (bundle / "1d").mkdir(parents=True)
+    (bundle / "manifest.json").write_text(json.dumps({"one_d": {"bundle": "1d"}, "areas": []}))
+    monkeypatch.delenv(rp.ENGINE_SCRIPTS_ENV_VAR, raising=False)
+    eng = rp.RustEngineInfo(path=tmp_path / "bin" / "e.exe", version="0", sha256="0", source="engine_exe")
+    before = _sha(g)
+    with pytest.raises(RustPreprocessError, match=rp.ENGINE_SCRIPTS_ENV_VAR):
+        rp._write_component_bundle(g, bundle, eng)
+    assert _sha(g) == before and not list(tmp_path.glob(".ras-preprocess-write-*"))
+
+
+def test_compute_with_cross_sections_reaches_the_engine(tmp_path, monkeypatch):
+    g = _one_d_file(tmp_path / "OneD.g01.hdf")
+    seen = {}
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        seen["options"] = options
+        raise RustPreprocessRefusedError("stop here", Path(geom_hdf), reason="test")
+
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+        path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"))
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.raises(RustPreprocessRefusedError, match="stop here"):
+            GeomPreprocessor.compute_rust_experimental(
+                g, out_path=tmp_path / "o.g01.hdf", hecras_network_share_mfn_drop=True,
+                correct_face_mann_overrides=True)
+    opts = seen["options"]
+    assert opts["hecras_network_share_mfn_drop"] is True and opts["rebuild_pipes"] is False
+    # The legacy D-5 keyword is dropped when the share opt-in is given.
+    assert rp.D5_CORRECTION not in opts["corrections"]
+    assert not (tmp_path / "o.g01.hdf").exists()

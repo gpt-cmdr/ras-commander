@@ -30,6 +30,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,12 @@ D4_CORRECTION = "composite-mask"
 D4_CORRECTION_ID = "hecras-composite-mask-stale"
 D5_CORRECTION = "face-mann-overrides"
 D5_CORRECTION_ID = "hecras-face-mann-base-overrides"
+# D-5 now follows local-disk HEC-RAS by default (the overrides are applied), so
+# the former ``--correct-face-mann-overrides`` is a hidden no-op in current
+# engines. ``--hecras-network-share-mfn-drop`` opts into an approximation of the
+# override loss observed on network shares; the engine records it under this id.
+D5_SHARE_DROP_FLAG = "--hecras-network-share-mfn-drop"
+D5_SHARE_DROP_ID = "hecras-network-share-face-mann-drop"
 ENGINE_CORRECTIONS: Dict[str, str] = {
     W1_CORRECTION: "--correct-rotated-ellipse-crossings",
     D4_CORRECTION: "--correct-composite-mask",
@@ -255,10 +262,11 @@ KNOWN_NATIVE_BEHAVIOURS = {
         f"{D4_NOTICE_ID}; --correct-composite-mask clears the mask for every cell."
     ),
     "D-5": (
-        "Multiple Face Mann n: native drops LCMann Table base overrides from the "
-        "face profiles when the calibration-table row count differs from the class "
-        "count (unfixed in HEC-RAS 7.0.1 and 7.0.2). The engine copies the drop by "
-        "default; --correct-face-mann-overrides applies the overrides."
+        "Multiple Face Mann n: HEC-RAS 7.0.1 and 7.0.2 run from a network share can drop "
+        "LCMann Table base overrides from the face profiles when the calibration-table row "
+        "count differs from the class count. Local-disk HEC-RAS applies them, and so does the "
+        "engine by default; --hecras-network-share-mfn-drop approximates the share result "
+        "(the former --correct-face-mann-overrides is a no-op)."
     ),
     "L-1": (
         f"Faces with more than {LONG_FACE_POINTS} profile points: native integrates "
@@ -551,7 +559,7 @@ def run_engine(
         cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()
                 if c != D5_CORRECTION or not options.get("hecras_network_share_mfn_drop")]
         if options.get("hecras_network_share_mfn_drop"):
-            cmd.append("--hecras-network-share-mfn-drop")
+            cmd.append(D5_SHARE_DROP_FLAG)
         if out_bundle is not None and options.get("rebuild_pipes"):
             cmd.append("--rebuild-pipes")
         # Validation only (validate_rust_equivalence): process the 2D tables of a
@@ -589,14 +597,25 @@ def run_engine(
 # ---------------------------------------------------------------------------
 
 
-def _has_pipes(geometry_hdf: Path) -> bool:
+def _has_records(geometry_hdf: Path, groups: Sequence[str]) -> bool:
+    """Whether any ``Geometry/<group>/Attributes`` table has authored rows."""
     import h5py
 
     with h5py.File(geometry_hdf, "r") as f:
         return any(
-            (table := f.get(f"Geometry/{name}/Attributes")) is not None and len(table)
-            for name in ("Pipe Networks", "Pipe Conduits", "Pipe Nodes")
+            isinstance(table := f.get(f"Geometry/{name}/Attributes"), h5py.Dataset) and len(table)
+            for name in groups
         )
+
+
+def _has_pipes(geometry_hdf: Path) -> bool:
+    """Whether the geometry HDF has authored pipe networks, conduits or nodes."""
+    return _has_records(geometry_hdf, ("Pipe Networks", "Pipe Conduits", "Pipe Nodes"))
+
+
+def _has_cross_sections(geometry_hdf: Path) -> bool:
+    """Whether the geometry HDF has authored 1D cross sections."""
+    return _has_records(geometry_hdf, ("Cross Sections",))
 
 
 def _write_component_bundle(
@@ -604,7 +623,18 @@ def _write_component_bundle(
     restore_mtime: bool = True, restamp_currency: bool = True,
     require_supported_version: bool = False, timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
 ) -> Dict[str, Any]:
-    """Use the engine's guarded 1D and pipe writers before publishing the HDF."""
+    """Write an engine bundle into ``target``: 2D tables, 1D tables and pipe networks.
+
+    Without 1D or pipe products this is :func:`write_bundle`. Otherwise the
+    engine's own writers (``xs_tables/write_back.py``, ``pipe_networks/write_back.py``
+    from the engine checkout, found next to the executable or through
+    ``RAS_COMMANDER_PREPROCESS_SCRIPTS``) build a staged copy beside ``target``,
+    the 2D tables are written into that copy, and the copy replaces ``target``
+    only when every step succeeded. A backup of ``target`` is kept and named in
+    the receipt.
+    """
+    if not os.access(target, os.W_OK):
+        raise RustPreprocessError(f"{target} is read-only; nothing was written")
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     one_d = (manifest.get("one_d") or {}).get("bundle")
     pipes = manifest.get("pipe_bundle")
@@ -2183,7 +2213,9 @@ class RustEquivalenceReport:
             f"- **Verdict:** **{self.verdict}**",
             f"- Project: `{self.project_folder}`",
             f"- Geometry: `{self.geometry}`",
-            f"- HEC-RAS (native side): {self.hecras_version}, via `RasMap.recompute_property_tables`",
+            f"- HEC-RAS (native side): {self.hecras_version} through RAS Commander "
+            "(2D: `RasMap.recompute_property_tables`; 1D: geometry-only plan compute with HTAB forced; "
+            "pipes: forced mesh rebuild with `RasProcess.compute_geometry`)",
             f"- Geometry HDF File Version: `{self.file_version or 'missing'}`",
         ]
         if self.version_warning:
@@ -2207,6 +2239,15 @@ class RustEquivalenceReport:
                 lines += [f"| `{c.get('id')}` ({c.get('label')}) | {c.get('count')} | "
                           f"{c.get('source')}: `{c.get('location')}` |" for c in self.refused_components]
                 lines += ["", "Preprocess this geometry with native HEC-RAS.", ""]
+        if self.components:
+            lines += ["## Geometry components (engine scope check)", "",
+                      "| Component | Count | Read from |", "|---|---:|---|"]
+            lines += [f"| `{c.get('id')}` ({c.get('label')}) | {c.get('count')} | "
+                      f"{c.get('source')}: `{c.get('location')}` |" for c in self.components]
+            allowed = self.options.get("allow_unqualified_components") if isinstance(self.options, Mapping) else None
+            if allowed:
+                lines += ["", f"Unqualified components allowed for validation only: `{', '.join(allowed)}`."]
+            lines.append("")
         if self.comparisons:
             lines += [
                 f"## Datasets ({s['datasets']} compared, {s['product_datasets']} products)", "",
@@ -2428,17 +2469,12 @@ def compute_rust_experimental(
     if not complete:
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
     has_pipes = _has_pipes(src)
-    if not areas and not has_pipes and not src.with_suffix("").is_file():
-        import h5py
-
-        with h5py.File(src, "r") as f:
-            has_authored_records = any(
-                (table := group.get("Attributes")) is not None and len(table)
-                for group in f["Geometry"].values() if isinstance(group, h5py.Group)
-            )
-        if not has_authored_records:
-            raise RustPreprocessRefusedError(
-                "no 2D flow areas or authored 1D or pipe components", src, reason="no-2d-flow-areas")
+    if not areas and not has_pipes and not _has_cross_sections(src):
+        # Nothing the engine computes. The reason id predates 1D and pipe support.
+        raise RustPreprocessRefusedError(
+            "no 2D flow areas, 1D cross sections or pipe networks: the Rust preprocessor has "
+            "nothing to compute. Preprocess this geometry with native HEC-RAS",
+            src, reason="no-2d-flow-areas")
     options = _engine_options(sort, units, threads, require_supported_version=strict,
                               corrections=requested, hecras_workers=hecras_workers,
                               hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
@@ -2463,6 +2499,8 @@ def compute_rust_experimental(
                         shutil.copyfileobj(original, dest)
                     dest.close()
                     shutil.copystat(src, target)
+                    # The new copy is ours to write, even when the source is read-only.
+                    os.chmod(target, os.stat(target).st_mode | stat.S_IWRITE)
                 except BaseException:
                     dest.close()
                     target.unlink(missing_ok=True)
@@ -2573,6 +2611,8 @@ def _poison_products(geom_hdf: Path) -> List[str]:
 
     poisoned = []
     with h5py.File(geom_hdf, "r+") as f:
+        if AREAS not in f:  # 1D-only or pipe-only geometry
+            return poisoned
         for area, g in f[AREAS].items():
             if not isinstance(g, h5py.Group):
                 continue
@@ -2585,12 +2625,89 @@ def _poison_products(geom_hdf: Path) -> List[str]:
     return poisoned
 
 
+def _poison_paths(geom_hdf: Path, paths: Sequence[str]) -> List[str]:
+    """Overwrite the float datasets at these full HDF paths with NaN.
+
+    Used for the 1D cross-section products on the native side of the harness:
+    a native run that skipped them would leave NaN behind, which
+    :func:`_unrecomputed_paths` turns into an error instead of a silent reuse
+    of the staged tables.
+    """
+    import h5py
+
+    poisoned = []
+    with h5py.File(geom_hdf, "r+") as f:
+        for path in paths:
+            d = f.get(path)
+            if isinstance(d, h5py.Dataset) and d.dtype.kind == "f" and d.size:
+                d[...] = np.nan
+                poisoned.append(path)
+    return poisoned
+
+
+# Groups of the 1D cross-section products the engine's 1D writer replaces
+# (engine scripts/xs_tables/write_back.py).
+ONE_D_PRODUCT_GROUPS = (
+    "Geometry/Cross Sections/Property Tables",
+    "Geometry/Cross Sections/Flow Distribution",
+    "Geometry/GeomPreprocess/XSEC Properties",
+)
+
+
+def _one_d_product_paths(geom_hdf: Path) -> List[str]:
+    """Full paths of the stored float 1D cross-section product datasets."""
+    import h5py
+
+    out: List[str] = []
+    with h5py.File(geom_hdf, "r") as f:
+        for group in ONE_D_PRODUCT_GROUPS:
+            g = f.get(group)
+            if not isinstance(g, h5py.Group):
+                continue
+
+            def visit(name, obj, group=group):
+                if isinstance(obj, h5py.Dataset) and obj.dtype.kind == "f":
+                    out.append(f"{group}/{name}")
+            g.visititems(visit)
+    return out
+
+
+def _nan_masks_paths(geom_hdf: Path, paths: Sequence[str]) -> Dict[str, np.ndarray]:
+    import h5py
+
+    with h5py.File(geom_hdf, "r") as f:
+        return {p: np.isnan(f[p][()]) for p in paths
+                if isinstance(f.get(p), h5py.Dataset) and f[p].dtype.kind == "f"}
+
+
+def _unrecomputed_paths(geom_hdf: Path, poisoned: Sequence[str],
+                        before_nan: Mapping[str, np.ndarray]) -> List[str]:
+    """Poisoned full-path datasets that are missing or hold NaN where the input did not."""
+    import h5py
+
+    stale = []
+    with h5py.File(geom_hdf, "r") as f:
+        for path in poisoned:
+            d = f.get(path)
+            if not isinstance(d, h5py.Dataset):
+                stale.append(f"{path} (missing)")
+                continue
+            nan = np.isnan(d[()])
+            ref = before_nan.get(path)
+            extra = nan if ref is None or ref.shape != nan.shape else nan & ~ref
+            if extra.any():
+                stale.append(f"{path} ({int(extra.sum())} values)")
+    return stale
+
+
 def _nan_masks(geom_hdf: Path) -> Dict[str, np.ndarray]:
     """NaN masks of the float products (ghost cells carry NaN by convention)."""
     import h5py
 
     out: Dict[str, np.ndarray] = {}
     with h5py.File(geom_hdf, "r") as f:
+        if AREAS not in f:
+            return out
         for area, g in f[AREAS].items():
             if not isinstance(g, h5py.Group):
                 continue
@@ -2835,6 +2952,8 @@ def validate_rust_equivalence(
         notes.append("The main comparison uses local native behavior. A separate engine run "
                      "shows the effect of the network-share D-5 approximation.")
     poisoned = _poison_products(rust_hdf) if isolate_inputs else []
+    # The stored 1D products too: the engine reads only the authored 1D inputs.
+    poisoned_1d = _poison_paths(rust_hdf, _one_d_product_paths(rust_hdf)) if isolate_inputs else []
     bundle = work / "rust_bundle"
     try:
         rust_report, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
@@ -2858,6 +2977,9 @@ def validate_rust_equivalence(
     unwritten = sorted(set(poisoned) - {f"{a}/{d}" for a, v in receipt["areas"].items() for d in v["datasets"]})
     if unwritten:
         notes.append(f"Products the engine did not write (left NaN by isolation): {unwritten}")
+    unwritten_1d = sorted(set(poisoned_1d) - set((receipt.get("component_datasets") or {}).get("1d") or ()))
+    if unwritten_1d:
+        notes.append(f"1D products the engine did not write (left NaN by isolation): {unwritten_1d}")
     report.rust_geometry_hdf = rust_hdf
     report.options = {**options, "command": cmd, "isolate_inputs": isolate_inputs,
                       "hecras_network_share_mfn_drop_requested": hecras_network_share_mfn_drop,
@@ -2875,17 +2997,29 @@ def validate_rust_equivalence(
     native_hdfs: List[Path] = []
     staged_nan = _nan_masks(staged_hdf) if isolate_inputs else {}
     component_datasets = receipt.get("component_datasets", {})
+    one_d_paths = list(component_datasets.get("1d") or [])
+    staged_nan_1d = _nan_masks_paths(staged_hdf, one_d_paths) if isolate_inputs and one_d_paths else {}
     for k in range(1, native_repeats + 1):
         shutil.copy2(staged_hdf, native_live)
         native_poisoned = _poison_products(native_live) if isolate_inputs else []
-        if component_datasets.get("1d"):
+        native_poisoned_1d = _poison_paths(native_live, one_d_paths) if isolate_inputs and one_d_paths else []
+        if one_d_paths:
+            # The 1D tables come from the geometry preprocessor of a plan compute
+            # (RAS Mapper does not compute them); force=True sets Run HTab=-1.
             plan = _plan_for_geom(nras, geom_num, plan_number)
             if plan is None:
-                raise RustPreprocessError(f"{geom_text.name}: native 1D validation requires a plan")
-            native_result = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=nras)
+                raise RustPreprocessError(f"{geom_text.name}: native 1D validation requires a plan "
+                                          "that uses this geometry; pass plan_number")
+            native_result = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=nras, force=True)
             if not native_result.success:
                 raise RustPreprocessError(f"native 1D run {k} failed: "
                                           f"{native_result.error or native_result.first_error_line}")
+            if native_poisoned_1d:
+                stale = _unrecomputed_paths(native_live, native_poisoned_1d, staged_nan_1d)
+                if stale:
+                    raise RustPreprocessError(
+                        f"native run {k}: the geometry preprocessor reported success but left 1D "
+                        f"tables unrecomputed in {stale[:5]}; the native side cannot serve as the reference")
         elif geometry_preconditions(native_live)[2]:
             RasMap.recompute_property_tables(nras.prj_file, native_proj / geom_text.name,
                                              hecras_version=hecras_version, ras_object=nras)
@@ -3061,10 +3195,9 @@ def validate_rust_equivalence(
         triggers = [a for a, m in area_meta.items() if m["composite_lc"]]
         if triggers:
             report.labels.setdefault("D-4", KNOWN_NATIVE_BEHAVIOURS["D-4"])
-            report.labels.setdefault("D-5", KNOWN_NATIVE_BEHAVIOURS["D-5"])
         else:
-            notes.append("Composite LC and Multiple Face Mann n are off in every area, so defects D-4 "
-                         "does not apply here. The units choice can still affect the tables.")
+            notes.append("Composite LC is off in every area, so defect D-4 does not apply here; "
+                         "the corrected run can still differ through the units constant.")
         lap("rust_corrected")
 
     # Optional: what the opt-in corrections change (informational; never compared to native).
@@ -3091,7 +3224,13 @@ def validate_rust_equivalence(
         applied = {c.get("id") for c in report.corrections}
         unchanged = [ENGINE_CORRECTIONS[n] for n in requested if CORRECTION_IDS[n] not in applied]
         if hecras_network_share_mfn_drop:
-            flags = ", ".join(filter(None, (flags, "--hecras-network-share-mfn-drop (D-5)")))
+            flags = ", ".join(filter(None, (flags, f"{D5_SHARE_DROP_FLAG} (D-5, network-share approximation)")))
+            if D5_SHARE_DROP_ID not in applied:
+                unchanged.append(D5_SHARE_DROP_FLAG)
+        if D5_CORRECTION in requested:
+            notes.append(f"{ENGINE_CORRECTIONS[D5_CORRECTION]} is a no-op in current engines: they apply the "
+                         f"Multiple Face Mann n base overrides by default, as local-disk HEC-RAS does. Use "
+                         f"hecras_network_share_mfn_drop=True for the network-share approximation.")
         notes.append(
             f"Opt-in correction(s) {flags} were run separately, together; "
             + (f"they changed {len(changed)} dataset(s) of the uncorrected output (see the correction "
