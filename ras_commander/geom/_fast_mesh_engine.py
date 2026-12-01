@@ -1,0 +1,279 @@
+"""Subprocess adapter for the experimental ``ras-commander-fast-mesh`` engine.
+
+fast-mesh is an independent Rust reimplementation of HEC-RAS 2D mesh
+generation. It is not HEC software and is not endorsed by HEC. RAS Commander
+drives its command-line executable as a subprocess, following the engine
+contract in fast-mesh's ``docs/integration.md``:
+
+- ``--version``, ``capabilities --json`` (schema ``fast-mesh-capabilities/v1``);
+- ``mesh <g##> --out-dir <new dir> ...`` writes a meshed project copy plus a
+  ``<g##>.fast-mesh.json`` run manifest (schema ``fast-mesh-run-manifest/v1``);
+- ``--json-errors``: a typed failure prints one ``fast-mesh-error/v1`` JSON line
+  on stderr and exits 2.
+
+This module never builds, downloads, or installs the engine, and it never
+launches HEC-RAS. It is internal plumbing for ``GeomMeshEngine`` and
+``RasEngineQualification``; it may change without notice.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from importlib import metadata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+from ..LoggingConfig import get_logger
+
+logger = get_logger(__name__)
+
+ENGINE_NAME = "fast-mesh"
+DISTRIBUTION = "ras-commander-fast-mesh"
+EXECUTABLE = DISTRIBUTION + (".exe" if os.name == "nt" else "")
+ENV_VAR = "RAS_COMMANDER_FAST_MESH_EXE"
+MANIFEST_SCHEMA = "fast-mesh-run-manifest/v1"
+CAPABILITIES_SCHEMA = "fast-mesh-capabilities/v1"
+ERROR_SCHEMA = "fast-mesh-error/v1"
+ISSUES_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues/new"
+REPOSITORY_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh"
+#: The public repository is created after the v0.1.0 release; until then the
+#: links above do not resolve.
+REPOSITORY_STATUS = (
+    "pending: the public repository is created after the fast-mesh v0.1.0 release. Until it "
+    "exists, open the issue at https://github.com/gpt-cmdr/ras-commander/issues and say it "
+    "concerns fast-mesh."
+)
+
+#: Profiles the engine reports as official-equivalent. ``hec701-exact`` is the
+#: only profile with a native reference reachable through RAS Commander.
+PROFILES = ("hec701-exact", "ras2025-exact")
+QUALIFIABLE_PROFILES = ("hec701-exact",)
+SEED_SOURCES = ("stored", "generated")
+
+_VERSION_RE = re.compile(
+    r"^ras-commander-fast-mesh\s+(?P<version>\S+)\s+\((?P<commit>[^,)]+)(?:,\s*(?P<features>[^)]*))?\)"
+)
+_STDERR_TAIL = 4000
+
+
+class FastMeshEngineError(RuntimeError):
+    """fast-mesh failed, refused the request, or broke its output contract.
+
+    Attributes mirror ``fast-mesh-error/v1``: ``code`` (branch on it, never on
+    the message), ``area``, ``path``, plus the process ``exit_code`` and the
+    argument list in ``command``.
+    """
+
+    def __init__(self, code: str, message: str, *, area: Optional[str] = None,
+                 path: Optional[str] = None, exit_code: Optional[int] = None,
+                 command: Optional[Sequence[str]] = None):
+        self.code = code
+        self.message = message
+        self.area = area
+        self.path = path
+        self.exit_code = exit_code
+        self.command = list(command) if command is not None else None
+        detail = f"fast-mesh error [{code}]: {message}"
+        if area:
+            detail += f" (area {area!r})"
+        if path:
+            detail += f" (path {path})"
+        super().__init__(detail)
+
+
+class FastMeshNotFoundError(FastMeshEngineError):
+    """The fast-mesh executable could not be located."""
+
+    def __init__(self, message: str):
+        super().__init__("not_installed", message)
+
+
+def find_executable(engine_path: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve the executable: explicit path, environment, installed wheel, PATH."""
+    source = "engine_path"
+    if engine_path is None:
+        engine_path = os.environ.get(ENV_VAR) or None
+        source = ENV_VAR
+    if engine_path is not None:
+        path = Path(os.fspath(engine_path)).expanduser()
+        if not path.is_file():
+            raise FastMeshNotFoundError(f"{source}: fast-mesh executable not found: {path}")
+        return path.resolve()
+    found = _installed_executable() or shutil.which(EXECUTABLE)
+    if found is None:
+        raise FastMeshNotFoundError(
+            "The experimental fast-mesh engine was not found. Install it with "
+            "`pip install \"ras-commander[fast-mesh]\"` once ras-commander-fast-mesh is "
+            f"published, set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
+            "never builds or downloads the engine. HEC-RAS (engine='native') remains the "
+            "default mesh engine."
+        )
+    return Path(found).resolve()
+
+
+def _installed_executable() -> Optional[Path]:
+    """Locate the executable that the ``ras-commander-fast-mesh`` wheel installed."""
+    try:
+        distribution = metadata.distribution(DISTRIBUTION)
+    except metadata.PackageNotFoundError:
+        return None
+    for entry in distribution.files or ():
+        if entry.name == EXECUTABLE:
+            path = Path(distribution.locate_file(entry))
+            if path.is_file():
+                return path.resolve()
+    return None
+
+
+def is_available(engine_path: Optional[Union[str, Path]] = None) -> bool:
+    """True when the executable resolves (it is not run)."""
+    try:
+        find_executable(engine_path)
+    except FastMeshNotFoundError:
+        return False
+    return True
+
+
+def run(args: Sequence[str], *, engine_path: Optional[Union[str, Path]] = None,
+        timeout: Optional[float] = None, what: str = "fast-mesh") -> subprocess.CompletedProcess:
+    """Run the engine with ``--json-errors`` and no shell; raise typed errors.
+
+    Exit 0 and 1 are returned (1 only occurs with ``--force``); exit 2 raises
+    the parsed ``fast-mesh-error/v1``; anything else raises ``crash``.
+    """
+    exe = find_executable(engine_path)
+    command = [str(exe), "--json-errors", *[str(a) for a in args]]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, check=False,
+                              timeout=timeout, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise FastMeshEngineError("timeout", f"{what} did not finish within {timeout} s",
+                                  command=command) from exc
+    except OSError as exc:
+        raise FastMeshEngineError("crash", f"{what}: cannot execute the engine: {exc}",
+                                  command=command) from exc
+    if proc.returncode == 2:
+        lines = (proc.stderr or "").strip().splitlines()
+        payload: Dict[str, Any] = {}
+        if lines:
+            try:
+                payload = json.loads(lines[-1])
+            except ValueError:
+                payload = {}
+        if payload.get("schema") == ERROR_SCHEMA:
+            raise FastMeshEngineError(
+                str(payload.get("code") or "error"), str(payload.get("message") or ""),
+                area=payload.get("area"), path=payload.get("path"), exit_code=2,
+                command=command)
+        raise FastMeshEngineError("unknown", (proc.stderr or "")[-_STDERR_TAIL:],
+                                  exit_code=2, command=command)
+    if proc.returncode not in (0, 1):
+        raise FastMeshEngineError(
+            "crash", f"{what} exited {proc.returncode}: {(proc.stderr or '')[-_STDERR_TAIL:]}",
+            exit_code=proc.returncode, command=command)
+    return proc
+
+
+def sha256_file(path: Union[str, Path]) -> str:
+    """Hex SHA-256 of a file's bytes."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def engine_info(engine_path: Optional[Union[str, Path]] = None,
+                timeout: float = 60) -> Dict[str, Any]:
+    """Version, commit, executable digest and capabilities of the installed engine.
+
+    Raises ``FastMeshEngineError`` (``incompatible``) when the engine does not
+    advertise the manifest schema this adapter reads.
+    """
+    exe = find_executable(engine_path)
+    version_text = run(["--version"], engine_path=exe, timeout=timeout,
+                       what="fast-mesh --version").stdout.strip()
+    match = _VERSION_RE.match(version_text)
+    if not match:
+        raise FastMeshEngineError("incompatible", f"unrecognised --version output: {version_text!r}")
+    proc = run(["capabilities", "--json"], engine_path=exe, timeout=timeout,
+               what="fast-mesh capabilities")
+    try:
+        capabilities = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise FastMeshEngineError("incompatible", f"capabilities is not JSON: {exc}") from exc
+    schemas = capabilities.get("manifest_schemas") or []
+    if MANIFEST_SCHEMA not in schemas:
+        raise FastMeshEngineError("incompatible",
+                                  f"engine does not write {MANIFEST_SCHEMA} (offers {schemas})")
+    commit = match.group("commit")
+    return {
+        "engine": ENGINE_NAME,
+        "version": match.group("version"),
+        "git_commit": None if commit == "commit unknown" else commit,
+        "hdf5_feature": bool((capabilities.get("tool") or {}).get("hdf5_feature")),
+        "executable": str(exe),
+        "executable_sha256": sha256_file(exe),
+        "capabilities": capabilities,
+    }
+
+
+def mesh_command(geometry_file: Path, out_dir: Path, *, profile: str, seeds: str,
+                 repair: bool, source_hdf: Optional[Path], areas: Optional[Sequence[str]] = None,
+                 extra_args: Optional[Sequence[str]] = None) -> List[str]:
+    """Build the ``mesh`` argument list (project-copy mode, never in place)."""
+    if profile not in PROFILES:
+        raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
+    if seeds not in SEED_SOURCES:
+        raise ValueError(f"seeds must be one of {SEED_SOURCES}, got {seeds!r}")
+    args: List[str] = ["mesh", str(geometry_file), "--profile", profile]
+    if profile == "hec701-exact":
+        args += ["--seeds", seeds]
+        if repair:
+            args.append("--repair")
+    elif repair or seeds != "stored":
+        raise ValueError("ras2025-exact takes no seeds or repair controls")
+    if source_hdf is not None:
+        args += ["--source-hdf", str(source_hdf)]
+    for area in areas or ():
+        args += ["--area", str(area)]
+    args += list(extra_args or ())
+    args += ["--out-dir", str(out_dir)]
+    return args
+
+
+def read_manifest(out_dir: Path, geometry_name: str) -> Dict[str, Any]:
+    """Read and check ``<g##>.fast-mesh.json`` in a written project copy."""
+    path = Path(out_dir) / f"{geometry_name}.fast-mesh.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise FastMeshEngineError("verify", f"cannot read run manifest: {exc}", path=str(path)) from exc
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise FastMeshEngineError("incompatible",
+                                  f"manifest schema {manifest.get('schema')!r} is not {MANIFEST_SCHEMA}",
+                                  path=str(path))
+    return manifest
+
+
+def verify_outputs(manifest: Dict[str, Any], out_dir: Path) -> Dict[str, bool]:
+    """Check each written output's SHA-256 against the manifest.
+
+    Manifest paths may be relative to the engine's working directory, so each
+    output is located by file name inside ``out_dir``.
+    """
+    results: Dict[str, bool] = {}
+    for key in ("geometry_hdf", "geometry_text"):
+        record = (manifest.get("outputs") or {}).get(key)
+        if not isinstance(record, dict) or not record.get("sha256"):
+            results[key] = False  # a missing output record fails verification
+            continue
+        name = Path(str(record.get("path", "")).replace("\\", "/")).name
+        candidate = Path(out_dir) / name
+        results[key] = candidate.is_file() and sha256_file(candidate) == record["sha256"]
+    return results

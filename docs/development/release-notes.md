@@ -9,6 +9,29 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Experimental fast-mesh engine, opt-in per project after qualification.**
+  `GeomMeshEngine.build_mesh(engine=...)` writes a meshed project copy. It runs HEC-RAS
+  (`"native"`, the default), the experimental Rust engine `ras-commander-fast-mesh`
+  (`"fast-mesh"`, explicit opt-in, with `profile` and `repair`), or `"auto"`. `"auto"`
+  uses fast-mesh only when the project holds a valid approval. fast-mesh is
+  independent of HEC and is not official HEC software.
+  `RasEngineQualification.validate_mesh()` builds the HEC-RAS 7.0.1 mesh and the
+  fast-mesh mesh on staged copies and compares the 15 per-area mesh tables byte for
+  byte. It also checks the run manifest and confirms the source is unchanged.
+  `approve()` saves `<project>/.ras-commander/engine_approvals.json`, which is bound to
+  SHA-256 fingerprints of the geometry text, the geometry HDF and the `.prj`, and to
+  the engine version, commit and executable digest. `status()`, `list_approvals()` and `revoke()` manage approvals.
+  `write_gap_report()` writes an issue-ready markdown and JSON bundle with no project
+  data unless the user opts in. It never posts. Run the validation on your project
+  before relying on fast-mesh, and file an issue or PR for any gap. Muncie g02 and
+  BaldEagleCrkMulti2D g10 validate 15/15 against HEC-RAS 7.0.1 with fast-mesh
+  0.1.0-rc.1. An engine registry (`EngineSpec`, `register_engine`) generalizes
+  approvals to later engines. fast-hdf, fast-map and fast-dss keep their current
+  default behavior. The new `fast-mesh` extra (`ras-commander-fast-mesh>=0.1,<0.2`)
+  is pending PyPI publication and stays out of `full` and `all` until then.
+  `SCHEMA_VERSION` 1.35 adds the `engine_mesh_qualification`, `engine_approvals` and
+  `engine_registry` frames. See
+  [Experimental mesh engine](../native-engine.md#mesh-engine).
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

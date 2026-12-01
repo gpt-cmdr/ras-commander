@@ -19,6 +19,7 @@ Classes:
     GeomHtabUtils - HTAB parameter calculation utilities
     GeomHtab - Unified HTAB optimization for all geometry elements
     GeomMetadata - Efficient geometry element count extraction
+    GeomMeshEngine - 2D mesh generation: native HEC-RAS (default) or experimental fast-mesh
 
 Example:
     >>> from ras_commander import GeomCrossSection, GeomBridge
@@ -69,6 +70,13 @@ from .GeomReferenceFeatures import GeomReferenceFeatures
 from .GeomBcLines import GeomBcLines
 from .GeomMesh import GeomMesh
 from .GeomMeshRepair import GeomMeshRepair
+from .GeomMeshEngine import (
+    ExperimentalEngineWarning,
+    FastMeshEngineError,
+    FastMeshNotFoundError,
+    GeomMeshEngine,
+    MeshBuildResult,
+)
 from ._seed_repair import ComputationPointRepairPlan
 from .GeomPipeNetwork import GeomPipeNetwork
 from .GeomMeshDataclasses import (
@@ -107,6 +115,11 @@ __all__ = [
     'GeomBcLines',
     'GeomMesh',
     'GeomMeshRepair',
+    'GeomMeshEngine',
+    'MeshBuildResult',
+    'ExperimentalEngineWarning',
+    'FastMeshEngineError',
+    'FastMeshNotFoundError',
     'GeomPipeNetwork',
     'MeshResult',
     'MeshCellSubsetPlan',

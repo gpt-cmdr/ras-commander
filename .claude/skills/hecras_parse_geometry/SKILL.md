@@ -378,6 +378,10 @@ from ras_commander.geom.GeomLandCover import GeomLandCover
 xs_df = GeomCrossSection.get_cross_sections("model.g01")
 ```
 
+## 2D Mesh Engine Selection
+
+Mesh generation is native (HEC-RAS) by default. `GeomMeshEngine.build_mesh` writes a meshed project copy. `engine="fast-mesh"` is an explicit, experimental opt-in (not HEC software). `engine="auto"` uses fast-mesh only with a valid project approval. Before relying on fast-mesh, recommend `RasEngineQualification.validate_mesh(project, geometry)`. Approve only an `equivalent` report and only with the user's agreement. For any gap, suggest an issue or PR with `write_gap_report`, and keep private data out. See the root `AGENTS.md`, "Experimental Engines", and `ras_commander/geom/AGENTS.md`.
+
 ## Cross-References
 
 **Rules** (follow these):

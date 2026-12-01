@@ -16,6 +16,29 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - HTAB logic: `GeomHtab`, `GeomHtabUtils`
 - Metadata and reference features: `GeomMetadata`, `GeomReferenceFeatures`
 - Preprocessor helpers: `GeomPreprocessor`
+- Mesh engine selection: `GeomMeshEngine` (native HEC-RAS default; experimental fast-mesh adapter in `_fast_mesh_engine.py`)
+
+## Mesh Engine Selection (`GeomMeshEngine`)
+
+- `GeomMeshEngine.build_mesh(geometry, dest_folder, engine=...)` always writes a new
+  project copy; the source project is never meshed in place.
+  - `native` (default): copy, optionally run `GeomMesh.generate_all` (`seeds="generated"`),
+    then `GeomPreprocessor.run_geometry_preprocessor`.
+  - `fast-mesh`: explicit experimental opt-in. It runs `ras-commander-fast-mesh mesh ... --out-dir`
+    as a subprocess, which is allowed because it is not `Ras.exe`. It emits
+    `ExperimentalEngineWarning`.
+  - `auto`: fast-mesh only with a valid approval from `RasEngineQualification`, else native.
+- Executable discovery: `engine_path`, then `RAS_COMMANDER_FAST_MESH_EXE`, the installed wheel,
+  then `PATH`. Never build, download or install the engine at runtime. Log its path at DEBUG
+  only.
+- Branch on `FastMeshEngineError.code` (from `fast-mesh-error/v1`), never on the message.
+  Return the run manifest unchanged.
+- Equivalence is byte equality of the 15 per-area mesh tables
+  (`RasEngineQualification.MESH_TABLES`). Only `hec701-exact` is qualifiable here, and
+  `auto` never selects `ras2025-exact`.
+- Agents recommend `RasEngineQualification.validate_mesh` before relying on fast-mesh,
+  keep native as the default unless an approval exists, and suggest an issue or PR, with
+  the gap report, for any gap (see the root `AGENTS.md`, "Experimental Engines").
 
 ## Critical Geometry Rules
 
