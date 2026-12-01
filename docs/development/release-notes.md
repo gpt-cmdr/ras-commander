@@ -65,6 +65,23 @@ alone does not identify a development checkout.
   `native_compatible` is deprecated (`DeprecationWarning`): `False` still means
   both Stage 2 corrections and `units="root"`. See
   [HEC-RAS version compatibility](../user-guide/experimental-rust-geometry-preprocessing.md#hec-ras-version-compatibility).
+  With the integrated engine (`feat/integration-1d-pipes`, 2026-12-01), the
+  experimental API also covers storage areas, lateral structures and SA/SA
+  connections in 1D-only HEC-RAS 7.0.2 geometry: the compiled solver
+  connectivity (`Geometry/GeomPreprocess`) and `Polygon Area` are written
+  through the engine's 1D writer, and the harness removes the stored
+  connectivity on both sides before they run and compares every dataset and
+  group attribute with native. Pump stations in a 7.0.2 pipe geometry are
+  qualified: their `Inlet Cells` and `Outlet Cells` are written and compared
+  (the harness seeds them with an invalid cell first). User Manning's n region
+  tables are compared (`land_cover_regions`), not written. New keyword options:
+  `hecras_processors` (D-4; default: this host's logical processors, as native
+  HEC-RAS sees them), `correct_green_ampt_optional` (D-2) and
+  `correct_node_terrain_mods` (pipe defect P1-7); `hecras_workers` is no
+  longer limited to 4. `result.qualified_components` reports the engine's
+  scope. On `RasExamples` LatMultXS (storage area and lateral weir) and Davis
+  (pump station, no override), native HEC-RAS 7.0.2 and the engine were
+  bitwise in every compared dataset.
 
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
