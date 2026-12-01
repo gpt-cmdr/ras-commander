@@ -9,6 +9,58 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Cross-section HTAB authoring writes the record HEC-RAS reads.**
+  `GeomCrossSection.set_xs_htab_params()`, `set_all_xs_htab_params()` and
+  `optimize_xs_htab_from_results()` now write the native
+  `XS HTab Starting El and Incr=start,increment, count` record after
+  `XS Rating Curve=`. When a section had no native record they used to insert
+  separate `HTAB Starting El and Incr=` and `HTAB Number of Points=` lines,
+  which are not HEC-RAS keys: HEC-RAS 7.0.2 ignored them and used its defaults
+  (start = invert + 0.5, increment 1, count 20 on JunctionHydraulics g03). Those
+  legacy lines are migrated and removed on the next write, the start elevation
+  is no longer rounded to 0.1, and a new record must have all three values
+  (otherwise `ValueError`). `get_xs_htab_params()` scans the whole section and
+  reports `record_format` (`"native"` or `"legacy"`).
+- **`GeomBridge.set_htab()` no longer switches on user-entered curves.**
+  `use_user_curves` now defaults to `None` (unchanged). Curve-point counts go to
+  the native `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=` and
+  `BC HTab Sub Flow Pts=` records instead of the user-curve records, records not
+  named in the call are kept instead of being dropped, and records follow
+  HEC-RAS's order. Before, a call such as `set_htab(..., max_flow=60000)` wrote
+  `BC Use User HTab Curves= -1` and removed `HWMax`/`TWMax`; HEC-RAS 7.0.2
+  rejected the plan ("user defined internal boundary curves are selected but
+  there are less than 2 points in the freeflow curve"). `use_user_curves=-1`
+  without a user curve of at least two points now raises `ValueError`. Blocks
+  written by earlier releases (with the non-native
+  `BC User HTab Pts/SubCrv(D)=`) are migrated on the next write.
+  `get_htab()`/`get_htab_dict()` report the native counts and, separately,
+  `user_free_flow_points` and `user_submerged_curves`.
+  `set_all_structures_htab()` and the structure HTab optimizer follow the same
+  rules.
+- **Culvert `Chart #` and `Scale#` are reported as `ChartID` and `ScaleID`.**
+  `GeomCulvert.get_culverts()`/`get_all()` labelled record fields 7 and 8
+  `InletType` and `OutletType`. Those names remain as deprecated duplicate
+  columns; authoring with only the old names works with a `DeprecationWarning`,
+  and different values under both names raise `ValueError`.
+- **`geometry_only=True` preprocesses only the requested plan on HEC-RAS
+  7.0.2.** `GeomPreprocessor.run_geometry_preprocessor()` now exposes only the
+  selected plan to the 7.0.2 launch, as `RasCmdr.compute_plan()` already did.
+  Before, a geometry-only request for JunctionHydraulics plan 04 also
+  preprocessed and ran plans 01, 02 and 03.
+- **Dialog watchdogs act only on processes the call started.**
+  `DialogWatchdog(owned_only=True)` watches the registered processes and their
+  RAS descendants only. `RasCmdr.compute_plan()` and the geometry preprocessor
+  use it, so they can no longer dismiss dialogs of HEC-RAS runs other sessions
+  started. The default for other callers is unchanged.
+- **`GeomBridge.get_deck()` reads decks with a blank low chord.** A
+  culvert-only deck (Culvert Hydraulics, RS 5.4) stores its low chord as a line
+  of spaces; the reader used to fail with "Expected 6 fixed-width values,
+  found 0". Blank fields now read as NaN and are written back as blanks.
+- **The geometry-preprocessing completion check matches native structure
+  products.** It now counts lateral structures (type 6 sections), which it
+  missed (Dam Breaching g03: 10 expected, 19 native), and requires
+  `Structures/Property Tables` only when the geometry has bridges or culverts;
+  HEC-RAS 7.0.2 builds none for inline, lateral or connection structures.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

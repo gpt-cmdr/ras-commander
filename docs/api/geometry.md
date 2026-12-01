@@ -444,7 +444,7 @@ Unsupported combinations, such as disabling the selected low-flow method or sele
 - `GeomCulvert.get_adjacent_cross_sections(geom, river, reach, station)` - Find the nearest upstream and downstream cross sections around a structure
 - `GeomCulvert.set_adjacent_ineffective_flow(geom, river, reach, station, upstream_ineffective=None, downstream_ineffective=None, ...)` - Coordinate ineffective-flow writes on adjacent cross sections
 
-`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. The API preserves legacy field names `InletType` and `OutletType` for HEC-RAS `Chart #` and `Scale#`; `ChartID` and `ScaleID` aliases are also accepted. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
+`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. HEC-RAS `Chart #` and `Scale#` are the `ChartID` and `ScaleID` fields (RASMapper's names). `InletType` and `OutletType` are deprecated aliases: `get_culverts()` still returns them as duplicate columns, and authoring with only those names raises a `DeprecationWarning`. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
 
 ```python
 from ras_commander.geom.GeomCulvert import GeomCulvert
@@ -462,8 +462,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.013,
             "EntranceLoss": 0.5,
             "ExitLoss": 1.0,
-            "InletType": 1,
-            "OutletType": 1,
+            "ChartID": 1,
+            "ScaleID": 1,
             "UpstreamInvert": 25.1,
             "UpstreamStation": 996,
             "DownstreamInvert": 25.0,
@@ -494,8 +494,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.015,
             "EntranceLoss": 0.3,
             "ExitLoss": 1.0,
-            "InletType": 8,
-            "OutletType": 1,
+            "ChartID": 8,
+            "ScaleID": 1,
             "UpstreamInvert": 27.5,
             "DownstreamInvert": 27.0,
             "NumBarrels": 2,
