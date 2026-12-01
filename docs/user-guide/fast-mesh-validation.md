@@ -38,7 +38,7 @@ report = RasEngineQualification.validate_mesh(
     repair=False,
     workspace=r"D:\rasq",         # staged copies and reports go here
 )
-print(report.status)              # equivalent | not_equivalent | fast_mesh_failed | native_reference_failed
+print(report.status)              # equivalent, not_equivalent, fast_mesh_failed, comparison_failed, ...
 print(report.summary())
 print(report.tables)              # one row per area and mesh table
 ```
@@ -60,7 +60,9 @@ staged copies are deleted afterward unless `keep_projects=True`.
 | `equivalent` | Every table is identical, every check passed, and the source is unchanged | [Approve](#2-approve) |
 | `not_equivalent` | At least one table or manifest check differs | [Report the gap](#3-report-a-gap) |
 | `fast_mesh_failed` | fast-mesh refused the input or failed; `report.checks["fast_mesh_run"]["code"]` holds its error code | Report the gap |
+| `comparison_failed` | An output could not be compared, for example an unreadable geometry HDF; the staged copies are still cleaned up and the source is still checked | Report the gap |
 | `native_reference_failed` | HEC-RAS preprocessing failed, so fast-mesh was not judged | Fix the model in HEC-RAS first; this is not a fast-mesh gap |
+| `reference_not_qualifying` | The reference was built with a HEC-RAS version other than 7.0.1, which `hec701-exact` requires | Re-run with HEC-RAS 7.0.1 |
 
 ## 2. Approve
 
@@ -87,8 +89,11 @@ GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed", engine="auto",
                           project=r"D:\models\Muncie")
 ```
 
-An approval applies only to the geometry, profile, `repair` and `seeds` it was made
-for. Several changes make it invalid, and `auto` then runs HEC-RAS again:
+An approval applies only to the project file (`.prj`), geometry, profile, `repair` and
+`seeds` it was made for. In a folder that holds several projects, pass the `.prj` (or a
+`RasPrj`); `auto` never uses an approval made for another project in the same folder.
+`areas=` is accepted only by an explicit `engine="fast-mesh"` run, because approvals
+cover the whole geometry. Several changes make it invalid, and `auto` then runs HEC-RAS again:
 - editing the geometry text;
 - rewriting the geometry HDF, including running HEC-RAS preprocessing in the source
   project;

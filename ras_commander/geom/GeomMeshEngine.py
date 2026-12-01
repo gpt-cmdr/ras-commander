@@ -124,6 +124,19 @@ def resolve_project_files(project=None, geometry: Union[str, int, Path] = None,
         else:
             raise FileNotFoundError(f"project folder or .prj not found: {path}")
     folder = folder.resolve()
+    geometry_path = Path(str(geometry))
+    explicit_geometry = geometry_path.resolve() if (geometry_path.suffix and geometry_path.is_file()) else None
+    if explicit_geometry is not None:
+        # HEC-RAS names a project's files <project stem>.gNN, so an explicit
+        # geometry path identifies its owning .prj; resolve both together.
+        owner = explicit_geometry.with_suffix(".prj")
+        if prj_file is None:
+            if not owner.is_file():
+                raise ValueError(f"no owning project file {owner.name} for {explicit_geometry.name}")
+            prj_file = owner
+        elif Path(prj_file).stem.lower() != explicit_geometry.stem.lower():
+            raise ValueError(f"geometry {explicit_geometry.name} belongs to {owner.name}, "
+                             f"not the selected {Path(prj_file).name}")
     if prj_file is None:
         candidates = sorted(p for p in folder.glob("*.prj") if p.is_file())
         suffix = _geometry_suffix(geometry)
@@ -133,9 +146,8 @@ def resolve_project_files(project=None, geometry: Union[str, int, Path] = None,
                 f"cannot pick one project file for {suffix} in {folder}: "
                 f"{[p.name for p in owners or candidates]}; pass the .prj path")
         prj_file = owners[0]
-    geometry_path = Path(str(geometry))
-    if geometry_path.suffix and geometry_path.is_file():
-        geometry_file = geometry_path.resolve()
+    if explicit_geometry is not None:
+        geometry_file = explicit_geometry
     else:
         geometry_file = folder / f"{prj_file.stem}.{_geometry_suffix(geometry)}"
     if not geometry_file.is_file():
@@ -333,13 +345,19 @@ class GeomMeshEngine:
             repair: fast-mesh ``--repair``; for native with generated seeds, the
                 ``GeomMesh.generate_all`` repair loop (``max_iterations=8``), else one attempt.
             seeds: ``"stored"`` (the seeds in the geometry text) or ``"generated"``
-                (RAS Mapper 7.0.1 seed rules; native uses ``GeomMesh.generate_all``).
+                (RAS Mapper 7.0.1 seed rules). Native generated seeds run
+                ``GeomMesh.generate_all(recompile_via_rasexe=True)`` on the copy, which
+                first refreshes a missing or stale compiled geometry HDF through HEC-RAS,
+                and loads RasMapperLib from the same HEC-RAS install as preprocessing
+                (a different RasMapperLib already loaded in the process is refused).
             plan: Native only: plan used for geometry preprocessing. Default: the
                 first plan in ``plan_df`` that uses the geometry.
             hecras_version: Native only: HEC-RAS version or ``Ras.exe`` path.
                 Default: the initialized project's executable, else ``"7.0.1"``.
             engine_path: Explicit fast-mesh executable.
-            areas: fast-mesh only: 2D area names to mesh (default all).
+            areas: 2D area names to mesh, only with ``engine="fast-mesh"`` (an
+                explicit, unqualified run). Native and ``auto`` builds mesh every area,
+                and approvals cover the whole geometry, so ``areas`` raises there.
             timeout: Seconds allowed for the engine run.
             project: ``RasPrj``, project folder or ``.prj`` (default: ``ras_object``).
             ras_object: Optional ``RasPrj`` for the source project.
@@ -356,6 +374,12 @@ class GeomMeshEngine:
             raise ValueError(f"engine must be one of {ENGINES}, got {engine!r}")
         if seeds not in _engine.SEED_SOURCES:
             raise ValueError(f"seeds must be one of {_engine.SEED_SOURCES}, got {seeds!r}")
+        if areas is not None and engine != "fast-mesh":
+            # Native preprocessing meshes every area, and approvals cover the whole
+            # geometry; a subset is neither comparable nor qualified, so it is only
+            # available as an explicit, unqualified fast-mesh run.
+            raise ValueError("areas is supported only with engine='fast-mesh'; native and auto "
+                             "builds mesh every 2D area of the geometry")
         files = resolve_project_files(project, geometry, ras_object)
         decision = GeomMeshEngine.resolve_mesh_engine(
             files["geometry_file"], engine=engine, profile=profile, repair=repair, seeds=seeds,
@@ -367,13 +391,31 @@ class GeomMeshEngine:
             return _build_fast_mesh(files, dest, profile=profile, repair=repair, seeds=seeds,
                                     engine_path=engine_path, areas=areas, timeout=timeout,
                                     requested=engine, reason=decision["reason"])
-        if project is None and ras_object is not None and hecras_version is None:
-            hecras_version = str(ras_object.ras_exe_path)
-        elif hasattr(project, "ras_exe_path") and hecras_version is None:
-            hecras_version = str(project.ras_exe_path)
+        if hecras_version is None:
+            hecras_version = _inherited_ras_exe(project, ras_object)
         return _build_native(files, dest, seeds=seeds, repair=repair, plan=plan,
                              hecras_version=hecras_version or DEFAULT_REFERENCE_VERSION,
                              timeout=timeout, requested=engine, reason=decision["reason"])
+
+
+def _inherited_ras_exe(project, ras_object) -> Optional[str]:
+    """The HEC-RAS executable of the same project object that resolved the files.
+
+    ``resolve_project_files`` uses ``project`` when it is a ``RasPrj``, and
+    ``ras_object`` (or the global ``ras``) when ``project`` is ``None``. A path
+    ``project`` names no executable, so the native default applies.
+    """
+    source = None
+    if hasattr(project, "ras_exe_path"):
+        source = project
+    elif project is None:
+        if ras_object is None:
+            from ..RasPrj import ras as ras_object  # the same global used to resolve files
+        source = ras_object
+    exe = getattr(source, "ras_exe_path", None) if source is not None else None
+    if exe is None or str(exe) in ("", "Ras.exe") or not Path(str(exe)).is_file():
+        return None
+    return str(exe)
 
 
 def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair: bool,
@@ -391,11 +433,12 @@ def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair
                                 repair=repair, source_hdf=source_hdf, areas=areas)
     _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh")
     manifest = _engine.read_manifest(dest, files["geometry_file"].name)
-    hashes = _engine.verify_outputs(manifest, dest)
+    hashes = _engine.verify_outputs(manifest, dest, expected={
+        "geometry_hdf": files["geometry_hdf"].name, "geometry_text": files["geometry_file"].name})
     if not hashes or not all(hashes.values()):
         raise FastMeshEngineError("verify", f"written outputs do not match the manifest: {hashes}",
                                   path=str(dest))
-    if not manifest.get("validation_passed", False):
+    if manifest.get("validation_passed") is not True:
         raise FastMeshEngineError("validation", "fast-mesh reported mesh validation errors",
                                   path=str(dest))
     logger.info("fast-mesh wrote %s (%s)", files["geometry_file"].name, manifest.get("label"))
@@ -407,6 +450,36 @@ def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair
         repair=bool(repair), manifest=manifest,
         engine_details={k: info[k] for k in ("engine", "version", "git_commit", "executable_sha256")},
     )
+
+
+def _loaded_rasmapper_dir() -> Optional[Path]:
+    """Folder of the RasMapperLib assembly already loaded in this process, if any."""
+    import sys
+
+    if "clr" not in sys.modules:
+        return None
+    try:
+        import System  # type: ignore
+
+        for assembly in System.AppDomain.CurrentDomain.GetAssemblies():
+            if assembly.GetName().Name == "RasMapperLib" and assembly.Location:
+                return Path(str(assembly.Location)).parent
+    except Exception:  # pragma: no cover - diagnostic only
+        return None
+    return None
+
+
+def _require_rasmapper_runtime(hecras_dir: Path) -> None:
+    """Refuse seed generation when another HEC-RAS RasMapperLib is already loaded.
+
+    .NET cannot unload an assembly, and ``GeomMesh`` reuses a loaded runtime, so
+    seeds would come from one HEC-RAS version while preprocessing uses another.
+    """
+    loaded = _loaded_rasmapper_dir()
+    if loaded is not None and loaded.resolve() != Path(hecras_dir).resolve():
+        raise RuntimeError(
+            f"RasMapperLib from {loaded} is already loaded in this process, but the native "
+            f"reference uses {hecras_dir}. Run seeds='generated' in a fresh process.")
 
 
 def _select_plan(ras_obj, geometry_number: str, plan) -> str:
@@ -429,22 +502,34 @@ def _select_plan(ras_obj, geometry_number: str, plan) -> str:
 
 def _build_native(files: Dict[str, Path], dest: Path, *, seeds: str, repair: bool, plan,
                   hecras_version: str, timeout: float, requested: str, reason: str) -> MeshBuildResult:
-    from ..RasPrj import RasPrj, init_ras_project
+    from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
     from .GeomMesh import GeomMesh
     from .GeomPreprocessor import GeomPreprocessor
 
     _copy_project(files["project_folder"], dest)
     copy = RasPrj()
-    init_ras_project(dest, hecras_version, ras_object=copy, load_results_summary=False,
-                     hide_intro=True)
+    # Re-open the copy against the selected source .prj; a folder can hold several projects.
+    target = _matching_copied_prj_file(dest, files["project_file"]) or dest
+    init_ras_project(target, hecras_version, ras_object=copy,
+                     load_results_summary=False, hide_intro=True)
+    if Path(copy.prj_file).name != files["project_file"].name:
+        raise RuntimeError(f"copied project opened {Path(copy.prj_file).name}, "
+                           f"not {files['project_file'].name}")
     geometry_number = files["geometry_file"].suffix[2:]
     plan_number = _select_plan(copy, geometry_number, plan)
     if seeds == "generated":
+        # generate_all needs a content-current compiled geometry HDF. Let it refresh
+        # the copy's HDF through HEC-RAS (via ras-commander) first, so new or just
+        # edited perimeters and spacing are seeded from current geometry.
+        # Load RasMapperLib from the same HEC-RAS install that preprocesses the copy.
+        _require_rasmapper_runtime(Path(str(copy.ras_exe_path)).parent)
         results = GeomMesh.generate_all(geometry_number, max_iterations=8 if repair else 1,
-                                        ras_object=copy)
+                                        ras_object=copy, recompile_via_rasexe=True,
+                                        hecras_dir=Path(str(copy.ras_exe_path)).parent)
         failed = [r for r in results if not r.ok]
         if failed:
-            raise RuntimeError(f"native seed generation failed for {len(failed)} area(s)")
+            detail = "; ".join(f"{r.mesh_name}: {r.status}: {r.error_message}" for r in failed)
+            raise RuntimeError(f"native seed generation failed for {len(failed)} area(s): {detail}")
     result = GeomPreprocessor.run_geometry_preprocessor(
         plan_number, ras_object=copy, max_wait=int(timeout))
     if not result:

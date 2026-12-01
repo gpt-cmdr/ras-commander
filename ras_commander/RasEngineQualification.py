@@ -33,6 +33,8 @@ import re
 import shutil
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
@@ -72,6 +74,10 @@ MESH_TABLES = (
     "FacePoints Face and Orientation Info",
     "FacePoints Face and Orientation Values",
 )
+
+#: HEC-RAS version a profile's equivalence claim names. A reference built with
+#: any other version cannot qualify the profile.
+REFERENCE_VERSIONS = {"hec701-exact": "7.0.1"}
 
 #: Engine that runs for a family when no approval applies and no platform
 #: default exists.
@@ -215,8 +221,10 @@ def _normalize_config(config: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     return {str(k): config[k] for k in sorted(config)} if config else {}
 
 
-def _record_id(engine: str, scope: str, config: Mapping[str, Any]) -> str:
-    parts = [engine, scope] + [f"{k}={json.dumps(v)}" for k, v in sorted(config.items())]
+def _record_id(engine: str, scope: str, config: Mapping[str, Any],
+               project_file: Optional[str] = None) -> str:
+    parts = [engine, (project_file or "").lower(), scope]
+    parts += [f"{k}={json.dumps(v)}" for k, v in sorted(config.items())]
     return "|".join(parts)
 
 
@@ -298,9 +306,80 @@ def _read_store(project_folder: Path) -> Dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"unreadable approval store {path}: {exc}") from exc
-    if data.get("schema") != APPROVALS_SCHEMA or not isinstance(data.get("approvals"), list):
+    if (not isinstance(data, dict) or data.get("schema") != APPROVALS_SCHEMA
+            or not isinstance(data.get("approvals"), list)
+            or not all(isinstance(r, dict) for r in data["approvals"])):
         raise ValueError(f"approval store {path} is not {APPROVALS_SCHEMA}")
     return data
+
+
+@contextmanager
+def _store_lock(project_folder: Path, timeout: float = 60.0):
+    """Hold an OS advisory lock on the approval store for a read-modify-write.
+
+    ``approve`` and ``revoke`` both take this lock, so neither can write back a
+    stale snapshot over the other's change. The lock file is never unlinked:
+    another process may already hold a descriptor to it (same pattern as
+    ``_container_compute._acquire_job_lock``).
+    """
+    path = Path(project_folder) / APPROVALS_DIR / "engine_approvals.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("a+b")
+    try:
+        if path.stat().st_size == 0:
+            stream.write(b"\x00")
+            stream.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            stream.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"approval store is locked by another process: {path}")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    finally:
+        stream.close()
+
+
+def _project_identity(project) -> tuple:
+    """``(folder, prj name or None)`` for an approval lookup.
+
+    A ``RasPrj`` or ``.prj`` path names its project. A folder names one only when
+    it holds exactly one ``.prj``; otherwise the identity is ``None`` (folder-wide
+    listing, never enough for ``auto``).
+    """
+    folder = _project_folder(project)
+    if hasattr(project, "prj_file") and getattr(project, "prj_file", None):
+        return folder, Path(project.prj_file).name
+    if project is None:
+        from .RasPrj import ras as global_ras
+        return folder, Path(global_ras.prj_file).name
+    path = Path(project)
+    if path.is_file() and path.suffix.lower() == ".prj":
+        return folder, path.name
+    prjs = [p for p in folder.glob("*.prj") if p.is_file()]
+    return folder, (prjs[0].name if len(prjs) == 1 else None)
+
+
+def _same_name(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a) and bool(b) and str(a).lower() == str(b).lower()
 
 
 def _write_store(project_folder: Path, data: Dict[str, Any]) -> Path:
@@ -439,7 +518,7 @@ def _manifest_checks(manifest: Optional[Dict[str, Any]], hashes: Dict[str, bool]
     return {
         "manifest_schema": {"passed": manifest.get("schema") == MANIFEST_SCHEMA,
                             "value": manifest.get("schema")},
-        "validation_passed": {"passed": bool(manifest.get("validation_passed")),
+        "validation_passed": {"passed": manifest.get("validation_passed") is True,
                               "codes": codes},
         "official_equivalent": {"passed": manifest.get("official_equivalent") is True,
                                 "label": manifest.get("label"), "reasons": reasons},
@@ -638,7 +717,10 @@ class RasEngineQualification:
 
         Returns:
             EngineQualificationReport: ``status`` is ``equivalent``,
-            ``not_equivalent``, ``fast_mesh_failed`` or ``native_reference_failed``.
+            ``not_equivalent``, ``fast_mesh_failed``, ``comparison_failed`` (an
+            output could not be compared), ``native_reference_failed``, or
+            ``reference_not_qualifying`` (the reference was not HEC-RAS 7.0.1, which
+            ``hec701-exact`` requires). Only ``equivalent`` can be approved.
         """
         from .geom import _fast_mesh_engine as engine
         from .geom.GeomMeshEngine import GeomMeshEngine, _geometry_suffix, resolve_project_files
@@ -683,57 +765,81 @@ class RasEngineQualification:
         fast_dir = work / "fast-mesh" / source.name
         native = fast = None
         try:
-            native = GeomMeshEngine.build_mesh(
-                files["geometry_file"], native_dir, engine="native", seeds=seeds, repair=repair,
-                plan=plan, hecras_version=hecras_version, timeout=timeout,
-                project=files["project_file"])
-            report.reference["plan"] = native.engine_details.get("plan")
-            report.reference["hecras_version_resolved"] = native.engine_version
-        except Exception as exc:  # native failure is not an engine gap
-            report.status = "native_reference_failed"
-            report.checks["native_reference"] = {"passed": False, "error": type(exc).__name__,
-                                                 "detail": str(exc)[:2000]}
-            logger.error("Native reference failed; fast-mesh not judged: %s", exc)
-        if native is not None:
-            report.checks["native_reference"] = {"passed": True}
             try:
-                fast = GeomMeshEngine.build_mesh(
-                    files["geometry_file"], fast_dir, engine="fast-mesh", profile=profile,
-                    seeds=seeds, repair=repair, engine_path=engine_path, timeout=timeout,
+                native = GeomMeshEngine.build_mesh(
+                    files["geometry_file"], native_dir, engine="native", seeds=seeds, repair=repair,
+                    plan=plan, hecras_version=hecras_version, timeout=timeout,
                     project=files["project_file"])
-                report.checks["fast_mesh_run"] = {"passed": True}
-            except engine.FastMeshEngineError as exc:
-                report.status = "fast_mesh_failed"
-                report.checks["fast_mesh_run"] = {"passed": False, "code": exc.code,
-                                                  "area": exc.area, "detail": exc.message[:2000]}
-            if fast is not None:
-                report.tables = RasEngineQualification.compare_mesh_tables(
-                    native.geometry_hdf, fast.geometry_hdf)
-                hashes = engine.verify_outputs(fast.manifest, fast.project_folder)
-                report.checks.update(_manifest_checks(fast.manifest, hashes, profile))
-                import h5py
-                with h5py.File(native.geometry_hdf, "r") as ref:
-                    report.areas = [{"name": a, "real_cells": _cell_count(ref, a)}
-                                    for a in _area_names(ref)]
-                tables_ok = not report.tables.empty and bool(
-                    (report.tables["status"] == "identical").all())
-                report.checks["mesh_tables"] = {
-                    "passed": tables_ok, "identical": int((report.tables["status"] == "identical").sum()),
-                    "compared": int(len(report.tables))}
-            else:
+                report.reference["plan"] = native.engine_details.get("plan")
+                report.reference["hecras_version_resolved"] = native.engine_version
+            except Exception as exc:  # native failure is not an engine gap
+                report.status = "native_reference_failed"
+                report.checks["native_reference"] = {"passed": False, "error": type(exc).__name__,
+                                                     "detail": str(exc)[:2000]}
+                logger.error("Native reference failed; fast-mesh not judged: %s", exc)
+            if native is not None:
+                report.checks["native_reference"] = {"passed": True}
+                # hec701-exact claims HEC-RAS 7.0.1 equivalence, so only a 7.0.1
+                # reference can qualify it (the resolved install's version folder).
+                resolved = str(native.engine_version)
+                report.checks["reference_version"] = {
+                    "passed": resolved == REFERENCE_VERSIONS[profile],
+                    "required": REFERENCE_VERSIONS[profile], "value": _version_label(resolved)}
+                if not report.checks["reference_version"]["passed"]:
+                    report.status = "reference_not_qualifying"
+                try:
+                    fast = GeomMeshEngine.build_mesh(
+                        files["geometry_file"], fast_dir, engine="fast-mesh", profile=profile,
+                        seeds=seeds, repair=repair, engine_path=engine_path, timeout=timeout,
+                        project=files["project_file"])
+                    report.checks["fast_mesh_run"] = {"passed": True}
+                except engine.FastMeshEngineError as exc:
+                    if report.status == "running":
+                        report.status = "fast_mesh_failed"
+                    report.checks["fast_mesh_run"] = {"passed": False, "code": exc.code,
+                                                      "area": exc.area, "detail": exc.message[:2000]}
+                if fast is not None:
+                    try:
+                        report.tables = RasEngineQualification.compare_mesh_tables(
+                            native.geometry_hdf, fast.geometry_hdf)
+                        hashes = engine.verify_outputs(fast.manifest, fast.project_folder, expected={
+                            "geometry_hdf": fast.geometry_hdf.name,
+                            "geometry_text": fast.geometry_file.name})
+                        report.checks.update(_manifest_checks(fast.manifest, hashes, profile))
+                        import h5py
+                        with h5py.File(native.geometry_hdf, "r") as ref:
+                            report.areas = [{"name": a, "real_cells": _cell_count(ref, a)}
+                                            for a in _area_names(ref)]
+                        tables_ok = not report.tables.empty and bool(
+                            (report.tables["status"] == "identical").all())
+                        report.checks["mesh_tables"] = {
+                            "passed": tables_ok,
+                            "identical": int((report.tables["status"] == "identical").sum()),
+                            "compared": int(len(report.tables))}
+                    except Exception as exc:  # unreadable/unsupported HDF: not equivalent
+                        if report.status == "running":
+                            report.status = "comparison_failed"
+                        report.checks["mesh_comparison"] = {
+                            "passed": False, "error": type(exc).__name__, "detail": str(exc)[:2000]}
+                        logger.error("Mesh comparison failed; reported as not equivalent: %s", exc)
+            if report.tables.empty and "table" not in report.tables:
                 report.tables = pd.DataFrame(columns=["area", "table", "status"])
-
-        after = RasQualification.project_tree_fingerprint(source)
-        report.source_unchanged = before == after
-        report.checks["source_unchanged"] = {"passed": report.source_unchanged}
+        finally:
+            # Always check the source and clean up, whatever failed above.
+            after = RasQualification.project_tree_fingerprint(source)
+            report.source_unchanged = before == after
+            report.checks["source_unchanged"] = {"passed": report.source_unchanged}
+            if not keep_projects:
+                for folder in (work / "native", work / "fast-mesh"):
+                    shutil.rmtree(folder, ignore_errors=True)
         if report.status == "running":
             report.equivalent = all(v.get("passed") for v in report.checks.values()
                                     if isinstance(v, dict) and "passed" in v)
             report.status = "equivalent" if report.equivalent else "not_equivalent"
-        if not keep_projects:
-            for folder in (work / "native", work / "fast-mesh"):
-                shutil.rmtree(folder, ignore_errors=True)
-        if not report.equivalent and write_gap_report and report.status != "native_reference_failed":
+        else:
+            report.equivalent = False
+        if (not report.equivalent and write_gap_report
+                and report.status not in ("native_reference_failed", "reference_not_qualifying")):
             report.gap_report = RasEngineQualification.write_gap_report(report, work / "gap-report")
         report_path = work / "qualification_report.json"
         report.report_path = str(report_path)
@@ -792,9 +898,11 @@ class RasEngineQualification:
             if identity.get(key) != report.engine_identity.get(key):
                 raise ValueError(f"cannot approve: engine {key} changed since validation "
                                  f"({report.engine_identity.get(key)} -> {identity.get(key)})")
+        if not report.project_file:
+            raise ValueError("cannot approve: the report does not name its project file")
         config = _normalize_config(report.config)
         record = {
-            "id": _record_id(report.engine, report.scope, config),
+            "id": _record_id(report.engine, report.scope, config, report.project_file),
             "engine": report.engine,
             "family": report.family,
             "scope": report.scope,
@@ -812,9 +920,10 @@ class RasEngineQualification:
             "validated_utc": report.created_utc,
             "note": note,
         }
-        data = _read_store(folder)
-        data["approvals"] = [r for r in data["approvals"] if r.get("id") != record["id"]] + [record]
-        path = _write_store(folder, data)
+        with _store_lock(folder):
+            data = _read_store(folder)
+            data["approvals"] = [r for r in data["approvals"] if r.get("id") != record["id"]] + [record]
+            path = _write_store(folder, data)
         logger.info("Saved %s approval for %s (%s) in %s", report.engine, report.scope,
                     record["id"], path.name)
         return EngineApprovalStatus(engine=report.engine, scope=report.scope, config=config,
@@ -828,6 +937,10 @@ class RasEngineQualification:
                engine_path: Optional[Union[str, Path]] = None) -> List[EngineApprovalStatus]:
         """Check saved approvals against the current inputs and installed engine.
 
+        Approvals belong to one project file. A ``RasPrj``, a ``.prj`` path or a
+        folder with a single ``.prj`` returns only that project's records; a
+        folder holding several projects returns every project's records.
+
         Args:
             project: ``RasPrj``, project folder or ``.prj`` (default: global ``ras``).
             engine: Engine name.
@@ -840,11 +953,12 @@ class RasEngineQualification:
             list[EngineApprovalStatus]: One entry per matching record, with
             ``valid`` and every reason it is not.
         """
-        folder = _project_folder(project)
+        folder, prj_name = _project_identity(project)
         spec = _REGISTRY.get(engine)
         wanted_scope = _scope_of(engine, scope) if scope is not None else None
         wanted_config = _normalize_config(config) if config is not None else None
         records = [r for r in _read_store(folder)["approvals"] if r.get("engine") == engine
+                   and (prj_name is None or _same_name(r.get("project_file"), prj_name))
                    and (wanted_scope is None or r.get("scope") == wanted_scope)
                    and (wanted_config is None or r.get("config") == wanted_config)]
         identity: Optional[Dict[str, Any]] = None
@@ -935,20 +1049,23 @@ class RasEngineQualification:
         Returns:
             int: Number of records removed.
         """
-        folder = _project_folder(project)
+        folder, prj_name = _project_identity(project)
         if not _store_path(folder).is_file():
             return 0
         wanted_scope = _scope_of(engine, scope) if scope is not None else None
         wanted_config = _normalize_config(config) if config is not None else None
-        data = _read_store(folder)
-        keep = [r for r in data["approvals"] if not (
-            r.get("engine") == engine
-            and (wanted_scope is None or r.get("scope") == wanted_scope)
-            and (wanted_config is None or r.get("config") == wanted_config))]
-        removed = len(data["approvals"]) - len(keep)
+        with _store_lock(folder):
+            data = _read_store(folder)
+            keep = [r for r in data["approvals"] if not (
+                r.get("engine") == engine
+                and (prj_name is None or _same_name(r.get("project_file"), prj_name))
+                and (wanted_scope is None or r.get("scope") == wanted_scope)
+                and (wanted_config is None or r.get("config") == wanted_config))]
+            removed = len(data["approvals"]) - len(keep)
+            if removed:
+                data["approvals"] = keep
+                _write_store(folder, data)
         if removed:
-            data["approvals"] = keep
-            _write_store(folder, data)
             logger.info("Revoked %d %s approval(s)", removed, engine)
         return removed
 
@@ -974,12 +1091,23 @@ class RasEngineQualification:
         for spec in specs:
             if spec.platform_default:
                 return {"engine": spec.name, "reason": "platform default"}
+        native = NATIVE_ENGINES[family]
+        if any(s.validator is not None and s.fingerprint is not None for s in specs):
+            _, prj_name = _project_identity(project)
+            if prj_name is None:
+                return {"engine": native, "reason": "no single project file identified; approvals "
+                                                    "apply only to the .prj they were made for"}
         reasons = []
         for spec in specs:
             if spec.validator is None or spec.fingerprint is None:
                 continue
-            statuses = RasEngineQualification.status(project, engine=spec.name, scope=scope,
-                                                     config=config, engine_path=engine_path)
+            try:
+                statuses = RasEngineQualification.status(project, engine=spec.name, scope=scope,
+                                                         config=config, engine_path=engine_path)
+            except ValueError as exc:  # unreadable or malformed store: fail safe to native
+                logger.warning("Approval store unusable; using the native engine: %s", exc)
+                reasons.append(f"approval store unusable: {exc}")
+                continue
             for st in statuses:
                 if st.valid:
                     return {"engine": spec.name,

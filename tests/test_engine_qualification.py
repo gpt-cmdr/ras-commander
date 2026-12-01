@@ -360,3 +360,169 @@ def test_reference_version_label_drops_paths():
 
     assert _version_label("7.0.1") == "7.0.1"
     assert _version_label(r"C:\Users\someone\HEC\HEC-RAS\7.0.1\Ras.exe") == "7.0.1"
+
+
+# -- regressions from PR #919 review (Greptile and CodeRabbit) ----------------
+
+def _add_second_project(muncie: Path, stem: str = "Other") -> Path:
+    """Give the Muncie folder a second project whose g02 is a byte copy of Muncie's."""
+    for name in ("Muncie.prj", "Muncie.g02", "Muncie.g02.hdf", "Muncie.p03"):
+        shutil.copy2(muncie / name, muncie / name.replace("Muncie", stem))
+    return muncie / f"{stem}.prj"
+
+
+def test_approval_applies_only_to_its_own_prj(muncie, test_engine):
+    other = _add_second_project(muncie)
+    hdf = muncie / "Muncie.g02.hdf"
+    _report(muncie, TEST_ENGINE, True,
+            RasEngineQualification.compare_mesh_tables(hdf, hdf), test_engine).approve()
+    config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
+
+    assert RasEngineQualification.status(muncie / "Muncie.prj", engine=TEST_ENGINE)[0].valid
+    # Other.g02 is identical to Muncie.g02, but the approval was made for Muncie.prj.
+    assert RasEngineQualification.status(other, engine=TEST_ENGINE) == []
+    assert RasEngineQualification.resolve_engine(
+        other, "mesh", scope="g02", config=config)["engine"] == "native"
+    # A folder with two projects names no single project, so auto cannot use an approval.
+    folder = RasEngineQualification.resolve_engine(muncie, "mesh", scope="g02", config=config)
+    assert folder["engine"] == "native" and "no single project" in folder["reason"]
+    assert RasEngineQualification.resolve_engine(
+        muncie / "Muncie.prj", "mesh", scope="g02", config=config)["engine"] == TEST_ENGINE
+    # Revoking for Other.prj leaves Muncie's approval in place.
+    assert RasEngineQualification.revoke(other, engine=TEST_ENGINE) == 0
+    assert RasEngineQualification.status(muncie / "Muncie.prj", engine=TEST_ENGINE)[0].valid
+    record = RasEngineQualification.status(muncie / "Muncie.prj", engine=TEST_ENGINE)[0].record
+    assert "muncie.prj" in record["id"]
+
+
+def test_geometry_path_and_owner_resolve_together(muncie):
+    from ras_commander.geom.GeomMeshEngine import resolve_project_files
+
+    other = _add_second_project(muncie)
+    files = resolve_project_files(muncie, muncie / "Other.g02")
+    assert files["project_file"].name == "Other.prj" and files["geometry_file"].name == "Other.g02"
+    with pytest.raises(ValueError, match="belongs to Other.prj"):
+        resolve_project_files(muncie / "Muncie.prj", muncie / "Other.g02")
+    with pytest.raises(ValueError, match="cannot pick one project file"):
+        resolve_project_files(muncie, "02")
+    assert resolve_project_files(other, "02")["geometry_file"].name == "Other.g02"
+
+
+def test_concurrent_approve_and_revoke_keep_every_change(muncie, test_engine):
+    import threading
+
+    hdf = muncie / "Muncie.g02.hdf"
+    tables = RasEngineQualification.compare_mesh_tables(hdf, hdf)
+    keep = []
+    for i in range(6):
+        report = _report(muncie, TEST_ENGINE, True, tables, test_engine)
+        report.config = dict(report.config, run=i)
+        keep.append(report)
+    doomed = _report(muncie, TEST_ENGINE, True, tables, test_engine)
+    doomed.config = dict(doomed.config, run="doomed")
+    doomed.approve()
+
+    errors = []
+    barrier = threading.Barrier(len(keep) + 1)
+
+    def approve(report):
+        try:
+            barrier.wait()
+            report.approve()
+        except Exception as exc:  # surfaced below
+            errors.append(exc)
+
+    def revoke():
+        try:
+            barrier.wait()
+            RasEngineQualification.revoke(muncie / "Muncie.prj", engine=TEST_ENGINE,
+                                          scope="g02", config=doomed.config)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=approve, args=(r,)) for r in keep] + [threading.Thread(target=revoke)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    runs = sorted(str(s.config.get("run")) for s in RasEngineQualification.status(muncie, engine=TEST_ENGINE))
+    assert runs == sorted(str(i) for i in range(6))
+
+
+def test_corrupt_store_falls_back_to_native_and_is_not_overwritten(muncie, test_engine):
+    store = muncie / ".ras-commander" / "engine_approvals.json"
+    store.parent.mkdir()
+    config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
+    for content in ('{"schema": "ras-commander-engine-approvals/v1", "approv', "[]"):
+        store.write_text(content)
+        decision = RasEngineQualification.resolve_engine(muncie, "mesh", scope="g02", config=config)
+        assert decision["engine"] == "native" and "approval store unusable" in decision["reason"]
+        assert GeomMeshEngine.resolve_mesh_engine("02", project=muncie)["engine"] == "native"
+        with pytest.raises(ValueError):
+            RasEngineQualification.status(muncie, engine=TEST_ENGINE)
+        hdf = muncie / "Muncie.g02.hdf"
+        with pytest.raises(ValueError):
+            _report(muncie, TEST_ENGINE, True,
+                    RasEngineQualification.compare_mesh_tables(hdf, hdf), test_engine).approve()
+        assert store.read_text() == content
+
+
+def test_manifest_booleans_must_be_json_booleans(tmp_path):
+    from ras_commander.geom._fast_mesh_engine import FastMeshEngineError, read_manifest
+
+    base = {"schema": _fast_mesh_engine.MANIFEST_SCHEMA, "official_equivalent": True}
+    for value in ("false", "true", 1):
+        (tmp_path / "m.g02.fast-mesh.json").write_text(json.dumps(dict(base, validation_passed=value)))
+        with pytest.raises(FastMeshEngineError, match="JSON boolean"):
+            read_manifest(tmp_path, "m.g02")
+    (tmp_path / "m.g02.fast-mesh.json").write_text(json.dumps(dict(base, validation_passed=False)))
+    assert read_manifest(tmp_path, "m.g02")["validation_passed"] is False
+
+
+def test_verify_outputs_requires_the_returned_file_names(muncie):
+    from ras_commander.geom._fast_mesh_engine import sha256_file
+
+    manifest = {"outputs": {
+        "geometry_hdf": {"path": r"out\Muncie.g02.hdf", "sha256": sha256_file(muncie / "Muncie.g02.hdf")},
+        "geometry_text": {"path": "out/Muncie.g02", "sha256": sha256_file(muncie / "Muncie.g02")}}}
+    expected = {"geometry_hdf": "Muncie.g02.hdf", "geometry_text": "Muncie.g02"}
+    assert _fast_mesh_engine.verify_outputs(manifest, muncie, expected=expected) == {
+        "geometry_hdf": True, "geometry_text": True}
+    other = {"geometry_hdf": "Other.g02.hdf", "geometry_text": "Other.g02"}
+    assert _fast_mesh_engine.verify_outputs(manifest, muncie, expected=other) == {
+        "geometry_hdf": False, "geometry_text": False}
+
+
+def test_areas_only_with_explicit_fast_mesh(muncie, tmp_path):
+    for engine in ("auto", "native"):
+        with pytest.raises(ValueError, match="areas is supported only"):
+            GeomMeshEngine.build_mesh("02", tmp_path / engine, engine=engine, areas=[AREA],
+                                      project=muncie)
+
+
+def test_native_default_inherits_the_initialized_executable(muncie, monkeypatch):
+    from ras_commander import RasPrj, init_ras_project
+    from ras_commander.RasPrj import get_ras_exe
+    import sys
+    from ras_commander.geom.GeomMeshEngine import _inherited_ras_exe
+
+    rasprj_module = sys.modules["ras_commander.RasPrj"]
+
+    exe = get_ras_exe("6.6")
+    if exe == "Ras.exe" or not Path(str(exe)).is_file():
+        pytest.skip("HEC-RAS 6.6 not installed")
+    project = RasPrj()
+    init_ras_project(muncie / "Muncie.prj", "6.6", ras_object=project, hide_intro=True)
+    assert _inherited_ras_exe(None, project) == str(project.ras_exe_path)
+    assert _inherited_ras_exe(project, None) == str(project.ras_exe_path)
+    assert _inherited_ras_exe(muncie, None) is None  # a path names no executable
+    # No project and no ras_object: the global ras that resolved the files supplies it.
+    monkeypatch.setattr(rasprj_module, "ras", project)
+    assert _inherited_ras_exe(None, None) == str(project.ras_exe_path)
+
+
+def test_hec701_profile_requires_a_701_reference():
+    from ras_commander.RasEngineQualification import REFERENCE_VERSIONS
+
+    assert REFERENCE_VERSIONS == {"hec701-exact": "7.0.1"}

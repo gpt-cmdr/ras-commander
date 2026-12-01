@@ -20,7 +20,8 @@ alone does not identify a development checkout.
   byte. It also checks the run manifest and confirms the source is unchanged.
   `approve()` saves `<project>/.ras-commander/engine_approvals.json`, which is bound to
   SHA-256 fingerprints of the geometry text, the geometry HDF and the `.prj`, and to
-  the engine version, commit and executable digest. `status()`, `list_approvals()` and `revoke()` manage approvals.
+  the engine version, commit and executable digest. Approvals belong to one `.prj`, and
+  `hec701-exact` qualifies only against a HEC-RAS 7.0.1 reference. `status()`, `list_approvals()` and `revoke()` manage approvals.
   `write_gap_report()` writes an issue-ready markdown and JSON bundle with no project
   data unless the user opts in. It never posts. Run the validation on your project
   before relying on fast-mesh, and file an issue or PR for any gap. Muncie g02 and

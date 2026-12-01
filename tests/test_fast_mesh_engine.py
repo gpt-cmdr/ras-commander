@@ -103,3 +103,42 @@ def test_validate_approve_and_auto(examples, workspace, project_name, geometry):
     geometry_file = next(project.glob(f"*.g{int(geometry):02d}"))
     geometry_file.write_bytes(geometry_file.read_bytes() + b"\r\n")
     assert GeomMeshEngine.resolve_mesh_engine(geometry, project=project)["engine"] == "native"
+
+
+@pytest.mark.real_ras
+@pytest.mark.destructive_copy
+@requires_hecras_701
+def test_non_701_reference_cannot_qualify_hec701_exact(examples, workspace):
+    if get_ras_exe("6.6") == "Ras.exe":
+        pytest.skip("HEC-RAS 6.6 not installed")
+    project = workspace / "Muncie"
+    shutil.copytree(examples["Muncie"], project)
+    report = RasEngineQualification.validate_mesh(project, "02", hecras_version="6.6",
+                                                  workspace=workspace / "ws")
+    assert report.status == "reference_not_qualifying" and not report.equivalent
+    assert report.checks["reference_version"] == {"passed": False, "required": "7.0.1", "value": "6.6"}
+    assert report.gap_report is None  # not an engine gap
+    with pytest.raises(ValueError, match="not equivalent"):
+        report.approve()
+
+
+@pytest.mark.real_ras
+@pytest.mark.destructive_copy
+@pytest.mark.failure_injection
+@requires_hecras_701
+def test_comparison_failure_still_checks_source_cleans_up_and_reports(examples, workspace, monkeypatch):
+    project = workspace / "Muncie"
+    shutil.copytree(examples["Muncie"], project)
+
+    def unreadable(reference_hdf, candidate_hdf):
+        raise OSError("unable to open file (file signature not found)")
+
+    # Injected failure: the candidate geometry HDF cannot be read.
+    monkeypatch.setattr(RasEngineQualification, "compare_mesh_tables", staticmethod(unreadable))
+    report = RasEngineQualification.validate_mesh(project, "02", workspace=workspace / "ws")
+    assert report.status == "comparison_failed" and not report.equivalent
+    assert report.checks["mesh_comparison"]["passed"] is False
+    assert report.source_unchanged is True
+    work = Path(report.workspace)
+    assert not (work / "native").exists() and not (work / "fast-mesh").exists()
+    assert Path(report.report_path).is_file() and report.gap_report is not None

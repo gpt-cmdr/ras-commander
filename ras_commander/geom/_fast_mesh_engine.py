@@ -258,14 +258,22 @@ def read_manifest(out_dir: Path, geometry_name: str) -> Dict[str, Any]:
         raise FastMeshEngineError("incompatible",
                                   f"manifest schema {manifest.get('schema')!r} is not {MANIFEST_SCHEMA}",
                                   path=str(path))
+    for key in ("validation_passed", "official_equivalent"):
+        if key in manifest and not isinstance(manifest[key], bool):
+            raise FastMeshEngineError("incompatible",
+                                      f"manifest {key} must be a JSON boolean, got {manifest[key]!r}",
+                                      path=str(path))
     return manifest
 
 
-def verify_outputs(manifest: Dict[str, Any], out_dir: Path) -> Dict[str, bool]:
+def verify_outputs(manifest: Dict[str, Any], out_dir: Path,
+                   expected: Optional[Dict[str, str]] = None) -> Dict[str, bool]:
     """Check each written output's SHA-256 against the manifest.
 
     Manifest paths may be relative to the engine's working directory, so each
-    output is located by file name inside ``out_dir``.
+    output is located by file name inside ``out_dir``. When ``expected`` maps
+    an output key to the file name the caller will return, a manifest record
+    naming any other file fails, so every returned path is a hashed path.
     """
     results: Dict[str, bool] = {}
     for key in ("geometry_hdf", "geometry_text"):
@@ -274,6 +282,9 @@ def verify_outputs(manifest: Dict[str, Any], out_dir: Path) -> Dict[str, bool]:
             results[key] = False  # a missing output record fails verification
             continue
         name = Path(str(record.get("path", "")).replace("\\", "/")).name
+        if expected is not None and key in expected and name.lower() != expected[key].lower():
+            results[key] = False
+            continue
         candidate = Path(out_dir) / name
         results[key] = candidate.is_file() and sha256_file(candidate) == record["sha256"]
     return results
