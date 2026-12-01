@@ -154,7 +154,9 @@ class GeomPreprocessor:
                 related run flag values after the run.
             flow_start_signals: Optional diagnostic message strings. Detection
                 does not shorten the normal-exit wait.
-            dialog_watchdog: Monitor and dismiss recognized native dialogs.
+            dialog_watchdog: Monitor and dismiss recognized native dialogs of
+                this run's own ``Ras.exe`` and its child processes (never
+                other HEC-RAS processes on the host).
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -361,7 +363,9 @@ class GeomPreprocessor:
                 _watchdog = None
                 if dialog_watchdog:
                     from ..RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Only this run's Ras.exe and its children: never dialogs of
+                    # HEC-RAS runs this call did not start.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
 
                 if GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj) != geometry_number:
@@ -2161,7 +2165,9 @@ class GeomPreprocessor:
             max_ids: Differing IDs listed per dataset.
             keep_work: Keep the project copies (the geometry HDFs and reports
                 are always kept).
-            timeout: Engine time limit in seconds per run.
+            timeout: Engine time limit in seconds per run; also the time budget
+                (``max_wait``) of each native geometry-only compute (conversion
+                and 1D tables).
             require_supported_version: ``True`` refuses a staged geometry HDF
                 whose ``File Version`` is still not HEC-RAS 7.0.1 or 7.0.2
                 after native conversion. ``False`` (default) proceeds with a

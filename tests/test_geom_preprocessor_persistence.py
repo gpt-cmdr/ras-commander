@@ -680,6 +680,9 @@ def test_watchdog_registration_error_keeps_launcher_identity(tmp_path, monkeypat
     actions = []
 
     class BrokenWatchdog:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
         def start(self):
             actions.append("start")
 

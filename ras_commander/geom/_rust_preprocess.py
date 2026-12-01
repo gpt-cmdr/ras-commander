@@ -2849,6 +2849,9 @@ def validate_rust_equivalence(
     from .GeomPreprocessor import GeomPreprocessor
 
     _warn_experimental("validate_rust_equivalence()")
+    # Native geometry computes share the engine's time budget (a large 1D model's
+    # HTAB generation outlasts run_geometry_preprocessor's 600 s default).
+    native_wait = int(timeout) if timeout else int(DEFAULT_ENGINE_TIMEOUT)
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     if native_repeats < 1:
         raise ValueError("native_repeats must be >= 1")
@@ -2899,7 +2902,7 @@ def validate_rust_equivalence(
     # 1. Stage: one copy of the project; the original is never written.
     staged = work / "staged"
     shutil.copytree(src_folder, staged, ignore=_COPY_IGNORE)
-    sras = init_ras_project(_matching_copied_prj_file(staged, src_prj) if src_prj else staged, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
+    sras = init_ras_project(_matching_copied_prj_file(staged, src_prj) or staged, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     geom_num, geom_text = _resolve_geom(sras, geom)
     if not geom_text.is_file():
         raise FileNotFoundError(f"geometry not found in the project: {geom_text.name}")
@@ -2915,7 +2918,7 @@ def validate_rust_equivalence(
                 f"(File Version {fv!r}, complete={complete}) and no plan uses this geometry; pass plan_number"
             )
         logger.info("Converting %s with native HEC-RAS %s (plan %s) on the staged copy", geom_text.name, hecras_version, plan)
-        res = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=sras)
+        res = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=sras, max_wait=native_wait)
         if not res.success:
             raise RustPreprocessError(f"native conversion of {geom_text.name} failed: {res.error or res.first_error_line}")
         fv, complete, _ = geometry_preconditions(g_hdf)
@@ -2952,8 +2955,10 @@ def validate_rust_equivalence(
         notes.append("The main comparison uses local native behavior. A separate engine run "
                      "shows the effect of the network-share D-5 approximation.")
     poisoned = _poison_products(rust_hdf) if isolate_inputs else []
-    # The stored 1D products too: the engine reads only the authored 1D inputs.
-    poisoned_1d = _poison_paths(rust_hdf, _one_d_product_paths(rust_hdf)) if isolate_inputs else []
+    # The stored 1D products too, when there are cross sections (2D geometry can carry
+    # empty 1D placeholder tables): the engine reads only the authored 1D inputs.
+    poisoned_1d = (_poison_paths(rust_hdf, _one_d_product_paths(rust_hdf))
+                   if isolate_inputs and _has_cross_sections(rust_hdf) else [])
     bundle = work / "rust_bundle"
     try:
         rust_report, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
@@ -2992,7 +2997,7 @@ def validate_rust_equivalence(
     # 3. Native side: RAS Commander only, on its own copy, repeated on request.
     native_proj = work / "native"
     shutil.copytree(staged, native_proj)
-    nras = init_ras_project(_matching_copied_prj_file(native_proj, sras.prj_file), hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
+    nras = init_ras_project(_matching_copied_prj_file(native_proj, sras.prj_file) or native_proj, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     native_live = native_proj / g_hdf.name
     native_hdfs: List[Path] = []
     staged_nan = _nan_masks(staged_hdf) if isolate_inputs else {}
@@ -3010,7 +3015,8 @@ def validate_rust_equivalence(
             if plan is None:
                 raise RustPreprocessError(f"{geom_text.name}: native 1D validation requires a plan "
                                           "that uses this geometry; pass plan_number")
-            native_result = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=nras, force=True)
+            native_result = GeomPreprocessor.run_geometry_preprocessor(
+                plan, ras_object=nras, force=True, max_wait=native_wait)
             if not native_result.success:
                 raise RustPreprocessError(f"native 1D run {k} failed: "
                                           f"{native_result.error or native_result.first_error_line}")

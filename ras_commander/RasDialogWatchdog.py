@@ -761,12 +761,16 @@ class DialogWatchdog:
     Parameters
     ----------
     pids : set[int], optional
-        Explicit PIDs to monitor. If empty, auto-discovers all running
-        RAS-related processes via psutil.
+        Explicit PIDs to monitor. Unless ``owned_only`` is set, every running
+        RAS-related process found via psutil is monitored as well.
     poll_interval : float
         Seconds between window scans (default 1.5).
     process_names : set[str], optional
         Lowercase executable names to treat as RAS processes.
+    owned_only : bool
+        Monitor only the registered PIDs and their RAS-related descendants,
+        never other RAS processes on the host (for example runs started by
+        another session or agent). Default ``False`` (host-wide discovery).
     """
 
     def __init__(
@@ -774,7 +778,9 @@ class DialogWatchdog:
         pids: Optional[Set[int]] = None,
         poll_interval: float = 1.5,
         process_names: Optional[Set[str]] = None,
+        owned_only: bool = False,
     ):
+        self._owned_only = bool(owned_only)
         self._pids: Set[int] = set(pids) if pids else set()
         self._poll_interval = poll_interval
         self._process_names = process_names or _RAS_PROCESS_NAMES
@@ -883,6 +889,20 @@ class DialogWatchdog:
                     "is not installed"
                 )
                 self._psutil_unavailable_logged = True
+            return pids
+
+        if self._owned_only:
+            # The registered processes and their RAS descendants only.
+            for root in list(pids):
+                try:
+                    for child in psutil.Process(root).children(recursive=True):
+                        try:
+                            if child.name().lower() in self._process_names:
+                                pids.add(child.pid)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
             return pids
 
         try:

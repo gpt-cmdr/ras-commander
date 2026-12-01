@@ -44,10 +44,14 @@ from the geometry HDF. Use native HEC-RAS to generate the 2D mesh and convert
 older geometry HDFs.
 
 For HEC-RAS 7.0.2, the engine also computes cross-section hydraulic property
-and flow-distribution tables, reach cells, and junction cells in 1D-only
-geometry without structures. The writer retains the native connectivity
-tables required by the solver. The pipe engine regenerates unpinned
-7.0.2 pipe-network tables and conduit terrain profiles. Pinned pipe
+and flow-distribution tables (`Geometry/Cross Sections/Property Tables`,
+`Flow Distribution`, `Geometry/GeomPreprocess/XSEC Properties`), reach cells,
+and junction cells in 1D-only geometry without structures, including
+permanent and nonpermanent ineffective-flow blocks, levees and blocked
+obstructions. The writer retains the native connectivity tables required by
+the solver. The pipe engine regenerates unpinned 7.0.2 pipe-network tables
+and conduit terrain profiles (`compute_rust_experimental()` passes the
+engine's `--rebuild-pipes` whenever the geometry has pipes). Pinned pipe
 products remain in place.
 
 ## Geometry scope
@@ -56,8 +60,11 @@ The scope guard checks the components and HDF layout before creating any
 output. Qualified inputs include 2D flow areas and 2D/2D connections,
 1D-only 7.0.2 river geometry without structures, and 7.0.2 pipe networks.
 Pump stations, storage areas and their connections, 1D structures and
-mixed 1D/2D geometries require native preprocessing. Unsupported section
-features such as permanent ineffective-flow blocks also cause refusal.
+mixed 1D/2D geometries require native preprocessing. A 1D geometry with any
+section, cell or junction the engine cannot reproduce is refused as a whole
+(`reason="1d-tables-refused"`, with the refused items in
+`exc.report["refused"]["items"]`), for example a junction whose endpoint
+order is unknown because the plain-text `.g##` beside the HDF is missing.
 
 | Component id | Component | Counted in the geometry HDF |
 |---|---|---|
@@ -174,22 +181,36 @@ The harness runs four steps:
    geometry) with the native side's HEC-RAS version. Both sides then start
    from the same mesh.
 2. **Rust.** Copy the staged project to `work_dir/rust`. Overwrite every stored
-   floating-point product with NaN, run the engine without any correction,
+   floating-point product with NaN (2D products, and the stored 1D
+   cross-section products), run the engine without any correction,
    and write its products back through the guarded writer described
    [below](#use-the-products), restamping `Property Tables Last Computed`
    as `compute_rust_experimental()` does. Overwriting the stored products shows that the
    engine computed every value it wrote: a product it read would turn its
    output non-finite and fail validation.
-3. **Native.** Copy the staged project to `work_dir/native` and run
-   `RasMap.recompute_property_tables()` `native_repeats` times. Each run starts
-   from a fresh copy of the staged geometry HDF whose float products are NaN.
-   A value RAS Mapper leaves unrecomputed, for example an area it skipped while
-   still reporting success, stops the harness with `RustPreprocessError`.
-   That NaN is never compared as native output.
-4. **Compare.** Compare every dataset of every 2D area: products and the
-   topology that neither side should change. `Info`/`Values` tables are
-   compared per owner, so a face whose profile gains a point is reported as
-   that face.
+3. **Native.** Copy the staged project to `work_dir/native` and compute the
+   native products `native_repeats` times, each from a fresh copy of the
+   staged geometry HDF whose float products are NaN:
+   - 2D tables: `RasMap.recompute_property_tables()`;
+   - 1D tables: a geometry-only compute of `plan_number` (or the first plan
+     that uses the geometry) through
+     `GeomPreprocessor.run_geometry_preprocessor(force=True)`, which sets
+     `Run HTab=-1`;
+   - pipe networks: the network's `Version` is set to `1.0.18` so that
+     `RasProcess.compute_geometry()` rebuilds the pipe mesh and tables; the
+     harness requires `1.0.19` afterwards.
+
+   A value native preprocessing leaves unrecomputed, for example an area or
+   1D table it skipped while still reporting success, stops the harness with
+   `RustPreprocessError`. That NaN is never compared as native output. The
+   geometry preprocessor's dialog watchdog acts only on the `Ras.exe` it
+   started and that process's children, never on other HEC-RAS runs on the
+   host.
+4. **Compare.** Compare every dataset of every 2D area (products and the
+   topology that neither side should change), and every 1D and pipe dataset
+   the engine wrote (rows with `area` `"1d"` or `"pipes"` and the full HDF
+   path as `dataset`). `Info`/`Values` tables of 2D areas are compared per
+   owner, so a face whose profile gains a point is reported as that face.
 
 If the engine refuses the input, the harness stops after step 2, skips the
 native runs, and returns `verdict="refused"` with the engine's message in
@@ -264,6 +285,26 @@ first. The host was shared with other HEC-RAS jobs during the `9ab2592` runs.
 
 Each wall time includes staging and the native 7.0.1 conversion of the
 geometry, which was authored in an earlier HEC-RAS version.
+
+#### 1D cross sections and pipe networks, HEC-RAS 7.0.2 (2026-12-01)
+
+Engine: `ras-preprocess 0.1.0` from the integration branch
+`feat/integration-1d-pipes` (D1 `fcce72a`, P1 `ee8d132`), with
+`RAS_COMMANDER_PREPROCESS_SCRIPTS` pointing at the same checkout's
+`scripts/`. Native side: HEC-RAS 7.0.2 through RAS Commander, one job at a
+time, on a local disk. Each wall time includes the native 7.0.2 conversion of
+the staged copy.
+
+| Model | Components | Datasets compared | Verdict | Wall time |
+|---|---|---|---|---:|
+| JunctionHydraulics g03 (`RasExamples`; structure-free geometry, plan 04) | 3 reaches, 12 cross sections, 1 junction | 27 1D datasets, 36,821 values, all bitwise | equivalent | 85 s |
+| Davis g02 (`RasExamples`, converted from 6.7 Beta 5 to 7.0.2; `allow_unqualified_components=["pump-stations"]`) | 2 2D areas; 1 pipe network, 132 conduits, 133 nodes; 1 pump station (not compared) | 87: 56 2D datasets and 31 pipe datasets (29 network, 2 conduit terrain profile; 133,736 values), all bitwise | equivalent | 53 s |
+| D1 Bald Eagle fixture (`compute_rust_experimental()` only, no HEC-RAS) | 178 cross sections | 25 written 1D datasets equal the native tables in the source | — | 4 s |
+
+`compute_rust_experimental()` on the staged, converted Davis geometry is
+refused for its pump station (`reason="unqualified-geometry-components"`,
+`components` names `pump-stations`) and writes nothing. On Junction
+Hydraulics it writes the same 27 datasets the harness compared.
 
 Muncie g02 is a mixed 1D/2D model: a 1D reach of 61 cross sections joined to
 the 2D area by 2 lateral structures. Since the engine's geometry scope check
@@ -596,7 +637,7 @@ harness reports such a case as `refused`.
 | Input | Status |
 |---|---|
 | Geometry scope | 2D flow areas and connections, qualified 7.0.2 1D-only river geometry, and qualified 7.0.2 pipe networks. |
-| Geometry HDF | Complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. Other labels run with a warning (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
+| Geometry HDF | Complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF with 2D flow areas, or a complete 7.0.2 geometry HDF with 1D-only river geometry or pipe networks. Earlier versions need native conversion; the harness converts the staged copy. Other labels run with a warning (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
 | Terrain | Registered HEC-RAS terrain HDF with tiled, north-up GeoTIFF sources with square tiles, including stitch TINs. Other layouts are refused. |
 | Layer associations | Land cover, infiltration, percent impervious and sediment bed material, resolved from the geometry HDF's association attributes. Native HEC-RAS can also resolve a stale association through the `.rasmap`; the engine refuses it and names the missing file. Repair the association first. |
 | Manning's n | Point sampling, `LCMann Table` overrides, calibration regions, Composite LC and Multiple Face Mann n (with D-4 and D-5; see below). |
@@ -643,11 +684,12 @@ cannot expose native nondeterminism.
 
 ## Limitations
 
-- **Two HEC-RAS versions and one native producer.** The native reference is
-  HEC-RAS 7.0.1 or 7.0.2 RAS Mapper recomputation (`RasMap.recompute_property_tables`).
-  Comparison against the plan-compute preprocessor is out of scope for this
-  feature; it is being prepared separately. The harness does not run the
-  unsteady solver.
+- **Two HEC-RAS versions and one native producer per family.** The 2D
+  reference is HEC-RAS 7.0.1 or 7.0.2 RAS Mapper recomputation
+  (`RasMap.recompute_property_tables`); the 1D reference is the 7.0.2
+  geometry preprocessor of a geometry-only plan compute; the pipe reference
+  is a forced 7.0.2 `RasProcess.compute_geometry` rebuild. The harness does
+  not run the unsteady solver.
 - **Stage 2 infiltration and impervious coverage.** The engine's `--compare`
   covers Stage 2 only through `Cells Center Manning's n`. The engine's
   workstream P (in progress) adds infiltration and impervious coverage to
@@ -674,8 +716,8 @@ cannot expose native nondeterminism.
 | Exception | Raised when |
 |---|---|
 | `RustPreprocessNotFoundError` | The engine executable cannot be located |
-| `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message. For the geometry scope check, `.reason` is `"unqualified-geometry-components"` and `.components` lists each refused component with its `id` and `count`; a geometry without 2D areas or authored 1D or pipe records has `.reason == "no-2d-flow-areas"`. Preprocess such a geometry with native HEC-RAS |
-| `RustPreprocessError` | Unsupported geometry `File Version` with `require_supported_version=True`, unsupported geometry state, an engine build without the geometry scope check, engine failure, failed product validation, an unrecomputed native value in the harness, or no checked HEC-RAS installed when `hecras_version` is not given |
+| `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message and `.report` the engine's JSON report (with `components` and `refused`). `.reason` is `"unqualified-geometry-components"` for the geometry scope check (`.components` lists each refused component with its `id` and `count`), `"pipe-network-file-version"` for a pipe network outside HEC-RAS 7.0.2, `"1d-tables-refused"` when a 1D section, cell or junction cannot be reproduced, and `"no-2d-flow-areas"` for a geometry without 2D areas, cross sections or pipes. Preprocess such a geometry with native HEC-RAS |
+| `RustPreprocessError` | Unsupported geometry `File Version` with `require_supported_version=True`, unsupported geometry state, an engine build without the geometry scope check, engine failure, failed product validation, a read-only in-place target, missing engine writer scripts for 1D or pipe products (`RAS_COMMANDER_PREPROCESS_SCRIPTS`), an unrecomputed native value in the harness, or no checked HEC-RAS installed when `hecras_version` is not given |
 
 See the [geometry API reference](../api/geometry.md#experimental-rust-geometry-preprocessing)
 for signatures and result classes.

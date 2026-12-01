@@ -456,3 +456,28 @@ def test_1d_fixture_write_back_equals_native_tables(engine, tmp_path):
             assert fo[path][()].tobytes() == fs[path][()].tobytes(), path
     assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
     assert result.writeback["backup"] is None
+
+
+WF_PROJECT = Path(os.environ.get(
+    "RAS_COMMANDER_RUST_WF_PROJECT", r"H:\Testing\fast-preprocess\evidence\scope-1d\runs\WF_xs_702_a"))
+
+
+def test_west_fork_structure_free_1d_matches_native_702(engine, hecras_702, tmp_path):
+    """West Fork Calcasieu, structure-free 7.0.2 variant (1,808 sections, 24 reaches, 10 junctions).
+
+    The source folder is read only (it is the engine's retained evidence); the harness
+    copies it into ``work_dir`` on a local disk. Its boundary DSS file is not retained,
+    which a geometry-only compute does not need.
+    """
+    if not (WF_PROJECT / "WF_WestForkCalcasieu.prj").is_file():
+        pytest.skip(f"West Fork structure-free project not found: {WF_PROJECT}")
+    report = GeomPreprocessor.validate_rust_equivalence(
+        WF_PROJECT, "01", work_dir=tmp_path / "work", engine_exe=engine, hecras_version="7.0.2",
+        plan_number="01")
+    assert report.equivalent, report.to_markdown()
+    assert report.refused is None
+    ids = {c["id"] for c in report.components}
+    assert {"river-reaches", "cross-sections", "junctions"} <= ids
+    assert not ids & {"bridges", "culverts", "inline-structures", "lateral-structures"}
+    xs = [c for c in report.comparisons if c.area == "1d"]
+    assert len(xs) == 27 and all(c.bitwise for c in xs)
