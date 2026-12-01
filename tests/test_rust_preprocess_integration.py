@@ -363,3 +363,61 @@ def test_bald_eagle_plan_compute_accepts_rust_tables(engine, hecras_701, tmp_pat
     with h5py.File(ghdf, "r") as fg, h5py.File(phdf, "r") as fp:
         k = f"{rp.AREAS}/BaldEagleCr/Cells Volume Elevation Values"
         assert fp[k][()].tobytes() == fg[k][()].tobytes()
+
+@pytest.fixture(scope="module")
+def hecras_702():
+    if sys.platform != "win32":
+        pytest.skip("native HEC-RAS 7.0.2 preprocessing requires Windows")
+    from ras_commander.dotnet.clr_bootstrap import find_hecras_install
+
+    try:
+        install = find_hecras_install("7.0.2")
+    except FileNotFoundError:
+        pytest.skip("HEC-RAS 7.0.2 is not installed")
+    if not (install / "Ras.exe").is_file():
+        pytest.skip("HEC-RAS 7.0.2 Ras.exe is not installed")
+    return install
+
+
+def test_junction_hydraulics_1d_tables_match_native_702(engine, hecras_702, tmp_path):
+    # Geometry 03 is the shipped structure-free alternative with a junction.
+    src = RasExamples.extract_project("JunctionHydraulics", output_path=tmp_path / "src")
+    work = tmp_path / "work"
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "03", work_dir=work, engine_exe=engine, hecras_version="7.0.2", plan_number="04")
+    assert report.equivalent, report.to_markdown()
+    assert {"river-reaches", "cross-sections", "junctions"} <= {c["id"] for c in report.components}
+    assert report.refused is None
+    xs = [c for c in report.comparisons if c.area == "1d"]
+    assert len(xs) == 27 and all(c.bitwise for c in xs)
+    assert any(c.dataset.endswith("/Junction Cell Value") for c in xs)
+    assert any(c.dataset.endswith("/Cell Value") for c in xs)
+
+    original = work / "staged" / report.geometry
+    original_digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    result = GeomPreprocessor.compute_rust_experimental(
+        original, out_path=tmp_path / report.geometry, engine_exe=engine)
+    assert result.components == report.components and result.refused is None
+    assert set(result.writeback["component_datasets"]["1d"]) == {c.dataset for c in xs}
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == original_digest
+
+
+def test_davis_pipe_tables_match_native_after_702_conversion(engine, hecras_702, tmp_path):
+    src = RasExamples.extract_project("Davis", output_path=tmp_path / "src")
+    work = tmp_path / "work"
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "02", work_dir=work, engine_exe=engine, hecras_version="7.0.2",
+        allow_unqualified_components=("pump-stations",))
+    assert report.file_version == "HEC-RAS 7.0.2 October 2026"
+    assert report.native_runs == 1 and report.refused is None
+    assert {"pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations"} <= {
+        c["id"] for c in report.components}
+    pipes = [c for c in report.comparisons if c.area == "pipes"]
+    assert len(pipes) == 31 and all(c.bitwise for c in pipes), report.to_markdown()
+
+    out = tmp_path / report.geometry
+    with pytest.raises(rp.RustPreprocessRefusedError) as exc:
+        GeomPreprocessor.compute_rust_experimental(
+            work / "staged" / report.geometry, out_path=out, engine_exe=engine)
+    assert [c["id"] for c in exc.value.components] == ["pump-stations"]
+    assert not out.exists()

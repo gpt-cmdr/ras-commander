@@ -640,6 +640,14 @@ def test_command_uses_explicit_flags_never_mode(tmp_path, monkeypatch):
         "--correct-rotated-ellipse-crossings", "--correct-composite-mask", "--correct-face-mann-overrides"]
 
 
+def test_d5_share_opt_in_takes_precedence_over_legacy_flag(tmp_path, monkeypatch):
+    options = rp._engine_options(
+        "introsort", None, None, corrections=[rp.D5_CORRECTION], hecras_network_share_mfn_drop=True)
+    cmd = _engine_command(tmp_path, monkeypatch, options)
+    assert "--hecras-network-share-mfn-drop" in cmd
+    assert "--correct-face-mann-overrides" not in cmd
+
+
 def test_native_compatible_is_deprecated_and_maps_to_former_corrected_mode():
     assert rp._resolve_native_compatible(None, False, False, None) == (False, False, None)
     assert rp._resolve_native_compatible(None, True, False, "us") == (True, False, "us")
@@ -1160,7 +1168,10 @@ def test_allow_unqualified_components_is_validated_and_passed(tmp_path, monkeypa
     cmd = _engine_command(tmp_path, monkeypatch, opts)
     flags = [cmd[i + 1] for i, c in enumerate(cmd) if c == "--allow-unqualified-component"]
     assert flags == ["cross-sections", "lateral-structures"]
-    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) == {"2d-connections"}
+    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) == {
+        "2d-connections", "river-reaches", "cross-sections", "junctions",
+        "pipe-networks", "pipe-conduits", "pipe-nodes",
+    }
     assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) <= set(rp.GEOMETRY_COMPONENTS)
 
 

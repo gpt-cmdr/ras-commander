@@ -1,6 +1,6 @@
 ---
 title: Experimental Rust Geometry Preprocessing
-description: Run the experimental Rust 2D geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
+description: Run the experimental Rust geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
 ---
 # Experimental Rust geometry preprocessing
 
@@ -39,17 +39,25 @@ computes the products of the four native preprocessing stages:
 4. cell volume-elevation tables (`Cells Volume Elevation Info`/`Values`,
    `Cells Minimum Elevation`, `Cells Surface Area`).
 
-It reads the mesh topology and the layer associations of the geometry HDF,
-and no stored product. It does not generate meshes, convert geometry from
-earlier HEC-RAS versions, or preprocess 1D features. Native HEC-RAS remains
-the path for 1D and mixed models and for geometry conversion: the engine
-refuses them (see [Geometry scope](#geometry-scope)).
+The 2D stages take the mesh topology, terrain and classification references
+from the geometry HDF. Use native HEC-RAS to generate the 2D mesh and convert
+older geometry HDFs.
+
+For HEC-RAS 7.0.2, the engine also computes cross-section hydraulic property
+and flow-distribution tables, reach cells, and junction cells in 1D-only
+geometry without structures. The writer retains the native connectivity
+tables required by the solver. The pipe engine regenerates unpinned
+7.0.2 pipe-network tables and conduit terrain profiles. Pinned pipe
+products remain in place.
 
 ## Geometry scope
 
-The engine refuses a geometry that holds any of the following components, and
-writes nothing. The refusal stays in place until each component is shown to
-match native HEC-RAS; it will be lifted one component at a time.
+The scope guard checks the components and HDF layout before creating any
+output. Qualified inputs include 2D flow areas and 2D/2D connections,
+1D-only 7.0.2 river geometry without structures, and 7.0.2 pipe networks.
+Pump stations, storage areas and their connections, 1D structures and
+mixed 1D/2D geometries require native preprocessing. Unsupported section
+features such as permanent ineffective-flow blocks also cause refusal.
 
 | Component id | Component | Counted in the geometry HDF |
 |---|---|---|
@@ -69,9 +77,9 @@ The counts are authored records. A table with no rows, or a group without its
 a model 1D. When the geometry HDF has no table for a component, the engine
 counts the records of the plain-text geometry (`.g##`) beside it instead.
 
-**In scope:** connections with a 2D flow area on both sides (2D/2D
+Connections with a 2D flow area on both sides (2D/2D
 connections, and structures inside one 2D area such as the Bald Eagle g09
-dam), in weir or bridge-opening mode. The engine's 2D tables already match
+dam), in weir or bridge-opening mode, are qualified. The engine's 2D tables match
 native output on models that contain them. Breaklines, refinement regions and
 boundary-condition lines are part of the 2D areas and are not counted.
 
@@ -95,12 +103,16 @@ except RustPreprocessRefusedError as exc:
     GeomPreprocessor.run_geometry_preprocessor("03", ras_object=ras)   # native preprocessing
 ```
 
-A geometry without 2D flow areas is refused the same way, with
-`reason="no-2d-flow-areas"`. The harness, `validate_rust_equivalence()`,
-returns `verdict="refused"` with `report.refused_components`. For
+On success, `result.components` lists the components the engine found,
+and `result.refused` is `None`. The harness returns the same fields on
+`report`. On engine refusal, the harness also sets `verdict="refused"`
+and fills `report.refused_components`. A pipe geometry with a label other
+than `HEC-RAS 7.0.2 October 2026` is refused even with the validation override.
+For
 qualification work only, `allow_unqualified_components=` (component ids, or
-`"all"`) lets the harness compare the 2D tables of such a geometry. The
-components themselves are still not preprocessed or compared.
+`"all"`) lets the harness compare the 2D tables of such a geometry. The harness compares only products the engine writes. For example, the Davis pipe model
+contains a pump station. Use `allow_unqualified_components=["pump-stations"]`
+to compare its 2D and pipe tables. The pump station remains outside the comparison.
 `compute_rust_experimental()` has no such option. RAS Commander also removes
 the engine's `RAS_PREPROCESS_ALLOW_UNQUALIFIED_COMPONENTS` environment
 variable when it runs the engine, so an environment setting cannot lift the
@@ -110,6 +122,14 @@ An engine build that predates the scope check (its report has no
 `components`) is rejected with `RustPreprocessError`.
 
 ## Get the engine
+
+For 1D and pipe write-back, keep the engine's `scripts/` directory from
+the same checkout as the binary. Set `RAS_COMMANDER_PREPROCESS_SCRIPTS`
+to that directory when it cannot be found above the executable, for example
+when Cargo puts build outputs in a separate target directory. RAS Commander
+runs the engine's writers with the active Python interpreter. The receipt
+lists the written HDF paths under `writeback["component_datasets"]`.
+
 
 The engine is not distributed with RAS Commander and is not installed by
 `pip`. It is built from the `ras-commander-fast-preprocess` repository, which
@@ -214,7 +234,7 @@ The report also attaches:
   The engine's workstream P (in progress) adds Stage 2 infiltration and
   impervious coverage to `--compare` and the harness; until then, reports do
   not cover those arrays through the engine's own check;
-- with `include_corrected=True`, the departure from native of the D-4 and D-5
+- with `include_corrected=True`, the departure from native of the Composite LC
   corrections together (with `units="root"` unless `units` is given, the
   engine's former corrected mode) as a separate table that does not affect
   the verdict.
@@ -272,14 +292,14 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   `<name>.pre-rust.bak` backup beside it.
 - **Native HEC-RAS is the default.** Without a correction argument the engine
   reproduces native HEC-RAS 7.0.1 and 7.0.2, including the unfixed defects
-  D-4, D-5 and W-1. This is the output the harness qualifies, so a qualified
+  D-4 and W-1. The D-5 default applies the base overrides as local HEC-RAS does. This is the output the harness qualifies, so a qualified
   model gets the tables the harness proved. Each defect has its own opt-in
   correction (see [Opt-in engine corrections](#opt-in-engine-corrections)).
   RAS Commander passes each correction as its own engine flag and never
   passes the engine's hidden `--mode` alias.
 - **`native_compatible` is deprecated.** It still works and emits a
   `DeprecationWarning` when given. `native_compatible=False` means
-  `correct_composite_mask=True`, `correct_face_mann_overrides=True` and
+  `correct_composite_mask=True` and
   `units="root"` (unless `units` is given), exactly the engine's former
   `--mode corrected`. `native_compatible=True` adds nothing. The argument
   was deprecated rather than kept because one switch for two independent
@@ -521,13 +541,13 @@ passed:
 
 Native defects that HEC-RAS has not fixed are copied by default, so the
 engine's default output stays native-equivalent. Each has its own opt-in
-correction (W-1 from engine commit `45a5804`, D-4 and D-5 from `511fcb9`):
+correction. D-5 follows the local-disk native behavior by default.
 
 | Defect | Native behavior (HEC-RAS 7.0.1 and 7.0.2) | Opt-in correction | Correction record |
 |---|---|---|---|
 | W-1 | For a rotated non-circular ellipse modification, the face crossing is found in the ellipse's rotated frame and applied to the unrotated face, so interval ends move along the face and faces the ellipse does not reach can get an interval. | `correct_rotated_ellipse_crossings=True` (engine flag `--correct-rotated-ellipse-crossings`): Stage 1 uses the true crossings. Circles and unrotated ellipses are unchanged. | `hecras-rotated-ellipse-face-crossings`, with `layers` |
 | D-4 | Composite LC: the per-worker cell mask is never cleared, so a cell's composite Manning's n and land-cover parameters include pixels set by earlier cells in its 4,000-cell chunk. The result depends on the cell order and the RAS Mapper worker count. | `correct_composite_mask=True` (engine flag `--correct-composite-mask`): every cell starts from an empty mask. | `hecras-composite-mask-stale`, with `areas` |
-| D-5 | Multiple Face Mann n: the face base table loses the `LCMann Table` overrides when the calibration table's row count differs from the land-cover class count. | `correct_face_mann_overrides=True` (engine flag `--correct-face-mann-overrides`): the overrides apply whatever the row count. | `hecras-face-mann-base-overrides`, with `areas` |
+| D-5 | Multiple Face Mann n applies `LCMann Table` overrides by default. On network shares native can drop those overrides. | `hecras_network_share_mfn_drop=True` passes `--hecras-network-share-mfn-drop` to approximate the drop when the calibration row and class counts differ. | `hecras-network-share-face-mann-drop`, with `areas` |
 
 `compute_rust_experimental()` passes the flag of each correction you request.
 When a correction changes the result, the engine lists it in its
@@ -553,12 +573,15 @@ area gets the notice `hecras-composite-mask-worker-dependent`.
 `validate_rust_equivalence()` always compares the uncorrected engine output
 with native, which RAS Commander recomputes with one worker. With any of
 `correct_rotated_ellipse_crossings`, `correct_composite_mask` or
-`correct_face_mann_overrides` it also runs the engine once with every
+`hecras_network_share_mfn_drop` it also runs the engine once with every
 requested correction and reports, without effect on the verdict, what they
 changed relative to the uncorrected output: `report.correction_effect` (per
 dataset, the differing faces or cells and the largest absolute difference),
 `report.corrections` (the engine's records), `report.corrections_requested`,
 and an "Opt-in correction effect" section in the markdown report.
+
+The legacy `correct_face_mann_overrides` keyword is still accepted. The
+combined engine already applies the overrides by default.
 
 For any version, the side-by-side harness remains the preferred proof of
 equivalence before any production use.
@@ -572,7 +595,7 @@ harness reports such a case as `refused`.
 
 | Input | Status |
 |---|---|
-| Geometry scope | 2D flow areas, with 2D/2D connections. Geometry with 1D, storage-area or pipe-network components is refused with its components named (see [Geometry scope](#geometry-scope)). |
+| Geometry scope | 2D flow areas and connections, qualified 7.0.2 1D-only river geometry, and qualified 7.0.2 pipe networks. |
 | Geometry HDF | Complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF with 2D flow areas. Earlier versions need native conversion; the harness converts the staged copy. Other labels run with a warning (see [HEC-RAS version compatibility](#hec-ras-version-compatibility)). |
 | Terrain | Registered HEC-RAS terrain HDF with tiled, north-up GeoTIFF sources with square tiles, including stitch TINs. Other layouts are refused. |
 | Layer associations | Land cover, infiltration, percent impervious and sediment bed material, resolved from the geometry HDF's association attributes. Native HEC-RAS can also resolve a stale association through the `.rasmap`; the engine refuses it and names the missing file. Repair the association first. |
@@ -597,7 +620,7 @@ these cases in its report rather than hiding them.
 | ID | Where | Native behavior | Engine default | RAS Commander default |
 |---|---|---|---|---|
 | D-4 | Composite LC (cell-average Manning's n and classification parameters) | The per-worker cell mask is never cleared, so a cell's average includes pixels set by earlier cells in its 4,000-cell chunk. About one cell in nine changes on the Bald Eagle Composite LC fixture. Native output depends on the worker limit. Unfixed in HEC-RAS 7.0.1 and 7.0.2. | Reproduced for `--hecras-workers` 1 to 4 (default 1), with a notice; `--correct-composite-mask` corrects it | Reproduced; `RasMap.recompute_property_tables()` runs one worker. Opt in with `correct_composite_mask=True` |
-| D-5 | Multiple Face Mann n | Base `LCMann Table` overrides are dropped from face profiles when the calibration-table row count differs from the land-cover class count. Unfixed in HEC-RAS 7.0.1 and 7.0.2. | Reproduced; `--correct-face-mann-overrides` corrects it | Reproduced; opt in with `correct_face_mann_overrides=True` |
+| D-5 | Multiple Face Mann n | Network-share runs can drop base `LCMann Table` overrides. | Local-disk behavior applies overrides. | Set `hecras_network_share_mfn_drop=True` to approximate the share result. |
 | L-1 | Faces with more than 1,000 profile points | Native integrates them with an unsynchronized parallel loop, so its output is not reproducible. | Deterministic serial integration | Same; the harness lists such faces |
 | N-1 | Polygon modifications with control points | A race on a shared quadtree: some native runs give different values on faces and cells crossing the polygon, or stop in Stage 1. | The uncorrupted result | Same; repeat native runs to expose it |
 | N-2 | Stage 1 tile-piece order | Under the default .NET thread pool, the order of tied profile points follows thread scheduling. | Ascending tile order, which equals native under RAS Commander's one-worker pool | Same |
@@ -637,10 +660,10 @@ cannot expose native nondeterminism.
   stored products before each native run. The matching fix in
   `RasMap.recompute_property_tables()`, which requires each area's "tables
   complete" report, is in a separate change.
-- **2D only.** 1D cross sections, storage areas, pipe networks and structure
-  tables are not computed or compared, and a geometry that holds them is
-  refused (see [Geometry scope](#geometry-scope)). Datasets outside
-  `Geometry/2D Flow Areas` are not compared.
+- **1D and pipe coverage.** The harness compares each generated dataset
+  with native HEC-RAS, including its dtype and shape. Native 1D tables come
+  from a geometry-only plan compute. Native pipe tables come from a forced
+  mesh rebuild. Native connectivity tables and pinned pipe products are retained.
 - **LC hash.** `Property Tables LC Hash` is kept from the source, not
   recomputed (see [Currency attributes](#currency-attributes)). Use a source
   geometry HDF that native preprocessing left current, and check the compute
@@ -651,7 +674,7 @@ cannot expose native nondeterminism.
 | Exception | Raised when |
 |---|---|
 | `RustPreprocessNotFoundError` | The engine executable cannot be located |
-| `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message. For the geometry scope check, `.reason` is `"unqualified-geometry-components"` and `.components` lists each refused component with its `id` and `count`; a geometry without 2D flow areas has `.reason == "no-2d-flow-areas"`. Preprocess such a geometry with native HEC-RAS |
+| `RustPreprocessRefusedError` | The engine refuses the input; `.refusal` holds its message. For the geometry scope check, `.reason` is `"unqualified-geometry-components"` and `.components` lists each refused component with its `id` and `count`; a geometry without 2D areas or authored 1D or pipe records has `.reason == "no-2d-flow-areas"`. Preprocess such a geometry with native HEC-RAS |
 | `RustPreprocessError` | Unsupported geometry `File Version` with `require_supported_version=True`, unsupported geometry state, an engine build without the geometry scope check, engine failure, failed product validation, an unrecomputed native value in the harness, or no checked HEC-RAS installed when `hecras_version` is not given |
 
 See the [geometry API reference](../api/geometry.md#experimental-rust-geometry-preprocessing)

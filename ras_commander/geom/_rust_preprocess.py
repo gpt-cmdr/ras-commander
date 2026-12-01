@@ -31,6 +31,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import warnings
@@ -66,6 +67,7 @@ __all__ = [
 ]
 
 ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_EXE"
+ENGINE_SCRIPTS_ENV_VAR = "RAS_COMMANDER_PREPROCESS_SCRIPTS"
 ENGINE_NAMES = ("ras-preprocess",)
 # The engine reproduces HEC-RAS 7.0.1 and 7.0.2 preprocessing (engine commit
 # f0a8b24 and later). Where 7.0.2 fixed a 7.0.1 defect (V-1), the engine
@@ -210,7 +212,10 @@ GEOMETRY_COMPONENTS = (
     "inline-structures", "lateral-structures", "storage-areas", "sa-connections", "2d-connections",
     "other-structures", "pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations",
 )
-QUALIFIED_GEOMETRY_COMPONENTS = ("2d-connections",)
+QUALIFIED_GEOMETRY_COMPONENTS = (
+    "2d-connections", "river-reaches", "cross-sections", "junctions",
+    "pipe-networks", "pipe-conduits", "pipe-nodes",
+)
 
 _REFUSAL_MARKERS = (
     "refused",
@@ -433,6 +438,7 @@ def _engine_options(
     sort: str, units: Optional[str], threads: Optional[int],
     *, require_supported_version: bool = False, corrections: Sequence[str] = (),
     hecras_workers: Optional[int] = None, allow_unqualified_components: Sequence[str] = (),
+    hecras_network_share_mfn_drop: bool = False, rebuild_pipes: bool = False,
 ) -> Dict[str, Any]:
     """Validated engine options. Every native defect is copied unless its correction is listed.
 
@@ -469,6 +475,8 @@ def _engine_options(
         "require_supported_version": bool(require_supported_version),
         "corrections": ordered,
         "allow_unqualified_components": allowed,
+        "hecras_network_share_mfn_drop": bool(hecras_network_share_mfn_drop),
+        "rebuild_pipes": bool(rebuild_pipes),
     }
 
 
@@ -540,7 +548,12 @@ def run_engine(
             cmd.append("--require-supported-version")
         # Opt-in corrections of unfixed native defects. The equivalence
         # harness's compared run never sets any: it compares uncorrected output.
-        cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()]
+        cmd += [ENGINE_CORRECTIONS[c] for c in options.get("corrections") or ()
+                if c != D5_CORRECTION or not options.get("hecras_network_share_mfn_drop")]
+        if options.get("hecras_network_share_mfn_drop"):
+            cmd.append("--hecras-network-share-mfn-drop")
+        if out_bundle is not None and options.get("rebuild_pipes"):
+            cmd.append("--rebuild-pipes")
         # Validation only (validate_rust_equivalence): process the 2D tables of a
         # geometry with these unqualified components instead of refusing it.
         for c in options.get("allow_unqualified_components") or ():
@@ -574,6 +587,96 @@ def run_engine(
 # ---------------------------------------------------------------------------
 # Guarded write-back of an engine bundle into a geometry HDF
 # ---------------------------------------------------------------------------
+
+
+def _has_pipes(geometry_hdf: Path) -> bool:
+    import h5py
+
+    with h5py.File(geometry_hdf, "r") as f:
+        return any(
+            (table := f.get(f"Geometry/{name}/Attributes")) is not None and len(table)
+            for name in ("Pipe Networks", "Pipe Conduits", "Pipe Nodes")
+        )
+
+
+def _write_component_bundle(
+    target: Path, bundle: Path, engine: RustEngineInfo, *,
+    restore_mtime: bool = True, restamp_currency: bool = True,
+    require_supported_version: bool = False, timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
+) -> Dict[str, Any]:
+    """Use the engine's guarded 1D and pipe writers before publishing the HDF."""
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    one_d = (manifest.get("one_d") or {}).get("bundle")
+    pipes = manifest.get("pipe_bundle")
+    if not (one_d or pipes):
+        return write_bundle(target, bundle, restore_mtime=restore_mtime,
+                            restamp_currency=restamp_currency,
+                            require_supported_version=require_supported_version, warn_on_mismatch=False)
+
+    def writer(relative: str, *args: Union[str, Path]) -> None:
+        configured = os.environ.get(ENGINE_SCRIPTS_ENV_VAR)
+        roots = [Path(configured)] if configured else [d / "scripts" for d in engine.path.parents]
+        script = next((root / relative for root in roots if (root / relative).is_file()), None)
+        if script is None:
+            raise RustPreprocessError(
+                f"Engine writer {relative} is missing. Set {ENGINE_SCRIPTS_ENV_VAR} "
+                "to the scripts directory from the same engine checkout as the executable.")
+        try:
+            result = subprocess.run([sys.executable, str(script), *map(str, args)],
+                                    capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RustPreprocessError(f"Engine writer {relative} timed out after {timeout} s") from exc
+        if result.returncode:
+            raise RustPreprocessError(f"Engine writer {relative} failed: {result.stderr[-_STDERR_TAIL:].strip()}")
+
+    original = target.stat()
+    source_sha = _sha256(target)
+    with tempfile.TemporaryDirectory(prefix=".ras-preprocess-write-", dir=target.parent) as folder:
+        work = Path(folder)
+        staged = work / target.name
+        products: Dict[str, List[str]] = {}
+        if pipes:
+            pipe_dir = bundle / pipes
+            sub = json.loads((pipe_dir / "manifest.json").read_text(encoding="utf-8"))
+            pipe_source = Path(sub["geometry"])
+            if _sha256(pipe_source) != source_sha:
+                raise RustPreprocessError("The pipe bundle source differs from the write-back target")
+            writer("pipe_networks/write_back.py", pipe_dir, staged)
+            if _sha256(pipe_source) != source_sha:
+                raise RustPreprocessError("The pipe bundle source changed during write-back")
+            products["pipes"] = [
+                f"Geometry/Pipe Networks/{network['name']}/{row['name']}"
+                for network in sub["networks"] for row in network["datasets"]
+            ] + [f"Geometry/Pipe Conduits/{row['name']}" for row in sub["conduit_terrain_profiles"]]
+        else:
+            shutil.copy2(target, staged)
+        if one_d:
+            written, xs_receipt = work / "1d.hdf", work / "1d-receipt.json"
+            writer("xs_tables/write_back.py", staged, bundle / one_d, written, "--receipt", xs_receipt)
+            products["1d"] = json.loads(xs_receipt.read_text(encoding="utf-8"))["datasets_written"]
+            os.replace(written, staged)
+        if manifest.get("areas"):
+            receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
+                                   require_supported_version=require_supported_version, warn_on_mismatch=False)
+        else:
+            receipt = {"areas": {}, "currency": {}}
+        shutil.copymode(target, staged)
+        if restore_mtime:
+            os.utime(staged, ns=(original.st_atime_ns, original.st_mtime_ns))
+        if _sha256(target) != source_sha:
+            raise RustPreprocessError(f"{target} changed during component write-back")
+        with tempfile.NamedTemporaryFile(prefix=target.name + ".", suffix=".pre-rust.bak",
+                                         dir=target.parent, delete=False) as stream:
+            backup = Path(stream.name)
+        try:
+            shutil.copy2(target, backup)
+            os.replace(staged, target)
+        except BaseException:
+            backup.unlink(missing_ok=True)
+            raise
+    receipt.update(backup=str(backup), geometry=str(target), component_datasets=products,
+                   notices=manifest.get("notices", []), corrections=manifest.get("corrections", []))
+    return receipt
 
 
 def _decode(value: Any) -> str:
@@ -1153,8 +1256,8 @@ class RustDatasetComparison:
     """Comparison of one dataset between a native and a Rust geometry HDF.
 
     Attributes:
-        area: 2D flow area name.
-        dataset: Dataset path below the area group.
+        area: 2D flow area name, or the 1D or pipe product family.
+        dataset: Path below the 2D area group, or full HDF path for a 1D or pipe product.
         category: ``product`` (a preprocessing output) or ``input`` (topology
             and other datasets neither side should change).
         status: ``bitwise``, ``within_tolerance``, ``matches_other_native_run``,
@@ -1300,6 +1403,9 @@ def _compare_plain(area: str, name: str, category: str, a: np.ndarray, b: np.nda
         return cmp
     if a.ndim == 0:
         a, b = a.reshape(1), b.reshape(1)
+    if not a.size:
+        cmp.status, cmp.passed = "bitwise", True
+        return cmp
     neq, diff, ulp = _value_diffs(a, b)
     neq = np.asarray(neq).reshape(a.shape[0], -1)
     diff = diff.reshape(a.shape[0], -1)
@@ -1892,6 +1998,14 @@ class RustPreprocessResult:
     corrections: List[Dict[str, Any]] = field(default_factory=list)
     experimental: bool = True
 
+    @property
+    def components(self) -> List[Dict[str, Any]]:
+        return list(self.engine_report.get("components") or [])
+
+    @property
+    def refused(self) -> Optional[Dict[str, Any]]:
+        return self.engine_report.get("refused")
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema": "ras-commander-rust-preprocess/1",
@@ -1911,6 +2025,8 @@ class RustPreprocessResult:
             "started_utc": self.started_utc,
             "currency": self.currency,
             "writeback": self.writeback,
+            "components": self.components,
+            "refused": self.refused,
             "engine_report": self.engine_report,
         }
 
@@ -1959,6 +2075,8 @@ class RustEquivalenceReport:
     labels: Dict[str, str] = field(default_factory=dict)
     refusal: Optional[str] = None
     refused_components: List[Dict[str, Any]] = field(default_factory=list)
+    components: List[Dict[str, Any]] = field(default_factory=list)
+    refused: Optional[Dict[str, Any]] = None
     work_dir: Optional[Path] = None
     native_geometry_hdfs: List[Path] = field(default_factory=list)
     rust_geometry_hdf: Optional[Path] = None
@@ -2019,6 +2137,8 @@ class RustEquivalenceReport:
             "native_runs": self.native_runs,
             "refusal": self.refusal,
             "refused_components": [dict(c) for c in self.refused_components],
+            "components": self.components,
+            "refused": self.refused,
             "summary": self.summary(),
             "comparisons": [cmp(c) for c in self.comparisons],
             "native_nondeterminism": self.native_nondeterminism,
@@ -2125,7 +2245,7 @@ class RustEquivalenceReport:
             lines.append("")
         if self.corrected_departure:
             lines += ["## Corrected-mode departure from native (informational)", "",
-                      "Corrected mode fixes native defects D-4 and D-5; it is expected to differ "
+                      "Corrected mode uses a fresh Composite LC mask and may change the units constant. It can differ "
                       "wherever those defects act. These rows do not affect the verdict.", "",
                       "| Area | Dataset | Status | Differing values | IDs differing |",
                       "|---|---|---|---:|---:|"]
@@ -2272,6 +2392,7 @@ def compute_rust_experimental(
     correct_composite_mask: bool = False,
     correct_face_mann_overrides: bool = False,
     hecras_workers: Optional[int] = None,
+    hecras_network_share_mfn_drop: bool = False,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
     _warn_experimental("compute_rust_experimental()")
@@ -2280,7 +2401,8 @@ def compute_rust_experimental(
         native_compatible, correct_composite_mask, correct_face_mann_overrides, units, stacklevel=5)
     requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
                                        composite_mask=correct_composite_mask,
-                                       face_mann_overrides=correct_face_mann_overrides)
+                                       face_mann_overrides=(correct_face_mann_overrides
+                                                            and not hecras_network_share_mfn_drop))
     src = _as_geometry_hdf(geom).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"geometry HDF not found: {src}")
@@ -2305,12 +2427,22 @@ def compute_rust_experimental(
     )
     if not complete:
         raise RustPreprocessError(f"{src.name}: Complete Geometry is not True; run native geometry preprocessing first")
-    if not areas:
-        raise RustPreprocessRefusedError(
-            "no 2D flow areas; the Rust preprocessor computes 2D flow-area tables only. Preprocess "
-            "this geometry with native HEC-RAS", src, reason="no-2d-flow-areas")
+    has_pipes = _has_pipes(src)
+    if not areas and not has_pipes and not src.with_suffix("").is_file():
+        import h5py
+
+        with h5py.File(src, "r") as f:
+            has_authored_records = any(
+                (table := group.get("Attributes")) is not None and len(table)
+                for group in f["Geometry"].values() if isinstance(group, h5py.Group)
+            )
+        if not has_authored_records:
+            raise RustPreprocessRefusedError(
+                "no 2D flow areas or authored 1D or pipe components", src, reason="no-2d-flow-areas")
     options = _engine_options(sort, units, threads, require_supported_version=strict,
-                              corrections=requested, hecras_workers=hecras_workers)
+                              corrections=requested, hecras_workers=hecras_workers,
+                              hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
+                              rebuild_pipes=has_pipes)
     engine = resolve_engine(engine_exe)
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
@@ -2320,14 +2452,26 @@ def compute_rust_experimental(
     bundle = work / "bundle"
     try:
         report, cmd = run_engine(engine, src, out_bundle=bundle, options=options, timeout=timeout)
+        if _sha256(src) != source_sha:
+            raise RustPreprocessError(f"{src} changed while computing the engine bundle")
         if not in_place:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, target)
+            # Reserve the requested output before copying, so concurrent calls
+            # cannot overwrite or remove another caller's HDF.
+            with target.open("xb") as dest:
+                try:
+                    with src.open("rb") as original:
+                        shutil.copyfileobj(original, dest)
+                    dest.close()
+                    shutil.copystat(src, target)
+                except BaseException:
+                    dest.close()
+                    target.unlink(missing_ok=True)
+                    raise
         try:
-            receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
+            receipt = _write_component_bundle(target, bundle, engine, restore_mtime=restore_mtime,
                                    restamp_currency=restamp_currency,
                                    require_supported_version=strict,
-                                   warn_on_mismatch=False)
+                                   timeout=timeout)
         except Exception:
             if not in_place:
                 target.unlink(missing_ok=True)
@@ -2580,10 +2724,11 @@ def validate_rust_equivalence(
     correct_composite_mask: bool = False,
     correct_face_mann_overrides: bool = False,
     allow_unqualified_components: Sequence[str] = (),
+    hecras_network_share_mfn_drop: bool = False,
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
-    from ..RasPrj import RasPrj, init_ras_project
+    from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
     from .GeomPreprocessor import GeomPreprocessor
 
     _warn_experimental("validate_rust_equivalence()")
@@ -2602,7 +2747,8 @@ def validate_rust_equivalence(
                               allow_unqualified_components=allow)
     requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
                                        composite_mask=correct_composite_mask,
-                                       face_mann_overrides=correct_face_mann_overrides)
+                                       face_mann_overrides=(correct_face_mann_overrides
+                                                            and not hecras_network_share_mfn_drop))
     # Validated before any copy or native run.
     _engine_options(sort, units, threads, corrections=requested)
     version_notes: List[str] = []
@@ -2616,7 +2762,7 @@ def validate_rust_equivalence(
         logger.warning(msg)
         version_notes.append(msg)
     engine = resolve_engine(engine_exe)
-    src_folder, _ = _resolve_project(project)
+    src_folder, src_prj = _resolve_project(project)
     work = Path(work_dir).resolve()
     if work == src_folder or src_folder in work.parents:
         raise ValueError("work_dir must be outside the source project folder")
@@ -2636,7 +2782,7 @@ def validate_rust_equivalence(
     # 1. Stage: one copy of the project; the original is never written.
     staged = work / "staged"
     shutil.copytree(src_folder, staged, ignore=_COPY_IGNORE)
-    sras = init_ras_project(staged, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
+    sras = init_ras_project(_matching_copied_prj_file(staged, src_prj) if src_prj else staged, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     geom_num, geom_text = _resolve_geom(sras, geom)
     if not geom_text.is_file():
         raise FileNotFoundError(f"geometry not found in the project: {geom_text.name}")
@@ -2684,6 +2830,10 @@ def validate_rust_equivalence(
     rust_proj = work / "rust"
     shutil.copytree(staged, rust_proj)
     rust_hdf = rust_proj / g_hdf.name
+    options["rebuild_pipes"] = _has_pipes(rust_hdf)
+    if hecras_network_share_mfn_drop:
+        notes.append("The main comparison uses local native behavior. A separate engine run "
+                     "shows the effect of the network-share D-5 approximation.")
     poisoned = _poison_products(rust_hdf) if isolate_inputs else []
     bundle = work / "rust_bundle"
     try:
@@ -2691,11 +2841,14 @@ def validate_rust_equivalence(
     except RustPreprocessRefusedError as exc:
         report.verdict, report.refusal = "refused", exc.refusal
         report.refused_components = list(exc.components)
+        report.components = list((exc.report or {}).get("components") or [])
+        report.refused = (exc.report or {}).get("refused")
         lap("rust")
         report.write(work)
         return report
-    receipt = write_bundle(rust_hdf, bundle, restore_mtime=True, restamp_currency=True,
-                           require_supported_version=strict, warn_on_mismatch=False)
+    report.components = list(rust_report.get("components") or [])
+    report.refused = rust_report.get("refused")
+    receipt = _write_component_bundle(rust_hdf, bundle, engine, require_supported_version=strict, timeout=timeout)
     Path(receipt["backup"]).unlink(missing_ok=True)
     report.notices = engine_notices(rust_report) or list(receipt.get("notices") or [])
     log_notices(report.notices, g_hdf.name)
@@ -2707,6 +2860,7 @@ def validate_rust_equivalence(
         notes.append(f"Products the engine did not write (left NaN by isolation): {unwritten}")
     report.rust_geometry_hdf = rust_hdf
     report.options = {**options, "command": cmd, "isolate_inputs": isolate_inputs,
+                      "hecras_network_share_mfn_drop_requested": hecras_network_share_mfn_drop,
                       "restamp_currency": True,
                       "allow_file_version_mismatch": not strict}
     report.currency = receipt.get("currency", {})
@@ -2716,15 +2870,41 @@ def validate_rust_equivalence(
     # 3. Native side: RAS Commander only, on its own copy, repeated on request.
     native_proj = work / "native"
     shutil.copytree(staged, native_proj)
-    nras = init_ras_project(native_proj, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
+    nras = init_ras_project(_matching_copied_prj_file(native_proj, sras.prj_file), hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     native_live = native_proj / g_hdf.name
     native_hdfs: List[Path] = []
     staged_nan = _nan_masks(staged_hdf) if isolate_inputs else {}
+    component_datasets = receipt.get("component_datasets", {})
     for k in range(1, native_repeats + 1):
         shutil.copy2(staged_hdf, native_live)
         native_poisoned = _poison_products(native_live) if isolate_inputs else []
-        RasMap.recompute_property_tables(nras.prj_file, native_proj / geom_text.name,
-                                         hecras_version=hecras_version, ras_object=nras)
+        if component_datasets.get("1d"):
+            plan = _plan_for_geom(nras, geom_num, plan_number)
+            if plan is None:
+                raise RustPreprocessError(f"{geom_text.name}: native 1D validation requires a plan")
+            native_result = GeomPreprocessor.run_geometry_preprocessor(plan, ras_object=nras)
+            if not native_result.success:
+                raise RustPreprocessError(f"native 1D run {k} failed: "
+                                          f"{native_result.error or native_result.first_error_line}")
+        elif geometry_preconditions(native_live)[2]:
+            RasMap.recompute_property_tables(nras.prj_file, native_proj / geom_text.name,
+                                             hecras_version=hecras_version, ras_object=nras)
+        if component_datasets.get("pipes"):
+            from ..RasProcess import RasProcess
+            import h5py
+
+            # Match the pipe qualification protocol and force native to replace the mesh.
+            networks = {path.split("/")[2] for path in component_datasets["pipes"]
+                        if path.startswith("Geometry/Pipe Networks/")}
+            with h5py.File(native_live, "r+") as f:
+                for name in networks:
+                    f[f"Geometry/Pipe Networks/{name}"].attrs["Version"] = np.bytes_("1.0.18")
+            RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version)
+            with h5py.File(native_live, "r") as f:
+                for name in networks:
+                    version = f[f"Geometry/Pipe Networks/{name}"].attrs["Version"]
+                    if _decode(version) != "1.0.19":
+                        raise RustPreprocessError(f"native run {k} did not rebuild pipe network {name!r}")
         if native_poisoned:
             stale = _unrecomputed(native_live, native_poisoned, staged_nan)
             if stale:
@@ -2830,6 +3010,31 @@ def validate_rust_equivalence(
             notes.append(f"{a}: {len(meta['long_faces'])} faces have more than {LONG_FACE_POINTS} profile "
                          f"points (L-1); native output on them is not reproducible.")
     report.stage2_coverage = _stage2_coverage(comparisons, written_sets)
+    for k, native in enumerate(native_hdfs, start=1):
+        reference = rust_hdf if k == 1 else native_hdfs[0]
+        with h5py.File(native, "r") as fn, h5py.File(reference, "r") as fr:
+            for component, paths in component_datasets.items():
+                for path in sorted(paths):
+                    a, b = fn.get(path), fr.get(path)
+                    if a is None or b is None or a.dtype != b.dtype:
+                        status = "missing_native" if a is None else "missing_rust" if b is None else "different"
+                        comparison = RustDatasetComparison(
+                            area=component, dataset=path, category="product", status=status, passed=False,
+                            dtype=str(b.dtype) if b is not None else "",
+                            shape_native=tuple(a.shape) if a is not None else (),
+                            shape_rust=tuple(b.shape) if b is not None else ())
+                        if a is not None and b is not None:
+                            comparison.labels.append(f"dtype differs (native {a.dtype}, Rust {b.dtype})")
+                    else:
+                        limit = _tolerance_for(tolerance, path) if a.dtype.kind == "f" else None
+                        comparison = _compare_plain(component, path, "product", a[()], b[()], limit, {}, max_ids)
+                    if k == 1:
+                        comparisons.append(comparison)
+                    elif not comparison.bitwise:
+                        report.native_nondeterminism.append({
+                            "run": k, "area": component, "dataset": path, "id_kind": comparison.id_kind,
+                            "n_ids_different": comparison.n_ids_different,
+                            "ids_different": comparison.ids_different})
     report.comparisons = comparisons
     lap("compare")
 
@@ -2853,25 +3058,29 @@ def validate_rust_equivalence(
                 datasets=sorted(cor), max_ids=max_ids)
         for c in report.corrected_departure:
             c.labels.append("corrected mode (informational)")
-        triggers = [a for a, m in area_meta.items() if m["composite_lc"] or m["mfn"]]
+        triggers = [a for a, m in area_meta.items() if m["composite_lc"]]
         if triggers:
             report.labels.setdefault("D-4", KNOWN_NATIVE_BEHAVIOURS["D-4"])
             report.labels.setdefault("D-5", KNOWN_NATIVE_BEHAVIOURS["D-5"])
         else:
             notes.append("Composite LC and Multiple Face Mann n are off in every area, so defects D-4 "
-                         "and D-5 cannot act; corrected mode is expected to equal native here.")
+                         "does not apply here. The units choice can still affect the tables.")
         lap("rust_corrected")
 
     # Optional: what the opt-in corrections change (informational; never compared to native).
     correction_bundle = None
-    if requested:
+    if requested or hecras_network_share_mfn_drop:
         correction_bundle = work / "rust_bundle_opt_in_corrected"
         c_report, _ = run_engine(
             engine, rust_hdf, out_bundle=correction_bundle, timeout=timeout,
             options=_engine_options(sort, units, threads, require_supported_version=strict,
-                                    corrections=requested, allow_unqualified_components=allow))
+                                    corrections=requested, allow_unqualified_components=allow,
+                                    hecras_network_share_mfn_drop=hecras_network_share_mfn_drop))
         c_manifest, c_arrays = load_bundle(correction_bundle)
         report.corrections_requested = list(requested)
+        if hecras_network_share_mfn_drop:
+            report.corrections_requested.append("network-share-mfn-drop")
+            report.labels.setdefault("D-5", KNOWN_NATIVE_BEHAVIOURS["D-5"])
         report.corrections = engine_corrections(c_report, c_manifest)
         report.correction_effect = _correction_effect(rust_arrays, c_arrays, max_ids)
         for name in requested:
@@ -2881,6 +3090,8 @@ def validate_rust_equivalence(
         flags = ", ".join(f"{ENGINE_CORRECTIONS[n]} (defect {CORRECTION_DEFECTS[n]})" for n in requested)
         applied = {c.get("id") for c in report.corrections}
         unchanged = [ENGINE_CORRECTIONS[n] for n in requested if CORRECTION_IDS[n] not in applied]
+        if hecras_network_share_mfn_drop:
+            flags = ", ".join(filter(None, (flags, "--hecras-network-share-mfn-drop (D-5)")))
         notes.append(
             f"Opt-in correction(s) {flags} were run separately, together; "
             + (f"they changed {len(changed)} dataset(s) of the uncorrected output (see the correction "

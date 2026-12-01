@@ -13,7 +13,7 @@ List of Functions:
 - invalidate_legacy_geometry_hdf_preprocessor_cache() - Backup-first,
   explicitly acknowledged recovery for exact HEC-RAS 5.x/6.x schemas
 - clear_geompre_hdf() - Deprecated compatibility wrapper for guarded recovery
-- compute_rust_experimental() - EXPERIMENTAL Rust 2D preprocessing into a geometry HDF copy
+- compute_rust_experimental() - EXPERIMENTAL Rust geometry preprocessing into a geometry HDF copy
 - validate_rust_equivalence() - EXPERIMENTAL native vs Rust equivalence harness
 
 Example Usage:
@@ -1826,45 +1826,31 @@ class GeomPreprocessor:
         correct_rotated_ellipse_crossings: bool = False,
         correct_composite_mask: bool = False,
         correct_face_mann_overrides: bool = False,
+        hecras_network_share_mfn_drop: bool = False,
         hecras_workers: Optional[int] = None,
     ) -> "RustPreprocessResult":
-        """EXPERIMENTAL: compute 2D property tables with the Rust preprocessor.
+        """Compute qualified geometry tables with the experimental Rust preprocessor.
 
-        Runs the external ``ras-preprocess`` engine on a HEC-RAS 7.0.1 or 7.0.2
-        geometry HDF and writes its 2D flow-area products (face profiles, face-point
-        elevations, Manning's n and classification families, face area tables
-        and cell volume tables) into a copy of that HDF. This is not a
-        drop-in replacement for native preprocessing: prove equivalence on your
-        own model with :meth:`validate_rust_equivalence` before any production
+        Writes 2D property tables for HEC-RAS 7.0.1 and 7.0.2 geometry HDFs.
+        In 7.0.2 the engine also supports 1D-only reaches, cross sections and
+        junctions without structures, and pipe networks, conduits and nodes.
+        Run :meth:`validate_rust_equivalence` on the model before production
         use. Every call emits :class:`ExperimentalWarning`.
 
-        The engine opens ``geom`` read-only and resolves its terrain and
-        layers relative to it. The products are validated (finite, contiguous,
-        monotone tables; each cell minimum at or below its face minima) and
-        written into existing datasets only, with exact readback and a
-        backup that is restored on any failure.
+        The engine reads the input without modifying it and resolves layers
+        relative to it. The 2D writer validates and updates existing datasets.
+        The engine's 1D and pipe writers validate and write their native HDF
+        layouts on a copy. Set ``RAS_COMMANDER_PREPROCESS_SCRIPTS`` to the
+        matching engine scripts directory if it is outside the build tree.
 
-        With ``restamp_currency=True`` (the default), each written area's
-        ``Property Tables Last Computed`` is set to the write time in native
-        HEC-RAS 7.0.1's format (local time, ``DDMONYYYY HH:MM:SS``), as a
-        native recompute does. ``Property Tables LC Hash`` is the only other
-        attribute native recomputation changes; it cannot be reproduced
-        exactly, so it keeps the source's value and an
-        :class:`ExperimentalWarning` says so. No other attribute is written
-        or created.
+        With ``restamp_currency=True``, the 2D writer updates existing
+        ``Property Tables Last Computed`` stamps and retains the source's
+        ``Property Tables LC Hash``. The pipe writer stamps rebuilt networks.
 
-        Geometry scope: the engine computes 2D flow-area tables only, and
-        refuses (before writing anything) a geometry that also holds 1D river
-        reaches or cross sections, 1D bridges, culverts or multiple-opening
-        structures, inline or lateral structures, storage areas or their
-        connections, pipe networks, conduits or nodes, or pump stations. It
-        counts the authored records of each component in the geometry HDF
-        (falling back to the plain-text ``.g##`` when the HDF lacks a table),
-        so an empty placeholder group is not a component. 2D/2D connections
-        (both sides 2D flow areas) are in scope. The refusal raises
-        :class:`RustPreprocessRefusedError` with ``components`` (each id and
-        count); preprocess such a geometry with native HEC-RAS, for example
-        :meth:`run_geometry_preprocessor`. There is no automatic fallback.
+        The engine refuses pump stations, 1D structures, storage areas and
+        their connections, mixed 1D/2D geometry, and older 1D and pipe layouts.
+        :class:`RustPreprocessRefusedError` exposes its reason and refused
+        components. Use :meth:`run_geometry_preprocessor` for native fallback.
 
         HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 and 7.0.2
         preprocessing. Geometry labeled ``"HEC-RAS 7.0.1 June 2026"`` or
@@ -1901,10 +1887,10 @@ class GeomPreprocessor:
           and land-cover parameters depend on cell order and on the RAS
           Mapper worker count). Recorded as ``hecras-composite-mask-stale``
           with the 2D ``areas`` it changed.
-        - ``correct_face_mann_overrides=True``: defect D-5 (Multiple Face
-          Mann n: the face base table loses ``LCMann Table`` overrides when
-          the calibration table's row count differs from the class count).
-          Recorded as ``hecras-face-mann-base-overrides`` with ``areas``.
+        - ``hecras_network_share_mfn_drop=True`` approximates the D-5
+          override loss observed on network shares when the calibration row
+          count differs from the class count. The engine applies the
+          overrides by default, following local-disk native preprocessing.
 
         Without the D-4 correction, the engine reproduces native for
         ``hecras_workers`` RAS Mapper worker threads (default 1, the count
@@ -1965,9 +1951,10 @@ class GeomPreprocessor:
                 uncorrected output.
             correct_composite_mask: Pass the engine's
                 ``--correct-composite-mask`` (defect D-4). Default ``False``.
-            correct_face_mann_overrides: Pass the engine's
-                ``--correct-face-mann-overrides`` (defect D-5). Default
-                ``False``.
+            correct_face_mann_overrides: Legacy keyword. Current builds
+                apply the overrides by default.
+            hecras_network_share_mfn_drop: Pass the D-5 network-share
+                approximation. Defaults to local-disk behavior.
             hecras_workers: The RAS Mapper worker-thread limit whose D-4
                 (Composite LC) result to reproduce, passed as
                 ``--hecras-workers``. ``None`` (default) uses the engine's
@@ -2022,6 +2009,7 @@ class GeomPreprocessor:
             correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
             correct_composite_mask=correct_composite_mask,
             correct_face_mann_overrides=correct_face_mann_overrides,
+            hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
             hecras_workers=hecras_workers,
         )
 
@@ -2051,6 +2039,7 @@ class GeomPreprocessor:
         correct_rotated_ellipse_crossings: bool = False,
         correct_composite_mask: bool = False,
         correct_face_mann_overrides: bool = False,
+        hecras_network_share_mfn_drop: bool = False,
         allow_unqualified_components: Sequence[str] = (),
     ) -> "RustEquivalenceReport":
         """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
@@ -2058,7 +2047,7 @@ class GeomPreprocessor:
         This is the qualification step for the experimental Rust
         preprocessor. It runs native HEC-RAS preprocessing and the Rust engine
         side by side on separate copies of the project and compares every
-        dataset of every 2D flow area of the two geometry HDFs.
+        2D flow-area dataset and each 1D and pipe dataset written by the engine.
 
         1. **Stage.** Copy the project into ``work_dir/staged`` (plan result
            HDFs are not copied). If its geometry HDF is not a complete
@@ -2075,11 +2064,10 @@ class GeomPreprocessor:
            back, restamping
            ``Property Tables Last Computed`` as
            :meth:`compute_rust_experimental` does.
-        3. **Native.** Copy the staged project to ``work_dir/native`` and run
-           :meth:`RasMap.recompute_property_tables` ``native_repeats`` times,
-           each on a fresh, poisoned copy of the staged geometry HDF, and
-           require every poisoned value to be recomputed. HEC-RAS runs only
-           through RAS Commander.
+        3. **Native.** Copy the staged project to ``work_dir/native`` and
+           recompute its 2D products through RAS Mapper, 1D products through
+           a geometry-only plan compute, and pipe products through a forced
+           native mesh rebuild. Each repeat starts from the same staged HDF.
         4. **Compare.** Per dataset: bitwise flag, values differing, maximum
            absolute difference, maximum float32 ulp, and the count and first
            IDs of differing cells, faces or face points (``Info``/``Values``
@@ -2087,14 +2075,14 @@ class GeomPreprocessor:
            too and must be identical.
 
         Known native behaviours are labeled, never hidden: D-4 (Composite LC,
-        reproduced for RAS Commander's 1-worker recompute) and D-5 (Multiple
-        Face Mann n) are copied by the compared engine run; with
-        ``include_corrected=True`` the departure from native of both
-        corrections together (with ``units="root"`` unless ``units`` is
+        reproduced for RAS Commander's 1-worker recompute) and local D-5
+        (Multiple Face Mann n) are followed by the compared engine run.
+        With ``include_corrected=True`` the departure from native of the
+        corrected Composite LC mask (with ``units="root"`` unless ``units`` is
         given, the engine's former corrected mode) is reported separately
         and does not affect the verdict. With
         ``native_repeats > 1``, datasets on which native runs disagree are
-        labeled N-1/N-2, and a Rust dataset equal to any native run passes.
+        labeled N-1/N-2. A 2D Rust dataset equal to any native run passes.
         Faces with more than 1,000 profile points (L-1) are listed.
 
         Coverage limits stated in every report: the engine's own
@@ -2131,7 +2119,7 @@ class GeomPreprocessor:
 
         The harness always compares the uncorrected engine output with
         native. With any of ``correct_rotated_ellipse_crossings`` (W-1),
-        ``correct_composite_mask`` (D-4) or ``correct_face_mann_overrides``
+        ``correct_composite_mask`` (D-4) or ``hecras_network_share_mfn_drop``
         (D-5) it also runs the engine once with every requested correction
         and reports, separately and without effect on the verdict, what they
         changed relative to the uncorrected output:
@@ -2158,9 +2146,8 @@ class GeomPreprocessor:
                 optional ``"*"`` default. Integer datasets are always exact.
             native_repeats: Native runs (>= 1); more runs detect native
                 nondeterminism.
-            include_corrected: Also run the engine with both D-4 and D-5
-                corrected (the former corrected mode) and report its
-                departure from native (informational).
+            include_corrected: Also run with the corrected D-4 mask and
+                report its departure from native (informational).
             engine_compare: Also run the engine's ``--compare`` against native
                 run 1 and attach its per-stage parity report.
             threads: Engine worker threads (see :meth:`compute_rust_experimental`).
@@ -2188,16 +2175,16 @@ class GeomPreprocessor:
             correct_composite_mask: Also run the engine with
                 ``--correct-composite-mask`` (D-4) and report its effect
                 (informational).
-            correct_face_mann_overrides: Also run the engine with
-                ``--correct-face-mann-overrides`` (D-5) and report its effect
-                (informational).
+            correct_face_mann_overrides: Legacy keyword. Current builds
+                apply the overrides by default.
+            hecras_network_share_mfn_drop: Run the engine's D-5 share
+                approximation separately and report its effect.
             allow_unqualified_components: Qualification only. Engine
                 component ids (for example ``("cross-sections",
                 "river-reaches", "lateral-structures")``, or ``"all"``) that the
-                engine processes the 2D tables of instead of refusing the
-                geometry (``--allow-unqualified-component``). The comparison
-                covers the 2D flow-area tables only; the components
-                themselves are never preprocessed by the engine.
+                engine may bypass for qualification
+                (``--allow-unqualified-component``). The comparison covers
+                the products actually written by the engine.
                 :meth:`compute_rust_experimental` has no such option. Default:
                 none, so a geometry with 1D, storage-area or pipe-network
                 components gives ``verdict="refused"`` with
@@ -2230,5 +2217,6 @@ class GeomPreprocessor:
             correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
             correct_composite_mask=correct_composite_mask,
             correct_face_mann_overrides=correct_face_mann_overrides,
+            hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
             allow_unqualified_components=allow_unqualified_components,
         )
