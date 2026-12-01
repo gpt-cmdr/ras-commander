@@ -299,7 +299,18 @@ the staged copy.
 |---|---|---|---|---:|
 | JunctionHydraulics g03 (`RasExamples`; structure-free geometry, plan 04) | 3 reaches, 12 cross sections, 1 junction | 27 1D datasets, 36,821 values, all bitwise | equivalent | 85 s |
 | Davis g02 (`RasExamples`, converted from 6.7 Beta 5 to 7.0.2; `allow_unqualified_components=["pump-stations"]`) | 2 2D areas; 1 pipe network, 132 conduits, 133 nodes; 1 pump station (not compared) | 87: 56 2D datasets and 31 pipe datasets (29 network, 2 conduit terrain profile; 133,736 values), all bitwise | equivalent | 53 s |
+| West Fork Calcasieu, structure-free 7.0.2 variant (the engine's `WF_xs_702_a`, made runnable as below) | 24 reaches, 1,808 cross sections, 10 junctions | 27 1D datasets, 182,018,577 values, all bitwise | equivalent | 19 min (native 1D compute 679 s) |
 | D1 Bald Eagle fixture (`compute_rust_experimental()` only, no HEC-RAS) | 178 cross sections | 25 written 1D datasets equal the native tables in the source | — | 4 s |
+
+The West Fork project's boundary DSS files are not retained. HEC-RAS checks
+every flow file of the project even for a geometry-only compute, and stops on
+the missing DSS files with an "errors were found preparing unsteady flow
+data" window that the dialog watchdog does not dismiss; the run then ends at
+the harness `timeout`. The engine's `scripts/xs_tables/runnable_copy.py`
+made a local copy runnable for plans 01 and 02 (constant inline hydrographs
+and a one-day window, through RAS Commander) before the harness ran. A large
+1D model needs a `timeout` above the native compute time, which is also the
+native geometry compute's `max_wait`.
 
 `compute_rust_experimental()` on the staged, converted Davis geometry is
 refused for its pump station (`reason="unqualified-geometry-components"`,

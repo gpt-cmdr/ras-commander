@@ -458,21 +458,25 @@ def test_1d_fixture_write_back_equals_native_tables(engine, tmp_path):
     assert result.writeback["backup"] is None
 
 
-WF_PROJECT = Path(os.environ.get(
-    "RAS_COMMANDER_RUST_WF_PROJECT", r"H:\Testing\fast-preprocess\evidence\scope-1d\runs\WF_xs_702_a"))
+# A local, runnable copy of the engine's retained structure-free West Fork variant
+# (H:\Testing\fast-preprocess\evidence\scope-1d\runs\WF_xs_702_a). Its boundary DSS file is
+# not retained, and HEC-RAS stops even a geometry-only compute on the unsteady-data
+# errors, so make the copy runnable first with the engine's
+# scripts/xs_tables/runnable_copy.py (inline hydrographs, one-day window, through RAS
+# Commander) for plans 01 and 02 (HEC-RAS checks both flow files), and point
+# RAS_COMMANDER_RUST_WF_PROJECT at it.
+WF_PROJECT = os.environ.get("RAS_COMMANDER_RUST_WF_PROJECT")
 
 
 def test_west_fork_structure_free_1d_matches_native_702(engine, hecras_702, tmp_path):
     """West Fork Calcasieu, structure-free 7.0.2 variant (1,808 sections, 24 reaches, 10 junctions).
 
-    The source folder is read only (it is the engine's retained evidence); the harness
-    copies it into ``work_dir`` on a local disk. Its boundary DSS file is not retained,
-    which a geometry-only compute does not need.
+    The harness copies the project into ``work_dir``; the source is not modified.
     """
-    if not (WF_PROJECT / "WF_WestForkCalcasieu.prj").is_file():
-        pytest.skip(f"West Fork structure-free project not found: {WF_PROJECT}")
+    if not WF_PROJECT or not (Path(WF_PROJECT) / "WF_WestForkCalcasieu.prj").is_file():
+        pytest.skip("RAS_COMMANDER_RUST_WF_PROJECT does not point at a runnable West Fork copy")
     report = GeomPreprocessor.validate_rust_equivalence(
-        WF_PROJECT, "01", work_dir=tmp_path / "work", engine_exe=engine, hecras_version="7.0.2",
+        Path(WF_PROJECT), "01", work_dir=tmp_path / "work", engine_exe=engine, hecras_version="7.0.2",
         plan_number="01")
     assert report.equivalent, report.to_markdown()
     assert report.refused is None
