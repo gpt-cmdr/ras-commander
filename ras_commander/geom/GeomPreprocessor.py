@@ -39,7 +39,12 @@ import warnings
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
-from .._data_errors import log_data_errors, read_data_errors, summarize_data_errors
+from .._data_errors import (
+    data_errors_identity,
+    log_data_errors,
+    read_data_errors,
+    summarize_data_errors,
+)
 from .._ras_text import _write_ras_text
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
@@ -336,6 +341,7 @@ class GeomPreprocessor:
                     ),
                 )
             process = None
+            prior_data_errors = None
             _watchdog = None
             stdio = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the outer finally
             child_monitor = {
@@ -409,6 +415,10 @@ class GeomPreprocessor:
                         invalidated_products = invalidate_products(geometry_hdf_path)
                         completion_contract["invalidated_products"] = invalidated_products
                     GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
+                # A report an earlier run left must never explain this one.
+                prior_data_errors = data_errors_identity(
+                    project_folder, project_name, plan_num
+                )
                 process = subprocess.Popen(
                     command_text,
                     cwd=str(project_folder),
@@ -484,25 +494,64 @@ class GeomPreprocessor:
                     if _watchdog:
                         _watchdog.stop()
                 finally:
-                    if single_plan_guard is not None and single_plan_guard.applied:
-                        # Restore the full plan list only once no engine is
-                        # using the project; otherwise keep the recoverable
-                        # backup and claim and fail with the recovery path.
-                        conflicts, inventory_complete = active_project_launches(prj_file)
-                        restore_outcome = single_plan_guard.restore(
-                            owned_quiescent=inventory_complete and not conflicts
-                        )
-                        completion_contract["single_plan_project"] = single_plan_guard.to_dict()
-                        if not restore_outcome.ok:
-                            raise RuntimeError(
-                                "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: "
-                                f"{restore_outcome.detail}"
+                    # Run both restorations even when the first one fails, so
+                    # a failed project restore never leaves the plan's run
+                    # flags disabled; report every failure together.
+                    restore_errors = []
+                    engines_active = False
+                    try:
+                        if single_plan_guard is not None and single_plan_guard.applied:
+                            # Restore the full plan list only once no engine is
+                            # using the project; otherwise keep the recoverable
+                            # backup and claim and fail with the recovery path.
+                            conflicts, inventory_complete = active_project_launches(prj_file)
+                            engines_active = bool(conflicts) or not inventory_complete
+                            restore_outcome = single_plan_guard.restore(
+                                owned_quiescent=not engines_active
                             )
-                    if restore_plan_settings and original_plan_text is not None:
-                        GeomPreprocessor._restore_plan_file(plan_path, original_plan_text)
-                        completion_contract["plan_restored"] = plan_path.read_bytes() == original_plan_text
-                        if not completion_contract["plan_restored"]:
-                            raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
+                            completion_contract["single_plan_project"] = single_plan_guard.to_dict()
+                            if not restore_outcome.ok:
+                                restore_errors.append(
+                                    "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: "
+                                    f"{restore_outcome.detail}"
+                                )
+                    except Exception as restore_exc:
+                        restore_errors.append(
+                            f"GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: {restore_exc}"
+                        )
+                    finally:
+                        if restore_plan_settings and original_plan_text is not None:
+                            completion_contract["plan_restored"] = False
+                            if engines_active:
+                                # Never write project files while an engine
+                                # may still read them.
+                                restore_errors.append(
+                                    "GEOMETRY_PLAN_RESTORE_DEFERRED: HEC-RAS engines "
+                                    "still use the project; plan settings were not "
+                                    f"restored in {plan_path.name}"
+                                )
+                            else:
+                                try:
+                                    GeomPreprocessor._restore_plan_file(
+                                        plan_path, original_plan_text
+                                    )
+                                    completion_contract["plan_restored"] = (
+                                        plan_path.read_bytes() == original_plan_text
+                                    )
+                                    if not completion_contract["plan_restored"]:
+                                        restore_errors.append(
+                                            "GEOMETRY_PLAN_RESTORE_FAILED: original "
+                                            "plan bytes differ"
+                                        )
+                                except Exception as plan_exc:
+                                    detail = str(plan_exc)
+                                    restore_errors.append(
+                                        detail
+                                        if detail.startswith("GEOMETRY_PLAN_RESTORE_FAILED")
+                                        else f"GEOMETRY_PLAN_RESTORE_FAILED: {detail}"
+                                    )
+                        if restore_errors:
+                            raise RuntimeError("; ".join(restore_errors))
 
             if process is None:
                 raise RuntimeError("HEC-RAS process was not started")
@@ -570,7 +619,11 @@ class GeomPreprocessor:
             # HEC-RAS records why it rejected the model data only in
             # <project>.p##.data_errors.txt; compute messages stay silent.
             data_errors_file, data_errors = read_data_errors(
-                project_folder, project_name, plan_num, modified_after=start_time
+                project_folder,
+                project_name,
+                plan_num,
+                modified_after=start_time,
+                prior_identity=prior_data_errors,
             )
 
             errors = []

@@ -1834,11 +1834,29 @@ class RasCmdr:
         return True
 
     @staticmethod
+    def _snapshot_data_errors(
+        compute_ras: 'RasPrj', plan_number: Union[str, Number]
+    ) -> Optional[tuple]:
+        """Snapshot an existing ``.p##.data_errors.txt`` before a launch. Never raises."""
+        from ._data_errors import data_errors_identity
+
+        try:
+            return data_errors_identity(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+            )
+        except Exception as exc:
+            logger.debug("Could not snapshot HEC-RAS data errors: %s", exc)
+            return None
+
+    @staticmethod
     def _record_data_errors(
         compute_ras: 'RasPrj',
         plan_number: Union[str, Number],
         start_time: float,
         execution_details: Dict[str, Any],
+        prior_identity: Optional[tuple] = None,
     ) -> list[str]:
         """Attach a fresh ``.p##.data_errors.txt`` report to a failed run.
 
@@ -1846,6 +1864,10 @@ class RasCmdr:
         a failed run otherwise reports just a verification failure. Adds
         ``data_errors`` to ``execution_details``, appends a summary to
         ``failure_detail`` and logs it at ERROR. Never raises.
+
+        ``prior_identity`` is the report's identity before the launch (from
+        ``_snapshot_data_errors``); a report this run did not rewrite is
+        ignored, so a quick retry never inherits an earlier failure.
         """
         from ._data_errors import log_data_errors, read_data_errors, summarize_data_errors
 
@@ -1855,6 +1877,7 @@ class RasCmdr:
                 compute_ras.project_name,
                 RasUtils.normalize_ras_number(plan_number),
                 modified_after=start_time,
+                prior_identity=prior_identity,
             )
         except Exception as exc:  # diagnostics must not mask the failure
             logger.debug("Could not read HEC-RAS data errors: %s", exc)
@@ -3305,6 +3328,7 @@ class RasCmdr:
         _active_failure_stage = None
         _deadline_monotonic = None
         _prior_result_artifact_snapshot = None
+        _prior_data_errors_identity = None
         _single_plan_guard = None
 
         def _record_async_stage(stage: str) -> None:
@@ -3786,6 +3810,11 @@ class RasCmdr:
                     )
                     _prior_result_artifact_snapshot = (
                         RasCmdr._snapshot_result_artifact(selected_result_path)
+                    )
+                    # A report left by an earlier run must never be read as
+                    # this run's failure, even when it is seconds old.
+                    _prior_data_errors_identity = RasCmdr._snapshot_data_errors(
+                        compute_ras, plan_number
                     )
                     # The public max_runtime budget measures the engine launch
                     # and completion path. Executable hashing, exact-plan
@@ -4367,7 +4396,11 @@ class RasCmdr:
             # otherwise be reported as an unverified success.
             if _did_execute and 'compute_ras' in locals():
                 if RasCmdr._record_data_errors(
-                    compute_ras, plan_number, start_time, _execution_details
+                    compute_ras,
+                    plan_number,
+                    start_time,
+                    _execution_details,
+                    prior_identity=_prior_data_errors_identity,
                 ) and _success:
                     _success = False
                     _execution_details["failure_stage"] = "hec_ras_data_errors"

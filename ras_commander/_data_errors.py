@@ -14,9 +14,10 @@ the only place this reason is recorded; compute messages report nothing.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from .LoggingConfig import get_logger
 
@@ -25,10 +26,35 @@ logger = get_logger(__name__)
 DATA_ERRORS_SUFFIX = ".data_errors.txt"
 _MAX_SUMMARY_MESSAGES = 5
 
+#: Identity of one report: (mtime_ns, size, sha256 of its bytes).
+DataErrorsIdentity = Tuple[int, int, str]
+
 
 def data_errors_path(project_folder: Path, project_name: str, plan_number: str) -> Path:
     """Return the data-errors report path for one plan."""
     return Path(project_folder) / f"{project_name}.p{plan_number}{DATA_ERRORS_SUFFIX}"
+
+
+def _identity(stat, data: bytes) -> DataErrorsIdentity:
+    return (stat.st_mtime_ns, stat.st_size, hashlib.sha256(data).hexdigest())
+
+
+def data_errors_identity(
+    project_folder: Path, project_name: str, plan_number: str
+) -> Optional[DataErrorsIdentity]:
+    """Snapshot the plan's existing report before a launch.
+
+    Pass the result to :func:`read_data_errors` as ``prior_identity`` after
+    the run: a report HEC-RAS did not rewrite then never explains the run,
+    however recent its timestamp. Returns None when no report exists.
+    """
+    path = data_errors_path(project_folder, project_name, plan_number)
+    try:
+        stat = path.stat()
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return _identity(stat, data)
 
 
 def parse_data_errors(text: str) -> list[str]:
@@ -67,6 +93,7 @@ def read_data_errors(
     project_name: str,
     plan_number: str,
     modified_after: Optional[float] = None,
+    prior_identity: Optional[DataErrorsIdentity] = None,
 ) -> tuple[Optional[Path], list[str]]:
     """Read a fresh, non-empty data-errors report.
 
@@ -76,6 +103,9 @@ def read_data_errors(
         plan_number: Two-digit plan number.
         modified_after: Ignore a report older than this epoch time (with one
             second of tolerance), so a stale report never explains a new run.
+        prior_identity: The report's identity from :func:`data_errors_identity`
+            before the launch. A report that still has this identity was not
+            written by the run and is ignored.
 
     Returns:
         The report path (or None when absent, stale or empty) and its messages.
@@ -90,10 +120,13 @@ def read_data_errors(
     if modified_after is not None and stat.st_mtime < modified_after - 1:
         return None, []
     try:
-        text = path.read_bytes().decode("utf-8", errors="replace")
+        data = path.read_bytes()
     except OSError as exc:
         logger.warning("Could not read HEC-RAS data errors from %s: %s", path.name, exc)
         return None, []
+    if prior_identity is not None and _identity(stat, data) == tuple(prior_identity):
+        return None, []
+    text = data.decode("utf-8", errors="replace")
     messages = parse_data_errors(text)
     return (path, messages) if messages else (None, [])
 

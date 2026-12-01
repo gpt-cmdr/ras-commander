@@ -183,6 +183,7 @@ def project_run(
     require_complete_products=False,
     max_wait=600,
     previous_process_inventory=(),
+    clear_messages=True,
 ):
     module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
     import psutil
@@ -279,6 +280,7 @@ def project_run(
         clear_geompre=clear_geompre,
         require_complete_products=require_complete_products,
         max_wait=max_wait,
+        clear_messages=clear_messages,
     )
     if verify_restoration:
         assert plan.read_bytes() == original
@@ -1103,3 +1105,87 @@ def test_child_wait_role_query_failure_is_retained(tmp_path, monkeypatch):
     )
     assert result["errors"] == ["role query failed"]
     assert calls == ["kill", "reap"]
+
+
+class _FailingProjectRestore:
+    """A single-plan guard whose project restoration always fails."""
+
+    applied = True
+
+    def __init__(self, *args, **kwargs):
+        self.owned_quiescent = None
+
+    def apply(self):
+        return None
+
+    def restore(self, *, owned_quiescent=True):
+        self.owned_quiescent = owned_quiescent
+        return SimpleNamespace(ok=False, detail="injected project restore failure")
+
+    def to_dict(self):
+        return {"applied": True, "restored": False}
+
+
+def _guard_project_restore(monkeypatch, *, engines_active):
+    module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
+    monkeypatch.setattr(module, "single_plan_project_required", lambda **kwargs: True)
+    monkeypatch.setattr(module, "SinglePlanProjectTransaction", _FailingProjectRestore)
+    monkeypatch.setattr(
+        module,
+        "active_project_launches",
+        lambda prj: (["Ras.exe PID 999"] if engines_active else [], True),
+    )
+
+
+def test_failed_project_restore_still_restores_plan_settings(tmp_path, monkeypatch):
+    # Greptile #922: the project-restore raise skipped the plan restore, so
+    # geometry_only left the plan's run flags disabled.
+    _guard_project_restore(monkeypatch, engines_active=False)
+    result, _ = project_run(tmp_path, monkeypatch)  # asserts the plan bytes
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "injected project restore failure" in result.error
+    assert result.completion_contract["plan_restored"] is True
+
+
+def test_plan_restore_is_deferred_while_engines_remain_active(tmp_path, monkeypatch):
+    _guard_project_restore(monkeypatch, engines_active=True)
+    result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in result.error
+    assert result.completion_contract["plan_restored"] is False
+    assert (
+        tmp_path / "Synthetic.p01"
+    ).read_bytes() != b"Geom File=g01\nRun UNet=-1\nRun HTab=0\n"
+
+
+def test_project_and_plan_restore_failures_are_both_reported(tmp_path, monkeypatch):
+    _guard_project_restore(monkeypatch, engines_active=False)
+
+    def fail_restore(path, original):
+        raise OSError("injected plan write failure")
+
+    monkeypatch.setattr(GP, "_restore_plan_file", fail_restore)
+    result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: injected project restore failure" in result.error
+    assert "GEOMETRY_PLAN_RESTORE_FAILED: injected plan write failure" in result.error
+    assert result.completion_contract["plan_restored"] is False
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("clear_messages", [True, False])
+def test_previous_data_errors_report_does_not_fail_a_retry(
+    tmp_path, monkeypatch, clear_messages
+):
+    # Greptile #922: with clear_messages=False a report left by a run seconds
+    # earlier passed the modified_after tolerance and failed the retry.
+    (tmp_path / "Synthetic.p01.data_errors.txt").write_text(
+        'River: "R"   Reach: "A"   RS: 1      BR\n - rejected by the previous run\n',
+        encoding="utf-8",
+    )
+    result, killed = project_run(tmp_path, monkeypatch, clear_messages=clear_messages)
+    assert result.success, result.error
+    assert result.data_errors == [] and result.data_errors_path is None
+    assert not killed

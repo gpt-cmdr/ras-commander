@@ -34,7 +34,22 @@ alone does not identify a development checkout.
   `execution_details["data_errors"]` and `failure_detail`, and a run that
   produces such a report now fails with `failure_stage="hec_ras_data_errors"`:
   with the default `verify=False` it used to return an unverified success
-  although HEC-RAS wrote no results.
+  although HEC-RAS wrote no results. Only a report the run wrote counts: the
+  report's identity (mtime, size, SHA-256) is recorded before launch, so a
+  report left by a previous attempt seconds earlier no longer fails a retry.
+- **Geometry preprocessing always restores the plan's run flags.** When
+  restoring the HEC-RAS 7.0.2 project plan list failed,
+  `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
+  left `Run HTab`/`Run UNet` changed. The plan is now restored in its own
+  cleanup step and both failures are reported together. While HEC-RAS engines
+  still use the project the plan is not written and the error names
+  `GEOMETRY_PLAN_RESTORE_DEFERRED`.
+- **`DialogWatchdog(owned_only=True)` checks process identity, not just PID.**
+  Each owned process is stored with its creation time, entries whose process
+  exited or whose PID now names another process are dropped, and the identity
+  is checked again before a dialog is dismissed. Before, a descendant PID was
+  kept forever, so a PID Windows reused could let another session's dialog be
+  dismissed.
 - **Cross-section HTAB authoring writes the record HEC-RAS reads.**
   `GeomCrossSection.set_xs_htab_params()`, `set_all_xs_htab_params()` and
   `optimize_xs_htab_from_results()` now write the native

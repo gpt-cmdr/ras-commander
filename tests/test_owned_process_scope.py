@@ -201,3 +201,126 @@ def test_geometry_only_launch_exposes_only_the_requested_plan_on_702(tmp_path, m
     guard = result.completion_contract["single_plan_project"]
     assert guard["launch_owner"] == "GeomPreprocessor.run_geometry_preprocessor"
     assert guard["restore"]["restored"] is True and guard["restore"]["proved"] is True
+
+
+class _FakeProcessTable:
+    """A process table in which a test can make Windows reuse a PID."""
+
+    class NoSuchProcess(Exception):
+        pass
+
+    class AccessDenied(Exception):
+        pass
+
+    def __init__(self):
+        # pid -> (create_time, name, children pids)
+        self.processes = {}
+
+    def Process(self, pid):
+        if pid not in self.processes:
+            raise self.NoSuchProcess(pid)
+        table = self
+
+        class _Proc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def create_time(self):
+                return table.processes[self.pid][0]
+
+            def name(self):
+                return table.processes[self.pid][1]
+
+            def children(self, recursive=False):
+                return [_Proc(child) for child in table.processes[self.pid][2]]
+
+        return _Proc(pid)
+
+
+@pytest.fixture
+def fake_processes(monkeypatch):
+    from ras_commander import RasDialogWatchdog as module
+
+    table = _FakeProcessTable()
+    monkeypatch.setattr(module, "psutil", table)
+    monkeypatch.setattr(module, "_PSUTIL", True)
+    return table
+
+
+def test_owned_only_drops_a_descendant_whose_pid_was_reused(fake_processes):
+    # Greptile/CodeRabbit #922: descendant PIDs were kept forever, so a PID
+    # Windows reused for another session's Ras.exe passed the ownership check.
+    fake_processes.processes = {100: (1000.0, "ras.exe", [200]), 200: (1001.0, "ras.exe", [])}
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    assert watchdog._collect_ras_pids() == {100, 200}
+
+    # The child exits; while its identity is unknown it is no longer watched.
+    fake_processes.processes = {100: (1000.0, "ras.exe", [])}
+    assert watchdog._collect_ras_pids() == {100}
+
+    # Windows hands PID 200 to an unrelated Ras.exe started later.
+    fake_processes.processes[200] = (5000.0, "ras.exe", [])
+    assert watchdog._collect_ras_pids() == {100}
+
+
+def test_owned_only_keeps_a_live_descendant_after_its_parent_exits(fake_processes):
+    fake_processes.processes = {100: (1000.0, "ras.exe", [200]), 200: (1001.0, "ras.exe", [])}
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    watchdog._collect_ras_pids()
+    del fake_processes.processes[100]
+    assert watchdog._collect_ras_pids() == {200}
+
+
+def test_owned_only_ignores_a_reused_root_pid(fake_processes):
+    fake_processes.processes = {100: (1000.0, "ras.exe", [])}
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    fake_processes.processes = {100: (7000.0, "ras.exe", [])}
+    assert watchdog._collect_ras_pids() == set()
+
+
+def test_owned_only_revalidates_identity_before_dismissing(fake_processes, monkeypatch):
+    from types import SimpleNamespace
+
+    from ras_commander import RasDialogWatchdog as module
+
+    fake_processes.processes = {100: (1000.0, "ras.exe", [200]), 200: (1001.0, "ras.exe", [])}
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    collect = watchdog._collect_ras_pids
+
+    def collect_then_reuse():
+        pids = collect()
+        # PID 200 exits and is reused between discovery and dismissal.
+        fake_processes.processes[200] = (9000.0, "ras.exe", [])
+        return pids
+
+    monkeypatch.setattr(watchdog, "_collect_ras_pids", collect_then_reuse)
+    monkeypatch.setattr(
+        module,
+        "win32gui",
+        SimpleNamespace(
+            EnumWindows=lambda callback, extra: callback(4242, extra),
+            IsWindowVisible=lambda hwnd: True,
+            GetClassName=lambda hwnd: module._DIALOG_CLASS,
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module,
+        "win32process",
+        SimpleNamespace(GetWindowThreadProcessId=lambda hwnd: (1, 200)),
+        raising=False,
+    )
+    dismissed = []
+    monkeypatch.setattr(watchdog, "_dismiss", lambda hwnd, pid: dismissed.append(pid))
+    watchdog._scan_and_dismiss()
+    assert dismissed == []
+
+    # The genuine owned child is still dismissed.
+    fake_processes.processes[200] = (1001.0, "ras.exe", [])
+    monkeypatch.setattr(watchdog, "_collect_ras_pids", collect)
+    watchdog._scan_and_dismiss()
+    assert dismissed == [200]

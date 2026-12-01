@@ -142,3 +142,72 @@ def test_compute_plan_reports_native_data_errors(rejected_bridge_project):
     assert details["failure_stage"] == "hec_ras_data_errors"
     assert any(NATIVE_MESSAGE in message for message in details["data_errors"])
     assert NATIVE_MESSAGE in details["failure_detail"]
+
+
+def test_report_identity_from_before_launch_is_ignored(tmp_path):
+    # Greptile #922: a report seconds old passed the modified_after check, so
+    # a quick retry inherited the previous run's failure.
+    from ras_commander._data_errors import data_errors_identity
+
+    report = tmp_path / "proj.p01.data_errors.txt"
+    report.write_text(NATIVE_REPORT, encoding="utf-8")
+    prior = data_errors_identity(tmp_path, "proj", "01")
+    start = time.time()
+    assert prior is not None
+    assert read_data_errors(
+        tmp_path, "proj", "01", modified_after=start, prior_identity=prior
+    ) == (None, [])
+
+    # The run rewrites the report: it now explains this run.
+    time.sleep(0.02)
+    report.write_text(NATIVE_REPORT, encoding="utf-8")
+    path, messages = read_data_errors(
+        tmp_path, "proj", "01", modified_after=start, prior_identity=prior
+    )
+    assert path == report and NATIVE_MESSAGE in messages[0]
+    assert data_errors_identity(tmp_path, "proj", "02") is None
+
+
+def _compute_route(tmp_path, monkeypatch, *, run_writes_report):
+    import test_702_plan_selection as harness
+
+    monkeypatch.setattr(
+        harness.RasTcu,
+        "status",
+        staticmethod(lambda **kwargs: harness.TcuStatus(True, "test", None, None, "simulated-accepted")),
+    )
+    source = tmp_path / "source"
+    harness._write_project(source)
+    # The previous attempt's report, written moments ago.
+    (source / "Demo.p03.data_errors.txt").write_text(NATIVE_REPORT, encoding="utf-8")
+    executable = harness._make_executable(tmp_path, harness.RELEASE_702)
+    ras_obj = harness._ComputeRas(source, executable, "7.0.2")
+    harness._patch_compute_route(monkeypatch)
+    if run_writes_report:
+        rascmdr_module = harness.rascmdr_module
+        launch = rascmdr_module.subprocess.Popen
+
+        def rewriting_launch(argv, **kwargs):
+            time.sleep(0.02)
+            (Path(kwargs["cwd"]) / "Demo.p03.data_errors.txt").write_text(
+                NATIVE_REPORT, encoding="utf-8"
+            )
+            return launch(argv, **kwargs)
+
+        monkeypatch.setattr(rascmdr_module.subprocess, "Popen", rewriting_launch)
+    return RasCmdr.compute_plan("03", ras_object=ras_obj, force_rerun=True)
+
+
+def test_compute_plan_retry_does_not_inherit_previous_data_errors(tmp_path, monkeypatch):
+    result = _compute_route(tmp_path, monkeypatch, run_writes_report=False)
+    details = result.execution_details
+    assert "data_errors" not in details
+    assert details["failure_stage"] != "hec_ras_data_errors"
+
+
+def test_compute_plan_reports_data_errors_this_run_wrote(tmp_path, monkeypatch):
+    result = _compute_route(tmp_path, monkeypatch, run_writes_report=True)
+    details = result.execution_details
+    assert not result.success
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert any(NATIVE_MESSAGE in message for message in details["data_errors"])
