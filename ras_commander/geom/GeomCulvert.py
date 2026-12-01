@@ -7,6 +7,8 @@ files (.g##), including single-barrel ``Culvert=`` records and real-world
 """
 
 import json
+import sys
+import warnings
 from importlib import resources
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -36,6 +38,21 @@ _CULVERT_TAXONOMY_SHAPES = {
     int(shape["code"]): shape
     for shape in _CULVERT_TAXONOMY["shapes"]
 }
+
+
+def _caller_stacklevel() -> int:
+    """Stack level of the first frame outside ras_commander, for warnings."""
+    package_dir = Path(__file__).resolve().parent.parent
+    frame = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        try:
+            Path(frame.f_code.co_filename).resolve().relative_to(package_dir)
+        except ValueError:
+            break
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _shape_name_lookup() -> Dict[str, int]:
@@ -142,18 +159,20 @@ class GeomCulvert:
         'entranceloss': 'EntranceLoss',
         'exit_loss': 'ExitLoss',
         'exitloss': 'ExitLoss',
+        # HEC-RAS "Chart #" and "Scale#" (RASMapper ChartID/ScaleID).
+        'chart_id': 'ChartID',
+        'chartid': 'ChartID',
+        'chart#': 'ChartID',
+        'chart': 'ChartID',
+        'scale_id': 'ScaleID',
+        'scaleid': 'ScaleID',
+        'scale#': 'ScaleID',
+        'scale': 'ScaleID',
+        # Deprecated names; resolved by _resolve_deprecated_chart_scale().
         'inlet_type': 'InletType',
         'inlettype': 'InletType',
-        'chart_id': 'InletType',
-        'chartid': 'InletType',
-        'chart#': 'InletType',
-        'chart': 'InletType',
         'outlet_type': 'OutletType',
         'outlettype': 'OutletType',
-        'scale_id': 'OutletType',
-        'scaleid': 'OutletType',
-        'scale#': 'OutletType',
-        'scale': 'OutletType',
         'upstream_invert': 'UpstreamInvert',
         'upstreaminvert': 'UpstreamInvert',
         'upstream_station': 'UpstreamStation',
@@ -191,11 +210,16 @@ class GeomCulvert:
         'ManningsN',
         'EntranceLoss',
         'ExitLoss',
-        'InletType',
-        'OutletType',
+        'ChartID',
+        'ScaleID',
         'UpstreamInvert',
         'DownstreamInvert',
     )
+
+    # Deprecated column names for HEC-RAS "Chart #" and "Scale#". They are not
+    # inlet and outlet types. get_culverts() still returns them as duplicate
+    # columns, and the authoring methods accept them with a DeprecationWarning.
+    DEPRECATED_FIELD_NAMES = {'InletType': 'ChartID', 'OutletType': 'ScaleID'}
 
     @staticmethod
     def _find_bridge(lines: List[str], river: str, reach: str, rs: str) -> Optional[int]:
@@ -425,8 +449,8 @@ class GeomCulvert:
         index: int,
     ) -> None:
         """Validate Chart # and Scale# against the selected taxonomy shape."""
-        chart_id = normalized.get("InletType")
-        scale_id = normalized.get("OutletType")
+        chart_id = normalized.get("ChartID")
+        scale_id = normalized.get("ScaleID")
         shape_code = normalized["Shape"]
         shape_name = shape_spec["ras_commander_shape_name"]
 
@@ -498,6 +522,39 @@ class GeomCulvert:
         return normalized
 
     @staticmethod
+    def _resolve_deprecated_chart_scale(record: Dict[str, Any], index: int = 0) -> Dict[str, Any]:
+        """Map deprecated InletType/OutletType to ChartID/ScaleID.
+
+        A record read by get_culverts() carries both names with equal values
+        and passes silently. A record that sets only the deprecated name gets a
+        DeprecationWarning. Different values under both names are ambiguous and
+        raise ValueError.
+        """
+        record = dict(record)
+        for old, new in GeomCulvert.DEPRECATED_FIELD_NAMES.items():
+            if old not in record:
+                continue
+            old_value = record.pop(old)
+            if GeomCulvert._is_missing(old_value):
+                continue
+            new_value = record.get(new)
+            if GeomCulvert._is_missing(new_value):
+                warnings.warn(
+                    f"Culvert field '{old}' is deprecated; it holds HEC-RAS "
+                    f"'{GeomCulvert._gui_label(new)}'. Use '{new}' instead.",
+                    DeprecationWarning,
+                    stacklevel=_caller_stacklevel(),
+                )
+                record[new] = old_value
+            elif GeomCulvert._parse_int(old_value) != GeomCulvert._parse_int(new_value):
+                raise ValueError(
+                    f"Culvert record {index} sets {new}={new_value!r} and the "
+                    f"deprecated {old}={old_value!r}. Set only {new} "
+                    f"(HEC-RAS '{GeomCulvert._gui_label(new)}')."
+                )
+        return record
+
+    @staticmethod
     def _normalize_barrel_stations(record: Dict[str, Any]) -> List[Tuple[float, float]]:
         """Normalize barrel station data into upstream/downstream station pairs."""
         barrel_stations = record.get('BarrelStations')
@@ -545,6 +602,7 @@ class GeomCulvert:
     def _normalize_record(record: Dict[str, Any], index: int = 0) -> Dict[str, Any]:
         """Validate and normalize a culvert record for writing."""
         record = GeomCulvert._normalize_aliases(record)
+        record = GeomCulvert._resolve_deprecated_chart_scale(record, index)
 
         shape = GeomCulvert._shape_code(record.get('Shape'))
         if shape is None:
@@ -568,8 +626,8 @@ class GeomCulvert:
             'ManningsN': GeomCulvert._parse_float(record.get('ManningsN')),
             'EntranceLoss': GeomCulvert._parse_float(record.get('EntranceLoss')),
             'ExitLoss': GeomCulvert._parse_float(record.get('ExitLoss')),
-            'InletType': GeomCulvert._parse_int(record.get('InletType')),
-            'OutletType': GeomCulvert._parse_int(record.get('OutletType')),
+            'ChartID': GeomCulvert._parse_int(record.get('ChartID')),
+            'ScaleID': GeomCulvert._parse_int(record.get('ScaleID')),
             'UpstreamInvert': GeomCulvert._parse_float(record.get('UpstreamInvert')),
             'DownstreamInvert': GeomCulvert._parse_float(record.get('DownstreamInvert')),
             'BottomN': GeomCulvert._parse_float(record.get('BottomN')),
@@ -703,8 +761,8 @@ class GeomCulvert:
             'ManningsN': None,
             'EntranceLoss': None,
             'ExitLoss': None,
-            'InletType': None,
-            'OutletType': None,
+            'ChartID': None,
+            'ScaleID': None,
             'UpstreamInvert': None,
             'UpstreamStation': None,
             'DownstreamInvert': None,
@@ -729,8 +787,9 @@ class GeomCulvert:
         data['ManningsN'] = GeomCulvert._parse_float(parts[4]) if len(parts) > 4 else None
         data['EntranceLoss'] = GeomCulvert._parse_float(parts[5]) if len(parts) > 5 else None
         data['ExitLoss'] = GeomCulvert._parse_float(parts[6]) if len(parts) > 6 else None
-        data['InletType'] = GeomCulvert._parse_int(parts[7]) if len(parts) > 7 else None
-        data['OutletType'] = GeomCulvert._parse_int(parts[8]) if len(parts) > 8 else None
+        # Fields 7 and 8 are HEC-RAS "Chart #" and "Scale#".
+        data['ChartID'] = GeomCulvert._parse_int(parts[7]) if len(parts) > 7 else None
+        data['ScaleID'] = GeomCulvert._parse_int(parts[8]) if len(parts) > 8 else None
         data['UpstreamInvert'] = GeomCulvert._parse_float(parts[9]) if len(parts) > 9 else None
 
         next_idx = line_idx + 1
@@ -879,8 +938,8 @@ class GeomCulvert:
                 record['ManningsN'],
                 record['EntranceLoss'],
                 record['ExitLoss'],
-                record['InletType'],
-                record['OutletType'],
+                record['ChartID'],
+                record['ScaleID'],
                 record['UpstreamInvert'],
                 record['DownstreamInvert'],
                 record['NumBarrels'],
@@ -907,8 +966,8 @@ class GeomCulvert:
                 record['ManningsN'],
                 record['EntranceLoss'],
                 record['ExitLoss'],
-                record['InletType'],
-                record['OutletType'],
+                record['ChartID'],
+                record['ScaleID'],
                 record['UpstreamInvert'],
                 record['UpstreamStation'],
                 record['DownstreamInvert'],
@@ -940,6 +999,17 @@ class GeomCulvert:
         return output
 
     @staticmethod
+    def _with_deprecated_columns(df: pd.DataFrame) -> pd.DataFrame:
+        """Add the deprecated InletType/OutletType duplicates after ScaleID."""
+        if df.empty or 'ScaleID' not in df.columns:
+            return df
+        position = df.columns.get_loc('ScaleID') + 1
+        for offset, (old, new) in enumerate(GeomCulvert.DEPRECATED_FIELD_NAMES.items()):
+            if old not in df.columns:
+                df.insert(position + offset, old, df[new])
+        return df
+
+    @staticmethod
     @log_call
     def get_culverts(geom_file: Union[str, Path],
                     river: str,
@@ -965,8 +1035,10 @@ class GeomCulvert:
             - ManningsN: Manning's roughness coefficient
             - EntranceLoss: Entrance loss coefficient (Ke)
             - ExitLoss: Exit loss coefficient
-            - InletType: Inlet control type code
-            - OutletType: Outlet control type code
+            - ChartID: HEC-RAS "Chart #" (FHWA inlet-control chart)
+            - ScaleID: HEC-RAS "Scale#" (inlet configuration on that chart)
+            - InletType, OutletType: Deprecated duplicates of ChartID and
+                ScaleID, kept for backward compatibility
             - UpstreamInvert: Upstream invert elevation
             - UpstreamStation: Upstream station location
             - DownstreamInvert: Downstream invert elevation
@@ -1024,7 +1096,7 @@ class GeomCulvert:
                 logger.debug(f"No culverts found at {river}/{reach}/RS {rs}")
                 return pd.DataFrame()
 
-            df = pd.DataFrame(culverts)
+            df = GeomCulvert._with_deprecated_columns(pd.DataFrame(culverts))
             logger.debug(f"Found {len(df)} culverts at {river}/{reach}/RS {rs}")
             return df
 
@@ -1112,7 +1184,7 @@ class GeomCulvert:
 
                 i += 1
 
-            df = pd.DataFrame(all_culverts)
+            df = GeomCulvert._with_deprecated_columns(pd.DataFrame(all_culverts))
             logger.debug(f"Found {len(df)} total culverts in {geom_file.name}")
             return df
 

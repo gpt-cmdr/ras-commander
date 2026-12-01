@@ -113,17 +113,17 @@
         },
         {
           "index": 7,
-          "name": "InletType",
+          "name": "ChartID",
           "gui_label": "Chart #",
           "validation": "chart_id in selected shape allowed_charts",
-          "api_note": "Legacy ras-commander field name; HEC-RAS GUI nomenclature is Chart #."
+          "api_note": "HEC-RAS GUI nomenclature is Chart #. Deprecated ras-commander alias: InletType."
         },
         {
           "index": 8,
-          "name": "OutletType",
+          "name": "ScaleID",
           "gui_label": "Scale#",
           "validation": "scale_id allowed for selected chart",
-          "api_note": "Legacy ras-commander field name; HEC-RAS GUI nomenclature is Scale#."
+          "api_note": "HEC-RAS GUI nomenclature is Scale#. Deprecated ras-commander alias: OutletType."
         },
         {
           "index": 9,
@@ -221,17 +221,17 @@
         },
         {
           "index": 7,
-          "name": "InletType",
+          "name": "ChartID",
           "gui_label": "Chart #",
           "validation": "chart_id in selected shape allowed_charts",
-          "api_note": "Legacy ras-commander field name."
+          "api_note": "HEC-RAS GUI nomenclature is Chart #. Deprecated ras-commander alias: InletType."
         },
         {
           "index": 8,
-          "name": "OutletType",
+          "name": "ScaleID",
           "gui_label": "Scale#",
           "validation": "scale_id allowed for selected chart",
-          "api_note": "Legacy ras-commander field name."
+          "api_note": "HEC-RAS GUI nomenclature is Scale#. Deprecated ras-commander alias: OutletType."
         },
         {
           "index": 9,
