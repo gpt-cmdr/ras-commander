@@ -9,6 +9,29 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **1D geometry authoring: vertical faces, new ineffective records, reaches
+  and junctions.**
+    - `GeomCrossSection.set_station_elevation()` accepts two consecutive points
+      at one station, which is how HEC-RAS represents a vertical face, and writes
+      them in the order given. A decreasing station or a third point at one
+      station raises `ValueError` before the file changes. **Behavior change:**
+      input is no longer re-sorted, so out-of-order stations that were silently
+      sorted before now raise.
+    - `GeomCrossSection.set_ineffective_flow()` creates a `#XS Ineff=` record
+      on a cross section that has none (normal or blocked mode), in the layout
+      and position HEC-RAS writes. Ineffective values now use the shortest text
+      that fits each 8-character field (`210`, `952.5518`) instead of two fixed
+      decimals, which previously rounded values such as `952.5518` to `952.55`.
+      Header rewrites use the native `#XS Ineff= 2 , 0` spacing.
+    - New `GeomNetwork` class: `add_reach()` writes a `River Reach=` block with
+      its centerline and cross sections (`build_cross_section()` results or
+      native node blocks), `add_junction()` writes a `Junct Name=` confluence or
+      flow split, and `get_junctions()` reads junctions (schema
+      `geometry_junctions`; `SCHEMA_VERSION` 1.35).
+    - Removing a native record, reach or junction from the `JunctionHydraulics`
+      (6.30) and Example 24 (6.50) geometries and re-adding it through these
+      methods reproduces the file byte for byte. HEC-RAS 7.0.2 preprocessed the
+      authored geometry without errors and ran the unsteady plan to completion.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

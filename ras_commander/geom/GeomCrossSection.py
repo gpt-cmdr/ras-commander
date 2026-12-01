@@ -388,6 +388,12 @@ class GeomCrossSection:
         value is snapped to the exact bank value (avoiding near-duplicate points).
         Otherwise, a new point is interpolated and inserted.
 
+        Stations must be non-decreasing in the order supplied. Two consecutive
+        points may share a station to describe a vertical face (for example a
+        wall or channel bank), as HEC-RAS allows; their order is preserved
+        because it defines whether the face rises or falls. A third point at
+        the same station, or a decreasing station, raises ``ValueError``.
+
         Args:
             sta_elev_df: Station/elevation data
             bank_left: Left bank station
@@ -400,10 +406,8 @@ class GeomCrossSection:
         result_df = sta_elev_df.copy()
         result_df['Station'] = pd.to_numeric(result_df['Station'], errors='raise')
         result_df['Elevation'] = pd.to_numeric(result_df['Elevation'], errors='raise')
-        result_df = result_df.sort_values('Station').reset_index(drop=True)
-
-        if result_df['Station'].duplicated().any():
-            raise ValueError("Station values must be unique")
+        result_df = result_df.reset_index(drop=True)
+        GeomCrossSection._validate_station_order(result_df['Station'].to_numpy(dtype=float))
 
         for bank_sta, label in [(bank_left, "left"), (bank_right, "right")]:
             if bank_sta is None:
@@ -425,21 +429,31 @@ class GeomCrossSection:
             min_idx = np.argmin(diffs)
 
             if diffs[min_idx] <= tolerance:
-                # Snap existing station to exact bank value
+                # Snap existing station to exact bank value. Both points of a
+                # vertical face move together so the face stays vertical.
                 old_sta = stations[min_idx]
-                result_df.iloc[min_idx, result_df.columns.get_loc('Station')] = bank_sta
+                snap_mask = stations == old_sta
+                result_df.loc[snap_mask, 'Station'] = bank_sta
+                GeomCrossSection._validate_station_order(
+                    result_df['Station'].to_numpy(dtype=float)
+                )
                 logger.debug(
                     f"Snapped {label} bank station {old_sta} -> {bank_sta} "
                     f"(diff={diffs[min_idx]:.6f})"
                 )
             else:
-                # Interpolate elevation at bank station and insert new point
+                # Interpolate elevation at bank station and insert new point.
+                # The bank is more than ``tolerance`` from every existing
+                # station, so it never falls on a vertical face.
                 elevations = result_df['Elevation'].values
                 bank_elev = np.interp(bank_sta, stations, elevations)
+                insert_at = int(np.searchsorted(stations, bank_sta, side='right'))
 
                 new_row = pd.DataFrame({'Station': [bank_sta], 'Elevation': [bank_elev]})
-                result_df = pd.concat([result_df, new_row], ignore_index=True)
-                result_df = result_df.sort_values('Station').reset_index(drop=True)
+                result_df = pd.concat(
+                    [result_df.iloc[:insert_at], new_row, result_df.iloc[insert_at:]],
+                    ignore_index=True,
+                )
 
                 logger.debug(
                     f"Interpolated {label} bank at station {bank_sta:.2f}, "
@@ -447,6 +461,35 @@ class GeomCrossSection:
                 )
 
         return result_df
+
+    @staticmethod
+    def _validate_station_order(stations: np.ndarray) -> None:
+        """Reject decreasing stations and more than two points per station.
+
+        HEC-RAS accepts two consecutive points at one station (a vertical
+        face) but rejects a station that is lower than the preceding one.
+        """
+        if len(stations) == 0:
+            return
+        if not np.isfinite(stations).all():
+            raise ValueError("Station values must be finite")
+        steps = np.diff(stations)
+        decreasing = np.flatnonzero(steps < 0)
+        if decreasing.size:
+            idx = int(decreasing[0])
+            raise ValueError(
+                "Stations must be in ascending order: station "
+                f"{stations[idx + 1]:g} (point {idx + 2}) follows {stations[idx]:g}. "
+                "HEC-RAS rejects decreasing stations; two consecutive equal "
+                "stations are allowed for a vertical face."
+            )
+        repeated = steps == 0
+        if np.any(repeated[1:] & repeated[:-1]):
+            idx = int(np.flatnonzero(repeated[1:] & repeated[:-1])[0])
+            raise ValueError(
+                f"More than two consecutive points at station {stations[idx]:g}; "
+                "a vertical face uses exactly two points at one station."
+            )
 
     @staticmethod
     def _format_numeric(value: float) -> str:
@@ -2693,13 +2736,18 @@ class GeomCrossSection:
         - Existing points within 0.005 units of a bank station are snapped to
           the exact bank value rather than inserting a near-duplicate point
         - Maximum 500 points per cross section (HEC-RAS hard limit)
+        - Stations must be non-decreasing in the order given. Two consecutive
+          points at the same station describe a vertical face (wall) and are
+          written in the order supplied; a decreasing station, or a third point
+          at one station, raises ``ValueError``. Input is no longer re-sorted.
 
         Parameters:
             geom_file (Union[str, Path]): Path to geometry file
             river (str): River name
             reach (str): Reach name
             rs (str): River station
-            sta_elev_df (pd.DataFrame): DataFrame with 'Station' and 'Elevation' columns
+            sta_elev_df (pd.DataFrame): DataFrame with 'Station' and 'Elevation' columns,
+                                        ordered by non-decreasing station
             bank_left (Optional[float]): Left bank station. If provided, updates bank in file.
                                          If None, reads existing banks and interpolates them.
             bank_right (Optional[float]): Right bank station. If provided, updates bank in file.
@@ -3975,12 +4023,45 @@ class GeomCrossSection:
         edit retains the numeric record verbatim. Changing the block count
         replaces only its records, preserving subsequent cross-section data.
 
+        Creating a record: when the cross section has no ``#XS Ineff=`` block,
+        one is created in the layout HEC-RAS writes -- the header
+        (``#XS Ineff= 2 , 0`` or ``#XS Ineff= 1 ,-1``), the 8-character
+        fixed-width ``left right elevation`` triplets, then ``Permanent Ineff=``
+        with one right-aligned ``T``/``F`` per row. The block is inserted
+        directly after the ``#Mann=`` data (after a ``Levee=`` line when one
+        follows the Manning's data), which places it before ``Bank Sta=``.
+        Every other line of the file is unchanged.
+
+        - Normal mode (``fmt_flag=0``) requires exactly two rows: row 0 is the
+          left area (``right_station`` = left activation station) and row 1 the
+          right area (``left_station`` = right activation station). Use NaN (or
+          0) for the unbounded outer endpoint and NaN station plus elevation for
+          an undefined side.
+        - Blocked mode (``fmt_flag=-1``) takes one row per block with finite
+          ``left_station < right_station`` and an elevation; blocks must be in
+          ascending, non-overlapping station order.
+        - ``fmt_flag=None`` creates a normal-mode record.
+        - An empty DataFrame does not create a record (no write).
+
         Raises:
             FileNotFoundError: Geometry file does not exist.
-            ValueError: Missing cross section/record, invalid fields or flags.
+            ValueError: Missing cross section, invalid fields or flags.
                 Validation completes before backup creation or mutation.
+
+        Example:
+            >>> blocks = pd.DataFrame({
+            ...     "left_station": [0.0, 900.0],
+            ...     "right_station": [300.0, 1200.0],
+            ...     "elevation": [952.5, 951.0],
+            ... })
+            >>> GeomCrossSection.set_ineffective_flow(
+            ...     "Muncie.g01", "White", "Muncie", "15696.24", blocks,
+            ...     fmt_flag=-1, permanent_flags=[False, True],
+            ... )
         """
         geom_file = Path(geom_file)
+        if not geom_file.exists():
+            raise FileNotFoundError(f"Geometry file not found: {geom_file}")
         with geom_file.open(
             "r", encoding="utf-8", errors="surrogateescape", newline=""
         ) as stream:
@@ -4016,41 +4097,18 @@ class GeomCrossSection:
             # Prepare all replacements before any destructive operation.
             replacements = []
             if not same_values:
-                fields = []
-                for value in array.ravel():
-                    field = (
-                        " " * 8
-                        if np.isnan(value)
-                        else GeomParser.format_fixed_width(
-                            [value], column_width=8, precision=2
-                        )[0].rstrip("\n")
-                    )
-                    if len(field) != 8:
-                        raise ValueError(
-                            "Ineffective flow value exceeds its 8-character field"
-                        )
-                    fields.append(field)
-                data_lines = [
-                    "".join(fields[offset : offset + GeomCrossSection.VALUES_PER_LINE])
-                    + "\n"
-                    for offset in range(
-                        0, len(fields), GeomCrossSection.VALUES_PER_LINE
-                    )
-                ]
+                data_lines = GeomCrossSection._format_ineffective_data_lines(array)
                 replacements.append((header_idx + 1, data_end, data_lines))
             if count != len(old_frame) or write_fmt != old_fmt:
                 replacements.append(
                     (
                         header_idx,
                         header_idx + 1,
-                        [f"#XS Ineff= {count} ,{write_fmt} \n"],
+                        [GeomCrossSection._ineffective_header_line(count, write_fmt)],
                     )
                 )
             if permanent_flags != old_flags or count != len(old_frame):
-                flag_line = (
-                    "".join(f"{'T' if flag else 'F':>8}" for flag in permanent_flags)
-                    + "\n"
-                )
+                flag_line = GeomCrossSection._ineffective_flag_line(permanent_flags)
                 if permanent_idx is None:
                     replacements.append(
                         (data_end, data_end, ["Permanent Ineff=\n", flag_line])
@@ -4068,7 +4126,161 @@ class GeomCrossSection:
                 f"Updated ineffective flow for {river}/{reach}/RS {rs}: {count} rows written"
             )
             return
-        raise ValueError(f"#XS Ineff block not found for {river}/{reach}/RS {rs}")
+
+        # No record exists: create one in the native HEC-RAS layout.
+        write_fmt = 0 if fmt_flag is None else fmt_flag
+        GeomCrossSection._validate_new_ineffective_values(array, write_fmt)
+        if count == 0:
+            logger.info(
+                f"No ineffective flow rows supplied for {river}/{reach}/RS {rs}; "
+                "no record created"
+            )
+            return
+        insert_idx = GeomCrossSection._ineffective_insert_index(lines, xs_idx)
+        block = (
+            [GeomCrossSection._ineffective_header_line(count, write_fmt)]
+            + GeomCrossSection._format_ineffective_data_lines(array)
+            + ["Permanent Ineff=\n", GeomCrossSection._ineffective_flag_line(permanent_flags)]
+        )
+        lines[insert_idx:insert_idx] = block
+        backup_path = GeomParser.create_backup(geom_file)
+        logger.debug(f"Created backup: {backup_path}")
+        _write_ras_text(
+            geom_file, "".join(lines), encoding="utf-8", errors="surrogateescape"
+        )
+        logger.info(
+            f"Created ineffective flow record for {river}/{reach}/RS {rs}: "
+            f"{count} rows, format flag {write_fmt}"
+        )
+
+    @staticmethod
+    def _ineffective_header_line(count: int, fmt_flag: int) -> str:
+        """Native header, e.g. ``#XS Ineff= 2 , 0`` or ``#XS Ineff= 1 ,-1``."""
+        return f"#XS Ineff= {int(count)} ,{int(fmt_flag):2d} \n"
+
+    @staticmethod
+    def _ineffective_flag_line(permanent_flags: Sequence[bool]) -> str:
+        """Native ``Permanent Ineff=`` data line: one right-aligned T/F per row."""
+        return "".join(f"{'T' if flag else 'F':>8}" for flag in permanent_flags) + "\n"
+
+    @staticmethod
+    def _format_native_field(value: float, width: int = 8) -> str:
+        """Format a scalar the way HEC-RAS fills a fixed-width geometry field.
+
+        HEC-RAS writes the shortest text that fits: ``210`` not ``210.00``,
+        ``81.9``, ``952.5518``, and ``.5`` without a leading zero. Digits are
+        dropped only when the value does not otherwise fit the field.
+        """
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"Fixed-width value must be finite, got {value!r}")
+
+        def _trim(text: str) -> str:
+            if "." in text:
+                text = text.rstrip("0").rstrip(".")
+            if text in ("-0", ""):
+                text = "0"
+            if text.startswith("0.") and len(text) > 2:
+                text = text[1:]
+            elif text.startswith("-0.") and len(text) > 3:
+                text = "-" + text[2:]
+            return text
+
+        text = _trim(repr(value)) if "e" not in repr(value).lower() else ""
+        if not text or len(text) > width:
+            for decimals in range(width, -1, -1):
+                text = _trim(f"{value:.{decimals}f}")
+                if len(text) <= width:
+                    break
+        if len(text) > width:
+            raise ValueError(
+                f"Value {value!r} cannot be represented in a {width}-character field"
+            )
+        return text.rjust(width)
+
+    @staticmethod
+    def _format_ineffective_data_lines(array: np.ndarray) -> List[str]:
+        """Format ineffective triplets into native 8-character fixed-width lines."""
+        fields = []
+        for value in np.asarray(array, dtype=float).ravel():
+            if np.isnan(value):
+                fields.append(" " * 8)
+                continue
+            try:
+                fields.append(GeomCrossSection._format_native_field(value, 8))
+            except ValueError as exc:
+                raise ValueError(
+                    "Ineffective flow value exceeds its 8-character field"
+                ) from exc
+        return [
+            "".join(fields[offset : offset + GeomCrossSection.VALUES_PER_LINE]) + "\n"
+            for offset in range(0, len(fields), GeomCrossSection.VALUES_PER_LINE)
+        ]
+
+    @staticmethod
+    def _validate_new_ineffective_values(array: np.ndarray, fmt_flag: int) -> None:
+        """Validate rows for a newly created ineffective record."""
+        GeomCrossSection._validate_ineffective_values(array, fmt_flag)
+        if len(array) == 0:
+            return
+        if fmt_flag == 0:
+            if array.shape != (2, 3):
+                raise ValueError(
+                    "Normal ineffective flow (fmt_flag=0) requires exactly two rows: "
+                    "the left area (row 0) and the right area (row 1)"
+                )
+            left_sta, left_elev = array[0, 1], array[0, 2]
+            right_sta, right_elev = array[1, 0], array[1, 2]
+            if np.isnan(left_sta) and np.isnan(right_sta):
+                raise ValueError("Normal ineffective flow must define at least one side")
+            if np.isnan(left_sta) != np.isnan(left_elev) or np.isnan(right_sta) != np.isnan(
+                right_elev
+            ):
+                raise ValueError(
+                    "Normal ineffective flow needs a station and elevation per side"
+                )
+            if (
+                not np.isnan(left_sta)
+                and not np.isnan(right_sta)
+                and left_sta > right_sta
+            ):
+                raise ValueError(
+                    "Left ineffective station must not exceed the right ineffective station"
+                )
+            return
+        if np.isnan(array).any():
+            raise ValueError(
+                "Blocked ineffective flow (fmt_flag=-1) requires finite values in every row"
+            )
+        if np.any(array[:, 0] >= array[:, 1]):
+            raise ValueError(
+                "Each blocked ineffective area needs left_station < right_station"
+            )
+        if np.any(array[1:, 0] < array[:-1, 1]):
+            raise ValueError(
+                "Blocked ineffective areas must be in ascending, non-overlapping order"
+            )
+
+    @staticmethod
+    def _ineffective_insert_index(lines: List[str], xs_idx: int) -> int:
+        """Return where HEC-RAS places a new ``#XS Ineff=`` block in one XS.
+
+        Native geometry files place the block directly after the ``#Mann=``
+        data, or after a ``Levee=`` line that follows it, and before
+        ``Bank Sta=``.
+        """
+        section_end = GeomCrossSection._find_xs_section_end(lines, xs_idx)
+        insert_idx = GeomCrossSection._find_mann_block_end(lines, xs_idx)
+        if insert_idx is None:
+            for idx in range(xs_idx, section_end):
+                if lines[idx].startswith(
+                    ("#Block Obstruct=", "Bank Sta=", "XS Rating Curve=", "XS HTab", "Exp/Cntr=")
+                ):
+                    return idx
+            return section_end
+        while insert_idx < section_end and lines[insert_idx].startswith("Levee="):
+            insert_idx += 1
+        return insert_idx
 
     @staticmethod
     @log_call
