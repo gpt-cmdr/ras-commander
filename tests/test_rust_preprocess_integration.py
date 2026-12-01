@@ -402,25 +402,91 @@ def test_junction_hydraulics_1d_tables_match_native_702(engine, hecras_702, tmp_
     assert hashlib.sha256(original.read_bytes()).hexdigest() == original_digest
 
 
-def test_davis_pipe_tables_match_native_after_702_conversion(engine, hecras_702, tmp_path):
-    src = RasExamples.extract_project("Davis", output_path=tmp_path / "src")
+def _prune_to_plan(project: Path, plan: str) -> Path:
+    """Keep only ``plan`` in a project copy (HEC-RAS 7.0.2 computes every plan of a
+    multi-plan project in one geometry-only launch), through RAS Commander only."""
+    from ras_commander import RasPlan, RasPrj, init_ras_project
+
+    prj = RasPrj()
+    init_ras_project(project, "7.0.2", ras_object=prj, hide_intro=True, load_results_summary=False)
+    others = [p for p in prj.plan_df["plan_number"].tolist() if str(p) != plan]
+    for other in others:
+        RasPlan.delete_plan(other, permanent_delete=True, ras_object=prj)
+    if others:
+        prj = RasPrj()
+        init_ras_project(project, "7.0.2", ras_object=prj, hide_intro=True, load_results_summary=False)
+    assert prj.plan_df["plan_number"].tolist() == [plan]
+    # Deleting the current plan removes the Current Plan line; Ras.exe then waits on a dialog.
+    prj.set_current_plan(plan)
+    return project
+
+
+def test_storage_area_and_lateral_weir_match_native_702(engine, hecras_702, tmp_path):
+    """Lateral Structure Overflow Weir (LatMultXS g01): a storage area joined by a lateral weir.
+
+    Storage areas and lateral structures are qualified in 1D-only 7.0.2 geometry (engine
+    workstream S2): the 1D tables, the compiled solver connectivity and ``Polygon Area``
+    are written through the engine's 1D writer and compared with native, with the stored
+    connectivity removed on both sides first.
+    """
+    src = RasExamples.extract_project("Lateral Structure Overflow Weir", output_path=tmp_path / "src")
+    _prune_to_plan(src, "01")
     work = tmp_path / "work"
     report = GeomPreprocessor.validate_rust_equivalence(
-        src, "02", work_dir=work, engine_exe=engine, hecras_version="7.0.2",
-        allow_unqualified_components=("pump-stations",))
+        src, "01", work_dir=work, engine_exe=engine, hecras_version="7.0.2", plan_number="01")
+    assert report.equivalent, report.to_markdown()
+    assert report.refused is None
+    ids = {c["id"] for c in report.components}
+    assert {"storage-areas", "lateral-structures", "cross-sections"} <= ids
+    by_area = {}
+    for c in report.comparisons:
+        by_area.setdefault(c.area, []).append(c)
+    assert by_area["1d"] and all(c.bitwise for c in by_area["1d"])
+    connectivity = {c.dataset for c in by_area["connectivity"]}
+    assert rp.POLYGON_AREA in connectivity
+    assert any(d.startswith("Geometry/GeomPreprocess/IBC_CON/") for d in connectivity)
+    assert any(d.endswith("(attributes)") for d in connectivity)
+    assert all(c.bitwise for c in by_area["connectivity"])
+    assert report.options["hecras_processors"] == rp.default_hecras_processors()
+
+    original = work / "staged" / report.geometry
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    result = GeomPreprocessor.compute_rust_experimental(
+        original, out_path=tmp_path / report.geometry, engine_exe=engine)
+    assert result.refused is None and "storage-areas" in result.qualified_components
+    assert rp.POLYGON_AREA in result.writeback["component_datasets"]["connectivity"]
+    assert "IBC_CON" in result.writeback["connectivity_groups"]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
+
+
+def test_davis_pump_station_matches_native_702(engine, hecras_702, tmp_path):
+    """Davis g02 (one pump station in a pipe network) converted to 7.0.2: pumps are qualified."""
+    from ras_commander import RasPrj, init_ras_project
+
+    src = RasExamples.extract_project("Davis", output_path=tmp_path / "src")
+    prj = init_ras_project(src, "7.0.2", ras_object=RasPrj(), hide_intro=True, load_results_summary=False)
+    df = prj.plan_df
+    plan = str(df[df["geometry_number"].astype(str).str.zfill(2) == "02"].iloc[0]["plan_number"])
+    _prune_to_plan(src, plan)
+    work = tmp_path / "work"
+    report = GeomPreprocessor.validate_rust_equivalence(
+        src, "02", work_dir=work, engine_exe=engine, hecras_version="7.0.2", plan_number=plan)
     assert report.file_version == "HEC-RAS 7.0.2 October 2026"
-    assert report.native_runs == 1 and report.refused is None
+    assert report.equivalent, report.to_markdown()
+    assert report.refused is None
     assert {"pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations"} <= {
         c["id"] for c in report.components}
     pipes = [c for c in report.comparisons if c.area == "pipes"]
     assert len(pipes) == 31 and all(c.bitwise for c in pipes), report.to_markdown()
+    pumps = [c for c in report.comparisons if c.area == "pumps"]
+    assert pumps and all(c.bitwise for c in pumps)
+    assert {c.dataset.rsplit("/", 1)[-1] for c in pumps} <= set(rp.PUMP_CELL_SIDES)
 
     out = tmp_path / report.geometry
-    with pytest.raises(rp.RustPreprocessRefusedError) as exc:
-        GeomPreprocessor.compute_rust_experimental(
-            work / "staged" / report.geometry, out_path=out, engine_exe=engine)
-    assert [c["id"] for c in exc.value.components] == ["pump-stations"]
-    assert not out.exists()
+    result = GeomPreprocessor.compute_rust_experimental(
+        work / "staged" / report.geometry, out_path=out, engine_exe=engine)
+    assert result.refused is None and "pump-stations" in result.qualified_components
+    assert result.writeback["component_datasets"]["pumps"]
 
 
 XS_FIXTURES = Path(os.environ.get("RAS_PREPROCESS_XS_FIXTURES", r"H:\Testing\fast-preprocess\fixtures-1d"))

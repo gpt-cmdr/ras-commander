@@ -1832,14 +1832,21 @@ class GeomPreprocessor:
         correct_face_mann_overrides: bool = False,
         hecras_network_share_mfn_drop: bool = False,
         hecras_workers: Optional[int] = None,
+        hecras_processors: Optional[int] = None,
+        correct_green_ampt_optional: bool = False,
+        correct_node_terrain_mods: bool = False,
     ) -> "RustPreprocessResult":
         """Compute qualified geometry tables with the experimental Rust preprocessor.
 
         Writes 2D property tables for HEC-RAS 7.0.1 and 7.0.2 geometry HDFs.
-        In 7.0.2 the engine also supports 1D-only reaches, cross sections and
-        junctions without structures, and pipe networks, conduits and nodes.
-        Run :meth:`validate_rust_equivalence` on the model before production
-        use. Every call emits :class:`ExperimentalWarning`.
+        In 7.0.2 the engine also supports 1D-only geometry (river reaches,
+        cross sections, junctions, storage areas, lateral structures and
+        SA/SA connections, with the compiled solver connectivity and the
+        storage-area ``Polygon Area``), and pipe networks, conduits, nodes and
+        their pump stations (``Inlet Cells`` / ``Outlet Cells``). The engine's
+        scope is in ``result.qualified_components``. Run
+        :meth:`validate_rust_equivalence` on the model before production use.
+        Every call emits :class:`ExperimentalWarning`.
 
         The engine reads the input without modifying it and resolves layers
         relative to it. The 2D writer validates and updates existing datasets.
@@ -1851,10 +1858,17 @@ class GeomPreprocessor:
         ``Property Tables Last Computed`` stamps and retains the source's
         ``Property Tables LC Hash``. The pipe writer stamps rebuilt networks.
 
-        The engine refuses pump stations, 1D structures, storage areas and
-        their connections, mixed 1D/2D geometry, and older 1D and pipe layouts.
-        :class:`RustPreprocessRefusedError` exposes its reason and refused
-        components. Use :meth:`run_geometry_preprocessor` for native fallback.
+        The engine refuses inline structures, bridges, culverts, multiple
+        openings, SA/2D connections, SA/SA connections with a rating family,
+        pump stations outside a 7.0.2 pipe geometry, mixed 1D/2D geometry, and
+        older 1D and pipe layouts. :class:`RustPreprocessRefusedError` exposes
+        its reason and refused components (``exc.report`` holds the engine's
+        ``components``). Use :meth:`run_geometry_preprocessor` for native
+        fallback.
+
+        User Manning's n regions (``Geometry/Land Cover (Manning's n)``) are
+        computed by the engine but not written: the stored tables are kept and
+        ``result.land_cover_regions`` compares the engine's tables with them.
 
         HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 and 7.0.2
         preprocessing. Geometry labeled ``"HEC-RAS 7.0.1 June 2026"`` or
@@ -1895,10 +1909,21 @@ class GeomPreprocessor:
           override loss observed on network shares when the calibration row
           count differs from the class count. The engine applies the
           overrides by default, following local-disk native preprocessing.
+        - ``correct_green_ampt_optional=True``: defect D-2 (Green-Ampt
+          ``Residual Soil Water Content`` and ``Pore Size Distribution
+          Index`` treated as mandatory; native fails and writes no tables).
+          Missing values are written as -9999. Recorded as
+          ``hecras-green-ampt-optional-mandatory``.
+        - ``correct_node_terrain_mods=True``: pipe defect P1-7 (native
+          classifies pipe-node surface connections on the terrain without its
+          modifications). Recorded as ``hecras-pipe-node-terrain-mods`` with
+          the ``networks`` it changed.
 
         Without the D-4 correction, the engine reproduces native for
         ``hecras_workers`` RAS Mapper worker threads (default 1, the count
-        RAS Commander's native recompute uses) and gives the notice
+        RAS Commander's native recompute uses) on a host with
+        ``hecras_processors`` logical processors (default: this host's) and
+        gives the notice
         ``hecras-composite-mask-worker-dependent`` (with ``areas`` and
         ``hecras_workers``) on each Composite LC area. Corrected tables
         depart from native HEC-RAS on purpose: the corrections that changed
@@ -1962,10 +1987,21 @@ class GeomPreprocessor:
             hecras_workers: The RAS Mapper worker-thread limit whose D-4
                 (Composite LC) result to reproduce, passed as
                 ``--hecras-workers``. ``None`` (default) uses the engine's
-                default, 1. The engine reproduces 1 to 4; above 4 it refuses
-                a Composite LC area (:class:`RustPreprocessRefusedError`)
-                unless ``correct_composite_mask=True``. It has no other
-                effect on the output.
+                default, 1. Current engines reproduce any count from 1 to
+                1024 (the .NET ``Parallel.For`` schedule, engine workstream
+                R2). It has no other effect on the output.
+            hecras_processors: The logical processor count of the host whose
+                D-4 result to reproduce, passed as ``--hecras-processors``.
+                ``None`` (default) uses this host's count
+                (``os.cpu_count()``), which is what native HEC-RAS sees when
+                RAS Commander runs it here. Ignored with
+                ``correct_composite_mask=True``.
+            correct_green_ampt_optional: Pass the engine's
+                ``--correct-green-ampt-optional`` (defect D-2). Default
+                ``False`` (native: the run fails as HEC-RAS does).
+            correct_node_terrain_mods: Pass the engine's
+                ``--correct-node-terrain-mods`` (pipe defect P1-7). Default
+                ``False`` (native).
 
         Returns:
             RustPreprocessResult: Output path and provenance: engine path,
@@ -2015,6 +2051,9 @@ class GeomPreprocessor:
             correct_face_mann_overrides=correct_face_mann_overrides,
             hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
             hecras_workers=hecras_workers,
+            hecras_processors=hecras_processors,
+            correct_green_ampt_optional=correct_green_ampt_optional,
+            correct_node_terrain_mods=correct_node_terrain_mods,
         )
 
     @staticmethod
@@ -2045,13 +2084,20 @@ class GeomPreprocessor:
         correct_face_mann_overrides: bool = False,
         hecras_network_share_mfn_drop: bool = False,
         allow_unqualified_components: Sequence[str] = (),
+        hecras_workers: Optional[int] = None,
+        hecras_processors: Optional[int] = None,
+        correct_green_ampt_optional: bool = False,
+        correct_node_terrain_mods: bool = False,
     ) -> "RustEquivalenceReport":
         """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
 
         This is the qualification step for the experimental Rust
         preprocessor. It runs native HEC-RAS preprocessing and the Rust engine
         side by side on separate copies of the project and compares every
-        2D flow-area dataset and each 1D and pipe dataset written by the engine.
+        2D flow-area dataset and each 1D, connectivity, pipe and pump dataset
+        written by the engine (``area`` ``1d``, ``connectivity``, ``pipes``
+        or ``pumps`` in the comparisons), and the attributes of every
+        connectivity group.
 
         1. **Stage.** Copy the project into ``work_dir/staged`` (plan result
            HDFs are not copied). If its geometry HDF is not a complete
@@ -2063,15 +2109,19 @@ class GeomPreprocessor:
            single-plan guard of :meth:`run_geometry_preprocessor`.
         2. **Rust.** Copy the staged project to ``work_dir/rust``, overwrite
            its stored float products with NaN (``isolate_inputs``, so the
-           engine provably uses none of them), run the engine without any
-           correction (native HEC-RAS defects copied) and write its products
-           back, restamping
+           engine provably uses none of them; stored solver connectivity is
+           removed and pump cells are seeded with an invalid cell for the
+           same reason), run the engine without any correction (native
+           HEC-RAS defects copied) and write its products back, restamping
            ``Property Tables Last Computed`` as
            :meth:`compute_rust_experimental` does.
         3. **Native.** Copy the staged project to ``work_dir/native`` and
-           recompute its 2D products through RAS Mapper, 1D products through
-           a geometry-only plan compute, and pipe products through a forced
-           native mesh rebuild. Each repeat starts from the same staged HDF.
+           recompute its 2D products through RAS Mapper, 1D products and the
+           solver connectivity through a geometry-only plan compute, and pipe
+           and pump products through a forced native mesh rebuild. With
+           ``isolate_inputs`` the same products are poisoned, removed or
+           seeded first, and a native run that leaves any of them in place
+           raises. Each repeat starts from the same staged HDF.
         4. **Compare.** Per dataset: bitwise flag, values differing, maximum
            absolute difference, maximum float32 ulp, and the count and first
            IDs of differing cells, faces or face points (``Info``/``Values``
@@ -2088,6 +2138,11 @@ class GeomPreprocessor:
         ``native_repeats > 1``, datasets on which native runs disagree are
         labeled N-1/N-2. A 2D Rust dataset equal to any native run passes.
         Faces with more than 1,000 profile points (L-1) are listed.
+
+        User Manning's n regions are compared with native run 1 in
+        ``report.land_cover_regions`` (informational; not written, not in the
+        verdict). ``same_set`` marks the known ``Internal Cells`` order
+        difference (R2-1).
 
         Coverage limits stated in every report: the engine's own
         ``--compare`` checks Stage 2 only through ``Cells Center Manning's
@@ -2192,9 +2247,19 @@ class GeomPreprocessor:
                 (``--allow-unqualified-component``). The comparison covers
                 the products actually written by the engine.
                 :meth:`compute_rust_experimental` has no such option. Default:
-                none, so a geometry with 1D, storage-area or pipe-network
-                components gives ``verdict="refused"`` with
-                ``refused_components``.
+                none, so a geometry with unqualified components gives
+                ``verdict="refused"`` with ``refused_components``.
+            hecras_workers: RAS Mapper worker threads whose D-4 result the
+                compared run reproduces (``None``: the engine default, 1, as
+                RAS Commander's native recompute uses).
+            hecras_processors: Logical processors of the native host
+                (``None``: this host's count, the native side's).
+            correct_green_ampt_optional: Also run the engine with
+                ``--correct-green-ampt-optional`` (D-2) and report its effect
+                (informational).
+            correct_node_terrain_mods: Also run the engine with
+                ``--correct-node-terrain-mods`` (P1-7) (informational; the
+                effect table covers the 2D tables only).
 
         Returns:
             RustEquivalenceReport: ``verdict`` (``"equivalent"``,
@@ -2225,4 +2290,8 @@ class GeomPreprocessor:
             correct_face_mann_overrides=correct_face_mann_overrides,
             hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
             allow_unqualified_components=allow_unqualified_components,
+            hecras_workers=hecras_workers,
+            hecras_processors=hecras_processors,
+            correct_green_ampt_optional=correct_green_ampt_optional,
+            correct_node_terrain_mods=correct_node_terrain_mods,
         )

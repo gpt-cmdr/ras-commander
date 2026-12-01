@@ -1,4 +1,4 @@
-"""Experimental Rust 2D geometry preprocessing and its native-equivalence harness.
+"""Experimental Rust geometry preprocessing and its native-equivalence harness.
 
 The Rust engine (``ras-preprocess``, from the private
 ``gpt-cmdr/ras-commander-fast-preprocess`` repository) computes the 2D flow-area
@@ -8,6 +8,13 @@ families, face area-elevation tables and cell volume-elevation tables. The
 engine also reproduces HEC-RAS 7.0.2, which writes the same tables except where
 it fixed the 7.0.1 ground-line ``System Name`` defect (V-1); the engine always
 follows 7.0.2 there and reports a notice.
+
+For HEC-RAS 7.0.2 geometry the engine also computes, and writes through its
+own writers: the 1D tables of 1D-only geometry with its storage areas, lateral
+structures and SA/SA connections, together with the compiled solver
+connectivity (``Geometry/GeomPreprocess``) and ``Polygon Area``; and pipe
+networks with their pump stations' ``Inlet Cells`` / ``Outlet Cells``. User
+Manning's n regions are computed and compared, not written.
 
 This module is **experimental**. It is not a replacement for native
 preprocessing. Before any production use, prove equivalence on your own model
@@ -121,25 +128,43 @@ D5_CORRECTION_ID = "hecras-face-mann-base-overrides"
 # override loss observed on network shares; the engine records it under this id.
 D5_SHARE_DROP_FLAG = "--hecras-network-share-mfn-drop"
 D5_SHARE_DROP_ID = "hecras-network-share-face-mann-drop"
+# D-2 (engine workstream R2): native treats the Green-Ampt `Residual Soil Water
+# Content` and `Pore Size Distribution Index` as mandatory and fails without
+# them; the opt-in writes -9999 for a missing value, as SCS does for its
+# optional variable. P1-7 (engine workstream P1): native classifies pipe-node
+# surface connections with the terrain sampled without its modifications.
+D2_CORRECTION = "green-ampt-optional"
+D2_CORRECTION_ID = "hecras-green-ampt-optional-mandatory"
+P17_CORRECTION = "node-terrain-mods"
+P17_CORRECTION_ID = "hecras-pipe-node-terrain-mods"
 ENGINE_CORRECTIONS: Dict[str, str] = {
     W1_CORRECTION: "--correct-rotated-ellipse-crossings",
     D4_CORRECTION: "--correct-composite-mask",
     D5_CORRECTION: "--correct-face-mann-overrides",
+    D2_CORRECTION: "--correct-green-ampt-optional",
+    P17_CORRECTION: "--correct-node-terrain-mods",
 }
 # Correction name -> engine correction id and the native defect it corrects.
 CORRECTION_IDS: Dict[str, str] = {
     W1_CORRECTION: W1_CORRECTION_ID, D4_CORRECTION: D4_CORRECTION_ID, D5_CORRECTION: D5_CORRECTION_ID,
+    D2_CORRECTION: D2_CORRECTION_ID, P17_CORRECTION: P17_CORRECTION_ID,
 }
-CORRECTION_DEFECTS: Dict[str, str] = {W1_CORRECTION: "W-1", D4_CORRECTION: "D-4", D5_CORRECTION: "D-5"}
+CORRECTION_DEFECTS: Dict[str, str] = {
+    W1_CORRECTION: "W-1", D4_CORRECTION: "D-4", D5_CORRECTION: "D-5", D2_CORRECTION: "D-2",
+    P17_CORRECTION: "P1-7",
+}
 # The corrections the engine's former ``--mode corrected`` turned on (with
 # ``--units root``), which ``native_compatible=False`` still means.
 STAGE2_CORRECTIONS = (D4_CORRECTION, D5_CORRECTION)
 # D-4: the engine reproduces native's Composite LC result for a stated RAS
 # Mapper worker-thread limit (``--hecras-workers``, default 1, the limit RAS
-# Commander's native recompute uses). It reproduces 1 to 4 and refuses
-# Composite LC areas above that unless D-4 is corrected. This notice fires on
-# Composite LC areas when D-4 is not corrected.
+# Commander's native recompute uses) on a host with a stated logical processor
+# count (``--hecras-processors``, engine workstream R2: the .NET Parallel.For
+# schedule, at any worker count). This notice fires on Composite LC areas when
+# D-4 is not corrected.
 D4_NOTICE_ID = "hecras-composite-mask-worker-dependent"
+# The engine accepts worker and processor counts up to this value.
+MAX_HECRAS_WORKERS = 1024
 # Root attribute marking a geometry HDF whose tables include an opt-in
 # correction (the ``;``-separated correction ids), as the engine's own
 # write-back marks it. Absent on native-equivalent output.
@@ -212,17 +237,35 @@ ENGINE_EXIT_REFUSED = 3
 # The engine reads this when --allow-unqualified-component is absent. RAS
 # Commander removes it from the engine's environment (see _engine_env).
 ENGINE_ALLOW_ENV = "RAS_PREPROCESS_ALLOW_UNQUALIFIED_COMPONENTS"
-# Component ids of the engine's scope check, in its report order. Only
-# "2d-connections" is qualified; any other found component is refused.
+# Component ids of the engine's scope check, in its report order.
 GEOMETRY_COMPONENTS = (
     "river-reaches", "cross-sections", "junctions", "bridges", "culverts", "multiple-openings",
     "inline-structures", "lateral-structures", "storage-areas", "sa-connections", "2d-connections",
     "other-structures", "pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations",
 )
+# The engine's ``scope::QUALIFIED`` (current engines also report it as
+# ``qualified_components``). Some entries are conditional: the 1D ids
+# (river reaches, cross sections, junctions, storage areas, lateral structures
+# and SA/SA connections) only in a 1D-only HEC-RAS 7.0.2 geometry, the pipe
+# ids only under the 7.0.2 label, and pump stations only in a 7.0.2 geometry
+# with pipe conduits. Any other found component is refused.
 QUALIFIED_GEOMETRY_COMPONENTS = (
     "2d-connections", "river-reaches", "cross-sections", "junctions",
-    "pipe-networks", "pipe-conduits", "pipe-nodes",
+    "storage-areas", "lateral-structures", "sa-connections",
+    "pipe-networks", "pipe-conduits", "pipe-nodes", "pump-stations",
 )
+# Solver connectivity groups the engine compiles for 1D geometry (engine
+# workstream S2) and its 1D writer replaces whole, below ``Geometry/GeomPreprocess``.
+CONNECTIVITY_GROUPS = ("IBC_CON", "NODE2ICS", "Node Info", "Reach Connections", "Skyline", "Storage Areas")
+GEOM_PREPROCESS = "Geometry/GeomPreprocess"
+POLYGON_AREA = "Geometry/Storage Areas/Polygon Area"
+# Pump cell tables rebuilt in a 7.0.2 pipe geometry (engine workstream P1).
+PUMP_CELLS = "Geometry/Pump Stations/Pump Groups/Pumps"
+PUMP_CELL_SIDES = ("Inlet Cells", "Outlet Cells")
+# User Manning's n regions (engine workstream R2). The engine computes them and
+# lists them as ``geometry_datasets``; it has no writer for them, so RAS
+# Commander compares them and keeps the stored tables.
+REGIONS_GROUP = "Geometry/Land Cover (Manning's n)"
 
 _REFUSAL_MARKERS = (
     "refused",
@@ -256,10 +299,28 @@ KNOWN_NATIVE_BEHAVIOURS = {
     "D-4": (
         "Composite LC: native never clears the per-worker cell mask, so composite "
         "Manning's n and classification parameters mix in pixels of earlier cells, and "
-        "the result depends on cell order and the RAS Mapper worker count (unfixed in "
-        "HEC-RAS 7.0.1 and 7.0.2). The engine copies it by default for hecras_workers "
-        "1 to 4 (default 1, the limit RAS Commander's recompute uses) and gives notice "
-        f"{D4_NOTICE_ID}; --correct-composite-mask clears the mask for every cell."
+        "the result depends on cell order, the RAS Mapper worker count and the host's "
+        "processor count (unfixed in HEC-RAS 7.0.1 and 7.0.2). The engine copies it by "
+        "default, following the .NET Parallel.For schedule for hecras_workers (default 1, "
+        "the limit RAS Commander's recompute uses) and hecras_processors (default: this "
+        f"host's logical processors), and gives notice {D4_NOTICE_ID}; "
+        "--correct-composite-mask clears the mask for every cell."
+    ),
+    "D-2": (
+        "Green-Ampt infiltration: native treats Residual Soil Water Content and Pore Size "
+        "Distribution Index as mandatory and fails without writing tables when a layer lacks "
+        "them (unfixed in HEC-RAS 7.0.1 and 7.0.2). The engine fails the same way by default; "
+        "--correct-green-ampt-optional writes -9999 for the missing values."
+    ),
+    "P1-7": (
+        "Pipe nodes on modified terrain: native uses the terrain with its modifications for "
+        "the node volume tables but without them for the mesh's surface-connection test "
+        "(HEC-RAS 7.0.2). The engine copies it by default; --correct-node-terrain-mods uses "
+        "the modified terrain for both."
+    ),
+    "R2-1": (
+        "User Manning's n regions: native lists Internal Cells tile by tile; the engine "
+        "lists the same set in cell-index order. The region tables are compared, not written."
     ),
     "D-5": (
         "Multiple Face Mann n: HEC-RAS 7.0.1 and 7.0.2 run from a network share can drop "
@@ -442,17 +503,35 @@ def _is_refusal(message: str) -> bool:
     return any(m in low for m in _REFUSAL_MARKERS)
 
 
+def default_hecras_processors() -> int:
+    """The logical processor count native HEC-RAS sees on this host.
+
+    RAS Mapper's .NET ``Parallel.For`` sizes its cell ranges by it (defect
+    D-4), so the engine reproduces a native run on this host with this value.
+    """
+    return max(1, min(os.cpu_count() or 1, MAX_HECRAS_WORKERS))
+
+
+def _positive_count(name: str, value: Optional[int]) -> None:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                              or not 1 <= value <= MAX_HECRAS_WORKERS):
+        raise ValueError(f"{name} must be an integer from 1 to {MAX_HECRAS_WORKERS}, or None")
+
+
 def _engine_options(
     sort: str, units: Optional[str], threads: Optional[int],
     *, require_supported_version: bool = False, corrections: Sequence[str] = (),
-    hecras_workers: Optional[int] = None, allow_unqualified_components: Sequence[str] = (),
+    hecras_workers: Optional[int] = None, hecras_processors: Optional[int] = None,
+    allow_unqualified_components: Sequence[str] = (),
     hecras_network_share_mfn_drop: bool = False, rebuild_pipes: bool = False,
 ) -> Dict[str, Any]:
     """Validated engine options. Every native defect is copied unless its correction is listed.
 
     The engine's hidden ``--mode`` alias is never passed: each correction is
     its own flag, and ``units`` is passed only when given (the engine's
-    default is ``us``).
+    default is ``us``). ``hecras_workers`` and ``hecras_processors`` are
+    passed only when given; the public entry points resolve
+    ``hecras_processors`` to :func:`default_hecras_processors`.
     """
     if sort not in ("introsort", "legacy"):
         raise ValueError("sort must be 'introsort' or 'legacy'")
@@ -460,9 +539,8 @@ def _engine_options(
         raise ValueError("units must be None, 'us', 'si' or 'root'")
     if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads < 1):
         raise ValueError("threads must be a positive integer or None")
-    if hecras_workers is not None and (
-            isinstance(hecras_workers, bool) or not isinstance(hecras_workers, int) or hecras_workers < 1):
-        raise ValueError("hecras_workers must be a positive integer or None")
+    _positive_count("hecras_workers", hecras_workers)
+    _positive_count("hecras_processors", hecras_processors)
     unknown = [c for c in corrections if c not in ENGINE_CORRECTIONS]
     if unknown:
         raise ValueError(f"unknown engine corrections {unknown}; available: {sorted(ENGINE_CORRECTIONS)}")
@@ -480,6 +558,7 @@ def _engine_options(
         "units": units,
         "threads": threads,
         "hecras_workers": hecras_workers,
+        "hecras_processors": hecras_processors,
         "require_supported_version": bool(require_supported_version),
         "corrections": ordered,
         "allow_unqualified_components": allowed,
@@ -490,9 +569,11 @@ def _engine_options(
 
 def _requested_corrections(
     *, rotated_ellipse_crossings: bool = False, composite_mask: bool = False, face_mann_overrides: bool = False,
+    green_ampt_optional: bool = False, node_terrain_mods: bool = False,
 ) -> List[str]:
     flags = {W1_CORRECTION: rotated_ellipse_crossings, D4_CORRECTION: composite_mask,
-             D5_CORRECTION: face_mann_overrides}
+             D5_CORRECTION: face_mann_overrides, D2_CORRECTION: green_ampt_optional,
+             P17_CORRECTION: node_terrain_mods}
     return [name for name, on in flags.items() if on]
 
 
@@ -552,6 +633,8 @@ def run_engine(
             cmd += ["--threads", str(options["threads"])]
         if options.get("hecras_workers"):
             cmd += ["--hecras-workers", str(options["hecras_workers"])]
+        if options.get("hecras_processors"):
+            cmd += ["--hecras-processors", str(options["hecras_processors"])]
         if options.get("require_supported_version"):
             cmd.append("--require-supported-version")
         # Opt-in corrections of unfixed native defects. The equivalence
@@ -575,6 +658,13 @@ def run_engine(
         stderr = (proc.stderr or "").strip()
         if proc.returncode == ENGINE_EXIT_REFUSED:
             raise _scope_refusal(proc.stdout, report_path, geom_hdf, stderr.splitlines()[-1] if stderr else "")
+        if proc.returncode == 2 and "unexpected argument" in stderr:
+            # clap's usage error: an engine older than an option RAS Commander passes.
+            raise RustPreprocessError(
+                f"{engine.path} does not accept an option RAS Commander passed "
+                f"({stderr.splitlines()[0] if stderr else 'usage error'}); use a ras-preprocess "
+                "build from the integration branch or later (2026-12-01: --hecras-processors, "
+                "--correct-green-ampt-optional, --correct-node-terrain-mods)")
         if proc.returncode != 0:
             message = stderr[-_STDERR_TAIL:] or f"exit code {proc.returncode}"
             message = message.removeprefix("ras-preprocess: ")
@@ -618,6 +708,121 @@ def _has_cross_sections(geometry_hdf: Path) -> bool:
     return _has_records(geometry_hdf, ("Cross Sections",))
 
 
+def _connectivity_paths(geometry_hdf: Path) -> List[str]:
+    """Stored solver connectivity groups and ``Polygon Area`` (engine workstream S2)."""
+    import h5py
+
+    with h5py.File(geometry_hdf, "r") as f:
+        paths = [f"{GEOM_PREPROCESS}/{g}" for g in CONNECTIVITY_GROUPS if f"{GEOM_PREPROCESS}/{g}" in f]
+        if isinstance(f.get(POLYGON_AREA), h5py.Dataset):
+            paths.append(POLYGON_AREA)
+    return paths
+
+
+def _strip_paths(geometry_hdf: Path, paths: Sequence[str]) -> List[str]:
+    """Delete these groups or datasets, so a side that should rebuild them cannot reuse them.
+
+    Integer and string tables cannot be poisoned with NaN; deleting them turns
+    a reuse into a missing object instead.
+    """
+    import h5py
+
+    removed = []
+    with h5py.File(geometry_hdf, "r+") as f:
+        for path in paths:
+            if path in f:
+                del f[path]
+                removed.append(path)
+    return removed
+
+
+def _pump_cell_paths(geometry_hdf: Path) -> List[str]:
+    import h5py
+
+    with h5py.File(geometry_hdf, "r") as f:
+        return [f"{PUMP_CELLS}/{s}" for s in PUMP_CELL_SIDES
+                if isinstance(f.get(f"{PUMP_CELLS}/{s}"), h5py.Dataset)]
+
+
+def _invalidate_pump_cells(geometry_hdf: Path) -> List[str]:
+    """Set every stored pump cell row's ``Cell Index`` to -1 (no cell has that index).
+
+    A side that rebuilds the pump cells replaces the rows; one that keeps them
+    leaves -1 behind, which :func:`_stale_pump_cells` reports.
+    """
+    import h5py
+
+    seeded = []
+    with h5py.File(geometry_hdf, "r+") as f:
+        for side in PUMP_CELL_SIDES:
+            path = f"{PUMP_CELLS}/{side}"
+            d = f.get(path)
+            if isinstance(d, h5py.Dataset) and d.dtype.names and "Cell Index" in d.dtype.names and len(d):
+                rows = d[()]
+                rows["Cell Index"] = -1
+                d[...] = rows
+                seeded.append(path)
+    return seeded
+
+
+def _stale_pump_cells(geometry_hdf: Path, seeded: Sequence[str]) -> List[str]:
+    import h5py
+
+    stale = []
+    with h5py.File(geometry_hdf, "r") as f:
+        for path in seeded:
+            d = f.get(path)
+            if isinstance(d, h5py.Dataset) and len(d) and (d["Cell Index"][()] == -1).any():
+                stale.append(path)
+    return stale
+
+
+def _bundle_regions(bundle: Path, manifest: Mapping[str, Any]) -> Dict[str, np.ndarray]:
+    """The engine's user Manning's n region datasets (``geometry_datasets``), by full path."""
+    import ast
+
+    out: Dict[str, np.ndarray] = {}
+    for entry in manifest.get("geometry_datasets") or ():
+        spec = entry["dtype"]
+        dtype = np.dtype(ast.literal_eval(spec) if spec.startswith("[") else spec)
+        raw = (bundle / entry["file"]).read_bytes()
+        out[entry["dataset"]] = np.frombuffer(raw, dtype=dtype).reshape(entry["shape"])
+    return out
+
+
+def compare_regions(computed: Mapping[str, np.ndarray], geometry_hdf: Path) -> Dict[str, Dict[str, Any]]:
+    """Compare engine region datasets with those stored in a geometry HDF.
+
+    Status per dataset: ``bitwise``; ``same_set`` (``Internal Cells`` holds
+    the same rows in another order, the known R2-1 difference); ``different``;
+    or ``missing`` (not stored in the file).
+    """
+    import h5py
+
+    out: Dict[str, Dict[str, Any]] = {}
+    with h5py.File(geometry_hdf, "r") as f:
+        for path, mine in sorted(computed.items()):
+            d = f.get(path)
+            if not isinstance(d, h5py.Dataset):
+                out[path] = {"status": "missing", "rows": int(len(mine))}
+                continue
+            stored = d[()]
+            try:
+                stored = stored.astype(mine.dtype) if stored.dtype != mine.dtype else stored
+            except (TypeError, ValueError):
+                out[path] = {"status": "different", "reason": f"dtype {stored.dtype} vs {mine.dtype}"}
+                continue
+            if stored.shape == mine.shape and stored.tobytes() == mine.tobytes():
+                status = "bitwise"
+            elif (stored.shape == mine.shape and mine.dtype.names
+                  and sorted(r.tobytes() for r in stored) == sorted(r.tobytes() for r in mine)):
+                status = "same_set"
+            else:
+                status = "different"
+            out[path] = {"status": status, "rows": int(len(mine)), "stored_rows": int(len(stored))}
+    return out
+
+
 def _write_component_bundle(
     target: Path, bundle: Path, engine: RustEngineInfo, *,
     restore_mtime: bool = True, restamp_currency: bool = True,
@@ -638,10 +843,21 @@ def _write_component_bundle(
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     one_d = (manifest.get("one_d") or {}).get("bundle")
     pipes = manifest.get("pipe_bundle")
+    # User Manning's n regions: compared with the stored tables, never written
+    # (the engine has no writer for them and their Internal Cells order differs, R2-1).
+    regions = _bundle_regions(bundle, manifest)
+    region_record = compare_regions(regions, target) if regions else {}
+    if region_record and any(r["status"] not in ("bitwise", "same_set") for r in region_record.values()):
+        logger.warning("%s: the stored user Manning's n region tables differ from the engine's; "
+                       "they are kept as stored (recompute natively if the regions changed): %s",
+                       target.name, sorted(p for p, r in region_record.items()
+                                           if r["status"] not in ("bitwise", "same_set")))
     if not (one_d or pipes):
-        return write_bundle(target, bundle, restore_mtime=restore_mtime,
-                            restamp_currency=restamp_currency,
-                            require_supported_version=require_supported_version, warn_on_mismatch=False)
+        receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
+                               restamp_currency=restamp_currency,
+                               require_supported_version=require_supported_version, warn_on_mismatch=False)
+        receipt["land_cover_regions"] = region_record
+        return receipt
 
     def writer(relative: str, *args: Union[str, Path]) -> None:
         configured = os.environ.get(ENGINE_SCRIPTS_ENV_VAR)
@@ -678,12 +894,29 @@ def _write_component_bundle(
                 f"Geometry/Pipe Networks/{network['name']}/{row['name']}"
                 for network in sub["networks"] for row in network["datasets"]
             ] + [f"Geometry/Pipe Conduits/{row['name']}" for row in sub["conduit_terrain_profiles"]]
+            # Pump stations in a 7.0.2 pipe geometry (P1): rebuilt Inlet/Outlet Cells.
+            pump_rows = sub.get("pump_cells") or []
+            if pump_rows:
+                products["pumps"] = [f"{PUMP_CELLS}/{row['name']}" for row in pump_rows]
         else:
             shutil.copy2(target, staged)
+        connectivity_groups: List[str] = []
         if one_d:
             written, xs_receipt = work / "1d.hdf", work / "1d-receipt.json"
             writer("xs_tables/write_back.py", staged, bundle / one_d, written, "--receipt", xs_receipt)
-            products["1d"] = json.loads(xs_receipt.read_text(encoding="utf-8"))["datasets_written"]
+            xs = json.loads(xs_receipt.read_text(encoding="utf-8"))
+            # Storage areas, laterals and SA/SA connections (S2): the compiled solver
+            # connectivity and Polygon Area, written with the 1D tables.
+            # Group names relative to Geometry/GeomPreprocess (the writer gives full paths).
+            connectivity_groups = [str(g).removeprefix(GEOM_PREPROCESS + "/")
+                                   for g in xs.get("connectivity_groups_replaced") or []]
+            connectivity = [p for p in xs["datasets_written"]
+                            if (p.startswith(GEOM_PREPROCESS + "/")
+                                and not p.startswith(GEOM_PREPROCESS + "/XSEC Properties"))
+                            or p == POLYGON_AREA]
+            products["1d"] = [p for p in xs["datasets_written"] if p not in set(connectivity)]
+            if connectivity:
+                products["connectivity"] = connectivity
             os.replace(written, staged)
         if manifest.get("areas"):
             receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
@@ -705,6 +938,7 @@ def _write_component_bundle(
             backup.unlink(missing_ok=True)
             raise
     receipt.update(backup=str(backup), geometry=str(target), component_datasets=products,
+                   connectivity_groups=connectivity_groups, land_cover_regions=region_record,
                    notices=manifest.get("notices", []), corrections=manifest.get("corrections", []))
     return receipt
 
@@ -2036,6 +2270,16 @@ class RustPreprocessResult:
     def refused(self) -> Optional[Dict[str, Any]]:
         return self.engine_report.get("refused")
 
+    @property
+    def qualified_components(self) -> List[str]:
+        """The engine's qualified scope as it reports it (older engines: RAS Commander's copy)."""
+        return list(self.engine_report.get("qualified_components") or QUALIFIED_GEOMETRY_COMPONENTS)
+
+    @property
+    def land_cover_regions(self) -> Dict[str, Dict[str, Any]]:
+        """Engine user Manning's n region tables against the stored ones (compared, not written)."""
+        return dict(self.writeback.get("land_cover_regions") or {})
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema": "ras-commander-rust-preprocess/1",
@@ -2056,7 +2300,9 @@ class RustPreprocessResult:
             "currency": self.currency,
             "writeback": self.writeback,
             "components": self.components,
+            "qualified_components": self.qualified_components,
             "refused": self.refused,
+            "land_cover_regions": self.land_cover_regions,
             "engine_report": self.engine_report,
         }
 
@@ -2124,6 +2370,7 @@ class RustEquivalenceReport:
     corrections: List[Dict[str, Any]] = field(default_factory=list)
     correction_effect: List[RustDatasetComparison] = field(default_factory=list)
     corrections_requested: List[str] = field(default_factory=list)
+    land_cover_regions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @property
     def equivalent(self) -> bool:
@@ -2169,6 +2416,7 @@ class RustEquivalenceReport:
             "refused_components": [dict(c) for c in self.refused_components],
             "components": self.components,
             "refused": self.refused,
+            "land_cover_regions": self.land_cover_regions,
             "summary": self.summary(),
             "comparisons": [cmp(c) for c in self.comparisons],
             "native_nondeterminism": self.native_nondeterminism,
@@ -2214,8 +2462,9 @@ class RustEquivalenceReport:
             f"- Project: `{self.project_folder}`",
             f"- Geometry: `{self.geometry}`",
             f"- HEC-RAS (native side): {self.hecras_version} through RAS Commander "
-            "(2D: `RasMap.recompute_property_tables`; 1D: geometry-only plan compute with HTAB forced; "
-            "pipes: forced mesh rebuild with `RasProcess.compute_geometry`)",
+            "(2D: `RasMap.recompute_property_tables`; 1D, storage areas and connectivity: geometry-only "
+            "plan compute with HTAB forced; pipes and pump cells: forced mesh rebuild with "
+            "`RasProcess.compute_geometry`)",
             f"- Geometry HDF File Version: `{self.file_version or 'missing'}`",
         ]
         if self.version_warning:
@@ -2339,6 +2588,15 @@ class RustEquivalenceReport:
                              f"{', '.join(f'`{d}`' for d in c['not_compared']) or 'none'}")
                 lines.append(f"- `{area}`: engine `--compare`: not covered ({len(c['present'])} datasets)")
             lines.append("")
+        if self.land_cover_regions:
+            lines += ["## User Manning's n regions (informational)", "",
+                      "The engine computes these tables but has no writer for them, so the Rust "
+                      "geometry keeps the stored tables. `same_set` means the same rows in another "
+                      "order (R2-1). These rows do not affect the verdict.", "",
+                      "| Dataset | Status | Rows |", "|---|---|---:|"]
+            lines += [f"| `{p}` | {r.get('status')} | {r.get('rows', '')} |"
+                      for p, r in self.land_cover_regions.items()]
+            lines.append("")
         if self.engine_compare:
             lines += ["## Engine `--compare` against native run 1", "",
                       "The engine's own per-stage parity check, run on the native output:", ""]
@@ -2434,6 +2692,9 @@ def compute_rust_experimental(
     correct_face_mann_overrides: bool = False,
     hecras_workers: Optional[int] = None,
     hecras_network_share_mfn_drop: bool = False,
+    hecras_processors: Optional[int] = None,
+    correct_green_ampt_optional: bool = False,
+    correct_node_terrain_mods: bool = False,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
     _warn_experimental("compute_rust_experimental()")
@@ -2443,7 +2704,11 @@ def compute_rust_experimental(
     requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
                                        composite_mask=correct_composite_mask,
                                        face_mann_overrides=(correct_face_mann_overrides
-                                                            and not hecras_network_share_mfn_drop))
+                                                            and not hecras_network_share_mfn_drop),
+                                       green_ampt_optional=correct_green_ampt_optional,
+                                       node_terrain_mods=correct_node_terrain_mods)
+    if hecras_processors is None:
+        hecras_processors = default_hecras_processors()
     src = _as_geometry_hdf(geom).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"geometry HDF not found: {src}")
@@ -2477,6 +2742,7 @@ def compute_rust_experimental(
             src, reason="no-2d-flow-areas")
     options = _engine_options(sort, units, threads, require_supported_version=strict,
                               corrections=requested, hecras_workers=hecras_workers,
+                              hecras_processors=hecras_processors,
                               hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
                               rebuild_pipes=has_pipes)
     engine = resolve_engine(engine_exe)
@@ -2537,7 +2803,9 @@ def compute_rust_experimental(
                  "allow_file_version_mismatch": not strict,
                  "correct_rotated_ellipse_crossings": bool(correct_rotated_ellipse_crossings),
                  "correct_composite_mask": bool(correct_composite_mask),
-                 "correct_face_mann_overrides": bool(correct_face_mann_overrides)},
+                 "correct_face_mann_overrides": bool(correct_face_mann_overrides),
+                 "correct_green_ampt_optional": bool(correct_green_ampt_optional),
+                 "correct_node_terrain_mods": bool(correct_node_terrain_mods)},
         command=cmd,
         engine_report=report,
         writeback=receipt,
@@ -2842,6 +3110,10 @@ def validate_rust_equivalence(
     correct_face_mann_overrides: bool = False,
     allow_unqualified_components: Sequence[str] = (),
     hecras_network_share_mfn_drop: bool = False,
+    hecras_workers: Optional[int] = None,
+    hecras_processors: Optional[int] = None,
+    correct_green_ampt_optional: bool = False,
+    correct_node_terrain_mods: bool = False,
 ) -> RustEquivalenceReport:
     """Implementation of :meth:`GeomPreprocessor.validate_rust_equivalence`."""
     from ..RasMap import RasMap
@@ -2863,12 +3135,19 @@ def validate_rust_equivalence(
     # 2D tables of a geometry whose other components it would refuse.
     allow = tuple([allow_unqualified_components] if isinstance(allow_unqualified_components, str)
                   else allow_unqualified_components)
+    if hecras_processors is None:
+        hecras_processors = default_hecras_processors()
+    # The compared run reproduces native for the worker and processor counts of
+    # RAS Commander's native recompute on this host (1 worker unless given).
     options = _engine_options(sort, units, threads, require_supported_version=strict,
-                              allow_unqualified_components=allow)
+                              allow_unqualified_components=allow, hecras_workers=hecras_workers,
+                              hecras_processors=hecras_processors)
     requested = _requested_corrections(rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
                                        composite_mask=correct_composite_mask,
                                        face_mann_overrides=(correct_face_mann_overrides
-                                                            and not hecras_network_share_mfn_drop))
+                                                            and not hecras_network_share_mfn_drop),
+                                       green_ampt_optional=correct_green_ampt_optional,
+                                       node_terrain_mods=correct_node_terrain_mods)
     # Validated before any copy or native run.
     _engine_options(sort, units, threads, corrections=requested)
     version_notes: List[str] = []
@@ -2959,6 +3238,14 @@ def validate_rust_equivalence(
     # empty 1D placeholder tables): the engine reads only the authored 1D inputs.
     poisoned_1d = (_poison_paths(rust_hdf, _one_d_product_paths(rust_hdf))
                    if isolate_inputs and _has_cross_sections(rust_hdf) else [])
+    # Integer connectivity tables and pump cells cannot hold NaN: the stored
+    # connectivity (S2) is removed and the pump cells (P1) are seeded with an
+    # invalid cell, so the engine provably rebuilds both from the authored inputs.
+    stripped = (_strip_paths(rust_hdf, _connectivity_paths(rust_hdf))
+                if isolate_inputs and _has_cross_sections(rust_hdf) else [])
+    seeded_pumps = _invalidate_pump_cells(rust_hdf) if isolate_inputs and options["rebuild_pipes"] else []
+    if stripped:
+        notes.append(f"Rust input isolation: stored solver connectivity removed before the engine ran: {stripped}")
     bundle = work / "rust_bundle"
     try:
         rust_report, cmd = run_engine(engine, rust_hdf, out_bundle=bundle, options=options, timeout=timeout)
@@ -2985,6 +3272,11 @@ def validate_rust_equivalence(
     unwritten_1d = sorted(set(poisoned_1d) - set((receipt.get("component_datasets") or {}).get("1d") or ()))
     if unwritten_1d:
         notes.append(f"1D products the engine did not write (left NaN by isolation): {unwritten_1d}")
+    stale_pumps = _stale_pump_cells(rust_hdf, seeded_pumps)
+    if stale_pumps:
+        notes.append(f"Pump cells the engine did not rebuild (left invalid by isolation): {stale_pumps}")
+    report.land_cover_regions = dict(receipt.get("land_cover_regions") or {})
+    rust_regions = _bundle_regions(bundle, json.loads((bundle / "manifest.json").read_text(encoding="utf-8")))
     report.rust_geometry_hdf = rust_hdf
     report.options = {**options, "command": cmd, "isolate_inputs": isolate_inputs,
                       "hecras_network_share_mfn_drop_requested": hecras_network_share_mfn_drop,
@@ -3002,12 +3294,18 @@ def validate_rust_equivalence(
     native_hdfs: List[Path] = []
     staged_nan = _nan_masks(staged_hdf) if isolate_inputs else {}
     component_datasets = receipt.get("component_datasets", {})
+    connectivity_groups = list(receipt.get("connectivity_groups") or [])
+    connectivity_paths = ([f"{GEOM_PREPROCESS}/{g}" for g in connectivity_groups]
+                          + ([POLYGON_AREA] if POLYGON_AREA in (component_datasets.get("connectivity") or ()) else []))
     one_d_paths = list(component_datasets.get("1d") or [])
     staged_nan_1d = _nan_masks_paths(staged_hdf, one_d_paths) if isolate_inputs and one_d_paths else {}
     for k in range(1, native_repeats + 1):
         shutil.copy2(staged_hdf, native_live)
         native_poisoned = _poison_products(native_live) if isolate_inputs else []
         native_poisoned_1d = _poison_paths(native_live, one_d_paths) if isolate_inputs and one_d_paths else []
+        native_stripped = _strip_paths(native_live, connectivity_paths) if isolate_inputs and connectivity_paths else []
+        native_seeded_pumps = (_invalidate_pump_cells(native_live)
+                               if isolate_inputs and component_datasets.get("pumps") else [])
         if one_d_paths:
             # The 1D tables come from the geometry preprocessor of a plan compute
             # (RAS Mapper does not compute them); force=True sets Run HTab=-1.
@@ -3026,6 +3324,11 @@ def validate_rust_equivalence(
                     raise RustPreprocessError(
                         f"native run {k}: the geometry preprocessor reported success but left 1D "
                         f"tables unrecomputed in {stale[:5]}; the native side cannot serve as the reference")
+            missing = _missing_paths(native_live, native_stripped)
+            if missing:
+                raise RustPreprocessError(
+                    f"native run {k}: the geometry preprocessor reported success but did not "
+                    f"rebuild the solver connectivity {missing}; the native side cannot serve as the reference")
         elif geometry_preconditions(native_live)[2]:
             RasMap.recompute_property_tables(nras.prj_file, native_proj / geom_text.name,
                                              hecras_version=hecras_version, ras_object=nras)
@@ -3045,6 +3348,11 @@ def validate_rust_equivalence(
                     version = f[f"Geometry/Pipe Networks/{name}"].attrs["Version"]
                     if _decode(version) != "1.0.19":
                         raise RustPreprocessError(f"native run {k} did not rebuild pipe network {name!r}")
+            native_stale_pumps = _stale_pump_cells(native_live, native_seeded_pumps)
+            if native_stale_pumps:
+                raise RustPreprocessError(
+                    f"native run {k}: RAS Mapper reported success but kept the stored pump cells "
+                    f"{native_stale_pumps}; the native side cannot serve as the reference")
         if native_poisoned:
             stale = _unrecomputed(native_live, native_poisoned, staged_nan)
             if stale:
@@ -3143,8 +3451,9 @@ def validate_rust_equivalence(
         report.labels.setdefault("D-4", KNOWN_NATIVE_BEHAVIOURS["D-4"])
         notes.append(
             f"Engine notice {D4_NOTICE_ID} ({affected_scope(d4)}): the compared engine output copies "
-            f"defect D-4 for {d4.get('hecras_workers', 1)} RAS Mapper worker thread(s); the native side "
-            "is RAS Commander's recompute, which uses 1.")
+            f"defect D-4 for {d4.get('hecras_workers', 1)} RAS Mapper worker thread(s) on "
+            f"{options.get('hecras_processors')} logical processors; the native side is RAS Commander's "
+            "recompute on this host, which uses 1 worker.")
     for a, meta in area_meta.items():
         if meta["long_faces"]:
             notes.append(f"{a}: {len(meta['long_faces'])} faces have more than {LONG_FACE_POINTS} profile "
@@ -3175,6 +3484,16 @@ def validate_rust_equivalence(
                             "run": k, "area": component, "dataset": path, "id_kind": comparison.id_kind,
                             "n_ids_different": comparison.n_ids_different,
                             "ids_different": comparison.ids_different})
+    # Connectivity group attributes (int32 scalars the 1D writer writes, S2).
+    if connectivity_groups:
+        comparisons += _compare_group_attributes(native_hdfs[0], rust_hdf, connectivity_groups)
+    # User Manning's n regions: the engine's tables against native run 1 (informational).
+    if rust_regions:
+        report.land_cover_regions = {
+            path: {**record, "against": "native run 1"}
+            for path, record in compare_regions(rust_regions, native_hdfs[0]).items()}
+        if any(r["status"] == "same_set" for r in report.land_cover_regions.values()):
+            report.labels.setdefault("R2-1", KNOWN_NATIVE_BEHAVIOURS["R2-1"])
     report.comparisons = comparisons
     lap("compare")
 
@@ -3214,7 +3533,9 @@ def validate_rust_equivalence(
             engine, rust_hdf, out_bundle=correction_bundle, timeout=timeout,
             options=_engine_options(sort, units, threads, require_supported_version=strict,
                                     corrections=requested, allow_unqualified_components=allow,
-                                    hecras_network_share_mfn_drop=hecras_network_share_mfn_drop))
+                                    hecras_workers=hecras_workers, hecras_processors=hecras_processors,
+                                    hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
+                                    rebuild_pipes=options.get("rebuild_pipes", False)))
         c_manifest, c_arrays = load_bundle(correction_bundle)
         report.corrections_requested = list(requested)
         if hecras_network_share_mfn_drop:
@@ -3255,6 +3576,8 @@ def validate_rust_equivalence(
         lap("engine_compare")
 
     report.verdict = "equivalent" if comparisons and all(c.passed for c in comparisons) else "not equivalent"
+    if stale_pumps:
+        report.verdict = "not equivalent"
     if not keep_work:
         kept = work / f"rust_{g_hdf.name}"
         shutil.copy2(rust_hdf, kept)
@@ -3266,6 +3589,40 @@ def validate_rust_equivalence(
     report.write(work)
     logger.info("Rust preprocessing equivalence for %s: %s", g_hdf.name, report.verdict)
     return report
+
+
+def _missing_paths(geometry_hdf: Path, paths: Sequence[str]) -> List[str]:
+    """Paths not present in the file (a side that should have rebuilt them did not)."""
+    if not paths:
+        return []
+    import h5py
+
+    with h5py.File(geometry_hdf, "r") as f:
+        return [p for p in paths if p not in f]
+
+
+def _compare_group_attributes(native_hdf: Path, rust_hdf: Path, groups: Sequence[str]) -> List[RustDatasetComparison]:
+    """Compare the attributes of each connectivity group (``Geometry/GeomPreprocess/<group>``)."""
+    import h5py
+
+    out: List[RustDatasetComparison] = []
+    with h5py.File(native_hdf, "r") as fn, h5py.File(rust_hdf, "r") as fr:
+        for group in groups:
+            path = f"{GEOM_PREPROCESS}/{group}"
+            a = {k: np.asarray(v) for k, v in fn[path].attrs.items()} if path in fn else None
+            b = {k: np.asarray(v) for k, v in fr[path].attrs.items()} if path in fr else None
+            differing = sorted(x for x in (a or {}).keys() | (b or {}).keys()
+                               if a is None or b is None or x not in a or x not in b
+                               or a[x].dtype != b[x].dtype or a[x].tobytes() != b[x].tobytes())
+            status = ("missing_native" if a is None else "missing_rust" if b is None
+                      else "different" if differing else "bitwise")
+            c = RustDatasetComparison(area="connectivity", dataset=f"{path} (attributes)", category="product",
+                                      status=status, passed=status == "bitwise", values=len(b or {}),
+                                      n_different=len(differing) if a is not None and b is not None else 0)
+            if differing and a is not None and b is not None:
+                c.labels.append("differing attributes: " + ", ".join(differing))
+            out.append(c)
+    return out
 
 
 def _correction_effect(

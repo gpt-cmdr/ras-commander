@@ -11,6 +11,7 @@ import json
 import shutil
 import warnings
 from pathlib import Path
+from typing import Tuple
 
 import h5py
 import numpy as np
@@ -586,7 +587,13 @@ def test_engine_correction_options():
         "rotated-ellipse-crossings": "--correct-rotated-ellipse-crossings",
         "composite-mask": "--correct-composite-mask",
         "face-mann-overrides": "--correct-face-mann-overrides",
+        "green-ampt-optional": "--correct-green-ampt-optional",
+        "node-terrain-mods": "--correct-node-terrain-mods",
     }
+    assert rp.CORRECTION_IDS[rp.D2_CORRECTION] == "hecras-green-ampt-optional-mandatory"
+    assert rp.CORRECTION_IDS[rp.P17_CORRECTION] == "hecras-pipe-node-terrain-mods"
+    assert rp.CORRECTION_DEFECTS[rp.D2_CORRECTION] == "D-2"
+    assert {"D-2", "P1-7", "R2-1"} <= set(rp.KNOWN_NATIVE_BEHAVIOURS)
     assert rp.CORRECTION_IDS[rp.D4_CORRECTION] == D4_CORR["id"]
     assert rp.CORRECTION_IDS[rp.D5_CORRECTION] == D5_CORR["id"]
     assert {"W-1", "D-4", "D-5"} <= set(rp.KNOWN_NATIVE_BEHAVIOURS)
@@ -1168,10 +1175,7 @@ def test_allow_unqualified_components_is_validated_and_passed(tmp_path, monkeypa
     cmd = _engine_command(tmp_path, monkeypatch, opts)
     flags = [cmd[i + 1] for i, c in enumerate(cmd) if c == "--allow-unqualified-component"]
     assert flags == ["cross-sections", "lateral-structures"]
-    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) == {
-        "2d-connections", "river-reaches", "cross-sections", "junctions",
-        "pipe-networks", "pipe-conduits", "pipe-nodes",
-    }
+    # The qualified set itself: test_qualified_components_cover_the_integrated_scope.
     assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) <= set(rp.GEOMETRY_COMPONENTS)
 
 
@@ -1362,3 +1366,253 @@ def test_compute_with_cross_sections_reaches_the_engine(tmp_path, monkeypatch):
     # The legacy D-5 keyword is dropped when the share opt-in is given.
     assert rp.D5_CORRECTION not in opts["corrections"]
     assert not (tmp_path / "o.g01.hdf").exists()
+
+
+# ---------------------------------------------------------------------------
+# Integration scope (2026-12-01): storage areas, laterals, SA/SA connections,
+# compiled connectivity (S2), pump stations (P1), regions and D-4/D-2 options (R2)
+# ---------------------------------------------------------------------------
+
+
+def test_qualified_components_cover_the_integrated_scope():
+    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) == {
+        "2d-connections", "river-reaches", "cross-sections", "junctions", "storage-areas",
+        "lateral-structures", "sa-connections", "pipe-networks", "pipe-conduits", "pipe-nodes",
+        "pump-stations"}
+    assert set(rp.QUALIFIED_GEOMETRY_COMPONENTS) <= set(rp.GEOMETRY_COMPONENTS)
+    for refused in ("inline-structures", "bridges", "culverts", "multiple-openings", "other-structures"):
+        assert refused not in rp.QUALIFIED_GEOMETRY_COMPONENTS
+
+
+def test_hecras_processors_is_validated_and_passed(tmp_path, monkeypatch):
+    for bad in (0, -2, 2.5, True, 1025):
+        with pytest.raises(ValueError, match="hecras_processors"):
+            rp._engine_options("introsort", None, None, hecras_processors=bad)
+    assert 1 <= rp.default_hecras_processors() <= rp.MAX_HECRAS_WORKERS
+    cmd = _engine_command(tmp_path, monkeypatch, rp._engine_options("introsort", None, None))
+    assert "--hecras-processors" not in cmd
+    cmd = _engine_command(tmp_path, monkeypatch, rp._engine_options(
+        "introsort", None, None, hecras_workers=5, hecras_processors=12))
+    assert cmd[cmd.index("--hecras-workers") + 1] == "5"
+    assert cmd[cmd.index("--hecras-processors") + 1] == "12"
+
+
+def test_new_correction_flags_are_passed(tmp_path, monkeypatch):
+    cmd = _engine_command(tmp_path, monkeypatch, rp._engine_options(
+        "introsort", None, None, corrections=[rp.P17_CORRECTION, rp.D2_CORRECTION]))
+    assert [c for c in cmd if c.startswith("--correct-")] == [
+        "--correct-green-ampt-optional", "--correct-node-terrain-mods"]
+    assert rp._requested_corrections(green_ampt_optional=True, node_terrain_mods=True) == [
+        rp.D2_CORRECTION, rp.P17_CORRECTION]
+
+
+def test_engine_without_a_passed_option_is_a_clear_error(tmp_path, monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        return type("P", (), {"returncode": 2, "stdout": "", "stderr":
+                              "error: unexpected argument '--hecras-processors' found"})()
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    eng = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="engine_exe")
+    with pytest.raises(RustPreprocessError, match="does not accept an option"):
+        rp.run_engine(eng, tmp_path / "g.hdf", out_bundle=None,
+                      options=rp._engine_options("introsort", None, None, hecras_processors=8))
+
+
+def test_compute_defaults_processors_to_this_host_and_passes_corrections(tmp_path, monkeypatch):
+    g = _one_d_file(tmp_path / "OneD.g01.hdf")
+    seen = {}
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        seen["options"] = options
+        raise RustPreprocessRefusedError("stop here", Path(geom_hdf), reason="test")
+
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+        path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"))
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    monkeypatch.setattr(rp.os, "cpu_count", lambda: 6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        with pytest.raises(RustPreprocessRefusedError):
+            GeomPreprocessor.compute_rust_experimental(
+                g, out_path=tmp_path / "o.g01.hdf", correct_green_ampt_optional=True,
+                correct_node_terrain_mods=True)
+        assert seen["options"]["hecras_processors"] == 6
+        assert seen["options"]["corrections"] == [rp.D2_CORRECTION, rp.P17_CORRECTION]
+        with pytest.raises(RustPreprocessRefusedError):
+            GeomPreprocessor.compute_rust_experimental(
+                g, out_path=tmp_path / "o.g01.hdf", hecras_processors=16, hecras_workers=3)
+    assert seen["options"]["hecras_processors"] == 16 and seen["options"]["hecras_workers"] == 3
+    assert seen["options"]["corrections"] == []
+
+
+def _storage_file(path: Path) -> Path:
+    """A 1D geometry HDF with stored solver connectivity, Polygon Area and pump cells."""
+    _one_d_file(path)
+    cell = np.dtype([("Pump Station ID", "<i4"), ("Pump Group ID", "<i4"), ("Pump ID", "<i4"),
+                     ("Cell Index", "<i4"), ("Station Start", "<f4"), ("Station End", "<f4")])
+    with h5py.File(path, "r+") as f:
+        for group in rp.CONNECTIVITY_GROUPS:
+            g = f.create_group(f"{rp.GEOM_PREPROCESS}/{group}")
+            g.attrs["N"] = np.int32(3)
+            g.create_dataset("A", data=np.arange(3, dtype="i4"))
+        f.create_dataset(rp.POLYGON_AREA, data=np.array([10.0, 20.0], "f8"))
+        rows = np.zeros(3, cell)
+        rows["Cell Index"] = [4, 5, 6]
+        f.create_dataset(f"{rp.PUMP_CELLS}/Inlet Cells", data=rows)
+    return path
+
+
+def test_connectivity_is_stripped_and_missing_rebuilds_are_detected(tmp_path):
+    g = _storage_file(tmp_path / "S.g01.hdf")
+    paths = rp._connectivity_paths(g)
+    assert paths == [f"{rp.GEOM_PREPROCESS}/{x}" for x in rp.CONNECTIVITY_GROUPS] + [rp.POLYGON_AREA]
+    assert f"{rp.GEOM_PREPROCESS}/XSEC Properties" not in paths  # a float product, poisoned instead
+    assert rp._strip_paths(g, paths) == paths
+    assert rp._connectivity_paths(g) == [] and rp._missing_paths(g, paths) == paths
+    with h5py.File(g, "r") as f:
+        assert "Geometry/GeomPreprocess/XSEC Properties/ZMN" in f
+    assert rp._missing_paths(g, []) == []
+
+
+def test_pump_cells_are_seeded_and_stale_rows_detected(tmp_path):
+    g = _storage_file(tmp_path / "P.g01.hdf")
+    seeded = rp._invalidate_pump_cells(g)
+    assert seeded == [f"{rp.PUMP_CELLS}/Inlet Cells"]
+    assert rp._stale_pump_cells(g, seeded) == seeded
+    with h5py.File(g, "r+") as f:
+        d = f[seeded[0]]
+        rows = d[()]
+        rows["Cell Index"] = [7, 8, 9]
+        d[...] = rows
+    assert rp._stale_pump_cells(g, seeded) == []
+    assert rp._invalidate_pump_cells(_one_d_file(tmp_path / "none.g01.hdf")) == []
+
+
+REGION_CELLS = "Geometry/Land Cover (Manning's n)/Internal Cells"
+REGION_ATTRS = "Geometry/Land Cover (Manning's n)/Attributes"
+
+
+def _region_bundle(folder: Path, cells) -> Tuple[Path, dict]:
+    folder.mkdir(parents=True, exist_ok=True)
+    pair = np.dtype([("Region ID", "<i4"), ("Cell Index", "<i4")])
+    attrs = np.array([(b"North", b"Perimeter 1")], dtype=[("Name", "S5"), ("2D Area Name", "S11")])
+    rows = np.array(cells, dtype=pair)
+    (folder / "cells.bin").write_bytes(rows.tobytes())
+    (folder / "attrs.bin").write_bytes(attrs.tobytes())
+    manifest = {"geometry_datasets": [
+        {"dataset": REGION_CELLS, "dtype": "[('Region ID', '<i4'), ('Cell Index', '<i4')]",
+         "shape": [len(rows)], "file": "cells.bin"},
+        {"dataset": REGION_ATTRS, "dtype": "[('Name', 'S5'), ('2D Area Name', 'S11')]",
+         "shape": [1], "file": "attrs.bin"},
+    ]}
+    return folder, manifest
+
+
+def test_region_tables_are_read_and_compared_not_written(tmp_path):
+    bundle, manifest = _region_bundle(tmp_path / "b", [(0, 3), (0, 1), (0, 2)])
+    regions = rp._bundle_regions(bundle, manifest)
+    assert regions[REGION_CELLS]["Cell Index"].tolist() == [3, 1, 2]
+    g = _one_d_file(tmp_path / "R.g01.hdf")
+    assert {r["status"] for r in rp.compare_regions(regions, g).values()} == {"missing"}
+    with h5py.File(g, "r+") as f:
+        f.create_dataset(REGION_CELLS, data=regions[REGION_CELLS][[1, 2, 0]])  # native order differs
+        f.create_dataset(REGION_ATTRS, data=regions[REGION_ATTRS])
+    record = rp.compare_regions(regions, g)
+    assert record[REGION_CELLS]["status"] == "same_set"
+    assert record[REGION_ATTRS]["status"] == "bitwise"
+    with h5py.File(g, "r+") as f:
+        d = f[REGION_CELLS]
+        rows = d[()]
+        rows["Cell Index"][0] = 99
+        d[...] = rows
+    assert rp.compare_regions(regions, g)[REGION_CELLS]["status"] == "different"
+
+
+def _fake_writers(root: Path, xs_written, groups, pump_rows=()) -> Path:
+    """Engine writer stand-ins: copy the target and write the receipt the real writers do."""
+    (root / "xs_tables").mkdir(parents=True)
+    (root / "pipe_networks").mkdir(parents=True)
+    (root / "xs_tables" / "write_back.py").write_text(
+        "import json, shutil, sys\n"
+        "target, bundle, out = sys.argv[1:4]\n"
+        "shutil.copyfile(target, out)\n"
+        f"json.dump({{'datasets_written': {list(xs_written)!r}, "
+        f"'connectivity_groups_replaced': {list(groups)!r}}}, open(sys.argv[5], 'w'))\n",
+        encoding="utf-8")
+    (root / "pipe_networks" / "write_back.py").write_text(
+        "import json, shutil, sys\n"
+        "bundle, out = sys.argv[1:3]\n"
+        "m = json.load(open(bundle + '/manifest.json'))\n"
+        "shutil.copyfile(m['geometry'], out)\n", encoding="utf-8")
+    return root
+
+
+def test_component_receipt_separates_connectivity_pumps_and_regions(tmp_path, monkeypatch):
+    g = _storage_file(tmp_path / "S.g01.hdf")
+    xs_written = ["Geometry/Cross Sections/Property Tables/XSEC Value",
+                  "Geometry/GeomPreprocess/XSEC Properties/ZMN",
+                  "Geometry/GeomPreprocess/IBC_CON/A", "Geometry/GeomPreprocess/Storage Areas/A",
+                  rp.POLYGON_AREA]
+    scripts = _fake_writers(tmp_path / "scripts", xs_written,
+                            ["Geometry/GeomPreprocess/IBC_CON", "Geometry/GeomPreprocess/Storage Areas"])
+    monkeypatch.setenv(rp.ENGINE_SCRIPTS_ENV_VAR, str(scripts))
+    bundle, manifest = _region_bundle(tmp_path / "bundle", [(0, 1)])
+    (bundle / "1d").mkdir()
+    pipes = bundle / "pipes"
+    pipes.mkdir()
+    (pipes / "manifest.json").write_text(json.dumps({
+        "geometry": str(g), "networks": [{"name": "Base", "datasets": [{"name": "Cell Info"}]}],
+        "conduit_terrain_profiles": [{"name": "Terrain Profiles Info"}],
+        "pump_cells": [{"name": "Inlet Cells"}, {"name": "Outlet Cells"}]}))
+    manifest.update({"one_d": {"bundle": "1d"}, "pipe_bundle": "pipes", "areas": [],
+                     "notices": [], "corrections": []})
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    eng = rp.RustEngineInfo(path=tmp_path / "bin" / "e.exe", version="0", sha256="0", source="engine_exe")
+    receipt = rp._write_component_bundle(g, bundle, eng)
+    products = receipt["component_datasets"]
+    assert products["1d"] == xs_written[:2]
+    assert products["connectivity"] == xs_written[2:]
+    assert products["pumps"] == [f"{rp.PUMP_CELLS}/Inlet Cells", f"{rp.PUMP_CELLS}/Outlet Cells"]
+    assert products["pipes"] == ["Geometry/Pipe Networks/Base/Cell Info",
+                                 "Geometry/Pipe Conduits/Terrain Profiles Info"]
+    assert receipt["connectivity_groups"] == ["IBC_CON", "Storage Areas"]
+    assert {r["status"] for r in receipt["land_cover_regions"].values()} == {"missing"}
+    Path(receipt["backup"]).unlink()
+    with h5py.File(g, "r") as f:  # region tables are never written
+        assert REGION_CELLS not in f
+
+
+def test_connectivity_group_attributes_are_compared(tmp_path):
+    a = _storage_file(tmp_path / "a.g01.hdf")
+    b = _storage_file(tmp_path / "b.g01.hdf")
+    rows = rp._compare_group_attributes(a, b, ["IBC_CON", "Skyline"])
+    assert [(r.dataset, r.status) for r in rows] == [
+        ("Geometry/GeomPreprocess/IBC_CON (attributes)", "bitwise"),
+        ("Geometry/GeomPreprocess/Skyline (attributes)", "bitwise")]
+    with h5py.File(b, "r+") as f:
+        f["Geometry/GeomPreprocess/IBC_CON"].attrs["N"] = np.int32(4)
+        del f["Geometry/GeomPreprocess/Skyline"]
+    rows = rp._compare_group_attributes(a, b, ["IBC_CON", "Skyline"])
+    assert [r.status for r in rows] == ["different", "missing_rust"]
+    assert rows[0].labels == ["differing attributes: N"] and not rows[0].passed
+
+
+def test_result_and_report_expose_qualified_scope_and_regions(tmp_path):
+    regions = {REGION_CELLS: {"status": "same_set", "rows": 3}}
+    result = rp.RustPreprocessResult(
+        geometry_hdf=tmp_path / "g.hdf", source_geometry_hdf=tmp_path / "s.hdf", in_place=False,
+        engine=rp.RustEngineInfo(path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"),
+        options={}, command=[], engine_report={"components": [], "refused": None,
+                                               "qualified_components": ["storage-areas"]},
+        writeback={"land_cover_regions": regions}, currency={}, source_sha256="0",
+        elapsed_seconds=0.0, started_utc="")
+    assert result.qualified_components == ["storage-areas"]
+    assert result.to_dict()["land_cover_regions"] == regions
+    result.engine_report.pop("qualified_components")
+    assert result.qualified_components == list(rp.QUALIFIED_GEOMETRY_COMPONENTS)
+    report = RustEquivalenceReport(
+        verdict="equivalent", project_folder=tmp_path, geometry="g.hdf", hecras_version="7.0.2",
+        engine=None, options={}, tolerance=None, land_cover_regions=regions)
+    j, m = report.write(tmp_path)
+    assert json.loads(j.read_text(encoding="utf-8"))["land_cover_regions"] == regions
+    assert "User Manning's n regions" in m.read_text(encoding="utf-8")
