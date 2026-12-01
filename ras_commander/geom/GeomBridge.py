@@ -68,11 +68,18 @@ class GeomBridge:
     DEFAULT_SEARCH_RANGE = 100
     MAX_PARSE_LINES = 200
 
+    # BR Coef= field 11 (index 10): the low-flow method selector. Verified by
+    # native HEC-RAS 7.0.2 runs (6 stores momentum; 1, 3, 4 and 5 reach the
+    # energy routine) and by HEC GUI-saved examples (2 = Yarnell in SIAM
+    # hick85, 3 = WSPRO in Example 13 BOGCHIT, 1 = energy only). Code 0 is
+    # "highest energy answer" among the computed methods. Codes outside this
+    # table are decoded as low_flow_method=None and preserved on write.
     LOW_FLOW_METHOD_CODES = {
-        'energy': 0,
-        'momentum': 1,
+        'highest_energy': 0,
+        'energy': 1,
         'yarnell': 2,
         'wspro': 3,
+        'momentum': 6,
     }
     LOW_FLOW_METHOD_NAMES = {value: key for key, value in LOW_FLOW_METHOD_CODES.items()}
     HIGH_FLOW_METHODS = {'energy', 'pressure_weir'}
@@ -1835,8 +1842,12 @@ class GeomBridge:
 
         Returns:
             dict with keys:
-            - low_flow_method: one of ``energy``, ``momentum``, ``yarnell``,
-                ``wspro`` or None if no method code is present
+            - low_flow_method: one of ``highest_energy`` (code 0),
+                ``energy`` (1), ``yarnell`` (2), ``wspro`` (3) or
+                ``momentum`` (6); None when the code is absent or not one of
+                these (the raw value is kept in ``low_flow_method_code``)
+            - low_flow_method_code: the integer stored in ``BR Coef=``
+                field 11
             - high_flow_method: ``energy`` or ``pressure_weir`` when available
             - enabled_low_flow_methods: per-method compute flags from BR Coef
             - coefficients: Momentum, Yarnell, pressure-flow, deck/weir, and
@@ -1855,7 +1866,7 @@ class GeomBridge:
             ...     "model.g01", "Beaver Creek", "Kentwood", "5.4"
             ... )
             >>> methods["low_flow_method"]
-            'momentum'
+            'energy'
         """
         geom_file = Path(geom_file)
 
@@ -1984,8 +1995,11 @@ class GeomBridge:
         """
         Set bridge low-flow/high-flow hydraulic method selections.
 
-        Accepted ``low_flow_method`` values are ``energy``, ``momentum``,
-        ``yarnell``, and ``wspro``. Accepted ``high_flow_method`` values are
+        Accepted ``low_flow_method`` values are ``highest_energy``,
+        ``energy``, ``yarnell``, ``wspro``, and ``momentum``, written to
+        ``BR Coef=`` field 11 as 0, 1, 2, 3, and 6 respectively. HEC-RAS
+        7.0.2 computes momentum only for code 6; ``highest_energy`` (0) keeps
+        the highest energy answer among the computed methods. Accepted ``high_flow_method`` values are
         ``energy`` and ``pressure_weir``. Momentum and Yarnell selections
         require an existing or supplied coefficient. Existing comma-field
         spacing is preserved for updated ``BR Coef=`` and deck/weir fields,
@@ -2158,7 +2172,8 @@ class GeomBridge:
                     raise ValueError(
                         f"selected low_flow_method '{normalized_low}' cannot be disabled"
                     )
-                enabled[normalized_low] = True
+                if normalized_low in explicit_enabled:
+                    enabled[normalized_low] = True
 
             method_to_validate = normalized_low or current['low_flow_method']
             require_selected_enabled = (

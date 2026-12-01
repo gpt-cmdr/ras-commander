@@ -429,7 +429,7 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=...)` - Set bridge modeling approach method selections and related coefficients
 - `GeomBridge.get_htab(geom, river, reach, station)` - Get HTAB settings
 
-Accepted `low_flow_method` values are `energy`, `momentum`, `yarnell`, and `wspro`.
+Accepted `low_flow_method` values are `highest_energy`, `energy`, `yarnell`, `wspro`, and `momentum`. They are stored in `BR Coef=` field 11 as 0, 1, 2, 3, and 6. HEC-RAS 7.0.2 computes momentum only for code 6, and code 0 keeps the highest energy answer among the computed methods. `get_hydraulic_methods()` decodes with the same table; any other code returns `low_flow_method=None`, keeps the integer in `low_flow_method_code`, and is preserved when other fields are written.
 Accepted `high_flow_method` values are `energy` and `pressure_weir`.
 Optional compute flags are `use_energy`, `use_momentum`, `use_yarnell`, and `use_wspro`.
 Optional coefficient fields include `momentum_cd`, `yarnell_k`, `pressure_flow_submerged_inlet_cd`, `pressure_flow_submerged_inlet_outlet_cd`, and positive `weir_coefficient`.

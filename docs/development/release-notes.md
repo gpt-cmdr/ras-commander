@@ -9,6 +9,19 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
+  selector in `BR Coef=` field 11 is now 0 = `highest_energy`, 1 = `energy`,
+  2 = `yarnell`, 3 = `wspro` and 6 = `momentum`. Before,
+  `set_hydraulic_methods(low_flow_method="momentum")` wrote 1, which HEC-RAS
+  7.0.2 computes as energy, so a momentum request silently ran energy; and
+  `"energy"` wrote 0, which keeps the highest energy answer. Native 7.0.2 runs
+  on Bridge Hydraulics (Kentwood 5.4) store momentum only for code 6, and
+  HEC-saved examples use 2 for Yarnell (SIAM `hick85`) and 3 for WSPRO
+  (Example 13 `BOGCHIT`). `get_hydraulic_methods()` decodes with the same
+  table, so geometries that store 1 now read as `energy` instead of
+  `momentum`. Other codes read as `low_flow_method=None` with the integer kept
+  in `low_flow_method_code` and are preserved on write. The committed outputs
+  of notebook 208 predate this fix: its Momentum scenario ran energy.
 - **HEC-RAS data errors are reported.** When HEC-RAS rejects the model data it
   writes `<project>.p##.data_errors.txt` in the project folder and nothing else
   says why. `GeomPreprocessor.run_geometry_preprocessor()` now reads a report
