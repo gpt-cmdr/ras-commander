@@ -2195,6 +2195,11 @@ class RasCmdr:
 
             # Structural check: /Plan Data/Plan Information must exist
             with h5py.File(str(hdf_path), 'r') as hdf:
+                from .RasFastUnsteady import _PRODUCER, _UNSTEADY
+
+                unsteady = hdf.get(_UNSTEADY)
+                if unsteady is not None and _PRODUCER in unsteady.attrs:
+                    return False
                 if hdf.get('Plan Data/Plan Information') is None:
                     logger.warning(f"Verification failed: '/Plan Data/Plan Information' missing in {hdf_path.name} (partial HDF)")
                     return False
@@ -3693,6 +3698,10 @@ class RasCmdr:
         dialog_watchdog: bool = True,
         max_runtime: Optional[float] = None,
         disable_omp_affinity: bool = False,
+        *,
+        engine: str = "native",
+        rust_executable: str | Path | None = None,
+        intel_libm: str | Path | None = None,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3795,6 +3804,13 @@ class RasCmdr:
                 only in the launched engine environment. Defaults to False.
                 Useful when Wine lacks NUMA/affinity APIs used by Intel OpenMP.
                 This preserves the scheduler CPU allocation and plan core count.
+            engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
+                Rust uses native preprocessing and always computes fresh results.
+            rust_executable: fast-unsteady CLI path when engine="rust".
+                Defaults to fast-unsteady on PATH.
+            intel_libm: Optional Intel libm DLL path for the Rust child process.
+                Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
+
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
                 Backward compatible with bool: ``if RasCmdr.compute_plan("01"):`` still works.
@@ -3901,8 +3917,36 @@ class RasCmdr:
             raise TypeError("disable_omp_affinity must be a bool")
         from .fast_hdf import close_sessions
         close_sessions()
-        _require_process_supervision("RasCmdr.compute_plan()")
         max_runtime_seconds = RasCmdr._normalize_max_runtime(max_runtime)
+        if engine == "rust":
+            from .RasFastUnsteady import RasFastUnsteady
+
+            unsupported = {
+                "clear_geompre": clear_geompre,
+                "force_geompre": force_geompre,
+                "skip_existing": skip_existing,
+                "stream_callback": stream_callback is not None,
+                "use_optimal_hdf_settings": use_optimal_hdf_settings,
+                "hdf_additional_variables": hdf_additional_variables is not None,
+                "hdf_output_variables": hdf_output_variables is not None,
+                "hdf_output_options": hdf_output_options is not None,
+                "hdf_output_profile": hdf_output_profile is not None,
+                "disable_omp_affinity": disable_omp_affinity,
+            }
+            requested = [name for name, selected in unsupported.items() if selected]
+            if requested:
+                raise ValueError("The Rust engine does not accept: " + ", ".join(requested))
+            return RasFastUnsteady._compute(
+                plan_number, ras_object if ras_object is not None else ras, dest_folder,
+                executable=rust_executable, intel_libm=intel_libm, num_cores=num_cores,
+                overwrite_dest=overwrite_dest, verify=verify,
+                max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
+            )
+        if engine != "native":
+            raise ValueError('engine must be "native" or "rust"')
+        if rust_executable is not None or intel_libm is not None:
+            raise ValueError('rust_executable and intel_libm require engine="rust"')
+        _require_process_supervision("RasCmdr.compute_plan()")
         _success = False
         _results_df_row = None
         _ras_obj = None

@@ -26,6 +26,79 @@ acceptability. Check the selected result family, model diagnostics, and study
 criteria separately. Completion can verify even when later artifact handling
 fails and the overall result reports failure.
 
+## Compare a plan with the Rust unsteady engine
+
+The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
+bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
+installation and a compatible `fast-unsteady` CLI with the `capabilities` and
+`solve` commands. The P1 engine supports a subset of US customary 1D
+finite-difference plans. The CLI reports supported features and refusals for
+the specific bundle. Keep referenced model inputs and output paths local to the
+project when comparing independent copies.
+
+```python
+from pathlib import Path
+
+from ras_commander import RasCmdr, RasValidate, init_ras_project
+
+project = init_ras_project(Path("models/JunctionHydraulics"), "7.0.2")
+cli = Path("tools/fast-unsteady.exe")
+
+run = RasCmdr.compute_plan(
+    "04",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="junction-rust",
+    verify=True,
+)
+print(run.execution_details)
+```
+
+The default `engine="native"` selects HEC-RAS. Rust runs always compute fresh
+results. With no `dest_folder`, the Rust run preprocesses a disposable project
+copy and publishes the computed plan HDF back to the original project. An
+explicit destination retains the copied project and preprocessing bundle. Use
+`RasFastUnsteady.check_bundle(tmp_hdf, executable=cli)` to inspect an existing
+bundle without starting either solver. Keep the matching `.b##` and `.x##` files
+beside the HDF.
+
+`max_runtime` bounds the Rust solve process. Native preprocessing has its own
+deadline. If the native solver completes before early termination, the
+preprocessor can supply its fresh HDF as bundle input. The Rust solver computes
+its own initial conditions and replaces the bundle's results. The run records
+this fallback as `preprocess_signal="full_result_copy"`.
+
+To measure parity, supply the matching fast-unsteady checkout's
+`harness/compare.py` and a fresh output folder. The API retains the two project
+copies, the comparator's original evidence, and a Markdown report with timings
+and the worst difference for each comparable dataset.
+
+```python
+comparison = RasValidate.compare_engines(
+    "04",
+    ras_object=project,
+    rust_executable=cli,
+    compare_script=Path("tools/fast-unsteady/harness/compare.py"),
+    output_folder=Path("runs/junction-parity"),
+    num_cores=1,
+)
+print(comparison.parity_level, comparison.report_path)
+```
+
+| Level | Criterion |
+|---|---|
+| L1 | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
+| L2 | Max absolute water surface elevation difference ≤ 0.01 ft. For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| L3 | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+
+For Intel libm parity mode, pass `intel_libm=Path(...)` pointing at the native
+installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commander
+passes the setting to the Rust process and checks that the CLI reports loading
+the DLL. The report gives both wall times and the Rust solve process and
+engine times, with the native unsteady computation time when the HDF records it.
+
+
 ## HEC-RAS 7.0.2 single-plan execution
 
 Use an installed, registered 7.0.2 runtime and initialize the project with its

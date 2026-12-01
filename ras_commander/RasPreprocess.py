@@ -52,6 +52,13 @@ from ._single_plan_project import (
 
 logger = get_logger(__name__)
 
+_BRIDGE_REPROCESS_DIALOG = (
+    "RAS",
+    "The option to convert energy method bridges to cross sections with lids "
+    "at runtime has been discontinued (The geometry preprocessor will be "
+    "rerun in order to create the internal bridge curves).",
+)
+
 
 class RasPreprocess:
     """
@@ -174,6 +181,7 @@ class RasPreprocess:
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
         dialog_watchdog: bool = True,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -232,6 +240,8 @@ class RasPreprocess:
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
                 during this launch. False by default; acceptance failures block
                 preprocessing and receipts are retained in the result.
+            acknowledge_bridge_reprocess: Acknowledge the known bridge-curve
+                regeneration notice in this launch's process tree.
             precipitation_repair_attempts: Maximum ``CompletePreProcess``
                 re-runs used to complete point precipitation (default 6; 0
                 disables the repair). Repairs stop early on a timeout, a
@@ -299,6 +309,7 @@ class RasPreprocess:
                 accept_tcu=accept_tcu,
                 precipitation_repair_attempts=precipitation_repair_attempts,
                 precipitation_repair_timeout=precipitation_repair_timeout,
+                acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
                 lifecycle=lifecycle,
                 watchdog=watchdog,
             )
@@ -324,6 +335,7 @@ class RasPreprocess:
         precipitation_repair_timeout: Optional[int] = None,
         lifecycle: SinglePlanLaunchLifecycle,
         watchdog=None,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> PreprocessResult:
         """Run one owned preprocessing launch; see :meth:`preprocess_plan`."""
         if not isinstance(require_linux_solver_ready, bool):
@@ -660,7 +672,16 @@ class RasPreprocess:
             alternate_signal_description=alternate_signal_description,
         )
 
-        signal_detected = monitor.monitor_until_signal(process)
+        if acknowledge_bridge_reprocess:
+            from .RasDialogWatchdog import DialogWatchdog
+
+            with DialogWatchdog(
+                owned_parent_pid=process.pid,
+                allowed_dialog=_BRIDGE_REPROCESS_DIALOG,
+            ):
+                signal_detected = monitor.monitor_until_signal(process)
+        else:
+            signal_detected = monitor.monitor_until_signal(process)
         blocked_reason = getattr(monitor, "blocked_reason", None)
         monitor_source = getattr(monitor, "signal_source", None)
         signal_source = (

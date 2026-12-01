@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 try:
     import win32gui
@@ -804,6 +804,10 @@ class DialogWatchdog:
         not hide the dialogs of the solver it started. A PID Windows reuses
         for another process is never treated as owned. Default ``False``
         (host-wide discovery).
+    allowed_dialog : tuple[str, str], optional
+        Acknowledge only a dialog whose (title, body) matches exactly and that
+        has an OK button; every other dialog is left untouched. Default
+        ``None`` (dismiss any dialog of a watched process).
     """
 
     def __init__(
@@ -812,8 +816,11 @@ class DialogWatchdog:
         poll_interval: float = 1.5,
         process_names: Optional[Set[str]] = None,
         owned_only: bool = False,
+        *,
+        allowed_dialog: Optional[Tuple[str, str]] = None,
     ):
         self._owned_only = bool(owned_only)
+        self._allowed_dialog = allowed_dialog
         self._pids: Set[int] = set(pids) if pids else set()
         # Owned-only identities. Roots: PID -> creation time read when the
         # PID was registered; a PID whose creation time could not be read is
@@ -1189,6 +1196,11 @@ class DialogWatchdog:
         try:
             title = win32gui.GetWindowText(hwnd)
             body = self._read_body(hwnd)
+            if self._allowed_dialog is not None and (title, body) != self._allowed_dialog:
+                # Leave it untouched, but let later scans inspect this handle
+                # again: Windows can reuse it for the expected dialog.
+                self._seen_hwnds.discard(hwnd)
+                return
             pname = self._process_name(pid)
             dialog_text = f"{title}\n{body}".casefold()
             preferred_labels = (
@@ -1203,6 +1215,12 @@ class DialogWatchdog:
                 hwnd,
                 preferred_labels=preferred_labels,
             )
+
+            if self._allowed_dialog is not None and (
+                not btn_hwnd or btn_text.strip().replace("&", "").casefold() != "ok"
+            ):
+                self._seen_hwnds.discard(hwnd)
+                return
 
             if btn_hwnd:
                 logger.info(

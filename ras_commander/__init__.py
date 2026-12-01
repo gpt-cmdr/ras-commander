@@ -139,6 +139,9 @@ _LAZY_EXPORTS = {
     'RasTcu': ('.RasTcu', 'RasTcu'),
     'TcuStatus': ('.RasTcu', 'TcuStatus'),
     'RasPreprocess': ('.RasPreprocess', 'RasPreprocess'),
+    'RasFastUnsteady': ('.RasFastUnsteady', 'RasFastUnsteady'),
+    'RasValidate': ('.RasValidate', 'RasValidate'),
+    'EngineComparisonResult': ('.RasValidate', 'EngineComparisonResult'),
     **{
         name: ('.ExecutionEvidence', name)
         for name in (
@@ -497,6 +500,9 @@ __all__ = [
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
+    'RasFastUnsteady',
+    'RasValidate',
+    'EngineComparisonResult',
     'RasExamples', 'RasEbfeModels', 'AlabamaBleModels', 'M3Model', 'RasCmdr', 'RasCurrency', 'RasControl', 'RasTcu', 'TcuStatus', 'RasMap', 'RasEncroachments', 'RasProcess', 'ProjectionInfo', 'StoredMapProductsIncompleteError', 'GeoTiffWriteOptions', 'RasterOperationProfileResult', 'StoreMapPerformanceOptions', 'StoreMapProfileResult', 'StoreMapResourceEstimate', 'StoreMapResourceSample', 'TerrainResourceEstimate', 'RasGuiAutomation', 'RasScreenshot', 'HdfFluvialPluvial',
     'RasBenefits', 'BenefitAreaConfig', 'BenefitAreaResult', 'BenefitCategory',
     'RasFim', 'FimAoi', 'FimPreparedProfile', 'FimPreparedSlopingModel', 'FimError', 'FimEngineNotFoundError',

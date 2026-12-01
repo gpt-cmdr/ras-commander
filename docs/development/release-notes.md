@@ -259,6 +259,11 @@ alone does not identify a development checkout.
   `dialog_watchdog` parameter defaults to `True`, as in `compute_plan()`; pass
   `False` to disable it. The TCU wizard is still handled only through
   `accept_tcu`. Existing calls are unchanged.
+- **Compare native and Rust unsteady compute engines.**
+  `RasCmdr.compute_plan(engine="rust")` uses native preprocessing and the
+  opt-in fast-unsteady CLI. `RasValidate.compare_engines()` computes independent
+  project copies, reports dataset parity and timings, and preserves the comparison
+  evidence. See [plan execution](../user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

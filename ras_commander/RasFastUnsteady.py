@@ -1,0 +1,420 @@
+"""Opt-in adapter for the fast-unsteady CLI and native pre-solve bundles."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+from .ComputeResults import ComputeResult
+from .Decorators import log_call
+from .ExecutionArtifacts import (
+    get_plan_result_artifact_paths,
+    remove_plan_execution_artifacts,
+)
+from .LoggingConfig import get_logger
+from .RasPlan import RasPlan
+from .RasPreprocess import RasPreprocess
+from .RasPrj import RasPrj, _copied_prj_init_kwargs
+from .RasUtils import RasUtils
+
+logger = get_logger(__name__)
+
+_UNSTEADY = "Results/Unsteady"
+_PRODUCER = "Fast Unsteady Producer"
+_LIBM = "FAST_UNSTEADY_INTEL_LIBM"
+
+
+class _CliError(RuntimeError):
+    def __init__(self, detail, state, payload=None):
+        super().__init__(detail)
+        self.state = state
+        self.payload = payload
+
+
+def _resolve_cli(executable):
+    path = shutil.which(str(executable) if executable is not None else "fast-unsteady")
+    if path is None:
+        raise FileNotFoundError(
+            f"fast-unsteady executable not found: {executable or 'fast-unsteady on PATH'}"
+        )
+    return Path(path).resolve()
+
+
+def _environment(intel_libm):
+    env = os.environ.copy()
+    env.pop("FAST_UNSTEADY_PROFILE_REPEAT", None)
+    configured = intel_libm if intel_libm is not None else env.get(_LIBM)
+    libm = Path(configured).resolve() if configured else None
+    if libm is not None:
+        if not libm.is_file():
+            raise FileNotFoundError(f"{_LIBM} DLL not found: {libm}")
+        env[_LIBM] = str(libm)
+    return env, libm
+
+
+def _cli_json(argv, env, timeout, schema):
+    response = subprocess.run(
+        [str(arg) for arg in argv],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    try:
+        payload = json.loads(response.stdout)
+        if not isinstance(payload, dict):
+            payload = None
+    except ValueError:
+        payload = None
+    if payload and payload.get("verdict") == "refused":
+        raise _CliError("The Rust engine refused the plan", "refused", payload)
+    if response.returncode != 0:
+        detail = response.stderr.strip() or response.stdout.strip()
+        raise _CliError(
+            f"{argv[1]} exited {response.returncode}: {detail}",
+            "failed",
+            payload,
+        )
+    if payload is None or payload.get("schema") != schema:
+        raise _CliError(
+            f"Unexpected fast-unsteady {argv[1]} response", "failed", payload
+        )
+    return payload
+
+
+def _source_plan(plan_number, project):
+    entries = project.get_plan_entries()
+    number = RasUtils.normalize_ras_number(plan_number)
+    rows = entries.loc[entries["plan_number"] == number]
+    if len(rows) != 1:
+        raise ValueError(f"Could not resolve one plan {number} in {project.prj_file}")
+    row = rows.iloc[0]
+    if (
+        isinstance(plan_number, (str, Path))
+        and Path(plan_number).is_file()
+        and Path(plan_number).resolve() != Path(row["full_path"]).resolve()
+    ):
+        raise ValueError("The requested plan file belongs to a different project")
+    return number, row["flow_file_prefix"]
+
+
+def _copy_project(source, destination):
+    shutil.copytree(
+        source.project_folder,
+        destination,
+        dirs_exist_ok=True,
+        ignore=RasUtils.ignore_windows_reserved,
+    )
+    project = RasPrj()
+    project.initialize(
+        destination,
+        source.ras_exe_path,
+        load_results_summary=False,
+        **_copied_prj_init_kwargs(destination, source.prj_file),
+    )
+    return project
+
+
+def _published_by_rust(path):
+    import h5py
+
+    if not path.is_file():
+        return False
+    try:
+        with h5py.File(path, "r") as hdf:
+            group = hdf.get(_UNSTEADY)
+            return group is not None and _PRODUCER in group.attrs
+    except OSError:
+        return False
+
+
+def _verify_output(path):
+    import h5py
+
+    with h5py.File(path, "r") as hdf:
+        group = hdf[_UNSTEADY]
+        if (
+            _PRODUCER not in group.attrs
+            or group.attrs.get("Fast Unsteady Placeholder") in ("TRUE", b"TRUE")
+            or not len(group)
+        ):
+            raise ValueError("Expected computed fast-unsteady Results/Unsteady output")
+
+
+class RasFastUnsteady:
+    """Check and run the experimental Rust engine on a native unsteady bundle."""
+
+    @staticmethod
+    @log_call
+    def check_bundle(
+        plan_hdf: str | Path,
+        *,
+        executable: str | Path | None = None,
+        execution_sidecar: str | Path | None = None,
+        timeout: float = 60,
+    ) -> dict:
+        """Return the CLI capabilities report for a preprocessed plan HDF.
+
+        The boundary and execution sidecars must be beside the HDF. A valid
+        refusal is returned with a "refused" verdict and feature diagnostics.
+        Invalid bundles or CLI errors raise an exception.
+        """
+        argv = [_resolve_cli(executable), "capabilities", Path(plan_hdf).resolve()]
+        if execution_sidecar is not None:
+            argv.extend(
+                ("--x", Path(execution_sidecar).suffix.lstrip(".") or execution_sidecar)
+            )
+        try:
+            return _cli_json(argv, os.environ, timeout, "fast-unsteady-capabilities/v1")
+        except _CliError as exc:
+            if (
+                exc.state == "refused"
+                and exc.payload.get("schema") == "fast-unsteady-capabilities/v1"
+            ):
+                return exc.payload
+            raise
+
+    @staticmethod
+    def _compute(
+        plan_number,
+        source,
+        dest_folder,
+        *,
+        executable,
+        intel_libm,
+        num_cores,
+        overwrite_dest,
+        verify,
+        max_runtime,
+        dialog_watchdog,
+    ):
+        from .RasCmdr import RasCmdr
+
+        start = perf_counter()
+        details = {"engine_kind": "fast-unsteady", "status": "failed"}
+        stage = "configuration"
+        try:
+            number, flow_prefix = _source_plan(plan_number, source)
+            if flow_prefix != "u":
+                raise _CliError(
+                    "fast-unsteady requires an unsteady flow plan", "refused"
+                )
+            cli = _resolve_cli(executable)
+            env, libm = _environment(intel_libm)
+            details.update(
+                selected_executable_path=str(cli),
+                selected_executable_sha256=RasCmdr._artifact_sha256(cli),
+                intel_libm=str(libm) if libm else None,
+            )
+
+            stage = "staging"
+            original = Path(source.project_folder).resolve()
+            destination = (
+                original
+                if dest_folder is None
+                else (original.parent / dest_folder).resolve()
+                if isinstance(dest_folder, str)
+                else Path(dest_folder).resolve()
+            )
+            in_place = original == destination
+            if not in_place:
+                if original in destination.parents or destination in original.parents:
+                    raise ValueError(
+                        "The compute destination must be separate from the source project"
+                    )
+                if destination.exists() and any(destination.iterdir()):
+                    if not overwrite_dest:
+                        raise FileExistsError(
+                            f"Compute destination is not empty: {destination}"
+                        )
+                    if not RasUtils.remove_with_retry(destination, ras_object=source):
+                        raise PermissionError(
+                            f"Could not clear compute destination: {destination}"
+                        )
+                if destination.is_dir():
+                    destination.rmdir()
+                destination.mkdir(parents=True)
+
+            # The native preprocessor changes plan text and may also write
+            # native results. In-place preprocessing uses a disposable copy.
+            with TemporaryDirectory(prefix=".fu-", dir=destination.parent) as scratch:
+                stage_root = Path(scratch)
+                project = _copy_project(
+                    source, stage_root / "project" if in_place else destination
+                )
+                if num_cores is not None:
+                    RasPlan.set_num_cores(
+                        number, num_cores, ras_object=project, refresh_dataframes=False
+                    )
+
+                stage = "preprocessing"
+                remove_plan_execution_artifacts(
+                    number,
+                    result_format="both",
+                    include_message_sidecars=True,
+                    ras_object=project,
+                )
+                bundle = RasPreprocess.preprocess_plan(
+                    number,
+                    ras_object=project,
+                    fix_line_endings=False,
+                    require_linux_solver_ready=False,
+                    acknowledge_bridge_reprocess=dialog_watchdog,
+                )
+                details.update(
+                    preprocess_seconds=bundle.elapsed_seconds,
+                    preprocess_signal=bundle.signal_source,
+                    preprocess_full_result_copied=bundle.full_result_copied,
+                )
+                if not bundle:
+                    raise RuntimeError(bundle.error or "Native preprocessing failed")
+                if not all(
+                    path is not None and Path(path).is_file()
+                    for path in (
+                        bundle.tmp_hdf_path,
+                        bundle.b_file_path,
+                        bundle.x_file_path,
+                    )
+                ):
+                    raise RuntimeError(
+                        "The native preprocessor returned an incomplete bundle"
+                    )
+
+                # The native preprocessor can finish a short simulation. Its
+                # bundle is retained separately from the Rust result path.
+                if bundle.full_result_copied:
+                    remove_plan_execution_artifacts(
+                        number,
+                        result_format="both",
+                        ras_object=project,
+                    )
+                stage = "capabilities"
+                capabilities = RasFastUnsteady.check_bundle(
+                    bundle.tmp_hdf_path,
+                    executable=cli,
+                    execution_sidecar=bundle.x_file_path,
+                )
+                details["capabilities"] = capabilities
+                if capabilities.get("verdict") != "supported":
+                    raise _CliError(
+                        "The Rust engine refused the plan", "refused", capabilities
+                    )
+
+                result_hdf = get_plan_result_artifact_paths(
+                    number, ras_object=project
+                ).hdf
+                candidate = stage_root / result_hdf.name
+                stage = "solve"
+                solve_start = perf_counter()
+                try:
+                    run = _cli_json(
+                        [
+                            cli,
+                            "solve",
+                            bundle.tmp_hdf_path,
+                            "--x",
+                            Path(bundle.x_file_path).suffix.lstrip("."),
+                            "--out",
+                            candidate,
+                        ],
+                        env,
+                        max_runtime,
+                        "fast-unsteady-solve/v1",
+                    )
+                finally:
+                    details["solve_seconds"] = perf_counter() - solve_start
+                details["solver_report"] = run
+                if run.get("verdict") != "written" or run.get("solution") != "computed":
+                    raise RuntimeError("fast-unsteady did not report a computed result")
+                if libm is not None and run.get("engine_report", {}).get("powf") != {
+                    "IntelDll": str(libm)
+                }:
+                    raise RuntimeError(
+                        f"fast-unsteady did not load the requested Intel libm DLL: {libm}"
+                    )
+
+                stage = "publication"
+                _verify_output(candidate)
+                target = destination / result_hdf.name
+                lease, lock_evidence = RasCmdr._acquire_destination_promotion_lock(
+                    project_folder=destination,
+                    project_name=project.project_name,
+                )
+                details["publication_lock"] = lock_evidence
+                if lease is None:
+                    raise RuntimeError(lock_evidence["reason"])
+                try:
+                    if in_place:
+                        inventory = RasCmdr.inspect_plan_processes(
+                            number, ras_object=source
+                        )
+                        details["publication_process_gate"] = inventory.to_dict()
+                        if not inventory.complete or inventory.matched:
+                            raise RuntimeError(
+                                "Could not confirm the active project's plan is idle"
+                            )
+                    published, evidence = RasCmdr._publish_plan_artifacts_transaction(
+                        number,
+                        source_primary=candidate,
+                        source_sidecars=[],
+                        geometry_source=None,
+                        output_format="hdf",
+                        ras_object=project,
+                        destination_folder=destination,
+                        project_name=project.project_name,
+                    )
+                    details["publication"] = evidence
+                    if not published:
+                        raise RuntimeError(evidence["failure_detail"])
+                finally:
+                    details["publication_lock_released"] = (
+                        RasCmdr._release_destination_promotion_lock(lease)
+                    )
+
+            details.update(
+                status="completed",
+                result_hdf=str(target),
+                wall_seconds=perf_counter() - start,
+            )
+            result_row = None
+            if in_place:
+                try:
+                    source.update_results_df(plan_numbers=[number])
+                    rows = source.results_df.loc[
+                        source.results_df["plan_number"] == number
+                    ]
+                    if not rows.empty:
+                        result_row = rows.iloc[0].copy()
+                except (AttributeError, KeyError, OSError, ValueError) as exc:
+                    logger.warning(
+                        "Could not refresh results for plan %s: %s", number, exc
+                    )
+            return ComputeResult(True, result_row, True if verify else None, details)
+        except (
+            KeyError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            details.update(
+                status=exc.state if isinstance(exc, _CliError) else "failed",
+                failure_stage=stage,
+                failure_detail=str(exc),
+                wall_seconds=perf_counter() - start,
+            )
+            if isinstance(exc, _CliError) and exc.payload is not None:
+                details["cli_diagnostic"] = exc.payload
+            logger.error("fast-unsteady %s: %s", stage, exc)
+            return ComputeResult(
+                False,
+                completion_verified=False if verify else None,
+                execution_details=details,
+            )
