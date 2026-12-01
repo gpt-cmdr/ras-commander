@@ -20,8 +20,9 @@ alone does not identify a development checkout.
   (Example 13 `BOGCHIT`). `get_hydraulic_methods()` decodes with the same
   table, so geometries that store 1 now read as `energy` instead of
   `momentum`. Other codes read as `low_flow_method=None` with the integer kept
-  in `low_flow_method_code` and are preserved on write. The committed outputs
-  of notebook 208 predate this fix: its Momentum scenario ran energy.
+  in `low_flow_method_code` and are preserved on write. Notebook 208 was rerun
+  with the corrected codes and its outputs are refreshed; outputs committed
+  before this release are historical, and their Momentum scenario ran energy.
 - **HEC-RAS data errors are reported.** When HEC-RAS rejects the model data it
   writes `<project>.p##.data_errors.txt` in the project folder and nothing else
   says why. `GeomPreprocessor.run_geometry_preprocessor()` now reads a report
@@ -61,7 +62,12 @@ alone does not identify a development checkout.
   legacy lines are migrated and removed on the next write, the start elevation
   is no longer rounded to 0.1, and a new record must have all three values
   (otherwise `ValueError`). `get_xs_htab_params()` scans the whole section and
-  reports `record_format` (`"native"` or `"legacy"`).
+  reports `record_format` (`"native"` or `"legacy"`). A new record goes after
+  the whole `XS Rating Curve=` block, including the data rows of a nonzero
+  count; text inside `BEGIN DESCRIPTION:`/`END DESCRIPTION:` is never read or
+  removed as a record; and a small positive increment is written with up to
+  ten decimals instead of as `0` (one that would still round to `0` raises
+  `ValueError`).
 - **`GeomBridge.set_htab()` no longer switches on user-entered curves.**
   `use_user_curves` now defaults to `None` (unchanged). Curve-point counts go to
   the native `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=` and
@@ -73,7 +79,12 @@ alone does not identify a development checkout.
   there are less than 2 points in the freeflow curve"). `use_user_curves=-1`
   without a user curve of at least two points now raises `ValueError`. Blocks
   written by earlier releases (with the non-native
-  `BC User HTab Pts/SubCrv(D)=`) are migrated on the next write.
+  `BC User HTab Pts/SubCrv(D)=`, or only `BC Use User HTab Curves= -1` and a
+  `BC User HTab FreeFlow(D)=` count with no curve rows) are migrated on the
+  next write; a user curve with data rows is kept. With `validate=True`,
+  values not supplied (for example in `set_htab(..., use_user_curves=0)`) are
+  validated with the geometry's current HTab limits instead of being reported
+  missing.
   `get_htab()`/`get_htab_dict()` report the native counts and, separately,
   `user_free_flow_points` and `user_submerged_curves`.
   `set_all_structures_htab()` and the structure HTab optimizer follow the same
@@ -83,6 +94,10 @@ alone does not identify a development checkout.
   `InletType` and `OutletType`. Those names remain as deprecated duplicate
   columns; authoring with only the old names works with a `DeprecationWarning`,
   and different values under both names raise `ValueError`.
+  `set_culvert(..., culvert_index=0, ChartID=9, ScaleID=2)` now updates an
+  existing culvert: the read-back record's deprecated duplicates are dropped
+  before the update is merged, so only a conflict in the caller's own update
+  is refused.
 - **`geometry_only=True` preprocesses only the requested plan on HEC-RAS
   7.0.2.** `GeomPreprocessor.run_geometry_preprocessor()` now exposes only the
   selected plan to the 7.0.2 launch, as `RasCmdr.compute_plan()` already did.

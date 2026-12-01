@@ -1339,8 +1339,20 @@ class GeomCulvert:
             records.append(record)
             action = 'appended'
         else:
-            merged_record = dict(records[target_index])
-            merged_record.update(record)
+            # Normalize the caller's update on its own, so a conflict the
+            # caller supplies (ChartID and a different InletType) still
+            # raises and a deprecated-only name still warns.
+            update = GeomCulvert._resolve_deprecated_chart_scale(
+                GeomCulvert._normalize_aliases(record), target_index
+            )
+            # The read-back record carries the deprecated duplicates
+            # (InletType/OutletType). Drop them before merging; otherwise
+            # they disagree with an updated ChartID/ScaleID and the merged
+            # record is refused as ambiguous.
+            merged_record = GeomCulvert._normalize_aliases(dict(records[target_index]))
+            for deprecated in GeomCulvert.DEPRECATED_FIELD_NAMES:
+                merged_record.pop(deprecated, None)
+            merged_record.update(update)
             records[target_index] = merged_record
             action = 'updated'
 

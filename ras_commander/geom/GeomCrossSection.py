@@ -286,22 +286,97 @@ class GeomCrossSection:
     # every write.
     LEGACY_XS_HTAB_RECORDS = ("HTAB Starting El and Incr=", "HTAB Number of Points=")
 
+    # Most decimals written for an HTAB number. Six keeps the usual values
+    # (``0.5``, ``70.75``) unchanged; more are used only when six would lose
+    # a value, for example a very small positive increment.
+    _HTAB_MAX_DECIMALS = 10
+
     @staticmethod
     def _format_htab_number(value: float) -> str:
-        """Format an HTAB number the way HEC-RAS writes it (``1``, ``70.75``)."""
+        """Format an HTAB number the way HEC-RAS writes it (``1``, ``70.75``).
+
+        Uses six decimals, or more (up to ten) when six would round a value
+        away, so a small positive number is never written as ``0``.
+        """
         value = float(value)
         if value == int(value):
             return str(int(value))
-        return f"{value:.6f}".rstrip("0").rstrip(".")
+        text = ""
+        for decimals in range(6, GeomCrossSection._HTAB_MAX_DECIMALS + 1):
+            text = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
+            if math.isclose(float(text), value, rel_tol=1e-6, abs_tol=0.0):
+                break
+        return "0" if text in ("", "-0") else text
 
     @staticmethod
     def _format_xs_htab_record(starting_el: float, increment: float, num_points: int) -> str:
-        """Return the native ``XS HTab Starting El and Incr=`` record line."""
+        """Return the native ``XS HTab Starting El and Incr=`` record line.
+
+        Raises:
+            ValueError: If the increment is not a positive finite number, or
+                is too small to write without becoming ``0``.
+        """
         fmt = GeomCrossSection._format_htab_number
+        increment = float(increment)
+        if not math.isfinite(increment) or increment <= 0:
+            raise ValueError(f"HTAB increment ({increment}) must be positive")
+        increment_text = fmt(increment)
+        if float(increment_text) <= 0:
+            raise ValueError(
+                f"HTAB increment ({increment!r}) cannot be written with "
+                f"{GeomCrossSection._HTAB_MAX_DECIMALS} decimals without becoming 0"
+            )
         return (
-            f"{GeomCrossSection.XS_HTAB_RECORD}{fmt(starting_el)},{fmt(increment)}, "
+            f"{GeomCrossSection.XS_HTAB_RECORD}{fmt(starting_el)},{increment_text}, "
             f"{int(num_points)} \n"
         )
+
+    @staticmethod
+    def _description_line_indices(lines: List[str], start: int, end: int) -> set:
+        """Return indices in ``[start, end)`` inside a description block.
+
+        A cross section's ``BEGIN DESCRIPTION:`` ... ``END DESCRIPTION:`` text
+        is free text: a line there that looks like a record is not one.
+        """
+        inside = set()
+        in_description = False
+        for i in range(start, end):
+            line = lines[i]
+            if line.startswith("BEGIN DESCRIPTION"):
+                in_description = True
+            if in_description:
+                inside.add(i)
+                if line.startswith("END DESCRIPTION"):
+                    in_description = False
+        return inside
+
+    @staticmethod
+    def _rating_curve_end(lines: List[str], header_idx: int, end_idx: int) -> int:
+        """Return the index just past an ``XS Rating Curve=`` block.
+
+        ``XS Rating Curve= 0 ,0`` has no data rows. A positive count is
+        followed by its fixed-width data rows; those carry no ``=`` key, so
+        the block ends at the first keyword record, blank line or
+        description marker.
+        """
+        value = lines[header_idx].split("=", 1)[1]
+        try:
+            count = int(float(value.split(",")[0].strip() or 0))
+        except ValueError:
+            count = 0
+        idx = header_idx + 1
+        if count <= 0:
+            return idx
+        while idx < end_idx:
+            line = lines[idx]
+            if (
+                not line.strip()
+                or "=" in line
+                or line.startswith(("BEGIN DESCRIPTION", "END DESCRIPTION"))
+            ):
+                break
+            idx += 1
+        return idx
 
     @staticmethod
     def _write_xs_htab_record(
@@ -323,10 +398,14 @@ class GeomCrossSection:
         """
         end_idx = GeomCrossSection._find_xs_section_end(lines, xs_idx)
         delta = 0
+        # Validate before changing anything.
+        record = GeomCrossSection._format_xs_htab_record(starting_el, increment, num_points)
 
+        description = GeomCrossSection._description_line_indices(lines, xs_idx + 1, end_idx)
         legacy = [
             i for i in range(xs_idx + 1, end_idx)
-            if lines[i].startswith(GeomCrossSection.LEGACY_XS_HTAB_RECORDS)
+            if i not in description
+            and lines[i].startswith(GeomCrossSection.LEGACY_XS_HTAB_RECORDS)
         ]
         for i in reversed(legacy):
             del lines[i]
@@ -336,8 +415,6 @@ class GeomCrossSection:
             )
         end_idx -= len(legacy)
         delta -= len(legacy)
-
-        record = GeomCrossSection._format_xs_htab_record(starting_el, increment, num_points)
 
         existing = []
         after_rating = before_dist = before_exp = after_bank = None
@@ -354,7 +431,8 @@ class GeomCrossSection:
             if line.startswith(GeomCrossSection.XS_HTAB_RECORD):
                 existing.append(i)
             elif line.startswith("XS Rating Curve=") and after_rating is None:
-                after_rating = i + 1
+                # Insert after the whole block, never between its data rows.
+                after_rating = GeomCrossSection._rating_curve_end(lines, i, end_idx)
             elif line.startswith("XS HTab Horizontal Distribution=") and before_dist is None:
                 before_dist = i
             elif line.startswith("Exp/Cntr") and before_exp is None:
@@ -4569,7 +4647,10 @@ class GeomCrossSection:
             native = None
             legacy: Dict[str, Any] = {}
             end_idx = GeomCrossSection._find_xs_section_end(lines, xs_idx)
+            description = GeomCrossSection._description_line_indices(lines, xs_idx, end_idx)
             for i in range(xs_idx, end_idx):
+                if i in description:
+                    continue
                 line = lines[i].rstrip('\n\r')
 
                 match = XS_HTAB_COMBINED_PATTERN.match(line)

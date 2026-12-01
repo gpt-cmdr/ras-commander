@@ -114,3 +114,45 @@ def test_conflicting_new_and_deprecated_values_are_refused(geom_file):
         GeomCulvert.set_culverts(geom_file, *location, [record])
 
     assert geom_file.read_bytes() == original
+
+
+# CodeRabbit #922: set_culvert merged the update into the read-back record,
+# whose deprecated InletType/OutletType still held 8/1, so a canonical
+# ChartID/ScaleID update was refused as a conflict.
+
+
+def test_set_culvert_updates_chart_and_scale_by_canonical_name(geom_file):
+    location = _location(geom_file)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        GeomCulvert.set_culvert(geom_file, *location, culvert_index=0, ChartID=9, ScaleID=2)
+    assert _raw_fields(geom_file)[7:9] == ["9", "2"]
+    row = GeomCulvert.get_culverts(geom_file, *location).iloc[0]
+    assert (row["ChartID"], row["ScaleID"], row["InletType"], row["OutletType"]) == (9, 2, 9, 2)
+
+
+def test_set_culvert_updates_chart_and_scale_by_deprecated_name(geom_file):
+    location = _location(geom_file)
+    with pytest.warns(DeprecationWarning, match="Use 'ChartID'"):
+        GeomCulvert.set_culvert(geom_file, *location, culvert_index=0, InletType=9, OutletType=2)
+    assert _raw_fields(geom_file)[7:9] == ["9", "2"]
+
+
+def test_set_culvert_unrelated_update_keeps_chart_and_scale(geom_file):
+    location = _location(geom_file)
+    original = [field.strip() for field in _raw_fields(geom_file)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        GeomCulvert.set_culvert(geom_file, *location, culvert_index=0, ManningsN=0.015)
+    fields = [field.strip() for field in _raw_fields(geom_file)]
+    assert fields[7:9] == ["8", "1"]
+    assert fields[4] == "0.015"
+    assert fields[:4] + fields[5:] == original[:4] + original[5:]
+
+
+def test_set_culvert_still_refuses_a_conflict_the_caller_supplies(geom_file):
+    location = _location(geom_file)
+    original = geom_file.read_bytes()
+    with pytest.raises(ValueError, match="Set only ChartID"):
+        GeomCulvert.set_culvert(geom_file, *location, culvert_index=0, ChartID=9, InletType=8)
+    assert geom_file.read_bytes() == original

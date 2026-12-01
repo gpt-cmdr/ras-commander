@@ -144,3 +144,75 @@ def test_legacy_block_is_migrated_to_native_records(geom_file):
         "BC Use User HTab Curves=0",
         "BC User HTab FreeFlow(D)= 0 ",
     ]
+
+
+def _replace_user_block(geom_file: Path, block: list[str]) -> None:
+    lines = geom_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    structure = GeomBridge._find_structure(lines, *LOCATION)
+    end = GeomBridge._find_structure_end(lines, structure["marker_idx"])
+    first = next(
+        i for i in range(structure["marker_idx"], end)
+        if lines[i].startswith("BC Use User HTab Curves=")
+    )
+    last = next(
+        i for i in range(end - 1, first - 1, -1) if lines[i].startswith("BC User HTab FreeFlow(D)=")
+    )
+    lines[first:last + 1] = block
+    geom_file.write_text("".join(lines), encoding="utf-8")
+
+
+def test_count_only_legacy_block_is_migrated(geom_file):
+    # CodeRabbit #922: the partial layout (flag -1 and a FreeFlow(D) count,
+    # no Pts/SubCrv(D)) skipped migration, so HEC-RAS still rejected it.
+    _replace_user_block(geom_file, [
+        "BC Use User HTab Curves= -1\n",
+        "BC User HTab FreeFlow(D)= 100\n",
+    ])
+
+    result = GeomBridge.set_htab(geom_file, *LOCATION, max_flow=60000.0, validate=False)
+
+    assert result["migrated_legacy_records"] is True
+    assert _htab_block(geom_file) == [
+        "BC HTab FreeFlow Pts= 100 ",
+        "BC HTab HWMax=225",
+        "BC HTab TWMax=220",
+        "BC HTab MaxFlow=60000",
+        "BC Use User HTab Curves=0",
+        "BC User HTab FreeFlow(D)= 0 ",
+    ]
+
+
+def test_genuine_user_curve_is_not_migrated(geom_file):
+    curve = [
+        "BC Use User HTab Curves= -1\n",
+        "BC User HTab FreeFlow(D)= 3 \n",
+        "     200   50000     210   55000     220   60000\n",
+    ]
+    _replace_user_block(geom_file, curve)
+
+    result = GeomBridge.set_htab(geom_file, *LOCATION, max_flow=60000.0, validate=False)
+
+    assert result["migrated_legacy_records"] is False
+    text = geom_file.read_text(encoding="utf-8")
+    assert "".join(curve) in text
+    assert "BC HTab FreeFlow Pts=" not in text
+
+
+def test_native_block_is_not_migrated(geom_file):
+    result = GeomBridge.set_htab(geom_file, *LOCATION, max_flow=60000.0, validate=False)
+    assert result["migrated_legacy_records"] is False
+
+
+def test_flag_only_update_validates_with_existing_limits(geom_file):
+    # CodeRabbit #922: validation saw hw_max/max_flow as missing when only the
+    # flag was supplied, although the geometry has both.
+    result = GeomBridge.set_htab(geom_file, *LOCATION, use_user_curves=0)
+
+    assert result["use_user_curves"] == 0
+    assert _htab_block(geom_file) == [
+        "BC HTab HWMax=225",
+        "BC HTab TWMax=220",
+        "BC HTab MaxFlow=50000",
+        "BC Use User HTab Curves=0",
+        "BC User HTab FreeFlow(D)= 0 ",
+    ]

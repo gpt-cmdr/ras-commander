@@ -2606,6 +2606,43 @@ class GeomBridge:
         return found
 
     @staticmethod
+    def _user_curve_has_rows(lines: List[str], record_idx: int, end_idx: int) -> bool:
+        """True when a user-curve count record is followed by its data rows.
+
+        A genuine user-entered curve's count is followed by fixed-width data
+        rows, which carry no ``=`` key. A count followed directly by another
+        record (or a blank line) has no curve data.
+        """
+        next_idx = record_idx + 1
+        if next_idx >= end_idx:
+            return False
+        line = lines[next_idx]
+        return bool(line.strip()) and "=" not in line
+
+    @staticmethod
+    def _is_count_only_legacy_block(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """Detect the partial layout earlier releases wrote without ``Pts/SubCrv(D)``.
+
+        ``BC Use User HTab Curves= -1`` with a positive
+        ``BC User HTab FreeFlow(D)=`` count and no curve rows under it (nor
+        under ``BC User HTab Sub Curve(D)=``) holds curve-point counts, not a
+        user-entered curve. A block with curve rows is a genuine user curve.
+        """
+        if 'legacy_points_per_curve' in found:
+            return False
+        if found.get('use_user_curves', (None, None))[1] != -1:
+            return False
+        free_idx, free_count = found.get('user_free_flow_points', (None, None))
+        if free_idx is None or not free_count or free_count <= 0:
+            return False
+        if GeomBridge._user_curve_has_rows(lines, free_idx, end_idx):
+            return False
+        sub_idx = found.get('user_submerged_curves', (None, None))[0]
+        if sub_idx is not None and GeomBridge._user_curve_has_rows(lines, sub_idx, end_idx):
+            return False
+        return True
+
+    @staticmethod
     def _apply_htab_records(lines: List[str],
                             struct_start_idx: int,
                             struct_end_idx: int,
@@ -2635,12 +2672,15 @@ class GeomBridge:
         }
 
         found = GeomBridge._read_htab_records(lines, struct_start_idx, end_idx)
-        if 'legacy_points_per_curve' in found:
+        if (
+            'legacy_points_per_curve' in found
+            or GeomBridge._is_count_only_legacy_block(lines, found, end_idx)
+        ):
             summary['migrated_legacy'] = True
             legacy_counts = {
                 'free_flow_points': found.get('user_free_flow_points', (None, None))[1],
                 'submerged_curves': found.get('user_submerged_curves', (None, None))[1],
-                'points_per_curve': found['legacy_points_per_curve'][1],
+                'points_per_curve': found.get('legacy_points_per_curve', (None, None))[1],
             }
             for key, value in legacy_counts.items():
                 if value is not None:
@@ -3402,13 +3442,19 @@ class GeomBridge:
             # Get current HTAB to use as expected values for validation
             current_htab = GeomBridge.get_htab_dict(geom_file, river, reach, rs)
 
-            # Build params dict for validation
-            params_to_validate = {
+            # Build params dict for validation. Values not supplied keep the
+            # geometry's current ones, so a flag-only or count-only update is
+            # never reported as missing HTAB limits.
+            supplied = {
                 'hw_max': hw_max,
                 'max_flow': max_flow,
                 'free_flow_points': free_flow_points,
                 'submerged_curves': submerged_curves,
                 'points_per_curve': points_per_curve
+            }
+            params_to_validate = {
+                key: value if value is not None else current_htab.get(key)
+                for key, value in supplied.items()
             }
 
             # Only validate if we have expected values

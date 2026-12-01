@@ -138,3 +138,80 @@ def test_batch_writer_inserts_native_records(junction_project, tmp_path):
     assert result["modified"] > 0
     assert text.count(RECORD) == result["modified"]
     assert not any(line.startswith(LEGACY) for line in text.splitlines())
+
+
+def _replace_in_section(geom_file: Path, river, reach, rs, old_prefix: str, new_lines: list[str]):
+    lines = geom_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    start = GeomCrossSection._find_cross_section(lines, river, reach, rs)
+    end = GeomCrossSection._find_xs_section_end(lines, start)
+    idx = next(i for i in range(start, end) if lines[i].startswith(old_prefix))
+    lines[idx:idx + 1] = new_lines
+    geom_file.write_text("".join(lines), encoding="utf-8")
+
+
+def test_inserts_after_the_data_rows_of_a_nonzero_rating_curve(junction_project, tmp_path):
+    # CodeRabbit #922: the record was inserted right after the header,
+    # splitting a rating curve block that declares data pairs.
+    geom_file = _geometry(junction_project, "03", tmp_path)
+    river, reach, rs = _first_section(geom_file)
+    rating = [
+        "XS Rating Curve= 6 ,0\n",
+        "     100      10     200      11     300      12     400      13     500      14\n",
+        "     600      15\n",
+    ]
+    _replace_in_section(geom_file, river, reach, rs, "XS Rating Curve=", rating)
+    start = math.ceil(GeomCrossSection.get_xs_htab_params(geom_file, river, reach, rs)["invert"]) + 0.25
+
+    GeomCrossSection.set_xs_htab_params(
+        geom_file, river, reach, rs, starting_el=start, increment=0.5, num_points=40
+    )
+
+    block = _section_block(geom_file, river, reach, rs)
+    header = block.index(rating[0])
+    assert block[header:header + 4] == rating + [f"{RECORD}{start:g},0.5, 40 \n"]
+
+
+def test_small_positive_increment_is_never_written_as_zero():
+    # CodeRabbit #922: six fixed decimals wrote 4e-7 as "0".
+    record = GeomCrossSection._format_xs_htab_record(100.0, 4e-7, 20)
+    assert record == f"{RECORD}100,0.0000004, 20 \n"
+    assert GeomCrossSection._format_xs_htab_record(70.75, 0.5, 20) == f"{RECORD}70.75,0.5, 20 \n"
+    with pytest.raises(ValueError, match="without becoming 0"):
+        GeomCrossSection._format_xs_htab_record(100.0, 1e-12, 20)
+
+
+def test_batch_writer_rejects_an_unrepresentable_increment(junction_project, tmp_path):
+    geom_file = _geometry(junction_project, "03", tmp_path)
+    original = geom_file.read_bytes()
+    with pytest.raises(ValueError):
+        GeomCrossSection.set_all_xs_htab_params(
+            geom_file, starting_el="invert", increment=1e-12, num_points=50, create_backup=False
+        )
+    assert geom_file.read_bytes() == original
+
+
+def test_description_text_is_not_read_or_removed_as_legacy_records(junction_project, tmp_path):
+    # CodeRabbit #922: legacy-record collection also matched description text.
+    geom_file = _geometry(junction_project, "03", tmp_path)
+    river, reach, rs = _first_section(geom_file)
+    description = [
+        "BEGIN DESCRIPTION:\n",
+        "HTAB Starting El and Incr= is the key an old release wrote\n",
+        "HTAB Number of Points= 30\n",
+        "END DESCRIPTION:\n",
+    ]
+    lines = geom_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    start = GeomCrossSection._find_cross_section(lines, river, reach, rs)
+    lines[start + 1:start + 1] = description
+    geom_file.write_text("".join(lines), encoding="utf-8")
+
+    params = GeomCrossSection.get_xs_htab_params(geom_file, river, reach, rs)
+    assert params["record_format"] is None and params["num_points"] is None
+
+    start_el = math.ceil(params["invert"]) + 0.25
+    GeomCrossSection.set_xs_htab_params(
+        geom_file, river, reach, rs, starting_el=start_el, increment=0.5, num_points=40
+    )
+    block = _section_block(geom_file, river, reach, rs)
+    assert block[1:5] == description
+    assert [line for line in block if line.startswith(RECORD)] == [f"{RECORD}{start_el:g},0.5, 40 \n"]
