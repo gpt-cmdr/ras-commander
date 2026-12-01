@@ -48,6 +48,12 @@ from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
 from ..RasPrj import ras
 from ..RasUtils import RasUtils
+from .._single_plan_project import (
+    SinglePlanProjectError,
+    SinglePlanProjectTransaction,
+    active_project_launches,
+    single_plan_project_required,
+)
 from ..results.ResultsParser import ResultsParser
 
 logger = get_logger(__name__)
@@ -144,12 +150,18 @@ class GeomPreprocessor:
             geometry_only: If True, temporarily disables unsteady flow,
                 post-processing, RAS Mapper, sediment, and water-quality run
                 flags where those plan settings exist. This keeps validation
-                focused on geometry preprocessing.
+                focused on geometry preprocessing. On HEC-RAS 7.0.2, whose
+                command line computes every plan listed in the project, the
+                project is temporarily reduced to the selected plan for the
+                launch (as ``RasCmdr.compute_plan`` does) so no other plan is
+                preprocessed or run; the original project bytes are restored
+                after the owned processes exit.
             restore_plan_settings: Restore original ``Run HTab`` and
                 related run flag values after the run.
             flow_start_signals: Optional diagnostic message strings. Detection
                 does not shorten the normal-exit wait.
-            dialog_watchdog: Monitor and dismiss recognized native dialogs.
+            dialog_watchdog: Monitor and dismiss recognized native dialogs
+                of the Ras.exe this call starts and its children only.
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -176,6 +188,7 @@ class GeomPreprocessor:
         process = None
         completion_contract = {}
         owned_registry = {"children": {}, "parent_identity": None}
+        single_plan_guard = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
         if max_wait <= 0:
@@ -356,8 +369,32 @@ class GeomPreprocessor:
                 _watchdog = None
                 if dialog_watchdog:
                     from ..RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Only this run's Ras.exe and its children: never dialogs of
+                    # HEC-RAS runs this call did not start.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
+
+                # HEC-RAS 7.0.2 computes every plan listed in the project and
+                # ignores the plan argument and Current Plan. Expose only the
+                # selected plan for this owned launch.
+                if single_plan_project_required(
+                    ras_exe_path=ras_exe_path,
+                    ras_version=getattr(ras_obj, "ras_version", None),
+                ):
+                    single_plan_guard = SinglePlanProjectTransaction(
+                        prj_file,
+                        plan_num,
+                        launch_owner="GeomPreprocessor.run_geometry_preprocessor",
+                    )
+                    try:
+                        single_plan_guard.apply()
+                    except SinglePlanProjectError as guard_error:
+                        raise RuntimeError(
+                            "GEOMETRY_SINGLE_PLAN_GUARD: could not expose plan "
+                            f"{plan_num} as the only HEC-RAS 7.0.2 project plan: "
+                            f"{guard_error}"
+                        ) from guard_error
+                    completion_contract["single_plan_project"] = single_plan_guard.to_dict()
 
                 if GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj) != geometry_number:
                     raise RuntimeError(
@@ -443,6 +480,20 @@ class GeomPreprocessor:
                     if _watchdog:
                         _watchdog.stop()
                 finally:
+                    if single_plan_guard is not None and single_plan_guard.applied:
+                        # Restore the full plan list only once no engine is
+                        # using the project; otherwise keep the recoverable
+                        # backup and claim and fail with the recovery path.
+                        conflicts, inventory_complete = active_project_launches(prj_file)
+                        restore_outcome = single_plan_guard.restore(
+                            owned_quiescent=inventory_complete and not conflicts
+                        )
+                        completion_contract["single_plan_project"] = single_plan_guard.to_dict()
+                        if not restore_outcome.ok:
+                            raise RuntimeError(
+                                "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: "
+                                f"{restore_outcome.detail}"
+                            )
                     if restore_plan_settings and original_plan_text is not None:
                         GeomPreprocessor._restore_plan_file(plan_path, original_plan_text)
                         completion_contract["plan_restored"] = plan_path.read_bytes() == original_plan_text
@@ -537,6 +588,8 @@ class GeomPreprocessor:
                 "lifecycle_verified": process.returncode == 0,
                 "plan_restored": completion_contract.get("plan_restored", False),
             }
+            if "single_plan_project" in completion_contract:
+                lifecycle_evidence["single_plan_project"] = completion_contract["single_plan_project"]
             if not timed_out and not child_monitor["timed_out"]:
                 missing_inventory, missing_products, completion_contract = validate(
                     geometry_text_path, geometry_hdf_path, expected_contract, start_time

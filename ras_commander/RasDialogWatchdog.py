@@ -761,12 +761,17 @@ class DialogWatchdog:
     Parameters
     ----------
     pids : set[int], optional
-        Explicit PIDs to monitor. If empty, auto-discovers all running
-        RAS-related processes via psutil.
+        Explicit PIDs to monitor. Unless ``owned_only`` is set, every running
+        RAS-related process found via psutil is monitored as well.
     poll_interval : float
         Seconds between window scans (default 1.5).
     process_names : set[str], optional
         Lowercase executable names to treat as RAS processes.
+    owned_only : bool
+        Monitor only the registered PIDs and their RAS-related descendants,
+        never other RAS processes on the host (for example runs started by
+        another session or agent). Descendants found once stay monitored after
+        their parent exits. Default ``False`` (host-wide discovery).
     """
 
     def __init__(
@@ -774,8 +779,11 @@ class DialogWatchdog:
         pids: Optional[Set[int]] = None,
         poll_interval: float = 1.5,
         process_names: Optional[Set[str]] = None,
+        owned_only: bool = False,
     ):
+        self._owned_only = bool(owned_only)
         self._pids: Set[int] = set(pids) if pids else set()
+        self._descendants: Set[int] = set()
         self._poll_interval = poll_interval
         self._process_names = process_names or _RAS_PROCESS_NAMES
         self._stop = threading.Event()
@@ -854,6 +862,11 @@ class DialogWatchdog:
             self._pids.discard(pid)
 
     @property
+    def owned_only(self) -> bool:
+        """True when only registered processes and their descendants are watched."""
+        return self._owned_only
+
+    @property
     def dismissed(self) -> List[DismissedDialog]:
         with self._lock:
             return list(self._dismissed)
@@ -876,6 +889,8 @@ class DialogWatchdog:
         pids: Set[int] = set()
         with self._lock:
             pids.update(self._pids)
+            if self._owned_only:
+                pids.update(self._descendants)
         if not _PSUTIL:
             if not self._psutil_unavailable_logged:
                 logger.debug(
@@ -883,6 +898,30 @@ class DialogWatchdog:
                     "is not installed"
                 )
                 self._psutil_unavailable_logged = True
+            return pids
+
+        if self._owned_only:
+            # The registered processes and their RAS-related descendants only.
+            with self._lock:
+                roots = list(self._pids)
+            found: Set[int] = set()
+            for root in roots:
+                try:
+                    for child in psutil.Process(root).children(recursive=True):
+                        try:
+                            if child.name().lower() in self._process_names:
+                                found.add(child.pid)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+                except Exception as exc:
+                    if not self._psutil_failure_logged:
+                        logger.debug("DialogWatchdog descendant discovery failed: %s", exc)
+                        self._psutil_failure_logged = True
+            with self._lock:
+                self._descendants.update(found)
+                pids.update(self._descendants)
             return pids
 
         try:

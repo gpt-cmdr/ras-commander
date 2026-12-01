@@ -680,6 +680,10 @@ def test_watchdog_registration_error_keeps_launcher_identity(tmp_path, monkeypat
     actions = []
 
     class BrokenWatchdog:
+        def __init__(self, *args, **kwargs):
+            # The preprocessor asks for an owned-only watchdog.
+            assert kwargs.get("owned_only") is True
+
         def start(self):
             actions.append("start")
 

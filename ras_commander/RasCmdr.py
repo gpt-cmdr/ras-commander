@@ -3617,7 +3617,9 @@ class RasCmdr:
             try:
                 if dialog_watchdog:
                     from .RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Watch only the launcher this call starts and its RAS
+                    # descendants, never HEC-RAS runs other sessions started.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
 
                 # Both callback and non-callback runs use one exact launch
