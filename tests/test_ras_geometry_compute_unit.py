@@ -894,6 +894,9 @@ def test_supervised_geometry_fallback_requires_known_baseline(monkeypatch, tmp_p
     The call must instead wait for the process to exit.
     """
     rasprocess_module = __import__("ras_commander.RasProcess", fromlist=["time"])
+    # Exercise the supervisor loop with the patched Popen on any host; the
+    # Linux branch would otherwise require a configured Wine prefix first.
+    monkeypatch.setattr(rasprocess_module, "IS_LINUX", False)
     geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
     states = iter([None])
     monkeypatch.setattr(

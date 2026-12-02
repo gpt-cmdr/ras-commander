@@ -910,7 +910,7 @@ def _make_skip_scenario(
             raise rebuild_error
         if rebuild_result is not None:
             return rebuild_result
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return {"success": True, "error": None}
 
     monkeypatch.setattr(
         rascmdr_module.RasPlan,
@@ -2333,6 +2333,27 @@ def test_compute_plan_force_geompre_rebuild_failure_warning_matches_verify(
     assert len(rebuild_warnings) == 1
     assert "Geometry Writer Failed" in rebuild_warnings[0]
     assert ("compute-message verification decide" in rebuild_warnings[0]) is verify
+
+
+def test_compute_plan_force_geompre_successful_rebuild_is_quiet(
+    monkeypatch, tmp_path, caplog
+):
+    """The default fake rebuild is a success result, not an unavailable rebuild."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+
+    with caplog.at_level(logging.DEBUG, logger="ras_commander.RasCmdr"):
+        result = RasCmdr.compute_plan(
+            "01",
+            force_geompre=True,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert result.success is True
+    assert calls["rebuilt"] is True
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("geometry rebuild failed" in message for message in messages)
+    assert not any("geometry rebuild unavailable" in message for message in messages)
 
 
 def test_windows_path_to_wsl_decodes_utf8(monkeypatch):

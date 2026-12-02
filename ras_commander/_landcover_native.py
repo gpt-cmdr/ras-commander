@@ -1585,10 +1585,17 @@ def recompute_property_tables(
                 "compute_property_tables": True,
             },
         )
-        if result.returncode != 0:
+        # The helper exits 0 unless PowerShell throws, so a native failure
+        # reported only in its output must also reject the run; otherwise
+        # existing tables would pass the postcondition below.
+        failure = native_failure_message(result.stdout or "", result.stderr or "")
+        if result.returncode != 0 or failure:
+            detail = (
+                failure or (result.stderr or result.stdout or "").strip()
+                or f"exit {result.returncode}"
+            )
             raise RuntimeError(
-                "HEC-RAS 5.x native property-table computation failed: "
-                f"{result.stderr.strip() or result.stdout.strip()}"
+                f"HEC-RAS 5.x native property-table computation failed: {detail}"
             )
     else:
         _run_property_tables_worker(install, geometry_hdf_path)

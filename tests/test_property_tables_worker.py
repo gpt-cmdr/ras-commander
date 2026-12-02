@@ -125,6 +125,48 @@ def test_worker_failure_propagates_before_success_validation(
         native._run_property_tables_worker(tmp_path, tmp_path / "model.g01.hdf")
 
 
+@pytest.mark.parametrize("failure", ["exit", "diagnostic"])
+def test_ras5_property_tables_reject_native_failure_before_postcondition(
+    tmp_path, monkeypatch, failure
+):
+    """A 5.x helper that exits 0 but reports a native failure must not succeed.
+
+    Existing tables would otherwise pass the postcondition and hide the failed
+    recompute.
+    """
+    mapper = tmp_path / "model.rasmap"
+    geometry = tmp_path / "model.g01.hdf"
+    mapper.touch()
+    geometry.touch()
+    monkeypatch.setattr(native, "find_hecras_install", lambda version: tmp_path)
+    monkeypatch.setattr(
+        native,
+        "_run_ras5_helper",
+        lambda **kwargs: SimpleNamespace(
+            returncode=1 if failure == "exit" else 0,
+            stdout=(
+                "Computing Property Tables for Area\n"
+                "Property Tables error: native failure detail"
+                if failure == "diagnostic"
+                else ""
+            ),
+            stderr="native failure detail" if failure == "exit" else "",
+        ),
+    )
+    monkeypatch.setattr(
+        native,
+        "_validate_property_tables_postcondition",
+        lambda path: pytest.fail("a failed 5.x recompute must not be validated"),
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="5.x native property-table computation failed: .*native failure detail",
+    ):
+        native.recompute_property_tables(
+            rasmap_path=mapper, geometry_hdf_path=geometry, hecras_version="5.0.7"
+        )
+
+
 def test_worker_imports_only_stdlib_and_native_interop():
     worker = Path(native.__file__).with_name("_property_tables_worker.py")
     tree = ast.parse(worker.read_text())
