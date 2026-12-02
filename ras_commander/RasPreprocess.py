@@ -249,8 +249,9 @@ class RasPreprocess:
                 preprocessing until ``max_wait`` expires. It watches only the
                 processes this call launches and their descendants, never
                 other HEC-RAS sessions on the host. It never accepts
-                the TCU wizard; see ``accept_tcu``. Requires pywin32; without
-                it a warning is logged and preprocessing proceeds unwatched.
+                the TCU wizard; see ``accept_tcu``. Requires pywin32 and
+                psutil; without either a warning is logged and preprocessing
+                proceeds unwatched.
 
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.

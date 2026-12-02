@@ -210,7 +210,11 @@ def test_preprocess_captures_launch_identity_once_only_for_opt_in(tmp_path, monk
             return False
 
     monkeypatch.setattr(module, "BcoMonitor", Monitor)
-    result = RasPreprocess.preprocess_plan("01", ras_object=ras, clear_existing=False, accept_tcu=opt_in)
+    # The dialog watchdog also reads launch identities; this test counts only
+    # the TCU path's own capture, so it runs without the watchdog.
+    result = RasPreprocess.preprocess_plan(
+        "01", ras_object=ras, clear_existing=False, accept_tcu=opt_in, dialog_watchdog=False
+    )
     assert result.success is False  # No real HEC-RAS process was run by this test.
     if opt_in:
         assert events[:3] == ["launch", "ctime", "monitor"]
