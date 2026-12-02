@@ -105,12 +105,52 @@ def _source_plan(plan_number, project):
     return number, row["flow_file_prefix"]
 
 
+_PROMOTION_LOCK_SUFFIX = ".ras-commander-promotion.lock"
+
+
+def _ignore_for_copy(directory, names):
+    """Skip reserved names and other runs' promotion locks when copying."""
+    ignored = set(RasUtils.ignore_windows_reserved(directory, names))
+    ignored.update(name for name in names if name.endswith(_PROMOTION_LOCK_SUFFIX))
+    return ignored
+
+
+def _source_input_paths(source, number):
+    """Return the source files a run of this plan reads."""
+    entries = source.get_plan_entries()
+    row = entries.loc[entries["plan_number"] == number].iloc[0]
+    paths = [Path(source.prj_file), Path(row["full_path"])]
+    for column in ("Geom Path", "Flow Path"):
+        value = row.get(column)
+        if isinstance(value, str) and value:
+            paths.append(Path(value))
+            if column == "Geom Path":
+                paths.append(Path(f"{value}.hdf"))
+    return paths
+
+
+def _snapshot_inputs(paths):
+    """Fingerprint inputs: text by SHA-256, the geometry HDF by size and mtime."""
+    from .RasCmdr import RasCmdr
+
+    snapshot = {}
+    for path in paths:
+        if not path.is_file():
+            snapshot[str(path)] = None
+        elif path.suffix.lower() == ".hdf":
+            stat = path.stat()
+            snapshot[str(path)] = (stat.st_size, stat.st_mtime_ns)
+        else:
+            snapshot[str(path)] = RasCmdr._artifact_sha256(path)
+    return snapshot
+
+
 def _copy_project(source, destination):
     shutil.copytree(
         source.project_folder,
         destination,
         dirs_exist_ok=True,
-        ignore=RasUtils.ignore_windows_reserved,
+        ignore=_ignore_for_copy,
     )
     project = RasPrj()
     project.initialize(
@@ -200,6 +240,9 @@ class RasFastUnsteady:
         start = perf_counter()
         details = {"engine_kind": "fast-unsteady", "status": "failed"}
         stage = "configuration"
+        # Destination promotion lease. A separate destination is owned from
+        # before it is cleared until publication; in place, only publication.
+        lease = None
         try:
             number, flow_prefix = _source_plan(plan_number, source)
             if flow_prefix != "u":
@@ -215,32 +258,49 @@ class RasFastUnsteady:
             )
 
             stage = "staging"
-            original = Path(source.project_folder).resolve()
+            # safe_resolve keeps mapped drive letters: HEC-RAS cannot
+            # preprocess a project addressed by a UNC path.
+            original = RasUtils.safe_resolve(Path(source.project_folder))
             destination = (
                 original
                 if dest_folder is None
-                else (original.parent / dest_folder).resolve()
+                else RasUtils.safe_resolve(original.parent / dest_folder)
                 if isinstance(dest_folder, str)
-                else Path(dest_folder).resolve()
+                else RasUtils.safe_resolve(Path(dest_folder))
             )
             in_place = original == destination
+            input_paths = _source_input_paths(source, number) if in_place else []
+            source_inputs = _snapshot_inputs(input_paths)
             if not in_place:
                 if original in destination.parents or destination in original.parents:
                     raise ValueError(
                         "The compute destination must be separate from the source project"
                     )
-                if destination.exists() and any(destination.iterdir()):
-                    if not overwrite_dest:
-                        raise FileExistsError(
-                            f"Compute destination is not empty: {destination}"
-                        )
-                    if not RasUtils.remove_with_retry(destination, ras_object=source):
+                destination.mkdir(parents=True, exist_ok=True)
+                # Own the destination before clearing it, so a concurrent run
+                # that holds it is never deleted.
+                lease, lock_evidence = RasCmdr._acquire_destination_promotion_lock(
+                    project_folder=destination,
+                    project_name=source.project_name,
+                )
+                details["publication_lock"] = lock_evidence
+                if lease is None:
+                    raise RuntimeError(lock_evidence["reason"])
+                lock_path = Path(lease["path"])
+                existing = [
+                    child for child in destination.iterdir() if child != lock_path
+                ]
+                if existing and not overwrite_dest:
+                    raise FileExistsError(
+                        f"Compute destination is not empty: {destination}"
+                    )
+                for child in existing:
+                    if not RasUtils.remove_with_retry(
+                        child, is_folder=child.is_dir(), ras_object=source
+                    ):
                         raise PermissionError(
                             f"Could not clear compute destination: {destination}"
                         )
-                if destination.is_dir():
-                    destination.rmdir()
-                destination.mkdir(parents=True)
 
             # The native preprocessor changes plan text and may also write
             # native results. In-place preprocessing uses a disposable copy.
@@ -343,13 +403,14 @@ class RasFastUnsteady:
                 stage = "publication"
                 _verify_output(candidate)
                 target = destination / result_hdf.name
-                lease, lock_evidence = RasCmdr._acquire_destination_promotion_lock(
-                    project_folder=destination,
-                    project_name=project.project_name,
-                )
-                details["publication_lock"] = lock_evidence
                 if lease is None:
-                    raise RuntimeError(lock_evidence["reason"])
+                    lease, lock_evidence = RasCmdr._acquire_destination_promotion_lock(
+                        project_folder=destination,
+                        project_name=project.project_name,
+                    )
+                    details["publication_lock"] = lock_evidence
+                    if lease is None:
+                        raise RuntimeError(lock_evidence["reason"])
                 try:
                     if in_place:
                         inventory = RasCmdr.inspect_plan_processes(
@@ -359,6 +420,17 @@ class RasFastUnsteady:
                         if not inventory.complete or inventory.matched:
                             raise RuntimeError(
                                 "Could not confirm the active project's plan is idle"
+                            )
+                        changed = sorted(
+                            Path(name).name
+                            for name, value in _snapshot_inputs(input_paths).items()
+                            if value != source_inputs[name]
+                        )
+                        if changed:
+                            details["changed_inputs"] = changed
+                            raise RuntimeError(
+                                "Source inputs changed during the Rust run; the "
+                                "result was not published: " + ", ".join(changed)
                             )
                     published, evidence = RasCmdr._publish_plan_artifacts_transaction(
                         number,
@@ -377,6 +449,7 @@ class RasFastUnsteady:
                     details["publication_lock_released"] = (
                         RasCmdr._release_destination_promotion_lock(lease)
                     )
+                    lease = None
 
             details.update(
                 status="completed",
@@ -386,6 +459,9 @@ class RasFastUnsteady:
             result_row = None
             if in_place:
                 try:
+                    # Rebuild plan_df first, as native compute_plan does, so
+                    # DataFrame lookups see the published result path.
+                    source.plan_df = source.get_plan_entries()
                     source.update_results_df(plan_numbers=[number])
                     rows = source.results_df.loc[
                         source.results_df["plan_number"] == number
@@ -404,6 +480,11 @@ class RasFastUnsteady:
             ValueError,
             subprocess.TimeoutExpired,
         ) as exc:
+            if lease is not None:
+                details["publication_lock_released"] = (
+                    RasCmdr._release_destination_promotion_lock(lease)
+                )
+                lease = None
             details.update(
                 status=exc.state if isinstance(exc, _CliError) else "failed",
                 failure_stage=stage,
@@ -418,3 +499,8 @@ class RasFastUnsteady:
                 completion_verified=False if verify else None,
                 execution_details=details,
             )
+        finally:
+            if lease is not None:
+                details["publication_lock_released"] = (
+                    RasCmdr._release_destination_promotion_lock(lease)
+                )
