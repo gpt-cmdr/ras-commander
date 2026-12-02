@@ -5013,6 +5013,23 @@ class RasCmdr:
             # HEC-RAS stops on rejected model data and explains why only in a
             # fresh .p##.data_errors.txt. Without verify=True such a run would
             # otherwise be reported as an unverified success.
+            # HEC-RAS's own diagnosis (rejected data, terminated run) explains
+            # a failure more precisely than the generic result-completion
+            # check, so it replaces that stage; any other earlier failure
+            # stage is kept.
+            def _hec_ras_diagnosis_may_set_stage() -> bool:
+                return _success or _execution_details.get("failure_stage") in (
+                    None,
+                    "result_completion",
+                )
+
+            def _set_hec_ras_diagnosis(stage: str, failure_type: str) -> None:
+                previous = _execution_details.get("failure_stage")
+                if previous is not None and previous != stage:
+                    _execution_details["superseded_failure_stage"] = previous
+                _execution_details["failure_stage"] = stage
+                _execution_details["failure_type"] = failure_type
+
             if _did_execute and 'compute_ras' in locals():
                 if RasCmdr._record_data_errors(
                     compute_ras,
@@ -5020,22 +5037,23 @@ class RasCmdr:
                     start_time,
                     _execution_details,
                     prior_identity=_prior_data_errors_identity,
-                ) and _success:
+                ) and _hec_ras_diagnosis_may_set_stage():
                     _success = False
-                    _execution_details["failure_stage"] = "hec_ras_data_errors"
-                    _execution_details["failure_type"] = "HecRasDataError"
+                    _set_hec_ras_diagnosis("hec_ras_data_errors", "HecRasDataError")
                 # An unstable run that HEC-RAS stopped early still writes a
                 # plan HDF and exits 0; its own termination record decides.
+                # Data errors, when present, stay the reported stage.
                 if RasCmdr._record_terminal_failures(
                     compute_ras,
                     plan_number,
                     start_time,
                     _execution_details,
                     prior_result_snapshot=_prior_result_artifact_snapshot,
-                ) and _success:
+                ) and _hec_ras_diagnosis_may_set_stage():
                     _success = False
-                    _execution_details["failure_stage"] = "hec_ras_simulation_terminated"
-                    _execution_details["failure_type"] = "HecRasSimulationTerminated"
+                    _set_hec_ras_diagnosis(
+                        "hec_ras_simulation_terminated", "HecRasSimulationTerminated"
+                    )
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes
