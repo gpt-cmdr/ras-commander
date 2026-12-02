@@ -49,6 +49,10 @@ alone does not identify a development checkout.
   ERROR. A plan HDF that cannot be read no longer hides these records in the
   run's `.computeMsgs.txt` or `.comp_msgs.txt`. Verified with a native 7.0.2
   run of a Davis storm-system plan that went unstable at node N12-DMH010.
+  When the incomplete-plan-HDF check also fails such a run, HEC-RAS's own
+  diagnosis (`hec_ras_data_errors`, then `hec_ras_simulation_terminated`)
+  becomes `failure_stage`, and the generic stage is kept in
+  `execution_details["superseded_failure_stage"]`.
 - **Geometry preprocessing always restores the plan's run flags.** When
   restoring the HEC-RAS 7.0.2 project plan list failed,
   `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
@@ -209,6 +213,18 @@ alone does not identify a development checkout.
   (hec-downloads release 1.0.48). That archive wraps its categories in a
   `7.0.2 Examples/` folder, which the index and `extract_project()` now skip.
   The default version stays 7.0.
+- **`RasCmdr.compute_plan()` reports data errors first and fails a run that
+  writes no result.** After a zero exit, a data-errors report the run wrote is
+  now checked before the plan HDF completion evidence, so a rejected run is
+  reported once, with `failure_stage="hec_ras_data_errors"`, instead of as an
+  unchanged or incomplete plan HDF. Example: a 1D plan switched to the finite
+  volume method whose upstream flow hydrograph has no energy slope (HEC-RAS
+  7.0.2). The data-errors parser now also reads that report's message, which
+  is indented under its location without a leading dash. With
+  `verify=False`, a zero exit that leaves no result file fails with
+  `failure_stage="result_missing"`. Both failures call
+  `on_exec_complete(..., False, ...)`, and a data-errors failure with
+  `verify=True` also calls `on_verify_result(..., False)`.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

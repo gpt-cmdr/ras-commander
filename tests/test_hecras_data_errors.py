@@ -45,6 +45,21 @@ def test_parse_groups_each_message_with_its_location():
     ]
 
 
+def test_parse_reads_an_undashed_message_indented_under_its_location():
+    # HEC-RAS 7.0.2 report for a finite-volume plan whose upstream flow
+    # hydrograph has no energy slope (JunctionHydraulics plan 04).
+    text = (
+        "Boundary at River: Split  Reach: Upper  RS: 101\n"
+        "      Upstream flow hydrographs require an energy slope when "
+        "computing with the finite volume methodology.\n"
+    )
+    assert parse_data_errors(text) == [
+        "Boundary at River: Split Reach: Upper RS: 101: Upstream flow "
+        "hydrographs require an energy slope when computing with the finite "
+        "volume methodology."
+    ]
+
+
 def test_parse_keeps_several_messages_and_wrapped_lines():
     text = (
         "River: A Reach: B RS: 1 Culvert\n"
