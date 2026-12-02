@@ -25,6 +25,8 @@ from .RasUtils import RasUtils
 logger = get_logger(__name__)
 
 _UNSTEADY = "Results/Unsteady"
+_BASE_SERIES = f"{_UNSTEADY}/Output/Output Blocks/Base Output/Unsteady Time Series"
+_TIME_AXES = ("Time", "Time Date Stamp")
 _PRODUCER = "Fast Unsteady Producer"
 _LIBM = "FAST_UNSTEADY_INTEL_LIBM"
 
@@ -58,6 +60,9 @@ def _environment(intel_libm):
 
 
 def _cli_json(argv, env, timeout, schema):
+    # Safe: an argv list with no shell; argv[0] is the engine executable
+    # _resolve_cli resolved to an absolute, existing path, and the other
+    # arguments are fixed subcommands, flags and resolved file paths.
     response = subprocess.run(
         [str(arg) for arg in argv],
         env=env,
@@ -130,19 +135,31 @@ def _source_input_paths(source, number):
 
 
 def _snapshot_inputs(paths):
-    """Fingerprint inputs: text by SHA-256, the geometry HDF by size and mtime."""
+    """Fingerprint every input, the geometry HDF included, by SHA-256.
+
+    A replacement that keeps the size and modification time still changes
+    the content hash.
+    """
     from .RasCmdr import RasCmdr
 
-    snapshot = {}
+    return {
+        str(path): RasCmdr._artifact_sha256(path) if path.is_file() else None
+        for path in paths
+    }
+
+
+def _changed_inputs(paths, snapshot, staged_root=None):
+    """Names of inputs whose fingerprint differs from ``snapshot``.
+
+    With ``staged_root``, compare each input's copy there instead. Project,
+    plan, geometry and flow files all sit in the project folder itself.
+    """
+    changed = []
     for path in paths:
-        if not path.is_file():
-            snapshot[str(path)] = None
-        elif path.suffix.lower() == ".hdf":
-            stat = path.stat()
-            snapshot[str(path)] = (stat.st_size, stat.st_mtime_ns)
-        else:
-            snapshot[str(path)] = RasCmdr._artifact_sha256(path)
-    return snapshot
+        candidate = path if staged_root is None else Path(staged_root) / path.name
+        if _snapshot_inputs([candidate])[str(candidate)] != snapshot[str(path)]:
+            changed.append(path.name)
+    return sorted(changed)
 
 
 def _same_file(first, second):
@@ -216,6 +233,25 @@ def _verify_output(path):
             or not len(group)
         ):
             raise ValueError("Expected computed fast-unsteady Results/Unsteady output")
+        # A producer-marked group is not enough: the base time series must
+        # hold at least one populated result dataset besides the time axes.
+        series = hdf.get(_BASE_SERIES)
+        populated = []
+        if isinstance(series, h5py.Group):
+
+            def visit(name, item):
+                if (
+                    isinstance(item, h5py.Dataset)
+                    and item.size
+                    and name.rsplit("/", 1)[-1] not in _TIME_AXES
+                ):
+                    populated.append(name)
+
+            series.visititems(visit)
+        if not populated:
+            raise ValueError(
+                "Expected populated fast-unsteady results in " + _BASE_SERIES
+            )
 
 
 class RasFastUnsteady:
@@ -279,6 +315,14 @@ class RasFastUnsteady:
                 raise _CliError(
                     "fast-unsteady requires an unsteady flow plan", "refused"
                 )
+            if num_cores is not None and (
+                isinstance(num_cores, bool)
+                or not isinstance(num_cores, int)
+                or num_cores < 0
+            ):
+                # Checked before the destination is cleared: RasPlan.set_num_cores
+                # would reject it only after the old contents were gone.
+                raise ValueError("num_cores must be a nonnegative integer")
             cli = _resolve_cli(executable)
             env, libm = _environment(intel_libm)
             details.update(
@@ -329,6 +373,20 @@ class RasFastUnsteady:
                     for child in destination.iterdir()
                     if not _same_file(child, lock_path)
                 ]
+                # The lock is named for the project, but clearing affects the
+                # whole folder: another run's promotion lock in it, for any
+                # project, is a conflict. Of two racing runs, each sees the
+                # other's lock, so neither clears.
+                foreign = sorted(
+                    child.name
+                    for child in existing
+                    if child.name.endswith(_PROMOTION_LOCK_SUFFIX)
+                )
+                if foreign:
+                    raise RuntimeError(
+                        "Compute destination is in use by another run: "
+                        + ", ".join(foreign)
+                    )
                 if existing and not overwrite_dest:
                     raise FileExistsError(
                         f"Compute destination is not empty: {destination}"
@@ -348,6 +406,22 @@ class RasFastUnsteady:
                 project = _copy_project(
                     source, stage_root / "project" if in_place else destination
                 )
+                if in_place:
+                    # The copy must hold the snapshotted inputs: an edit made
+                    # and reverted around the copy would otherwise be solved
+                    # and still pass the publication check.
+                    changed = _changed_inputs(
+                        input_paths,
+                        source_inputs,
+                        staged_root=stage_root / "project",
+                    )
+                    if changed:
+                        details["changed_inputs"] = changed
+                        raise RuntimeError(
+                            "Source inputs changed while the project was "
+                            "copied; the Rust run was refused: "
+                            + ", ".join(changed)
+                        )
                 if num_cores is not None:
                     RasPlan.set_num_cores(
                         number, num_cores, ras_object=project, refresh_dataframes=False
@@ -461,11 +535,7 @@ class RasFastUnsteady:
                             raise RuntimeError(
                                 "Could not confirm the active project's plan is idle"
                             )
-                        changed = sorted(
-                            Path(name).name
-                            for name, value in _snapshot_inputs(input_paths).items()
-                            if value != source_inputs[name]
-                        )
+                        changed = _changed_inputs(input_paths, source_inputs)
                         if changed:
                             details["changed_inputs"] = changed
                             raise RuntimeError(

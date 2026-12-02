@@ -151,3 +151,22 @@ def test_engine_comparison_on_hec_ras_example(tmp_path, project, stem, plan):
     assert result.timings["Rust solve process"] > 0
     assert result.report_path.is_file()
     assert original_input == (prj_path.read_bytes(), plan_path.read_bytes())
+
+
+def test_comparison_harness_has_a_timeout(tmp_path):
+    import sys
+
+    from ras_commander._engine_parity import run_harness
+
+    script = tmp_path / "compare.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="exceeded"):
+        run_harness(
+            script, tmp_path / "a.hdf", tmp_path / "b.hdf", tmp_path / "out",
+            "Plan 01", 1e-3, 1e-3, timeout=1,
+        )
+    with pytest.raises(FileNotFoundError):
+        run_harness(
+            tmp_path / "missing.py", tmp_path / "a.hdf", tmp_path / "b.hdf",
+            tmp_path / "out", "Plan 01", 1e-3, 1e-3,
+        )

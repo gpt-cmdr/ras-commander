@@ -385,3 +385,144 @@ def test_owned_allowed_dialog_watchdog_keeps_both_filters():
 
     assert watchdog.owned_only is True
     assert watchdog._allowed_dialog == ("HEC-RAS", "expected notice")
+
+
+def _geometry_hdf(ras):
+    """The plan's geometry HDF, created when the example ships without one."""
+    path = next(
+        path
+        for path in fu._source_input_paths(ras, PLAN)
+        if path.name.lower().endswith(".hdf")
+    )
+    if not path.exists():
+        path.write_bytes(b"geometry A")
+    return path
+
+
+def test_geometry_hdf_replaced_with_same_size_and_mtime_is_not_published(
+    source, monkeypatch
+):
+    geometry = _geometry_hdf(source)
+    plan_file = Path(source.project_folder) / f"{source.project_name}.p{PLAN}"
+    result_hdf = plan_file.with_name(plan_file.name + ".hdf")
+    before = result_hdf.read_bytes() if result_hdf.exists() else None
+
+    def replace_geometry():
+        stat = geometry.stat()
+        content = geometry.read_bytes()
+        geometry.write_bytes(bytes(b ^ 0xFF for b in content[:1]) + content[1:])
+        os.utime(geometry, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert geometry.stat().st_size == stat.st_size
+        assert geometry.stat().st_mtime_ns == stat.st_mtime_ns
+
+    _fake_pipeline(monkeypatch, during_solve=replace_geometry)
+
+    result = _run(source)
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "publication"
+    assert details["changed_inputs"] == [geometry.name]
+    after = result_hdf.read_bytes() if result_hdf.exists() else None
+    assert after == before
+
+
+def test_input_changed_and_restored_around_the_copy_is_refused(
+    source, monkeypatch
+):
+    plan_file = Path(source.project_folder) / f"{source.project_name}.p{PLAN}"
+    original_text = plan_file.read_bytes()
+    copy_project = fu._copy_project
+    solved = []
+
+    def copy_edited_plan(ras, destination):
+        plan_file.write_bytes(original_text + b"\n")
+        try:
+            return copy_project(ras, destination)
+        finally:
+            plan_file.write_bytes(original_text)
+
+    monkeypatch.setattr(fu, "_copy_project", copy_edited_plan)
+    _fake_pipeline(monkeypatch, during_solve=lambda: solved.append(True))
+
+    result = _run(source)
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "staging"
+    assert details["changed_inputs"] == [plan_file.name]
+    assert solved == []
+
+
+def test_overwrite_refuses_a_destination_locked_for_another_project(
+    source, tmp_path
+):
+    destination = tmp_path / "dest"
+    destination.mkdir()
+    keep = destination / "other-project-input.txt"
+    keep.write_text("in use", encoding="utf-8")
+    other_lock = destination / ".OtherProject.ras-commander-promotion.lock"
+    other_lock.write_text("owned by another project's run", encoding="utf-8")
+
+    result = _run(source, destination, overwrite_dest=True)
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "staging"
+    assert "in use by another run" in details["failure_detail"]
+    assert keep.read_text(encoding="utf-8") == "in use"
+    assert other_lock.exists()
+    assert not (destination / _lock_name(source)).exists()
+
+
+@pytest.mark.parametrize("num_cores", [-1, 1.5, True])
+def test_invalid_num_cores_fails_before_the_destination_is_cleared(
+    source, tmp_path, num_cores
+):
+    destination = tmp_path / "dest"
+    destination.mkdir()
+    stale = destination / "previous-result.txt"
+    stale.write_text("keep", encoding="utf-8")
+
+    result = fu.RasFastUnsteady._compute(
+        PLAN,
+        source,
+        destination,
+        executable=None,
+        intel_libm=None,
+        num_cores=num_cores,
+        overwrite_dest=True,
+        verify=False,
+        max_runtime=None,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "configuration"
+    assert "num_cores" in result.execution_details["failure_detail"]
+    assert stale.read_text(encoding="utf-8") == "keep"
+
+
+def _rust_output(path, populate):
+    import h5py
+
+    with h5py.File(path, "w") as hdf:
+        group = hdf.create_group(fu._UNSTEADY)
+        group.attrs[fu._PRODUCER] = "fast-unsteady"
+        series = hdf.create_group(fu._BASE_SERIES)
+        series["Time"] = [0.0, 1.0]
+        if populate:
+            series["Cross Sections/Water Surface"] = [[1.0, 2.0], [1.5, 2.5]]
+        else:
+            series.create_group("Cross Sections")
+
+
+def test_verification_requires_populated_rust_results(tmp_path):
+    empty = tmp_path / "empty.hdf"
+    _rust_output(empty, populate=False)
+    with pytest.raises(ValueError, match="populated"):
+        fu._verify_output(empty)
+
+    populated = tmp_path / "populated.hdf"
+    _rust_output(populated, populate=True)
+    fu._verify_output(populated)

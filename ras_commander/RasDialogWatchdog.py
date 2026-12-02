@@ -759,6 +759,10 @@ class _ExactDialogObserver:
         }
 
 
+def _is_ok_label(text: Optional[str]) -> bool:
+    return bool(text) and text.replace("&", "").strip().casefold() == "ok"
+
+
 class DismissedDialog:
     """Record of a single dismissed dialog."""
 
@@ -1212,6 +1216,20 @@ class DialogWatchdog:
                 pass
         return f"PID:{pid}"
 
+    @staticmethod
+    def _dialog_closed(hwnd: int, timeout: float = 2.0) -> bool:
+        """Whether the dialog window is gone or hidden within ``timeout``."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                    return True
+            except Exception:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
     def _dismiss(self, hwnd: int, pid: int) -> None:
         try:
             title = win32gui.GetWindowText(hwnd)
@@ -1230,32 +1248,31 @@ class DialogWatchdog:
                 self._seen_hwnds.discard(hwnd)
                 return
             pname = self._process_name(pid)
-            dialog_text = f"{title}\n{body}".casefold()
-            preferred_labels = (
-                _DECLINE_LABELS
-                if any(
-                    pattern in dialog_text
-                    for pattern in _OPTIONAL_INSTALL_PATTERNS
+            btn_hwnd = btn_text = None
+            acknowledged = False
+            if matched:
+                # The exact dialog is answered only with OK, before any
+                # generic policy can choose another of its buttons.
+                ok_hwnd, ok_text = self._find_button(hwnd, preferred_labels=("OK",))
+                if ok_hwnd and _is_ok_label(ok_text):
+                    btn_hwnd, btn_text, acknowledged = ok_hwnd, ok_text, True
+            if not acknowledged:
+                if self._allowed_dialog is not None and not self._dismiss_others:
+                    self._seen_hwnds.discard(hwnd)
+                    return
+                dialog_text = f"{title}\n{body}".casefold()
+                preferred_labels = (
+                    _DECLINE_LABELS
+                    if any(
+                        pattern in dialog_text
+                        for pattern in _OPTIONAL_INSTALL_PATTERNS
+                    )
+                    else None
                 )
-                else None
-            )
-            btn_hwnd, btn_text = self._find_button(
-                hwnd,
-                preferred_labels=preferred_labels,
-            )
-
-            acknowledged = bool(
-                matched
-                and btn_hwnd
-                and btn_text.strip().replace("&", "").casefold() == "ok"
-            )
-            if (
-                self._allowed_dialog is not None
-                and not acknowledged
-                and not self._dismiss_others
-            ):
-                self._seen_hwnds.discard(hwnd)
-                return
+                btn_hwnd, btn_text = self._find_button(
+                    hwnd,
+                    preferred_labels=preferred_labels,
+                )
 
             if btn_hwnd:
                 logger.info(
@@ -1265,6 +1282,16 @@ class DialogWatchdog:
                 )
                 # BM_CLICK = 0x00F5
                 win32gui.SendMessage(btn_hwnd, 0x00F5, 0, 0)
+                if acknowledged and not self._dialog_closed(hwnd):
+                    # BM_CLICK reports no result: record the acknowledgement
+                    # only once the dialog is gone, and retry it otherwise.
+                    logger.warning(
+                        "DialogWatchdog: acknowledged dialog is still open; "
+                        "retrying - PID=%d title=%r",
+                        pid, title,
+                    )
+                    self._seen_hwnds.discard(hwnd)
+                    return
                 record = DismissedDialog(
                     pid, pname, title, body, btn_text, acknowledged=acknowledged
                 )

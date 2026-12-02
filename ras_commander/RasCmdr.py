@@ -3744,7 +3744,8 @@ class RasCmdr:
                 selected engine's sole result family already verifies. Modern
                 HDF uses ``Complete Process``; legacy execution requires its
                 ``.O##`` output and checks available messages for errors.
-                Defaults to False.
+                Defaults to False. Native engine only: ``engine="rust"``
+                rejects ``skip_existing=True`` with ``ValueError``.
                 Useful for resuming interrupted batch runs or incremental workflows.
             verify (bool, optional): If True, verify the selected result family
                 after execution. Defaults to False.
@@ -3816,7 +3817,8 @@ class RasCmdr:
                 Backward compatible with bool: ``if RasCmdr.compute_plan("01"):`` still works.
                 Access execution metrics via ``result.results_df_row`` (e.g., runtime, volume accounting).
                 ``results_df_row`` is None when dest_folder is used, execution fails, or extraction errors.
-                When skip_existing=True and results exist, returns ComputeResult(success=True).
+                With the native engine, when skip_existing=True and results exist,
+                returns ComputeResult(success=True).
                 ``completion_verified`` is None unless ``verify=True``.
                 ``execution_details`` is always JSON-safe and distinguishes
                 selected executable identity, calculation attempts, launcher

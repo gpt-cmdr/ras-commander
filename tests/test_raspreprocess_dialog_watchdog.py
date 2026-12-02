@@ -360,3 +360,70 @@ def test_completepreprocess_repair_registers_its_process(tmp_path, monkeypatch):
 
     assert run["error"] is None
     assert events == ["popen", ("watchdog.add_pid", 4321)]
+
+
+def _offer_buttons(monkeypatch, watchdog, title, body, *, still_open=False):
+    """An OK/Cancel dialog whose generic policy would pick Cancel."""
+    clicks = []
+    monkeypatch.setattr(
+        watchdog_module,
+        "win32gui",
+        types.SimpleNamespace(
+            GetWindowText=lambda _hwnd: title,
+            SendMessage=lambda hwnd, *_a: clicks.append(hwnd),
+            IsWindow=lambda _hwnd: still_open,
+            IsWindowVisible=lambda _hwnd: still_open,
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(watchdog, "_read_body", lambda _hwnd: body)
+
+    def find_button(_hwnd, preferred_labels=None):
+        if preferred_labels == ("OK",):
+            return 301, "OK"
+        return 302, "Cancel"
+
+    monkeypatch.setattr(watchdog, "_find_button", find_button)
+    monkeypatch.setattr(
+        watchdog_module.DialogWatchdog,
+        "_dialog_closed",
+        staticmethod(lambda _hwnd: not still_open),
+    )
+    watchdog._seen_hwnds.add(101)
+    watchdog._dismiss(101, 4321)
+    return clicks
+
+
+@pytest.mark.parametrize("dismiss_others", [False, True])
+def test_exact_dialog_is_answered_with_ok_before_generic_policy(
+    monkeypatch, dismiss_others
+):
+    title, body = preprocess_module._BRIDGE_REPROCESS_DIALOG
+    watchdog = watchdog_module.DialogWatchdog(
+        owned_only=True,
+        allowed_dialog=(title, body),
+        dismiss_others=dismiss_others,
+    )
+
+    clicks = _offer_buttons(monkeypatch, watchdog, title, body)
+
+    assert clicks == [301]
+    [record] = watchdog.dismissed
+    assert record.button == "OK"
+    assert record.acknowledged is True
+
+
+def test_acknowledgement_is_recorded_only_after_the_dialog_closes(monkeypatch):
+    title, body = preprocess_module._BRIDGE_REPROCESS_DIALOG
+    watchdog = watchdog_module.DialogWatchdog(
+        owned_only=True,
+        allowed_dialog=(title, body),
+        dismiss_others=True,
+    )
+
+    clicks = _offer_buttons(monkeypatch, watchdog, title, body, still_open=True)
+
+    assert clicks == [301]
+    assert watchdog.dismissed == []
+    # Left eligible: a later scan clicks it again.
+    assert 101 not in watchdog._seen_hwnds

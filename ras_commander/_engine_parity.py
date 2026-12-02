@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -14,33 +15,55 @@ BASE_SERIES = f"{ROOT}/Output/Output Blocks/Base Output/Unsteady Time Series"
 XS_ATTRIBUTES = f"{ROOT}/Geometry Info/Cross Section Attributes"
 
 
+HARNESS_TIMEOUT_SECONDS = 3600
+
+
 def run_harness(
-    script, baseline, candidate, output, label, flow_tolerance, volume_tolerance
+    script,
+    baseline,
+    candidate,
+    output,
+    label,
+    flow_tolerance,
+    volume_tolerance,
+    timeout=HARNESS_TIMEOUT_SECONDS,
 ):
-    response = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--baseline",
-            str(baseline),
-            "--candidate",
-            str(candidate),
-            "--out-dir",
-            str(output),
-            "--label",
-            label,
-            "--wse-tol",
-            "0.01",
-            "--flow-rel-tol",
-            str(flow_tolerance),
-            "--volume-tol",
-            str(volume_tolerance),
-        ],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    script = Path(script).resolve(strict=True)
+    if not script.is_file():
+        raise ValueError(f"Comparison script is not a file: {script}")
+    # Safe: an argv list with no shell, run by this interpreter. The script
+    # is a resolved, existing file; the other arguments are fixed flags,
+    # numbers and paths the caller resolved.
+    try:
+        response = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--baseline",
+                str(baseline),
+                "--candidate",
+                str(candidate),
+                "--out-dir",
+                str(output),
+                "--label",
+                str(label),
+                "--wse-tol",
+                "0.01",
+                "--flow-rel-tol",
+                str(float(flow_tolerance)),
+                "--volume-tol",
+                str(float(volume_tolerance)),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"fast-unsteady comparison exceeded {timeout} seconds"
+        ) from exc
     if response.returncode:
         raise RuntimeError(
             f"fast-unsteady comparison failed: {response.stderr or response.stdout}"

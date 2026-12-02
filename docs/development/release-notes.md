@@ -266,8 +266,10 @@ alone does not identify a development checkout.
   evidence. See [plan execution](../user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
   With `dialog_watchdog` on, its native preprocessing explicitly acknowledges
   the HEC-RAS 7.0.2 bridge-curve regeneration notice through the new
-  `RasPreprocess.preprocess_plan(acknowledge_bridge_reprocess=True)` option,
-  which is off by default. `preprocess_plan()` still runs exactly one
+  `RasPreprocess.preprocess_plan(acknowledge_bridge_reprocess=True)` option.
+  The option defaults to `False` in `preprocess_plan()`, but a default
+  `compute_plan(engine="rust")` call enables it, because `dialog_watchdog`
+  defaults to `True`. `preprocess_plan()` still runs exactly one
   owned-only `DialogWatchdog`: with the option, that watchdog answers the exact
   notice with OK and records it as `acknowledged=True`, through the new
   keyword-only `DialogWatchdog(allowed_dialog=(title, body),

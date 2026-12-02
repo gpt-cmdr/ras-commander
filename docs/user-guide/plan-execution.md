@@ -67,7 +67,11 @@ bundle without starting either solver. Keep the matching `.b##` and `.x##` files
 beside the HDF.
 
 `max_runtime` bounds the Rust solve process. Native preprocessing has its own
-deadline. If the native solver completes before early termination, the
+deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
+by default. With `dialog_watchdog=False`, native preprocessing runs with no
+watchdog, so that notice, or any other dialog, blocks preprocessing until
+someone dismisses it or the preprocessing deadline expires. `max_runtime`
+cannot shorten that wait. If the native solver completes before early termination, the
 preprocessor can supply its fresh HDF as bundle input. The Rust solver computes
 its own initial conditions and replaces the bundle's results. The run records
 this fallback as `preprocess_signal="full_result_copy"`.
