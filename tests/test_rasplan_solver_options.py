@@ -138,7 +138,10 @@ def test_hec_ras_runs_finite_volume_with_reproducibility_mode(tmp_path):
     assert result.success is True, result.execution_details
     hdf = tmp_path / "run" / "JunctionHydraulics.p04.hdf"
     parameters = HdfPlan.get_plan_parameters(hdf)
-    flat = parameters.astype(str).to_string()
-    assert "Reproducibility Mode" in flat
+    mode = parameters.loc[
+        parameters["Parameter"] == "Reproducibility Mode", "Value"
+    ]
+    assert len(mode) == 1
+    assert int(mode.iloc[0]) == 2
     messages = HdfResultsPlan.get_compute_messages(hdf)
     assert "Finite Volume" in str(messages)
