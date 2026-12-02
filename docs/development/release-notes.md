@@ -9,6 +9,21 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **The native mapping engine requirement is now ras-commander-fast-map
+  0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
+  installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux
+  x86_64. Fast-Map 0.23.0 advertises stored-map composition
+  `rasmapper-stored-map-composition/2`, which clamps the 8-connected
+  neighbourhood at the outer bounds of the union grid for the 7.0.1 rule
+  family; `RasFim.build_effective_terrain(basis="stored_map")` accepts it for
+  multi-source terrains (and still accepts `/1` from older engines), and the
+  receipt's new `composition_rule_id` names the rule applied (`None` for a
+  single source or the export basis). Schema-1 terrain values can change
+  with this engine for the 6.6 single-source, factor-1 full export and for
+  the 7.0.1 aligned multi-source stored-map terrain; see the
+  [Fast-Map changelog](https://github.com/gpt-cmdr/ras-commander-fast-map/blob/main/CHANGELOG.md).
+  The mapping and terrain test suites pass against the published 0.23.0
+  wheel.
 - **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
   selector in `BR Coef=` field 11 is now 0 = `highest_energy`, 1 = `energy`,
   2 = `yarnell`, 3 = `wspro` and 6 = `momentum`. Before,

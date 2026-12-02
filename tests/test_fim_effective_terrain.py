@@ -598,6 +598,39 @@ def test_stored_map_basis_sends_multi_source_terrains_to_a_composing_engine(tmp_
     receipt = RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", basis="stored_map")
     assert requests[0]["basis"] == "stored_map" and len(requests[0]["sources"]) == 2
     assert receipt["basis"] == "stored_map"
+    assert receipt["composition_rule_id"] == _effective_terrain.STORED_MAP_COMPOSITION_ID
+
+
+def test_fast_map_0_23_composition_v2_is_accepted_and_recorded(tmp_path, monkeypatch):
+    # Fast-Map 0.23.0 advertises /2 and keeps /1 only as legacy_composition_rule_id.
+    record = dict(_STORED, stored_map={
+        "rule_id": _effective_terrain.STORED_MAP_RULE_ID,
+        "multi_source": {"composition_rule_id": _effective_terrain.STORED_MAP_COMPOSITION_ID_V2,
+                         "legacy_composition_rule_id": _effective_terrain.STORED_MAP_COMPOSITION_ID}})
+    hdf = _terrain(tmp_path, ["fine", "coarse"], priorities=[0, 1])
+    requests = _fake_basis_engine(monkeypatch, record, "stored_map")
+    monkeypatch.setattr(_effective_terrain, "_source_identities", lambda *a, **k: None)
+    assert _effective_terrain.engine_stored_map_composition(Path("engine.exe")) == \
+        _effective_terrain.STORED_MAP_COMPOSITION_ID_V2
+    receipt = RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", basis="stored_map")
+    assert len(requests[0]["sources"]) == 2
+    assert receipt["composition_rule_id"] == _effective_terrain.STORED_MAP_COMPOSITION_ID_V2
+
+
+def test_unknown_composition_rule_is_refused(monkeypatch):
+    record = dict(_STORED, stored_map={"rule_id": _effective_terrain.STORED_MAP_RULE_ID,
+                                       "multi_source": {"composition_rule_id": "rasmapper-stored-map-composition/9"}})
+    monkeypatch.setattr(_effective_terrain, "_record", lambda engine: record)
+    monkeypatch.setattr(_effective_terrain, "engine_supports", lambda engine: True)
+    assert _effective_terrain.engine_composes_stored_map_sources(Path("engine.exe")) is False
+
+
+def test_single_source_receipt_has_no_composition_rule(tmp_path, monkeypatch):
+    hdf = _terrain(tmp_path, ["fine"], priorities=[0])
+    _fake_basis_engine(monkeypatch, _COMPOSING, "stored_map")
+    monkeypatch.setattr(_effective_terrain, "_source_identities", lambda *a, **k: None)
+    receipt = RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", basis="stored_map")
+    assert receipt["composition_rule_id"] is None
 
 
 def test_composition_needs_the_stored_map_basis_record(monkeypatch):
