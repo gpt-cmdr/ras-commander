@@ -235,7 +235,12 @@ def test_set_hydraulic_methods_writes_wspro_inputs(tmp_path):
     expected_text = before_text.replace(WSPRO_STUB, expected_wspro).replace(
         "BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,1,", expected_br_coef
     )
-    assert geom_file.read_text(encoding="utf-8") == expected_text
+    # A structure editor may also stamp the node's edit time (PR #909), which
+    # HEC-RAS uses to decide whether to rebuild its curves.
+    edit_stamp = r"(?m)^Node Last Edited Time=[^\n]*\n"
+    assert re.sub(edit_stamp, "", geom_file.read_text(encoding="utf-8")) == re.sub(
+        edit_stamp, "", expected_text
+    )
     assert result["wspro_before"] == WSPRO_STUB
     assert result["wspro_after"] == expected_wspro
     assert result["br_coef_after"] == expected_br_coef
