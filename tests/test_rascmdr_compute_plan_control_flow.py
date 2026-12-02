@@ -4692,12 +4692,15 @@ def test_compute_plan_fails_when_hec_ras_writes_data_errors(
     assert calls["ran"] is True
     assert result.success is False
     details = result.execution_details
-    assert details["failure_stage"] == "data_errors"
-    assert details["failure_type"] == "PlanDataErrorsError"
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
     assert "Boundary at River: Split" in details["failure_detail"]
-    assert details["data_errors"]["file_name"] == "TestProject.p01.data_errors.txt"
-    assert "require an energy slope" in details["data_errors"]["text"]
-    assert details["data_errors"]["truncated"] is False
+    assert details["data_errors"] == [
+        "Boundary at River: Split Reach: Upper RS: 101: Upstream flow "
+        "hydrographs require an energy slope when computing with the finite "
+        "volume methodology. This slope can be set on the flow hydrograph "
+        "boundary editor."
+    ]
     assert "require an energy slope" in caplog.text
 
 
@@ -4763,9 +4766,9 @@ def test_compute_plan_fails_when_run_rewrites_identical_data_errors(
     assert calls["ran"] is True
     assert result.success is False
     details = result.execution_details
-    assert details["failure_stage"] == "data_errors"
-    assert details["failure_type"] == "PlanDataErrorsError"
-    assert "require an energy slope" in details["data_errors"]["text"]
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert "require an energy slope" in details["data_errors"][0]
 
 
 def test_compute_plan_fails_when_zero_exit_writes_no_result(
@@ -4834,9 +4837,9 @@ def test_compute_plan_reports_data_errors_not_a_stale_plan_hdf(
     assert calls["ran"] is True
     assert result.success is False
     details = result.execution_details
-    assert details["failure_stage"] == "data_errors"
-    assert details["failure_type"] == "PlanDataErrorsError"
-    assert "require an energy slope" in details["data_errors"]["text"]
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert "require an energy slope" in details["data_errors"][0]
     assert details["completion_evidence"] is None
     assert "Boundary at River: Split" in result.failure_reason
 
@@ -4863,4 +4866,78 @@ def test_compute_plan_records_data_errors_on_nonzero_launcher_exit(
     assert result.success is False
     details = result.execution_details
     assert details["failure_stage"] == "launcher_exit"
-    assert "require an energy slope" in details["data_errors"]["text"]
+    assert "require an energy slope" in details["data_errors"][0]
+
+
+class _RecordingCallback:
+    """Record terminal callbacks in call order."""
+
+    def __init__(self):
+        self.events = []
+
+    def on_exec_complete(self, plan_number, success, duration):
+        self.events.append(("on_exec_complete", plan_number, success))
+
+    def on_verify_result(self, plan_number, verified):
+        self.events.append(("on_verify_result", plan_number, verified))
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_data_errors_deliver_failed_terminal_callbacks(
+    monkeypatch,
+    tmp_path,
+    verify,
+):
+    """A zero exit rejected for data errors reports failure to callbacks once."""
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+    callback = _RecordingCallback()
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=verify,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+        stream_callback=callback,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "hec_ras_data_errors"
+    expected = [("on_exec_complete", "01", False)]
+    if verify:
+        expected.append(("on_verify_result", "01", False))
+    assert callback.events == expected
+
+
+def test_compute_plan_missing_result_delivers_failed_exec_complete(
+    monkeypatch,
+    tmp_path,
+):
+    """A zero exit that writes no result reports failure to on_exec_complete."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=lambda: calls.__setitem__("ran", True),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+    callback = _RecordingCallback()
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+        stream_callback=callback,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "result_missing"
+    assert callback.events == [("on_exec_complete", "01", False)]

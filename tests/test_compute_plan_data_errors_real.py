@@ -58,9 +58,9 @@ def test_compute_plan_fails_on_data_errors_without_plan_hdf(tmp_path):
 
     details = result.execution_details
     assert result.success is False, details
-    assert details["failure_stage"] == "data_errors"
-    assert details["failure_type"] == "PlanDataErrorsError"
-    assert "energy slope" in details["data_errors"]["text"]
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert any("energy slope" in message for message in details["data_errors"])
     run_folder = tmp_path / "run_fv"
     assert (run_folder / "JunctionHydraulics.p04.data_errors.txt").is_file()
     assert not (run_folder / "JunctionHydraulics.p04.hdf").exists()

@@ -117,8 +117,8 @@ class IncompletePlanResultError(RuntimeError):
     """Internal marker: HEC-RAS exited but left no complete plan result."""
 
 
-class PlanDataErrorsError(RuntimeError):
-    """HEC-RAS wrote a ``.p##.data_errors.txt`` file and did not compute."""
+class HecRasDataError(RuntimeError):
+    """HEC-RAS wrote a ``.p##.data_errors.txt`` report and did not compute."""
 
 
 class PlanResultMissingError(RuntimeError):
@@ -867,77 +867,36 @@ class RasCmdr:
             )
         return path_after, digest.hexdigest()
 
-    _DATA_ERRORS_DETAIL_LIMIT = 20000
-
-    @staticmethod
-    def _plan_data_errors_path(
-        plan_number: Union[str, Number, Path],
-        ras_object: 'RasPrj',
-    ) -> Path:
-        """Return the ``.p##.data_errors.txt`` path HEC-RAS writes for a plan."""
-        plan_num = RasUtils.normalize_ras_number(plan_number)
-        return (
-            Path(ras_object.project_folder)
-            / f"{ras_object.project_name}.p{plan_num}.data_errors.txt"
-        )
-
     @staticmethod
     def _raise_for_new_data_errors(
+        compute_ras: 'RasPrj',
         plan_number: Union[str, Number, Path],
-        data_errors_path: Path,
-        prior_snapshot: Optional[tuple[tuple[int, ...], str]],
+        start_time: float,
         execution_details: Dict[str, Any],
+        prior_identity: Optional[tuple] = None,
     ) -> None:
-        """Log, record and raise when this run wrote a non-empty data-errors file.
+        """Record and raise when this run wrote a non-empty data-errors report.
 
-        A file that existed before the launch and is unchanged afterwards
-        belongs to an earlier run and is ignored. A rewrite by this run counts
-        even when its text matches the earlier file: a repeated failure writes
-        the same errors, so the check compares file identity, not content.
+        A report that still has its pre-launch identity (mtime, size and
+        SHA-256) belongs to an earlier run and is ignored. A rewrite by this
+        run counts even when its text matches the earlier report: a repeated
+        failure writes the same errors, so the check compares file identity,
+        not content.
         """
-        if not data_errors_path.is_file():
-            return
-        if prior_snapshot is not None:
-            try:
-                current_identity = RasCmdr._file_identity(
-                    data_errors_path.stat()
-                )
-            except OSError as exc:
-                logger.debug(
-                    "Could not inspect data-errors file %s: %s",
-                    data_errors_path,
-                    exc,
-                )
-                return
-            if current_identity == prior_snapshot[0]:
-                return
-        text = data_errors_path.read_text(
-            encoding="utf-8",
-            errors="replace",
-        ).strip()
-        if not text:
-            return
-        limit = RasCmdr._DATA_ERRORS_DETAIL_LIMIT
-        execution_details["data_errors"] = {
-            "file_name": data_errors_path.name,
-            "text": text[:limit],
-            "truncated": len(text) > limit,
-        }
-        logger.error(
-            "HEC-RAS reported data errors for plan %s and did not compute "
-            "(%s):\n%s",
+        from ._data_errors import summarize_data_errors
+
+        messages = RasCmdr._record_data_errors(
+            compute_ras,
             plan_number,
-            data_errors_path.name,
-            text[:limit],
+            start_time,
+            execution_details,
+            prior_identity=prior_identity,
         )
-        first_line = next(
-            (line.strip() for line in text.splitlines() if line.strip()),
-            "",
-        )
-        raise PlanDataErrorsError(
-            f"HEC-RAS reported data errors for plan {plan_number} in "
-            f"{data_errors_path.name}: {first_line}"
-        )
+        if messages:
+            raise HecRasDataError(
+                f"HEC-RAS reported data errors for plan {plan_number} and did "
+                f"not compute: {summarize_data_errors(messages)}"
+            )
 
     @staticmethod
     def _raise_for_missing_result(
@@ -3916,7 +3875,12 @@ class RasCmdr:
                 A fresh ``<project>.p##.data_errors.txt`` written by the run
                 (HEC-RAS rejected the model data) fails the run regardless of
                 ``verify``; its entries are in ``execution_details["data_errors"]``
-                and ``failure_detail``.
+                and ``failure_detail``. After a zero exit it is checked before
+                the plan HDF completion evidence, so the run is reported once,
+                with ``failure_stage="hec_ras_data_errors"``. With
+                ``verify=False``, a zero exit that writes no result file fails
+                with ``failure_stage="result_missing"``. Both report
+                ``on_exec_complete(..., False, ...)``.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4506,13 +4470,6 @@ class RasCmdr:
                     _prior_data_errors_identity = RasCmdr._snapshot_data_errors(
                         compute_ras, plan_number
                     )
-                    _data_errors_path = RasCmdr._plan_data_errors_path(
-                        plan_number,
-                        compute_ras,
-                    )
-                    _prior_data_errors_snapshot = (
-                        RasCmdr._snapshot_result_artifact(_data_errors_path)
-                    )
                     # The public max_runtime budget measures the engine launch
                     # and completion path. Executable hashing, exact-plan
                     # preflight, and artifact preparation above must finish
@@ -4704,13 +4661,36 @@ class RasCmdr:
                 # cause, so check it before judging the plan HDF: a rejected
                 # run is reported once, as data errors, not also as an
                 # incomplete or missing result.
-                _active_failure_stage = "data_errors"
-                RasCmdr._raise_for_new_data_errors(
-                    plan_number,
-                    _data_errors_path,
-                    _prior_data_errors_snapshot,
-                    _execution_details,
-                )
+                _active_failure_stage = "hec_ras_data_errors"
+                try:
+                    RasCmdr._raise_for_new_data_errors(
+                        compute_ras,
+                        plan_number,
+                        start_time,
+                        _execution_details,
+                        prior_identity=_prior_data_errors_identity,
+                    )
+                except HecRasDataError:
+                    # HEC-RAS rejected the input and computed nothing, so the
+                    # execution phase failed despite the zero exit.
+                    if stream_callback and hasattr(
+                        stream_callback, "on_exec_complete"
+                    ):
+                        _active_failure_stage = "on_exec_complete_callback"
+                        stream_callback.on_exec_complete(
+                            str(plan_number), False, run_time
+                        )
+                    if verify:
+                        _completion_verified = False
+                        if stream_callback and hasattr(
+                            stream_callback, "on_verify_result"
+                        ):
+                            _active_failure_stage = "on_verify_result_callback"
+                            stream_callback.on_verify_result(
+                                str(plan_number), False
+                            )
+                    _active_failure_stage = "hec_ras_data_errors"
+                    raise
                 if _execution_result_format == "hdf":
                     # A zero launcher exit code does not prove completion:
                     # HEC-RAS can exit normally after the solver stopped and
@@ -4744,11 +4724,24 @@ class RasCmdr:
                     # The completion check above judges an HDF that exists;
                     # this one rejects a zero exit that left no result file.
                     _active_failure_stage = "result_missing"
-                    RasCmdr._raise_for_missing_result(
-                        plan_number,
-                        selected_result_path,
-                        _execution_result_format,
-                    )
+                    try:
+                        RasCmdr._raise_for_missing_result(
+                            plan_number,
+                            selected_result_path,
+                            _execution_result_format,
+                        )
+                    except PlanResultMissingError:
+                        # No result was written, so the execution phase
+                        # failed despite the zero exit.
+                        if stream_callback and hasattr(
+                            stream_callback, "on_exec_complete"
+                        ):
+                            _active_failure_stage = "on_exec_complete_callback"
+                            stream_callback.on_exec_complete(
+                                str(plan_number), False, run_time
+                            )
+                        _active_failure_stage = "result_missing"
+                        raise
                 if async_verified is True:
                     if verify:
                         _completion_verified = True
@@ -4949,18 +4942,6 @@ class RasCmdr:
                                 logger.debug(f"BCO file {bco_path.name} exists but is empty")
                     except Exception as bco_err:
                         logger.debug(f"Could not read .bco file: {bco_err}")
-
-                    try:
-                        RasCmdr._raise_for_new_data_errors(
-                            plan_number,
-                            _data_errors_path,
-                            _prior_data_errors_snapshot,
-                            _execution_details,
-                        )
-                    except PlanDataErrorsError:
-                        pass  # Logged and recorded; the exit code already fails the run.
-                    except Exception as data_errors_err:
-                        logger.debug(f"Could not read data errors file: {data_errors_err}")
 
                     try:
                         for suffix in [f".p{plan_num_str}.computeMsgs.txt", f".p{plan_num_str}.comp_msgs.txt"]:
@@ -5230,7 +5211,9 @@ class RasCmdr:
             # fresh .p##.data_errors.txt. Without verify=True such a run would
             # otherwise be reported as an unverified success.
             if _did_execute and 'compute_ras' in locals():
-                if RasCmdr._record_data_errors(
+                # The zero-exit path may already have recorded and raised for
+                # the report; record it once.
+                if "data_errors" not in _execution_details and RasCmdr._record_data_errors(
                     compute_ras,
                     plan_number,
                     start_time,

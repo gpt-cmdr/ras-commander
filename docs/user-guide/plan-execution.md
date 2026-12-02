@@ -263,31 +263,37 @@ check. Legacy `.O##` runs are not inspected by this check.
 ### Data errors and missing results
 
 When HEC-RAS rejects plan input, it writes `<project>.p##.data_errors.txt`,
-exits 0, and computes nothing. `compute_plan()` checks for that file after the
-solver stops. A file that this run created or changed and that is not empty
-fails the run, with or without `verify`:
+exits 0, and computes nothing. `compute_plan()` checks for that report after the
+solver stops. A non-empty report that this run wrote fails the run, with or
+without `verify`, even when its text matches an earlier report:
 
-- `success` is `False`, `failure_stage` is `"data_errors"`, and `failure_type`
-  is `"PlanDataErrorsError"`;
-- `execution_details["data_errors"]` holds `file_name`, the file `text` (up to
-  20,000 characters), and `truncated`; and
-- the file text is logged at ERROR level.
+- `success` is `False`, `failure_stage` is `"hec_ras_data_errors"`, and
+  `failure_type` is `"HecRasDataError"`;
+- `execution_details["data_errors"]` lists the entries, each prefixed with its
+  location, and `failure_detail` summarizes them; and
+- the entries are logged at ERROR level.
 
-A data-errors file left by an earlier run and unchanged by this run is ignored.
-After a nonzero launcher exit, the file text is still logged and recorded.
-HEC-RAS writes no plan HDF for a rejected run, so data errors are checked
-before the plan HDF completion evidence above; a run is reported once, by its
-first failing check.
+A report left by an earlier run keeps the identity (mtime, size, SHA-256)
+recorded before launch and is ignored. After a nonzero launcher exit, the
+entries are still logged and recorded. HEC-RAS writes no plan HDF for a
+rejected run, so data errors are checked before the plan HDF completion
+evidence above; a run is reported once, by its first failing check.
 
 With `verify=False`, a zero exit that leaves no result file (`.p##.hdf`, or
 `.O##` for legacy engines) also fails, with `failure_stage="result_missing"` and
 `failure_type="PlanResultMissingError"`. With `verify=True`, result verification
 already requires a complete, current result.
 
+Both failures call `on_exec_complete(plan_number, False, duration)` on a
+`stream_callback`, because HEC-RAS computed nothing. With `verify=True`, a
+data-errors failure also calls `on_verify_result(plan_number, False)`.
+
 ```python
 result = RasCmdr.compute_plan("04", dest_folder="run_fv", force_rerun=True)
-if not result.success and result.execution_details["failure_stage"] == "data_errors":
-    print(result.execution_details["data_errors"]["text"])
+details = result.execution_details
+if not result.success and details["failure_stage"] == "hec_ras_data_errors":
+    for entry in details["data_errors"]:
+        print(entry)
 ```
 
 `completion_verified` is independent of overall `ComputeResult.success`. For
