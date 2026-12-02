@@ -155,7 +155,10 @@ def test_terminated_run_with_unreadable_hdf_falls_back_to_text_messages(tmp_path
 
     assert not result.success
     details = result.execution_details
+    # The incomplete-HDF check (#903) also fails this run; HEC-RAS's own
+    # termination record is the more specific diagnosis and becomes the stage.
     assert details["failure_stage"] == "hec_ras_simulation_terminated"
+    assert details["superseded_failure_stage"] == "result_completion"
     assert details["terminal_messages"] == [
         "Pipe Flow Solution went unstable in system: Davis",
         "Unsteady Flow Simulation Terminated",

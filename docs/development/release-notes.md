@@ -49,6 +49,10 @@ alone does not identify a development checkout.
   ERROR. A plan HDF that cannot be read no longer hides these records in the
   run's `.computeMsgs.txt` or `.comp_msgs.txt`. Verified with a native 7.0.2
   run of a Davis storm-system plan that went unstable at node N12-DMH010.
+  When the incomplete-plan-HDF check also fails such a run, HEC-RAS's own
+  diagnosis (`hec_ras_data_errors`, then `hec_ras_simulation_terminated`)
+  becomes `failure_stage`, and the generic stage is kept in
+  `execution_details["superseded_failure_stage"]`.
 - **Geometry preprocessing always restores the plan's run flags.** When
   restoring the HEC-RAS 7.0.2 project plan list failed,
   `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
