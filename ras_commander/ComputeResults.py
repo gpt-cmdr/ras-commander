@@ -612,6 +612,24 @@ class ComputeResult:
     def __bool__(self) -> bool:
         return self.success
 
+    @property
+    def failure_reason(self) -> Optional[str]:
+        """Why the run failed, or None when it succeeded.
+
+        Reads ``execution_details["failure_detail"]``. For a run whose plan
+        HDF shows it did not finish, the text comes from
+        ``execution_details["completion_evidence"]``.
+        """
+        if self.success:
+            return None
+        detail = self.execution_details.get("failure_detail")
+        if detail:
+            return str(detail)
+        evidence = self.execution_details.get("completion_evidence")
+        if isinstance(evidence, Mapping) and evidence.get("failure_detail"):
+            return str(evidence["failure_detail"])
+        return None
+
     def __repr__(self) -> str:
         status = 'SUCCESS' if self.success else 'FAILED'
         has_row = self.results_df_row is not None
@@ -888,6 +906,10 @@ class GeometryPreprocessResult:
     missing_geometry_inventory: list[str] = field(default_factory=list)
     missing_geometry_products: list[str] = field(default_factory=list)
     completion_contract: dict = field(default_factory=dict)
+    # Entries of ``<project>.p##.data_errors.txt``, which HEC-RAS writes when
+    # it rejects the model data, each prefixed with its location header.
+    data_errors: list[str] = field(default_factory=list)
+    data_errors_path: Optional[Path] = None
 
     def __bool__(self) -> bool:
         return self.success

@@ -113,6 +113,10 @@ class _RuntimeDeadlineExceeded(TimeoutError):
     """Internal marker for the public ``max_runtime`` deadline."""
 
 
+class IncompletePlanResultError(RuntimeError):
+    """Internal marker: HEC-RAS exited but left no complete plan result."""
+
+
 
 def _require_process_supervision(api_name: str) -> None:
     """Fail before launch when psutil, required to supervise Ras.exe, is absent."""
@@ -1878,6 +1882,155 @@ class RasCmdr:
         return True
 
     @staticmethod
+    def _fresh_compute_messages(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> str:
+        """Return compute messages this run wrote, or ``""``.
+
+        Reads ``Results/Summary/Compute Messages (text)`` from the plan HDF
+        when the HDF is new or changed since launch, else a compute-message
+        text file modified during the run. An HDF that cannot be read falls
+        through to the text files. Never raises.
+        """
+        plan = RasUtils.normalize_ras_number(plan_number)
+        folder = Path(compute_ras.project_folder)
+        name = compute_ras.project_name
+        hdf_path = folder / f"{name}.p{plan}.hdf"
+        try:
+            import h5py
+
+            if (
+                hdf_path.is_file()
+                and hdf_path.stat().st_mtime >= float(start_time) - 2.0
+                and RasCmdr._result_artifact_changed_since(hdf_path, prior_result_snapshot)
+            ):
+                with h5py.File(hdf_path, "r") as hdf:
+                    dataset = hdf.get("Results/Summary/Compute Messages (text)")
+                    if dataset is not None:
+                        raw = dataset[()]
+                        if hasattr(raw, "__len__") and not isinstance(raw, (bytes, str)):
+                            raw = raw[0] if len(raw) else b""
+                        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                        if text.strip():
+                            return text
+        except Exception as exc:  # an unreadable HDF must not hide the text report
+            logger.debug("Could not read HDF compute messages for plan %s: %s", plan, exc)
+        try:
+            for suffix in (".computeMsgs.txt", ".comp_msgs.txt"):
+                path = folder / f"{name}.p{plan}{suffix}"
+                if path.is_file() and path.stat().st_mtime >= float(start_time) - 1.0:
+                    return path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:  # diagnostics must not mask the run outcome
+            logger.debug("Could not read compute messages for plan %s: %s", plan, exc)
+        return ""
+
+    @staticmethod
+    def _record_terminal_failures(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach HEC-RAS's own termination records to a run. Never raises.
+
+        HEC-RAS can stop an unsteady run early (for example
+        ``Pipe Flow Solution went unstable in system: ...`` followed by
+        ``Unsteady Flow Simulation Terminated``), write a complete-looking
+        plan HDF and exit 0. These exact records (``ResultsParser``
+        ``CLASSIFIED_ERROR_PATTERNS``) in messages this run wrote are added
+        to ``execution_details["terminal_messages"]`` and ``failure_detail``
+        and logged at ERROR.
+        """
+        from .results.ResultsParser import ResultsParser
+
+        messages = RasCmdr._fresh_compute_messages(
+            compute_ras, plan_number, start_time, prior_result_snapshot
+        )
+        if not messages:
+            return []
+        try:
+            diagnostics = ResultsParser.parse_compute_messages(messages)["diagnostics"]
+        except Exception as exc:
+            logger.debug("Could not parse compute messages: %s", exc)
+            return []
+        terminal = [
+            item["message"]
+            for item in diagnostics
+            if item.get("severity") == "error"
+            and item.get("reason_code") in ResultsParser.CLASSIFIED_ERROR_PATTERNS
+        ]
+        if not terminal:
+            return []
+        summary = "HEC-RAS terminated the computation: " + "; ".join(terminal)
+        logger.error("Plan %s: %s", RasUtils.normalize_ras_number(plan_number), summary)
+        execution_details["terminal_messages"] = list(terminal)
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return terminal
+
+    @staticmethod
+    def _snapshot_data_errors(
+        compute_ras: 'RasPrj', plan_number: Union[str, Number]
+    ) -> Optional[tuple]:
+        """Snapshot an existing ``.p##.data_errors.txt`` before a launch. Never raises."""
+        from ._data_errors import data_errors_identity
+
+        try:
+            return data_errors_identity(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+            )
+        except Exception as exc:
+            logger.debug("Could not snapshot HEC-RAS data errors: %s", exc)
+            return None
+
+    @staticmethod
+    def _record_data_errors(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_identity: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach a fresh ``.p##.data_errors.txt`` report to a failed run.
+
+        HEC-RAS records why it rejected the model data only in that file, so
+        a failed run otherwise reports just a verification failure. Adds
+        ``data_errors`` to ``execution_details``, appends a summary to
+        ``failure_detail`` and logs it at ERROR. Never raises.
+
+        ``prior_identity`` is the report's identity before the launch (from
+        ``_snapshot_data_errors``); a report this run did not rewrite is
+        ignored, so a quick retry never inherits an earlier failure.
+        """
+        from ._data_errors import log_data_errors, read_data_errors, summarize_data_errors
+
+        try:
+            path, messages = read_data_errors(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+                modified_after=start_time,
+                prior_identity=prior_identity,
+            )
+        except Exception as exc:  # diagnostics must not mask the failure
+            logger.debug("Could not read HEC-RAS data errors: %s", exc)
+            return []
+        if not messages:
+            return []
+        log_data_errors(path, messages)
+        execution_details["data_errors"] = list(messages)
+        summary = "HEC-RAS data errors: " + summarize_data_errors(messages)
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return messages
+
+    @staticmethod
     def _verify_result(
         plan_number: Union[str, Number],
         ras_object: 'RasPrj',
@@ -1992,11 +2145,387 @@ class RasCmdr:
                     logger.warning(f"Verification failed: {parsed['error_count']} errors found in {hdf_path.name}")
                     return False
 
+            # A run that stops early can still leave a readable HDF and a
+            # completion line. The stored output clock must reach the
+            # simulation end, within one output interval.
+            window = RasCmdr._inspect_simulation_window(hdf_path)
+            if window["window_complete"] is False:
+                logger.warning(
+                    "Verification failed: results in %s %s",
+                    hdf_path.name,
+                    window["detail"],
+                )
+                return False
+
             logger.debug(f"Verification passed for {hdf_path.name}")
             return True
         except Exception as e:
             logger.warning(f"Error verifying completion for {hdf_path}: {e}")
             return False
+
+    @staticmethod
+    def _ras_interval_seconds(value: Any) -> Optional[float]:
+        """Parse a HEC-RAS interval token such as ``5MIN`` into seconds."""
+        if isinstance(value, bytes):
+            value = bytes(value).decode("utf-8", errors="replace")
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(
+            r"\s*(\d+(?:\.\d+)?)\s*(SEC|MIN|HOUR|DAY|WEEK)S?\s*",
+            value.upper(),
+        )
+        if match is None:
+            return None
+        unit_seconds = {
+            "SEC": 1.0,
+            "MIN": 60.0,
+            "HOUR": 3600.0,
+            "DAY": 86400.0,
+            "WEEK": 604800.0,
+        }[match.group(2)]
+        seconds = float(match.group(1)) * unit_seconds
+        return seconds if seconds > 0 else None
+
+    @staticmethod
+    def _inspect_simulation_window(hdf_source: Any) -> Dict[str, Any]:
+        """Compare the stored output clock with the declared simulation window.
+
+        ``hdf_source`` is a plan-HDF path or an open ``h5py.File``. The run is
+        short when the last stored output time is earlier than the declared
+        end by more than one output interval. That allowance keeps a
+        completed run whose end time falls between output times. The
+        interval is the configured ``Base Output Interval`` when HEC-RAS
+        recorded one; otherwise it is inferred from the distinct stored
+        output times. When neither establishes an interval, for example a
+        short run that stored only its first row, the window is not judged.
+
+        A clock that starts after the declared start is still checked for an
+        early end. A late start alone is not evidence that the solver
+        stopped early, so it is recorded but not judged.
+
+        Returns:
+            dict: JSON-safe fields ``status`` and ``reason`` (from
+            ``HdfCompletion.inspect_time_coverage``), ``declared_end``,
+            ``observed_end``, ``row_count``, ``output_interval_seconds``,
+            ``output_interval_source``, ``shortfall_seconds``,
+            ``window_complete`` (True, False, or None when the clock cannot
+            be judged) and ``detail``.
+        """
+        import numpy as np
+
+        from .hdf.HdfCompletion import HdfCompletion
+
+        evidence: Dict[str, Any] = {
+            "status": None,
+            "reason": None,
+            "declared_end": None,
+            "observed_end": None,
+            "row_count": 0,
+            "output_interval_seconds": None,
+            "output_interval_source": None,
+            "shortfall_seconds": None,
+            "window_complete": None,
+            "detail": None,
+        }
+        if isinstance(hdf_source, (str, Path)):
+            import h5py
+
+            with h5py.File(str(hdf_source), "r") as hdf_file:
+                return RasCmdr._inspect_simulation_window(hdf_file)
+
+        coverage = HdfCompletion.inspect_time_coverage(hdf_source)
+        declared_start = coverage.get("declared_start")
+        declared_end = coverage.get("declared_end")
+        observed_start = coverage.get("observed_start")
+        observed_end = coverage.get("observed_end")
+        row_count = int(coverage.get("row_count") or 0)
+        reason = coverage.get("reason")
+        evidence.update(
+            status=coverage.get("status"),
+            reason=reason,
+            declared_end=(
+                declared_end.isoformat() if declared_end is not None else None
+            ),
+            observed_end=(
+                observed_end.isoformat() if observed_end is not None else None
+            ),
+            row_count=row_count,
+        )
+        if coverage.get("status") == "covered":
+            evidence.update(
+                window_complete=True,
+                shortfall_seconds=0.0,
+                detail="output clock reaches the simulation end",
+            )
+            return evidence
+        if coverage.get("status") != "not_covered":
+            # Steady results have no clock; malformed or absent clocks are
+            # not evidence either way.
+            evidence["detail"] = f"output clock not judged ({reason})"
+            return evidence
+        if reason not in ("end_not_observed", "start_not_observed") or None in (
+            declared_start,
+            declared_end,
+            observed_start,
+            observed_end,
+        ):
+            evidence["detail"] = f"output clock not judged ({reason})"
+            return evidence
+
+        shortfall = (declared_end - observed_end).total_seconds()
+        evidence["shortfall_seconds"] = round(shortfall, 3)
+        if shortfall <= 0:
+            # Only a late start: the clock reaches the declared end.
+            evidence["detail"] = (
+                f"output clock starts after the simulation start ({reason}) "
+                "but reaches the simulation end"
+            )
+            return evidence
+
+        interval = None
+        info = hdf_source.get("Plan Data/Plan Information")
+        if info is not None and hasattr(info, "attrs"):
+            interval = RasCmdr._ras_interval_seconds(
+                info.attrs.get("Base Output Interval")
+            )
+            if interval is not None:
+                evidence["output_interval_source"] = "Base Output Interval"
+        if interval is None:
+            # Seconds-only clocks can repeat a timestamp; only distinct
+            # output times establish the cadence.
+            distinct = row_count
+            clock_source = coverage.get("clock_source")
+            clock = hdf_source.get(clock_source) if clock_source else None
+            if clock is not None and hasattr(clock, "shape"):
+                distinct = int(np.unique(clock[()]).size)
+            if distinct > 1:
+                interval = (
+                    (observed_end - observed_start).total_seconds()
+                    / (distinct - 1)
+                )
+                evidence["output_interval_source"] = "stored output times"
+        if interval is None or interval <= 0:
+            evidence["detail"] = (
+                f"output clock ends {shortfall:.0f} s before the simulation "
+                "end, but the output interval is unknown, so it is not judged"
+            )
+            return evidence
+        evidence["output_interval_seconds"] = round(interval, 3)
+        if shortfall <= interval:
+            if reason == "end_not_observed":
+                evidence.update(
+                    window_complete=True,
+                    detail=(
+                        "output clock ends within one output interval of the "
+                        "simulation end"
+                    ),
+                )
+            else:
+                evidence["detail"] = (
+                    "output clock starts after the simulation start but ends "
+                    "within one output interval of the simulation end"
+                )
+            return evidence
+        simulated = (observed_end - declared_start).total_seconds()
+        requested = (declared_end - declared_start).total_seconds()
+        evidence.update(
+            window_complete=False,
+            detail=(
+                f"end at {observed_end.isoformat()}, "
+                f"{simulated / 3600.0:.2f} h of the "
+                f"{requested / 3600.0:.2f} h simulation window ending "
+                f"{declared_end.isoformat()}"
+            ),
+        )
+        return evidence
+
+    @staticmethod
+    def _redact_result_path(text: str, hdf_path: Path) -> str:
+        """Replace a result path in an error message with its file name.
+
+        ``h5py`` open errors embed the full file name. Completion evidence
+        is returned to callers, so it keeps only the file name.
+        """
+        name = Path(hdf_path).name
+        candidates = {str(hdf_path), str(Path(hdf_path).parent)}
+        try:
+            resolved = Path(hdf_path).resolve()
+            candidates.update({str(resolved), str(resolved.parent)})
+        except OSError:
+            pass
+        for candidate in sorted(candidates, key=len, reverse=True):
+            if not candidate or candidate in (".", name):
+                continue
+            for form in {candidate, candidate.replace("\\", "/")}:
+                if form.endswith(name):
+                    text = text.replace(form, name)
+                else:
+                    text = text.replace(form, "<result folder>")
+        return re.sub(
+            r"(name = ')[^']*(')",
+            lambda match: f"{match.group(1)}{name}{match.group(2)}",
+            text,
+        )
+
+    @staticmethod
+    def _inspect_hdf_completion_evidence(hdf_path: Path) -> Dict[str, Any]:
+        """Collect read-only evidence that a modern plan run finished.
+
+        Used by ``compute_plan`` after the launcher exits and the solver is
+        confirmed stopped, whether or not ``verify`` was requested. A zero
+        launcher exit code is not enough on its own: HEC-RAS can exit
+        normally after the solver stopped early and left a truncated plan
+        HDF. The run is incomplete (``complete`` is False) when any of these
+        hold:
+
+        - the plan HDF cannot be opened, for example a truncated file;
+        - ``Plan Data/Plan Information`` is missing or is not a group;
+        - compute messages exist but have no ``Complete Process`` record;
+        - the stored output clock stops short of the simulation end by more
+          than one output interval.
+
+        A missing plan HDF gives ``complete`` None with a ``note``: without
+        ``verify=True``, ``compute_plan`` has always accepted a zero exit
+        with no HDF, and ``verify=True`` still rejects it. Missing compute
+        messages, steady results and clocks that cannot be judged are
+        recorded but do not fail the run, because they are not evidence of
+        an incomplete run. Expected compute-message read errors are recorded
+        in ``compute_messages_error``; unexpected errors propagate.
+        ``compute_plan`` also fails a pre-existing plan HDF that the run did
+        not change (``result_hdf_not_updated``). ``verify=True`` adds the
+        stricter checks of ``_verify_completion``. Error text keeps only the
+        plan HDF file name, never its folder.
+
+        Returns:
+            dict: JSON-safe evidence. ``complete`` is True, False or None;
+            ``failure_reason`` is a short code (``result_hdf_unreadable``,
+            ``plan_information_missing``, ``complete_process_missing`` or
+            ``simulation_window_incomplete``) or None; ``failure_detail``
+            explains it.
+        """
+        hdf_path = Path(hdf_path)
+        evidence: Dict[str, Any] = {
+            "result_hdf": hdf_path.name,
+            "hdf_exists": hdf_path.is_file(),
+            "hdf_size_bytes": None,
+            "hdf_readable": None,
+            "hdf_open_error": None,
+            "plan_information_present": None,
+            "compute_messages_present": None,
+            "compute_messages_error": None,
+            "complete_process_record": None,
+            "simulation_window": None,
+            "complete": False,
+            "failure_reason": None,
+            "failure_detail": None,
+            "note": None,
+        }
+
+        def incomplete(reason: str, detail: str) -> Dict[str, Any]:
+            evidence.update(
+                complete=False,
+                failure_reason=reason,
+                failure_detail=detail,
+            )
+            return evidence
+
+        if not evidence["hdf_exists"]:
+            evidence["complete"] = None
+            evidence["note"] = (
+                f"no plan HDF ({hdf_path.name}) to judge; verify=True "
+                "requires one"
+            )
+            return evidence
+        try:
+            evidence["hdf_size_bytes"] = int(hdf_path.stat().st_size)
+        except OSError:
+            pass
+
+        import h5py
+
+        try:
+            hdf_file = h5py.File(str(hdf_path), "r")
+        except Exception as exc:
+            open_error = RasCmdr._redact_result_path(str(exc), hdf_path)
+            evidence.update(hdf_readable=False, hdf_open_error=open_error)
+            return incomplete(
+                "result_hdf_unreadable",
+                f"plan HDF {hdf_path.name} cannot be opened, so HEC-RAS did "
+                f"not finish writing it: {open_error}",
+            )
+        try:
+            evidence["hdf_readable"] = True
+            plan_info = hdf_file.get("Plan Data/Plan Information")
+            evidence["plan_information_present"] = isinstance(
+                plan_info, h5py.Group
+            )
+            if not evidence["plan_information_present"]:
+                return incomplete(
+                    "plan_information_missing",
+                    f"plan HDF {hdf_path.name} has no "
+                    "'Plan Data/Plan Information' group (partial HDF)",
+                )
+            try:
+                evidence["simulation_window"] = (
+                    RasCmdr._inspect_simulation_window(hdf_file)
+                )
+            except Exception as exc:
+                evidence["simulation_window"] = {
+                    "window_complete": None,
+                    "detail": (
+                        "output clock not judged "
+                        f"({RasCmdr._redact_result_path(str(exc), hdf_path)})"
+                    ),
+                }
+        finally:
+            hdf_file.close()
+
+        from .hdf.HdfResultsPlan import HdfResultsPlan
+        from .results.ResultsParser import ResultsParser
+
+        try:
+            messages = HdfResultsPlan.get_compute_messages_hdf_only(hdf_path)
+        except (OSError, KeyError, ValueError, UnicodeError) as exc:
+            # Expected read failures are recorded. Any other exception
+            # propagates, so compute_plan fails at result_completion
+            # instead of treating the messages as absent.
+            evidence["compute_messages_error"] = RasCmdr._redact_result_path(
+                f"{type(exc).__name__}: {exc}", hdf_path
+            )
+            logger.debug(
+                "Could not read compute messages for %s: %s",
+                hdf_path.name,
+                evidence["compute_messages_error"],
+            )
+            messages = ""
+        if messages and messages.strip():
+            evidence["compute_messages_present"] = True
+            evidence["complete_process_record"] = (
+                ResultsParser._has_complete_process_record(messages)
+            )
+        else:
+            evidence["compute_messages_present"] = False
+
+        if evidence["complete_process_record"] is False:
+            last_lines = [
+                line.strip() for line in messages.splitlines() if line.strip()
+            ]
+            last_line = last_lines[-1] if last_lines else ""
+            return incomplete(
+                "complete_process_missing",
+                "compute messages have no 'Complete Process' record; the "
+                f"last message line is {last_line[:200]!r}",
+            )
+
+        window = evidence["simulation_window"] or {}
+        if window.get("window_complete") is False:
+            return incomplete(
+                "simulation_window_incomplete",
+                f"stored results {window.get('detail')}",
+            )
+
+        evidence.update(complete=True, failure_reason=None, failure_detail=None)
+        return evidence
 
     @staticmethod
     def _rasunsteady_process_running_for_tmp_hdf(
@@ -3151,6 +3680,12 @@ class RasCmdr:
             verify (bool, optional): If True, verify the selected result family
                 after execution. Defaults to False.
                 Returns False if verification fails even if subprocess returned success.
+                Without verify, a modern (HDF) run still fails when its plan
+                HDF shows the run did not finish: the file cannot be opened
+                (for example truncated), it lacks Plan Information, its
+                compute messages lack ``Complete Process``, or its output
+                clock stops short of the simulation end by more than one
+                output interval. See ``execution_details["completion_evidence"]``.
             stream_callback (Callable, optional): Callback object for real-time execution progress monitoring.
                 Must implement ExecutionCallback protocol methods (all methods optional):
                 - on_prep_start(plan_number): Called before geometry preprocessing
@@ -3213,7 +3748,10 @@ class RasCmdr:
                 finalization, including exact preparation and finalization
                 cleanup records. In those records, ``result_format`` names the
                 family targeted for deletion. Calculated success requires
-                every terminal gate.
+                every terminal gate. For modern runs, ``completion_evidence``
+                records the plan-HDF completion check; a run that fails it
+                has ``failure_stage`` ``"result_completion"``, and
+                ``ComputeResult.failure_reason`` states the cause.
 
         Raises:
             TypeError: If ``disable_omp_affinity`` is not a bool.
@@ -3274,6 +3812,10 @@ class RasCmdr:
                 messages for errors.
             - Execution failures are returned as
                 ``ComputeResult(success=False)`` with structured failure evidence.
+                A fresh ``<project>.p##.data_errors.txt`` written by the run
+                (HEC-RAS rejected the model data) fails the run regardless of
+                ``verify``; its entries are in ``execution_details["data_errors"]``
+                and ``failure_detail``.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -3310,6 +3852,7 @@ class RasCmdr:
         _active_failure_stage = None
         _deadline_monotonic = None
         _prior_result_artifact_snapshot = None
+        _prior_data_errors_identity = None
         _single_plan_guard = None
 
         def _record_async_stage(stage: str) -> None:
@@ -3339,7 +3882,52 @@ class RasCmdr:
             "artifact_preparation_cleanup": None,
             "artifact_finalization_cleanup": None,
             "artifact_finalization_failure": None,
+            "completion_evidence": None,
         }
+
+        def _require_complete_hdf_result() -> Dict[str, Any]:
+            """Fail the run unless the plan HDF shows that HEC-RAS finished."""
+            nonlocal _active_failure_stage
+            _active_failure_stage = "result_completion"
+            hdf_path = Path(RasCmdr._get_hdf_path(plan_number, compute_ras))
+            evidence = RasCmdr._inspect_hdf_completion_evidence(hdf_path)
+            evidence["hdf_updated_by_run"] = None
+            if evidence["hdf_exists"]:
+                # A plan HDF that existed before launch must be new or
+                # different afterwards; otherwise its completion evidence
+                # belongs to an earlier run.
+                evidence["hdf_updated_by_run"] = (
+                    RasCmdr._result_artifact_changed_since(
+                        hdf_path,
+                        _prior_result_artifact_snapshot,
+                    )
+                )
+                if (
+                    evidence["hdf_updated_by_run"] is False
+                    and evidence["complete"] is not False
+                ):
+                    evidence.update(
+                        complete=False,
+                        failure_reason="result_hdf_not_updated",
+                        failure_detail=(
+                            f"plan HDF {hdf_path.name} is unchanged since "
+                            "before this run, so the run wrote no new results"
+                        ),
+                    )
+            _execution_details["completion_evidence"] = evidence
+            if evidence["complete"] is False:
+                logger.error(
+                    "Plan %s did not complete: %s",
+                    plan_number,
+                    evidence["failure_detail"],
+                )
+                raise IncompletePlanResultError(
+                    f"Plan {plan_number} did not complete "
+                    f"({evidence['failure_reason']}): "
+                    f"{evidence['failure_detail']}"
+                )
+            return evidence
+
         if disable_omp_affinity:
             _execution_details["openmp_environment_overrides"] = {"KMP_AFFINITY": "disabled"}
         _compute_env = None
@@ -3662,7 +4250,9 @@ class RasCmdr:
             try:
                 if dialog_watchdog:
                     from .RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Watch only the launcher this call starts and its RAS
+                    # descendants, never HEC-RAS runs other sessions started.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
 
                 # Both callback and non-callback runs use one exact launch
@@ -3790,6 +4380,11 @@ class RasCmdr:
                     )
                     _prior_result_artifact_snapshot = (
                         RasCmdr._snapshot_result_artifact(selected_result_path)
+                    )
+                    # A report left by an earlier run must never be read as
+                    # this run's failure, even when it is seconds old.
+                    _prior_data_errors_identity = RasCmdr._snapshot_data_errors(
+                        compute_ras, plan_number
                     )
                     # The public max_runtime budget measures the engine launch
                     # and completion path. Executable hashing, exact-plan
@@ -3977,6 +4572,34 @@ class RasCmdr:
                     plan_number=plan_number,
                     max_runtime_seconds=max_runtime_seconds,
                 )
+                if _execution_result_format == "hdf":
+                    # A zero launcher exit code does not prove completion:
+                    # HEC-RAS can exit normally after the solver stopped and
+                    # left a truncated or partial plan HDF.
+                    try:
+                        _require_complete_hdf_result()
+                    except IncompletePlanResultError:
+                        if stream_callback and hasattr(
+                            stream_callback, "on_exec_complete"
+                        ):
+                            # The flag reports the launcher exit, which was 0.
+                            _active_failure_stage = "on_exec_complete_callback"
+                            stream_callback.on_exec_complete(
+                                str(plan_number), True, run_time
+                            )
+                        if verify:
+                            _completion_verified = False
+                            if stream_callback and hasattr(
+                                stream_callback, "on_verify_result"
+                            ):
+                                _active_failure_stage = (
+                                    "on_verify_result_callback"
+                                )
+                                stream_callback.on_verify_result(
+                                    str(plan_number), False
+                                )
+                        _active_failure_stage = "result_completion"
+                        raise
                 if async_verified is True:
                     if verify:
                         _completion_verified = True
@@ -4104,6 +4727,16 @@ class RasCmdr:
                     plan_number=plan_number,
                     max_runtime_seconds=max_runtime_seconds,
                 )
+                _incomplete_after_nonzero_exit = None
+                if _execution_result_format == "hdf":
+                    # Record completion evidence for every nonzero exit, so
+                    # an incomplete HDF is reported as the cause even when
+                    # the asynchronous solver gave no evidence.
+                    try:
+                        _require_complete_hdf_result()
+                    except IncompletePlanResultError as incomplete_error:
+                        async_verified = False
+                        _incomplete_after_nonzero_exit = incomplete_error
                 if async_verified is True:
                     if verify:
                         _completion_verified = True
@@ -4185,6 +4818,17 @@ class RasCmdr:
                         stream_callback.on_exec_complete(str(plan_number), False, run_time)
 
                     _active_failure_stage = "launcher_exit"
+                    completion_evidence = (
+                        _execution_details.get("completion_evidence") or {}
+                    )
+                    if _incomplete_after_nonzero_exit is not None and (
+                        completion_evidence.get("failure_reason")
+                        != "result_hdf_not_updated"
+                    ):
+                        # The plan HDF itself shows the run did not finish;
+                        # report that, with the launcher error as context.
+                        _active_failure_stage = "result_completion"
+                        raise _incomplete_after_nonzero_exit from e
                     raise e
         except BaseException as e:
             runtime_timed_out = isinstance(e, _RuntimeDeadlineExceeded)
@@ -4365,6 +5009,33 @@ class RasCmdr:
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False
+
+            # HEC-RAS stops on rejected model data and explains why only in a
+            # fresh .p##.data_errors.txt. Without verify=True such a run would
+            # otherwise be reported as an unverified success.
+            if _did_execute and 'compute_ras' in locals():
+                if RasCmdr._record_data_errors(
+                    compute_ras,
+                    plan_number,
+                    start_time,
+                    _execution_details,
+                    prior_identity=_prior_data_errors_identity,
+                ) and _success:
+                    _success = False
+                    _execution_details["failure_stage"] = "hec_ras_data_errors"
+                    _execution_details["failure_type"] = "HecRasDataError"
+                # An unstable run that HEC-RAS stopped early still writes a
+                # plan HDF and exits 0; its own termination record decides.
+                if RasCmdr._record_terminal_failures(
+                    compute_ras,
+                    plan_number,
+                    start_time,
+                    _execution_details,
+                    prior_result_snapshot=_prior_result_artifact_snapshot,
+                ) and _success:
+                    _success = False
+                    _execution_details["failure_stage"] = "hec_ras_simulation_terminated"
+                    _execution_details["failure_type"] = "HecRasSimulationTerminated"
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes

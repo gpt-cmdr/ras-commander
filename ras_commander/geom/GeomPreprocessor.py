@@ -29,6 +29,8 @@ Example Usage:
     >>> GeomPreprocessor.clear_geompre_files(plan_path)
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -39,6 +41,12 @@ import warnings
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
+from .._data_errors import (
+    data_errors_identity,
+    log_data_errors,
+    read_data_errors,
+    summarize_data_errors,
+)
 from .._ras_text import _write_ras_text
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
@@ -48,6 +56,13 @@ from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
 from ..RasPrj import ras
 from ..RasUtils import RasUtils
+from .._single_plan_project import (
+    SinglePlanProjectError,
+    SinglePlanProjectTransaction,
+    _write_file_atomically,
+    active_project_launches,
+    single_plan_project_required,
+)
 from ..results.ResultsParser import ResultsParser
 
 logger = get_logger(__name__)
@@ -144,12 +159,18 @@ class GeomPreprocessor:
             geometry_only: If True, temporarily disables unsteady flow,
                 post-processing, RAS Mapper, sediment, and water-quality run
                 flags where those plan settings exist. This keeps validation
-                focused on geometry preprocessing.
+                focused on geometry preprocessing. On HEC-RAS 7.0.2, whose
+                command line computes every plan listed in the project, the
+                project is temporarily reduced to the selected plan for the
+                launch (as ``RasCmdr.compute_plan`` does) so no other plan is
+                preprocessed or run; the original project bytes are restored
+                after the owned processes exit.
             restore_plan_settings: Restore original ``Run HTab`` and
                 related run flag values after the run.
             flow_start_signals: Optional diagnostic message strings. Detection
                 does not shorten the normal-exit wait.
-            dialog_watchdog: Monitor and dismiss recognized native dialogs.
+            dialog_watchdog: Monitor and dismiss recognized native dialogs
+                of the Ras.exe this call starts and its children only.
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -163,7 +184,10 @@ class GeomPreprocessor:
                 Structure-free geometry always receives the complete product checks.
 
         Returns:
-            GeometryPreprocessResult: Bool-compatible validation result.
+            GeometryPreprocessResult: Bool-compatible validation result. When
+            the run writes ``<project>.p##.data_errors.txt`` (HEC-RAS rejected
+            the model data), its entries lead ``error`` as
+            ``HEC_RAS_DATA_ERRORS: ...`` and are kept in ``data_errors``.
         """
         start_time = time.time()
         ras_obj = ras_object or ras
@@ -176,6 +200,7 @@ class GeomPreprocessor:
         process = None
         completion_contract = {}
         owned_registry = {"children": {}, "parent_identity": None}
+        single_plan_guard = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
         if max_wait <= 0:
@@ -262,9 +287,17 @@ class GeomPreprocessor:
                 timeout_seconds=max(0.0, handoff_deadline - time.monotonic()),
             )
 
-            original_plan_text = (
-                plan_path.read_bytes() if restore_plan_settings else None
-            )
+            # A previous call that had to defer its plan restoration left the
+            # original plan bytes in a durable backup; the plan on disk still
+            # holds that call's temporary run flags.
+            original_plan_text = None
+            plan_backup_path = None
+            if restore_plan_settings:
+                original_plan_text = GeomPreprocessor._adopt_deferred_plan_backup(plan_path)
+                if original_plan_text is not None:
+                    plan_backup_path = GeomPreprocessor._plan_backup_paths(plan_path)[0]
+                else:
+                    original_plan_text = plan_path.read_bytes()
 
             geometry_hdf_path = (
                 project_folder / f"{project_name}.g{geometry_number}.hdf"
@@ -291,6 +324,7 @@ class GeomPreprocessor:
                 "native_worker_threads": native_worker_threads if geometry_only else None,
                 "lifecycle_verified": False,
                 "plan_restored": False,
+                "plan_backup_path": None,
             }
             invalidated_products = []
             geometry_backup_path = None
@@ -319,6 +353,7 @@ class GeomPreprocessor:
                     ),
                 )
             process = None
+            prior_data_errors = None
             _watchdog = None
             stdio = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the outer finally
             child_monitor = {
@@ -327,6 +362,13 @@ class GeomPreprocessor:
                 "tmp_hdf_path": None,
                 "errors": [],
             }
+
+            if restore_plan_settings and plan_backup_path is None:
+                # Keep the original plan durably before any run flag changes,
+                # so a restoration deferred past this call can still use it.
+                plan_backup_path = GeomPreprocessor._write_plan_backup(
+                    plan_path, original_plan_text
+                )
 
             try:
                 BcoMonitor.enable_detailed_logging(plan_path)
@@ -356,8 +398,32 @@ class GeomPreprocessor:
                 _watchdog = None
                 if dialog_watchdog:
                     from ..RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Only this run's Ras.exe and its children: never dialogs of
+                    # HEC-RAS runs this call did not start.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
+
+                # HEC-RAS 7.0.2 computes every plan listed in the project and
+                # ignores the plan argument and Current Plan. Expose only the
+                # selected plan for this owned launch.
+                if single_plan_project_required(
+                    ras_exe_path=ras_exe_path,
+                    ras_version=getattr(ras_obj, "ras_version", None),
+                ):
+                    single_plan_guard = SinglePlanProjectTransaction(
+                        prj_file,
+                        plan_num,
+                        launch_owner="GeomPreprocessor.run_geometry_preprocessor",
+                    )
+                    try:
+                        single_plan_guard.apply()
+                    except SinglePlanProjectError as guard_error:
+                        raise RuntimeError(
+                            "GEOMETRY_SINGLE_PLAN_GUARD: could not expose plan "
+                            f"{plan_num} as the only HEC-RAS 7.0.2 project plan: "
+                            f"{guard_error}"
+                        ) from guard_error
+                    completion_contract["single_plan_project"] = single_plan_guard.to_dict()
 
                 if GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj) != geometry_number:
                     raise RuntimeError(
@@ -368,6 +434,10 @@ class GeomPreprocessor:
                         invalidated_products = invalidate_products(geometry_hdf_path)
                         completion_contract["invalidated_products"] = invalidated_products
                     GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
+                # A report an earlier run left must never explain this one.
+                prior_data_errors = data_errors_identity(
+                    project_folder, project_name, plan_num
+                )
                 process = subprocess.Popen(
                     command_text,
                     cwd=str(project_folder),
@@ -443,11 +513,86 @@ class GeomPreprocessor:
                     if _watchdog:
                         _watchdog.stop()
                 finally:
-                    if restore_plan_settings and original_plan_text is not None:
-                        GeomPreprocessor._restore_plan_file(plan_path, original_plan_text)
-                        completion_contract["plan_restored"] = plan_path.read_bytes() == original_plan_text
-                        if not completion_contract["plan_restored"]:
-                            raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
+                    # Run both restorations even when the first one fails, so
+                    # a failed project restore never leaves the plan's run
+                    # flags disabled; report every failure together.
+                    restore_errors = []
+                    engines_active = False
+                    try:
+                        if single_plan_guard is not None and single_plan_guard.applied:
+                            # Restore the full plan list only once no engine is
+                            # using the project; otherwise keep the recoverable
+                            # backup and claim and fail with the recovery path.
+                            conflicts, inventory_complete = active_project_launches(prj_file)
+                            engines_active = bool(conflicts) or not inventory_complete
+                            restore_outcome = single_plan_guard.restore(
+                                owned_quiescent=not engines_active
+                            )
+                            completion_contract["single_plan_project"] = single_plan_guard.to_dict()
+                            if not restore_outcome.ok:
+                                restore_errors.append(
+                                    "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: "
+                                    f"{restore_outcome.detail}"
+                                )
+                    except Exception as restore_exc:
+                        restore_errors.append(
+                            f"GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: {restore_exc}"
+                        )
+                    finally:
+                        if restore_plan_settings and original_plan_text is not None:
+                            completion_contract["plan_restored"] = False
+                            if engines_active:
+                                # Never write project files while an engine
+                                # may still read them. The original plan stays
+                                # in its durable backup for the next call.
+                                kept = GeomPreprocessor._keep_plan_backup(
+                                    plan_path, plan_backup_path, original_plan_text
+                                )
+                                completion_contract["plan_backup_path"] = kept
+                                restore_errors.append(
+                                    "GEOMETRY_PLAN_RESTORE_DEFERRED: HEC-RAS engines "
+                                    "still use the project; plan settings were not "
+                                    f"restored in {plan_path.name}"
+                                    + (
+                                        f"; the original plan is kept in {kept} and "
+                                        "is restored by the next geometry "
+                                        "preprocessor run of this plan"
+                                        if kept else ""
+                                    )
+                                )
+                            else:
+                                try:
+                                    GeomPreprocessor._restore_plan_file(
+                                        plan_path, original_plan_text
+                                    )
+                                    completion_contract["plan_restored"] = (
+                                        plan_path.read_bytes() == original_plan_text
+                                    )
+                                    if not completion_contract["plan_restored"]:
+                                        restore_errors.append(
+                                            "GEOMETRY_PLAN_RESTORE_FAILED: original "
+                                            "plan bytes differ"
+                                        )
+                                except Exception as plan_exc:
+                                    detail = str(plan_exc)
+                                    restore_errors.append(
+                                        detail
+                                        if detail.startswith("GEOMETRY_PLAN_RESTORE_FAILED")
+                                        else f"GEOMETRY_PLAN_RESTORE_FAILED: {detail}"
+                                    )
+                                if completion_contract["plan_restored"]:
+                                    GeomPreprocessor._discard_plan_backup(plan_path)
+                                else:
+                                    kept = GeomPreprocessor._keep_plan_backup(
+                                        plan_path, plan_backup_path, original_plan_text
+                                    )
+                                    completion_contract["plan_backup_path"] = kept
+                                    if kept:
+                                        restore_errors.append(
+                                            f"the original plan is kept in {kept}"
+                                        )
+                        if restore_errors:
+                            raise RuntimeError("; ".join(restore_errors))
 
             if process is None:
                 raise RuntimeError("HEC-RAS process was not started")
@@ -512,8 +657,20 @@ class GeomPreprocessor:
             )
             parsed = ResultsParser.parse_compute_messages(native_messages)
             blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
+            # HEC-RAS records why it rejected the model data only in
+            # <project>.p##.data_errors.txt; compute messages stay silent.
+            data_errors_file, data_errors = read_data_errors(
+                project_folder,
+                project_name,
+                plan_num,
+                modified_after=start_time,
+                prior_identity=prior_data_errors,
+            )
 
             errors = []
+            if data_errors:
+                log_data_errors(data_errors_file, data_errors)
+                errors.append("HEC_RAS_DATA_ERRORS: " + summarize_data_errors(data_errors))
             if timed_out:
                 errors.append(f"Timed out after {max_wait} seconds")
             if child_monitor["timed_out"]:
@@ -537,6 +694,8 @@ class GeomPreprocessor:
                 "lifecycle_verified": process.returncode == 0,
                 "plan_restored": completion_contract.get("plan_restored", False),
             }
+            if "single_plan_project" in completion_contract:
+                lifecycle_evidence["single_plan_project"] = completion_contract["single_plan_project"]
             if not timed_out and not child_monitor["timed_out"]:
                 missing_inventory, missing_products, completion_contract = validate(
                     geometry_text_path, geometry_hdf_path, expected_contract, start_time
@@ -582,11 +741,14 @@ class GeomPreprocessor:
                 signal_detected=signal_detected,
                 compute_message_paths=existing_message_paths,
                 artifact_paths=artifact_paths,
-                error_count=parsed["error_count"] + len(blocking_lines),
+                error_count=parsed["error_count"] + len(blocking_lines) + len(data_errors),
                 warning_count=parsed["warning_count"],
-                first_error_line=parsed["first_error_line"]
+                first_error_line=(data_errors[0] if data_errors else None)
+                or parsed["first_error_line"]
                 or (blocking_lines[0] if blocking_lines else None),
                 error="; ".join(errors) if errors else None,
+                data_errors=data_errors,
+                data_errors_path=data_errors_file,
             )
 
         except Exception as exc:
@@ -849,6 +1011,122 @@ class GeomPreprocessor:
                     break
             restored.append(replacement if replacement is not None else line)
         _write_ras_text(plan_path, "".join(restored), encoding="utf-8")
+
+    @staticmethod
+    def _plan_backup_paths(plan_path: Path) -> tuple[Path, Path]:
+        """Return the durable original-plan backup and its manifest."""
+        backup = plan_path.with_name(plan_path.name + ".geompre-backup")
+        return backup, backup.with_name(backup.name + ".json")
+
+    @staticmethod
+    def _write_plan_backup(plan_path: Path, original: bytes) -> Path:
+        """Durably keep the original plan before its run flags change.
+
+        Any manifest left beside an older backup is removed: the manifest is
+        written only when this call cannot restore the plan itself.
+        """
+        backup, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        try:
+            manifest.unlink()
+        except FileNotFoundError:
+            pass
+        _write_file_atomically(backup, original, None)
+        return backup
+
+    @staticmethod
+    def _keep_plan_backup(
+        plan_path: Path, backup: Optional[Path], original: bytes
+    ) -> Optional[str]:
+        """Record which plan state a kept backup restores; return its path.
+
+        The manifest names the plan bytes this call left on disk. A later
+        call reuses the backup only while the plan still has exactly those
+        bytes, so a plan edited in the meantime is never overwritten.
+        """
+        if backup is None:
+            return None
+        _, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        try:
+            if not backup.is_file() or backup.read_bytes() != original:
+                _write_file_atomically(backup, original, None)
+            record = {
+                "schema": "ras-geometry-plan-backup/v1",
+                "plan": plan_path.name,
+                "original_sha256": hashlib.sha256(original).hexdigest(),
+                "modified_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+                "created": time.time(),
+            }
+            _write_file_atomically(
+                manifest, json.dumps(record, indent=2).encode("utf-8"), None
+            )
+        except OSError as exc:
+            logger.error(
+                "Could not record the original-plan backup %s: %s", backup, exc
+            )
+        return str(backup)
+
+    @staticmethod
+    def _discard_plan_backup(plan_path: Path) -> None:
+        """Remove the backup once the plan is proved restored."""
+        for path in GeomPreprocessor._plan_backup_paths(plan_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not remove plan backup %s: %s", path, exc)
+
+    @staticmethod
+    def _adopt_deferred_plan_backup(plan_path: Path) -> Optional[bytes]:
+        """Return the original plan bytes a deferred restoration kept.
+
+        The backup is reused only when its manifest proves the plan on disk
+        is exactly the state the deferring call left. A backup that matches
+        the plan is simply removed; any other leftover backup is renamed
+        aside (never deleted) and the plan on disk is treated as original.
+        """
+        backup, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        if not backup.exists() and not manifest.exists():
+            return None
+        current = plan_path.read_bytes()
+        original = None
+        try:
+            original = backup.read_bytes()
+            record = json.loads(manifest.read_text(encoding="utf-8"))
+            if (
+                record.get("plan") == plan_path.name
+                and record.get("original_sha256") == hashlib.sha256(original).hexdigest()
+                and record.get("modified_sha256") == hashlib.sha256(current).hexdigest()
+            ):
+                logger.warning(
+                    "Plan %s still holds the temporary run flags of an earlier "
+                    "geometry preprocessor run whose restoration was deferred; "
+                    "its original settings are restored from %s after this run",
+                    plan_path.name,
+                    backup,
+                )
+                return original
+        except (OSError, ValueError, AttributeError):
+            pass
+        if original is not None and original == current:
+            GeomPreprocessor._discard_plan_backup(plan_path)
+            return None
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        for path in (backup, manifest):
+            if path.exists():
+                aside = path.with_name(f"{path.name}.stale-{stamp}")
+                if path is manifest:
+                    aside = backup.with_name(f"{backup.name}.stale-{stamp}.json")
+                os.replace(path, aside)
+        logger.warning(
+            "Plan %s changed since an earlier deferred restoration kept %s; the "
+            "current plan is used and the old backup was renamed with a "
+            ".stale-%s suffix",
+            plan_path.name,
+            backup,
+            stamp,
+        )
+        return None
 
     @staticmethod
     def _restore_plan_file(plan_path: Path, original_text: bytes) -> None:

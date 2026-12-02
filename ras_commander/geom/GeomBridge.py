@@ -43,7 +43,7 @@ Technical Notes:
 """
 
 from pathlib import Path
-from typing import Union, Optional, List, Dict, Any
+from typing import Union, Optional, List, Dict, Any, Tuple
 import pandas as pd
 import numpy as np
 
@@ -68,11 +68,18 @@ class GeomBridge:
     DEFAULT_SEARCH_RANGE = 100
     MAX_PARSE_LINES = 200
 
+    # BR Coef= field 11 (index 10): the low-flow method selector. Verified by
+    # native HEC-RAS 7.0.2 runs (6 stores momentum; 1, 3, 4 and 5 reach the
+    # energy routine) and by HEC GUI-saved examples (2 = Yarnell in SIAM
+    # hick85, 3 = WSPRO in Example 13 BOGCHIT, 1 = energy only). Code 0 is
+    # "highest energy answer" among the computed methods. Codes outside this
+    # table are decoded as low_flow_method=None and preserved on write.
     LOW_FLOW_METHOD_CODES = {
-        'energy': 0,
-        'momentum': 1,
+        'highest_energy': 0,
+        'energy': 1,
         'yarnell': 2,
         'wspro': 3,
+        'momentum': 6,
     }
     LOW_FLOW_METHOD_NAMES = {value: key for key, value in LOW_FLOW_METHOD_CODES.items()}
     HIGH_FLOW_METHODS = {'energy', 'pressure_weir'}
@@ -514,14 +521,28 @@ class GeomBridge:
         Bridge deck, pier, and abutment sub-blocks store each station/elevation
         vector independently. Counts therefore describe one vector, not paired
         station/elevation rows.
+
+        Values are read field by field. A blank field is a value HEC-RAS left
+        empty (for example the low chord of a culvert-only deck, written as a
+        line of spaces) and is returned as NaN rather than skipped, so the
+        vector keeps its length and the following vectors stay aligned.
         """
         values = []
         idx = start_idx
+        width = GeomBridge.FIXED_WIDTH_COLUMN
 
         while len(values) < count and idx < len(lines):
-            if '=' in lines[idx]:
+            line = lines[idx]
+            if '=' in line:
                 break
-            values.extend(GeomParser.parse_fixed_width(lines[idx], GeomBridge.FIXED_WIDTH_COLUMN))
+            raw = line.rstrip('\r\n')
+            fields = [raw[i:i + width] for i in range(0, len(raw), width)]
+            expected = min(count - len(values), GeomBridge.VALUES_PER_LINE)
+            # HEC-RAS pads with spaces; a short or empty line has blank fields.
+            fields.extend([''] * max(0, expected - len(fields)))
+            for field in fields:
+                text = field.strip()
+                values.append(float(text) if text else float('nan'))
             idx += 1
 
         if len(values) < count:
@@ -531,7 +552,27 @@ class GeomBridge:
 
     @staticmethod
     def _format_fixed_width_values(values: List[Any], precision: int = 2) -> List[str]:
-        """Format a single numeric vector as HEC-RAS fixed-width data lines."""
+        """Format a single numeric vector as HEC-RAS fixed-width data lines.
+
+        Missing values (None or NaN) are written as blank fields, as HEC-RAS
+        writes an unset low chord.
+        """
+        if any(GeomBridge._is_missing(value) for value in values):
+            width = GeomBridge.FIXED_WIDTH_COLUMN
+            per_line = GeomBridge.VALUES_PER_LINE
+            output = []
+            for start in range(0, len(values), per_line):
+                fields = []
+                for value in values[start:start + per_line]:
+                    if GeomBridge._is_missing(value):
+                        fields.append(' ' * width)
+                    else:
+                        fields.append(GeomParser.format_fixed_width(
+                            [float(value)], column_width=width,
+                            values_per_line=1, precision=precision,
+                        )[0].rstrip('\n'))
+                output.append(''.join(fields) + '\n')
+            return output
         numeric_values = [float(value) for value in values]
         return GeomParser.format_fixed_width(
             numeric_values,
@@ -1801,8 +1842,12 @@ class GeomBridge:
 
         Returns:
             dict with keys:
-            - low_flow_method: one of ``energy``, ``momentum``, ``yarnell``,
-                ``wspro`` or None if no method code is present
+            - low_flow_method: one of ``highest_energy`` (code 0),
+                ``energy`` (1), ``yarnell`` (2), ``wspro`` (3) or
+                ``momentum`` (6); None when the code is absent or not one of
+                these (the raw value is kept in ``low_flow_method_code``)
+            - low_flow_method_code: the integer stored in ``BR Coef=``
+                field 11
             - high_flow_method: ``energy`` or ``pressure_weir`` when available
             - enabled_low_flow_methods: per-method compute flags from BR Coef
             - coefficients: Momentum, Yarnell, pressure-flow, deck/weir, and
@@ -1821,7 +1866,7 @@ class GeomBridge:
             ...     "model.g01", "Beaver Creek", "Kentwood", "5.4"
             ... )
             >>> methods["low_flow_method"]
-            'momentum'
+            'energy'
         """
         geom_file = Path(geom_file)
 
@@ -1950,8 +1995,11 @@ class GeomBridge:
         """
         Set bridge low-flow/high-flow hydraulic method selections.
 
-        Accepted ``low_flow_method`` values are ``energy``, ``momentum``,
-        ``yarnell``, and ``wspro``. Accepted ``high_flow_method`` values are
+        Accepted ``low_flow_method`` values are ``highest_energy``,
+        ``energy``, ``yarnell``, ``wspro``, and ``momentum``, written to
+        ``BR Coef=`` field 11 as 0, 1, 2, 3, and 6 respectively. HEC-RAS
+        7.0.2 computes momentum only for code 6; ``highest_energy`` (0) keeps
+        the highest energy answer among the computed methods. Accepted ``high_flow_method`` values are
         ``energy`` and ``pressure_weir``. Momentum and Yarnell selections
         require an existing or supplied coefficient. Existing comma-field
         spacing is preserved for updated ``BR Coef=`` and deck/weir fields,
@@ -2124,7 +2172,8 @@ class GeomBridge:
                     raise ValueError(
                         f"selected low_flow_method '{normalized_low}' cannot be disabled"
                     )
-                enabled[normalized_low] = True
+                if normalized_low in explicit_enabled:
+                    enabled[normalized_low] = True
 
             method_to_validate = normalized_low or current['low_flow_method']
             require_selected_enabled = (
@@ -2268,7 +2317,13 @@ class GeomBridge:
 
         Returns:
             pd.DataFrame with columns:
-            - Parameter: Parameter name (HWMax, TWMax, MaxFlow, etc.)
+            - Parameter: Parameter name. HWMax, TWMax, MaxFlow; the curve-point
+                counts FreeFlowCurves (``BC HTab FreeFlow Pts``),
+                SubmergedCurves (``BC HTab Sub Flow Curves``) and
+                PointsPerSubmergedCurve (``BC HTab Sub Flow Pts``); the
+                user-entered curve records UseCurves, UserFreeFlowPoints and
+                UserSubmergedCurves; and LegacyPointsPerSubmergedCurve for the
+                non-native record earlier releases wrote.
             - Value: Parameter value
 
         Raises:
@@ -2299,59 +2354,28 @@ class GeomBridge:
             structure_idx = structure['marker_idx']
             structure_end_idx = GeomBridge._find_structure_end(lines, structure_idx)
 
-            htab_data = []
-
-            for j in range(structure_idx, structure_end_idx):
-                line = lines[j]
-
-                if line.startswith("BC HTab HWMax="):
-                    val = GeomParser.extract_keyword_value(line, "BC HTab HWMax")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'HWMax', 'Value': float(val)})
-                        except: pass
-
-                elif line.startswith("BC HTab TWMax="):
-                    val = GeomParser.extract_keyword_value(line, "BC HTab TWMax")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'TWMax', 'Value': float(val)})
-                        except: pass
-
-                elif line.startswith("BC HTab MaxFlow="):
-                    val = GeomParser.extract_keyword_value(line, "BC HTab MaxFlow")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'MaxFlow', 'Value': float(val)})
-                        except: pass
-
-                elif line.startswith("BC Use User HTab Curves="):
-                    val = GeomParser.extract_keyword_value(line, "BC Use User HTab Curves")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'UseCurves', 'Value': int(val)})
-                        except: pass
-
-                elif line.startswith("BC User HTab FreeFlow(D)="):
-                    val = GeomParser.extract_keyword_value(line, "BC User HTab FreeFlow(D)")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'FreeFlowCurves', 'Value': int(val.strip())})
-                        except: pass
-
-                elif line.startswith("BC User HTab Sub Curve(D)="):
-                    val = GeomParser.extract_keyword_value(line, "BC User HTab Sub Curve(D)")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'SubmergedCurves', 'Value': int(val.strip())})
-                        except: pass
-
-                elif line.startswith("BC User HTab Pts/SubCrv(D)="):
-                    val = GeomParser.extract_keyword_value(line, "BC User HTab Pts/SubCrv(D)")
-                    if val:
-                        try:
-                            htab_data.append({'Parameter': 'PointsPerSubmergedCurve', 'Value': int(val.strip())})
-                        except: pass
+            # Parameter names: the native curve-count records (BC HTab FreeFlow
+            # Pts, Sub Flow Curves, Sub Flow Pts) report as FreeFlowCurves,
+            # SubmergedCurves and PointsPerSubmergedCurve. The user-entered
+            # curve records report as UserFreeFlowPoints/UserSubmergedCurves.
+            parameter_names = {
+                'hw_max': 'HWMax',
+                'tw_max': 'TWMax',
+                'max_flow': 'MaxFlow',
+                'use_user_curves': 'UseCurves',
+                'free_flow_points': 'FreeFlowCurves',
+                'submerged_curves': 'SubmergedCurves',
+                'points_per_curve': 'PointsPerSubmergedCurve',
+                'user_free_flow_points': 'UserFreeFlowPoints',
+                'user_submerged_curves': 'UserSubmergedCurves',
+                'legacy_points_per_curve': 'LegacyPointsPerSubmergedCurve',
+            }
+            records = GeomBridge._read_htab_records(lines, structure_idx, structure_end_idx)
+            htab_data = [
+                {'Parameter': parameter_names[key], 'Value': value}
+                for key, (_, value) in sorted(records.items(), key=lambda item: item[1][0])
+                if value is not None
+            ]
 
             df = pd.DataFrame(htab_data)
             logger.debug(f"Extracted HTab parameters for {river}/{reach}/RS {rs}")
@@ -2391,10 +2415,18 @@ class GeomBridge:
             - hw_max: Maximum headwater elevation (float or None)
             - tw_max: Maximum tailwater elevation (float or None)
             - max_flow: Maximum flow through structure (float or None)
-            - use_user_curves: Flag for user curves (-1 = enabled, 0 = defaults, None if missing)
-            - free_flow_points: Number of points on free flow curve (int or None)
-            - submerged_curves: Number of submerged rating curves (int or None)
-            - points_per_curve: Points per submerged curve (int or None)
+            - use_user_curves: ``BC Use User HTab Curves`` flag for user-entered
+                rating curves (-1 = on, 0 = off, None if missing)
+            - free_flow_points: Number of points on free flow curve
+                (``BC HTab FreeFlow Pts``; int or None)
+            - submerged_curves: Number of submerged rating curves
+                (``BC HTab Sub Flow Curves``; int or None)
+            - points_per_curve: Points per submerged curve
+                (``BC HTab Sub Flow Pts``; int or None)
+            - user_free_flow_points: Points in the user-entered free flow curve
+                (``BC User HTab FreeFlow(D)``; int or None)
+            - user_submerged_curves: Number of user-entered submerged curves
+                (``BC User HTab Sub Curve(D)``; int or None)
             - invert: Minimum low chord elevation from deck (float or None, only if include_invert=True)
             - has_htab_lines: True if any BC HTab lines were found
 
@@ -2425,6 +2457,8 @@ class GeomBridge:
             'free_flow_points': None,
             'submerged_curves': None,
             'points_per_curve': None,
+            'user_free_flow_points': None,
+            'user_submerged_curves': None,
             'invert': None,
             'has_htab_lines': False
         }
@@ -2440,7 +2474,9 @@ class GeomBridge:
             'UseCurves': 'use_user_curves',
             'FreeFlowCurves': 'free_flow_points',
             'SubmergedCurves': 'submerged_curves',
-            'PointsPerSubmergedCurve': 'points_per_curve'
+            'PointsPerSubmergedCurve': 'points_per_curve',
+            'UserFreeFlowPoints': 'user_free_flow_points',
+            'UserSubmergedCurves': 'user_submerged_curves',
         }
 
         # Convert DataFrame to dict
@@ -2510,93 +2546,236 @@ class GeomBridge:
         # If not found, return end of file
         return len(lines)
 
+    # Structure hydraulic-table records in the order HEC-RAS 7.0.2 lists them
+    # (Ras.exe keyword table; native geometries write them in this order).
+    # ``free_flow_points``, ``submerged_curves`` and ``points_per_curve`` are
+    # the curve-point counts of the HTab dialog. ``BC Use User HTab Curves``
+    # and the ``BC User HTab ...(D)`` records belong to a separate feature,
+    # user-entered rating curves, and are not curve counts.
+    HTAB_RECORDS = (
+        ('free_flow_points', 'BC HTab FreeFlow Pts='),
+        ('submerged_curves', 'BC HTab Sub Flow Curves='),
+        ('points_per_curve', 'BC HTab Sub Flow Pts='),
+        ('hw_max', 'BC HTab HWMax='),
+        ('tw_max', 'BC HTab TWMax='),
+        ('max_flow', 'BC HTab MaxFlow='),
+        ('use_user_curves', 'BC Use User HTab Curves='),
+        ('user_free_flow_points', 'BC User HTab FreeFlow(D)='),
+        ('user_submerged_curves', 'BC User HTab Sub Curve(D)='),
+    )
+    # Not a HEC-RAS key. Earlier ras-commander releases wrote the curve counts
+    # into the user-entered-curve records with this third record and
+    # ``BC Use User HTab Curves= -1``; HEC-RAS 7.0.2 rejects such plans.
+    LEGACY_HTAB_RECORD = 'BC User HTab Pts/SubCrv(D)='
+    _HTAB_COUNT_KEYS = ('free_flow_points', 'submerged_curves', 'points_per_curve',
+                        'user_free_flow_points', 'user_submerged_curves')
+
     @staticmethod
-    def _find_htab_lines_range(lines: List[str], struct_start_idx: int, struct_end_idx: int) -> tuple:
-        """
-        Find range of existing HTAB lines within a structure block.
+    def _format_htab_value(key: str, value: Any) -> str:
+        """Format one HTab record value the way HEC-RAS writes it."""
+        if key in GeomBridge._HTAB_COUNT_KEYS:
+            return f" {int(value)} "
+        if key == 'use_user_curves':
+            return str(int(value))
+        value = float(value)
+        if value == int(value):
+            return str(int(value))
+        return f"{value:.6f}".rstrip("0").rstrip(".")
 
-        Parameters:
-            lines: List of file lines
-            struct_start_idx: Index where structure starts
-            struct_end_idx: Index where structure ends (exclusive)
-
-        Returns:
-            tuple: (first_htab_idx, last_htab_idx) or (None, None) if no HTAB lines exist
-        """
-        first_htab_idx = None
-        last_htab_idx = None
-
-        htab_prefixes = [
-            "BC HTab HWMax=",
-            "BC HTab TWMax=",
-            "BC HTab MaxFlow=",
-            "BC Use User HTab Curves=",
-            "BC User HTab FreeFlow(D)=",
-            "BC User HTab Sub Curve(D)=",
-            "BC User HTab Pts/SubCrv(D)="
-        ]
-
-        for i in range(struct_start_idx, struct_end_idx):
+    @staticmethod
+    def _read_htab_records(lines: List[str], start_idx: int, end_idx: int) -> Dict[str, Any]:
+        """Return ``{key: (line_index, value)}`` for the HTab records in a block."""
+        found: Dict[str, Any] = {}
+        integer_keys = GeomBridge._HTAB_COUNT_KEYS + ('use_user_curves', 'legacy_points_per_curve')
+        prefixes = GeomBridge.HTAB_RECORDS + (
+            ('legacy_points_per_curve', GeomBridge.LEGACY_HTAB_RECORD),
+        )
+        for i in range(start_idx, end_idx):
             line = lines[i]
-            for prefix in htab_prefixes:
-                if line.startswith(prefix):
-                    if first_htab_idx is None:
-                        first_htab_idx = i
-                    last_htab_idx = i
+            for key, prefix in prefixes:
+                if line.startswith(prefix) and key not in found:
+                    text = line[len(prefix):].strip()
+                    try:
+                        value = float(text) if text else None
+                    except ValueError:
+                        value = None
+                    if value is not None and key in integer_keys:
+                        value = int(value)
+                    found[key] = (i, value)
                     break
-
-        return (first_htab_idx, last_htab_idx)
+        return found
 
     @staticmethod
-    def _format_htab_lines(hw_max: float = None,
-                           tw_max: float = None,
-                           max_flow: float = None,
-                           use_user_curves: int = -1,
-                           free_flow_points: int = None,
-                           submerged_curves: int = None,
-                           points_per_curve: int = None) -> List[str]:
-        """
-        Format HTAB parameter lines for writing to geometry file.
+    def _user_curve_has_rows(lines: List[str], record_idx: int, end_idx: int) -> bool:
+        """True when a user-curve count record is followed by its data rows.
 
-        Parameters:
-            hw_max: Maximum headwater elevation
-            tw_max: Maximum tailwater elevation (optional)
-            max_flow: Maximum flow through structure
-            use_user_curves: Flag (-1 = use user settings, 0 = defaults)
-            free_flow_points: Number of points on free flow curve
-            submerged_curves: Number of submerged rating curves
-            points_per_curve: Points per submerged curve
+        A genuine user-entered curve's count is followed by fixed-width data
+        rows, which carry no ``=`` key. A count followed directly by another
+        record (or a blank line) has no curve data.
+        """
+        next_idx = record_idx + 1
+        if next_idx >= end_idx:
+            return False
+        line = lines[next_idx]
+        return bool(line.strip()) and "=" not in line
+
+    @staticmethod
+    def _block_has_user_curve_rows(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """True when the free-flow or submerged user-curve record has data rows."""
+        for key in ('user_free_flow_points', 'user_submerged_curves'):
+            idx = found.get(key, (None, None))[0]
+            if idx is not None and GeomBridge._user_curve_has_rows(lines, idx, end_idx):
+                return True
+        return False
+
+    @staticmethod
+    def _is_legacy_block(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """Detect a block earlier ras-commander releases wrote, which is migrated.
+
+        A block with user-curve data rows holds a genuine user-entered curve
+        and is never migrated, even when it also carries a leftover non-native
+        ``BC User HTab Pts/SubCrv(D)=`` record.
+        """
+        if GeomBridge._block_has_user_curve_rows(lines, found, end_idx):
+            return False
+        return (
+            'legacy_points_per_curve' in found
+            or GeomBridge._is_count_only_legacy_block(lines, found, end_idx)
+        )
+
+    @staticmethod
+    def _is_count_only_legacy_block(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """Detect the partial layout earlier releases wrote without ``Pts/SubCrv(D)``.
+
+        ``BC Use User HTab Curves= -1`` with a positive
+        ``BC User HTab FreeFlow(D)=`` count and no curve rows under it (nor
+        under ``BC User HTab Sub Curve(D)=``) holds curve-point counts, not a
+        user-entered curve. A block with curve rows is a genuine user curve.
+        """
+        if 'legacy_points_per_curve' in found:
+            return False
+        if found.get('use_user_curves', (None, None))[1] != -1:
+            return False
+        free_idx, free_count = found.get('user_free_flow_points', (None, None))
+        if free_idx is None or not free_count or free_count <= 0:
+            return False
+        if GeomBridge._user_curve_has_rows(lines, free_idx, end_idx):
+            return False
+        sub_idx = found.get('user_submerged_curves', (None, None))[0]
+        if sub_idx is not None and GeomBridge._user_curve_has_rows(lines, sub_idx, end_idx):
+            return False
+        return True
+
+    @staticmethod
+    def _apply_htab_records(lines: List[str],
+                            struct_start_idx: int,
+                            struct_end_idx: int,
+                            values: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
+        """Write structure HTab records into one structure block.
+
+        Each record in ``values`` whose value is not None is replaced in place,
+        or inserted at its native position. Records not named are preserved,
+        as are user-entered rating curves. A block written by earlier
+        ras-commander releases (curve counts stored in the user-curve records
+        with the non-native ``BC User HTab Pts/SubCrv(D)``) is migrated: its
+        counts move to the native records and user curves are switched off.
 
         Returns:
-            List[str]: Formatted HTAB lines with newlines
+            (new_lines, summary) where summary has ``replaced``, ``inserted``,
+            ``removed``, ``migrated_legacy`` and the written ``values``.
+
+        Raises:
+            ValueError: If user-entered curves would be enabled without a
+                free-flow curve of at least two points (HEC-RAS rejects it).
         """
-        htab_lines = []
+        lines = list(lines)
+        values = {k: v for k, v in values.items() if v is not None}
+        end_idx = struct_end_idx
+        summary: Dict[str, Any] = {
+            'replaced': 0, 'inserted': 0, 'removed': 0, 'migrated_legacy': False,
+        }
 
-        # Format elevation/flow values with fixed format per spec
-        if hw_max is not None:
-            htab_lines.append(f"BC HTab HWMax=  {hw_max:.1f}\n")
-        if tw_max is not None:
-            htab_lines.append(f"BC HTab TWMax=  {tw_max:.1f}\n")
-        if max_flow is not None:
-            htab_lines.append(f"BC HTab MaxFlow= {max_flow:.1f}\n")
+        found = GeomBridge._read_htab_records(lines, struct_start_idx, end_idx)
+        if GeomBridge._is_legacy_block(lines, found, end_idx):
+            summary['migrated_legacy'] = True
+            legacy_counts = {
+                'free_flow_points': found.get('user_free_flow_points', (None, None))[1],
+                'submerged_curves': found.get('user_submerged_curves', (None, None))[1],
+                'points_per_curve': found.get('legacy_points_per_curve', (None, None))[1],
+            }
+            for key, value in legacy_counts.items():
+                if value is not None:
+                    values.setdefault(key, value)
+            values.setdefault('use_user_curves', 0)
+            values['user_free_flow_points'] = 0
+            drop = sorted(
+                idx for key, (idx, _) in found.items()
+                if key in ('user_submerged_curves', 'legacy_points_per_curve')
+            )
+            for idx in reversed(drop):
+                del lines[idx]
+            end_idx -= len(drop)
+            summary['removed'] = len(drop)
+            logger.debug("Migrated legacy ras-commander HTab curve counts to native records")
+            found = GeomBridge._read_htab_records(lines, struct_start_idx, end_idx)
 
-        # Use user curves flag (always write if any curve params specified)
-        if (use_user_curves is not None or
-            free_flow_points is not None or
-            submerged_curves is not None or
-            points_per_curve is not None):
-            flag = use_user_curves if use_user_curves is not None else -1
-            htab_lines.append(f"BC Use User HTab Curves= {flag}\n")
+        if 'use_user_curves' in values and 'user_free_flow_points' not in found:
+            # HEC-RAS writes the user free-flow point count with the flag.
+            values.setdefault('user_free_flow_points', 0)
 
-        # Curve point counts
-        if free_flow_points is not None:
-            htab_lines.append(f"BC User HTab FreeFlow(D)= {free_flow_points}\n")
-        if submerged_curves is not None:
-            htab_lines.append(f"BC User HTab Sub Curve(D)= {submerged_curves}\n")
-        if points_per_curve is not None:
-            htab_lines.append(f"BC User HTab Pts/SubCrv(D)= {points_per_curve}\n")
+        flag = values.get('use_user_curves', found.get('use_user_curves', (None, 0))[1])
+        if flag == -1:
+            free_idx, free_count = found.get('user_free_flow_points', (None, None))
+            user_points = values.get('user_free_flow_points', free_count)
+            # The declared count is not a curve: its data rows must exist too.
+            has_rows = free_idx is not None and GeomBridge._user_curve_has_rows(
+                lines, free_idx, end_idx
+            )
+            if user_points is None or user_points < 2 or not has_rows:
+                raise ValueError(
+                    "use_user_curves=-1 enables user-entered rating curves, but the "
+                    "structure has no user free-flow curve of at least 2 points; "
+                    "HEC-RAS rejects this plan. Curve-point counts are set with "
+                    "free_flow_points, submerged_curves and points_per_curve and "
+                    "do not need use_user_curves."
+                )
 
-        return htab_lines
+        order = [key for key, _ in GeomBridge.HTAB_RECORDS]
+        prefixes = dict(GeomBridge.HTAB_RECORDS)
+        for key in order:
+            if key not in values:
+                continue
+            line = f"{prefixes[key]}{GeomBridge._format_htab_value(key, values[key])}\n"
+            if key in found:
+                lines[found[key][0]] = line
+                summary['replaced'] += 1
+                continue
+            rank = order.index(key)
+            later = [found[k][0] for k in order[rank + 1:] if k in found]
+            earlier = [found[k][0] for k in order[:rank] if k in found]
+            if later:
+                insert_idx = min(later)
+            elif earlier:
+                insert_idx = max(earlier) + 1
+            else:
+                design = next(
+                    (i for i in range(struct_start_idx, end_idx)
+                     if lines[i].startswith("BC Design=")),
+                    None,
+                )
+                if design is not None:
+                    insert_idx = design + 1
+                else:
+                    insert_idx = end_idx
+                    while insert_idx > struct_start_idx + 1 and not lines[insert_idx - 1].strip():
+                        insert_idx -= 1
+            lines.insert(insert_idx, line)
+            end_idx += 1
+            summary['inserted'] += 1
+            found = GeomBridge._read_htab_records(lines, struct_start_idx, end_idx)
+
+        summary['values'] = values
+        return lines, summary
 
     @staticmethod
     def _format_deck_block_lines(deck_df: pd.DataFrame,
@@ -3194,7 +3373,7 @@ class GeomBridge:
                  hw_max: Optional[float] = None,
                  tw_max: Optional[float] = None,
                  max_flow: Optional[float] = None,
-                 use_user_curves: int = -1,
+                 use_user_curves: Optional[int] = None,
                  free_flow_points: Optional[int] = None,
                  submerged_curves: Optional[int] = None,
                  points_per_curve: Optional[int] = None,
@@ -3214,10 +3393,18 @@ class GeomBridge:
             hw_max: Maximum headwater elevation
             tw_max: Maximum tailwater elevation (optional)
             max_flow: Maximum flow through structure
-            use_user_curves: -1 to enable custom settings, 0 for defaults
-            free_flow_points: Number of points on free flow curve (optimal 100)
-            submerged_curves: Number of submerged rating curves (optimal 60)
-            points_per_curve: Points per submerged curve (optimal 50)
+            use_user_curves: HEC-RAS ``BC Use User HTab Curves`` flag, which
+                switches user-entered rating curves on (-1) or off (0). None
+                (default) leaves it unchanged. Curve-point counts do not need
+                it. -1 requires a user free-flow curve of at least two points
+                already in the geometry; otherwise ValueError, because HEC-RAS
+                rejects the plan.
+            free_flow_points: Number of points on free flow curve
+                (``BC HTab FreeFlow Pts``; optimal 100)
+            submerged_curves: Number of submerged rating curves
+                (``BC HTab Sub Flow Curves``; optimal 60)
+            points_per_curve: Points per submerged curve
+                (``BC HTab Sub Flow Pts``; optimal 50)
             validate: If True, validate parameters before writing (default: True)
 
         Returns:
@@ -3234,9 +3421,12 @@ class GeomBridge:
             IOError: If file write fails
 
         Notes:
-            - Only specified (non-None) parameters are written
-            - If HTAB lines don't exist, they are inserted after structure geometry
-            - If HTAB lines exist, they are replaced entirely
+            - Only specified (non-None) parameters are written. Each record is
+              replaced in place or inserted in HEC-RAS's record order; records
+              not specified (including user-entered curves) are kept.
+            - Blocks written by earlier releases, which stored the curve counts
+              in the user-curve records with ``BC Use User HTab Curves= -1``,
+              are migrated to the native count records with user curves off.
             - Works for bridges, culverts, inline weirs (all use same HTAB format)
             - Automatically creates .bak backup before modification
             - If write fails, attempts to restore from backup
@@ -3262,24 +3452,33 @@ class GeomBridge:
 
         # Check that at least one parameter is specified
         if all(p is None for p in [hw_max, tw_max, max_flow, free_flow_points,
-                                    submerged_curves, points_per_curve]):
+                                    submerged_curves, points_per_curve,
+                                    use_user_curves]):
             raise ValueError(
                 "At least one HTAB parameter must be specified. "
                 "Provide hw_max, tw_max, max_flow, or curve point counts."
             )
+        if use_user_curves is not None and use_user_curves not in (0, -1):
+            raise ValueError("use_user_curves must be -1, 0, or None")
 
         # Validate parameters if requested
         if validate:
             # Get current HTAB to use as expected values for validation
             current_htab = GeomBridge.get_htab_dict(geom_file, river, reach, rs)
 
-            # Build params dict for validation
-            params_to_validate = {
+            # Build params dict for validation. Values not supplied keep the
+            # geometry's current ones, so a flag-only or count-only update is
+            # never reported as missing HTAB limits.
+            supplied = {
                 'hw_max': hw_max,
                 'max_flow': max_flow,
                 'free_flow_points': free_flow_points,
                 'submerged_curves': submerged_curves,
                 'points_per_curve': points_per_curve
+            }
+            params_to_validate = {
+                key: value if value is not None else current_htab.get(key)
+                for key, value in supplied.items()
             }
 
             # Only validate if we have expected values
@@ -3325,38 +3524,27 @@ class GeomBridge:
             # Find structure end
             struct_end_idx = GeomBridge._find_structure_end(lines, struct_idx)
 
-            # Find existing HTAB lines
-            first_htab, last_htab = GeomBridge._find_htab_lines_range(lines, struct_idx, struct_end_idx)
-
-            # Format new HTAB lines
-            new_htab_lines = GeomBridge._format_htab_lines(
-                hw_max=hw_max,
-                tw_max=tw_max,
-                max_flow=max_flow,
-                use_user_curves=use_user_curves,
-                free_flow_points=free_flow_points,
-                submerged_curves=submerged_curves,
-                points_per_curve=points_per_curve
+            lines, summary = GeomBridge._apply_htab_records(
+                lines,
+                struct_idx,
+                struct_end_idx,
+                {
+                    'hw_max': hw_max,
+                    'tw_max': tw_max,
+                    'max_flow': max_flow,
+                    'use_user_curves': use_user_curves,
+                    'free_flow_points': free_flow_points,
+                    'submerged_curves': submerged_curves,
+                    'points_per_curve': points_per_curve,
+                },
             )
-
-            lines_replaced = 0
-            lines_inserted = 0
-
-            if first_htab is not None:
-                # Replace existing HTAB lines
-                lines_replaced = last_htab - first_htab + 1
-                lines = lines[:first_htab] + new_htab_lines + lines[last_htab + 1:]
-                lines_inserted = len(new_htab_lines)
-                logger.debug(
-                    f"Replaced {lines_replaced} existing HTAB lines with {lines_inserted} new lines"
-                )
-            else:
-                # Insert new HTAB lines before structure end
-                # Find good insertion point (after structure data, before next element)
-                insert_idx = struct_end_idx
-                lines = lines[:insert_idx] + new_htab_lines + lines[insert_idx:]
-                lines_inserted = len(new_htab_lines)
-                logger.debug(f"Inserted {lines_inserted} new HTAB lines at line {insert_idx}")
+            lines_replaced = summary['replaced']
+            lines_inserted = summary['inserted']
+            written = summary['values']
+            logger.debug(
+                f"HTAB records: {lines_replaced} replaced, {lines_inserted} inserted, "
+                f"{summary['removed']} legacy removed"
+            )
 
             # Write modified file
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
@@ -3368,12 +3556,11 @@ class GeomBridge:
                 'hw_max': hw_max,
                 'tw_max': tw_max,
                 'max_flow': max_flow,
-                'use_user_curves': use_user_curves if any([
-                    free_flow_points, submerged_curves, points_per_curve
-                ]) else None,
-                'free_flow_points': free_flow_points,
-                'submerged_curves': submerged_curves,
-                'points_per_curve': points_per_curve,
+                'use_user_curves': written.get('use_user_curves'),
+                'free_flow_points': written.get('free_flow_points'),
+                'submerged_curves': written.get('submerged_curves'),
+                'points_per_curve': written.get('points_per_curve'),
+                'migrated_legacy_records': summary['migrated_legacy'],
                 'lines_replaced': lines_replaced,
                 'lines_inserted': lines_inserted,
                 'backup_path': str(backup_path)
@@ -3669,18 +3856,19 @@ class GeomBridge:
                 # Keep existing tw_max if present
                 new_tw_max = existing['tw_max']
 
-                # Find existing HTAB lines range
-                first_htab, last_htab = GeomBridge._find_htab_lines_range(lines, marker_idx, struct_end_idx)
-
-                # Format new HTAB lines
-                new_htab_lines = GeomBridge._format_htab_lines(
-                    hw_max=new_hw_max,
-                    tw_max=new_tw_max,
-                    max_flow=new_max_flow,
-                    use_user_curves=-1,
-                    free_flow_points=free_flow_points,
-                    submerged_curves=submerged_curves,
-                    points_per_curve=points_per_curve
+                had_htab = bool(GeomBridge._read_htab_records(lines, marker_idx, struct_end_idx))
+                lines, summary = GeomBridge._apply_htab_records(
+                    lines,
+                    marker_idx,
+                    struct_end_idx,
+                    {
+                        'hw_max': new_hw_max,
+                        'tw_max': new_tw_max,
+                        'max_flow': new_max_flow,
+                        'free_flow_points': free_flow_points,
+                        'submerged_curves': submerged_curves,
+                        'points_per_curve': points_per_curve,
+                    },
                 )
 
                 # Track what changed
@@ -3698,14 +3886,8 @@ class GeomBridge:
                     'points_per_curve': points_per_curve
                 }
 
-                if first_htab is not None:
-                    # Replace existing HTAB lines
-                    lines = lines[:first_htab] + new_htab_lines + lines[last_htab + 1:]
-                    detail['action'] = 'replaced'
-                else:
-                    # Insert new HTAB lines before structure end
-                    lines = lines[:struct_end_idx] + new_htab_lines + lines[struct_end_idx:]
-                    detail['action'] = 'inserted'
+                detail['action'] = 'replaced' if had_htab else 'inserted'
+                detail['migrated_legacy_records'] = summary['migrated_legacy']
 
                 structures_detail.append(detail)
 

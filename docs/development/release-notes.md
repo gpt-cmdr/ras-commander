@@ -30,14 +30,176 @@ alone does not identify a development checkout.
   approvals to later engines. fast-hdf, fast-map and fast-dss keep their current
   default behavior. The new `fast-mesh` extra (`ras-commander-fast-mesh>=0.1,<0.2`)
   is pending PyPI publication and stays out of `full` and `all` until then.
-  `SCHEMA_VERSION` 1.35 adds the `engine_mesh_qualification`, `engine_approvals` and
+  `SCHEMA_VERSION` 1.36 adds the `engine_mesh_qualification`, `engine_approvals` and
   `engine_registry` frames. See
   [Experimental mesh engine](../native-engine.md#mesh-engine).
+- **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
+  selector in `BR Coef=` field 11 is now 0 = `highest_energy`, 1 = `energy`,
+  2 = `yarnell`, 3 = `wspro` and 6 = `momentum`. Before,
+  `set_hydraulic_methods(low_flow_method="momentum")` wrote 1, which HEC-RAS
+  7.0.2 computes as energy, so a momentum request silently ran energy; and
+  `"energy"` wrote 0, which keeps the highest energy answer. Native 7.0.2 runs
+  on Bridge Hydraulics (Kentwood 5.4) store momentum only for code 6, and
+  HEC-saved examples use 2 for Yarnell (SIAM `hick85`) and 3 for WSPRO
+  (Example 13 `BOGCHIT`). `get_hydraulic_methods()` decodes with the same
+  table, so geometries that store 1 now read as `energy` instead of
+  `momentum`. Other codes read as `low_flow_method=None` with the integer kept
+  in `low_flow_method_code` and are preserved on write. Notebook 208 was rerun
+  with the corrected codes and its outputs are refreshed; outputs committed
+  before this release are historical, and their Momentum scenario ran energy.
+- **HEC-RAS data errors are reported.** When HEC-RAS rejects the model data it
+  writes `<project>.p##.data_errors.txt` in the project folder and nothing else
+  says why. `GeomPreprocessor.run_geometry_preprocessor()` now reads a report
+  written by the run: its entries, each prefixed with the location, lead the
+  error (`HEC_RAS_DATA_ERRORS: ...`), set `first_error_line`, are logged at
+  ERROR and are kept in the new `data_errors` and `data_errors_path` result
+  fields. Before, a bridge with `BC Use User HTab Curves= -1` and no user curve
+  (Bridge Hydraulics, HEC-RAS 7.0.2) reported only
+  `GEOMETRY_PRODUCTS_INCOMPLETE`. `RasCmdr.compute_plan()` adds the entries to
+  `execution_details["data_errors"]` and `failure_detail`, and a run that
+  produces such a report now fails with `failure_stage="hec_ras_data_errors"`:
+  with the default `verify=False` it used to return an unverified success
+  although HEC-RAS wrote no results. Only a report the run wrote counts: the
+  report's identity (mtime, size, SHA-256) is recorded before launch, so a
+  report left by a previous attempt seconds earlier no longer fails a retry.
+- **`compute_plan()` fails a run HEC-RAS terminated early.** When an unsteady
+  run goes unstable, HEC-RAS 7.0.2 writes `Pipe Flow Solution went unstable in
+  system: ...` and `Unsteady Flow Simulation Terminated`, still writes a plan
+  HDF whose footer has `Complete Process`, and exits 0, so the default
+  `verify=False` returned `SUCCESS (unverified)`. Those records in compute
+  messages the run wrote now fail it with
+  `failure_stage="hec_ras_simulation_terminated"`; they are kept in
+  `execution_details["terminal_messages"]` and `failure_detail` and logged at
+  ERROR. A plan HDF that cannot be read no longer hides these records in the
+  run's `.computeMsgs.txt` or `.comp_msgs.txt`. Verified with a native 7.0.2
+  run of a Davis storm-system plan that went unstable at node N12-DMH010.
+- **Geometry preprocessing always restores the plan's run flags.** When
+  restoring the HEC-RAS 7.0.2 project plan list failed,
+  `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
+  left `Run HTab`/`Run UNet` changed. The plan is now restored in its own
+  cleanup step and both failures are reported together. While HEC-RAS engines
+  still use the project the plan is not written and the error names
+  `GEOMETRY_PLAN_RESTORE_DEFERRED`. The original plan is first saved in
+  `<plan>.geompre-backup`, which a deferred or failed restore keeps
+  (`completion_contract["plan_backup_path"]`). The next geometry preprocessor
+  run of the plan restores from it while the plan is unchanged since; if the
+  plan was edited, the backup is renamed with a `.stale-<time>` suffix and the
+  edited plan is kept.
+- **`DialogWatchdog(owned_only=True)` checks process identity, not just PID.**
+  Each owned process is stored with its creation time, entries whose process
+  exited or whose PID now names another process are dropped, and the identity
+  is checked again before a dialog is dismissed. Before, a descendant PID was
+  kept forever, so a PID Windows reused could let another session's dialog be
+  dismissed.
+- **`DialogWatchdog(owned_only=True)` fails closed on unknown identities and
+  follows children past an exited launcher.** A registered PID whose creation
+  time cannot be read is no longer trusted, and each discovered descendant's
+  children are found from it even after its parent exits. Before, such a PID
+  authorised dismissal for whatever process later received it, and a solver
+  started after its launcher exited was never watched, so its dialog could
+  hang the run.
+- **Cross-section HTAB authoring writes the record HEC-RAS reads.**
+  `GeomCrossSection.set_xs_htab_params()`, `set_all_xs_htab_params()` and
+  `optimize_xs_htab_from_results()` now write the native
+  `XS HTab Starting El and Incr=start,increment, count` record after
+  `XS Rating Curve=`. When a section had no native record they used to insert
+  separate `HTAB Starting El and Incr=` and `HTAB Number of Points=` lines,
+  which are not HEC-RAS keys: HEC-RAS 7.0.2 ignored them and used its defaults
+  (start = invert + 0.5, increment 1, count 20 on JunctionHydraulics g03). Those
+  legacy lines are migrated and removed on the next write, the start elevation
+  is no longer rounded to 0.1, and a new record must have all three values
+  (otherwise `ValueError`). `get_xs_htab_params()` scans the whole section and
+  reports `record_format` (`"native"` or `"legacy"`). A new record goes after
+  the whole `XS Rating Curve=` block, including the data rows of a nonzero
+  count, and on its own line when the file's last line has no line ending.
+  Text inside `BEGIN DESCRIPTION:`/`END DESCRIPTION:` is never read or removed
+  as a record and no longer ends the section, even when it starts with
+  `River Reach=`. Numbers are written exactly as validated: six decimals when
+  they reproduce the value, else up to ten, else the shortest exact decimal
+  digits. A small positive increment is no longer written as `0`; one that
+  rounds to `0` at ten decimals raises `ValueError`.
+- **`GeomBridge.set_htab()` no longer switches on user-entered curves.**
+  `use_user_curves` now defaults to `None` (unchanged). Curve-point counts go to
+  the native `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=` and
+  `BC HTab Sub Flow Pts=` records instead of the user-curve records, records not
+  named in the call are kept instead of being dropped, and records follow
+  HEC-RAS's order. Before, a call such as `set_htab(..., max_flow=60000)` wrote
+  `BC Use User HTab Curves= -1` and removed `HWMax`/`TWMax`; HEC-RAS 7.0.2
+  rejected the plan ("user defined internal boundary curves are selected but
+  there are less than 2 points in the freeflow curve"). `use_user_curves=-1`
+  without a user curve of at least two points (a count of two or more and its
+  data rows) now raises `ValueError`. Blocks
+  written by earlier releases (with the non-native
+  `BC User HTab Pts/SubCrv(D)=`, or only `BC Use User HTab Curves= -1` and a
+  `BC User HTab FreeFlow(D)=` count with no curve rows) are migrated on the
+  next write; a user curve with data rows is kept, with its flag, even when a
+  leftover `BC User HTab Pts/SubCrv(D)=` record is present. With `validate=True`,
+  values not supplied (for example in `set_htab(..., use_user_curves=0)`) are
+  validated with the geometry's current HTab limits instead of being reported
+  missing.
+  `get_htab()`/`get_htab_dict()` report the native counts and, separately,
+  `user_free_flow_points` and `user_submerged_curves`.
+  `set_all_structures_htab()` and the structure HTab optimizer follow the same
+  rules.
+- **Culvert `Chart #` and `Scale#` are reported as `ChartID` and `ScaleID`.**
+  `GeomCulvert.get_culverts()`/`get_all()` labelled record fields 7 and 8
+  `InletType` and `OutletType`. Those names remain as deprecated duplicate
+  columns; authoring with only the old names works with a `DeprecationWarning`,
+  and different values under both names raise `ValueError`.
+  `set_culvert(..., culvert_index=0, ChartID=9, ScaleID=2)` now updates an
+  existing culvert: the read-back record's deprecated duplicates are dropped
+  before the update is merged, so only a conflict in the caller's own update
+  is refused.
+- **`geometry_only=True` preprocesses only the requested plan on HEC-RAS
+  7.0.2.** `GeomPreprocessor.run_geometry_preprocessor()` now exposes only the
+  selected plan to the 7.0.2 launch, as `RasCmdr.compute_plan()` already did.
+  Before, a geometry-only request for JunctionHydraulics plan 04 also
+  preprocessed and ran plans 01, 02 and 03.
+- **Dialog watchdogs act only on processes the call started.**
+  `DialogWatchdog(owned_only=True)` watches the registered processes and their
+  RAS descendants only. `RasCmdr.compute_plan()` and the geometry preprocessor
+  use it, so they can no longer dismiss dialogs of HEC-RAS runs other sessions
+  started. The default for other callers is unchanged.
+- **`GeomBridge.get_deck()` reads decks with a blank low chord.** A
+  culvert-only deck (Culvert Hydraulics, RS 5.4) stores its low chord as a line
+  of spaces; the reader used to fail with "Expected 6 fixed-width values,
+  found 0". Blank fields now read as NaN and are written back as blanks.
+- **The geometry-preprocessing completion check matches native structure
+  products.** It now counts lateral structures (type 6 sections), which it
+  missed (Dam Breaching g03: 10 expected, 19 native), and requires
+  `Structures/Property Tables` only when the geometry has bridges or culverts;
+  HEC-RAS 7.0.2 builds none for inline, lateral or connection structures.
 - **`RasCmdr.compute_plan()` warns when it launches from Windows session 0.**
   Services, SSH sessions, and non-interactive scheduled tasks run in session 0,
   where HEC-RAS can stop at a modal dialog that cannot be dismissed. The
   warning names the cause and recommends an interactive session or
   `max_runtime`. The launch itself is unchanged.
+- **Column correction: `boundaries_df` location columns now match the
+  `Boundary Location=` fields (#911).** Code that read the shifted columns must
+  change. Through 0.124.0, 1D rows put the reach in `river_station`, the river
+  station in `storage_area_name`, and field 4 in `pump_station_name`, so a
+  storage-area boundary never filled `storage_area_name`. Each column now holds
+  its documented field:
+
+  | Column | Field | Content |
+  |---|---|---|
+  | `river` (new) | 1 | River |
+  | `reach` (new) | 2 | Reach |
+  | `river_station` | 3 | River station (was the reach) |
+  | `downstream_river_station` (new) | 4 | Downstream river station of uniform lateral inflow and groundwater interflow BCs |
+  | `structure_name` (new) | 5 | Structure or SA/2D connection of gate and rule BCs |
+  | `storage_area_name` | 6 | Storage area or 2D flow area (was the river station) |
+  | `pump_station_name` | 7 | Pump station (was field 4) |
+  | `area_2d` | 6 | Unchanged; same value as `storage_area_name` |
+  | `bc_line_name` | 8 | Unchanged |
+
+  `river_reach_name` still holds the river and is kept as an alias of `river`.
+  To migrate, replace `reach=row['river_station']` with `reach=row['reach']`
+  and `station=row['storage_area_name']` with `station=row['river_station']`.
+  Notebooks 312 and 320 are updated. `RasMonteCarlo` boundary-name matching
+  now checks `river` and `reach` against `boundaries_df`, as it already did
+  against the unsteady file. `schemas.SCHEMA_VERSION` is now 1.35.
+
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

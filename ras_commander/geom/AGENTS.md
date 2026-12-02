@@ -55,6 +55,22 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Use existing parser and formatter helpers rather than hand-rolling string slicing.
 - Keep bank stations explicit when writing cross-section geometry.
 - When changing HTAB or geometry settings, preserve nearby formatting conventions and required terminators.
+- Write only record keys HEC-RAS reads; check the release's `Ras.exe` keyword table
+  or a native geometry before adding one. HEC-RAS 7.0.2 facts verified by native runs:
+  - Cross-section HTAB is one record, `XS HTab Starting El and Incr=start,incr, count `,
+    after `XS Rating Curve=`. `HTAB Starting El and Incr=` / `HTAB Number of Points=`
+    are not HEC-RAS keys and are ignored; `set_xs_htab_params` migrates them.
+  - Structure HTab records, in order: `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=`,
+    `BC HTab Sub Flow Pts=` (curve-point counts), `BC HTab HWMax=`, `BC HTab TWMax=`,
+    `BC HTab MaxFlow=`, then `BC Use User HTab Curves=` and `BC User HTab FreeFlow(D)=` /
+    `BC User HTab Sub Curve(D)=`, which describe user-entered rating curves, not counts.
+    `BC Use User HTab Curves=-1` without a user free-flow curve of 2+ points is rejected.
+  - Culvert record fields 7 and 8 are `Chart #` and `Scale#` (`ChartID`/`ScaleID`;
+    `InletType`/`OutletType` are deprecated aliases).
+  - A blank fixed-width field (for example an unset culvert-deck low chord) is a missing
+    value, not an absent one: read it as NaN and write it back as blanks.
+  - `Structures/Attributes` has one row per bridge/culvert, inline, lateral (type 6
+    section) and connection; `Structures/Property Tables` exist for bridges and culverts only.
 - Prefer geometry-specific helper classes over direct text surgery when an existing helper already handles the section.
 
 ## Common Use Cases

@@ -2115,6 +2115,42 @@ class RasPrj:
         
         return merged_df
 
+    # Positional fields of an unsteady-file ``Boundary Location=`` line, as
+    # written by HEC-RAS:
+    #   0 river, 1 reach, 2 river station, 3 downstream river station
+    #   (uniform lateral inflow and groundwater interflow), 4 structure or
+    #   SA/2D connection (gate boundaries), 5 storage area or 2D flow area,
+    #   6 pump station, 7 2D boundary condition line.
+    _BOUNDARY_LOCATION_FIELDS = (
+        (0, 'river'),
+        (1, 'reach'),
+        (2, 'river_station'),
+        (3, 'downstream_river_station'),
+        (4, 'structure_name'),
+        (5, 'storage_area_name'),
+        (6, 'pump_station_name'),
+        (5, 'area_2d'),
+        (7, 'bc_line_name'),
+    )
+
+    @staticmethod
+    def _parse_boundary_location_fields(boundary_location: str) -> Dict[str, str]:
+        """Map the comma-separated ``Boundary Location=`` value to named columns.
+
+        Unused positions are padded with spaces (and, in some legacy files,
+        NUL bytes); both are stripped. ``river_reach_name`` is kept as a
+        compatibility alias of ``river``.
+        """
+        fields = [
+            field.replace('\x00', '').strip()
+            for field in boundary_location.rstrip('\r\n').split(',')
+        ]
+        located = {
+            name: fields[index] if len(fields) > index else ''
+            for index, name in RasPrj._BOUNDARY_LOCATION_FIELDS
+        }
+        return {'river_reach_name': located['river'], **located}
+
     def _parse_boundary_condition(self, block: str, unsteady_number: str, bc_number: int) -> Tuple[Dict, str]:
         lines = block.split('\n')
         bc_info = {
@@ -2125,16 +2161,7 @@ class RasPrj:
         parsed_lines = set()
         
         # Parse Boundary Location
-        boundary_location = lines[0].split('=')[1].strip()
-        fields = [field.strip() for field in boundary_location.split(',')]
-        bc_info.update({
-            'river_reach_name': fields[0] if len(fields) > 0 else '',
-            'river_station': fields[1] if len(fields) > 1 else '',
-            'storage_area_name': fields[2] if len(fields) > 2 else '',
-            'pump_station_name': fields[3] if len(fields) > 3 else '',
-            'area_2d': fields[5] if len(fields) > 5 else '',
-            'bc_line_name': fields[7] if len(fields) > 7 else ''
-        })
+        bc_info.update(self._parse_boundary_location_fields(lines[0].split('=', 1)[1]))
         parsed_lines.add(0)
         
         # Determine BC Type
