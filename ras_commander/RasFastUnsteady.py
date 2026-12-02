@@ -145,6 +145,36 @@ def _snapshot_inputs(paths):
     return snapshot
 
 
+def _same_file(first, second):
+    """Whether two paths name one filesystem object, whatever their spelling.
+
+    A mapped drive and its UNC path, or two mapped letters for one share,
+    spell one directory differently; ``os.path.samefile`` compares the
+    volume and file identity instead of the text.
+    """
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except (OSError, ValueError):
+        return False
+
+
+def _contains(ancestor, path):
+    """Whether ``path`` is ``ancestor`` or lies below it, by identity.
+
+    Both the given and the canonical spellings are walked: ``resolve()``
+    turns a mapped drive into its UNC path and follows links, so an alias
+    that hides containment in one spelling shows it in the other.
+    """
+    try:
+        canonical = path.resolve()
+    except (OSError, RuntimeError):
+        canonical = path
+    candidates = {path, *path.parents, canonical, *canonical.parents}
+    return any(_same_file(ancestor, candidate) for candidate in candidates)
+
+
 def _copy_project(source, destination):
     shutil.copytree(
         source.project_folder,
@@ -268,11 +298,16 @@ class RasFastUnsteady:
                 if isinstance(dest_folder, str)
                 else RasUtils.safe_resolve(Path(dest_folder))
             )
-            in_place = original == destination
+            # Compare identities, not spellings: a destination that is the
+            # source under another spelling is an in-place run, and keeps
+            # the source's spelling for native preprocessing.
+            in_place = _same_file(original, destination)
+            if in_place:
+                destination = original
             input_paths = _source_input_paths(source, number) if in_place else []
             source_inputs = _snapshot_inputs(input_paths)
             if not in_place:
-                if original in destination.parents or destination in original.parents:
+                if _contains(original, destination) or _contains(destination, original):
                     raise ValueError(
                         "The compute destination must be separate from the source project"
                     )
@@ -287,8 +322,12 @@ class RasFastUnsteady:
                 if lease is None:
                     raise RuntimeError(lock_evidence["reason"])
                 lock_path = Path(lease["path"])
+                # The lock path may be spelled differently from the listing
+                # (UNC against a mapped drive): exclude it by identity.
                 existing = [
-                    child for child in destination.iterdir() if child != lock_path
+                    child
+                    for child in destination.iterdir()
+                    if not _same_file(child, lock_path)
                 ]
                 if existing and not overwrite_dest:
                     raise FileExistsError(

@@ -208,6 +208,92 @@ def test_paths_resolve_through_safe_resolve(source, tmp_path, monkeypatch):
     assert tmp_path / "dest" in calls
 
 
+def _alias(target, link):
+    """Give ``target`` a second spelling, as a mapped drive gives a share."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            pytest.skip("cannot create a directory alias on this host")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    return link
+
+
+@pytest.fixture
+def spelling_preserved(monkeypatch):
+    """Keep path spellings, as ``safe_resolve`` does for a mapped drive."""
+    monkeypatch.setattr(
+        RasUtils, "safe_resolve", staticmethod(lambda path: Path(path).absolute())
+    )
+
+
+def _stop_at_preprocessing(monkeypatch, seen):
+    def preprocess(number, *, ras_object, **_kwargs):
+        seen["project_folder"] = Path(ras_object.project_folder)
+        raise RuntimeError("stop at preprocessing")
+
+    monkeypatch.setattr(RasPreprocess, "preprocess_plan", staticmethod(preprocess))
+
+
+def test_destination_that_is_the_source_under_another_spelling_runs_in_place(
+    source, tmp_path, monkeypatch, spelling_preserved
+):
+    project = Path(source.project_folder)
+    before = sorted(child.name for child in project.iterdir())
+    alias = _alias(project, tmp_path / "alias")
+    seen = {}
+    _stop_at_preprocessing(monkeypatch, seen)
+
+    result = _run(source, alias, overwrite_dest=True)
+
+    assert result.execution_details["failure_stage"] == "preprocessing"
+    assert sorted(child.name for child in project.iterdir()) == before
+    # In place: preprocessing works on a disposable copy, never the source.
+    assert seen["project_folder"].parent.name.startswith(".fu-")
+
+
+@pytest.mark.parametrize("relation", ["contains_source", "inside_source"])
+def test_destination_overlapping_the_source_by_identity_is_refused(
+    source, tmp_path, monkeypatch, spelling_preserved, relation
+):
+    project = Path(source.project_folder)
+    if relation == "inside_source":
+        (project / "nested").mkdir()
+        target = project / "nested"
+    else:
+        target = project.parent
+    alias = _alias(target, tmp_path / "alias")
+    before = sorted(path.name for path in project.rglob("*"))
+    seen = {}
+    _stop_at_preprocessing(monkeypatch, seen)
+
+    result = _run(source, alias, overwrite_dest=True)
+
+    assert result.execution_details["failure_stage"] == "staging"
+    assert "separate" in result.execution_details["failure_detail"]
+    assert sorted(path.name for path in project.rglob("*")) == before
+    assert seen == {}
+
+
+def test_owned_lock_is_excluded_when_spelled_differently(
+    source, tmp_path, monkeypatch, spelling_preserved
+):
+    real = tmp_path / "real-dest"
+    real.mkdir()
+    alias = _alias(real, tmp_path / "alias")
+    seen = {}
+    _stop_at_preprocessing(monkeypatch, seen)
+
+    # The lock helper resolves the alias, so its path differs in spelling
+    # from the destination listing.
+    result = _run(source, alias, overwrite_dest=False)
+
+    assert result.execution_details["failure_stage"] == "preprocessing"
+    assert "project_folder" in seen
+
+
 def test_rejected_dialog_handle_is_not_remembered(monkeypatch):
     module = importlib.import_module("ras_commander.RasDialogWatchdog")
 
@@ -255,6 +341,11 @@ def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monk
         (tmp_path / filename).write_text("fixture")
     monkeypatch.setattr(RasPreprocess, "_plan_precipitation_mode", lambda *_a: "none")
     monkeypatch.setattr(RasPreprocess, "_missing_land_classification_files", lambda *_a: [])
+    # The Windows-only supervision preflight would stop non-Windows hosts
+    # before the launch this test inspects.
+    monkeypatch.setattr(
+        RasPreprocess, "_tcu_supervision_availability_error", staticmethod(lambda: None)
+    )
     monkeypatch.setattr(pre.subprocess, "Popen", lambda *_a, **_k: process)
     monkeypatch.setattr(RasPreprocess, "_terminate_process_tree", lambda _p: None)
     monkeypatch.setattr(watchdog_module, "DialogWatchdog", Recorder)
