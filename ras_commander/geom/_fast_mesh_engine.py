@@ -188,6 +188,20 @@ def sha256_file(path: Union[str, Path]) -> str:
     return digest.hexdigest()
 
 
+def executable_digest(path: Union[str, Path]) -> str:
+    """SHA-256 of the engine executable; an unreadable file is a typed ``io`` error.
+
+    The executable can be replaced, removed or locked between probes. Raising
+    ``FastMeshEngineError`` keeps that inside the engine-error paths, so
+    ``auto`` falls back to native instead of failing with a raw ``OSError``.
+    """
+    try:
+        return sha256_file(path)
+    except OSError as exc:
+        raise FastMeshEngineError("io", f"cannot read the fast-mesh executable: {exc}",
+                                  path=str(path)) from exc
+
+
 def engine_info(engine_path: Optional[Union[str, Path]] = None,
                 timeout: float = 60) -> Dict[str, Any]:
     """Version, commit, executable digest and capabilities of the installed engine.
@@ -218,7 +232,7 @@ def engine_info(engine_path: Optional[Union[str, Path]] = None,
         "git_commit": None if commit == "commit unknown" else commit,
         "hdf5_feature": bool((capabilities.get("tool") or {}).get("hdf5_feature")),
         "executable": str(exe),
-        "executable_sha256": sha256_file(exe),
+        "executable_sha256": executable_digest(exe),
         "capabilities": capabilities,
     }
 
@@ -300,5 +314,8 @@ def verify_outputs(manifest: Dict[str, Any], out_dir: Path,
             results[key] = False
             continue
         candidate = Path(out_dir) / name
-        results[key] = candidate.is_file() and sha256_file(candidate) == record["sha256"]
+        try:
+            results[key] = candidate.is_file() and sha256_file(candidate) == record["sha256"]
+        except OSError:  # an unreadable output is an unverified output
+            results[key] = False
     return results

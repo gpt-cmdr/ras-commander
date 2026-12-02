@@ -38,6 +38,24 @@ requires_hecras_701 = pytest.mark.skipif(not _hecras_701_available(),
                                          reason="HEC-RAS 7.0.1 not installed")
 
 
+def _modify_executable(path: Path) -> None:
+    """Change an engine executable's bytes, as an install update would.
+
+    Windows can hold a just-executed .exe open for a moment, so retry briefly.
+    """
+    import time
+
+    for attempt in range(50):
+        try:
+            with path.open("ab") as stream:
+                stream.write(b"\0")
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.2)
+
+
 @pytest.fixture(scope="module")
 def examples(tmp_path_factory):
     root = tmp_path_factory.mktemp("fast_mesh_src")
@@ -167,8 +185,7 @@ def test_engine_swapped_during_validation_is_not_credited(examples, workspace, m
     def native_then_swap(*args, **kwargs):
         result = original(*args, **kwargs)
         # Injected change: another build replaces the pinned executable mid-validation.
-        with pinned.open("ab") as stream:
-            stream.write(b"\0")
+        _modify_executable(pinned)
         return result
 
     monkeypatch.setattr(module, "_build_native", native_then_swap)
@@ -185,8 +202,10 @@ def test_engine_swapped_during_validation_is_not_credited(examples, workspace, m
 @pytest.mark.destructive_copy
 @pytest.mark.failure_injection
 @requires_hecras_701
-def test_auto_runs_only_the_approved_build(examples, workspace, monkeypatch):
-    """An install update between the approval check and launch falls back to native."""
+@pytest.mark.parametrize("change", ["modified", "unreadable"])
+def test_auto_runs_only_the_approved_build(examples, workspace, monkeypatch, change):
+    """An install update, or an unreadable executable, between the approval check and
+    launch falls back to native."""
     import sys
     from ras_commander import EngineQualificationReport
     from ras_commander.RasEngineQualification import _mesh_fingerprint
@@ -214,17 +233,39 @@ def test_auto_runs_only_the_approved_build(examples, workspace, monkeypatch):
                                               engine_path=pinned)["engine"] == "fast-mesh"
 
     module = sys.modules["ras_commander.geom.GeomMeshEngine"]
+    engine_module = sys.modules["ras_commander.geom._fast_mesh_engine"]
     original = module.GeomMeshEngine.resolve_mesh_engine
 
     def resolve_then_update(*args, **kwargs):
         decision = original(*args, **kwargs)
-        # Injected install update right after the approval check.
-        with pinned.open("ab") as stream:
-            stream.write(b"\0")
+        if change == "modified":
+            # Injected install update right after the approval check.
+            _modify_executable(pinned)
+        else:
+            # Injected unreadable executable (removed, locked or permission-denied).
+            def unreadable(path):
+                raise PermissionError(13, "Permission denied", str(path))
+
+            monkeypatch.setattr(engine_module, "sha256_file", unreadable)
         return decision
 
     monkeypatch.setattr(module.GeomMeshEngine, "resolve_mesh_engine", staticmethod(resolve_then_update))
     result = GeomMeshEngine.build_mesh("02", workspace / "out", engine="auto", project=project,
                                        engine_path=pinned, hecras_version="7.0.1")
     assert result.engine == "native"
-    assert "approved fast-mesh build changed before launch: executable_sha256" in result.resolution_reason
+    expected = "executable_sha256" if change == "modified" else "engine unavailable (io)"
+    assert f"approved fast-mesh build changed before launch: {expected}" in result.resolution_reason
+
+
+def test_unreadable_executable_is_a_typed_engine_error(monkeypatch):
+    import sys
+
+    engine_module = sys.modules["ras_commander.geom._fast_mesh_engine"]
+
+    def unreadable(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(engine_module, "sha256_file", unreadable)
+    with pytest.raises(engine_module.FastMeshEngineError) as raised:
+        GeomMeshEngine.get_engine_info()
+    assert raised.value.code == "io"

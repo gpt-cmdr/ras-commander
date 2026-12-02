@@ -461,7 +461,7 @@ def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair
     args = _engine.mesh_command(files["geometry_file"], dest, profile=profile, seeds=seeds,
                                 repair=repair, source_hdf=source_hdf, areas=areas)
     _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh")
-    if _engine.sha256_file(info["executable"]) != info["executable_sha256"]:
+    if _engine.executable_digest(info["executable"]) != info["executable_sha256"]:
         raise FastMeshEngineError("verify", "the fast-mesh executable changed during the run",
                                   path=str(dest))
     manifest = _engine.read_manifest(dest, files["geometry_file"].name)
