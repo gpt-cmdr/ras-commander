@@ -617,6 +617,22 @@ def test_fast_map_0_23_composition_v2_is_accepted_and_recorded(tmp_path, monkeyp
     assert receipt["composition_rule_id"] == _effective_terrain.STORED_MAP_COMPOSITION_ID_V2
 
 
+def test_installed_engine_composition_rule_is_accepted():
+    # Runs where a real ras2fim-batch is installed (optional-fim CI); skipped elsewhere.
+    from ras_commander.fim import _engine
+    from ras_commander.fim.errors import FimEngineNotFoundError
+    try:
+        engine = _engine.find_engine(os.environ.get("RAS_COMMANDER_FIM_HORIZONTAL_ENGINE") or None)
+    except FimEngineNotFoundError:
+        pytest.skip("no installed ras2fim-batch engine")
+    record = _effective_terrain._record(engine) or {}
+    multi = record.get("stored_map", {}).get("multi_source")
+    if not isinstance(multi, dict):
+        pytest.skip("installed engine does not compose stored-map sources")
+    assert _effective_terrain.engine_stored_map_composition(engine) == multi["composition_rule_id"]
+    assert multi["composition_rule_id"] in _effective_terrain.STORED_MAP_COMPOSITION_IDS
+
+
 def test_unknown_composition_rule_is_refused(monkeypatch):
     record = dict(_STORED, stored_map={"rule_id": _effective_terrain.STORED_MAP_RULE_ID,
                                        "multi_source": {"composition_rule_id": "rasmapper-stored-map-composition/9"}})

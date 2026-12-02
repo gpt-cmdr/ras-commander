@@ -587,8 +587,9 @@ def build(
     info = _terrain_scope.top_priority_source(terrain_hdf, rasmap_path)
     if downsample_factor != 1 and len(info["sources"]) != 1:
         raise FimUnsupportedError("downsample_factor requires exactly one registered terrain source")
-    if (basis == BASIS_STORED_MAP and len(info["sources"]) != 1
-            and not engine_composes_stored_map_sources(engine)):
+    composition_rule = (engine_stored_map_composition(engine)
+                        if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 else None)
+    if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 and composition_rule is None:
         raise FimUnsupportedError(
             f"basis {basis!r} needs an engine that composes several sources "
             f"({' or '.join(STORED_MAP_COMPOSITION_IDS)}, ras-commander-fast-map 0.21.0+); "
@@ -737,10 +738,7 @@ def build(
             "method_id": method_id,
             "basis": basis,
             "basis_rule_id": STORED_MAP_RULE_ID if basis == BASIS_STORED_MAP else None,
-            "composition_rule_id": (
-                engine_stored_map_composition(engine)
-                if basis == BASIS_STORED_MAP and len(info["sources"]) > 1 else None
-            ),
+            "composition_rule_id": composition_rule,
             "modification_layers": [
                 {"name": layer["name"], "kind": layer["kind"], "priority": layer["priority"],
                  "features": len(layer["features"])}
