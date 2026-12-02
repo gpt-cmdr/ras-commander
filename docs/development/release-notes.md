@@ -175,7 +175,17 @@ alone does not identify a development checkout.
   Notebooks 312 and 320 are updated. `RasMonteCarlo` boundary-name matching
   now checks `river` and `reach` against `boundaries_df`, as it already did
   against the unsteady file. `schemas.SCHEMA_VERSION` is now 1.35.
-
+- **`RasPlan` sets the 1D unsteady method and the computation reproducibility
+  mode.** `set_1d_methodology()` writes `UNET 1D Methodology=Finite Difference`
+  or `Finite Volume`. `set_computation_reproducibility_mode()` writes
+  `Computation Reproducibility Mode=0`, `1` or `2` (Hydraulics Accurate, More
+  Reproducible, Most Reproducible). Both replace existing lines or insert one in
+  the plan's default scope.
+- **`RasExamples` downloads the HEC-RAS 7.0.2 example projects.**
+  `get_example_projects("7.0.2")` fetches `Example_Projects_7_0_2.zip`
+  (hec-downloads release 1.0.48). That archive wraps its categories in a
+  `7.0.2 Examples/` folder, which the index and `extract_project()` now skip.
+  The default version stays 7.0.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
