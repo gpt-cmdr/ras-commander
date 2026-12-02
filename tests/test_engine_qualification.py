@@ -526,3 +526,24 @@ def test_hec701_profile_requires_a_701_reference():
     from ras_commander.RasEngineQualification import REFERENCE_VERSIONS
 
     assert REFERENCE_VERSIONS == {"hec701-exact": "7.0.1"}
+
+
+def test_project_copy_is_writable_and_the_source_stays_read_only(muncie, tmp_path):
+    import os
+    import stat
+    from ras_commander import RasQualification
+    from ras_commander.geom.GeomMeshEngine import _copy_project
+
+    targets = [muncie / "Muncie.g02.hdf", muncie / "Muncie.g02", muncie / "Muncie.prj"]
+    for path in targets:
+        path.chmod(stat.S_IREAD)
+    before = RasQualification.project_tree_fingerprint(muncie)
+    try:
+        _copy_project(muncie, tmp_path / "copy")
+        for path in targets:
+            assert os.access(tmp_path / "copy" / path.name, os.W_OK), path.name
+            assert not os.access(path, os.W_OK), f"source {path.name} was made writable"
+        assert RasQualification.project_tree_fingerprint(muncie) == before
+    finally:
+        for path in targets:
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)

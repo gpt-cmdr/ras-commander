@@ -75,6 +75,9 @@ MESH_TABLES = (
     "FacePoints Face and Orientation Values",
 )
 
+#: Engine identity fields a report and an approval are bound to.
+_IDENTITY_KEYS = ("version", "git_commit", "executable_sha256")
+
 #: HEC-RAS version a profile's equivalence claim names. A reference built with
 #: any other version cannot qualify the profile.
 REFERENCE_VERSIONS = {"hec701-exact": "7.0.1"}
@@ -720,7 +723,9 @@ class RasEngineQualification:
             ``not_equivalent``, ``fast_mesh_failed``, ``comparison_failed`` (an
             output could not be compared), ``native_reference_failed``, or
             ``reference_not_qualifying`` (the reference was not HEC-RAS 7.0.1, which
-            ``hec701-exact`` requires). Only ``equivalent`` can be approved.
+            ``hec701-exact`` requires), or ``engine_changed`` (the fast-mesh
+            executable resolved at the start is not the build that produced the
+            candidate). Only ``equivalent`` can be approved.
         """
         from .geom import _fast_mesh_engine as engine
         from .geom.GeomMeshEngine import GeomMeshEngine, _geometry_suffix, resolve_project_files
@@ -741,7 +746,11 @@ class RasEngineQualification:
             requested = Path(workspace).absolute().resolve()
             if requested == source or source in requested.parents:
                 raise ValueError(f"workspace must be outside the source project: {requested}")
-        identity = _mesh_version_probe(engine_path)
+        # Resolve the engine once and pin that executable for the whole validation,
+        # so the report can only credit the build that produced the candidate.
+        resolved_engine = engine.engine_info(engine_path)
+        pinned_executable = resolved_engine["executable"]
+        identity = {k: resolved_engine[k] for k in _IDENTITY_KEYS}
         before = RasQualification.project_tree_fingerprint(source)
         fingerprints = _mesh_fingerprint(files["project_file"], scope)
         if workspace is None:
@@ -790,9 +799,17 @@ class RasEngineQualification:
                 try:
                     fast = GeomMeshEngine.build_mesh(
                         files["geometry_file"], fast_dir, engine="fast-mesh", profile=profile,
-                        seeds=seeds, repair=repair, engine_path=engine_path, timeout=timeout,
+                        seeds=seeds, repair=repair, engine_path=pinned_executable, timeout=timeout,
                         project=files["project_file"])
                     report.checks["fast_mesh_run"] = {"passed": True}
+                    built = {k: fast.engine_details.get(k) for k in _IDENTITY_KEYS}
+                    changed = sorted(k for k in _IDENTITY_KEYS if built[k] != identity[k])
+                    report.checks["engine_identity"] = {"passed": not changed, "changed": changed}
+                    if changed:
+                        if report.status == "running":
+                            report.status = "engine_changed"
+                        logger.error("The fast-mesh executable changed during validation (%s); "
+                                     "the result is not credited to either build.", ", ".join(changed))
                 except engine.FastMeshEngineError as exc:
                     if report.status == "running":
                         report.status = "fast_mesh_failed"
@@ -839,7 +856,8 @@ class RasEngineQualification:
         else:
             report.equivalent = False
         if (not report.equivalent and write_gap_report
-                and report.status not in ("native_reference_failed", "reference_not_qualifying")):
+                and report.status not in ("native_reference_failed", "reference_not_qualifying",
+                                          "engine_changed")):
             report.gap_report = RasEngineQualification.write_gap_report(report, work / "gap-report")
         report_path = work / "qualification_report.json"
         report.report_path = str(report_path)

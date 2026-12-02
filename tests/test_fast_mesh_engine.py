@@ -142,3 +142,40 @@ def test_comparison_failure_still_checks_source_cleans_up_and_reports(examples, 
     work = Path(report.workspace)
     assert not (work / "native").exists() and not (work / "fast-mesh").exists()
     assert Path(report.report_path).is_file() and report.gap_report is not None
+
+
+@pytest.mark.real_ras
+@pytest.mark.destructive_copy
+@pytest.mark.failure_injection
+@requires_hecras_701
+def test_engine_swapped_during_validation_is_not_credited(examples, workspace, monkeypatch):
+    import sys
+
+    info = GeomMeshEngine.get_engine_info()
+    engine_dir = workspace / "engine"
+    engine_dir.mkdir()
+    for path in Path(info["executable"]).parent.glob("*"):
+        if path.is_file() and path.suffix.lower() in (".exe", ".sha256"):
+            shutil.copy2(path, engine_dir / path.name)
+    pinned = engine_dir / Path(info["executable"]).name
+    project = workspace / "Muncie"
+    shutil.copytree(examples["Muncie"], project)
+
+    module = sys.modules["ras_commander.geom.GeomMeshEngine"]
+    original = module._build_native
+
+    def native_then_swap(*args, **kwargs):
+        result = original(*args, **kwargs)
+        # Injected change: another build replaces the pinned executable mid-validation.
+        with pinned.open("ab") as stream:
+            stream.write(b"\0")
+        return result
+
+    monkeypatch.setattr(module, "_build_native", native_then_swap)
+    report = RasEngineQualification.validate_mesh(project, "02", engine_path=pinned,
+                                                  workspace=workspace / "ws")
+    assert report.status == "engine_changed" and not report.equivalent
+    assert report.checks["engine_identity"] == {"passed": False, "changed": ["executable_sha256"]}
+    assert report.gap_report is None
+    with pytest.raises(ValueError, match="not equivalent"):
+        report.approve(engine_path=pinned)

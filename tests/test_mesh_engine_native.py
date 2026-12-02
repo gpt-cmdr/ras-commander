@@ -95,3 +95,25 @@ def test_generated_seeds_refresh_a_missing_compiled_geometry(muncie_source, work
         with pytest.raises(RuntimeError, match="already loaded"):
             _require_rasmapper_runtime(other.parent)
     _require_rasmapper_runtime(hecras_701)
+
+
+@requires_701
+def test_native_build_from_a_read_only_source(muncie_source, workspace):
+    import os
+    import stat
+
+    project = workspace / "Muncie"
+    shutil.copytree(muncie_source, project)
+    files = [p for p in project.rglob("*") if p.is_file()]
+    for path in files:
+        path.chmod(stat.S_IREAD)
+    try:
+        before = RasQualification.project_tree_fingerprint(project)
+        result = GeomMeshEngine.build_mesh("02", workspace / "out", engine="native",
+                                           hecras_version="7.0.1", project=project / "Muncie.prj")
+        assert _file_version(result.geometry_hdf).startswith("HEC-RAS 7.0.1")
+        assert RasQualification.project_tree_fingerprint(project) == before
+        assert not any(os.access(p, os.W_OK) for p in files)  # source permissions untouched
+    finally:
+        for path in files:
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)

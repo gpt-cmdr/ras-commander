@@ -61,6 +61,7 @@ staged copies are deleted afterward unless `keep_projects=True`.
 | `not_equivalent` | At least one table or manifest check differs | [Report the gap](#3-report-a-gap) |
 | `fast_mesh_failed` | fast-mesh refused the input or failed; `report.checks["fast_mesh_run"]["code"]` holds its error code | Report the gap |
 | `comparison_failed` | An output could not be compared, for example an unreadable geometry HDF; the staged copies are still cleaned up and the source is still checked | Report the gap |
+| `engine_changed` | The fast-mesh executable changed between the start of validation and the candidate build, so the result is credited to neither build | Keep one engine installed and validate again |
 | `native_reference_failed` | HEC-RAS preprocessing failed, so fast-mesh was not judged | Fix the model in HEC-RAS first; this is not a fast-mesh gap |
 | `reference_not_qualifying` | The reference was built with a HEC-RAS version other than 7.0.1, which `hec701-exact` requires | Re-run with HEC-RAS 7.0.1 |
 

@@ -190,6 +190,18 @@ def _copy_project(source: Path, dest: Path) -> None:
         return sorted(ignored)
 
     shutil.copytree(source, dest, ignore=ignore)
+    # copytree keeps read-only attributes; HEC-RAS must write the staged geometry
+    # HDF, so make the copy owner-writable (as RasQualification.stage_project
+    # does). Only the copy's permissions change; the source is never touched.
+    import stat
+
+    for path in [dest, *dest.rglob("*")]:
+        if path.is_symlink():
+            continue
+        mode = path.stat().st_mode
+        wanted = stat.S_IRUSR | stat.S_IWUSR | (stat.S_IXUSR if path.is_dir() else 0)
+        if mode & wanted != wanted:
+            path.chmod(mode | wanted)
     if RasQualification.project_tree_fingerprint(dest) != before:
         raise RuntimeError(f"project copy does not match its source: {dest}")
 
@@ -432,6 +444,9 @@ def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair
     args = _engine.mesh_command(files["geometry_file"], dest, profile=profile, seeds=seeds,
                                 repair=repair, source_hdf=source_hdf, areas=areas)
     _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh")
+    if _engine.sha256_file(info["executable"]) != info["executable_sha256"]:
+        raise FastMeshEngineError("verify", "the fast-mesh executable changed during the run",
+                                  path=str(dest))
     manifest = _engine.read_manifest(dest, files["geometry_file"].name)
     hashes = _engine.verify_outputs(manifest, dest, expected={
         "geometry_hdf": files["geometry_hdf"].name, "geometry_text": files["geometry_file"].name})
