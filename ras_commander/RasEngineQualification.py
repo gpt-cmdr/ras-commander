@@ -481,7 +481,12 @@ def _version_label(value: Any) -> str:
     """A HEC-RAS version label without any local path (``7.0.1`` from ``.../7.0.1/Ras.exe``)."""
     text = str(value)
     if "/" in text or "\\" in text:
-        parent = Path(text).parent.name if Path(text).suffix.lower() == ".exe" else Path(text).name
+        # Parse by the path's own syntax, not the host's: a Windows Ras.exe path
+        # recorded on Windows must give the same label when read on Linux.
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        path = PureWindowsPath(text) if "\\" in text or re.match(r"^[A-Za-z]:", text) else PurePosixPath(text)
+        parent = path.parent.name if path.suffix.lower() == ".exe" else path.name
         match = re.search(r"\d+(?:\.\d+)*(?:\s*Beta\s*\d+)?", parent)
         return match.group(0) if match else "unknown"
     return text

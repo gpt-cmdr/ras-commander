@@ -243,9 +243,17 @@ def test_gap_report_has_no_project_data_by_default(muncie, test_engine, tmp_path
     user = getpass.getuser()
     if len(user) > 3:
         forbidden.append(user)
+    # The bundle's fixed repository links contain "ras-commander", which is also
+    # a real login name (the CLB Slurm account); check user names outside them.
+    fixed_links = ("https://github.com/gpt-cmdr/ras-commander-fast-mesh",
+                   "https://github.com/gpt-cmdr/ras-commander")
+    scrubbed_text, scrubbed_bundle = text, bundle_text
+    for link in fixed_links:
+        scrubbed_text = scrubbed_text.replace(link, "")
+        scrubbed_bundle = scrubbed_bundle.replace(link, "")
     for item in forbidden:
-        assert item not in text, item
-        assert item not in bundle_text, item
+        assert item not in scrubbed_text, item
+        assert item not in scrubbed_bundle, item
 
 
 def test_gap_report_project_data_is_opt_in(muncie, test_engine, tmp_path):
@@ -359,7 +367,10 @@ def test_reference_version_label_drops_paths():
     from ras_commander.RasEngineQualification import _version_label
 
     assert _version_label("7.0.1") == "7.0.1"
+    # Windows and POSIX path syntax give the same label on any host OS.
     assert _version_label(r"C:\Users\someone\HEC\HEC-RAS\7.0.1\Ras.exe") == "7.0.1"
+    assert _version_label("C:/Program Files (x86)/HEC/HEC-RAS/6.6/Ras.exe") == "6.6"
+    assert _version_label("/opt/hec/hec-ras/7.0.1/Ras.exe") == "7.0.1"
 
 
 # -- regressions from PR #919 review (Greptile and CodeRabbit) ----------------
