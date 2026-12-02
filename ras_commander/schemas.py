@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.35"
+SCHEMA_VERSION = "1.36"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -323,6 +323,26 @@ DATAFRAME_SCHEMAS = {
             {"name": "storage_area", "dtype": "str", "description": "Associated storage-area name with surrounding whitespace removed."},
             {"name": "coordinates", "dtype": "list[tuple[float, float]]", "description": "Ordered (x, y) vertices in source coordinates and units, without CRS inference or rounding."},
             {"name": "coordinate_count", "dtype": "int", "description": "Declared vertex count, validated against the coordinate payload."},
+        ],
+    },
+    "geometry_junctions": {
+        "description": "1D junction blocks (Junct Name=) from plain-text geometry, in file order.",
+        "accessor": "GeomNetwork.get_junctions(geom_file)",
+        "source": "ras_commander.geom.GeomNetwork.GeomNetwork.get_junctions()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "name", "dtype": "str", "description": "Junction name with surrounding whitespace removed."},
+            {"name": "description", "dtype": "str", "description": "Junct Desc text before the trailing integer flags."},
+            {"name": "junction_flags", "dtype": "list[int]", "description": "Up to four trailing Junct Desc integer tokens, in file order, as read (not restricted to 0 and -1); empty when the block has no Junct Desc= record. The writer accepts 0 or -1. In a complete four-flag record the first is -1 for momentum and the last is -1 for unsteady junction hydraulics."},
+            {"name": "x", "dtype": "float", "description": "Junction X in source coordinates."},
+            {"name": "y", "dtype": "float", "description": "Junction Y in source coordinates."},
+            {"name": "text_x", "dtype": "float", "description": "Label X in source coordinates."},
+            {"name": "text_y", "dtype": "float", "description": "Label Y in source coordinates."},
+            {"name": "upstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing into the junction."},
+            {"name": "downstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing out of the junction."},
+            {"name": "lengths", "dtype": "list[float]", "description": "Junc L&A lengths across the junction, in file order."},
+            {"name": "angles", "dtype": "list[float | None]", "description": "Junc L&A angles in degrees; None when blank."},
         ],
     },
     "mesh_geometry_inventory": {

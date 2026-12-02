@@ -426,14 +426,21 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomBridge.get_approach_sections(geom, river, reach, station)` - Get approach sections
 - `GeomBridge.get_coefficients(geom, river, reach, station)` - Get coefficients
 - `GeomBridge.get_hydraulic_methods(geom, river, reach, station)` - Get bridge low-flow/high-flow method selections from `Bridge Culvert-`, `Deck Dist Width WeirC`, `BR Coef=`, and `WSPro=` records
-- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=...)` - Set bridge modeling approach method selections and related coefficients
+- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=..., wspro=...)` - Set bridge modeling approach method selections, related coefficients, and named WSPRO inputs
 - `GeomBridge.get_htab(geom, river, reach, station)` - Get HTAB settings
 
-Accepted `low_flow_method` values are `energy`, `momentum`, `yarnell`, and `wspro`.
+Accepted `low_flow_method` values are `highest_energy`, `energy`, `yarnell`, `wspro`, and `momentum`. They are stored in `BR Coef=` field 11 as 0, 1, 2, 3, and 6. HEC-RAS 7.0.2 computes momentum only for code 6, and code 0 keeps the highest energy answer among the computed methods. `get_hydraulic_methods()` decodes with the same table; any other code returns `low_flow_method=None`, keeps the integer in `low_flow_method_code`, and is preserved when other fields are written.
 Accepted `high_flow_method` values are `energy` and `pressure_weir`.
 Optional compute flags are `use_energy`, `use_momentum`, `use_yarnell`, and `use_wspro`.
 Optional coefficient fields include `momentum_cd`, `yarnell_k`, `pressure_flow_submerged_inlet_cd`, `pressure_flow_submerged_inlet_outlet_cd`, and positive `weir_coefficient`.
-Unsupported combinations, such as disabling the selected low-flow method or selecting Momentum/Yarnell without an existing or supplied coefficient, raise `ValueError`.
+Optional `wspro` is a dictionary of named WSPRO inputs, using the keys that `get_hydraulic_methods()` returns under `wspro`; it is merged into the opening's existing `WSPro=` record.
+Unsupported combinations, such as disabling the selected low-flow method, raise `ValueError`. HEC-RAS checks the inputs of every computed low-flow method, so the setter applies these checks when a call selects or enables a method:
+
+- Momentum requires `momentum_cd`, and Yarnell requires `yarnell_k`, from the call or the existing record.
+- WSPRO requires the left and right embankment top elevations, the left and right abutment toe elevations, the embankment top width (`bridge_opening_width`), and an abutment type from 1 to 4.
+- WSPRO abutment type 3 also requires `abutment_slope`. Angular wing walls require length (`wing_wall_width`) and angle; rounded wing walls require length and radius. Straight guide banks require length, offset, and skew (`guide_bank_angle`); elliptical guide banks require length and offset.
+
+The refusal names each missing input. The checks follow the WSPRO data description in the HEC-RAS 6.1 User's Manual ([Entering and Editing Bridge Data](https://www.hec.usace.army.mil/confluence/rasdocs/rasum/6.1/entering-and-editing-geometric-data/bridges-and-culverts/entering-and-editing-bridge-data)) and the data errors that HEC-RAS 7.0.2 geometry preprocessing reported for the Bridge Hydraulics example. No WSPRO value is defaulted, because the inputs describe the physical bridge. `validate=False` skips the checks.
 
 ### Culvert Methods
 
@@ -444,7 +451,7 @@ Unsupported combinations, such as disabling the selected low-flow method or sele
 - `GeomCulvert.get_adjacent_cross_sections(geom, river, reach, station)` - Find the nearest upstream and downstream cross sections around a structure
 - `GeomCulvert.set_adjacent_ineffective_flow(geom, river, reach, station, upstream_ineffective=None, downstream_ineffective=None, ...)` - Coordinate ineffective-flow writes on adjacent cross sections
 
-`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. The API preserves legacy field names `InletType` and `OutletType` for HEC-RAS `Chart #` and `Scale#`; `ChartID` and `ScaleID` aliases are also accepted. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
+`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. HEC-RAS `Chart #` and `Scale#` are the `ChartID` and `ScaleID` fields (RASMapper's names). `InletType` and `OutletType` are deprecated aliases: `get_culverts()` still returns them as duplicate columns, and authoring with only those names raises a `DeprecationWarning`. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
 
 ```python
 from ras_commander.geom.GeomCulvert import GeomCulvert
@@ -462,8 +469,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.013,
             "EntranceLoss": 0.5,
             "ExitLoss": 1.0,
-            "InletType": 1,
-            "OutletType": 1,
+            "ChartID": 1,
+            "ScaleID": 1,
             "UpstreamInvert": 25.1,
             "UpstreamStation": 996,
             "DownstreamInvert": 25.0,
@@ -494,8 +501,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.015,
             "EntranceLoss": 0.3,
             "ExitLoss": 1.0,
-            "InletType": 8,
-            "OutletType": 1,
+            "ChartID": 8,
+            "ScaleID": 1,
             "UpstreamInvert": 27.5,
             "DownstreamInvert": 27.0,
             "NumBarrels": 2,
@@ -517,6 +524,111 @@ Cross-section authoring and blocked-obstruction management.
 - `set_blocked_obstructions(geom_file, river, reach, rs, obstructions)` - Write blocked obstructions
 
 See the [Cross Section Builder](#cross-section-builder) section above for resolution order and fallback behavior.
+
+### Vertical faces
+
+`set_station_elevation()` accepts two consecutive points at the same station,
+which is how HEC-RAS represents a vertical face such as a wall or a vertical
+channel bank. The two points are written in the order given, so the order
+defines whether the face rises or falls. Stations must otherwise be
+non-decreasing in the order supplied: a decreasing station, or a third point at
+one station, raises `ValueError` before the file changes. When a bank station
+snaps to a vertical face, both points move with it.
+
+```python
+from ras_commander import GeomCrossSection
+
+sta_elev = GeomCrossSection.get_station_elevation(geom, river, reach, rs)
+# Wall at the left bank: 3 ft vertical drop into the channel.
+left_bank, _ = GeomCrossSection.get_bank_stations(geom, river, reach, rs)
+i = sta_elev.index[sta_elev["Station"] == left_bank][0]
+top = {"Station": left_bank, "Elevation": sta_elev.loc[i, "Elevation"] + 3.0}
+walled = pd.concat(
+    [sta_elev.iloc[:i], pd.DataFrame([top]), sta_elev.iloc[i:]], ignore_index=True
+)
+GeomCrossSection.set_station_elevation(geom, river, reach, rs, walled)
+```
+
+### Ineffective flow areas
+
+`get_ineffective_flow()` and `set_ineffective_flow()` read and write the
+`#XS Ineff=` record. When a cross section has no record, `set_ineffective_flow()`
+creates one in the layout HEC-RAS writes: the header (`#XS Ineff= 2 , 0` for
+normal mode, `#XS Ineff= 1 ,-1` for blocked mode), 8-character fixed-width
+`left right elevation` triplets, and `Permanent Ineff=` with one `T`/`F` per row.
+The record goes directly after the `#Mann=` data (after `Levee=` when present)
+and before `Bank Sta=`. Values use the shortest text that fits each field
+(`210`, `81.9`, `952.5518`).
+
+- Normal mode (`fmt_flag=0`): exactly two rows. Row 0 is the left area, with the
+  left activation station in `right_station`; row 1 is the right area, with the
+  right activation station in `left_station`. Use NaN for the unbounded outer
+  endpoint, and NaN station and elevation for an undefined side.
+- Blocked mode (`fmt_flag=-1`): one row per block, with
+  `left_station < right_station`, in ascending, non-overlapping order.
+
+```python
+blocks = pd.DataFrame({
+    "left_station": [0.0, 1190.25],
+    "right_station": [412.5, 1700.0],
+    "elevation": [952.55, 951.0],
+})
+GeomCrossSection.set_ineffective_flow(
+    geom, "White", "Muncie", "15696.24", blocks,
+    fmt_flag=-1, permanent_flags=[False, True],
+)
+```
+
+## GeomNetwork
+
+Author 1D river network topology: reaches (`River Reach=` blocks with their
+centerline and cross sections) and junctions (`Junct Name=` blocks).
+
+### Methods
+
+- `get_junctions(geom_file)` - Read junctions as a DataFrame: `name`,
+  `description`, `junction_flags`, `x`, `y`, `text_x`, `text_y`, `upstream`,
+  `downstream`, `lengths`, `angles`
+- `add_reach(geom_file, river, reach, centerline, cross_sections=None, text_xy=None, reverse_text=False, create_backup=True)` -
+  Append a reach after the last existing reach. `centerline` is ordered upstream
+  to downstream. `cross_sections` holds `build_cross_section()` results or native
+  node blocks (text or lines starting with `Type RM Length L Ch R =`) in
+  descending river-station order. A `User Specified Reach Order=` list, when
+  present, gains the new reach.
+- `add_junction(geom_file, name, upstream, downstream, lengths, angles=None, location=None, text_location=None, description="", junction_flags=(0, 0, -1, 0), create_backup=True)` -
+  Connect existing reaches. A junction is a confluence (several upstream
+  reaches, one downstream) or a flow split (one upstream, several downstream).
+  `lengths` holds one value per reach on the multi-reach side. The default flags
+  are those HEC-RAS 6.5 writes for a new energy junction. The first flag is `-1`
+  for the momentum method, and the last is `-1` to turn on unsteady junction
+  hydraulics.
+
+The text layout matches the HEC-RAS 6.30 and 6.50 example geometries byte for
+byte: removing a reach and its junction from `JunctionHydraulics.g02` or
+`Manning'snCalibra.g01` and adding them back with these methods reproduces the
+original file. Text authoring does not establish hydraulic validity; run
+`GeomPreprocessor.run_geometry_preprocessor()` or a plan to confirm that HEC-RAS
+accepts the network.
+
+```python
+from ras_commander import GeomCrossSection, GeomNetwork
+
+xs = [
+    GeomCrossSection.build_cross_section(
+        river="Trib", reach="Lower", rs=rs, station_elevation=profile,
+        bank_left=40, bank_right=60, n_lob=0.06, n_channel=0.035, n_rob=0.06,
+        length_left=200, length_channel=200, length_right=200,
+    )
+    for rs in ("0.5", "0.3")
+]
+GeomNetwork.add_reach(geom, "Trib", "Lower", [(0.45, 0.5), (0.40, 0.47)], cross_sections=xs)
+GeomNetwork.add_junction(
+    geom, "Confluence",
+    upstream=[("Main", "Upper"), ("Trib", "Lower")],
+    downstream=[("Main", "Lower")],
+    lengths=[100, 120],
+)
+```
 
 ## GeomBridge
 

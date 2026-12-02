@@ -380,12 +380,13 @@ class GeomLateral:
         *,
         create_backup: bool = True,
     ) -> Optional[Path]:
-        """Replace the connection inventory losslessly, preserving unrelated text.
+        """Replace the connection inventory while preserving unrelated text.
 
-        Omitted rows remove their connection. RawBlock is authoritative; every
-        supplied decoded column must agree with it (except positional StartLine
-        and EndLine). To edit physical inputs use focused authoring methods and
-        read again, rather than editing only a nested table. Validation precedes
+        Omitted rows remove their connection. Edits to existing blocks update
+        their native last-edited record. RawBlock is authoritative for validation.
+        Each supplied decoded column must agree with it, except for StartLine
+        and EndLine. Use the focused connection setters for edits to physical
+        inputs, then read the updated inventory. Validation precedes
         backup creation. Return the existing geometry backup convention.
 
         Args:
@@ -433,11 +434,16 @@ class GeomLateral:
             replacements[row["Name"]] = raw
         # Preserve source positions and unrelated records, then append new rows.
         pieces = []
+        edited_names = set()
         cursor = 0
-        for start, end, _, header in blocks:
+        for start, end, original_block, header in blocks:
             pieces.extend(lines[cursor:start])
-            if header["Name"] in replacements:
-                pieces.append(replacements[header["Name"]])
+            name = header["Name"]
+            if name in replacements:
+                replacement = replacements[name]
+                pieces.append(replacement)
+                if replacement.splitlines() != "".join(original_block).splitlines():
+                    edited_names.add(name)
             cursor = end
         pieces.extend(lines[cursor:])
         additions = [replacements[n] for n in replacements if n not in original_names]
@@ -469,6 +475,15 @@ class GeomLateral:
                         raise ValueError(
                             f"{row['Name']}: {column} does not agree with RawBlock"
                         )
+        if edited_names:
+            updated = proposed.splitlines(keepends=True)
+            edited_starts = [
+                start for start, _, _, header in GeomLateral._iter_connection_blocks(updated)
+                if header["Name"] in edited_names
+            ]
+            for start in reversed(edited_starts):
+                GeomLateral._stamp_connection(updated, start)
+            proposed = "".join(updated)
         backup = GeomParser.create_backup(geom_file) if create_backup else None
         # safe_write_geometry normalizes mixed newlines; this exact-byte writer
         # deliberately preserves every retained raw record and unrelated byte.
@@ -954,6 +969,23 @@ class GeomLateral:
             ):
                 return start_idx, end_idx, block_lines, header_data
         return None
+
+    @staticmethod
+    def _stamp_connection(lines: List[str], start: int) -> None:
+        """Update the connection stamp before committing an edit."""
+        end = next(
+            (i for i in range(start + 1, len(lines))
+             if GeomLateral._is_connection_block_terminator(lines[i])),
+            len(lines),
+        )
+        key = "Connection Last Edited Time"
+        if not any(line.startswith(f"{key}=") for line in lines[start + 1:end]):
+            end = next(
+                (i for i in range(start + 1, end)
+                 if lines[i].startswith(("Connection Up SA=", "From Storage Area=", "From 2D Area="))),
+                end,
+            )
+        GeomParser._stamp_structure_edit_time(lines, start + 1, end, key)
 
     @staticmethod
     def _find_connection_profile_marker(block_lines: List[str]) -> Optional[Tuple[int, str, int]]:
@@ -1927,6 +1959,7 @@ class GeomLateral:
         backup_path = geom_file.with_suffix(geom_file.suffix + ".bak")
         backup_path.write_text("".join(lines), encoding="utf-8")
         out_lines = abs_lines[:replace_start] + new_lines + abs_lines[replace_end:]
+        GeomLateral._stamp_connection(out_lines, start_idx)
         _write_ras_text(geom_file, "".join(out_lines), encoding="utf-8")
 
         return {
@@ -2068,6 +2101,7 @@ class GeomLateral:
                 lines[profile_idx] = f"#Conn Weir Sta/Elev= {len(sta_elev_df)}{line_ending}"
 
             lines[data_start:data_end] = new_data_lines
+            GeomLateral._stamp_connection(lines, start_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -2267,11 +2301,17 @@ class GeomLateral:
 
             existing = GeomLateral._find_connection_block(lines, connection_name)
             if existing is not None:
-                start_idx, end_idx, _, _ = existing
-                lines[start_idx:end_idx] = new_block
+                start_idx, end_idx, old_block, _ = existing
+                old_stamp = next(
+                    (line for line in old_block if line.startswith("Connection Last Edited Time=")),
+                    None,
+                )
+                if old_stamp is not None:
+                    new_block.insert(2, old_stamp)
             else:
-                insert_at = GeomLateral._connection_insert_index(lines)
-                lines[insert_at:insert_at] = new_block
+                start_idx = end_idx = GeomLateral._connection_insert_index(lines)
+            GeomLateral._stamp_connection(new_block, 0)
+            lines[start_idx:end_idx] = new_block
 
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
@@ -2454,6 +2494,7 @@ class GeomLateral:
                     insert_before = end_idx
                 lines[insert_before:insert_before] = new_gate_lines
 
+            GeomLateral._stamp_connection(lines, start_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3119,6 +3160,7 @@ class GeomLateral:
         else:
             lines[end_idx:end_idx] = new_bridge_lines
 
+        GeomLateral._stamp_connection(lines, start_idx)
         return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
     @staticmethod

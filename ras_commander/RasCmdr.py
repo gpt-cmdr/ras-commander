@@ -1882,6 +1882,155 @@ class RasCmdr:
         return True
 
     @staticmethod
+    def _fresh_compute_messages(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> str:
+        """Return compute messages this run wrote, or ``""``.
+
+        Reads ``Results/Summary/Compute Messages (text)`` from the plan HDF
+        when the HDF is new or changed since launch, else a compute-message
+        text file modified during the run. An HDF that cannot be read falls
+        through to the text files. Never raises.
+        """
+        plan = RasUtils.normalize_ras_number(plan_number)
+        folder = Path(compute_ras.project_folder)
+        name = compute_ras.project_name
+        hdf_path = folder / f"{name}.p{plan}.hdf"
+        try:
+            import h5py
+
+            if (
+                hdf_path.is_file()
+                and hdf_path.stat().st_mtime >= float(start_time) - 2.0
+                and RasCmdr._result_artifact_changed_since(hdf_path, prior_result_snapshot)
+            ):
+                with h5py.File(hdf_path, "r") as hdf:
+                    dataset = hdf.get("Results/Summary/Compute Messages (text)")
+                    if dataset is not None:
+                        raw = dataset[()]
+                        if hasattr(raw, "__len__") and not isinstance(raw, (bytes, str)):
+                            raw = raw[0] if len(raw) else b""
+                        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                        if text.strip():
+                            return text
+        except Exception as exc:  # an unreadable HDF must not hide the text report
+            logger.debug("Could not read HDF compute messages for plan %s: %s", plan, exc)
+        try:
+            for suffix in (".computeMsgs.txt", ".comp_msgs.txt"):
+                path = folder / f"{name}.p{plan}{suffix}"
+                if path.is_file() and path.stat().st_mtime >= float(start_time) - 1.0:
+                    return path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:  # diagnostics must not mask the run outcome
+            logger.debug("Could not read compute messages for plan %s: %s", plan, exc)
+        return ""
+
+    @staticmethod
+    def _record_terminal_failures(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach HEC-RAS's own termination records to a run. Never raises.
+
+        HEC-RAS can stop an unsteady run early (for example
+        ``Pipe Flow Solution went unstable in system: ...`` followed by
+        ``Unsteady Flow Simulation Terminated``), write a complete-looking
+        plan HDF and exit 0. These exact records (``ResultsParser``
+        ``CLASSIFIED_ERROR_PATTERNS``) in messages this run wrote are added
+        to ``execution_details["terminal_messages"]`` and ``failure_detail``
+        and logged at ERROR.
+        """
+        from .results.ResultsParser import ResultsParser
+
+        messages = RasCmdr._fresh_compute_messages(
+            compute_ras, plan_number, start_time, prior_result_snapshot
+        )
+        if not messages:
+            return []
+        try:
+            diagnostics = ResultsParser.parse_compute_messages(messages)["diagnostics"]
+        except Exception as exc:
+            logger.debug("Could not parse compute messages: %s", exc)
+            return []
+        terminal = [
+            item["message"]
+            for item in diagnostics
+            if item.get("severity") == "error"
+            and item.get("reason_code") in ResultsParser.CLASSIFIED_ERROR_PATTERNS
+        ]
+        if not terminal:
+            return []
+        summary = "HEC-RAS terminated the computation: " + "; ".join(terminal)
+        logger.error("Plan %s: %s", RasUtils.normalize_ras_number(plan_number), summary)
+        execution_details["terminal_messages"] = list(terminal)
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return terminal
+
+    @staticmethod
+    def _snapshot_data_errors(
+        compute_ras: 'RasPrj', plan_number: Union[str, Number]
+    ) -> Optional[tuple]:
+        """Snapshot an existing ``.p##.data_errors.txt`` before a launch. Never raises."""
+        from ._data_errors import data_errors_identity
+
+        try:
+            return data_errors_identity(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+            )
+        except Exception as exc:
+            logger.debug("Could not snapshot HEC-RAS data errors: %s", exc)
+            return None
+
+    @staticmethod
+    def _record_data_errors(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_identity: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach a fresh ``.p##.data_errors.txt`` report to a failed run.
+
+        HEC-RAS records why it rejected the model data only in that file, so
+        a failed run otherwise reports just a verification failure. Adds
+        ``data_errors`` to ``execution_details``, appends a summary to
+        ``failure_detail`` and logs it at ERROR. Never raises.
+
+        ``prior_identity`` is the report's identity before the launch (from
+        ``_snapshot_data_errors``); a report this run did not rewrite is
+        ignored, so a quick retry never inherits an earlier failure.
+        """
+        from ._data_errors import log_data_errors, read_data_errors, summarize_data_errors
+
+        try:
+            path, messages = read_data_errors(
+                Path(compute_ras.project_folder),
+                compute_ras.project_name,
+                RasUtils.normalize_ras_number(plan_number),
+                modified_after=start_time,
+                prior_identity=prior_identity,
+            )
+        except Exception as exc:  # diagnostics must not mask the failure
+            logger.debug("Could not read HEC-RAS data errors: %s", exc)
+            return []
+        if not messages:
+            return []
+        log_data_errors(path, messages)
+        execution_details["data_errors"] = list(messages)
+        summary = "HEC-RAS data errors: " + summarize_data_errors(messages)
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return messages
+
+    @staticmethod
     def _verify_result(
         plan_number: Union[str, Number],
         ras_object: 'RasPrj',
@@ -3507,9 +3656,9 @@ class RasCmdr:
                 Set to True when geometry has been modified to force recomputation of preprocessor files.
             force_geompre (bool, optional): Force full geometry reprocessing. Defaults to False.
                 Clears .c## files and requests native complete-geometry processing via
-                RasProcess.exe before running the plan. The geometry HDF is preserved:
-                ras-commander does not selectively delete solver-owned datasets, and the
-                land-cover and terrain associations remain intact.
+                RasProcess.exe before running the plan. During the plan run, HEC-RAS
+                recomputes all internal-boundary rating curves. The original plan
+                flags are restored after the run.
                 Implies force_rerun: the currency check compares only .p##/.g##/.u## mtimes against
                 the results HDF, so it cannot detect changes to land-cover sidecars. Skipping
                 would silently drop the reprocessing request. The RasProcess.exe request is
@@ -3663,6 +3812,10 @@ class RasCmdr:
                 messages for errors.
             - Execution failures are returned as
                 ``ComputeResult(success=False)`` with structured failure evidence.
+                A fresh ``<project>.p##.data_errors.txt`` written by the run
+                (HEC-RAS rejected the model data) fails the run regardless of
+                ``verify``; its entries are in ``execution_details["data_errors"]``
+                and ``failure_detail``.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -3699,7 +3852,10 @@ class RasCmdr:
         _active_failure_stage = None
         _deadline_monotonic = None
         _prior_result_artifact_snapshot = None
+        _prior_data_errors_identity = None
         _single_plan_guard = None
+        _original_preprocessor_plan = None
+        _original_preprocessor_plan_stat = None
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -3843,8 +3999,15 @@ class RasCmdr:
                 compute_ras = ras_obj
                 compute_prj_path = ras_obj.prj_file
 
-            # Determine the plan path
-            compute_plan_path = Path(plan_number) if isinstance(plan_number, (str, Path)) and Path(plan_number).is_file() else RasPlan.get_plan_path(plan_number, compute_ras)
+            # Resolve a plan in the staged project even when the caller gave a source path.
+            if dest_folder is not None:
+                compute_plan_path = RasPlan.get_plan_path(
+                    RasUtils.normalize_ras_number(plan_number), compute_ras,
+                )
+            elif isinstance(plan_number, (str, Path)) and Path(plan_number).is_file():
+                compute_plan_path = Path(plan_number)
+            else:
+                compute_plan_path = RasPlan.get_plan_path(plan_number, compute_ras)
 
             if not compute_prj_path or not compute_plan_path:
                 logger.error(f"Could not find project file or plan file for plan {plan_number}")
@@ -4002,11 +4165,13 @@ class RasCmdr:
             if force_geompre:
                 # Preserve the geometry HDF and its associations. Clear only .c##
                 # files, then ask HEC-RAS to perform complete geometry processing.
-                from .RasCurrency import RasCurrency
                 from .geom import GeomPreprocessor
                 try:
-                    geom_hdf_path = RasCurrency.get_geom_hdf_path(plan_number, compute_ras)
                     GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
+                    geometry_number = GeomPreprocessor._resolve_geometry_number(
+                        Path(compute_plan_path), str(plan_number), compute_ras,
+                    )
+                    geom_hdf_path = Path(compute_plan_path).with_suffix(f".g{geometry_number}.hdf")
                     logger.debug(f"Force-cleared .c## geometry preprocessor files for plan: {plan_number}")
 
                     # Best effort: RasProcess.exe may be absent, or CompleteGeometry
@@ -4113,7 +4278,9 @@ class RasCmdr:
             try:
                 if dialog_watchdog:
                     from .RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
+                    # Watch only the launcher this call starts and its RAS
+                    # descendants, never HEC-RAS runs other sessions started.
+                    _watchdog = DialogWatchdog(owned_only=True)
                     _watchdog.start()
 
                 # Both callback and non-callback runs use one exact launch
@@ -4192,6 +4359,14 @@ class RasCmdr:
                             _single_plan_guard.to_dict()
                         )
 
+                    if force_geompre:
+                        _active_failure_stage = "force_geometry_plan_flags"
+                        _original_preprocessor_plan_stat = Path(compute_plan_path).stat()
+                        _original_preprocessor_plan = Path(compute_plan_path).read_bytes()
+                        RasPlan._update_geom_preprocessor_file(
+                            compute_plan_path, run_htab=-1, use_ib_tables=0,
+                        )
+
                     # Re-prove the selected executable after process preflight
                     # so the digest-to-launch interval contains only the
                     # targeted result cleanup and immediate Popen call.
@@ -4241,6 +4416,11 @@ class RasCmdr:
                     )
                     _prior_result_artifact_snapshot = (
                         RasCmdr._snapshot_result_artifact(selected_result_path)
+                    )
+                    # A report left by an earlier run must never be read as
+                    # this run's failure, even when it is seconds old.
+                    _prior_data_errors_identity = RasCmdr._snapshot_data_errors(
+                        compute_ras, plan_number
                     )
                     # The public max_runtime budget measures the engine launch
                     # and completion path. Executable hashing, exact-plan
@@ -4863,8 +5043,90 @@ class RasCmdr:
                 )
                 _success = False
 
+            if _original_preprocessor_plan is not None and not (
+                not _did_execute or not _launch_observed or _execution_quiesced
+            ):
+                # A surviving launcher could read restored reuse-enabled flags
+                # before the forced run ends. Keep the forced flags in place,
+                # save the original plan bytes, and report the recovery path.
+                _plan_recovery_path = Path(compute_plan_path).with_name(
+                    Path(compute_plan_path).name + ".force_geompre.original"
+                )
+                try:
+                    _plan_recovery_path.write_bytes(_original_preprocessor_plan)
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place. "
+                        "Confirm all owned processes have stopped, then restore "
+                        f"{compute_plan_path} from {_plan_recovery_path}."
+                    )
+                    _execution_details["force_geometry_plan_recovery_path"] = str(
+                        _plan_recovery_path
+                    )
+                except OSError as recovery_error:
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place, "
+                        f"and the original plan could not be saved to "
+                        f"{_plan_recovery_path}: {recovery_error}"
+                    )
+                _success = False
+                if _execution_details["failure_stage"] is None:
+                    _execution_details.update(
+                        failure_stage="force_geometry_plan_restore",
+                        failure_type="UnprovedQuiescence",
+                        failure_detail=_plan_recovery_detail,
+                    )
+                logger.critical(_plan_recovery_detail)
+            elif _original_preprocessor_plan is not None:
+                try:
+                    GeomPreprocessor._restore_plan_file(
+                        Path(compute_plan_path), _original_preprocessor_plan,
+                    )
+                    # Temporary flags do not make computed results older than the plan.
+                    os.utime(compute_plan_path, ns=(
+                        _original_preprocessor_plan_stat.st_atime_ns,
+                        _original_preprocessor_plan_stat.st_mtime_ns,
+                    ))
+                except (OSError, RuntimeError) as restore_error:
+                    _success = False
+                    if _execution_details["failure_stage"] is None:
+                        _execution_details.update(
+                            failure_stage="force_geometry_plan_restore",
+                            failure_type=type(restore_error).__name__,
+                            failure_detail=str(restore_error),
+                        )
+                    logger.error("Could not restore forced geometry plan flags: %s", restore_error)
+
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False
+
+            # HEC-RAS stops on rejected model data and explains why only in a
+            # fresh .p##.data_errors.txt. Without verify=True such a run would
+            # otherwise be reported as an unverified success.
+            if _did_execute and 'compute_ras' in locals():
+                if RasCmdr._record_data_errors(
+                    compute_ras,
+                    plan_number,
+                    start_time,
+                    _execution_details,
+                    prior_identity=_prior_data_errors_identity,
+                ) and _success:
+                    _success = False
+                    _execution_details["failure_stage"] = "hec_ras_data_errors"
+                    _execution_details["failure_type"] = "HecRasDataError"
+                # An unstable run that HEC-RAS stopped early still writes a
+                # plan HDF and exits 0; its own termination record decides.
+                if RasCmdr._record_terminal_failures(
+                    compute_ras,
+                    plan_number,
+                    start_time,
+                    _execution_details,
+                    prior_result_snapshot=_prior_result_artifact_snapshot,
+                ) and _success:
+                    _success = False
+                    _execution_details["failure_stage"] = "hec_ras_simulation_terminated"
+                    _execution_details["failure_type"] = "HecRasSimulationTerminated"
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes
