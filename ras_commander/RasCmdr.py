@@ -141,6 +141,50 @@ class RasCmdr:
         return os.name == "nt"
 
     @staticmethod
+    def _current_windows_session_id() -> Optional[int]:
+        """Return this process's Windows session ID, or None if unknown."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            session_id = wintypes.DWORD()
+            if not kernel32.ProcessIdToSessionId(
+                kernel32.GetCurrentProcessId(),
+                ctypes.byref(session_id),
+            ):
+                return None
+            return int(session_id.value)
+        except Exception as exc:  # pragma: no cover - platform-specific
+            logger.debug("Could not read the Windows session ID: %s", exc)
+            return None
+
+    @staticmethod
+    def _warn_if_session_zero(plan_number) -> Optional[int]:
+        """Warn when Ras.exe would start in non-interactive Windows session 0.
+
+        Services, SSH sessions and scheduled tasks that run without an
+        interactive logon use session 0. HEC-RAS can stop there at a modal
+        dialog that no user can see and that the dialog watchdog did not
+        dismiss in testing, so the run waits until ``max_runtime``.
+        """
+        session_id = RasCmdr._current_windows_session_id()
+        if session_id == 0:
+            logger.warning(
+                "Plan %s is being launched from Windows session 0 (a service, "
+                "an SSH session, or a scheduled task without an interactive "
+                "logon). HEC-RAS can stop at a modal dialog in session 0 that "
+                "cannot be dismissed, and the run then waits until max_runtime "
+                "(indefinitely when max_runtime is None). Run compute_plan() "
+                "from an interactive desktop session, or set max_runtime. "
+                "See: https://rascommander.info/ras/user-guide/plan-execution/",
+                plan_number,
+            )
+        return session_id
+
+    @staticmethod
     def _ras_version_tuple(ras_object: 'RasPrj') -> Optional[tuple[int, int, int]]:
         """Resolve a numeric release from an initialized RAS object."""
         candidates = []
@@ -3614,6 +3658,7 @@ class RasCmdr:
 
             # Execute the HEC-RAS command
             start_time = None
+            RasCmdr._warn_if_session_zero(plan_number)
             try:
                 if dialog_watchdog:
                     from .RasDialogWatchdog import DialogWatchdog
