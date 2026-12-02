@@ -31,9 +31,12 @@ fails and the overall result reports failure.
 The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
 bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
 installation and a compatible `fast-unsteady` CLI with the `capabilities` and
-`solve` commands. The P1 engine supports a subset of US customary 1D
-finite-difference plans. The CLI reports supported features and refusals for
-the specific bundle. Keep referenced model inputs and output paths local to the
+`solve` commands. The CLI routes each plan by its content: 1D
+finite-difference, 1D finite-volume (including bridges and culverts), 2D
+diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
+diffusion-wave area through lateral structures. The CLI reports supported
+features and refusals for the specific bundle; see
+[Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
 project when comparing independent copies.
 
 ```python
@@ -97,6 +100,42 @@ installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commande
 passes the setting to the Rust process and checks that the CLI reports loading
 the DLL. The report gives both wall times and the Rust solve process and
 engine times, with the native unsteady computation time when the HDF records it.
+
+### Deploy the CLI for finite-volume and 2D plans
+
+Finite-volume and 2D plans have these deployment requirements. 1D
+finite-difference plans run in either CLI build.
+
+- **Use the `mkl-link` build** (`cargo build --release -p fast-unsteady-cli
+  --features mkl-link`). The default build refuses finite-volume and 2D plans
+  with `route.backend_unavailable`.
+- **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
+  The CLI links it dynamically and cannot start without it, even for
+  `capabilities`. RAS Commander passes its environment to the CLI unchanged.
+- **MKL thread variables are not needed.** The CLI sets the solver thread
+  count itself, so `MKL_NUM_THREADS`, `OMP_NUM_THREADS` and `MKL_DYNAMIC` can
+  stay unset.
+- **Allow for 2D runtimes.** A 2D solve can take minutes; set `max_runtime`
+  to fit the mesh.
+- **Validate 2D at one core.** The Rust 2D engines run on one core, and 2D
+  results are reproducible bit for bit only at a fixed core count. Keep
+  `num_cores=1` in `RasValidate.compare_engines()` for 2D plans.
+
+A refused plan fails before the Rust solve, and RAS Commander reports the CLI's
+refusal payload unchanged. Besides the existing feature keys, the routed CLI
+reports keys such as these:
+
+| Key | Meaning |
+|---|---|
+| `route.backend_unavailable` | The CLI build has no finite-volume or 2D solver backend. |
+| `route.unqualified_feature` | The routed engine is not qualified for a feature the bundle uses; the detail names it. |
+| `route.model_rejected` | The 2D model rejected the plan; the detail gives the reason. |
+| `plan.2d_with_fv1d` | Finite-volume 1D reaches with 2D areas. |
+| `plan.2d_equation_set` | A 2D equation set other than diffusion wave or uncoupled SWE-ELM. |
+| `plan.2d_matrix_solver` | A 2D matrix solver other than PARDISO. |
+| `plan.2d_adaptive_time_step` | A Courant-controlled computation interval. |
+| `geometry.2d_multiple_areas` | More than one 2D flow area. |
+| `ic.2d_startup_mode` | A restart or other non-computed 2D start. |
 
 
 ## HEC-RAS 7.0.2 single-plan execution

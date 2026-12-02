@@ -264,6 +264,13 @@ alone does not identify a development checkout.
   opt-in fast-unsteady CLI. `RasValidate.compare_engines()` computes independent
   project copies, reports dataset parity and timings, and preserves the comparison
   evidence. See [plan execution](../user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
+  With `dialog_watchdog` on, its native preprocessing acknowledges only the
+  HEC-RAS 7.0.2 bridge-curve regeneration notice, and only in the launched
+  process tree, through
+  `DialogWatchdog(owned_only=True)` and the new keyword-only
+  `DialogWatchdog(allowed_dialog=(title, body))` filter. The equivalent
+  `RasPreprocess.preprocess_plan(acknowledge_bridge_reprocess=True)` option is
+  off by default.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

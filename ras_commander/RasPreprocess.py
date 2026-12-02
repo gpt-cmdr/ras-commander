@@ -675,8 +675,11 @@ class RasPreprocess:
         if acknowledge_bridge_reprocess:
             from .RasDialogWatchdog import DialogWatchdog
 
+            # Only this launch's process tree: never answer a dialog raised
+            # by another HEC-RAS session on the host.
             with DialogWatchdog(
-                owned_parent_pid=process.pid,
+                pids={process.pid},
+                owned_only=True,
                 allowed_dialog=_BRIDGE_REPROCESS_DIALOG,
             ):
                 signal_detected = monitor.monitor_until_signal(process)

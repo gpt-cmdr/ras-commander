@@ -225,3 +225,65 @@ def test_rejected_dialog_handle_is_not_remembered(monkeypatch):
 
     assert 101 not in watchdog._seen_hwnds
     assert watchdog.dismissed == []
+
+
+def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monkeypatch):
+    import pandas as pd
+
+    pre = importlib.import_module("ras_commander.RasPreprocess")
+    watchdog_module = importlib.import_module("ras_commander.RasDialogWatchdog")
+    created = []
+
+    class Recorder:
+        def __init__(self, pids=None, *args, **kwargs):
+            created.append((set(pids or ()), kwargs))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    process = SimpleNamespace(pid=1234, returncode=1)
+    process.poll = lambda: process.returncode
+    ras = SimpleNamespace(
+        project_folder=tmp_path, project_name="fixture", ras_exe_path=tmp_path / "Ras.exe",
+        plan_df=pd.DataFrame([{"plan_number": "01", "Geom File": "g03"}]),
+        check_initialized=lambda: None,
+    )
+    for filename in ["fixture.prj", "fixture.p01", "Ras.exe"]:
+        (tmp_path / filename).write_text("fixture")
+    monkeypatch.setattr(RasPreprocess, "_plan_precipitation_mode", lambda *_a: "none")
+    monkeypatch.setattr(RasPreprocess, "_missing_land_classification_files", lambda *_a: [])
+    monkeypatch.setattr(pre.subprocess, "Popen", lambda *_a, **_k: process)
+    monkeypatch.setattr(RasPreprocess, "_terminate_process_tree", lambda _p: None)
+    monkeypatch.setattr(watchdog_module, "DialogWatchdog", Recorder)
+
+    class Monitor:
+        blocked_reason = None
+        signal_source = None
+        enable_detailed_logging = staticmethod(lambda _plan: True)
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def monitor_until_signal(self, _process):
+            return False
+
+    monkeypatch.setattr(pre, "BcoMonitor", Monitor)
+    RasPreprocess.preprocess_plan(
+        "01", ras_object=ras, clear_existing=False, acknowledge_bridge_reprocess=True
+    )
+
+    assert len(created) == 1
+    pids, kwargs = created[0]
+    assert pids == {1234}
+    assert kwargs["owned_only"] is True
+    assert kwargs["allowed_dialog"] == pre._BRIDGE_REPROCESS_DIALOG
+
+
+def test_owned_allowed_dialog_watchdog_keeps_both_filters():
+    watchdog = DialogWatchdog(owned_only=True, allowed_dialog=("HEC-RAS", "expected notice"))
+
+    assert watchdog.owned_only is True
+    assert watchdog._allowed_dialog == ("HEC-RAS", "expected notice")
