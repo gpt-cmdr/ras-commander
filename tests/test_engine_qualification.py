@@ -240,20 +240,22 @@ def test_gap_report_has_no_project_data_by_default(muncie, test_engine, tmp_path
         xy = f[f"Geometry/2D Flow Areas/{AREA}/Cells Center Coordinate"][:10]
     forbidden = [AREA, "Muncie", str(muncie), str(tmp_path), muncie.name + ".g02"]
     forbidden += [f"{int(v)}" for v in xy.ravel() if abs(v) >= 1000]
+    for item in forbidden:
+        assert item not in text, item
+        assert item not in bundle_text, item
+    # The user name may coincide with a fixed product identifier: the CLB Slurm
+    # login is "ras-commander", which also appears in the report's repository
+    # links and schema IDs. Check it as a standalone token outside the links.
+    import re
+
     user = getpass.getuser()
     if len(user) > 3:
-        forbidden.append(user)
-    # The bundle's fixed repository links contain "ras-commander", which is also
-    # a real login name (the CLB Slurm account); check user names outside them.
-    fixed_links = ("https://github.com/gpt-cmdr/ras-commander-fast-mesh",
-                   "https://github.com/gpt-cmdr/ras-commander")
-    scrubbed_text, scrubbed_bundle = text, bundle_text
-    for link in fixed_links:
-        scrubbed_text = scrubbed_text.replace(link, "")
-        scrubbed_bundle = scrubbed_bundle.replace(link, "")
-    for item in forbidden:
-        assert item not in scrubbed_text, item
-        assert item not in scrubbed_bundle, item
+        token = re.compile(rf"(?<![\w-]){re.escape(user)}(?![\w-])")
+        for content in (text, bundle_text):
+            for link in ("https://github.com/gpt-cmdr/ras-commander-fast-mesh",
+                         "https://github.com/gpt-cmdr/ras-commander"):
+                content = content.replace(link, "")
+            assert not token.search(content), user
 
 
 def test_gap_report_project_data_is_opt_in(muncie, test_engine, tmp_path):
