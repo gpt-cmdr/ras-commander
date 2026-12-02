@@ -72,6 +72,11 @@ INFILTRATION_PRODUCTS = {
 }
 
 
+def GeomParser_type_code(line: str) -> str:
+    """Section type code of a ``Type RM Length L Ch R =`` header (``"1"``..``"6"``)."""
+    return line.split("=", 1)[1].split(",", 1)[0].strip()
+
+
 def _semantic(value):
     """Preserve values while ignoring fixed-string width and compound padding."""
     if isinstance(value, np.ndarray):
@@ -303,12 +308,29 @@ def snapshot(
         "native_perimeters": {},
         "contract_qualified": True,
     }
-    result["features"]["Geometry/Structures"] += sum(
-        line.startswith(
-            ("SA/2D Area Conn=", "Bridge Culvert-", "IW Pilot Flow=", "Lat Struct=")
-        )
+    # HEC-RAS writes one Geometry/Structures/Attributes row per structure:
+    # bridges and culverts (``Bridge Culvert-``, section types 2-4), inline
+    # structures (``IW Pilot Flow=``, type 5), lateral structures (type 6
+    # sections, which carry no other marker line) and connections.
+    lateral_structures = sum(
+        line.startswith("Type RM Length L Ch R =")
+        and GeomParser_type_code(line) == "6"
         for line in lines
     )
+    bridge_culverts = sum(line.startswith("Bridge Culvert-") for line in lines)
+    result["features"]["Geometry/Structures"] += (
+        bridge_culverts
+        + lateral_structures
+        # ``SA/2D Area Conn=`` and ``Lat Struct=`` do not occur in native
+        # geometries; they stay recognized so such text is never under-counted.
+        + sum(
+            line.startswith(("SA/2D Area Conn=", "IW Pilot Flow=", "Lat Struct="))
+            for line in lines
+        )
+    )
+    # Native 7.0.2 builds Structures/Property Tables for bridges and culverts
+    # only; inline, lateral and connection structures have none.
+    result["bridge_culverts"] = bridge_culverts
     # A malformed structure block can lack its normal feature marker. Only
     # ordinary cross-section type 1 is understood in the structure-free scope.
     from .GeomParser import GeomParser
@@ -1255,10 +1277,13 @@ def validate(
                     path, "Internal Faces", count, "Reference Line ID", "Face Index"
                 )
                 pair(path, "Terrain Profiles", count, 2)
-        if expected.get("requires_1d_structure_curves"):
-            path = "Geometry/Structures/Property Tables"
-            if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
-                missing.append(path)
+            elif path.endswith("Structures"):
+                # Only bridges and culverts get native property tables.
+                if expected.get("bridge_culverts", count) and (
+                    f"{path}/Property Tables" not in hdf
+                    or not len(hdf[f"{path}/Property Tables"])
+                ):
+                    missing.append(f"{path}/Property Tables")
         if expected["manning_regions"]:
             path = "Geometry/Land Cover (Manning's n)"
             changed.extend(
@@ -1283,6 +1308,12 @@ def validate(
                     active,
                     {i: region["areas"] for i, region in enumerate(interactions)},
                 )
+        # A culvert, bridge or multiple-opening section (types 2-4) needs
+        # family curves even when its ``Bridge Culvert-`` marker is absent.
+        if expected.get("requires_1d_structure_curves"):
+            path = "Geometry/Structures/Property Tables"
+            if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
+                missing.append(path)
     if expected["areas"]:
         changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
     evidence.update(inputs_preserved=not changed, products_complete=not missing)

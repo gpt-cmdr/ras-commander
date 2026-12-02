@@ -930,7 +930,14 @@ def test_7x_results_file_is_not_invalidated(tmp_path, group):
         (4, "Bridge Culvert-", True),
         (4, "", True),
         (5, "IW Pilot Flow=0", False),
-        (6, "Lat Struct=", False),
+        # Native lateral structures are type 6 sections with no marker line.
+        (6, "", False),
+        # The authored section type decides, whatever marker accompanies it.
+        (2, "IW Pilot Flow=0", True),
+        (3, "Lat Struct=", True),
+        # A bridge or culvert marker still requires curves when its section
+        # type is not 2-4.
+        (5, "Bridge Culvert-", True),
     ],
 )
 def test_1d_structure_family_curve_requirement(
