@@ -964,3 +964,38 @@ def test_stop_deadline_bounds_action_gate_wait_and_later_scan_cannot_click(
     assert evidence["stop_status"] == "action_gate_timeout"
     assert observation["action_status"] == "stop_requested"
     assert observation["classification"] == "stop_requested_preserved"
+
+
+def test_owned_only_never_discovers_other_ras_processes(monkeypatch):
+    """owned_only=True: the registered PID and its RAS children, never other host processes."""
+
+    class Proc:
+        def __init__(self, pid, name, children=()):
+            self.pid, self._name, self._children = pid, name, list(children)
+            self.info = {"pid": pid, "name": name}
+
+        def name(self):
+            return self._name
+
+        def children(self, recursive=False):
+            return self._children
+
+    pipe = Proc(11, "PipeServer.exe")
+    helper = Proc(12, "conhost.exe")
+    mine = Proc(10, "Ras.exe", [pipe, helper])
+    other = Proc(20, "Ras.exe")
+    table = {10: mine, 11: pipe, 12: helper, 20: other}
+
+    def iterate(attrs=None):
+        raise AssertionError("owned_only must not scan the host")
+
+    monkeypatch.setattr(watchdog_module.psutil, "Process", lambda pid: table[pid])
+    monkeypatch.setattr(watchdog_module.psutil, "process_iter", iterate)
+    wd = DialogWatchdog(owned_only=True)
+    assert wd._collect_ras_pids() == set()
+    wd.add_pid(10)
+    assert wd._collect_ras_pids() == {10, 11}
+
+    # The default keeps host-wide discovery.
+    monkeypatch.setattr(watchdog_module.psutil, "process_iter", lambda attrs=None: list(table.values()))
+    assert DialogWatchdog()._collect_ras_pids() == {10, 11, 20}

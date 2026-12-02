@@ -225,6 +225,80 @@ alone does not identify a development checkout.
   `failure_stage="result_missing"`. Both failures call
   `on_exec_complete(..., False, ...)`, and a data-errors failure with
   `verify=True` also calls `on_verify_result(..., False)`.
+- **Experimental: Rust 2D geometry preprocessing and an equivalence harness.**
+  `GeomPreprocessor.validate_rust_equivalence()` runs native HEC-RAS 7.0.1
+  preprocessing (`RasMap.recompute_property_tables`) and the external
+  `ras-preprocess` engine on separate copies of a project. It compares every
+  dataset of every 2D flow area and reports the verdict (`equivalent`,
+  `not equivalent` or `refused`), per-dataset differences with the differing
+  cell and face IDs, and labels for known native defects (D-4, D-5, L-1, N-1,
+  N-2). Evidence is written as JSON and markdown. Stored products are
+  overwritten with NaN before each side runs, so the engine provably reads none
+  of them and a native area that RAS Mapper skips while reporting success fails
+  loudly. `GeomPreprocessor.compute_rust_experimental()` writes the engine's
+  products into a copy of a 7.0.1 geometry HDF through a validated, backed-up
+  write-back, with engine version, SHA-256 and options as provenance. The engine
+  is not distributed; pass `engine_exe` or set `RAS_COMMANDER_PREPROCESS_EXE`.
+  Both methods emit `ExperimentalWarning`, and neither replaces native
+  preprocessing: qualify the engine on your own model first. On
+  BaldEagleCrkMulti2D g09 and on Muncie g02 with a polygon terrain modification,
+  every product was bitwise equal to native; a rotated-ellipse modification was
+  refused with the layer named. Native HEC-RAS output is the default, so a
+  qualified model gets the tables the harness proved. With
+  `restamp_currency=True` (the default), the write-back sets
+  `Property Tables Last Computed` as native HEC-RAS 7.0.1 does: local time,
+  `DDMONYYYY HH:MM:SS`, in the existing attribute's stored type. The choice and
+  the stamps are recorded in `result.currency`. `Property Tables LC Hash`, the
+  only other attribute native recomputation changes, cannot be reproduced
+  exactly. It is kept from the source with an `ExperimentalWarning`. On Muncie
+  and Bald Eagle, RAS Mapper and a `RasCmdr.compute_plan()` run both reported
+  the Rust tables as current. The harness report lists Infiltration and
+  Percent Impervious datasets that are present but not compared: the engine's
+  `--compare` covers Stage 2 only through cell Manning's n until its
+  workstream P lands. Comparison against the plan-compute preprocessor is out
+  of scope here. See
+  [Experimental Rust geometry preprocessing](../user-guide/experimental-rust-geometry-preprocessing.md).
+  HEC-RAS 7.0.2: geometry labeled 7.0.1 or 7.0.2 is accepted, and any other
+  label now runs with a warning; `require_supported_version=True` refuses it
+  (`allow_file_version_mismatch` is deprecated). The harness's native side
+  defaults to the newest checked HEC-RAS installed (7.0.2, else 7.0.1). Engine
+  notices are passed through as `notices` and logged once. Against native
+  7.0.1, differences from defect V-1 (line terrain modifications grouped by
+  `System Name`, fixed in 7.0.2) are reported as expected differences, located
+  to the affected faces, separate from real mismatches. With engine `45a5804`
+  or later, `correct_rotated_ellipse_crossings=True` opts in to the engine's
+  correction of defect W-1 (rotated ellipses); corrected output is listed in
+  `result.corrections` and marked with the root attribute
+  `ras-commander Corrections`, and the harness reports the correction's effect
+  separately while still comparing the uncorrected output. With engine
+  `511fcb9` or later, `correct_composite_mask=True` (defect D-4, Composite LC)
+  and `correct_face_mann_overrides=True` (defect D-5, Multiple Face Mann n)
+  opt in the same way; their records name the 2D `areas` they changed, and
+  `hecras_workers` states the RAS Mapper worker count (1 to 4, default 1)
+  whose D-4 result is reproduced, with the notice
+  `hecras-composite-mask-worker-dependent` on Composite LC areas. RAS Commander
+  now passes each correction as its own engine flag instead of `--mode`.
+  `native_compatible` is deprecated (`DeprecationWarning`): `False` still means
+  both Stage 2 corrections and `units="root"`. See
+  [HEC-RAS version compatibility](../user-guide/experimental-rust-geometry-preprocessing.md#hec-ras-version-compatibility).
+  With the integrated engine (`feat/integration-1d-pipes`, 2026-12-01), the
+  experimental API also covers storage areas, lateral structures and SA/SA
+  connections in 1D-only HEC-RAS 7.0.2 geometry: the compiled solver
+  connectivity (`Geometry/GeomPreprocess`) and `Polygon Area` are written
+  through the engine's 1D writer, and the harness removes the stored
+  connectivity on both sides before they run and compares every dataset and
+  group attribute with native. Pump stations in a 7.0.2 pipe geometry are
+  qualified: their `Inlet Cells` and `Outlet Cells` are written and compared
+  (the harness seeds them with an invalid cell first). User Manning's n region
+  tables are compared (`land_cover_regions`), not written. New keyword options:
+  `hecras_processors` (D-4; default: this host's logical processors, as native
+  HEC-RAS sees them), `correct_green_ampt_optional` (D-2) and
+  `correct_node_terrain_mods` (pipe defect P1-7); `hecras_workers` is no
+  longer limited to 4. `result.qualified_components` reports the engine's
+  scope. On `RasExamples` LatMultXS (storage area and lateral weir) and Davis
+  (pump station, no override), native HEC-RAS 7.0.2 and the engine were
+  bitwise in every compared dataset.
+
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
