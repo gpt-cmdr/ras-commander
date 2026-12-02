@@ -906,6 +906,10 @@ class GeometryPreprocessResult:
     missing_geometry_inventory: list[str] = field(default_factory=list)
     missing_geometry_products: list[str] = field(default_factory=list)
     completion_contract: dict = field(default_factory=dict)
+    # Entries of ``<project>.p##.data_errors.txt``, which HEC-RAS writes when
+    # it rejects the model data, each prefixed with its location header.
+    data_errors: list[str] = field(default_factory=list)
+    data_errors_path: Optional[Path] = None
 
     def __bool__(self) -> bool:
         return self.success

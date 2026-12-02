@@ -260,6 +260,12 @@ class GeomCrossSection:
         - "River Reach=" (new river/reach)
         - End of file
 
+        Lines inside a ``BEGIN DESCRIPTION:`` ... ``END DESCRIPTION:`` block
+        are free text and never end the section. A ``BEGIN DESCRIPTION``
+        with no ``END DESCRIPTION`` before the next ``BEGIN DESCRIPTION`` is
+        not treated as a description, so an unterminated block cannot hide
+        the following sections.
+
         Args:
             lines: File lines (from readlines())
             xs_idx: Starting index of the current XS (Type RM Length L Ch R = line)
@@ -268,13 +274,232 @@ class GeomCrossSection:
             Line index of the first line PAST the current XS section
             (i.e., the start of the next section, or len(lines) if at end)
         """
+        in_description = False
         for i in range(xs_idx + 1, len(lines)):
             line = lines[i]
+            if in_description:
+                if line.startswith("END DESCRIPTION"):
+                    in_description = False
+                continue
+            if line.startswith("BEGIN DESCRIPTION"):
+                in_description = GeomCrossSection._description_is_closed(lines, i)
+                continue
             if line.startswith("Type RM Length L Ch R ="):
                 return i
             if line.startswith("River Reach="):
                 return i
         return len(lines)
+
+    @staticmethod
+    def _description_is_closed(lines: List[str], begin_idx: int) -> bool:
+        """True when an ``END DESCRIPTION`` closes the block opened at ``begin_idx``."""
+        for line in lines[begin_idx + 1:]:
+            if line.startswith("END DESCRIPTION"):
+                return True
+            if line.startswith("BEGIN DESCRIPTION"):
+                return False
+        return False
+
+    # Native HEC-RAS cross-section hydraulic-table record. Every 1D cross
+    # section HEC-RAS writes carries it, e.g.
+    # ``XS HTab Starting El and Incr=70.75,1, 20 ``.
+    XS_HTAB_RECORD = "XS HTab Starting El and Incr="
+    # Separate records written by earlier ras-commander releases. HEC-RAS does
+    # not read them (verified on HEC-RAS 7.0.2: the preprocessor used its own
+    # default start, increment and count). They are migrated and removed on
+    # every write.
+    LEGACY_XS_HTAB_RECORDS = ("HTAB Starting El and Incr=", "HTAB Number of Points=")
+
+    # Fixed decimals tried for an HTAB number. Six keeps the usual values
+    # (``0.5``, ``70.75``) unchanged; more are used only when six would change
+    # a value. A value no fixed text up to this length reproduces is written
+    # with its shortest exact decimal digits. An increment must be
+    # representable with this many decimals.
+    _HTAB_MAX_DECIMALS = 10
+
+    @staticmethod
+    def _format_htab_number(value: float) -> str:
+        """Format an HTAB number the way HEC-RAS writes it (``1``, ``70.75``).
+
+        The text always reads back as exactly ``value``, so the number written
+        is the number validated. Six decimals are used when they reproduce the
+        value, otherwise more (up to ten), otherwise the value's shortest
+        exact decimal digits, never in exponent form.
+        """
+        from decimal import Decimal
+
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"HTAB value ({value!r}) must be finite")
+        if value == int(value):
+            return str(int(value))
+        for decimals in range(6, GeomCrossSection._HTAB_MAX_DECIMALS + 1):
+            text = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
+            if float(text) == value:
+                return text
+        # repr() is the shortest text that reads back exactly; write it
+        # positionally, because HEC-RAS records never use exponents.
+        text = format(Decimal(repr(value)), "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text
+
+    @staticmethod
+    def _format_xs_htab_record(starting_el: float, increment: float, num_points: int) -> str:
+        """Return the native ``XS HTab Starting El and Incr=`` record line.
+
+        Raises:
+            ValueError: If the increment is not a positive finite number, or
+                is too small to write without becoming ``0``.
+        """
+        fmt = GeomCrossSection._format_htab_number
+        increment = float(increment)
+        if not math.isfinite(increment) or increment <= 0:
+            raise ValueError(f"HTAB increment ({increment}) must be positive")
+        decimals = GeomCrossSection._HTAB_MAX_DECIMALS
+        if float(f"{increment:.{decimals}f}") <= 0:
+            raise ValueError(
+                f"HTAB increment ({increment!r}) cannot be written with "
+                f"{GeomCrossSection._HTAB_MAX_DECIMALS} decimals without becoming 0"
+            )
+        increment_text = fmt(increment)
+        return (
+            f"{GeomCrossSection.XS_HTAB_RECORD}{fmt(starting_el)},{increment_text}, "
+            f"{int(num_points)} \n"
+        )
+
+    @staticmethod
+    def _description_line_indices(lines: List[str], start: int, end: int) -> set:
+        """Return indices in ``[start, end)`` inside a description block.
+
+        A cross section's ``BEGIN DESCRIPTION:`` ... ``END DESCRIPTION:`` text
+        is free text: a line there that looks like a record is not one.
+        """
+        inside = set()
+        in_description = False
+        for i in range(start, end):
+            line = lines[i]
+            if line.startswith("BEGIN DESCRIPTION"):
+                in_description = True
+            if in_description:
+                inside.add(i)
+                if line.startswith("END DESCRIPTION"):
+                    in_description = False
+        return inside
+
+    @staticmethod
+    def _rating_curve_end(lines: List[str], header_idx: int, end_idx: int) -> int:
+        """Return the index just past an ``XS Rating Curve=`` block.
+
+        ``XS Rating Curve= 0 ,0`` has no data rows. A positive count is
+        followed by its fixed-width data rows; those carry no ``=`` key, so
+        the block ends at the first keyword record, blank line or
+        description marker.
+        """
+        value = lines[header_idx].split("=", 1)[1]
+        try:
+            count = int(float(value.split(",")[0].strip() or 0))
+        except ValueError:
+            count = 0
+        idx = header_idx + 1
+        if count <= 0:
+            return idx
+        while idx < end_idx:
+            line = lines[idx]
+            if (
+                not line.strip()
+                or "=" in line
+                or line.startswith(("BEGIN DESCRIPTION", "END DESCRIPTION"))
+            ):
+                break
+            idx += 1
+        return idx
+
+    @staticmethod
+    def _write_xs_htab_record(
+        lines: List[str],
+        xs_idx: int,
+        starting_el: float,
+        increment: float,
+        num_points: int,
+    ) -> int:
+        """Write the native XS HTAB record into one cross-section block in place.
+
+        Replaces an existing ``XS HTab Starting El and Incr=`` record, otherwise
+        inserts one where HEC-RAS places it: after ``XS Rating Curve=``, else
+        before ``XS HTab Horizontal Distribution=`` or ``Exp/Cntr``, else after
+        ``Bank Sta=``. Legacy separate ``HTAB ...`` records are removed.
+
+        Returns:
+            The change in the number of lines (for callers tracking offsets).
+        """
+        end_idx = GeomCrossSection._find_xs_section_end(lines, xs_idx)
+        delta = 0
+        # Validate before changing anything.
+        record = GeomCrossSection._format_xs_htab_record(starting_el, increment, num_points)
+
+        description = GeomCrossSection._description_line_indices(lines, xs_idx + 1, end_idx)
+        legacy = [
+            i for i in range(xs_idx + 1, end_idx)
+            if i not in description
+            and lines[i].startswith(GeomCrossSection.LEGACY_XS_HTAB_RECORDS)
+        ]
+        for i in reversed(legacy):
+            del lines[i]
+        if legacy:
+            logger.debug(
+                "Removed %d legacy HTAB record(s) that HEC-RAS does not read", len(legacy)
+            )
+        end_idx -= len(legacy)
+        delta -= len(legacy)
+
+        existing = []
+        after_rating = before_dist = before_exp = after_bank = None
+        in_description = False
+        for i in range(xs_idx + 1, end_idx):
+            line = lines[i]
+            if line.startswith("BEGIN DESCRIPTION"):
+                in_description = True
+                continue
+            if in_description:
+                if line.startswith("END DESCRIPTION"):
+                    in_description = False
+                continue
+            if line.startswith(GeomCrossSection.XS_HTAB_RECORD):
+                existing.append(i)
+            elif line.startswith("XS Rating Curve=") and after_rating is None:
+                # Insert after the whole block, never between its data rows.
+                after_rating = GeomCrossSection._rating_curve_end(lines, i, end_idx)
+            elif line.startswith("XS HTab Horizontal Distribution=") and before_dist is None:
+                before_dist = i
+            elif line.startswith("Exp/Cntr") and before_exp is None:
+                before_exp = i
+            elif line.startswith("Bank Sta=") and after_bank is None:
+                after_bank = i + 1
+
+        if existing:
+            lines[existing[0]] = record
+            # HEC-RAS writes one record per section; drop stray duplicates.
+            for i in reversed(existing[1:]):
+                del lines[i]
+                delta -= 1
+            return delta
+
+        insert_idx = next(
+            (idx for idx in (after_rating, before_dist, before_exp, after_bank) if idx is not None),
+            None,
+        )
+        if insert_idx is None:
+            # Fall back to the end of the block, ahead of trailing blank lines.
+            insert_idx = end_idx
+            while insert_idx > xs_idx + 1 and not lines[insert_idx - 1].strip():
+                insert_idx -= 1
+        previous = lines[insert_idx - 1]
+        if not previous.endswith(("\n", "\r")):
+            # The file's last line had no terminator; keep the record separate.
+            lines[insert_idx - 1] = previous + "\n"
+        lines.insert(insert_idx, record)
+        return delta + 1
 
     @staticmethod
     def _read_bank_stations(lines: List[str], start_idx: int) -> Optional[Tuple[float, float]]:
@@ -4384,11 +4609,20 @@ class GeomCrossSection:
                 - 'invert' (float): Lowest elevation in cross section
                 - 'top' (float): Highest elevation in cross section
                 - 'has_htab_lines' (bool): True if explicit HTAB lines found in file
+                - 'record_format' (str or None): ``'native'`` for the
+                  ``XS HTab Starting El and Incr=`` record HEC-RAS reads,
+                  ``'legacy'`` when only the separate records written by
+                  earlier ras-commander releases are present (HEC-RAS ignores
+                  them), or None
 
         Notes:
             - Handles two geometry file formats:
-                1. Combined format: "XS HTab Starting El and Incr=val1,val2, val3"
-                2. Separate format: "HTAB Starting El and Incr=" and "HTAB Number of Points="
+                1. Native record: "XS HTab Starting El and Incr=val1,val2, val3"
+                   (the only form HEC-RAS reads; it takes precedence)
+                2. Legacy separate records: "HTAB Starting El and Incr=" and
+                   "HTAB Number of Points=". Earlier ras-commander releases wrote
+                   these; HEC-RAS 7.0.2 ignores them. ``set_xs_htab_params``
+                   migrates them to the native record.
             - If HTAB lines are not present, starting_el/increment/num_points will be None
                 (HEC-RAS uses defaults: starting=invert+0.5-1.0, increment=1.0, points~20)
             - invert/top are always computed from station-elevation data
@@ -4445,55 +4679,50 @@ class GeomCrossSection:
                 'num_points': None,
                 'invert': None,
                 'top': None,
-                'has_htab_lines': False
+                'has_htab_lines': False,
+                'record_format': None,
             }
 
-            # Search forward from XS start
-            # Need extended range because "XS HTab" combined format appears AFTER
-            # station-elevation data, which can be 100+ lines for large XS
-            max_search_range = 200  # Extended range for combined HTAB format
-            for i in range(xs_idx, min(xs_idx + max_search_range, len(lines))):
+            # Scan the whole XS block: the native record follows the
+            # station-elevation data, which can run to hundreds of lines.
+            native = None
+            legacy: Dict[str, Any] = {}
+            end_idx = GeomCrossSection._find_xs_section_end(lines, xs_idx)
+            description = GeomCrossSection._description_line_indices(lines, xs_idx, end_idx)
+            for i in range(xs_idx, end_idx):
+                if i in description:
+                    continue
                 line = lines[i].rstrip('\n\r')
 
-                # Stop at next XS or structure
-                if line.startswith("River Reach=") and i > xs_idx + 5:
-                    break
-                if line.startswith("Type RM Length L Ch R =") and i > xs_idx + 5:
-                    break
-
-                # Try Format 1: Combined line (XS HTab Starting El and Incr=val1,val2, val3)
                 match = XS_HTAB_COMBINED_PATTERN.match(line)
                 if match:
-                    params['starting_el'] = float(match.group(1))
-                    params['increment'] = float(match.group(2))
-                    params['num_points'] = int(match.group(3))
-                    params['has_htab_lines'] = True
-                    logger.debug(
-                        f"Found combined HTAB format at line {i}: "
-                        f"starting_el={params['starting_el']}, "
-                        f"increment={params['increment']}, "
-                        f"num_points={params['num_points']}"
-                    )
+                    if native is None:
+                        native = (float(match.group(1)), float(match.group(2)), int(match.group(3)))
+                        logger.debug(f"Found native XS HTab record at line {i}: {native}")
                     continue
 
-                # Try Format 2a: HTAB Starting El and Incr
                 match = HTAB_START_PATTERN.match(line)
                 if match:
-                    params['starting_el'] = float(match.group(1))
-                    params['increment'] = float(match.group(2))
-                    params['has_htab_lines'] = True
-                    logger.debug(
-                        f"Found separate HTAB starting el at line {i}: "
-                        f"starting_el={params['starting_el']}, increment={params['increment']}"
-                    )
+                    legacy['starting_el'] = float(match.group(1))
+                    legacy['increment'] = float(match.group(2))
                     continue
 
-                # Try Format 2b: HTAB Number of Points
                 match = HTAB_POINTS_PATTERN.match(line)
                 if match:
-                    params['num_points'] = int(match.group(1))
-                    params['has_htab_lines'] = True
-                    logger.debug(f"Found separate HTAB num points at line {i}: {params['num_points']}")
+                    legacy['num_points'] = int(match.group(1))
+
+            if native is not None:
+                params['starting_el'], params['increment'], params['num_points'] = native
+                params['has_htab_lines'] = True
+                params['record_format'] = 'native'
+            elif legacy:
+                params.update(legacy)
+                params['has_htab_lines'] = True
+                params['record_format'] = 'legacy'
+                logger.debug(
+                    f"{river}/{reach}/RS {rs} has only legacy separate HTAB records, "
+                    "which HEC-RAS does not read; set_xs_htab_params() migrates them"
+                )
 
             # Get invert/top from station-elevation data
             try:
@@ -4562,15 +4791,19 @@ class GeomCrossSection:
             IOError: If file write fails
 
         Notes:
-            - Only specified parameters are modified
-            - If HTAB lines don't exist in the file, they are inserted
+            - Only specified parameters are modified; unspecified values come
+              from the section's existing record
+            - Writes the native record HEC-RAS reads. When the section has no
+              record, it is inserted where HEC-RAS writes it (after
+              ``XS Rating Curve=``). A new record needs all three values, from
+              the arguments or the existing record; otherwise ValueError.
+            - Legacy separate ``HTAB Starting El and Incr=`` and
+              ``HTAB Number of Points=`` records written by earlier releases are
+              ignored by HEC-RAS; they are migrated and removed
             - Geometry file is modified in-place with backup (.bak) created
-            - HTAB lines are inserted after "Type RM Length" line, before
-                "XS GIS Cut Line" or "#Sta/Elev"
 
         File Format:
-            HTAB Starting El and Incr=     580.0,      0.1
-            HTAB Number of Points= 500
+            XS HTab Starting El and Incr=580,0.1, 500
 
         Example:
             >>> # Set optimal HTAB for single XS
@@ -4656,37 +4889,33 @@ class GeomCrossSection:
             'num_points': final_num_points if final_num_points is not None else current_params.get('num_points')
         }
 
-        # Check if we have enough to write
-        # We need at least starting_el and increment for the first line
-        # and num_points for the second line
-        write_start_incr = params_to_write['starting_el'] is not None and params_to_write['increment'] is not None
-        write_num_points = params_to_write['num_points'] is not None
-
-        if not write_start_incr and not write_num_points:
-            logger.warning(
-                f"Insufficient parameters to write HTAB for {river}/{reach}/RS {rs}. "
-                "Need at least (starting_el + increment) or num_points."
-            )
-            return
-
-        # Validate parameters if we have a complete set
-        if all(v is not None for v in params_to_write.values()):
-            # Use xs_invert already retrieved above, default to 0 if still None
-            validation_invert = xs_invert if xs_invert is not None else 0
-            xs_top = current_params.get('top', validation_invert + 100)
-
-            errors, warnings = GeomHtabUtils.validate_xs_htab_params(
-                params_to_write, validation_invert, xs_top
+        # HEC-RAS reads only the combined record, which needs all three values.
+        missing = [k for k, v in params_to_write.items() if v is None]
+        if missing:
+            raise ValueError(
+                f"Cannot write the HTAB record for {river}/{reach}/RS {rs}: "
+                f"{', '.join(missing)} not given and not present in the geometry. "
+                "HEC-RAS reads starting elevation, increment and number of points "
+                "from one 'XS HTab Starting El and Incr=' record; supply all three."
             )
 
-            if errors:
-                raise ValueError(
-                    f"Invalid HTAB parameters for {river}/{reach}/RS {rs}: "
-                    f"{'; '.join(errors)}"
-                )
+        # Validate the complete set
+        # Use xs_invert already retrieved above, default to 0 if still None
+        validation_invert = xs_invert if xs_invert is not None else 0
+        xs_top = current_params.get('top', validation_invert + 100)
 
-            for warning in warnings:
-                logger.warning(f"HTAB validation warning: {warning}")
+        errors, warnings = GeomHtabUtils.validate_xs_htab_params(
+            params_to_write, validation_invert, xs_top
+        )
+
+        if errors:
+            raise ValueError(
+                f"Invalid HTAB parameters for {river}/{reach}/RS {rs}: "
+                f"{'; '.join(errors)}"
+            )
+
+        for warning in warnings:
+            logger.warning(f"HTAB validation warning: {warning}")
 
         try:
             # Create backup
@@ -4704,110 +4933,14 @@ class GeomCrossSection:
                     f"Cross section not found: {river}/{reach}/RS {rs} in {geom_file.name}"
                 )
 
-            # Find existing HTAB lines and insertion point
-            # HEC-RAS has TWO possible HTAB formats:
-            # 1. Separate format (early in XS block): "HTAB Starting El and Incr=" + "HTAB Number of Points="
-            # 2. Combined format (later in XS block): "XS HTab Starting El and Incr=val1,val2, val3"
-            htab_start_idx = None       # Line index of "HTAB Starting El and Incr="
-            htab_points_idx = None      # Line index of "HTAB Number of Points="
-            xs_htab_combined_idx = None # Line index of "XS HTab Starting El and Incr=" (combined format)
-            insert_idx = None           # Where to insert if not found
-
-            # Extended search range - XS blocks can be 100+ lines with station/elevation data
-            max_search_range = 200
-
-            for i in range(xs_idx, min(xs_idx + max_search_range, len(lines))):
-                line = lines[i]
-
-                # Track "Type RM Length" as potential insertion point (insert after it)
-                if line.startswith("Type RM Length") and i == xs_idx:
-                    insert_idx = i + 1
-
-                # Check for existing HTAB lines - separate format (near top of XS)
-                if line.startswith("HTAB Starting El and Incr="):
-                    htab_start_idx = i
-                    # Also note where to insert num_points if needed
-                    if insert_idx is None:
-                        insert_idx = i + 1
-                elif line.startswith("HTAB Number of Points="):
-                    htab_points_idx = i
-
-                # Check for combined format (later in XS, after bank stations)
-                if line.startswith("XS HTab Starting El and Incr="):
-                    xs_htab_combined_idx = i
-
-                # Track insertion point - should be after Type RM Length, before XS GIS Cut Line
-                if line.startswith("XS GIS Cut Line") or line.startswith("#Sta/Elev"):
-                    if insert_idx is None:
-                        insert_idx = i
-
-                # Stop at next XS or river reach
-                if line.startswith("River Reach=") and i > xs_idx + 5:
-                    break
-                if line.startswith("Type RM Length L Ch R =") and i > xs_idx + 5:
-                    break
-
-            # Build the HTAB lines to write
             modified_lines = lines.copy()
-
-            # If combined format exists, we need to update it (it takes precedence in HEC-RAS)
-            if xs_htab_combined_idx is not None:
-                # Update the combined format line
-                combined_line = f"XS HTab Starting El and Incr={params_to_write['starting_el']},{params_to_write['increment']}, {params_to_write['num_points']} \n"
-                modified_lines[xs_htab_combined_idx] = combined_line
-                logger.debug(f"Updated combined format XS HTab at line {xs_htab_combined_idx}")
-
-                # If separate format lines also exist, update them for consistency
-                if write_start_incr and htab_start_idx is not None:
-                    htab_start_line = f"HTAB Starting El and Incr={params_to_write['starting_el']:10.1f},{params_to_write['increment']:10.4f}\n"
-                    modified_lines[htab_start_idx] = htab_start_line
-                    logger.debug(f"Also updated separate format HTAB at line {htab_start_idx}")
-
-                if write_num_points and htab_points_idx is not None:
-                    htab_points_line = f"HTAB Number of Points= {params_to_write['num_points']}\n"
-                    modified_lines[htab_points_idx] = htab_points_line
-                    logger.debug(f"Also updated separate format HTAB points at line {htab_points_idx}")
-            else:
-                # No combined format - use separate format
-                # Handle "HTAB Starting El and Incr=" line
-                if write_start_incr:
-                    htab_start_line = f"HTAB Starting El and Incr={params_to_write['starting_el']:10.1f},{params_to_write['increment']:10.4f}\n"
-
-                    if htab_start_idx is not None:
-                        # Replace existing line
-                        modified_lines[htab_start_idx] = htab_start_line
-                        logger.debug(f"Replaced HTAB Starting El and Incr at line {htab_start_idx}")
-                    else:
-                        # Insert new line
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_start_line)
-                            # Adjust indices if we inserted before other HTAB line
-                            if htab_points_idx is not None and htab_points_idx >= insert_idx:
-                                htab_points_idx += 1
-                            insert_idx += 1  # Move insertion point for next line
-                            logger.debug(f"Inserted HTAB Starting El and Incr at line {insert_idx - 1}")
-                        else:
-                            raise ValueError(
-                                f"Could not find insertion point for HTAB lines in {river}/{reach}/RS {rs}"
-                            )
-
-                # Handle "HTAB Number of Points=" line
-                if write_num_points:
-                    htab_points_line = f"HTAB Number of Points= {params_to_write['num_points']}\n"
-
-                    if htab_points_idx is not None:
-                        # Replace existing line
-                        modified_lines[htab_points_idx] = htab_points_line
-                        logger.debug(f"Replaced HTAB Number of Points at line {htab_points_idx}")
-                    else:
-                        # Insert new line (after HTAB Starting El and Incr if we just inserted it)
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_points_line)
-                            logger.debug(f"Inserted HTAB Number of Points at line {insert_idx}")
-                        else:
-                            raise ValueError(
-                                f"Could not find insertion point for HTAB lines in {river}/{reach}/RS {rs}"
-                            )
+            GeomCrossSection._write_xs_htab_record(
+                modified_lines,
+                xs_idx,
+                params_to_write['starting_el'],
+                params_to_write['increment'],
+                params_to_write['num_points'],
+            )
 
             # Write modified file
             _write_ras_text(geom_file, "".join(modified_lines), encoding="utf-8")
@@ -4923,21 +5056,6 @@ class GeomCrossSection:
         if num_points > 500:
             raise ValueError(f"num_points ({num_points}) must be <= 500 (HEC-RAS maximum)")
 
-        # Regex patterns for both HTAB formats
-        # Format 1 (combined): XS HTab Starting El and Incr=937.99,0.5, 100
-        XS_HTAB_COMBINED_PATTERN = re.compile(
-            r'^XS HTab Starting El and Incr=\s*([\d.+-]+)\s*,\s*([\d.+-]+)\s*,\s*(\d+)\s*$'
-        )
-
-        # Format 2 (separate lines):
-        # HTAB Starting El and Incr=     580.0,      0.5
-        # HTAB Number of Points= 100
-        HTAB_START_PATTERN = re.compile(
-            r'^HTAB Starting El and Incr='
-        )
-        HTAB_POINTS_PATTERN = re.compile(
-            r'^HTAB Number of Points='
-        )
 
         # XS identifier pattern
         STA_ELEV_PATTERN = re.compile(r'^#Sta/Elev=\s*(\d+)')
@@ -5046,87 +5164,9 @@ class GeomCrossSection:
                         )
                         final_starting_el = corrected_el
 
-                # Find HTAB lines for this XS
-                htab_start_idx = None
-                htab_points_idx = None
-                xs_htab_combined_idx = None
-                insert_idx = None
-
-                # Extended search range
-                max_search = min(xs_idx + 200, len(modified_lines))
-
-                for i in range(xs_idx, max_search):
-                    line = modified_lines[i]
-
-                    # Track insertion point after "Type RM Length"
-                    if line.startswith("Type RM Length") and i == xs_idx:
-                        insert_idx = i + 1
-
-                    # Check for existing HTAB lines
-                    if HTAB_START_PATTERN.match(line):
-                        htab_start_idx = i
-                        if insert_idx is None:
-                            insert_idx = i + 1
-
-                    if HTAB_POINTS_PATTERN.match(line):
-                        htab_points_idx = i
-
-                    if XS_HTAB_COMBINED_PATTERN.match(line):
-                        xs_htab_combined_idx = i
-
-                    # Track insertion point before XS GIS Cut Line
-                    if line.startswith("XS GIS Cut Line") or line.startswith("#Sta/Elev"):
-                        if insert_idx is None:
-                            insert_idx = i
-
-                    # Stop at next XS
-                    if line.startswith("River Reach=") and i > xs_idx + 5:
-                        break
-                    if line.startswith("Type RM Length L Ch R =") and i > xs_idx + 5:
-                        break
-
-                # Build HTAB lines to write
-                htab_start_line = f"HTAB Starting El and Incr={final_starting_el:10.1f},{increment:10.4f}\n"
-                htab_points_line = f"HTAB Number of Points= {num_points}\n"
-
-                lines_added = 0
-
-                # Handle combined format (takes precedence)
-                if xs_htab_combined_idx is not None:
-                    combined_line = f"XS HTab Starting El and Incr={final_starting_el},{increment}, {num_points} \n"
-                    modified_lines[xs_htab_combined_idx] = combined_line
-
-                    # Also update separate format if exists
-                    if htab_start_idx is not None:
-                        modified_lines[htab_start_idx] = htab_start_line
-                    if htab_points_idx is not None:
-                        modified_lines[htab_points_idx] = htab_points_line
-
-                else:
-                    # Use separate format
-                    # Handle HTAB Starting El and Incr
-                    if htab_start_idx is not None:
-                        modified_lines[htab_start_idx] = htab_start_line
-                    else:
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_start_line)
-                            lines_added += 1
-                            # Adjust indices for subsequent operations
-                            if htab_points_idx is not None and htab_points_idx >= insert_idx:
-                                htab_points_idx += 1
-                            insert_idx += 1
-                        else:
-                            logger.warning(f"Could not find insertion point for {river}/{reach}/RS {rs}")
-                            skipped_count += 1
-                            continue
-
-                    # Handle HTAB Number of Points
-                    if htab_points_idx is not None:
-                        modified_lines[htab_points_idx] = htab_points_line
-                    else:
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_points_line)
-                            lines_added += 1
+                lines_added = GeomCrossSection._write_xs_htab_record(
+                    modified_lines, xs_idx, final_starting_el, increment, num_points
+                )
 
                 # Update line offset for subsequent XS
                 line_offset += lines_added
@@ -5360,11 +5400,6 @@ class GeomCrossSection:
             lines = f.readlines()
 
         # Regex patterns for HTAB lines
-        HTAB_START_PATTERN = re.compile(r'^HTAB Starting El and Incr=')
-        HTAB_POINTS_PATTERN = re.compile(r'^HTAB Number of Points=')
-        XS_HTAB_COMBINED_PATTERN = re.compile(
-            r'^XS HTab Starting El and Incr=\s*([\d.+-]+)\s*,\s*([\d.+-]+)\s*,\s*(\d+)\s*$'
-        )
         STA_ELEV_PATTERN = re.compile(r'^#Sta/Elev=\s*(\d+)')
 
         # Step 4: Create backup ONCE before any modifications (if requested)
@@ -5456,75 +5491,10 @@ class GeomCrossSection:
                 final_increment = optimal_params['increment']
                 final_num_points = optimal_params['num_points']
 
-                # Find and update HTAB lines for this XS
-                htab_start_idx = None
-                htab_points_idx = None
-                xs_htab_combined_idx = None
-                insert_idx = None
-
-                max_search = min(xs_idx_adjusted + 200, len(modified_lines))
-
-                for i in range(xs_idx_adjusted, max_search):
-                    line = modified_lines[i]
-
-                    if line.startswith("Type RM Length") and i == xs_idx_adjusted:
-                        insert_idx = i + 1
-
-                    if HTAB_START_PATTERN.match(line):
-                        htab_start_idx = i
-                        if insert_idx is None:
-                            insert_idx = i + 1
-
-                    if HTAB_POINTS_PATTERN.match(line):
-                        htab_points_idx = i
-
-                    if XS_HTAB_COMBINED_PATTERN.match(line):
-                        xs_htab_combined_idx = i
-
-                    if line.startswith("XS GIS Cut Line") or line.startswith("#Sta/Elev"):
-                        if insert_idx is None:
-                            insert_idx = i
-
-                    if line.startswith("River Reach=") and i > xs_idx_adjusted + 5:
-                        break
-                    if line.startswith("Type RM Length L Ch R =") and i > xs_idx_adjusted + 5:
-                        break
-
-                # Build HTAB lines
-                htab_start_line = f"HTAB Starting El and Incr={final_starting_el:10.1f},{final_increment:10.4f}\n"
-                htab_points_line = f"HTAB Number of Points= {final_num_points}\n"
-
-                lines_added = 0
-
-                # Handle combined format
-                if xs_htab_combined_idx is not None:
-                    combined_line = f"XS HTab Starting El and Incr={final_starting_el},{final_increment}, {final_num_points} \n"
-                    modified_lines[xs_htab_combined_idx] = combined_line
-
-                    if htab_start_idx is not None:
-                        modified_lines[htab_start_idx] = htab_start_line
-                    if htab_points_idx is not None:
-                        modified_lines[htab_points_idx] = htab_points_line
-
-                else:
-                    # Use separate format
-                    if htab_start_idx is not None:
-                        modified_lines[htab_start_idx] = htab_start_line
-                    else:
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_start_line)
-                            lines_added += 1
-                            if htab_points_idx is not None and htab_points_idx >= insert_idx:
-                                htab_points_idx += 1
-                            insert_idx += 1
-
-                    if htab_points_idx is not None:
-                        modified_lines[htab_points_idx] = htab_points_line
-                    else:
-                        if insert_idx is not None:
-                            modified_lines.insert(insert_idx, htab_points_line)
-                            lines_added += 1
-
+                lines_added = GeomCrossSection._write_xs_htab_record(
+                    modified_lines, xs_idx_adjusted,
+                    final_starting_el, final_increment, final_num_points,
+                )
                 line_offset += lines_added
 
                 modifications.append({
