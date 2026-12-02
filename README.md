@@ -67,6 +67,27 @@ for installation, per-model comparisons, exact-match scopes and terrain-layout
 requirements. The engine's numerical modules are unchanged by this packaging
 extraction; existing timing observations are not new distribution benchmarks.
 
+## Experimental mesh engine (fast-mesh)
+
+HEC-RAS stays the default 2D mesh engine. `GeomMeshEngine.build_mesh(engine="fast-mesh")`
+opts in to the experimental `ras-commander-fast-mesh` engine, which reproduces the
+HEC-RAS 7.0.1 or RAS2025 mesher rules. It is independent of HEC and is not official
+HEC software. `engine="auto"` uses it only for a project that has been qualified and
+approved:
+
+```python
+from ras_commander import RasEngineQualification
+
+report = RasEngineQualification.validate_mesh(r"D:\models\Muncie", "02")  # 15 mesh tables vs HEC-RAS 7.0.1
+if report.equivalent:
+    report.approve()
+```
+
+Run the validation on your own project before relying on the engine. If it finds a
+gap, file an issue or PR with the gap report it writes; the report holds no project
+data by default. The `fast-mesh` extra is pending the package's first PyPI release. See
+[Experimental mesh engine](https://rascommander.info/ras/native-engine/#mesh-engine).
+
 ## Docker, Slurm, and Apptainer
 
 Use `RasDocker` for Wine preprocessing and native Linux unsteady computation
