@@ -891,13 +891,26 @@ class RasCmdr:
         """Log, record and raise when this run wrote a non-empty data-errors file.
 
         A file that existed before the launch and is unchanged afterwards
-        belongs to an earlier run and is ignored.
+        belongs to an earlier run and is ignored. A rewrite by this run counts
+        even when its text matches the earlier file: a repeated failure writes
+        the same errors, so the check compares file identity, not content.
         """
-        if not RasCmdr._result_artifact_changed_since(
-            data_errors_path,
-            prior_snapshot,
-        ):
+        if not data_errors_path.is_file():
             return
+        if prior_snapshot is not None:
+            try:
+                current_identity = RasCmdr._file_identity(
+                    data_errors_path.stat()
+                )
+            except OSError as exc:
+                logger.debug(
+                    "Could not inspect data-errors file %s: %s",
+                    data_errors_path,
+                    exc,
+                )
+                return
+            if current_identity == prior_snapshot[0]:
+                return
         text = data_errors_path.read_text(
             encoding="utf-8",
             errors="replace",

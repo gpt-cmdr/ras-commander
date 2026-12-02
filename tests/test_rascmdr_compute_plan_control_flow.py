@@ -4723,6 +4723,51 @@ def test_compute_plan_ignores_unchanged_data_errors_from_an_earlier_run(
     assert result.execution_details["failure_stage"] is None
 
 
+def test_compute_plan_fails_when_run_rewrites_identical_data_errors(
+    monkeypatch,
+    tmp_path,
+):
+    """A rerun that rewrites the same error text fails despite an older HDF."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _write_synthetic_plan_result(ras_obj, "01")
+    data_errors = tmp_path / "TestProject.p01.data_errors.txt"
+    data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+    prior = data_errors.stat()
+
+    def rewrite_identical_errors():
+        calls["ran"] = True
+        data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+        bumped = prior.st_mtime_ns + 2_000_000_000
+        os.utime(data_errors, ns=(bumped, bumped))
+
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=rewrite_identical_errors,
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=False,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "data_errors"
+    assert details["failure_type"] == "PlanDataErrorsError"
+    assert "require an energy slope" in details["data_errors"]["text"]
+
+
 def test_compute_plan_fails_when_zero_exit_writes_no_result(
     monkeypatch,
     tmp_path,
