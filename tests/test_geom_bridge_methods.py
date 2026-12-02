@@ -369,4 +369,9 @@ def test_gui_saved_bogchit_decodes_wspro_and_round_trips(tmp_path):
         create_backup=False,
     )
     assert back["br_coef_after"] == before_line
-    assert geom_file.read_bytes() == original_bytes
+    # Structure edits may stamp ``Node Last Edited Time=`` so HEC-RAS rebuilds
+    # the curves; everything else must round-trip byte for byte.
+    edit_stamp = re.compile(rb"(?m)^Node Last Edited Time=[^\n]*\n")
+    assert edit_stamp.sub(b"", geom_file.read_bytes()) == edit_stamp.sub(
+        b"", original_bytes
+    )
