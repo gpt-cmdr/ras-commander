@@ -525,6 +525,111 @@ Cross-section authoring and blocked-obstruction management.
 
 See the [Cross Section Builder](#cross-section-builder) section above for resolution order and fallback behavior.
 
+### Vertical faces
+
+`set_station_elevation()` accepts two consecutive points at the same station,
+which is how HEC-RAS represents a vertical face such as a wall or a vertical
+channel bank. The two points are written in the order given, so the order
+defines whether the face rises or falls. Stations must otherwise be
+non-decreasing in the order supplied: a decreasing station, or a third point at
+one station, raises `ValueError` before the file changes. When a bank station
+snaps to a vertical face, both points move with it.
+
+```python
+from ras_commander import GeomCrossSection
+
+sta_elev = GeomCrossSection.get_station_elevation(geom, river, reach, rs)
+# Wall at the left bank: 3 ft vertical drop into the channel.
+left_bank, _ = GeomCrossSection.get_bank_stations(geom, river, reach, rs)
+i = sta_elev.index[sta_elev["Station"] == left_bank][0]
+top = {"Station": left_bank, "Elevation": sta_elev.loc[i, "Elevation"] + 3.0}
+walled = pd.concat(
+    [sta_elev.iloc[:i], pd.DataFrame([top]), sta_elev.iloc[i:]], ignore_index=True
+)
+GeomCrossSection.set_station_elevation(geom, river, reach, rs, walled)
+```
+
+### Ineffective flow areas
+
+`get_ineffective_flow()` and `set_ineffective_flow()` read and write the
+`#XS Ineff=` record. When a cross section has no record, `set_ineffective_flow()`
+creates one in the layout HEC-RAS writes: the header (`#XS Ineff= 2 , 0` for
+normal mode, `#XS Ineff= 1 ,-1` for blocked mode), 8-character fixed-width
+`left right elevation` triplets, and `Permanent Ineff=` with one `T`/`F` per row.
+The record goes directly after the `#Mann=` data (after `Levee=` when present)
+and before `Bank Sta=`. Values use the shortest text that fits each field
+(`210`, `81.9`, `952.5518`).
+
+- Normal mode (`fmt_flag=0`): exactly two rows. Row 0 is the left area, with the
+  left activation station in `right_station`; row 1 is the right area, with the
+  right activation station in `left_station`. Use NaN for the unbounded outer
+  endpoint, and NaN station and elevation for an undefined side.
+- Blocked mode (`fmt_flag=-1`): one row per block, with
+  `left_station < right_station`, in ascending, non-overlapping order.
+
+```python
+blocks = pd.DataFrame({
+    "left_station": [0.0, 1190.25],
+    "right_station": [412.5, 1700.0],
+    "elevation": [952.55, 951.0],
+})
+GeomCrossSection.set_ineffective_flow(
+    geom, "White", "Muncie", "15696.24", blocks,
+    fmt_flag=-1, permanent_flags=[False, True],
+)
+```
+
+## GeomNetwork
+
+Author 1D river network topology: reaches (`River Reach=` blocks with their
+centerline and cross sections) and junctions (`Junct Name=` blocks).
+
+### Methods
+
+- `get_junctions(geom_file)` - Read junctions as a DataFrame: `name`,
+  `description`, `junction_flags`, `x`, `y`, `text_x`, `text_y`, `upstream`,
+  `downstream`, `lengths`, `angles`
+- `add_reach(geom_file, river, reach, centerline, cross_sections=None, text_xy=None, reverse_text=False, create_backup=True)` -
+  Append a reach after the last existing reach. `centerline` is ordered upstream
+  to downstream. `cross_sections` holds `build_cross_section()` results or native
+  node blocks (text or lines starting with `Type RM Length L Ch R =`) in
+  descending river-station order. A `User Specified Reach Order=` list, when
+  present, gains the new reach.
+- `add_junction(geom_file, name, upstream, downstream, lengths, angles=None, location=None, text_location=None, description="", junction_flags=(0, 0, -1, 0), create_backup=True)` -
+  Connect existing reaches. A junction is a confluence (several upstream
+  reaches, one downstream) or a flow split (one upstream, several downstream).
+  `lengths` holds one value per reach on the multi-reach side. The default flags
+  are those HEC-RAS 6.5 writes for a new energy junction. The first flag is `-1`
+  for the momentum method, and the last is `-1` to turn on unsteady junction
+  hydraulics.
+
+The text layout matches the HEC-RAS 6.30 and 6.50 example geometries byte for
+byte: removing a reach and its junction from `JunctionHydraulics.g02` or
+`Manning'snCalibra.g01` and adding them back with these methods reproduces the
+original file. Text authoring does not establish hydraulic validity; run
+`GeomPreprocessor.run_geometry_preprocessor()` or a plan to confirm that HEC-RAS
+accepts the network.
+
+```python
+from ras_commander import GeomCrossSection, GeomNetwork
+
+xs = [
+    GeomCrossSection.build_cross_section(
+        river="Trib", reach="Lower", rs=rs, station_elevation=profile,
+        bank_left=40, bank_right=60, n_lob=0.06, n_channel=0.035, n_rob=0.06,
+        length_left=200, length_channel=200, length_right=200,
+    )
+    for rs in ("0.5", "0.3")
+]
+GeomNetwork.add_reach(geom, "Trib", "Lower", [(0.45, 0.5), (0.40, 0.47)], cross_sections=xs)
+GeomNetwork.add_junction(
+    geom, "Confluence",
+    upstream=[("Main", "Upper"), ("Trib", "Lower")],
+    downstream=[("Main", "Lower")],
+    lengths=[100, 120],
+)
+```
+
 ## GeomBridge
 
 Bridge geometry authoring (deck profiles, piers, abutments, approach sections).

@@ -11,6 +11,7 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 
 - Parsing utilities: `GeomParser`
 - Cross sections: `GeomCrossSection`
+- 1D network topology (reaches, junctions): `GeomNetwork`
 - Storage and 2D areas: `GeomStorage`, `GeomLandCover`
 - Structures: `GeomLateral`, `GeomInlineWeir`, `GeomBridge`, `GeomCulvert`, `GeomCulvertGIS`
 - HTAB logic: `GeomHtab`, `GeomHtabUtils`
@@ -59,6 +60,36 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Structure geometry and metadata: `GeomBridge`, `GeomInlineWeir`, `GeomCulvert`
 - Culvert GIS reconstruction / hydraulic-validity checks: `GeomCulvertGIS`
 - HTAB optimization from results: `GeomHtab`
+
+## 1D authoring: vertical faces, ineffective records, reaches, junctions
+
+- `GeomCrossSection.set_station_elevation` accepts two consecutive points at one
+  station (a vertical face) and writes them in the given order. Stations must be
+  non-decreasing as supplied; decreases and a third point at one station raise
+  before writing. Input is not re-sorted. A bank snap moves both face points.
+- `GeomCrossSection.set_ineffective_flow` creates a missing `#XS Ineff=` record
+  directly after the `#Mann=` data (after `Levee=` when present), before
+  `Bank Sta=`. Header: `#XS Ineff= 2 , 0` (normal, exactly two rows) or
+  `#XS Ineff= N ,-1` (blocked, finite ascending non-overlapping rows), then
+  8-character triplets and `Permanent Ineff=` with right-aligned `T`/`F`.
+  Fields use the shortest text that fits (`210`, `81.9`, `952.5518`), as HEC-RAS
+  writes them. Recreating a removed native record is byte-exact.
+- `GeomNetwork.add_reach` appends `River Reach=<river:16>,<reach:16>`,
+  `Reach XY= n` (16-character fields, two points per line), `Rch Text X Y=`,
+  `Reverse River Text= 0`, a blank line, then node blocks each followed by a
+  blank line. It inserts after the last reach, before `Storage Area=`,
+  `Connection=`, `LCMann` or the global settings records, and appends to an
+  existing `User Specified Reach Order=` list.
+- `GeomNetwork.add_junction` writes `Junct Name=<name:16>`,
+  `Junct Desc=<text>, f1 , f2 , f3 ,f4`, `Junct X Y & Text X Y=`, `Up River,Reach=`
+  / `Dn River,Reach=` (`<river:16>,<reach>` unpadded), and one `Junc L&A=len,angle`
+  per reach on the multi-reach side, before all reach blocks. Only confluences
+  and flow splits are accepted. `get_junctions` reads the blocks back.
+- Removing a reach and junction from `JunctionHydraulics.g02` (6.30) or
+  `Manning'snCalibra.g01` (6.50) and re-adding them reproduces the file byte for
+  byte. HEC-RAS 7.0.2 geometry preprocessing accepted authored vertical faces,
+  created ineffective records and a re-authored reach plus junction
+  (`tests/test_geom_1d_authoring.py`, opt-in integration test).
 
 ## Packed refinement-region audits
 
