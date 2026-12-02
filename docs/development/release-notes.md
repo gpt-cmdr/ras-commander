@@ -38,6 +38,16 @@ alone does not identify a development checkout.
   although HEC-RAS wrote no results. Only a report the run wrote counts: the
   report's identity (mtime, size, SHA-256) is recorded before launch, so a
   report left by a previous attempt seconds earlier no longer fails a retry.
+- **`compute_plan()` fails a run HEC-RAS terminated early.** When an unsteady
+  run goes unstable, HEC-RAS 7.0.2 writes `Pipe Flow Solution went unstable in
+  system: ...` and `Unsteady Flow Simulation Terminated`, still writes a plan
+  HDF whose footer has `Complete Process`, and exits 0, so the default
+  `verify=False` returned `SUCCESS (unverified)`. Those records in compute
+  messages the run wrote now fail it with
+  `failure_stage="hec_ras_simulation_terminated"`; they are kept in
+  `execution_details["terminal_messages"]` and `failure_detail` and logged at
+  ERROR. Verified with a native 7.0.2 run of a Davis storm-system plan that
+  went unstable at node N12-DMH010.
 - **Geometry preprocessing always restores the plan's run flags.** When
   restoring the HEC-RAS 7.0.2 project plan list failed,
   `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
