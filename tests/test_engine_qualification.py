@@ -636,3 +636,48 @@ def test_approval_needs_a_registered_identity_check(muncie, test_engine):
     config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
     assert RasEngineQualification.resolve_engine(
         muncie, "mesh", scope="g02", config=config)["engine"] == "native"
+
+
+def _case_sensitive(folder: Path) -> bool:
+    probe = folder / "CaseProbe.tmp"
+    probe.write_text("x")
+    try:
+        return not (folder / "caseprobe.tmp").exists()
+    finally:
+        probe.unlink()
+
+
+def test_case_distinct_projects_keep_separate_approvals_end_to_end(tmp_path, test_engine):
+    """Model.prj and model.prj in one folder: an approval for one never applies to the other."""
+    if not _case_sensitive(tmp_path):
+        pytest.skip("case-insensitive filesystem: Model.prj and model.prj are one file")
+    for stem, title in (("Model", "upper"), ("model", "lower")):
+        (tmp_path / f"{stem}.prj").write_text(f"Proj Title={title}\nGeom File=g02\n")
+        (tmp_path / f"{stem}.g02").write_text(f"Geom Title={title}\n")
+    upper, lower = tmp_path / "Model.prj", tmp_path / "model.prj"
+    config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
+    EngineQualificationReport(
+        engine=TEST_ENGINE, family="mesh", scope="g02", config=config,
+        project_folder=str(tmp_path), project_file="Model.prj", equivalent=True,
+        status="equivalent",
+        engine_identity={k: test_engine[k] for k in ("version", "git_commit", "executable_sha256")},
+        reference={"hecras_version": "7.0.1"},
+        fingerprints=_mesh_fingerprint(upper, "g02"),
+    ).approve(user="qualifier")
+
+    # The approved project resolves to the approved engine (positive control).
+    assert RasEngineQualification.status(upper, engine=TEST_ENGINE)[0].valid
+    assert RasEngineQualification.resolve_engine(
+        upper, "mesh", scope="g02", config=config)["engine"] == TEST_ENGINE
+    # The case-distinct project has no approval, so status is empty and auto resolution is native.
+    assert RasEngineQualification.status(lower, engine=TEST_ENGINE) == []
+    decision = RasEngineQualification.resolve_engine(lower, "mesh", scope="g02", config=config)
+    assert decision["engine"] == "native" and f"no {TEST_ENGINE} approval" in decision["reason"]
+    # Revoking for model.prj removes nothing and leaves Model.prj's approval valid.
+    assert RasEngineQualification.revoke(lower, engine=TEST_ENGINE) == 0
+    remaining = RasEngineQualification.status(upper, engine=TEST_ENGINE)
+    assert len(remaining) == 1 and remaining[0].valid
+    assert remaining[0].record["project_file"] == "Model.prj"
+    # A folder holding both projects names no single project, so auto stays native.
+    assert RasEngineQualification.resolve_engine(
+        tmp_path, "mesh", scope="g02", config=config)["engine"] == "native"
