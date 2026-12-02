@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.35"
+SCHEMA_VERSION = "1.36"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -1369,12 +1369,16 @@ DATAFRAME_SCHEMAS = {
         "columns": [
             {"name": "unsteady_number", "dtype": "str", "description": "Unsteady-flow file number the BC belongs to."},
             {"name": "boundary_condition_number", "dtype": "int", "description": "1-based index of the BC within its unsteady file."},
-            {"name": "river_reach_name", "dtype": "str", "description": "River/reach the BC is attached to (1D), if any."},
-            {"name": "river_station", "dtype": "str", "description": "River station of the BC (1D), if any."},
-            {"name": "storage_area_name", "dtype": "str", "description": "Storage area the BC is attached to, if any."},
-            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to, if any."},
-            {"name": "area_2d", "dtype": "str", "description": "2D flow area the BC is attached to, if any."},
-            {"name": "bc_line_name", "dtype": "str", "description": "Named BC line (2D external boundary), if any."},
+            {"name": "river_reach_name", "dtype": "str", "description": "Compatibility alias of `river` (Boundary Location field 1). Prefer `river` and `reach`."},
+            {"name": "river", "dtype": "str", "description": "River name of a 1D BC (Boundary Location field 1); empty otherwise."},
+            {"name": "reach", "dtype": "str", "description": "Reach name of a 1D BC (Boundary Location field 2); empty otherwise."},
+            {"name": "river_station", "dtype": "str", "description": "River station of a 1D BC (Boundary Location field 3); empty otherwise. Through 0.124.0 this column held the reach name."},
+            {"name": "downstream_river_station", "dtype": "str", "description": "Downstream river station for uniform lateral inflow and groundwater interflow BCs (Boundary Location field 4); empty otherwise."},
+            {"name": "structure_name", "dtype": "str", "description": "Structure or SA/2D connection name for gate and rule BCs (Boundary Location field 5); empty otherwise."},
+            {"name": "storage_area_name", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); the unsteady file uses one field for both. Through 0.124.0 this column held the 1D river station."},
+            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to (Boundary Location field 7); empty otherwise. Through 0.124.0 this column held field 4."},
+            {"name": "area_2d", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); same value as `storage_area_name`."},
+            {"name": "bc_line_name", "dtype": "str", "description": "Named 2D BC line (Boundary Location field 8), if any."},
             {"name": "bc_type", "dtype": "str", "description": "Boundary type, e.g. 'Flow Hydrograph', 'Stage Hydrograph', 'Rating Curve', 'Normal Depth', 'Lateral Inflow', 'Uniform Lateral Inflow', 'Gate Opening', 'T.S. Gate Openings', 'Unknown'."},
         ],
     },
