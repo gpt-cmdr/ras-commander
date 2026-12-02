@@ -795,9 +795,14 @@ class DialogWatchdog:
         Monitor only the registered PIDs and their RAS-related descendants,
         never other RAS processes on the host (for example runs started by
         another session or agent). Each owned PID is stored with its process
-        creation time; a descendant stays monitored after its parent exits
-        only while that identity still matches, so a PID Windows reuses for
-        another process is never treated as owned. Default ``False``
+        creation time; a registered PID whose creation time cannot be read
+        (because it has already exited, for example) is never trusted.
+        Ownership extends only to processes observed as children of an owned
+        process while that process was alive. Each descendant is kept with
+        its own creation time and its children are discovered from it even
+        after its parent exits, so a launcher that exits between scans does
+        not hide the dialogs of the solver it started. A PID Windows reuses
+        for another process is never treated as owned. Default ``False``
         (host-wide discovery).
     """
 
@@ -810,13 +815,16 @@ class DialogWatchdog:
     ):
         self._owned_only = bool(owned_only)
         self._pids: Set[int] = set(pids) if pids else set()
-        # Owned-only identities: PID -> creation time (None when the root's
-        # creation time could not be read when it was registered).
-        self._root_identities: Dict[int, Optional[float]] = {}
-        self._descendants: Dict[int, float] = {}
+        # Owned-only identities. Roots: PID -> creation time read when the
+        # PID was registered; a PID whose creation time could not be read is
+        # not recorded, because nothing proves which process it named.
+        # Descendants: PID -> (creation time, is a RAS-named process), for
+        # every process observed as a child of a live owned process.
+        self._root_identities: Dict[int, float] = {}
+        self._descendants: Dict[int, tuple] = {}
         if self._owned_only:
             for pid in self._pids:
-                self._root_identities[pid] = _process_create_time(pid)
+                self._register_owned_root(pid, _process_create_time(pid))
         self._poll_interval = poll_interval
         self._process_names = process_names or _RAS_PROCESS_NAMES
         self._stop = threading.Event()
@@ -891,7 +899,7 @@ class DialogWatchdog:
         with self._lock:
             self._pids.add(pid)
             if self._owned_only:
-                self._root_identities[pid] = create_time
+                self._register_owned_root(pid, create_time)
 
     def remove_pid(self, pid: int) -> None:
         with self._lock:
@@ -952,71 +960,128 @@ class DialogWatchdog:
                 self._psutil_failure_logged = True
         return pids
 
+    def _register_owned_root(self, pid: int, create_time: Optional[float]) -> None:
+        """Record an owned root, failing closed when its identity is unknown.
+
+        Callers hold ``self._lock`` or run before the watchdog starts.
+        """
+        if create_time is None:
+            # The process has exited, or its creation time is unreadable.
+            # Re-reading later could capture a different process that
+            # received the reused PID, so the PID never authorises dismissal.
+            self._root_identities.pop(pid, None)
+            logger.debug(
+                "DialogWatchdog: creation time of PID %d is unavailable; it "
+                "will not be treated as owned",
+                pid,
+            )
+            return
+        self._root_identities[pid] = create_time
+
     def _collect_owned_pids(self) -> Set[int]:
         """Return the registered processes and their RAS descendants.
 
-        Every PID is checked against the creation time recorded when it was
-        first seen; entries whose process has exited or whose PID now
-        belongs to another process are dropped.
+        Ownership is proved through the parent chain: a process is owned only
+        if it was observed as a child of an owned process while that parent
+        was alive, and it was not created before that parent. Every owned
+        process is stored with its creation time and revalidated at each
+        scan; the walk continues from every live owned process, so children
+        are found even after their parent or the root has exited. Entries
+        whose process has exited or whose PID now names another process are
+        dropped.
         """
         with self._lock:
             roots = dict(self._root_identities)
+            known = dict(self._descendants)
         if not _PSUTIL:
             if not self._psutil_unavailable_logged:
-                logger.debug(
-                    "DialogWatchdog process discovery is limited because psutil "
-                    "is not installed"
+                logger.warning(
+                    "DialogWatchdog(owned_only=True) needs psutil to verify "
+                    "process identities; no dialogs will be dismissed"
                 )
                 self._psutil_unavailable_logged = True
-            return set(roots)
+            return set()
 
         live_roots: Set[int] = set()
-        found: Dict[int, float] = {}
-        for root, expected in roots.items():
+        descendants: Dict[int, tuple] = {}
+        # (process, its creation time) for every live, verified owned process.
+        frontier: List[tuple] = []
+
+        def _note_failure(exc: Exception) -> None:
+            if not self._psutil_failure_logged:
+                logger.debug("DialogWatchdog descendant discovery failed: %s", exc)
+                self._psutil_failure_logged = True
+
+        def _verified(pid: int, expected: float):
             try:
-                process = psutil.Process(root)
-                if expected is not None and not _same_process_start(
-                    process.create_time(), expected
-                ):
-                    continue  # the registered PID now names another process
-                live_roots.add(root)
-                for child in process.children(recursive=True):
-                    try:
-                        if child.name().lower() in self._process_names:
-                            create_time = float(child.create_time())
-                            if math.isfinite(create_time) and create_time > 0:
-                                found[child.pid] = create_time
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        pass
+                process = psutil.Process(pid)
+                if _same_process_start(process.create_time(), expected):
+                    return process
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
             except Exception as exc:
-                if not self._psutil_failure_logged:
-                    logger.debug("DialogWatchdog descendant discovery failed: %s", exc)
-                    self._psutil_failure_logged = True
+                _note_failure(exc)
+            return None
+
+        for root, expected in roots.items():
+            process = _verified(root, expected)
+            if process is not None:
+                live_roots.add(root)
+                frontier.append((process, expected))
+        for pid, (expected, is_ras) in known.items():
+            if pid in roots:
+                continue
+            process = _verified(pid, expected)
+            if process is not None:
+                descendants[pid] = (expected, is_ras)
+                frontier.append((process, expected))
+
+        visited: Set[int] = set(live_roots) | set(descendants)
+        while frontier:
+            parent, parent_created = frontier.pop()
+            try:
+                children = list(parent.children())
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except Exception as exc:
+                _note_failure(exc)
+                continue
+            for child in children:
+                try:
+                    if child.pid in visited:
+                        continue
+                    create_time = float(child.create_time())
+                    # A process created before its reported parent is not its
+                    # child: the parent PID it reports was reused.
+                    if not (
+                        math.isfinite(create_time)
+                        and create_time > 0
+                        and create_time >= parent_created
+                    ):
+                        continue
+                    is_ras = child.name().lower() in self._process_names
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+                except Exception as exc:
+                    _note_failure(exc)
+                    continue
+                visited.add(child.pid)
+                descendants[child.pid] = (create_time, is_ras)
+                frontier.append((child, create_time))
 
         with self._lock:
-            known = dict(self._descendants)
-        retained: Dict[int, float] = {}
-        for pid, expected in known.items():
-            if pid in found:
-                continue
-            if _same_process_start(_process_create_time(pid), expected):
-                retained[pid] = expected
-        retained.update(found)
-        with self._lock:
-            self._descendants = retained
-        return live_roots | set(retained)
+            self._descendants = descendants
+        return live_roots | {pid for pid, (_, is_ras) in descendants.items() if is_ras}
 
     def _owned_identity_current(self, pid: int) -> bool:
         """Revalidate an owned PID immediately before acting on its window."""
+        if not _PSUTIL:
+            return False
         with self._lock:
-            if pid in self._descendants:
-                expected = self._descendants[pid]
-            elif pid in self._root_identities:
+            if pid in self._root_identities:
                 expected = self._root_identities[pid]
-                if expected is None or not _PSUTIL:
-                    return True  # registered explicitly by the caller
+            elif pid in self._descendants:
+                expected = self._descendants[pid][0]
             else:
                 return False
         return _same_process_start(_process_create_time(pid), expected)

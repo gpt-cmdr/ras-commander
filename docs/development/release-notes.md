@@ -61,6 +61,13 @@ alone does not identify a development checkout.
   is checked again before a dialog is dismissed. Before, a descendant PID was
   kept forever, so a PID Windows reused could let another session's dialog be
   dismissed.
+- **`DialogWatchdog(owned_only=True)` fails closed on unknown identities and
+  follows children past an exited launcher.** A registered PID whose creation
+  time cannot be read is no longer trusted, and each discovered descendant's
+  children are found from it even after its parent exits. Before, such a PID
+  authorised dismissal for whatever process later received it, and a solver
+  started after its launcher exited was never watched, so its dialog could
+  hang the run.
 - **Cross-section HTAB authoring writes the record HEC-RAS reads.**
   `GeomCrossSection.set_xs_htab_params()`, `set_all_xs_htab_params()` and
   `optimize_xs_htab_from_results()` now write the native

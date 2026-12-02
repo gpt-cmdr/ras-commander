@@ -324,3 +324,125 @@ def test_owned_only_revalidates_identity_before_dismissing(fake_processes, monke
     monkeypatch.setattr(watchdog, "_collect_ras_pids", collect)
     watchdog._scan_and_dismiss()
     assert dismissed == [200]
+
+
+def _install_one_dialog(monkeypatch, watchdog, pid):
+    """Show one dialog owned by ``pid``; return the list of dismissed PIDs."""
+    from types import SimpleNamespace
+
+    from ras_commander import RasDialogWatchdog as module
+
+    monkeypatch.setattr(
+        module,
+        "win32gui",
+        SimpleNamespace(
+            EnumWindows=lambda callback, extra: callback(4343, extra),
+            IsWindowVisible=lambda hwnd: True,
+            GetClassName=lambda hwnd: module._DIALOG_CLASS,
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module,
+        "win32process",
+        SimpleNamespace(GetWindowThreadProcessId=lambda hwnd: (1, pid)),
+        raising=False,
+    )
+    dismissed = []
+    monkeypatch.setattr(watchdog, "_dismiss", lambda hwnd, owner: dismissed.append(owner))
+    return dismissed
+
+
+@pytest.mark.parametrize("register", ["constructor", "add_pid"])
+def test_owned_only_never_trusts_a_root_whose_identity_was_not_captured(
+    fake_processes, monkeypatch, register
+):
+    # Greptile #924: a root registered after it exited was stored with no
+    # creation time and then trusted forever, so whatever process Windows
+    # gave its PID next had its dialogs dismissed.
+    fake_processes.processes = {}
+    if register == "constructor":
+        watchdog = DialogWatchdog(pids={100}, owned_only=True, process_names={"ras.exe"})
+    else:
+        watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+        watchdog.add_pid(100)
+
+    # PID 100 now names another session's Ras.exe.
+    fake_processes.processes = {100: (5000.0, "ras.exe", [])}
+    assert watchdog._collect_ras_pids() == set()
+    assert watchdog._owned_identity_current(100) is False
+
+    dismissed = _install_one_dialog(monkeypatch, watchdog, 100)
+    monkeypatch.setattr(watchdog, "_collect_ras_pids", lambda: {100})
+    watchdog._scan_and_dismiss()
+    assert dismissed == []
+
+
+def test_owned_only_root_still_running_at_registration_is_trusted(fake_processes, monkeypatch):
+    fake_processes.processes = {100: (1000.0, "ras.exe", [])}
+    watchdog = DialogWatchdog(pids={100}, owned_only=True, process_names={"ras.exe"})
+    assert watchdog._collect_ras_pids() == {100}
+    dismissed = _install_one_dialog(monkeypatch, watchdog, 100)
+    watchdog._scan_and_dismiss()
+    assert dismissed == [100]
+
+
+def test_owned_only_finds_children_started_after_their_launcher_exits(
+    fake_processes, monkeypatch
+):
+    # Greptile #924: descendants were discovered only through live roots, so
+    # a solver started after its launcher exited was never watched and its
+    # dialog could hang HEC-RAS.
+    fake_processes.processes = {
+        100: (1000.0, "python.exe", [200]),
+        200: (1001.0, "cmd.exe", []),  # not RAS-named, but owned
+    }
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    assert watchdog._collect_ras_pids() == {100}
+
+    # The root exits between scans; its owned shim then starts Ras.exe.
+    fake_processes.processes = {
+        200: (1001.0, "cmd.exe", [300]),
+        300: (1002.0, "ras.exe", []),
+    }
+    assert watchdog._collect_ras_pids() == {300}
+
+    # Ras.exe starts a solver after the shim exits too.
+    fake_processes.processes = {
+        300: (1002.0, "ras.exe", [400]),
+        400: (1003.0, "ras.exe", []),
+    }
+    assert watchdog._collect_ras_pids() == {300, 400}
+
+    dismissed = _install_one_dialog(monkeypatch, watchdog, 400)
+    watchdog._scan_and_dismiss()
+    assert dismissed == [400]
+
+
+def test_owned_only_does_not_adopt_processes_outside_the_observed_parent_chain(
+    fake_processes,
+):
+    fake_processes.processes = {
+        100: (1000.0, "python.exe", [200]),
+        200: (1001.0, "ras.exe", []),
+        900: (1500.0, "ras.exe", []),  # another session's run
+    }
+    watchdog = DialogWatchdog(owned_only=True, process_names={"ras.exe"})
+    watchdog.add_pid(100)
+    assert watchdog._collect_ras_pids() == {100, 200}
+
+    # A process created before the owned process that reports it as a parent
+    # is not its child: it reports a parent PID that was reused.
+    fake_processes.processes[200] = (1001.0, "ras.exe", [800])
+    fake_processes.processes[800] = (999.0, "ras.exe", [])
+    assert watchdog._collect_ras_pids() == {100, 200}
+
+    # Once an owned descendant exits and its PID is reused, nothing it
+    # appears to parent is adopted either.
+    fake_processes.processes = {
+        100: (1000.0, "python.exe", []),
+        200: (8000.0, "ras.exe", [801]),
+        801: (8001.0, "ras.exe", []),
+    }
+    assert watchdog._collect_ras_pids() == {100}
