@@ -4800,6 +4800,45 @@ def test_compute_plan_fails_when_zero_exit_writes_no_result(
     assert "TestProject.p01.hdf was not written" in (
         result.execution_details["failure_detail"]
     )
+    # The completion check ran first and recorded the missing HDF without
+    # failing; the missing-result check is the one failure reported.
+    evidence = result.execution_details["completion_evidence"]
+    assert evidence["hdf_exists"] is False
+    assert evidence["complete"] is None
+    assert evidence["failure_reason"] is None
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_reports_data_errors_not_a_stale_plan_hdf(
+    monkeypatch,
+    tmp_path,
+    verify,
+):
+    """Data errors are the one failure when a prior plan HDF is left unchanged.
+
+    HEC-RAS does not touch the plan HDF of a rejected run. The completion
+    check alone would call that HDF ``result_hdf_not_updated``; the data-errors
+    check runs first and names the real cause.
+    """
+    write_minimal_plan_hdf(tmp_path / "TestProject.p01.hdf", marker="earlier")
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=verify,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "data_errors"
+    assert details["failure_type"] == "PlanDataErrorsError"
+    assert "require an energy slope" in details["data_errors"]["text"]
+    assert details["completion_evidence"] is None
+    assert "Boundary at River: Split" in result.failure_reason
 
 
 def test_compute_plan_records_data_errors_on_nonzero_launcher_exit(
