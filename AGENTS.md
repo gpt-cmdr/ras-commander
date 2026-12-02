@@ -101,6 +101,32 @@ This file is the canonical shared instruction contract for repository-local codi
 - If a useful RAS capability is only available through a manual GUI action, command-line experiment, external script, or native HEC-RAS behavior, bring that capability back into the ras-commander API layer before relying on it as a repeatable workflow.
 - If ras-commander lacks the needed API, add or repair the API rather than bypassing it.
 
+## Experimental Engines (Native By Default)
+
+- Native engines stay the default. HEC-RAS builds 2D meshes unless the caller
+  explicitly opts in to the experimental fast-mesh engine
+  (`GeomMeshEngine.build_mesh(engine="fast-mesh")`), or the project holds a valid
+  approval and the caller uses `engine="auto"`. fast-mesh is independent of HEC and is not
+  official HEC software; say so when recommending it.
+- Before recommending or relying on a Rust engine for a project, recommend running the
+  validation API on that project: `RasEngineQualification.validate_mesh(project, geometry)`
+  for fast-mesh. Report its status and table summary. Do not describe an engine as
+  equivalent for a project without that evidence.
+- Saving an approval (`report.approve()`) changes what `engine="auto"` runs for the
+  project. Approve only a report whose status is `equivalent`, and only with the user's
+  agreement. An approval is invalid once the geometry text, the geometry HDF, the `.prj`
+  or the engine version, commit or executable digest changes, and `auto` then runs native again. Never edit
+  `.ras-commander/engine_approvals.json` by hand.
+- When validation finds a gap, suggest filing an issue or preparing a PR with
+  `RasEngineQualification.write_gap_report` (default: no project data). The engine's
+  public repository is `gpt-cmdr/ras-commander-fast-mesh`, created after the v0.1.0
+  release. Never post for the user, and keep private project data out.
+- Do not change the default behavior of fast-hdf, fast-map or fast-dss through the
+  engine registry. A new engine adds its equivalence check with
+  `RasEngineQualification.register_engine`.
+- Details: `docs/native-engine.md#mesh-engine`, `docs/user-guide/fast-mesh-validation.md`,
+  `ras_commander/geom/AGENTS.md`.
+
 ## Controlled CLB runtime qualification
 
 On 2026-09-11, the maintainer explicitly authorized accepting the HEC-RAS

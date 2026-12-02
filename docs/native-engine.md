@@ -14,13 +14,16 @@ elevation (WSE) rasters, and reading and writing HEC-DSS files. The HDF engine
 accelerates existing `Hdf*` calls. The optional Mapping Engine runs through
 `RasFim` and uses the HDF engine to read its numeric model inputs. The optional
 DSS Engine (FAST-DSS) is a backend of the existing `RasDss` methods, and its
-gridded importer replaces HEC-Vortex for gridded data.
+gridded importer replaces HEC-Vortex for gridded data. The experimental
+[Mesh Engine](#mesh-engine) (fast-mesh) is opt-in per project; HEC-RAS stays the
+default mesh engine.
 
 | Engine | Operation | Python entry points | Installation and status |
 |---|---|---|---|
 | **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
+| **Mesh Engine** (fast-mesh, experimental) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh` executable; publication pending ([details](#mesh-engine)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
 
 ## Choose an engine workflow
 
@@ -760,6 +763,125 @@ Depth/WSE values, without an added depth cutoff.
     development wheels and the published 0.2.2 release differ in that capability;
     current installations should use 0.2.3 or newer; ras-commander 0.112.0
     requires 0.2.5, and 0.113.0 requires 0.3.0.
+
+<a id="mesh-engine"></a>
+
+## Experimental mesh engine (fast-mesh)
+
+!!! warning "Experimental, independent of HEC, native by default"
+    fast-mesh (`ras-commander-fast-mesh`) is an experimental Rust reimplementation
+    of HEC-RAS 2D mesh generation. It is independent of HEC, and it is not official HEC
+    software or endorsed by HEC. HEC-RAS stays the default mesh engine.
+    A project uses fast-mesh by default only after it has been qualified on that
+    project and an approval is saved.
+
+fast-mesh offers two profiles. `hec701-exact` reproduces the HEC-RAS 7.0.1 mesher, and
+`ras2025-exact` reproduces the RAS2025 mesher (build 0.1.0.5048). Optional repair
+(`--repair`) ports RAS Commander's seed and perimeter repairs. fast-mesh writes a
+meshed copy of the project: the geometry text, the geometry HDF and a run manifest
+(`fast-mesh-run-manifest/v1`). The manifest records the profile, its label and
+`official_equivalent`, and the validation codes. The area is locked, so HEC-RAS
+keeps the written mesh when it preprocesses the copy.
+
+HEC-RAS 7.0.1 writes 15 mesh tables per 2D area in the geometry HDF. These are every
+per-area mesh dataset except `Perimeter`. fast-mesh's equivalence claim is byte
+equality of all 15 ("15/15") on qualified inputs. Every claim depends on your
+project's inputs, so verify it on your own project before relying on the engine.
+
+### Choosing the engine
+
+`GeomMeshEngine.build_mesh` writes a meshed copy of the project into a new folder. It
+never changes the source project.
+
+| `engine=` | What runs |
+|---|---|
+| `"native"` (default) | HEC-RAS: the project is copied, then `GeomPreprocessor.run_geometry_preprocessor` compiles the mesh. With `seeds="generated"`, `GeomMesh.generate_all` regenerates the seeds first. |
+| `"fast-mesh"` | fast-mesh, by explicit opt-in. Emits an `ExperimentalEngineWarning` and logs the engine version and profile. |
+| `"auto"` | fast-mesh only when the project holds a valid approval for this geometry, profile, `repair` and `seeds`. Otherwise HEC-RAS. `auto` never selects `ras2025-exact`. |
+
+```python
+from ras_commander import GeomMeshEngine
+
+result = GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed",
+                                   engine="auto", project=r"D:\models\Muncie")
+print(result.engine, result.resolution_reason)
+```
+
+### Validate before relying on it
+
+Run the validation API on your own project first.
+`RasEngineQualification.validate_mesh` stages copies of the project and builds the
+HEC-RAS 7.0.1 mesh both ways: natively through RAS Commander, and with fast-mesh. It
+then compares the 15 tables of every 2D area byte for byte. It also checks the run
+manifest: schema, mesh validation, profile and label, `official_equivalent`, and the
+output hashes. Finally it confirms the source project is unchanged.
+
+When the report shows full equivalence, `report.approve()` saves an approval in
+`<project>/.ras-commander/engine_approvals.json`. An approval is bound to the SHA-256
+of the geometry text, the source geometry HDF and the `.prj`, and to the engine
+version, commit and executable SHA-256. A change to any of them makes it invalid, and `auto` reverts to
+HEC-RAS until you validate again.
+
+When a validation finds a gap, it writes a gap report. File an issue or prepare a pull request with it at
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh).
+That public repository is created after the v0.1.0 release. Until it exists, open
+the issue in [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues).
+This is crowdsourced validation: the gap report holds no coordinates, values, paths or
+project names unless you opt in, and it is never posted automatically.
+
+The step-by-step procedure is in
+[Validating, approving and reporting gaps for fast-mesh](user-guide/fast-mesh-validation.md).
+
+### Evidence so far
+
+On the RAS Commander side, `validate_mesh` reported 15/15 identical tables against
+HEC-RAS 7.0.1 on two HEC example projects. The runs used stored seeds and
+fast-mesh 0.1.0-rc.1:
+
+| Project | Geometry | Real cells | Tables identical |
+|---|---|---|---|
+| Muncie | g02 | 5,391 | 15 / 15 |
+| BaldEagleCrkMulti2D | g10 | 5,330 | 15 / 15 |
+
+fast-mesh's own corpus results, and its register of known gaps, are published with the
+engine. The `--repair` path, generated seeds and larger models have not been
+qualified through this API yet.
+
+### Installation and discovery {#mesh-installation}
+
+The engine ships as a wheel that installs the `ras-commander-fast-mesh` executable,
+plus `netpow32.exe` on Windows. RAS Commander drives it as a subprocess; this does not
+launch HEC-RAS. The `fast-mesh` extra pins `ras-commander-fast-mesh>=0.1,<0.2`:
+
+```bash
+pip install "ras-commander[fast-mesh]"
+```
+
+!!! note "Publication pending"
+    `ras-commander-fast-mesh` is not on PyPI yet, so the extra cannot install until
+    the first release is published. It is left out of the `full` and `all` extras
+    until then, so those installs keep working.
+
+The executable is found in this order:
+1. an explicit `engine_path=`;
+2. the `RAS_COMMANDER_FAST_MESH_EXE` environment variable;
+3. the installed `ras-commander-fast-mesh` wheel;
+4. `PATH`.
+
+`GeomMeshEngine.get_engine_info()` reports the version, commit and capabilities.
+Logs record the executable path at DEBUG only.
+
+### Other engines
+
+`RasEngineQualification` keeps a registry of engines, so later engines can register
+an equivalence check and a fingerprint function without changing the approval store:
+`register_engine(EngineSpec(...))`. The other engines are registered without checks
+(`registered_engines()`), and their behavior is unchanged:
+- the HDF engine remains the platform default;
+- mapping still runs only through explicit `RasFim` calls;
+- `java` remains the default DSS backend.
+
+fast-preprocess and fast-unsteady are registered as planned.
 
 ## DSS engine
 

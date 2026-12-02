@@ -35,6 +35,22 @@ FAST_DSS_WHEEL_MARKER = (
     ' or (platform_system == "Linux" and platform_machine == "aarch64"))'
 )
 FAST_DSS_DEPENDENCY = f'{FAST_DSS_REQUIREMENT}; {FAST_DSS_WHEEL_MARKER}'
+# The experimental mesh engine (fast-mesh) is an optional external executable
+# that RAS Commander drives as a subprocess; HEC-RAS stays the default mesh
+# engine. Its wheels are planned for Windows x64 and manylinux_2_28 x86_64.
+# ras-commander-fast-mesh is not published on PyPI yet, so the explicit
+# ``fast-mesh`` extra cannot resolve until it is, and the broad ``full``/``all``
+# extras leave it out while FAST_MESH_PUBLISHED is False; adding an unpublished
+# requirement there would break ``pip install ras-commander[all]``. Flip the
+# switch in the release that follows the first PyPI upload.
+FAST_MESH_REQUIREMENT = 'ras-commander-fast-mesh>=0.1,<0.2'
+FAST_MESH_WHEEL_MARKER = (
+    '(platform_system == "Windows" and platform_machine == "AMD64")'
+    ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+)
+FAST_MESH_DEPENDENCY = f'{FAST_MESH_REQUIREMENT}; {FAST_MESH_WHEEL_MARKER}'
+FAST_MESH_PUBLISHED = False
+FAST_MESH_IN_BROAD_EXTRAS = [FAST_MESH_DEPENDENCY] if FAST_MESH_PUBLISHED else []
 
 # Keep the default installation import-safe and suitable for inventory/HDF work.
 # Feature groups are additive so batch runners can install only what they use.
@@ -159,7 +175,7 @@ setup(
         'execution': COMPUTE_DEPENDENCIES,
         # Preserve the historical default feature dependency surface for
         # users who need every ras-commander module.
-        'full': FULL_FEATURE_DEPENDENCIES + COMPUTE_DEPENDENCIES,
+        'full': FULL_FEATURE_DEPENDENCIES + COMPUTE_DEPENDENCIES + FAST_MESH_IN_BROAD_EXTRAS,
         # Remote execution backends (PsExec worker has no extra deps)
         'remote': [],  # Base remote - PsExec only, no additional deps
         'remote-docker': ['docker>=6.0'],
@@ -177,6 +193,9 @@ setup(
         # Optional mapping engine and Python preparation/delivery stack.
         # Runtime calls never download or compile the engine.
         'fast-map': [f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],
+        # Experimental Rust mesh engine (pending PyPI publication; see
+        # FAST_MESH_PUBLISHED). HEC-RAS remains the default mesh engine.
+        'fast-mesh': [FAST_MESH_DEPENDENCY],
         'fim': ['scipy', 'geopandas', 'shapely>=2.0', 'rasterio', 'affine>=3', 'pyproj',
                 f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],
         # USGS gauge data integration
@@ -250,7 +269,7 @@ setup(
             'pythonnet>=3.0.5',
             'pyjnius',
             FAST_DSS_DEPENDENCY,
-        ],
+        ] + FAST_MESH_IN_BROAD_EXTRAS,
     })
 
 """

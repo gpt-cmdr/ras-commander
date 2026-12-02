@@ -247,3 +247,23 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
     # pydsstools stays in dss-native for write_precip_grid_arrays on "java".
     assert "pydsstools>=3.1.0,<4" in extras["dss-native"]
     assert "pyjnius" in extras["dss"]
+
+
+def test_fast_mesh_extra_is_explicit_and_pending_publication(monkeypatch):
+    """The experimental mesh engine is opt-in and stays out of the broad extras
+    until ras-commander-fast-mesh is published, so ``[all]`` keeps resolving."""
+    from packaging.requirements import Requirement
+
+    metadata = _setup_metadata(monkeypatch)
+    extras = metadata["extras_require"]
+    (spec,) = extras["fast-mesh"]
+    requirement = Requirement(spec)
+    assert requirement.name == "ras-commander-fast-mesh"
+    assert str(requirement.specifier) == "<0.2,>=0.1"
+    assert requirement.marker is not None
+    assert not any(dep.startswith("ras-commander-fast-mesh") for dep in metadata["install_requires"])
+
+    namespace = runpy.run_path(str(REPO_ROOT / "setup.py"), run_name="setup_inspection")
+    in_broad = [any(dep.startswith("ras-commander-fast-mesh") for dep in extras[name])
+                for name in ("all", "full")]
+    assert in_broad == [namespace["FAST_MESH_PUBLISHED"]] * 2
