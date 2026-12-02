@@ -33,6 +33,11 @@ alone does not identify a development checkout.
   `SCHEMA_VERSION` 1.35 adds the `engine_mesh_qualification`, `engine_approvals` and
   `engine_registry` frames. See
   [Experimental mesh engine](../native-engine.md#mesh-engine).
+- **`RasCmdr.compute_plan()` warns when it launches from Windows session 0.**
+  Services, SSH sessions, and non-interactive scheduled tasks run in session 0,
+  where HEC-RAS can stop at a modal dialog that cannot be dismissed. The
+  warning names the cause and recommends an interactive session or
+  `max_runtime`. The launch itself is unchanged.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
