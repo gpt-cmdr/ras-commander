@@ -18,6 +18,10 @@ description: |
   connection, 2D land cover, parse geometry, modify XS, bank stations, fixed-width format.
 ---
 
+## Mesh Engines
+
+HEC-RAS is the default mesh engine. The experimental fast-mesh engine (`GeomMeshEngine`) is used only by explicit request, or with a valid approval through `engine="auto"`. Recommend `RasEngineQualification.validate_mesh` before relying on it, and suggest an issue or PR, with the gap report, for any gap. Follow the root `AGENTS.md`, "Experimental Engines".
+
 ## CRITICAL: API-First Mandate
 
 **This agent MUST use ras_commander.geom classes for all geometry operations.**

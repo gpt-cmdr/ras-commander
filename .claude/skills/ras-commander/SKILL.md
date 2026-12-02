@@ -27,6 +27,8 @@ Record the `ras-commander` version and, for execution, the HEC-RAS version. Insp
 
 For Rust acceleration, `ras-commander-fast-hdf` is a base dependency on supported CPython platforms (Windows x64, Linux x64, and macOS arm64). `ras-commander-fast-map` is included by `[full]` on Windows x64 and Linux x64; it has no macOS wheel. Before an HDF extraction or mapping task that needs the Rust engine, check its installed distribution with `importlib.metadata.version("ras-commander-fast-hdf")` or `importlib.metadata.version("ras-commander-fast-map")` and inspect the installed library's engine options. A missing engine in an existing environment requires an agreed dependency update; report the limitation rather than claiming Rust acceleration. New environments use release 0.110.2 or newer; existing user pins remain authoritative.
 
+Mesh generation stays native (HEC-RAS) by default. The experimental fast-mesh engine (`GeomMeshEngine.build_mesh(engine="fast-mesh"|"auto")`, not HEC software) is used for a project only after `RasEngineQualification.validate_mesh` reports `equivalent` and the user agrees to `report.approve()`. Recommend that validation before relying on any Rust engine, and suggest an issue or PR, with `write_gap_report` and no private data, for any gap. Follow the root `AGENTS.md` section "Experimental Engines".
+
 ## Intake and routing
 
 Identify the project, requested result, engine/library versions, and whether the work is read-only, modifies inputs, or runs a model. Use existing authorization; ask only for missing consequential choices. Read the applicable repository/project guidance without applying repository editorial rules to external user deliverables.
