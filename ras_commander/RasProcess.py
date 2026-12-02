@@ -1623,7 +1623,13 @@ Step 5: Configure (optional — auto-detection usually works)
                     tail = reader.read().decode("utf-8", errors="replace")
                 terminal_message = tail.rstrip().endswith("Completed Writing Geometry")
                 signature = RasProcess._geometry_hdf_state(geom_hdf_path)
-                fresh_geometry = signature is not None and signature != initial_signature
+                # An unknown starting state is not evidence of an update: the
+                # stable fallback requires a known, changed signature.
+                fresh_geometry = (
+                    initial_signature is not None
+                    and signature is not None
+                    and signature != initial_signature
+                )
                 if semantics["success"] and terminal_message and fresh_geometry:
                     if signature == ready_signature:
                         ready_since = ready_since or time.monotonic()

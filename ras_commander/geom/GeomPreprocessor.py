@@ -508,11 +508,9 @@ class GeomPreprocessor:
             )
 
             native_messages = (
-                f"{messages}\n{stdout}"
+                GeomPreprocessor._join_message_sources(messages, stdout)
                 if expected_contract["contract_qualified"] else messages
             )
-            parsed = ResultsParser.parse_compute_messages(native_messages)
-            blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
             native_warnings = list(dict.fromkeys(native_warning_messages(native_messages)))
             if native_warnings:
                 logger.warning(
@@ -520,6 +518,8 @@ class GeomPreprocessor:
                     len(native_warnings),
                     "; ".join(native_warnings),
                 )
+            parsed = ResultsParser.parse_compute_messages(native_messages)
+            blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
 
             errors = []
             if timed_out:
@@ -589,13 +589,13 @@ class GeomPreprocessor:
                 completion_contract=completion_contract,
                 signal_detected=signal_detected,
                 compute_message_paths=existing_message_paths,
+                warnings=native_warnings,
                 artifact_paths=artifact_paths,
                 error_count=parsed["error_count"] + len(blocking_lines),
                 warning_count=parsed["warning_count"],
                 first_error_line=parsed["first_error_line"]
                 or (blocking_lines[0] if blocking_lines else None),
                 error="; ".join(errors) if errors else None,
-                warnings=native_warnings,
             )
 
         except Exception as exc:
@@ -1339,7 +1339,17 @@ class GeomPreprocessor:
                 logger.debug(
                     f"Could not read HDF compute messages from {hdf_message_path}: {exc}"
                 )
-        return existing_paths, "\n".join(chunks)
+        return existing_paths, GeomPreprocessor._join_message_sources(*chunks)
+
+    @staticmethod
+    def _join_message_sources(*sources: str) -> str:
+        """Join independently read message sources with a blank line.
+
+        A blank line ends a HEC-RAS ``WARNING:`` record. The indented first
+        line of one source therefore cannot become a detail line of a warning
+        that ends the previous source and escape the blocking-message check.
+        """
+        return "\n\n".join(source for source in sources if source)
 
     @staticmethod
     def _preprocessor_artifacts(

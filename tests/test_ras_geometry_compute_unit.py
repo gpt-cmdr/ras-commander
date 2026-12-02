@@ -884,3 +884,64 @@ def test_rasprocess_compute_geometry_requires_known_baseline(monkeypatch, tmp_pa
 
     assert result["success"] is False
     assert result["error"] == "Geometry HDF was not updated"
+
+
+def test_supervised_geometry_fallback_requires_known_baseline(monkeypatch, tmp_path):
+    """An unreadable starting HDF state must not enable the stable fallback.
+
+    Without a known starting signature, any later signature looked "fresh",
+    so a complete but unchanged HDF ended the run as ``semantic_hdf_stable``.
+    The call must instead wait for the process to exit.
+    """
+    rasprocess_module = __import__("ras_commander.RasProcess", fromlist=["time"])
+    geom = _write_complete_2d_geometry(tmp_path / "model.g01.hdf")
+    states = iter([None])
+    monkeypatch.setattr(
+        RasProcess,
+        "_geometry_hdf_state",
+        staticmethod(lambda _path: next(states, (1, 2))),
+    )
+    terminated = []
+    monkeypatch.setattr(
+        RasProcess,
+        "_terminate_owned_process_tree",
+        staticmethod(lambda process: terminated.append(process.pid) or {}),
+    )
+    monkeypatch.setattr(rasprocess_module.time, "sleep", lambda _seconds: None)
+
+    class _Process:
+        pid = 4242
+        returncode = None
+
+        def __init__(self, stdout):
+            stdout.write("Completed Writing Geometry\n")
+            stdout.flush()
+            self._polls = 0
+
+        def poll(self):
+            self._polls += 1
+            if self._polls > 3:
+                self.returncode = 0
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(
+        rasprocess_module.subprocess,
+        "Popen",
+        lambda command, **kwargs: _Process(kwargs["stdout"]),
+    )
+
+    completed, mode, _cleanup = RasProcess._run_complete_geometry_supervised(
+        tmp_path / "RasProcess.exe",
+        ["CompleteGeometry"],
+        geom,
+        timeout=60,
+        working_dir=tmp_path,
+        semantic_stable_seconds=0,
+    )
+
+    assert mode == "process_exit"
+    assert terminated == []
+    assert completed.returncode == 0

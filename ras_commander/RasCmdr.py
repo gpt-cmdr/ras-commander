@@ -3586,14 +3586,20 @@ class RasCmdr:
                             )
                             if not geometry_result.get("success", False):
                                 # The plan run below repeats full geometry
-                                # writing because .c## files were cleared, and
-                                # its compute messages are verified afterward.
+                                # writing because .c## files were cleared.
+                                # Compute messages are checked only when
+                                # verify=True, so promise that check only then.
                                 logger.warning(
                                     "RasProcess geometry rebuild failed for plan %s: %s. "
-                                    "Continuing; the plan's own geometry preprocessing "
-                                    "and compute-message verification decide the run.",
+                                    "Continuing; %s",
                                     plan_number,
                                     geometry_result.get("error"),
+                                    "the plan's own geometry preprocessing and "
+                                    "compute-message verification decide the run."
+                                    if verify else
+                                    "the plan's own geometry preprocessing decides the "
+                                    "run. Pass verify=True to also check its compute "
+                                    "messages.",
                                 )
                         except Exception as e:
                             logger.debug(

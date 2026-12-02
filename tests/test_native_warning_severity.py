@@ -154,3 +154,37 @@ def test_geometry_preprocessor_blocking_lines_respect_warning_label():
     assert GeomPreprocessor._find_blocking_message_lines(
         CULVERT_OPENING_WARNING_MESSAGES
     ) == []
+
+
+def test_read_compute_messages_keeps_sources_separate(tmp_path):
+    """A warning ending one source must not absorb the next source's first line.
+
+    The next file starts with a line indented deeper than the warning header.
+    Joined with a single newline, it read as a warning detail and the
+    blocking ``Cannot open`` line was hidden.
+    """
+    first = tmp_path / "Model.p01.computeMsgs.txt"
+    second = tmp_path / "Model.p01.comp_msgs.txt"
+    # A message file need not end with a newline.
+    first.write_text("WARNING:   Warnings(s) found with Node : N1 (FID:1)")
+    second.write_text("    Cannot open DSS file\n")
+
+    paths, messages = GeomPreprocessor._read_compute_messages([first, second])
+
+    assert paths == [first, second]
+    assert GeomPreprocessor._find_blocking_message_lines(messages) == [
+        "Cannot open DSS file"
+    ]
+
+
+def test_join_message_sources_keeps_stdout_separate():
+    """Plan messages and native stdout are independent message sources."""
+    messages = "WARNING:   Warnings(s) found with Node : N1 (FID:1)"
+    stdout = "    Cannot open DSS file"
+
+    joined = GeomPreprocessor._join_message_sources(messages, stdout)
+
+    assert GeomPreprocessor._find_blocking_message_lines(joined) == [
+        "Cannot open DSS file"
+    ]
+    assert GeomPreprocessor._join_message_sources("", stdout) == stdout

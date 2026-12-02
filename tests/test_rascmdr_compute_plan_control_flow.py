@@ -862,7 +862,9 @@ def test_compute_plan_same_dest_folder_does_not_remove_active_project(
     assert plan_path.exists()
 
 
-def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
+def _make_skip_scenario(
+    monkeypatch, tmp_path, rebuild_error=None, rebuild_result=None
+):
     """Build a project whose results are current, so the smart skip would fire.
 
     Returns (ras_obj, calls) where calls records whether HEC-RAS was launched, whether
@@ -899,6 +901,8 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
         calls["rebuilt"] = True
         if rebuild_error is not None:
             raise rebuild_error
+        if rebuild_result is not None:
+            return rebuild_result
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(
@@ -2218,6 +2222,41 @@ def test_compute_plan_force_geompre_survives_missing_rasprocess(monkeypatch, tmp
     assert calls["rebuilt"] is True
     assert calls["cleared_geompre"] is True
     assert calls["ran"] is True, "HEC-RAS must still run after native preprocessing fails"
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_force_geompre_rebuild_failure_warning_matches_verify(
+    monkeypatch, tmp_path, caplog, verify
+):
+    """A failed rebuild warning promises compute-message checks only with verify.
+
+    With verify=False the plan run does not check compute messages, so the
+    warning must not say that verification decides the run.
+    """
+    ras_obj, calls = _make_skip_scenario(
+        monkeypatch,
+        tmp_path,
+        rebuild_result={"success": False, "error": "Geometry Writer Failed"},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasCmdr"):
+        RasCmdr.compute_plan(
+            "01",
+            force_geompre=True,
+            verify=verify,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert calls["rebuilt"] is True
+    rebuild_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "geometry rebuild failed" in record.getMessage()
+    ]
+    assert len(rebuild_warnings) == 1
+    assert "Geometry Writer Failed" in rebuild_warnings[0]
+    assert ("compute-message verification decide" in rebuild_warnings[0]) is verify
 
 
 def test_windows_path_to_wsl_decodes_utf8(monkeypatch):
