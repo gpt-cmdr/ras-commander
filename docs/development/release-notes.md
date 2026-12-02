@@ -46,15 +46,21 @@ alone does not identify a development checkout.
   messages the run wrote now fail it with
   `failure_stage="hec_ras_simulation_terminated"`; they are kept in
   `execution_details["terminal_messages"]` and `failure_detail` and logged at
-  ERROR. Verified with a native 7.0.2 run of a Davis storm-system plan that
-  went unstable at node N12-DMH010.
+  ERROR. A plan HDF that cannot be read no longer hides these records in the
+  run's `.computeMsgs.txt` or `.comp_msgs.txt`. Verified with a native 7.0.2
+  run of a Davis storm-system plan that went unstable at node N12-DMH010.
 - **Geometry preprocessing always restores the plan's run flags.** When
   restoring the HEC-RAS 7.0.2 project plan list failed,
   `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
   left `Run HTab`/`Run UNet` changed. The plan is now restored in its own
   cleanup step and both failures are reported together. While HEC-RAS engines
   still use the project the plan is not written and the error names
-  `GEOMETRY_PLAN_RESTORE_DEFERRED`.
+  `GEOMETRY_PLAN_RESTORE_DEFERRED`. The original plan is first saved in
+  `<plan>.geompre-backup`, which a deferred or failed restore keeps
+  (`completion_contract["plan_backup_path"]`). The next geometry preprocessor
+  run of the plan restores from it while the plan is unchanged since; if the
+  plan was edited, the backup is renamed with a `.stale-<time>` suffix and the
+  edited plan is kept.
 - **`DialogWatchdog(owned_only=True)` checks process identity, not just PID.**
   Each owned process is stored with its creation time, entries whose process
   exited or whose PID now names another process are dropped, and the identity
@@ -81,10 +87,13 @@ alone does not identify a development checkout.
   (otherwise `ValueError`). `get_xs_htab_params()` scans the whole section and
   reports `record_format` (`"native"` or `"legacy"`). A new record goes after
   the whole `XS Rating Curve=` block, including the data rows of a nonzero
-  count; text inside `BEGIN DESCRIPTION:`/`END DESCRIPTION:` is never read or
-  removed as a record; and a small positive increment is written with up to
-  ten decimals instead of as `0` (one that would still round to `0` raises
-  `ValueError`).
+  count, and on its own line when the file's last line has no line ending.
+  Text inside `BEGIN DESCRIPTION:`/`END DESCRIPTION:` is never read or removed
+  as a record and no longer ends the section, even when it starts with
+  `River Reach=`. Numbers are written exactly as validated: six decimals when
+  they reproduce the value, else up to ten, else the shortest exact decimal
+  digits. A small positive increment is no longer written as `0`; one that
+  rounds to `0` at ten decimals raises `ValueError`.
 - **`GeomBridge.set_htab()` no longer switches on user-entered curves.**
   `use_user_curves` now defaults to `None` (unchanged). Curve-point counts go to
   the native `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=` and
@@ -94,11 +103,13 @@ alone does not identify a development checkout.
   `BC Use User HTab Curves= -1` and removed `HWMax`/`TWMax`; HEC-RAS 7.0.2
   rejected the plan ("user defined internal boundary curves are selected but
   there are less than 2 points in the freeflow curve"). `use_user_curves=-1`
-  without a user curve of at least two points now raises `ValueError`. Blocks
+  without a user curve of at least two points (a count of two or more and its
+  data rows) now raises `ValueError`. Blocks
   written by earlier releases (with the non-native
   `BC User HTab Pts/SubCrv(D)=`, or only `BC Use User HTab Curves= -1` and a
   `BC User HTab FreeFlow(D)=` count with no curve rows) are migrated on the
-  next write; a user curve with data rows is kept. With `validate=True`,
+  next write; a user curve with data rows is kept, with its flag, even when a
+  leftover `BC User HTab Pts/SubCrv(D)=` record is present. With `validate=True`,
   values not supplied (for example in `set_htab(..., use_user_curves=0)`) are
   validated with the geometry's current HTab limits instead of being reported
   missing.

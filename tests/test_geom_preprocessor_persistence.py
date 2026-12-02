@@ -3,6 +3,7 @@
 import importlib
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
@@ -184,6 +185,7 @@ def project_run(
     max_wait=600,
     previous_process_inventory=(),
     clear_messages=True,
+    keep_plan=False,
 ):
     module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
     import psutil
@@ -207,7 +209,8 @@ def project_run(
     path = geometry(folder / "Synthetic.g01.hdf")
     (folder / "Synthetic.g01").write_text(geometry_text)
     plan = folder / "Synthetic.p01"
-    plan.write_text("Geom File=g01\nRun UNet=-1\nRun HTab=0\n")
+    if not (keep_plan and plan.exists()):
+        plan.write_text("Geom File=g01\nRun UNet=-1\nRun HTab=0\n")
     original = plan.read_bytes()
     prj = folder / "Synthetic.prj"
     prj.write_text("Current Plan=p01\n")
@@ -1158,6 +1161,49 @@ def test_plan_restore_is_deferred_while_engines_remain_active(tmp_path, monkeypa
     assert (
         tmp_path / "Synthetic.p01"
     ).read_bytes() != b"Geom File=g01\nRun UNet=-1\nRun HTab=0\n"
+
+
+def test_deferred_plan_restore_keeps_the_original_for_the_next_run(tmp_path, monkeypatch):
+    # CodeRabbit #924: a deferred restore kept the original plan bytes only
+    # in memory. The next run read the plan with the temporary run flags as
+    # its original and restored those, so the plan's settings were lost.
+    plan = tmp_path / "Synthetic.p01"
+    original = b"Geom File=g01\r\nRun UNet=-1\r\nRun HTab=0\r\nRun PostProcess=-1\r\n"
+    plan.write_bytes(original)
+
+    _guard_project_restore(monkeypatch, engines_active=True)
+    deferred, _ = project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in deferred.error
+    assert plan.read_bytes() != original
+    backup = Path(deferred.completion_contract["plan_backup_path"])
+    assert backup.read_bytes() == original
+    assert str(backup) in deferred.error
+
+    # The engines exit; the next run puts the original plan back.
+    _guard_project_restore(monkeypatch, engines_active=False)
+    project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert plan.read_bytes() == original
+    assert not backup.exists()
+    assert sorted(p.name for p in tmp_path.iterdir() if ".geompre-backup" in p.name) == []
+
+
+def test_plan_backup_is_not_reused_after_the_plan_was_edited(tmp_path, monkeypatch):
+    plan = tmp_path / "Synthetic.p01"
+    original = b"Geom File=g01\r\nRun UNet=-1\r\nRun HTab=0\r\nRun PostProcess=-1\r\n"
+    plan.write_bytes(original)
+    _guard_project_restore(monkeypatch, engines_active=True)
+    deferred, _ = project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    backup = Path(deferred.completion_contract["plan_backup_path"])
+
+    # The user rewrites the plan before the next run: that is the original now.
+    edited = b"Geom File=g01\r\nRun UNet=0\r\nRun HTab=-1\r\nRun PostProcess=0\r\n"
+    plan.write_bytes(edited)
+    _guard_project_restore(monkeypatch, engines_active=False)
+    project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert plan.read_bytes() == edited
+    assert not backup.exists()
+    stale = [p for p in tmp_path.iterdir() if p.name.startswith(backup.name + ".stale-")]
+    assert [p.read_bytes() for p in stale if p.suffix != ".json"] == [original]
 
 
 def test_project_and_plan_restore_failures_are_both_reported(tmp_path, monkeypatch):

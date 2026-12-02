@@ -138,6 +138,17 @@ def test_batch_writer_inserts_native_records(junction_project, tmp_path):
     assert result["modified"] > 0
     assert text.count(RECORD) == result["modified"]
     assert not any(line.startswith(LEGACY) for line in text.splitlines())
+    # CodeRabbit #924: each modified section holds exactly one record with its
+    # own values, not just the right total across the file.
+    assert len(result["xs_details"]) == result["modified"]
+    for detail in result["xs_details"]:
+        block = _section_block(geom_file, detail["river"], detail["reach"], detail["rs"])
+        records = [line for line in block if line.startswith(RECORD)]
+        assert records == [
+            GeomCrossSection._format_xs_htab_record(
+                detail["starting_el"], detail["increment"], detail["num_points"]
+            )
+        ], (detail, records)
 
 
 def _replace_in_section(geom_file: Path, river, reach, rs, old_prefix: str, new_lines: list[str]):
@@ -215,3 +226,96 @@ def test_description_text_is_not_read_or_removed_as_legacy_records(junction_proj
     block = _section_block(geom_file, river, reach, rs)
     assert block[1:5] == description
     assert [line for line in block if line.startswith(RECORD)] == [f"{RECORD}{start_el:g},0.5, 40 \n"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0.9234564, 0.10000004, 702.3000000000001, 1.23456789012e-05, -3.0000007],
+)
+def test_htab_numbers_are_written_exactly(value):
+    # CodeRabbit #924: a six-decimal text within rel_tol=1e-6 was accepted,
+    # so 0.9234564 was written as 0.923456 after validation saw 0.9234564.
+    text = GeomCrossSection._format_htab_number(value)
+    assert float(text) == value
+    assert "e" not in text.lower()
+
+
+def test_htab_record_keeps_the_validated_values():
+    assert (
+        GeomCrossSection._format_xs_htab_record(0.9234564, 0.10000004, 20)
+        == f"{RECORD}0.9234564,0.10000004, 20 \n"
+    )
+    # Usual values are still written the way HEC-RAS writes them.
+    assert GeomCrossSection._format_htab_number(70.75) == "70.75"
+    assert GeomCrossSection._format_htab_number(0.5) == "0.5"
+    assert GeomCrossSection._format_htab_number(100.0) == "100"
+
+
+def test_record_inserted_after_an_unterminated_last_line_is_its_own_line(
+    junction_project, tmp_path
+):
+    # CodeRabbit #924: with "XS Rating Curve= 0 ,0" as the file's last line and
+    # no newline, the record was appended to that line and could not be read.
+    geom_file = _geometry(junction_project, "03", tmp_path)
+    lines = geom_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    last_rating = max(i for i, line in enumerate(lines) if line.startswith("XS Rating Curve="))
+    geom_file.write_text(
+        "".join(lines[:last_rating]) + lines[last_rating].rstrip("\r\n"), encoding="utf-8"
+    )
+    xs = GeomCrossSection.get_cross_sections(geom_file)
+    row = xs.iloc[-1]
+    river, reach, rs = row["River"], row["Reach"], str(row["RS"])
+    start_el = math.ceil(GeomCrossSection.get_xs_htab_params(geom_file, river, reach, rs)["invert"] * 4) / 4
+
+    GeomCrossSection.set_xs_htab_params(
+        geom_file, river, reach, rs, starting_el=start_el, increment=0.5, num_points=40
+    )
+
+    text = geom_file.read_text(encoding="utf-8")
+    assert text.endswith(f"XS Rating Curve= 0 ,0\n{RECORD}{start_el:g},0.5, 40 \n")
+    params = GeomCrossSection.get_xs_htab_params(geom_file, river, reach, rs)
+    assert params["num_points"] == 40
+
+
+def test_description_lines_that_look_like_headers_do_not_end_a_section(
+    junction_project, tmp_path
+):
+    # CodeRabbit #924 (outside diff): the section scan stopped at a
+    # "River Reach=" line inside a description, so the reader missed the
+    # native record and the writer inserted a second one into the text.
+    geom_file = _geometry(junction_project, "01", tmp_path)
+    river, reach, rs = _first_section(geom_file)
+    description = [
+        "BEGIN DESCRIPTION:\n",
+        "River Reach=copied from the survey notes\n",
+        "Type RM Length L Ch R = also quoted here\n",
+        "END DESCRIPTION:\n",
+    ]
+    lines = geom_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    start = GeomCrossSection._find_cross_section(lines, river, reach, rs)
+    native_end = GeomCrossSection._find_xs_section_end(lines, start)
+    lines[start + 1:start + 1] = description
+    geom_file.write_text("".join(lines), encoding="utf-8")
+
+    block = _section_block(geom_file, river, reach, rs)
+    assert len(block) == native_end - start + len(description)
+    assert GeomCrossSection.get_xs_htab_params(geom_file, river, reach, rs)["record_format"] is not None
+
+    GeomCrossSection.set_xs_htab_params(geom_file, river, reach, rs, num_points=60)
+
+    block = _section_block(geom_file, river, reach, rs)
+    assert block[1:5] == description
+    records = [line for line in block if line.startswith(RECORD)]
+    assert len(records) == 1 and records[0].endswith(", 60 \n")
+
+
+def test_an_unterminated_description_keeps_the_old_section_boundary():
+    lines = [
+        "Type RM Length L Ch R = 1 ,8       ,500,500,500\n",
+        "BEGIN DESCRIPTION:\n",
+        "no end marker follows\n",
+        "Type RM Length L Ch R = 1 ,7       ,500,500,500\n",
+        "BEGIN DESCRIPTION:\n",
+        "END DESCRIPTION:\n",
+    ]
+    assert GeomCrossSection._find_xs_section_end(lines, 0) == 3

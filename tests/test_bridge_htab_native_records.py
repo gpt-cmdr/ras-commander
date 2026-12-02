@@ -203,9 +203,22 @@ def test_native_block_is_not_migrated(geom_file):
     assert result["migrated_legacy_records"] is False
 
 
+THREE_POINT_CURVE = [
+    "BC Use User HTab Curves= -1\n",
+    "BC User HTab FreeFlow(D)= 3 \n",
+    "     200   50000     210   55000     220   60000\n",
+]
+
+
 def test_flag_only_update_validates_with_existing_limits(geom_file):
     # CodeRabbit #922: validation saw hw_max/max_flow as missing when only the
-    # flag was supplied, although the geometry has both.
+    # flag was supplied, although the geometry has both. CodeRabbit #924: the
+    # test must start from another flag value so it proves the flag changed.
+    _replace_user_block(geom_file, THREE_POINT_CURVE)
+    before = _htab_block(geom_file)
+    assert "BC HTab HWMax=225" in before and "BC HTab MaxFlow=50000" in before
+    assert "BC Use User HTab Curves= -1" in before
+
     result = GeomBridge.set_htab(geom_file, *LOCATION, use_user_curves=0)
 
     assert result["use_user_curves"] == 0
@@ -214,5 +227,55 @@ def test_flag_only_update_validates_with_existing_limits(geom_file):
         "BC HTab TWMax=220",
         "BC HTab MaxFlow=50000",
         "BC Use User HTab Curves=0",
-        "BC User HTab FreeFlow(D)= 0 ",
+        "BC User HTab FreeFlow(D)= 3 ",
     ]
+    # The user-entered curve itself is kept; only the switch changed.
+    assert "".join(THREE_POINT_CURVE[1:]) in geom_file.read_text(encoding="utf-8")
+
+
+def test_legacy_record_does_not_switch_off_a_genuine_user_curve(geom_file):
+    # CodeRabbit #924: a leftover non-native Pts/SubCrv(D) record sent a block
+    # with a real user curve down the legacy migration, which switched the
+    # curve off and dropped its Sub Curve(D) record.
+    block = THREE_POINT_CURVE + [
+        "BC User HTab Sub Curve(D)= 0 \n",
+        "BC User HTab Pts/SubCrv(D)= 50\n",
+    ]
+    _replace_user_block(geom_file, block)
+
+    result = GeomBridge.set_htab(geom_file, *LOCATION, max_flow=60000.0, validate=False)
+
+    assert result["migrated_legacy_records"] is False
+    assert "".join(block) in geom_file.read_text(encoding="utf-8")
+    assert "BC HTab MaxFlow=60000" in _htab_block(geom_file)
+
+
+def test_enabling_a_declared_curve_without_rows_is_refused(geom_file):
+    # CodeRabbit #924: a FreeFlow(D)= 2 count with no data rows passed the
+    # count check, so set_htab enabled a curve that does not exist.
+    _replace_user_block(geom_file, [
+        "BC Use User HTab Curves=0\n",
+        "BC User HTab FreeFlow(D)= 2 \n",
+    ])
+    original = geom_file.read_bytes()
+
+    with pytest.raises(ValueError, match="user-entered rating curves"):
+        GeomBridge.set_htab(geom_file, *LOCATION, use_user_curves=-1, validate=False)
+
+    assert geom_file.read_bytes() == original
+
+
+def test_enabling_a_genuine_two_point_curve_is_allowed(geom_file):
+    curve = [
+        "BC Use User HTab Curves=0\n",
+        "BC User HTab FreeFlow(D)= 2 \n",
+        "     200   50000     210   55000\n",
+    ]
+    _replace_user_block(geom_file, curve)
+
+    result = GeomBridge.set_htab(geom_file, *LOCATION, use_user_curves=-1, validate=False)
+
+    assert result["use_user_curves"] == -1
+    text = geom_file.read_text(encoding="utf-8")
+    assert "BC Use User HTab Curves=-1" in text
+    assert "".join(curve[1:]) in text

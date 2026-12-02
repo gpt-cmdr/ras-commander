@@ -260,6 +260,12 @@ class GeomCrossSection:
         - "River Reach=" (new river/reach)
         - End of file
 
+        Lines inside a ``BEGIN DESCRIPTION:`` ... ``END DESCRIPTION:`` block
+        are free text and never end the section. A ``BEGIN DESCRIPTION``
+        with no ``END DESCRIPTION`` before the next ``BEGIN DESCRIPTION`` is
+        not treated as a description, so an unterminated block cannot hide
+        the following sections.
+
         Args:
             lines: File lines (from readlines())
             xs_idx: Starting index of the current XS (Type RM Length L Ch R = line)
@@ -268,13 +274,31 @@ class GeomCrossSection:
             Line index of the first line PAST the current XS section
             (i.e., the start of the next section, or len(lines) if at end)
         """
+        in_description = False
         for i in range(xs_idx + 1, len(lines)):
             line = lines[i]
+            if in_description:
+                if line.startswith("END DESCRIPTION"):
+                    in_description = False
+                continue
+            if line.startswith("BEGIN DESCRIPTION"):
+                in_description = GeomCrossSection._description_is_closed(lines, i)
+                continue
             if line.startswith("Type RM Length L Ch R ="):
                 return i
             if line.startswith("River Reach="):
                 return i
         return len(lines)
+
+    @staticmethod
+    def _description_is_closed(lines: List[str], begin_idx: int) -> bool:
+        """True when an ``END DESCRIPTION`` closes the block opened at ``begin_idx``."""
+        for line in lines[begin_idx + 1:]:
+            if line.startswith("END DESCRIPTION"):
+                return True
+            if line.startswith("BEGIN DESCRIPTION"):
+                return False
+        return False
 
     # Native HEC-RAS cross-section hydraulic-table record. Every 1D cross
     # section HEC-RAS writes carries it, e.g.
@@ -286,27 +310,39 @@ class GeomCrossSection:
     # every write.
     LEGACY_XS_HTAB_RECORDS = ("HTAB Starting El and Incr=", "HTAB Number of Points=")
 
-    # Most decimals written for an HTAB number. Six keeps the usual values
-    # (``0.5``, ``70.75``) unchanged; more are used only when six would lose
-    # a value, for example a very small positive increment.
+    # Fixed decimals tried for an HTAB number. Six keeps the usual values
+    # (``0.5``, ``70.75``) unchanged; more are used only when six would change
+    # a value. A value no fixed text up to this length reproduces is written
+    # with its shortest exact decimal digits. An increment must be
+    # representable with this many decimals.
     _HTAB_MAX_DECIMALS = 10
 
     @staticmethod
     def _format_htab_number(value: float) -> str:
         """Format an HTAB number the way HEC-RAS writes it (``1``, ``70.75``).
 
-        Uses six decimals, or more (up to ten) when six would round a value
-        away, so a small positive number is never written as ``0``.
+        The text always reads back as exactly ``value``, so the number written
+        is the number validated. Six decimals are used when they reproduce the
+        value, otherwise more (up to ten), otherwise the value's shortest
+        exact decimal digits, never in exponent form.
         """
+        from decimal import Decimal
+
         value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"HTAB value ({value!r}) must be finite")
         if value == int(value):
             return str(int(value))
-        text = ""
         for decimals in range(6, GeomCrossSection._HTAB_MAX_DECIMALS + 1):
             text = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
-            if math.isclose(float(text), value, rel_tol=1e-6, abs_tol=0.0):
-                break
-        return "0" if text in ("", "-0") else text
+            if float(text) == value:
+                return text
+        # repr() is the shortest text that reads back exactly; write it
+        # positionally, because HEC-RAS records never use exponents.
+        text = format(Decimal(repr(value)), "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text
 
     @staticmethod
     def _format_xs_htab_record(starting_el: float, increment: float, num_points: int) -> str:
@@ -320,12 +356,13 @@ class GeomCrossSection:
         increment = float(increment)
         if not math.isfinite(increment) or increment <= 0:
             raise ValueError(f"HTAB increment ({increment}) must be positive")
-        increment_text = fmt(increment)
-        if float(increment_text) <= 0:
+        decimals = GeomCrossSection._HTAB_MAX_DECIMALS
+        if float(f"{increment:.{decimals}f}") <= 0:
             raise ValueError(
                 f"HTAB increment ({increment!r}) cannot be written with "
                 f"{GeomCrossSection._HTAB_MAX_DECIMALS} decimals without becoming 0"
             )
+        increment_text = fmt(increment)
         return (
             f"{GeomCrossSection.XS_HTAB_RECORD}{fmt(starting_el)},{increment_text}, "
             f"{int(num_points)} \n"
@@ -457,6 +494,10 @@ class GeomCrossSection:
             insert_idx = end_idx
             while insert_idx > xs_idx + 1 and not lines[insert_idx - 1].strip():
                 insert_idx -= 1
+        previous = lines[insert_idx - 1]
+        if not previous.endswith(("\n", "\r")):
+            # The file's last line had no terminator; keep the record separate.
+            lines[insert_idx - 1] = previous + "\n"
         lines.insert(insert_idx, record)
         return delta + 1
 

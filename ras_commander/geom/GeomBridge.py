@@ -2620,6 +2620,30 @@ class GeomBridge:
         return bool(line.strip()) and "=" not in line
 
     @staticmethod
+    def _block_has_user_curve_rows(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """True when the free-flow or submerged user-curve record has data rows."""
+        for key in ('user_free_flow_points', 'user_submerged_curves'):
+            idx = found.get(key, (None, None))[0]
+            if idx is not None and GeomBridge._user_curve_has_rows(lines, idx, end_idx):
+                return True
+        return False
+
+    @staticmethod
+    def _is_legacy_block(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
+        """Detect a block earlier ras-commander releases wrote, which is migrated.
+
+        A block with user-curve data rows holds a genuine user-entered curve
+        and is never migrated, even when it also carries a leftover non-native
+        ``BC User HTab Pts/SubCrv(D)=`` record.
+        """
+        if GeomBridge._block_has_user_curve_rows(lines, found, end_idx):
+            return False
+        return (
+            'legacy_points_per_curve' in found
+            or GeomBridge._is_count_only_legacy_block(lines, found, end_idx)
+        )
+
+    @staticmethod
     def _is_count_only_legacy_block(lines: List[str], found: Dict[str, Any], end_idx: int) -> bool:
         """Detect the partial layout earlier releases wrote without ``Pts/SubCrv(D)``.
 
@@ -2672,10 +2696,7 @@ class GeomBridge:
         }
 
         found = GeomBridge._read_htab_records(lines, struct_start_idx, end_idx)
-        if (
-            'legacy_points_per_curve' in found
-            or GeomBridge._is_count_only_legacy_block(lines, found, end_idx)
-        ):
+        if GeomBridge._is_legacy_block(lines, found, end_idx):
             summary['migrated_legacy'] = True
             legacy_counts = {
                 'free_flow_points': found.get('user_free_flow_points', (None, None))[1],
@@ -2704,10 +2725,13 @@ class GeomBridge:
 
         flag = values.get('use_user_curves', found.get('use_user_curves', (None, 0))[1])
         if flag == -1:
-            user_points = values.get(
-                'user_free_flow_points', found.get('user_free_flow_points', (None, None))[1]
+            free_idx, free_count = found.get('user_free_flow_points', (None, None))
+            user_points = values.get('user_free_flow_points', free_count)
+            # The declared count is not a curve: its data rows must exist too.
+            has_rows = free_idx is not None and GeomBridge._user_curve_has_rows(
+                lines, free_idx, end_idx
             )
-            if user_points is None or user_points < 2:
+            if user_points is None or user_points < 2 or not has_rows:
                 raise ValueError(
                     "use_user_curves=-1 enables user-entered rating curves, but the "
                     "structure has no user free-flow curve of at least 2 points; "

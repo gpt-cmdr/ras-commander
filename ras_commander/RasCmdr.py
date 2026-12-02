@@ -1844,7 +1844,8 @@ class RasCmdr:
 
         Reads ``Results/Summary/Compute Messages (text)`` from the plan HDF
         when the HDF is new or changed since launch, else a compute-message
-        text file modified during the run. Never raises.
+        text file modified during the run. An HDF that cannot be read falls
+        through to the text files. Never raises.
         """
         plan = RasUtils.normalize_ras_number(plan_number)
         folder = Path(compute_ras.project_folder)
@@ -1867,6 +1868,9 @@ class RasCmdr:
                         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
                         if text.strip():
                             return text
+        except Exception as exc:  # an unreadable HDF must not hide the text report
+            logger.debug("Could not read HDF compute messages for plan %s: %s", plan, exc)
+        try:
             for suffix in (".computeMsgs.txt", ".comp_msgs.txt"):
                 path = folder / f"{name}.p{plan}{suffix}"
                 if path.is_file() and path.stat().st_mtime >= float(start_time) - 1.0:

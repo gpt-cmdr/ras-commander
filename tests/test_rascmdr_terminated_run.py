@@ -65,7 +65,7 @@ def _write_plan_hdf(path: Path, messages: str) -> None:
         hdf.create_group("Plan Data/Plan Information")
 
 
-def _compute(tmp_path, monkeypatch, *, run_messages=None, stale_messages=None):
+def _compute(tmp_path, monkeypatch, *, run_messages=None, stale_messages=None, launch_hook=None):
     monkeypatch.setattr(
         harness.RasTcu,
         "status",
@@ -82,11 +82,15 @@ def _compute(tmp_path, monkeypatch, *, run_messages=None, stale_messages=None):
     ras_obj = harness._ComputeRas(source, executable, "7.0.2")
     harness._patch_compute_route(monkeypatch)
     if run_messages is not None:
+        def launch_hook(cwd: Path) -> None:
+            _write_plan_hdf(cwd / "Demo.p03.hdf", run_messages)
+
+    if launch_hook is not None:
         module = harness.rascmdr_module
         launch = module.subprocess.Popen
 
         def writing_launch(argv, **kwargs):
-            _write_plan_hdf(Path(kwargs["cwd"]) / "Demo.p03.hdf", run_messages)
+            launch_hook(Path(kwargs["cwd"]))
             return launch(argv, **kwargs)
 
         monkeypatch.setattr(module.subprocess, "Popen", writing_launch)
@@ -135,4 +139,24 @@ def test_parser_classifies_the_native_termination_records(messages):
     assert [d["reason_code"] for d in parsed["diagnostics"] if d["severity"] == "error"] == [
         "hec_ras_pipe_solution_unstable",
         "hec_ras_unsteady_simulation_terminated",
+    ]
+
+
+
+def test_terminated_run_with_unreadable_hdf_falls_back_to_text_messages(tmp_path, monkeypatch):
+    # CodeRabbit #924: an HDF read failure ended the reader before the
+    # compute-message text files were checked, so a terminated run whose
+    # fresh HDF could not be read returned success.
+    def unreadable_hdf_and_text_report(cwd: Path) -> None:
+        (cwd / "Demo.p03.hdf").write_bytes(b"not an HDF5 file")
+        (cwd / "Demo.p03.computeMsgs.txt").write_text(TERMINATED_MESSAGES, encoding="utf-8")
+
+    result = _compute(tmp_path, monkeypatch, launch_hook=unreadable_hdf_and_text_report)
+
+    assert not result.success
+    details = result.execution_details
+    assert details["failure_stage"] == "hec_ras_simulation_terminated"
+    assert details["terminal_messages"] == [
+        "Pipe Flow Solution went unstable in system: Davis",
+        "Unsteady Flow Simulation Terminated",
     ]
