@@ -2318,12 +2318,12 @@ class GeomBridge:
         Returns:
             pd.DataFrame with columns:
             - Parameter: Parameter name. HWMax, TWMax, MaxFlow; the curve-point
-              counts FreeFlowCurves (``BC HTab FreeFlow Pts``),
-              SubmergedCurves (``BC HTab Sub Flow Curves``) and
-              PointsPerSubmergedCurve (``BC HTab Sub Flow Pts``); the
-              user-entered curve records UseCurves, UserFreeFlowPoints and
-              UserSubmergedCurves; and LegacyPointsPerSubmergedCurve for the
-              non-native record earlier releases wrote.
+                counts FreeFlowCurves (``BC HTab FreeFlow Pts``),
+                SubmergedCurves (``BC HTab Sub Flow Curves``) and
+                PointsPerSubmergedCurve (``BC HTab Sub Flow Pts``); the
+                user-entered curve records UseCurves, UserFreeFlowPoints and
+                UserSubmergedCurves; and LegacyPointsPerSubmergedCurve for the
+                non-native record earlier releases wrote.
             - Value: Parameter value
 
         Raises:
@@ -2416,17 +2416,17 @@ class GeomBridge:
             - tw_max: Maximum tailwater elevation (float or None)
             - max_flow: Maximum flow through structure (float or None)
             - use_user_curves: ``BC Use User HTab Curves`` flag for user-entered
-              rating curves (-1 = on, 0 = off, None if missing)
+                rating curves (-1 = on, 0 = off, None if missing)
             - free_flow_points: Number of points on free flow curve
-              (``BC HTab FreeFlow Pts``; int or None)
+                (``BC HTab FreeFlow Pts``; int or None)
             - submerged_curves: Number of submerged rating curves
-              (``BC HTab Sub Flow Curves``; int or None)
+                (``BC HTab Sub Flow Curves``; int or None)
             - points_per_curve: Points per submerged curve
-              (``BC HTab Sub Flow Pts``; int or None)
+                (``BC HTab Sub Flow Pts``; int or None)
             - user_free_flow_points: Points in the user-entered free flow curve
-              (``BC User HTab FreeFlow(D)``; int or None)
+                (``BC User HTab FreeFlow(D)``; int or None)
             - user_submerged_curves: Number of user-entered submerged curves
-              (``BC User HTab Sub Curve(D)``; int or None)
+                (``BC User HTab Sub Curve(D)``; int or None)
             - invert: Minimum low chord elevation from deck (float or None, only if include_invert=True)
             - has_htab_lines: True if any BC HTab lines were found
 
