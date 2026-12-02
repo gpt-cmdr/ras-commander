@@ -254,6 +254,17 @@ def read_manifest(out_dir: Path, geometry_name: str) -> Dict[str, Any]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise FastMeshEngineError("verify", f"cannot read run manifest: {exc}", path=str(path)) from exc
+    if not isinstance(manifest, dict):
+        raise FastMeshEngineError("incompatible",
+                                  f"run manifest is not a JSON object ({type(manifest).__name__})",
+                                  path=str(path))
+    for key, kind in (("outputs", dict), ("areas", list), ("warnings", list)):
+        if key in manifest and not isinstance(manifest[key], kind):
+            raise FastMeshEngineError("incompatible",
+                                      f"manifest {key} must be a JSON {'object' if kind is dict else 'array'}",
+                                      path=str(path))
+    if not all(isinstance(area, dict) for area in manifest.get("areas") or []):
+        raise FastMeshEngineError("incompatible", "manifest areas must be JSON objects", path=str(path))
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise FastMeshEngineError("incompatible",
                                   f"manifest schema {manifest.get('schema')!r} is not {MANIFEST_SCHEMA}",
@@ -276,8 +287,11 @@ def verify_outputs(manifest: Dict[str, Any], out_dir: Path,
     naming any other file fails, so every returned path is a hashed path.
     """
     results: Dict[str, bool] = {}
+    outputs = manifest.get("outputs") if isinstance(manifest, dict) else None
+    if not isinstance(outputs, dict):
+        return {"geometry_hdf": False, "geometry_text": False}
     for key in ("geometry_hdf", "geometry_text"):
-        record = (manifest.get("outputs") or {}).get(key)
+        record = outputs.get(key)
         if not isinstance(record, dict) or not record.get("sha256"):
             results[key] = False  # a missing output record fails verification
             continue

@@ -226,7 +226,9 @@ def _normalize_config(config: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
 def _record_id(engine: str, scope: str, config: Mapping[str, Any],
                project_file: Optional[str] = None) -> str:
-    parts = [engine, (project_file or "").lower(), scope]
+    # Exact case: Model.prj and model.prj are different projects on a
+    # case-sensitive filesystem. Lookups use _same_project_file.
+    parts = [engine, project_file or "", scope]
     parts += [f"{k}={json.dumps(v)}" for k, v in sorted(config.items())]
     return "|".join(parts)
 
@@ -309,11 +311,44 @@ def _read_store(project_folder: Path) -> Dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"unreadable approval store {path}: {exc}") from exc
-    if (not isinstance(data, dict) or data.get("schema") != APPROVALS_SCHEMA
-            or not isinstance(data.get("approvals"), list)
-            or not all(isinstance(r, dict) for r in data["approvals"])):
-        raise ValueError(f"approval store {path} is not {APPROVALS_SCHEMA}")
+    _validate_store(data, path)
     return data
+
+
+def _validate_store(data: Any, path: Path) -> None:
+    """Raise ``ValueError`` unless ``data`` is a well-formed approval store.
+
+    Every field the lookups use must have its documented type, so a malformed
+    record can never raise later (and ``auto`` falls back to native) and can
+    never be written back. An empty ``fingerprints`` map is well formed; it
+    reads as an invalid approval.
+    """
+    def bad(reason: str) -> ValueError:
+        return ValueError(f"approval store {path} is not {APPROVALS_SCHEMA}: {reason}")
+
+    if not isinstance(data, dict) or data.get("schema") != APPROVALS_SCHEMA:
+        raise bad("wrong root or schema")
+    records = data.get("approvals")
+    if not isinstance(records, list):
+        raise bad("approvals is not an array")
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise bad(f"record {index} is not an object")
+        for key in ("engine", "scope"):
+            if not isinstance(record.get(key), str):
+                raise bad(f"record {index} {key} is not a string")
+        for key in ("project_file", "engine_version", "engine_git_commit", "engine_executable_sha256"):
+            if record.get(key) is not None and not isinstance(record[key], str):
+                raise bad(f"record {index} {key} is not a string")
+        for key in ("config", "fingerprints"):
+            if not isinstance(record.get(key, {}), dict):
+                raise bad(f"record {index} {key} is not an object")
+        for name, value in (record.get("fingerprints") or {}).items():
+            if not isinstance(value, dict) or not (value.get("sha256") is None
+                                                   or isinstance(value.get("sha256"), str)):
+                raise bad(f"record {index} fingerprint {name} is malformed")
+        if record.get("reference") is not None and not isinstance(record["reference"], dict):
+            raise bad(f"record {index} reference is not an object")
 
 
 @contextmanager
@@ -381,8 +416,25 @@ def _project_identity(project) -> tuple:
     return folder, (prjs[0].name if len(prjs) == 1 else None)
 
 
-def _same_name(a: Optional[str], b: Optional[str]) -> bool:
-    return bool(a) and bool(b) and str(a).lower() == str(b).lower()
+def _same_project_file(folder: Path, a: Optional[str], b: Optional[str]) -> bool:
+    """Whether two ``.prj`` names in ``folder`` identify the same project file.
+
+    Exact names match. Names that differ only in case match only when the
+    filesystem resolves both to one file (case-insensitive volumes); on a
+    case-sensitive filesystem ``Model.prj`` and ``model.prj`` stay separate.
+    """
+    if not a or not b:
+        return False
+    a, b = Path(str(a)).name, Path(str(b)).name
+    if a == b:
+        return True
+    if a.lower() != b.lower():
+        return False
+    first, second = Path(folder) / a, Path(folder) / b
+    try:
+        return first.exists() and second.exists() and os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def _write_store(project_folder: Path, data: Dict[str, Any]) -> Path:
@@ -515,9 +567,12 @@ def _manifest_checks(manifest: Optional[Dict[str, Any]], hashes: Dict[str, bool]
         return {"manifest": {"passed": False, "detail": "no run manifest"}}
     from .geom._fast_mesh_engine import MANIFEST_SCHEMA
 
-    codes = sorted({str(c) for area in manifest.get("areas") or []
-                    for c in ((area.get("validation") or {}).get("codes") or [])})
-    reasons = [str(r) for r in (manifest.get("equivalence_reasons") or [])]
+    areas = manifest.get("areas") if isinstance(manifest.get("areas"), list) else []
+    validations = [a.get("validation") for a in areas if isinstance(a, dict)]
+    codes = sorted({str(c) for v in validations if isinstance(v, dict)
+                    for c in (v.get("codes") if isinstance(v.get("codes"), list) else [])})
+    raw_reasons = manifest.get("equivalence_reasons")
+    reasons = [str(r) for r in raw_reasons] if isinstance(raw_reasons, list) else []
     return {
         "manifest_schema": {"passed": manifest.get("schema") == MANIFEST_SCHEMA,
                             "value": manifest.get("schema")},
@@ -940,7 +995,11 @@ class RasEngineQualification:
         }
         with _store_lock(folder):
             data = _read_store(folder)
-            data["approvals"] = [r for r in data["approvals"] if r.get("id") != record["id"]] + [record]
+            data["approvals"] = [r for r in data["approvals"] if not (
+                r.get("engine") == record["engine"] and r.get("scope") == record["scope"]
+                and r.get("config") == record["config"]
+                and _same_project_file(folder, r.get("project_file"), record["project_file"]))] + [record]
+            _validate_store(data, _store_path(folder))
             path = _write_store(folder, data)
         logger.info("Saved %s approval for %s (%s) in %s", report.engine, report.scope,
                     record["id"], path.name)
@@ -976,7 +1035,7 @@ class RasEngineQualification:
         wanted_scope = _scope_of(engine, scope) if scope is not None else None
         wanted_config = _normalize_config(config) if config is not None else None
         records = [r for r in _read_store(folder)["approvals"] if r.get("engine") == engine
-                   and (prj_name is None or _same_name(r.get("project_file"), prj_name))
+                   and (prj_name is None or _same_project_file(folder, r.get("project_file"), prj_name))
                    and (wanted_scope is None or r.get("scope") == wanted_scope)
                    and (wanted_config is None or r.get("config") == wanted_config)]
         identity: Optional[Dict[str, Any]] = None
@@ -1009,7 +1068,12 @@ class RasEngineQualification:
                         reasons.append(f"{key} no longer tracked")
                     elif now is not None and now.get("sha256") != saved.get("sha256"):
                         reasons.append(f"{key} changed" if now.get("sha256") else f"{key} missing")
-            if identity_error:
+            if spec is None or spec.version_probe is None:
+                # Matching inputs alone never validate an approval: the engine's
+                # identity must be checkable too.
+                reasons.append(f"engine {engine!r} registration cannot check engine identity "
+                               "(no version probe)")
+            elif identity_error:
                 reasons.append(identity_error)
             elif identity is not None:
                 if identity.get("version") != record.get("engine_version"):
@@ -1076,7 +1140,7 @@ class RasEngineQualification:
             data = _read_store(folder)
             keep = [r for r in data["approvals"] if not (
                 r.get("engine") == engine
-                and (prj_name is None or _same_name(r.get("project_file"), prj_name))
+                and (prj_name is None or _same_project_file(folder, r.get("project_file"), prj_name))
                 and (wanted_scope is None or r.get("scope") == wanted_scope)
                 and (wanted_config is None or r.get("config") == wanted_config))]
             removed = len(data["approvals"]) - len(keep)
@@ -1130,7 +1194,13 @@ class RasEngineQualification:
                 if st.valid:
                     return {"engine": spec.name,
                             "reason": f"valid approval ({st.record.get('approved_utc')}, "
-                                      f"{spec.name} {st.record.get('engine_version')})"}
+                                      f"{spec.name} {st.record.get('engine_version')})",
+                            # The exact build the approval names; callers must run
+                            # only this build (see GeomMeshEngine.build_mesh).
+                            "approved_identity": {
+                                "version": st.record.get("engine_version"),
+                                "git_commit": st.record.get("engine_git_commit"),
+                                "executable_sha256": st.record.get("engine_executable_sha256")}}
                 reasons.append(f"{spec.name} approval invalid: {', '.join(st.reasons)}")
             if not statuses:
                 reasons.append(f"no {spec.name} approval")

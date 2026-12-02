@@ -392,7 +392,7 @@ def test_approval_applies_only_to_its_own_prj(muncie, test_engine):
     assert RasEngineQualification.revoke(other, engine=TEST_ENGINE) == 0
     assert RasEngineQualification.status(muncie / "Muncie.prj", engine=TEST_ENGINE)[0].valid
     record = RasEngineQualification.status(muncie / "Muncie.prj", engine=TEST_ENGINE)[0].record
-    assert "muncie.prj" in record["id"]
+    assert "|Muncie.prj|" in record["id"]  # exact case: see the case-sensitivity tests
 
 
 def test_geometry_path_and_owner_resolve_together(muncie):
@@ -547,3 +547,92 @@ def test_project_copy_is_writable_and_the_source_stays_read_only(muncie, tmp_pat
     finally:
         for path in targets:
             path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+# -- regressions from PR #926 CodeRabbit review -------------------------------
+
+def test_non_object_manifest_is_a_typed_error(tmp_path):
+    from ras_commander.geom._fast_mesh_engine import FastMeshEngineError, read_manifest
+
+    schema = _fast_mesh_engine.MANIFEST_SCHEMA
+    for payload in ([], "text", {"schema": schema, "outputs": []},
+                    {"schema": schema, "areas": {}}, {"schema": schema, "areas": [[]]}):
+        (tmp_path / "m.g02.fast-mesh.json").write_text(json.dumps(payload))
+        with pytest.raises(FastMeshEngineError) as raised:
+            read_manifest(tmp_path, "m.g02")
+        assert raised.value.code == "incompatible"
+    assert _fast_mesh_engine.verify_outputs({"outputs": []}, tmp_path) == {
+        "geometry_hdf": False, "geometry_text": False}
+    assert _fast_mesh_engine.verify_outputs([], tmp_path) == {
+        "geometry_hdf": False, "geometry_text": False}
+
+
+def test_project_file_case_variants_match_only_the_same_file(tmp_path):
+    from ras_commander.RasEngineQualification import _same_project_file
+
+    (tmp_path / "Model.prj").write_text("Proj Title=Model\n")
+    assert _same_project_file(tmp_path, "Model.prj", "Model.prj")
+    assert not _same_project_file(tmp_path, "Model.prj", "Other.prj")
+    assert not _same_project_file(tmp_path, "Model.prj", None)
+    if (tmp_path / "model.prj").exists():  # case-insensitive volume: one file
+        assert _same_project_file(tmp_path, "Model.prj", "model.prj")
+    else:  # case-sensitive volume: model.prj is a different (here absent) project
+        assert not _same_project_file(tmp_path, "Model.prj", "model.prj")
+
+
+def test_case_distinct_projects_stay_separate_on_case_sensitive_filesystems(tmp_path):
+    from ras_commander.RasEngineQualification import _record_id, _same_project_file
+
+    (tmp_path / "Model.prj").write_text("Proj Title=A\n")
+    (tmp_path / "model.prj").write_text("Proj Title=B\n")
+    if (tmp_path / "Model.prj").read_text() == (tmp_path / "model.prj").read_text():
+        pytest.skip("case-insensitive filesystem: Model.prj and model.prj are one file")
+    assert not _same_project_file(tmp_path, "Model.prj", "model.prj")
+    assert _record_id("fast-mesh", "g02", {}, "Model.prj") != _record_id("fast-mesh", "g02", {}, "model.prj")
+
+
+@pytest.mark.parametrize("record_patch", [
+    {"fingerprints": ["geometry_text"]},
+    {"fingerprints": {"geometry_text": "abc"}},
+    {"fingerprints": {"geometry_text": {"sha256": 1}}},
+    {"config": []},
+    {"scope": 2},
+    {"project_file": ["Muncie.prj"]},
+])
+def test_malformed_record_means_native_and_is_never_rewritten(muncie, test_engine, record_patch):
+    hdf = muncie / "Muncie.g02.hdf"
+    tables = RasEngineQualification.compare_mesh_tables(hdf, hdf)
+    _report(muncie, TEST_ENGINE, True, tables, test_engine).approve()
+    store = muncie / ".ras-commander" / "engine_approvals.json"
+    data = json.loads(store.read_text())
+    data["approvals"][0].update(record_patch)
+    store.write_text(json.dumps(data))
+    content = store.read_text()
+
+    config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
+    decision = RasEngineQualification.resolve_engine(muncie, "mesh", scope="g02", config=config)
+    assert decision["engine"] == "native" and "approval store unusable" in decision["reason"]
+    with pytest.raises(ValueError, match="not ras-commander-engine-approvals/v1"):
+        RasEngineQualification.status(muncie, engine=TEST_ENGINE)
+    with pytest.raises(ValueError):
+        _report(muncie, TEST_ENGINE, True, tables, test_engine).approve()
+    with pytest.raises(ValueError):
+        RasEngineQualification.revoke(muncie, engine=TEST_ENGINE)
+    assert store.read_text() == content
+
+
+def test_approval_needs_a_registered_identity_check(muncie, test_engine):
+    hdf = muncie / "Muncie.g02.hdf"
+    _report(muncie, TEST_ENGINE, True,
+            RasEngineQualification.compare_mesh_tables(hdf, hdf), test_engine).approve()
+    assert RasEngineQualification.status(muncie, engine=TEST_ENGINE)[0].valid
+    # Re-register the same engine with the same fingerprint function but no version probe.
+    RasEngineQualification.register_engine(EngineSpec(
+        name=TEST_ENGINE, family="mesh", validator=lambda project, **kw: None,
+        fingerprint=_mesh_fingerprint, version_probe=None), replace=True)
+    status = RasEngineQualification.status(muncie, engine=TEST_ENGINE)[0]
+    assert not status.valid
+    assert any("cannot check engine identity" in reason for reason in status.reasons)
+    config = {"profile": "hec701-exact", "repair": False, "seeds": "stored"}
+    assert RasEngineQualification.resolve_engine(
+        muncie, "mesh", scope="g02", config=config)["engine"] == "native"

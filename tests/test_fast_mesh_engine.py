@@ -179,3 +179,52 @@ def test_engine_swapped_during_validation_is_not_credited(examples, workspace, m
     assert report.gap_report is None
     with pytest.raises(ValueError, match="not equivalent"):
         report.approve(engine_path=pinned)
+
+
+@pytest.mark.real_ras
+@pytest.mark.destructive_copy
+@pytest.mark.failure_injection
+@requires_hecras_701
+def test_auto_runs_only_the_approved_build(examples, workspace, monkeypatch):
+    """An install update between the approval check and launch falls back to native."""
+    import sys
+    from ras_commander import EngineQualificationReport
+    from ras_commander.RasEngineQualification import _mesh_fingerprint
+
+    info = GeomMeshEngine.get_engine_info()
+    engine_dir = workspace / "engine"
+    engine_dir.mkdir()
+    for path in Path(info["executable"]).parent.glob("*.exe"):
+        shutil.copy2(path, engine_dir / path.name)
+    pinned = engine_dir / Path(info["executable"]).name
+    identity = GeomMeshEngine.get_engine_info(pinned)
+    project = workspace / "Muncie"
+    shutil.copytree(examples["Muncie"], project)
+    # An approval for exactly this build (the qualification itself is covered above).
+    EngineQualificationReport(
+        engine="fast-mesh", family="mesh", scope="g02",
+        config={"profile": "hec701-exact", "repair": False, "seeds": "stored"},
+        project_folder=str(project.resolve()), project_file="Muncie.prj",
+        equivalent=True, status="equivalent",
+        engine_identity={k: identity[k] for k in ("version", "git_commit", "executable_sha256")},
+        reference={"hecras_version": "7.0.1"},
+        fingerprints=_mesh_fingerprint(project / "Muncie.prj", "g02"),
+    ).approve(engine_path=pinned)
+    assert GeomMeshEngine.resolve_mesh_engine("02", project=project,
+                                              engine_path=pinned)["engine"] == "fast-mesh"
+
+    module = sys.modules["ras_commander.geom.GeomMeshEngine"]
+    original = module.GeomMeshEngine.resolve_mesh_engine
+
+    def resolve_then_update(*args, **kwargs):
+        decision = original(*args, **kwargs)
+        # Injected install update right after the approval check.
+        with pinned.open("ab") as stream:
+            stream.write(b"\0")
+        return decision
+
+    monkeypatch.setattr(module.GeomMeshEngine, "resolve_mesh_engine", staticmethod(resolve_then_update))
+    result = GeomMeshEngine.build_mesh("02", workspace / "out", engine="auto", project=project,
+                                       engine_path=pinned, hecras_version="7.0.1")
+    assert result.engine == "native"
+    assert "approved fast-mesh build changed before launch: executable_sha256" in result.resolution_reason

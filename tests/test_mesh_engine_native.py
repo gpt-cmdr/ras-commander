@@ -26,12 +26,19 @@ def _installed(version: str):
 requires_701 = pytest.mark.skipif(_installed("7.0.1") is None, reason="HEC-RAS 7.0.1 not installed")
 
 
-def _has_pythonnet() -> bool:
+@pytest.fixture
+def pythonnet_runtime():
+    """Skip unless Python.NET loads; probed at setup, never at collection.
+
+    On Linux, ``import clr`` with pythonnet installed but no Mono/.NET runtime
+    raises ``RuntimeError`` rather than ``ImportError``. The ``requires_701``
+    skip mark is applied before fixtures run, so this probe runs only where
+    HEC-RAS 7.0.1 is installed.
+    """
     try:
         import clr  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    except (ImportError, RuntimeError, OSError) as exc:
+        pytest.skip(f"Python.NET runtime unavailable (ras-commander[mesh]): {type(exc).__name__}")
 
 
 @pytest.fixture(scope="module")
@@ -73,8 +80,7 @@ def test_native_build_uses_the_selected_prj_in_a_two_project_folder(muncie_sourc
 
 
 @requires_701
-@pytest.mark.skipif(not _has_pythonnet(), reason="pythonnet (ras-commander[mesh]) not installed")
-def test_generated_seeds_refresh_a_missing_compiled_geometry(muncie_source, workspace):
+def test_generated_seeds_refresh_a_missing_compiled_geometry(pythonnet_runtime, muncie_source, workspace):
     from ras_commander.geom.GeomMeshEngine import _loaded_rasmapper_dir, _require_rasmapper_runtime
 
     project = workspace / "Muncie"

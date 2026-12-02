@@ -399,10 +399,25 @@ class GeomMeshEngine:
         dest = _new_destination(dest_folder, files["project_folder"])
         logger.info("Mesh engine for %s: %s (%s)", files["geometry_file"].name,
                     decision["engine"], decision["reason"])
+        info = None
+        if decision["engine"] == "fast-mesh" and decision.get("approved_identity"):
+            # auto: run only the exact build the approval names. An install update
+            # between the approval check and launch falls back to native.
+            approved = decision["approved_identity"]
+            try:
+                info = _engine.engine_info(engine_path)
+                changed = [k for k in approved if info.get(k) != approved[k]]
+            except FastMeshEngineError as exc:
+                changed = [f"engine unavailable ({exc.code})"]
+            if changed:
+                decision = {"engine": "native",
+                            "reason": f"approved fast-mesh build changed before launch: {', '.join(changed)}"}
+                logger.warning("Mesh engine for %s: native (%s)", files["geometry_file"].name,
+                               decision["reason"])
         if decision["engine"] == "fast-mesh":
             return _build_fast_mesh(files, dest, profile=profile, repair=repair, seeds=seeds,
                                     engine_path=engine_path, areas=areas, timeout=timeout,
-                                    requested=engine, reason=decision["reason"])
+                                    requested=engine, reason=decision["reason"], info=info)
         if hecras_version is None:
             hecras_version = _inherited_ras_exe(project, ras_object)
         return _build_native(files, dest, seeds=seeds, repair=repair, plan=plan,
@@ -432,9 +447,11 @@ def _inherited_ras_exe(project, ras_object) -> Optional[str]:
 
 def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair: bool,
                      seeds: str, engine_path, areas, timeout: float, requested: str,
-                     reason: str) -> MeshBuildResult:
+                     reason: str, info: Optional[Dict[str, Any]] = None) -> MeshBuildResult:
     warn_experimental("GeomMeshEngine.build_mesh")
-    info = _engine.engine_info(engine_path)
+    # ``info`` is the identity already checked (for auto: against the approval);
+    # the run uses that executable and re-hashes it afterwards.
+    info = info if info is not None else _engine.engine_info(engine_path)
     if not info["hdf5_feature"]:
         raise FastMeshEngineError("unsupported", "this fast-mesh build cannot write HDF (no hdf5 feature)")
     logger.info("Running experimental fast-mesh %s (profile %s, seeds %s, repair %s)",
