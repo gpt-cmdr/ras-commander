@@ -334,7 +334,7 @@ DATAFRAME_SCHEMAS = {
         "columns": [
             {"name": "name", "dtype": "str", "description": "Junction name with surrounding whitespace removed."},
             {"name": "description", "dtype": "str", "description": "Junct Desc text before the trailing integer flags."},
-            {"name": "junction_flags", "dtype": "list[int]", "description": "Trailing Junct Desc integer flags (0 or -1); first is -1 for momentum, last is -1 for unsteady junction hydraulics."},
+            {"name": "junction_flags", "dtype": "list[int]", "description": "Up to four trailing Junct Desc integer tokens, in file order, as read (not restricted to 0 and -1); empty when the block has no Junct Desc= record. The writer accepts 0 or -1. In a complete four-flag record the first is -1 for momentum and the last is -1 for unsteady junction hydraulics."},
             {"name": "x", "dtype": "float", "description": "Junction X in source coordinates."},
             {"name": "y", "dtype": "float", "description": "Junction Y in source coordinates."},
             {"name": "text_x", "dtype": "float", "description": "Label X in source coordinates."},

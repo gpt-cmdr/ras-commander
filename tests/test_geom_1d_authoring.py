@@ -525,11 +525,12 @@ def test_add_junction_validates_before_writing(junction_geom):
     with pytest.raises(ValueError, match="already joins junction Sutter"):
         GeomNetwork.add_junction(junction_geom, "Second", upstream, downstream, [1, 2])
     with pytest.raises(ValueError, match="not found"):
-        GeomNetwork.add_junction(junction_geom, "Second", [("No", "Reach")], downstream, [1])
-    with pytest.raises(ValueError, match="already exists"):
         GeomNetwork.add_junction(
-            junction_geom, "Sutter", [("Butte Cr.", "Butte Cr.")], downstream, [1]
+            junction_geom, "Second", [("No", "Reach"), ("Butte Cr.", "Butte Cr.")],
+            downstream, [1, 2],
         )
+    with pytest.raises(ValueError, match="already exists"):
+        GeomNetwork.add_junction(junction_geom, "Sutter", upstream, downstream, [1, 2])
     with pytest.raises(ValueError, match="Expected 2 junction lengths"):
         GeomNetwork.add_junction(junction_geom, "Second", upstream, downstream, [1])
     with pytest.raises(ValueError, match="confluence"):
@@ -538,7 +539,7 @@ def test_add_junction_validates_before_writing(junction_geom):
         )
     with pytest.raises(ValueError, match="junction_flags"):
         GeomNetwork.add_junction(
-            junction_geom, "Second", [("Butte Cr.", "Butte Cr.")], downstream, [1],
+            junction_geom, "Second", upstream, downstream, [1, 2],
             junction_flags=(0, 0, 0),
         )
     assert junction_geom.read_bytes() == before
@@ -695,3 +696,103 @@ def _crlf_write_without_junctions(geom_file: Path) -> Path:
     target = geom_file.with_name("no_junction.g09")
     _write_crlf(target, lines[:j0] + lines[j1 + 1 :])
     return target
+
+
+# --------------------------------------------------------------------------
+# Review regressions
+# --------------------------------------------------------------------------
+
+
+def test_set_station_elevation_rejects_rounding_into_three_points(muncie_geom):
+    """Stations are checked as written: 10, 10, 10.004 becomes three 10.00s."""
+    river, reach, rs = MUNCIE
+    before = muncie_geom.read_bytes()
+    sta_elev = GeomCrossSection.get_station_elevation(muncie_geom, river, reach, rs)
+    base = _with_vertical_wall(sta_elev[["Station", "Elevation"]].reset_index(drop=True), 3, 2.0)
+    near = pd.DataFrame(
+        {"Station": [base["Station"].iloc[4] + 0.004], "Elevation": [base["Elevation"].iloc[4]]}
+    )
+    bad = pd.concat([base.iloc[:5], near, base.iloc[5:]], ignore_index=True)
+
+    with pytest.raises(ValueError, match="More than two consecutive points.*after rounding"):
+        GeomCrossSection.set_station_elevation(muncie_geom, river, reach, rs, bad)
+    assert muncie_geom.read_bytes() == before
+
+
+def test_create_blocked_ineffective_rejects_interval_collapsed_by_field_width(muncie_geom):
+    """1048576.125 and 1048576.25 both fit an 8-character field only as 1048576."""
+    river, reach, rs = MUNCIE
+    before = muncie_geom.read_bytes()
+    df = pd.DataFrame(
+        [[1048576.125, 1048576.25, 900.0]],
+        columns=["left_station", "right_station", "elevation"],
+    )
+    with pytest.raises(ValueError, match="left_station < right_station"):
+        GeomCrossSection.set_ineffective_flow(muncie_geom, river, reach, rs, df, -1)
+    assert muncie_geom.read_bytes() == before
+
+
+def test_add_reach_skips_description_text_when_placing_the_reach(junction_geom):
+    """'GIS ...' inside a description is text, not the start of a post-reach record."""
+    lines = _crlf_lines(junction_geom)
+    last_header = max(i for i, line in enumerate(lines) if line.startswith("River Reach="))
+    node = next(
+        i for i in range(last_header, len(lines))
+        if lines[i].startswith("Type RM Length L Ch R =")
+    )
+    description = ["BEGIN DESCRIPTION:", "GIS survey notes for this node", "END DESCRIPTION:"]
+    _write_crlf(junction_geom, lines[: node + 1] + description + lines[node + 1 :])
+
+    GeomNetwork.add_reach(
+        junction_geom, "Side Channel", "Spill", [(0.45, 0.50), (0.55, 0.40)],
+        cross_sections=[_channel_xs("Side Channel", "Spill", "0.5", 80.0)],
+    )
+
+    lines = _crlf_lines(junction_geom)
+    begin = lines.index(description[1]) - 1
+    assert lines[begin : begin + 3] == description
+    assert lines.index("River Reach=Side Channel    ,Spill           ") > begin + 2
+
+
+def test_add_reach_rejects_non_finite_river_station(junction_geom):
+    before = junction_geom.read_bytes()
+    nodes = [list(_channel_xs("New", "Reach", rs, 0.0).lines) for rs in ("110", "105", "100")]
+    nodes[1][0] = nodes[1][0].replace(",105,", ",nan,", 1)
+    assert ",nan," in nodes[1][0]
+
+    with pytest.raises(ValueError, match="finite river station"):
+        GeomNetwork.add_reach(
+            junction_geom, "New", "Reach", [(0, 0), (1, 1)], cross_sections=nodes
+        )
+    assert junction_geom.read_bytes() == before
+
+
+def test_add_junction_rejects_one_reach_on_each_side(junction_geom):
+    before = junction_geom.read_bytes()
+    with pytest.raises(ValueError, match="confluence"):
+        GeomNetwork.add_junction(
+            junction_geom, "Second", [("Butte Cr.", "Butte Cr.")],
+            [("Fall River", "Lower Reach")], [1],
+        )
+    assert junction_geom.read_bytes() == before
+
+
+def test_network_write_failure_leaves_geometry_intact(junction_geom, monkeypatch):
+    """A failed write must not leave a truncated geometry or a temporary file."""
+    import importlib
+
+    module = importlib.import_module("ras_commander.geom.GeomNetwork")
+    before = junction_geom.read_bytes()
+
+    def failing_write(path, text, **kwargs):
+        Path(path).write_text(text[:100], encoding="utf-8")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(module, "_write_ras_text", failing_write)
+    with pytest.raises(OSError):
+        GeomNetwork.add_reach(
+            junction_geom, "Side Channel", "Spill", [(0.45, 0.50), (0.55, 0.40)],
+            create_backup=False,
+        )
+    assert junction_geom.read_bytes() == before
+    assert not list(junction_geom.parent.glob(f".{junction_geom.name}.*.tmp"))

@@ -57,6 +57,9 @@ Example:
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -116,9 +119,25 @@ class GeomNetwork:
 
     @staticmethod
     def _write_lines(geom_file: Path, lines: List[str]) -> None:
-        _write_ras_text(
-            geom_file, "".join(lines), encoding="utf-8", errors="surrogateescape"
+        """Replace the geometry file atomically.
+
+        The text is written to a temporary file in the same folder and moved
+        over the original, so a failed write never leaves a partial geometry.
+        """
+        handle, temp_name = tempfile.mkstemp(
+            dir=geom_file.parent, prefix=f".{geom_file.name}.", suffix=".tmp"
         )
+        os.close(handle)
+        temp_path = Path(temp_name)
+        try:
+            _write_ras_text(
+                temp_path, "".join(lines), encoding="utf-8", errors="surrogateescape"
+            )
+            shutil.copymode(geom_file, temp_path)
+            os.replace(temp_path, geom_file)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _format_number(value: float) -> str:
@@ -319,9 +338,10 @@ class GeomNetwork:
         if len(parts) < 2:
             return None
         try:
-            return float(parts[1].strip().rstrip("*"))
+            value = float(parts[1].strip().rstrip("*"))
         except ValueError:
             return None
+        return value if math.isfinite(value) else None
 
     # --------------------------------------------------------------- public API
 
@@ -383,7 +403,8 @@ class GeomNetwork:
         areas, connections, ``LCMann`` and the global settings records), or,
         in a geometry without reaches, before the first of those records.
         When the file lists ``User Specified Reach Order=`` entries, the new
-        reach is appended to that list. Every other line is unchanged.
+        reach is appended to that list. The text of every other record is
+        unchanged; line endings are normalized to CRLF, as HEC-RAS writes them.
 
         Parameters:
             geom_file (Union[str, Path]): Path to the geometry file (.g##).
@@ -435,7 +456,15 @@ class GeomNetwork:
             for item in (cross_sections or [])
         ]
         stations = [GeomNetwork._station_value(block[0]) for block in xs_blocks]
-        numeric = [s for s in stations if s is not None]
+        unreadable = [
+            block[0].strip() for block, station in zip(xs_blocks, stations) if station is None
+        ]
+        if unreadable:
+            raise ValueError(
+                "Every node needs a finite river station; could not read: "
+                + "; ".join(unreadable)
+            )
+        numeric = stations
         if any(b >= a for a, b in zip(numeric, numeric[1:])):
             raise ValueError(
                 "Cross sections must be ordered upstream to downstream "
@@ -450,8 +479,19 @@ class GeomNetwork:
         # Insertion index: first post-reach record after the last reach.
         search_from = headers[-1][0] + 1 if headers else 0
         insert_idx = len(lines)
+        in_description = False
         for idx in range(search_from, len(lines)):
-            if lines[idx].startswith(_AFTER_REACH_KEYWORDS):
+            line = lines[idx]
+            # Description text is free-form: "GIS survey notes" inside a
+            # BEGIN/END DESCRIPTION block is not a record.
+            if in_description:
+                if line.startswith("END ") and "DESCRIPTION:" in line:
+                    in_description = False
+                continue
+            if line.startswith("BEGIN ") and "DESCRIPTION:" in line:
+                in_description = True
+                continue
+            if line.startswith(_AFTER_REACH_KEYWORDS):
                 insert_idx = idx
                 break
 
@@ -522,7 +562,8 @@ class GeomNetwork:
 
         The block is written after the last existing junction, or before the
         first ``River Reach=`` block when the geometry has no junction, which
-        is where HEC-RAS writes junctions. Every other line is unchanged.
+        is where HEC-RAS writes junctions. The text of every other record is
+        unchanged; line endings are normalized to CRLF, as HEC-RAS writes them.
 
         Parameters:
             geom_file (Union[str, Path]): Path to the geometry file (.g##).
@@ -596,10 +637,13 @@ class GeomNetwork:
         downstream = _pairs(downstream, "Downstream")
         if not upstream or not downstream:
             raise ValueError("A junction needs at least one upstream and one downstream reach")
-        if len(upstream) != 1 and len(downstream) != 1:
+        if (len(upstream) != 1 and len(downstream) != 1) or (
+            len(upstream) == 1 and len(downstream) == 1
+        ):
             raise ValueError(
-                "A junction must be a confluence (one downstream reach) or a "
-                "flow split (one upstream reach)"
+                "A junction must be a confluence (two or more upstream reaches, "
+                "one downstream) or a flow split (one upstream, two or more "
+                "downstream)"
             )
         all_reaches = upstream + downstream
         if len(set(all_reaches)) != len(all_reaches):

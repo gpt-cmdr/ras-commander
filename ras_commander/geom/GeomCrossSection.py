@@ -492,6 +492,35 @@ class GeomCrossSection:
             )
 
     @staticmethod
+    def _validate_written_stations(stations: Any) -> None:
+        """Apply the station-order rules to the stations as they are written.
+
+        ``#Sta/Elev=`` stations are written in 8-character fields with two
+        decimals, so distinct input stations can round to one value.
+        """
+        values = [float(value) for value in stations]
+        lines = GeomParser.format_fixed_width(
+            values,
+            column_width=GeomCrossSection.FIXED_WIDTH_COLUMN,
+            values_per_line=GeomCrossSection.VALUES_PER_LINE,
+            precision=2,
+        )
+        written = [
+            value
+            for line in lines
+            for value in GeomParser.parse_fixed_width(
+                line, GeomCrossSection.FIXED_WIDTH_COLUMN
+            )
+        ]
+        try:
+            GeomCrossSection._validate_station_order(np.asarray(written, dtype=float))
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc} (checked after rounding stations to the geometry file's "
+                "two-decimal field)"
+            ) from None
+
+    @staticmethod
     def _format_numeric(value: float) -> str:
         """Format a geometry-line scalar compactly without losing useful precision."""
         value = float(value)
@@ -2859,6 +2888,10 @@ class GeomCrossSection:
             # Validate stations are in ascending order
             if not sta_elev_with_banks['Station'].is_monotonic_increasing:
                 raise ValueError("Stations must be in ascending order")
+            # Check the stations as they will be written: rounding to the
+            # field precision can merge nearby points into a third point at
+            # one station, which HEC-RAS rejects.
+            GeomCrossSection._validate_written_stations(sta_elev_with_banks['Station'])
 
             logger.info(
                 f"Prepared geometry: {len(sta_elev_with_banks)} points "
@@ -4219,10 +4252,25 @@ class GeomCrossSection:
 
     @staticmethod
     def _validate_new_ineffective_values(array: np.ndarray, fmt_flag: int) -> None:
-        """Validate rows for a newly created ineffective record."""
+        """Validate rows for a newly created ineffective record.
+
+        Ordering checks use the values as written: an 8-character field can
+        round two distinct endpoints to one value and collapse an interval.
+        """
         GeomCrossSection._validate_ineffective_values(array, fmt_flag)
         if len(array) == 0:
             return
+        array = np.array(
+            [
+                [
+                    value if np.isnan(value)
+                    else float(GeomCrossSection._format_native_field(value))
+                    for value in row
+                ]
+                for row in array
+            ],
+            dtype=float,
+        )
         if fmt_flag == 0:
             if array.shape != (2, 3):
                 raise ValueError(
