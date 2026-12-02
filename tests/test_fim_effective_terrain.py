@@ -76,7 +76,7 @@ def test_downsample_refuses_older_engine_before_reads(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("factor,basis,extent", [
-    (True, "export", None), (3, "export", None), (2, "stored_map", None), (2, "export", [0, 0, 1, 1]),
+    (True, "export", None), (3, "export", None), (2, "stored_map", None),
 ])
 def test_invalid_downsample_request_refuses_before_reads(tmp_path, factor, basis, extent):
     with pytest.raises(ValueError, match="downsample_factor"):
@@ -222,6 +222,47 @@ V1, V2 = _effective_terrain.METHOD_ID, _effective_terrain.METHOD_ID_V2
 S1, S2 = _effective_terrain.SCHEMA, _effective_terrain.SCHEMA_V2
 
 
+@pytest.mark.parametrize("advertised,argument,project,expected", [
+    (True, "6.60", None, "6.6"),
+    (True, None, "6.6", "6.6"),
+    (True, "7.0.1", "6.6", None),
+    (True, None, "7.1", None),
+    (False, "6.6", None, None),
+])
+def test_unmodified_export_routes_legacy_edge_rule(tmp_path, monkeypatch, advertised,
+                                                   argument, project, expected):
+    from types import SimpleNamespace
+
+    record = {"method_id": V2, "request_schemas": [S1, S2], "modifications": {}}
+    if advertised:
+        record["export_tin_legacy_edges"] = {
+            "rule_id": "rasmapper-export-tin-legacy-edge/1", "basis": "export",
+            "request_field": "hecras_version", "release": "6.6", "scope": "single-source-level-zero",
+        }
+    requests = _fake_engine(monkeypatch, record, V2)
+    original = _effective_terrain._engine.run_engine
+
+    def run_engine(args, what, timeout=None):
+        proc = original(args, what, timeout)
+        if requests[-1].get("hecras_version") == "6.6":
+            report_path = Path(args[3]) / "report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["export_tin"] = {"legacy_edge_rule": "rasmapper-export-tin-legacy-edge/1"}
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+        return proc
+
+    monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
+    hdf = _terrain(tmp_path, ["only"], priorities=[0])
+    receipt = RasFim.build_effective_terrain(
+        hdf, tmp_path / "out.tif", hecras_version=argument,
+        ras_object=SimpleNamespace(ras_version=project),
+    )
+    assert requests[0]["modifications"] == 0
+    assert requests[0].get("hecras_version") == expected
+    assert receipt["hecras_version"] == expected
+    assert (receipt["hecras_version_basis"] is not None) == (expected is not None)
+
+
 @pytest.mark.parametrize("ignore_extent", [False, True])
 def test_public_sampled_polygon_crop_verifies_output(tmp_path, monkeypatch, ignore_extent):
     from types import SimpleNamespace
@@ -263,6 +304,53 @@ def test_public_sampled_polygon_crop_verifies_output(tmp_path, monkeypatch, igno
     else:
         receipt = RasFim.build_effective_terrain(hdf, output, extent=extent, sample_terrain_boundaries=True)
         assert output.is_file() and receipt["extent"] == extent
+
+
+@pytest.mark.parametrize("source_has_data", [False, True])
+def test_empty_crop_requires_opt_in_and_confirmed_source_coverage(tmp_path, monkeypatch, source_has_data):
+    from types import SimpleNamespace
+
+    from rasterio.transform import from_origin
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0], mask_tiles=1)
+    source_data = np.full((8, 8), -9999, dtype=np.float32)
+    source_data[0, 0] = 100
+    if source_has_data:
+        source_data[3, 3] = 100
+    with rasterio.open(
+        tmp_path / "T.only.tif", "w", driver="GTiff", width=8, height=8, count=1,
+        dtype="float32", nodata=-9999, crs="EPSG:2275", transform=from_origin(500000, 4000000, 2, 2),
+    ) as source:
+        source.write(source_data, 1)
+    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {}}, V2)
+    extent = [500004, 3999988, 500012, 3999996]
+
+    def run_engine(args, what, timeout=None):
+        out = Path(args[3])
+        out.mkdir()
+        with rasterio.open(
+            out / "effective_terrain.tif", "w", driver="GTiff", width=4, height=4, count=1,
+            dtype="float32", nodata=-9999, crs="EPSG:2275",
+            transform=from_origin(extent[0], extent[3], 2, 2),
+        ) as cropped:
+            cropped.write(np.full((4, 4), -9999, dtype=np.float32), 1)
+        (out / "report.json").write_text(json.dumps({"status": "complete", "valid_pixels": 0}))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
+    output = tmp_path / "crop.tif"
+    if source_has_data:
+        with pytest.raises(FimEngineError, match=r"could not confirm an empty extent \(has_data\)"):
+            RasFim.build_effective_terrain(hdf, output, extent=extent, empty_extent="nodata")
+        assert not output.exists()
+        return
+    with pytest.raises(FimEngineError, match="No terrain data"):
+        RasFim.build_effective_terrain(hdf, output, extent=extent)
+    assert not output.exists()
+    receipt = RasFim.build_effective_terrain(hdf, output, extent=extent, empty_extent="nodata")
+    assert receipt["empty_extent"] and receipt["empty_extent_check"]["status"] == "empty"
+    with rasterio.open(output) as raster:
+        assert not raster.read_masks(1).any()
 
 
 def test_failed_publication_restores_previous_raster_and_receipt(tmp_path, monkeypatch):
@@ -312,8 +400,13 @@ def test_publication_refuses_overlapping_writer(tmp_path, monkeypatch):
     assert json.loads(sidecar.read_text()) == {"writer": "first"}
 
 
-@pytest.mark.parametrize("cell", [4.0, 3.28])
-def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, monkeypatch, cell):
+@pytest.mark.parametrize("cell,release,expected_hash", [
+    (4.0, None, None), (3.28, None, None), (4.0, "6.6", "AXYZM"), (4.0, "7.0.1", "AX"),
+    (3.28, "7.0.2", None),
+])
+def test_full_downsample_stages_overview_and_keeps_original_source(
+    tmp_path, monkeypatch, cell, release, expected_hash,
+):
     from types import SimpleNamespace
 
     from rasterio.enums import Resampling
@@ -337,7 +430,13 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
         registered.create_dataset("Mask", data=mask)
 
     capability = {"field": "base_overview", "scope": "single-source"}
-    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {}, "export_base_overview": capability}, V2)
+    record = {"method_id": V2, "modifications": {}, "export_base_overview": capability}
+    if release is not None:
+        record["export_tin_registered_overview_order"] = {
+            "rule_id": "rasmapper-registered-overview-segment-order/1",
+            "request_field": "hecras_version", "releases": ["6.6", "7.0.1"],
+        }
+    _fake_engine(monkeypatch, record, V2)
 
     def run_engine(args, what, timeout=None):
         if what == "terrain-info":
@@ -346,6 +445,7 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
         request_path, out = Path(args[2]), Path(args[3])
         request = json.loads(request_path.read_text(encoding="utf-8"))
         assert request["schema"] == S2
+        assert request.get("hecras_version") == release
         assert request["grid"] == {"origin_x": 740000, "origin_y": 3800000, "width": 16,
                                     "height": 8, "cell_size": registered_cell * 4}
         source = request["sources"][0]
@@ -358,12 +458,18 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
             assert dataset.transform.a == cell * 2
         out.mkdir()
         (out / "effective_terrain.tif").write_bytes(b"tif")
-        (out / "report.json").write_text(json.dumps({"status": "complete", "grid": request["grid"]}))
+        report = {"status": "complete", "grid": request["grid"]}
+        if expected_hash is not None:
+            report["export_tin"] = {
+                "registered_overview_order_rule": "rasmapper-registered-overview-segment-order/1",
+                "hash_type_id": 65, "segment_hash_coordinates": expected_hash,
+            }
+        (out / "report.json").write_text(json.dumps(report))
         return SimpleNamespace(returncode=0, stderr="")
 
     monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
     output = tmp_path / "out.tif"
-    report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15)
+    report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version=release)
     assert report["downsample_factor"] == 4
     assert report["base_overview_level"] == 1
     assert output.is_file()
@@ -373,6 +479,123 @@ def test_full_downsample_stages_overview_and_keeps_original_source(tmp_path, mon
     with pytest.raises(FimUnsupportedError, match="level-1 render mask"):
         RasFim.build_effective_terrain(hdf, tmp_path / "missing-mask.tif", downsample_factor=4)
     assert not (tmp_path / "missing-mask.tif").exists()
+
+
+@pytest.mark.parametrize("deep_factor, supported", [(4, True), (8, False)])
+def test_rounded_overview_ratio_uses_registered_dimensions(tmp_path, deep_factor, supported):
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_origin
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0], mask_tiles=1)
+    original = tmp_path / "T.only.tif"
+    values = np.arange(17 * 32, dtype=np.float32).reshape(32, 17)
+    with rasterio.open(
+        original, "w", driver="GTiff", width=17, height=32, count=1,
+        dtype="float32", crs="EPSG:2275", nodata=-9999,
+        transform=from_origin(740000, 3800000, 4, 4),
+    ) as dataset:
+        dataset.write(values, 1)
+        dataset.build_overviews([2, deep_factor], Resampling.average)
+    with h5py.File(hdf, "a") as file:
+        source_group = file["Terrain/T.only"]
+        for level in ("1", "2"):
+            source_group.create_group(level).create_dataset(
+                "Mask", data=np.ones((1, 65536), dtype=np.uint8)
+            )
+    layout = _effective_terrain._overview_layout(original)
+    assert layout["overviews"][1] != 4
+    source = {"path": str(original)}
+    info = {"terrain_hdf": hdf, "source_groups": ["T.only"]}
+    if not supported:
+        with pytest.raises(FimUnsupportedError, match="registered internal power-of-two overviews"):
+            _effective_terrain._stage_source_overview(info, source, 0, layout, tmp_path, 8.0)
+        assert not (tmp_path / "base-overview-0.u1").exists()
+        return
+
+    level = _effective_terrain._stage_source_overview(info, source, 0, layout, tmp_path, 8.0)
+    assert level == 1
+    with (rasterio.open(source["base_overview"]["path"]) as staged,
+          rasterio.open(original, overview_level=0) as expected):
+        np.testing.assert_array_equal(staged.read(1), expected.read(1))
+
+
+@pytest.mark.parametrize("fine_size, second_cell, expected_levels", [
+    ((32, 32), 8, [1, 0]),
+    ((33, 35), 8, [1, 0]),
+    ((33, 35), 4.0000000004, [1, 1]),
+    ((33, 35), 7.9, [1, 1]),
+    ((33, 35), 7.99998, [1, 1]),
+    ((33, 35), 7.999995, [1, 0]),
+])
+def test_mixed_crop_selects_registered_level_for_each_source(
+    tmp_path, monkeypatch, fine_size, second_cell, expected_levels,
+):
+    from types import SimpleNamespace
+
+    from rasterio.enums import Resampling
+
+    hdf = _terrain(tmp_path, ["fine", "coarse"], priorities=[0, 1], mask_tiles=1)
+    for name, cell in [("fine", 4), ("coarse", second_cell)]:
+        path = tmp_path / f"T.{name}.tif"
+        width, height = fine_size if name == "fine" or expected_levels[1] else (32, 32)
+        with rasterio.open(
+            path, "w", driver="GTiff", width=width, height=height, count=1, dtype="float32",
+            crs="EPSG:2275", transform=rasterio.Affine(cell, 0, 740000, 0, -cell, 3800000), nodata=-9999,
+        ) as dataset:
+            dataset.write(np.arange(height * width, dtype=np.float32).reshape(height, width), 1)
+            dataset.build_overviews([2], Resampling.average)
+        with h5py.File(hdf, "a") as file:
+            group = file[f"Terrain/T.{name}"].create_group("1")
+            group.create_dataset("Mask", data=np.full((1, 65536), cell, dtype=np.uint8))
+            group.create_dataset("Perimeter", data=np.arange(513, dtype="<f4").reshape(1, 513))
+
+    capability = {"request_field": "downsample_factor", "factors": [2, 4, 8], "perimeter_field": "perimeter"}
+    _fake_engine(monkeypatch, {"method_id": V2, "modifications": {}, "export_downsampling": capability}, V2)
+    extent = [740009, 3799929, 740077, 3799983]
+    grid = {"origin_x": 740008, "origin_y": 3799984, "cell_size": 8, "width": 9, "height": 7}
+
+    def run_engine(args, what, timeout=None):
+        if what == "terrain-info":
+            return SimpleNamespace(returncode=0, stdout='{"epsg":2275}', stderr="")
+        request_path, out = Path(args[2]), Path(args[3])
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        assert request["downsample_factor"] == 2
+        assert request["extent"] == extent
+        assert "grid" not in request
+        [fine, coarse] = request["sources"]
+        assert Path(fine["path"]).name == "T.fine.tif"
+        assert Path(coarse["path"]).name == "T.coarse.tif"
+        assert ("base_overview" in coarse) == bool(expected_levels[1])
+        if expected_levels[1]:
+            with rasterio.open(coarse["base_overview"]["path"]) as staged:
+                assert staged.transform.a == -staged.transform.e == second_cell * 2
+                assert (staged.width, staged.height) == tuple((size + 1) // 2 for size in fine_size)
+        mask_file = request_path.parent / fine["base_overview"]["mask"]["path"]
+        assert mask_file.read_bytes() == bytes([4]) * 65536
+        perimeter = fine["base_overview"]["perimeter"]
+        assert perimeter["shape"] == [1, 513] and perimeter["dtype"] == "<f4"
+        assert (request_path.parent / perimeter["path"]).read_bytes() == np.arange(513, dtype="<f4").tobytes()
+        with (
+            rasterio.open(fine["base_overview"]["path"]) as staged,
+            rasterio.open(fine["path"], overview_level=0) as original,
+        ):
+            assert (staged.width, staged.height) == tuple((size + 1) // 2 for size in fine_size)
+            assert staged.transform == rasterio.Affine(8, 0, 740000, 0, -8, 3800000)
+            np.testing.assert_array_equal(staged.read(1), original.read(1))
+        out.mkdir()
+        with rasterio.open(
+            out / "effective_terrain.tif", "w", driver="GTiff",
+            width=grid["width"], height=grid["height"], count=1, dtype="float32",
+            transform=rasterio.Affine(8, 0, grid["origin_x"], 0, -8, grid["origin_y"]),
+        ):
+            pass
+        (out / "report.json").write_text(json.dumps({"status": "complete", "grid": grid}))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
+    receipt = RasFim.build_effective_terrain(hdf, tmp_path / "crop.tif", downsample_factor=2, extent=extent)
+    assert receipt["base_overview_levels"] == expected_levels
+    assert receipt["extent"] == extent
 
 
 @pytest.mark.parametrize("record, reported, schema", [
@@ -589,16 +812,30 @@ _COMPOSING = dict(_STORED, stored_map={"rule_id": _effective_terrain.STORED_MAP_
               "multi_source": {"composition_rule_id": _effective_terrain.STORED_MAP_COMPOSITION_ID}})
 
 
-def test_stored_map_basis_sends_multi_source_terrains_to_a_composing_engine(tmp_path, monkeypatch):
+@pytest.mark.parametrize("composition_rule", [
+    "rasmapper-stored-map-composition/1", "rasmapper-stored-map-composition/2",
+])
+def test_stored_map_basis_sends_multi_source_terrains_to_a_composing_engine(
+    tmp_path, monkeypatch, composition_rule,
+):
     hdf = _terrain(tmp_path, ["fine", "coarse"], priorities=[0, 1])
-    requests = _fake_basis_engine(monkeypatch, _COMPOSING, "stored_map")
+    record = dict(_COMPOSING, stored_map={
+        **_COMPOSING["stored_map"], "multi_source": {"composition_rule_id": composition_rule},
+    })
+    requests = _fake_basis_engine(monkeypatch, record, "stored_map")
     # Lower-source CRS checks are covered by the multi-source export tests.
     monkeypatch.setattr(_effective_terrain, "_source_identities", lambda *a, **k: None)
     assert _effective_terrain.engine_composes_stored_map_sources(Path("engine.exe")) is True
-    receipt = RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", basis="stored_map")
+    receipt = RasFim.build_effective_terrain(
+        hdf, tmp_path / "out.tif", basis="stored_map", hecras_version="6.6",
+    )
     assert requests[0]["basis"] == "stored_map" and len(requests[0]["sources"]) == 2
+    if composition_rule == "rasmapper-stored-map-composition/2":
+        assert requests[0]["hecras_version"] == "6.6"
+    else:
+        assert "hecras_version" not in requests[0]
     assert receipt["basis"] == "stored_map"
-    assert receipt["composition_rule_id"] == _effective_terrain.STORED_MAP_COMPOSITION_ID
+    assert receipt["composition_rule_id"] == composition_rule
 
 
 def test_fast_map_0_23_composition_v2_is_accepted_and_recorded(tmp_path, monkeypatch):
