@@ -572,6 +572,66 @@ def test_timeout_fails_without_opening_postrun_hdf(tmp_path, monkeypatch):
     assert killed == [12345]
 
 
+def _spy_single_plan_guard(monkeypatch, active_engines=()):
+    """Require the single-plan guard and record how it is restored."""
+    module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
+    spies = []
+
+    class Guard:
+        applied = False
+
+        def __init__(self, *args, **kwargs):
+            self.owned_quiescent = None
+            spies.append(self)
+
+        def apply(self):
+            self.applied = True
+
+        def to_dict(self):
+            return {"owned_quiescent": self.owned_quiescent}
+
+        def restore(self, *, owned_quiescent=True):
+            self.owned_quiescent = owned_quiescent
+            return SimpleNamespace(ok=owned_quiescent, detail="declaration retained")
+
+    monkeypatch.setattr(module, "single_plan_project_required", lambda **kwargs: True)
+    monkeypatch.setattr(module, "SinglePlanProjectTransaction", Guard)
+    monkeypatch.setattr(
+        module, "active_project_launches", lambda prj_file: (list(active_engines), True)
+    )
+    return spies
+
+
+def test_timeout_after_owned_processes_stop_restores_single_plan_project(
+    tmp_path, monkeypatch
+):
+    """A timed-out run whose engines have stopped restores the project.
+
+    Otherwise the single-plan declaration and claim stay in place and the
+    same Python process cannot launch the project again.
+    """
+    spies = _spy_single_plan_guard(monkeypatch)
+
+    result, killed = project_run(tmp_path, monkeypatch, timeout=True)
+
+    assert not result.success and result.timed_out
+    assert killed == [12345]
+    assert [guard.owned_quiescent for guard in spies] == [True]
+
+
+def test_timeout_with_active_engine_keeps_single_plan_project(tmp_path, monkeypatch):
+    """Without proof that native work stopped, the declaration is retained."""
+    spies = _spy_single_plan_guard(monkeypatch, active_engines=("Ras.exe 4321",))
+
+    result, _killed = project_run(
+        tmp_path, monkeypatch, timeout=True, verify_restoration=False
+    )
+
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert [guard.owned_quiescent for guard in spies] == [False]
+
+
 def test_monitor_exception_cleans_retained_orphan_before_restoring_plan(
     tmp_path, monkeypatch
 ):

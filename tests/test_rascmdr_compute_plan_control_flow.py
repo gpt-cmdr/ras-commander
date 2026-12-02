@@ -2206,6 +2206,47 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
     )
 
 
+def test_compute_plan_force_geompre_keeps_flags_when_launch_not_quiesced(
+    monkeypatch, tmp_path
+):
+    """Forced flags stay in place while owned execution may still be active.
+
+    A surviving launcher could otherwise read restored reuse-enabled flags
+    before the forced run ends. The original plan bytes go to a recovery
+    file whose path is reported.
+    """
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    original = plan.read_bytes()
+    monkeypatch.setattr(
+        RasCmdr,
+        "_confirm_plan_solver_quiescence",
+        staticmethod(lambda plan_number, ras_object: False),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(
+            lambda plan_number, ras_object: _cancellation_outcome(
+                quiescence_confirmed=False
+            )
+        ),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_geompre=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    assert calls["ran"] is True
+    assert b"UNET Use Existing IB Tables= 0 " in plan.read_bytes()
+    recovery = Path(result.execution_details["force_geometry_plan_recovery_path"])
+    assert recovery.read_bytes() == original
+
+
 def test_compute_plan_force_geompre_survives_missing_rasprocess(monkeypatch, tmp_path):
     """The RasProcess.exe rebuild is best effort and must not fail the compute.
 

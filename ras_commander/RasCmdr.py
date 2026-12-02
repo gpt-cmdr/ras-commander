@@ -4382,10 +4382,42 @@ class RasCmdr:
                 )
                 _success = False
 
-            if verify and _did_execute and _completion_verified is None:
-                _completion_verified = False
-
-            if _original_preprocessor_plan is not None:
+            if _original_preprocessor_plan is not None and not (
+                not _did_execute or not _launch_observed or _execution_quiesced
+            ):
+                # A surviving launcher could read restored reuse-enabled flags
+                # before the forced run ends. Keep the forced flags in place,
+                # save the original plan bytes, and report the recovery path.
+                _plan_recovery_path = Path(compute_plan_path).with_name(
+                    Path(compute_plan_path).name + ".force_geompre.original"
+                )
+                try:
+                    _plan_recovery_path.write_bytes(_original_preprocessor_plan)
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place. "
+                        "Confirm all owned processes have stopped, then restore "
+                        f"{compute_plan_path} from {_plan_recovery_path}."
+                    )
+                    _execution_details["force_geometry_plan_recovery_path"] = str(
+                        _plan_recovery_path
+                    )
+                except OSError as recovery_error:
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place, "
+                        f"and the original plan could not be saved to "
+                        f"{_plan_recovery_path}: {recovery_error}"
+                    )
+                _success = False
+                if _execution_details["failure_stage"] is None:
+                    _execution_details.update(
+                        failure_stage="force_geometry_plan_restore",
+                        failure_type="UnprovedQuiescence",
+                        failure_detail=_plan_recovery_detail,
+                    )
+                logger.critical(_plan_recovery_detail)
+            elif _original_preprocessor_plan is not None:
                 try:
                     GeomPreprocessor._restore_plan_file(
                         Path(compute_plan_path), _original_preprocessor_plan,
@@ -4404,6 +4436,9 @@ class RasCmdr:
                             failure_detail=str(restore_error),
                         )
                     logger.error("Could not restore forced geometry plan flags: %s", restore_error)
+
+            if verify and _did_execute and _completion_verified is None:
+                _completion_verified = False
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes

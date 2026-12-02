@@ -15,6 +15,52 @@ psexec_module = import_module("ras_commander.remote.PsexecWorker")
 
 def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path):
     """force_geompre clears only the staged copy, even when source results are current."""
+    _run_force_geompre(monkeypatch, tmp_path, r"C:\\HEC-RAS\\6.6\\Ras.exe")
+
+
+def test_force_geompre_guards_remote_702_despite_patched_controller_exe(
+    monkeypatch, tmp_path
+):
+    """The controller's executable bytes cannot exempt a remote 7.0.2 launch.
+
+    PsExec runs the pathname on the worker host. A recognized patched
+    executable at the same path on the controller says nothing about the
+    remote engine, so the single-plan project guard still applies.
+    """
+    single_plan = import_module("ras_commander._single_plan_project")
+    controller_exe = tmp_path / "HEC-RAS" / "7.0.2" / "Ras.exe"
+    controller_exe.parent.mkdir(parents=True)
+    controller_exe.write_bytes(b"patched controller executable")
+    digest = single_plan.hashlib.sha256(controller_exe.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        single_plan,
+        "_SINGLE_PLAN_CLI_SHA256",
+        frozenset(single_plan._SINGLE_PLAN_CLI_SHA256) | {digest},
+    )
+    assert not single_plan.single_plan_project_required(ras_exe_path=controller_exe)
+
+    guards = []
+
+    class Guard:
+        applied = False
+
+        def __init__(self, prj_file, plan_number, **kwargs):
+            guards.append(plan_number)
+
+        def apply(self):
+            self.applied = True
+
+        def restore(self, *, owned_quiescent=True):
+            return SimpleNamespace(ok=True, detail="")
+
+    monkeypatch.setattr(psexec_module, "SinglePlanProjectTransaction", Guard)
+
+    _run_force_geompre(monkeypatch, tmp_path, str(controller_exe))
+
+    assert guards == ["01"]
+
+
+def _run_force_geompre(monkeypatch, tmp_path, ras_exe_path):
     source = tmp_path / "source"
     source.mkdir()
     share = tmp_path / "share"
@@ -39,7 +85,7 @@ def test_force_geompre_bypasses_skip_and_preserves_source(monkeypatch, tmp_path)
         worker_folder=r"C:\\RasRemote",
         credentials={},
         psexec_path="PsExec.exe",
-        ras_exe_path=r"C:\\HEC-RAS\\6.6\\Ras.exe",
+        ras_exe_path=ras_exe_path,
         system_account=False,
         session_id=2,
         process_priority="normal",

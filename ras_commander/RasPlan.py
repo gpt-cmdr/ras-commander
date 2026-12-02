@@ -3724,11 +3724,24 @@ class RasPlan:
     ) -> Optional[Path]:
         """
         Resolve a plan number or explicit path to a plan file path.
+
+        An explicit path (a ``Path``, a string with a directory separator,
+        or a ``*.p##`` file name) that does not exist resolves to ``None``.
+        It is never reinterpreted as a plan number, which could select a
+        different project's plan with the same number.
         """
         if isinstance(plan_number_or_path, (str, Path)):
             plan_file_path = Path(plan_number_or_path)
             if plan_file_path.is_file():
                 return plan_file_path
+            text = str(plan_number_or_path)
+            if (
+                isinstance(plan_number_or_path, Path)
+                or "/" in text
+                or "\\" in text
+                or re.search(r"\.p\d{2}$", text, re.IGNORECASE)
+            ):
+                return None
 
         ras_obj = ras_object or ras
         return RasPlan.get_plan_path(plan_number_or_path, ras_obj)

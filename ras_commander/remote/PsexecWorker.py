@@ -16,7 +16,7 @@ import zipfile
 from copy import copy
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict
 
 from .RasWorker import RasWorker
@@ -639,7 +639,13 @@ def execute_psexec_plan(
         )
         try:
             if force_geompre:
-                if single_plan_project_required(ras_exe_path=worker.ras_exe_path):
+                # PsExec runs this pathname on the worker host. A controller
+                # file at the same path proves nothing about the remote bytes,
+                # so decide from the release folder alone, without the
+                # patched-executable exemption.
+                if single_plan_project_required(
+                    ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
+                ):
                     single_plan_guard = SinglePlanProjectTransaction(
                         prj_file, plan_number, launch_owner="execute_psexec_plan",
                     )
