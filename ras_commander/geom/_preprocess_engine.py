@@ -179,7 +179,6 @@ def _refuse(reason: str, message: str, geom_hdf: Optional[Path]) -> rp.RustPrepr
 def _preconditions(plan_number: str, ras_obj, geom_hdf: Path) -> None:
     """Refuse anything the hook is not qualified for, before the engine runs."""
     from .._single_plan_project import ras_release_tuple
-    from ..RasCurrency import RasCurrency
 
     release = ras_release_tuple(
         ras_exe_path=getattr(ras_obj, "ras_exe_path", None),
@@ -200,12 +199,20 @@ def _preconditions(plan_number: str, ras_obj, geom_hdf: Path) -> None:
             "HEC-RAS 7.0.2 geometry HDF, which native HEC-RAS creates from the geometry text",
             geom_hdf,
         )
-    current, why = RasCurrency.is_geom_preprocessing_current(plan_number, ras_obj)
-    if not current:
+    # Freshness of exactly the geometry the engine will write: its own .g##
+    # text against its HDF (not the plan_df geometry, which can be stale).
+    geom_text = geom_hdf.with_suffix("")
+    if not geom_text.is_file():
+        raise _refuse(
+            "geometry-text-missing",
+            f"{geom_text.name} does not exist, so {geom_hdf.name} cannot be shown to be current",
+            geom_hdf,
+        )
+    if geom_text.stat().st_mtime_ns > geom_hdf.stat().st_mtime_ns:
         raise _refuse(
             "geometry-hdf-stale",
-            f"{geom_hdf.name} does not reflect the current geometry text ({why}); the Rust "
-            "engine reads the geometry HDF only, so native HEC-RAS must import the edit first",
+            f"{geom_hdf.name} is older than {geom_text.name}; the Rust engine reads the geometry "
+            "HDF only, so native HEC-RAS must import the edit first",
             geom_hdf,
         )
     file_version, complete, _areas = rp.geometry_preconditions(geom_hdf)
@@ -275,14 +282,31 @@ def select_and_run_rust(
             "fallback: %s%s)", geometry_number, reason, refused)
         return selection
 
+    def remaining() -> Optional[float]:
+        if timeout is None:
+            return None
+        left = float(timeout) - (time.perf_counter() - t0)
+        if left <= 0:
+            raise rp.RustPreprocessError(f"the {timeout:g} s time budget ran out before the Rust engine finished")
+        return left
+
     try:
-        info = rp.resolve_engine(rust_engine_path)
-        selection.rust_engine = info.to_dict()
-        _preconditions(plan_number, ras_obj, geom_hdf)
-        result = rp.compute_rust_experimental(
-            geom_hdf, in_place=True, engine_exe=info.path,
-            require_supported_version=True, timeout=timeout,
-        )
+        try:
+            probe = remaining()
+            info = rp.resolve_engine(rust_engine_path, timeout=min(60.0, probe) if probe else 60.0)
+            selection.rust_engine = info.to_dict()
+            _preconditions(plan_number, ras_obj, geom_hdf)
+            result = rp.compute_rust_experimental(
+                geom_hdf, in_place=True, engine_exe=info.path,
+                require_supported_version=True, timeout=remaining(),
+            )
+        except (rp.RustPreprocessError, rp.RustPreprocessNotFoundError):
+            raise
+        except Exception as exc:
+            # Any other failure of the engine or its output (malformed bundle,
+            # unreadable report, I/O) is an engine failure: "auto" falls back
+            # when the geometry is unchanged, "rust" raises the domain error.
+            raise rp.RustPreprocessError(f"{type(exc).__name__}: {exc}") from exc
     except rp.RustPreprocessRefusedError as exc:
         selection.refusal_reason = exc.reason
         selection.refusal_message = exc.refusal
@@ -372,9 +396,11 @@ def verify_rust_tables_unchanged(
     """After a plan compute, check that HEC-RAS ran on the Rust tables.
 
     HEC-RAS must keep every Rust-written dataset and the attributes of their
-    groups, and (when ``compute_messages`` is given) must not report running
-    its geometric preprocessor. Records ``tables_unchanged_by_run``,
-    ``changed_by_run`` and ``hecras_geometry_preprocessor_ran``.
+    groups, and its compute messages must be readable and must not show its
+    geometric preprocessor. Tables equal to native would hide a native
+    recompute from the hashes, so missing messages fail the check. Records
+    ``tables_unchanged_by_run``, ``changed_by_run`` and
+    ``hecras_geometry_preprocessor_ran``.
     """
     if selection.engine_used != "rust" or not selection.geometry_hdf:
         return True
@@ -402,4 +428,7 @@ def verify_rust_tables_unchanged(
     elif selection.hecras_geometry_preprocessor_ran is False:
         logger.info("HEC-RAS did not run its geometric preprocessor on g%s; the plan ran on "
                     "the Rust tables", selection.geometry_number)
-    return not changed and not selection.hecras_geometry_preprocessor_ran
+    else:
+        logger.error("The compute messages of g%s's plan run could not be read, so it is not "
+                     "confirmed that HEC-RAS used the Rust tables", selection.geometry_number)
+    return not changed and selection.hecras_geometry_preprocessor_ran is False

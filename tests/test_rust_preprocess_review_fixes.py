@@ -1,0 +1,237 @@
+"""Regression tests for the PR #929 review of the experimental Rust preprocessor.
+
+No engine and no HEC-RAS: the comparator and harness helpers run on small
+arrays, and the guarded write-back on the real ``RasExamples`` Chippewa_2D
+geometry HDF (temporary copies).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+
+from ras_commander import ExperimentalWarning, RustPreprocessError
+from ras_commander.RasExamples import RasExamples
+from ras_commander.geom import _rust_preprocess as rp
+
+from test_rust_preprocess_experimental import _as_701, _bundle_from
+
+AREA = "Perimeter 1"
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def chippewa(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("review_chippewa")
+    project = RasExamples.extract_project("Chippewa_2D", output_path=root)
+    return project / "Chippewa_2D.g01.hdf"
+
+
+@pytest.fixture
+def geom(chippewa, tmp_path) -> Path:
+    g = tmp_path / "work" / "Model.g01.hdf"
+    g.parent.mkdir()
+    shutil.copy2(chippewa, g)
+    _as_701(g)
+    return g
+
+
+# --- Packed-table comparison with no shared rows (Greptile P2, CodeRabbit) ---------
+
+
+def test_packed_count_change_on_every_owner_is_reported_not_raised():
+    info_a = np.array([[0, 1]]), np.array([[0.0]], np.float32)
+    info_b = np.array([[0, 2]]), np.array([[0.0], [1.0]], np.float32)
+    cmp = rp._compare_packed("A", "Faces Area Elevation Values", "product",
+                             info_a[0], info_a[1], info_b[0], info_b[1], None, {}, 20)
+    assert cmp.passed is False and cmp.status == "different"
+    assert cmp.ids_different == [0]
+
+
+def test_two_empty_packed_tables_are_bitwise():
+    info = np.zeros((0, 2), np.int32)
+    vals = np.zeros((0, 2), np.float32)
+    cmp = rp._compare_packed("A", "Faces Area Elevation Values", "product", info, vals, info, vals,
+                             None, {}, 20)
+    assert cmp.passed is True and cmp.status == "bitwise"
+
+
+# --- Topology is exact under a product tolerance (CodeRabbit) ----------------------
+
+
+def test_tolerance_does_not_relax_input_datasets():
+    native = {"FacePoints Coordinate": np.array([[0.0, 0.0], [1.0, 1.0]]),
+              "Cells Minimum Elevation": np.array([1.0, 2.0], np.float32)}
+    rust = {"FacePoints Coordinate": np.array([[0.0, 0.0], [1.005, 1.0]]),
+            "Cells Minimum Elevation": np.array([1.0, 2.005], np.float32)}
+    out = {c.dataset: c for c in rp.compare_area_arrays("A", native, rust, tolerance=0.01)}
+    assert out["FacePoints Coordinate"].category == "input"
+    assert out["FacePoints Coordinate"].passed is False and out["FacePoints Coordinate"].tolerance is None
+    assert out["Cells Minimum Elevation"].status == "within_tolerance"
+
+
+# --- Packed offsets start at zero before the V-1 count exemption (CodeRabbit) ------
+
+
+def test_packed_info_must_start_at_offset_zero():
+    assert rp._contiguous(np.array([[0, 2]]))
+    assert not rp._contiguous(np.array([[1, 3]]))
+    assert rp._contiguous(np.zeros((0, 2)))
+    native = {"Faces Profile Info": np.array([[0, 2]])}
+    rust = {"Faces Profile Info": np.array([[1, 3]])}
+    assert rp._differing_owners("Faces Profile Info", native, rust) is None
+
+
+# --- Unique, owned write-back backup (Greptile P2, CodeRabbit) ---------------------
+
+
+def test_write_bundle_never_overwrites_a_retained_backup(geom, tmp_path):
+    retained = geom.with_name(geom.name + ".pre-rust.bak")
+    retained.write_bytes(b"earlier recovery copy")
+    receipt = rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"))
+    assert retained.read_bytes() == b"earlier recovery copy"
+    assert Path(receipt["backup"]) != retained and Path(receipt["backup"]).is_file()
+
+
+def test_failed_write_restores_only_its_own_backup(geom, tmp_path, monkeypatch):
+    retained = geom.with_name(geom.name + ".pre-rust.bak")
+    retained.write_bytes(b"earlier recovery copy")
+    real_snapshot = rp._attribute_snapshot
+    calls = []
+
+    def snapshot(path):
+        # The post-write check sees an unexpected attribute change, after the
+        # tables were written, so the call must restore from its own backup.
+        calls.append(path)
+        out = real_snapshot(path)
+        return {**out, "/@unexpected": b"1"} if len(calls) > 1 else out
+
+    monkeypatch.setattr(rp, "_attribute_snapshot", snapshot)
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="attributes other than"):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"))
+    assert _sha(geom) == before and retained.read_bytes() == b"earlier recovery copy"
+    assert [p.name for p in geom.parent.glob("*.pre-rust.bak")] == [retained.name]
+
+
+# --- Finalization inside the write-back transaction (CodeRabbit) -------------------
+
+
+def test_failed_timestamp_restore_rolls_the_write_back(geom, tmp_path, monkeypatch):
+    before = _sha(geom)
+    real_utime = rp.os.utime
+
+    def broken_utime(path, *args, **kwargs):
+        # shutil.copystat (backup and restore) passes follow_symlinks; only the
+        # write-back's own timestamp restore fails.
+        if "follow_symlinks" not in kwargs and Path(path) == geom:
+            raise PermissionError("utime denied")
+        return real_utime(path, *args, **kwargs)
+
+    monkeypatch.setattr(rp.os, "utime", broken_utime)
+    with pytest.raises(PermissionError):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"))
+    monkeypatch.undo()
+    assert _sha(geom) == before
+    assert not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+def test_lc_hash_warning_promoted_to_error_rolls_the_write_back(geom, tmp_path):
+    with h5py.File(geom, "r+") as f:
+        f[f"{rp.AREAS}/{AREA}"].attrs[rp.LC_HASH_ATTR] = np.bytes_(b"x" * 32)
+    before = _sha(geom)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ExperimentalWarning)
+        with pytest.raises(ExperimentalWarning, match=rp.LC_HASH_ATTR):
+            rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"))
+    assert _sha(geom) == before
+
+
+# --- Engine launch and report errors are domain errors (CodeRabbit, Greptile P1) ---
+
+
+def _options():
+    return rp._engine_options("introsort", None, None, require_supported_version=False, corrections=(),
+                              hecras_workers=None, hecras_processors=1,
+                              hecras_network_share_mfn_drop=False, rebuild_pipes=False)
+
+
+def test_engine_launch_failure_is_a_rust_preprocess_error(tmp_path):
+    info = rp.RustEngineInfo(path=tmp_path / "gone" / "ras-preprocess.exe", version="x", sha256="0", source="t")
+    with pytest.raises(RustPreprocessError, match="cannot launch"):
+        rp.run_engine(info, tmp_path / "Model.g01.hdf", out_bundle=None, options=_options(), timeout=30)
+
+
+def test_malformed_engine_report_is_a_rust_preprocess_error(tmp_path, monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout, env=None):
+        Path(cmd[cmd.index("--report") + 1]).write_text("{not json", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    info = rp.RustEngineInfo(path=tmp_path / "ras-preprocess.exe", version="x", sha256="0", source="t")
+    with pytest.raises(RustPreprocessError, match="unreadable report"):
+        rp.run_engine(info, tmp_path / "Model.g01.hdf", out_bundle=None, options=_options(), timeout=30)
+
+
+# --- Harness: drive-preserving workspace, failed native pipe run (CodeRabbit) ------
+
+
+def test_harness_resolves_work_dir_with_safe_resolve(tmp_path, monkeypatch):
+    from ras_commander.RasUtils import RasUtils
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "P.prj").write_text("Proj Title=P\n", encoding="utf-8")
+    seen = []
+
+    def spy(path, *args, **kwargs):
+        seen.append(Path(path))
+        return Path(path).absolute()
+
+    monkeypatch.setattr(RasUtils, "safe_resolve", staticmethod(spy))
+    monkeypatch.setattr(rp, "resolve_engine", lambda *a, **k: rp.RustEngineInfo(
+        path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t"))
+    with pytest.raises(ValueError, match="outside the source project"):
+        rp.validate_rust_equivalence(project, "01", work_dir=project / "work", hecras_version="7.0.2")
+    assert project / "work" in seen
+
+
+def test_failed_native_pipe_rebuild_is_never_the_reference(tmp_path, monkeypatch):
+    from ras_commander.RasProcess import RasProcess
+
+    g = tmp_path / "Model.g01.hdf"
+    with h5py.File(g, "w") as f:
+        f.create_group("Geometry/Pipe Networks/Net")
+
+    def failing(path, **kwargs):
+        with h5py.File(path, "r+") as f:  # wrote outputs, then reported failure
+            f["Geometry/Pipe Networks/Net"].attrs["Version"] = np.bytes_("1.0.19")
+        return SimpleNamespace(success=False, error="mesh build failed", stdout="", stderr="")
+
+    monkeypatch.setattr(RasProcess, "compute_geometry", staticmethod(failing))
+    with pytest.raises(RustPreprocessError, match="reported failure.*mesh build failed"):
+        rp._native_pipe_rebuild(g, ["Net"], 1, object(), "7.0.2")
+
+
+# --- Carried Stage 2 rows do not decide the verdict (CodeRabbit) -------------------
+
+
+def test_carried_stage2_row_is_coverage_not_a_failure():
+    carried = rp.RustDatasetComparison(area="A", dataset="Infiltration/Properties", category="product",
+                                       status="different", passed=False)
+    written = rp.RustDatasetComparison(area="A", dataset="Infiltration/Curve Number", category="product",
+                                       status="bitwise", passed=True)
+    cov = rp._stage2_coverage([carried, written], {"A": {"Infiltration/Curve Number"}})
+    assert carried.category == "carried" and carried.status == "not_compared" and carried.passed is True
+    assert cov["A"]["not_compared"] == ["Infiltration/Properties"]
+    assert cov["A"]["compared"] == ["Infiltration/Curve Number"]

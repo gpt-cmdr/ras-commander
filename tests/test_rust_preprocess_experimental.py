@@ -227,7 +227,7 @@ def test_write_bundle_rejects_invalid_products_and_restores(pair, tmp_path):
     with pytest.raises(RustPreprocessError, match="Manning's n"):
         rp.write_bundle(rust, bundle)
     assert _sha(rust) == before
-    assert not rust.with_name(rust.name + ".pre-rust.bak").exists()
+    assert not list(rust.parent.glob(rust.name + ".*pre-rust.bak"))
 
 
 def test_poison_and_unrecomputed_detection(pair):

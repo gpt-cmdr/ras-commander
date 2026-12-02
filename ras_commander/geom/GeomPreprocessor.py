@@ -202,7 +202,9 @@ class GeomPreprocessor:
                 changing the geometry HDF. Outputs of the two engines are
                 never mixed in one geometry. The choice, any fallback reason
                 and the refused components are in ``result.preprocess_engine``
-                and logged at INFO.
+                and logged at INFO. One ``max_wait`` budget covers the handoff
+                wait, the Rust attempt and any native fallback, and
+                ``elapsed_seconds`` is measured from the start of the call.
             rust_engine_path: ``ras-preprocess`` executable for ``"rust"`` and
                 ``"auto"``. Default: ``RAS_COMMANDER_PREPROCESS_ENGINE``, then
                 ``ras-preprocess`` on ``PATH``. Ignored for ``"native"``.
@@ -215,7 +217,10 @@ class GeomPreprocessor:
             ``preprocess_engine`` records the requested and used engine.
 
         Raises:
-            ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``.
+            ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
+                or ``engine="rust"`` with ``require_complete_products=True``
+                (a native completion check; ``"auto"`` then preprocesses
+                natively).
             RustPreprocessRefusedError: ``engine="rust"`` and the geometry is
                 outside the engine's qualified scope; ``exc.components`` lists
                 the refused components and ``exc.reason`` the reason id.
@@ -224,7 +229,12 @@ class GeomPreprocessor:
                 (``"rust"`` or ``"auto"``) the geometry HDF changed although the
                 Rust write did not complete.
         """
-        from ._preprocess_engine import _sha256, normalize_engine, select_and_run_rust
+        from ._preprocess_engine import (
+            PreprocessEngineSelection,
+            _sha256,
+            normalize_engine,
+            select_and_run_rust,
+        )
 
         engine = normalize_engine(engine)
         native_kwargs = dict(
@@ -241,6 +251,32 @@ class GeomPreprocessor:
             return result
 
         start_time = time.time()
+        unrun = {"requested": engine, "engine_used": None}
+        # One time budget covers the handoff, engine discovery, the Rust
+        # attempt and any native fallback.
+        if isinstance(max_wait, bool) or not isinstance(max_wait, (int, float)) or max_wait <= 0:
+            return GeometryPreprocessResult(
+                success=False, preprocess_engine=unrun,
+                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive",
+            )
+        deadline = start_time + float(max_wait)
+        if require_complete_products:
+            # The completion contract is a native product check; the Rust
+            # route cannot satisfy it, so it never reports it as checked.
+            if engine == "rust":
+                raise ValueError(
+                    "require_complete_products=True checks native preprocessing products; "
+                    "use engine='native' (or 'auto', which then preprocesses natively)"
+                )
+            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            result.preprocess_engine = PreprocessEngineSelection(
+                requested=engine, engine_used="native",
+                fallback_reason="require_complete_products=True requests the native completion contract",
+            ).to_dict()
+            logger.info("Geometry preprocessing engine: native HEC-RAS (requested 'auto'; "
+                        "require_complete_products=True)")
+            return result
+
         ras_obj = ras_object or ras
         try:
             ras_obj.check_initialized()
@@ -252,15 +288,48 @@ class GeomPreprocessor:
             return GeometryPreprocessResult(
                 success=False, error=f"Cannot resolve plan {plan_number}: {exc}",
                 elapsed_seconds=time.time() - start_time,
-                preprocess_engine={"requested": engine, "engine_used": None},
+                preprocess_engine=unrun,
             )
-        geometry_hdf_path = Path(ras_obj.project_folder) / f"{ras_obj.project_name}.g{geometry_number}.hdf"
+        project_folder = Path(ras_obj.project_folder)
+        geometry_hdf_path = project_folder / f"{ras_obj.project_name}.g{geometry_number}.hdf"
+        # The same bounded handoff as the native route: a previous native
+        # writer of this plan must have exited, and no caller may hold the
+        # geometry HDF open, before the Rust route reads or writes it.
+        try:
+            GeomPreprocessor._wait_for_previous_native_exit(
+                Path(ras_obj.prj_file),
+                plan_path,
+                project_folder / f"{ras_obj.project_name}.p{plan_num}.tmp.hdf",
+                paths_to_clear=[],
+                timeout_seconds=min(30.0, max(0.0, deadline - time.time())),
+            )
+            GeomPreprocessor._require_closed_geometry_hdf(geometry_hdf_path)
+        except RuntimeError as exc:
+            return GeometryPreprocessResult(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                flow_type=flow_type, error=str(exc), elapsed_seconds=time.time() - start_time,
+                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                preprocess_engine=unrun,
+            )
         selection = select_and_run_rust(
             plan_num, geometry_number, geometry_hdf_path, ras_obj,
-            engine=engine, rust_engine_path=rust_engine_path, timeout=float(max_wait),
+            engine=engine, rust_engine_path=rust_engine_path,
+            timeout=max(0.001, deadline - time.time()),
         )
         if selection.engine_used == "native":
-            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            left = deadline - time.time()
+            if left <= 0:
+                selection.elapsed_seconds = time.time() - start_time
+                return GeometryPreprocessResult(
+                    success=False, plan_number=plan_num, geometry_number=geometry_number,
+                    flow_type=flow_type, timed_out=True, elapsed_seconds=time.time() - start_time,
+                    error=("GEOMETRY_PREPROCESS_TIMEOUT: the max_wait budget was used up before "
+                           "the native fallback could start"),
+                    preprocess_engine=selection.to_dict(),
+                )
+            result = GeomPreprocessor._run_native_geometry_preprocessor(
+                plan_number, **{**native_kwargs, "max_wait": left})
+            result.elapsed_seconds = time.time() - start_time
             selection.elapsed_seconds = result.elapsed_seconds
             result.preprocess_engine = selection.to_dict()
             return result
@@ -2325,7 +2394,8 @@ class GeomPreprocessor:
                 ``PATH``. The engine is not distributed with RAS Commander.
             out_path: New geometry HDF to write. Required unless ``in_place``.
             in_place: Write the products into ``geom`` itself (a backup is
-                kept beside it as ``<name>.pre-rust.bak``).
+                kept beside it as ``<name>.<random>.pre-rust.bak``, named in
+                ``result.writeback["backup"]``).
             threads: Engine worker threads (default: all logical CPUs; the
                 output does not depend on the thread count).
             native_compatible: Deprecated (emits :class:`DeprecationWarning`

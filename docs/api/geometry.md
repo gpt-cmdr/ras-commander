@@ -1124,6 +1124,8 @@ constitute hydraulic acceptance.
         - clear_geompre_hdf
         - invalidate_legacy_geometry_hdf_preprocessor_cache
         - run_geometry_preprocessor
+        - compute_rust_experimental
+        - validate_rust_equivalence
 
 ### Experimental Rust geometry preprocessing
 
@@ -1149,15 +1151,8 @@ geometry (default `"native"`). The selection record is
 [Select the engine](../user-guide/experimental-rust-geometry-preprocessing.md#select-the-engine-for-preprocessing-and-plan-runs).
 `RustEquivalenceReport.to_dataframe()` follows the
 `rust_preprocess_equivalence` schema in `ras_commander/schemas.py`.
-
-::: ras_commander.geom.GeomPreprocessor.GeomPreprocessor
-    options:
-      show_root_heading: false
-      heading_level: 4
-      show_source: false
-      members:
-        - compute_rust_experimental
-        - validate_rust_equivalence
+`compute_rust_experimental()` and `validate_rust_equivalence()` are documented
+with the other `GeomPreprocessor` methods above.
 
 ::: ras_commander.geom._rust_preprocess
     options:

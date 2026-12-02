@@ -34,7 +34,6 @@ from ras_commander import (
     RustPreprocessRefusedError,
 )
 from ras_commander.ComputeResults import GeometryPreprocessResult
-from ras_commander.RasCurrency import RasCurrency
 from ras_commander.RasExamples import RasExamples
 from ras_commander.geom import _preprocess_engine as pe
 from ras_commander.geom import _rust_preprocess as rp
@@ -82,6 +81,9 @@ FAKE_ENGINE = textwrap.dedent(
         if mode == "crash":
             print("ras-preprocess: internal error: index out of bounds", file=sys.stderr)
             return 101
+        if mode == "badjson":
+            Path(report_path).write_text("{truncated", encoding="utf-8")
+            return 0
         out = Path(out)
         out.mkdir(parents=True)
         entries, areas = [], []
@@ -146,6 +148,10 @@ def geom(chippewa_hdf, tmp_path) -> Path:
     with h5py.File(g, "r+") as f:
         f.attrs["File Version"] = np.bytes_(V702)
         assert f["Geometry"].attrs.get("Complete Geometry") is not None
+    text = g.with_suffix("")
+    text.write_text("Geom Title=Hook\n", encoding="utf-8")
+    older = g.stat().st_mtime_ns - 60_000_000_000
+    os.utime(text, ns=(older, older))
     return g
 
 
@@ -161,13 +167,6 @@ def fake_engine(tmp_path, monkeypatch) -> Path:
     monkeypatch.delenv(rp.LEGACY_ENGINE_ENV_VAR, raising=False)
     monkeypatch.setenv("FAKE_RAS_PREPROCESS_MODE", "ok")
     return _write_fake_engine(tmp_path / "engine")
-
-
-@pytest.fixture(autouse=True)
-def _current_geometry(monkeypatch):
-    """Treat the geometry HDF as current with its text (the stub project has no .g01)."""
-    monkeypatch.setattr(RasCurrency, "is_geom_preprocessing_current",
-                        staticmethod(lambda plan, ras_obj: (True, "current")))
 
 
 def _sha(p: Path) -> str:
@@ -240,7 +239,7 @@ def test_success_writes_tables_and_records_rust(engine, geom, ras_702, fake_engi
     assert record["requested"] == engine and record["engine_used"] == "rust" and record["experimental"]
     json.dumps(record)
     assert "Geometry preprocessing engine for g01: Rust" in caplog.text
-    assert pe.verify_rust_tables_unchanged(sel) and sel.tables_unchanged_by_run is True
+    assert pe.verify_rust_tables_unchanged(sel, "Writing Geometry...\nFinished Unsteady Flow Simulation\n") and sel.tables_unchanged_by_run is True
 
 
 def test_tables_changed_after_run_are_detected(geom, ras_702, fake_engine):
@@ -346,12 +345,56 @@ def test_preconditions_refuse_before_the_engine(geom, ras_702, fake_engine, monk
     assert sel.engine_used == "native" and sel.refusal_reason == reason
 
 
-def test_stale_geometry_hdf_is_refused(geom, ras_702, fake_engine, monkeypatch):
-    monkeypatch.setattr(RasCurrency, "is_geom_preprocessing_current",
-                        staticmethod(lambda plan, ras_obj: (False, "geometry modified after preprocessing")))
+def test_stale_geometry_hdf_is_refused(geom, ras_702, fake_engine):
+    newer = geom.stat().st_mtime_ns + 60_000_000_000
+    os.utime(geom.with_suffix(""), ns=(newer, newer))
     with pytest.raises(RustPreprocessRefusedError) as info:
         pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
     assert info.value.reason == "geometry-hdf-stale"
+
+
+def test_freshness_is_checked_on_the_geometry_being_written(geom, ras_702, fake_engine, monkeypatch):
+    """Review (CodeRabbit): plan_df currency must not stand in for the written geometry."""
+    from ras_commander.RasCurrency import RasCurrency
+
+    monkeypatch.setattr(RasCurrency, "is_geom_preprocessing_current",
+                        staticmethod(lambda plan, ras_obj: (True, "plan_df geometry is current")))
+    newer = geom.stat().st_mtime_ns + 60_000_000_000
+    os.utime(geom.with_suffix(""), ns=(newer, newer))
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessRefusedError) as info:
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert info.value.reason == "geometry-hdf-stale" and _sha(geom) == before
+    geom.with_suffix("").unlink()
+    with pytest.raises(RustPreprocessRefusedError) as info:
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert info.value.reason == "geometry-text-missing"
+
+
+def test_unreadable_compute_messages_do_not_confirm_rust_tables(geom, ras_702, fake_engine, caplog):
+    """Review (Greptile P2): unknown messages must not pass the post-run check."""
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert pe.verify_rust_tables_unchanged(sel, None) is False
+    assert sel.tables_unchanged_by_run is True and sel.hecras_geometry_preprocessor_ran is None
+    assert "could not be read" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["badjson", "bundle"])
+def test_auto_falls_back_on_malformed_engine_output(geom, ras_702, fake_engine, monkeypatch, failure):
+    """Review (Greptile P1): output errors are engine failures, so auto falls back."""
+    if failure == "badjson":
+        monkeypatch.setenv("FAKE_RAS_PREPROCESS_MODE", "badjson")
+    else:
+        def truncated(bundle):
+            raise ValueError("cannot reshape array of size 3 into shape (4,)")
+        monkeypatch.setattr(rp, "load_bundle", truncated)
+    before = _sha(geom)
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="auto", rust_engine_path=fake_engine)
+    assert sel.engine_used == "native" and sel.fallback_reason.startswith("engine failed")
+    assert _sha(geom) == before
+    with pytest.raises(RustPreprocessError):
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert _sha(geom) == before
 
 
 def _label(g: Path, value: str) -> None:
@@ -373,7 +416,14 @@ def _incomplete(g: Path) -> None:
 def stub_project(geom, ras_702, monkeypatch):
     """A RasPrj stand-in for run_geometry_preprocessor's plan resolution."""
     ras_702.check_initialized = lambda: None
+    ras_702.prj_file = geom.parent / "Hook.prj"
     G = GeomPreprocessor
+    handoffs = []
+    monkeypatch.setattr(G, "_wait_for_previous_native_exit", staticmethod(
+        lambda prj, plan, tmp, *, paths_to_clear, timeout_seconds: handoffs.append(
+            (Path(plan).name, Path(tmp).name, timeout_seconds))))
+    monkeypatch.setattr(G, "_require_closed_geometry_hdf", staticmethod(lambda path: None))
+    ras_702.handoffs = handoffs
     monkeypatch.setattr(G, "_resolve_plan_path", staticmethod(lambda plan, r: geom.parent / "Hook.p01"))
     monkeypatch.setattr(G, "_extract_plan_number", staticmethod(lambda path: "01"))
     monkeypatch.setattr(G, "_resolve_geometry_number", staticmethod(lambda path, plan, r: "01"))
@@ -382,6 +432,7 @@ def stub_project(geom, ras_702, monkeypatch):
 
     def native(plan_number, **kwargs):
         native_calls.append(plan_number)
+        ras_702.native_kwargs = kwargs
         return GeometryPreprocessResult(success=True, plan_number="01", geometry_number="01",
                                         elapsed_seconds=1.5)
 
@@ -430,6 +481,64 @@ def test_run_geometry_preprocessor_auto_falls_back(stub_project, fake_engine, mo
     assert record["refused_components"][0]["id"] == "bridges" and record["fallback_reason"]
 
 
+def test_rust_route_waits_for_the_previous_native_writer(stub_project, fake_engine, monkeypatch):
+    """Review (CodeRabbit): the Rust route runs the native handoff before touching the HDF."""
+    ras_obj, native_calls = stub_project
+    assert GeomPreprocessor.run_geometry_preprocessor(
+        "01", ras_object=ras_obj, engine="rust", rust_engine_path=fake_engine).success
+    assert ras_obj.handoffs and ras_obj.handoffs[0][:2] == ("Hook.p01", "Hook.p01.tmp.hdf")
+
+    def busy(*args, **kwargs):
+        raise RuntimeError("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT: previous native processes still active: 42")
+
+    monkeypatch.setattr(GeomPreprocessor, "_wait_for_previous_native_exit", staticmethod(busy))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust ran during a handoff"))
+    result = GeomPreprocessor.run_geometry_preprocessor(
+        "01", ras_object=ras_obj, engine="rust", rust_engine_path=fake_engine)
+    assert not result.success and result.timed_out and "HANDOFF_TIMEOUT" in result.error
+    assert not native_calls
+
+
+def test_one_budget_covers_rust_and_native_fallback(stub_project, monkeypatch):
+    """Review (CodeRabbit): the fallback gets only what the Rust attempt left of max_wait."""
+    import time as _time
+
+    ras_obj, native_calls = stub_project
+    seen = {}
+
+    def slow_refusal(plan, geom_number, geom_hdf, r, *, engine, rust_engine_path, timeout):
+        seen["timeout"] = timeout
+        _time.sleep(0.4)
+        return pe.PreprocessEngineSelection(requested=engine, engine_used="native",
+                                            fallback_reason="refused (test)")
+
+    monkeypatch.setattr(pe, "select_and_run_rust", slow_refusal)
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="auto", max_wait=10)
+    assert native_calls == ["01"]
+    assert seen["timeout"] <= 10 and ras_obj.native_kwargs["max_wait"] <= 10 - 0.4
+    assert result.elapsed_seconds >= 0.4
+    bad = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="auto", max_wait=0)
+    assert not bad.success and "INVALID_TIMEOUT" in bad.error and native_calls == ["01"]
+
+
+def test_completion_contract_is_never_reported_as_checked_by_rust(stub_project, fake_engine, geom):
+    """Review (CodeRabbit): require_complete_products is a native check."""
+    ras_obj, native_calls = stub_project
+    before = _sha(geom)
+    with pytest.raises(ValueError, match="require_complete_products"):
+        GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                   rust_engine_path=fake_engine,
+                                                   require_complete_products=True)
+    assert _sha(geom) == before and not native_calls
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="auto",
+                                                        rust_engine_path=fake_engine,
+                                                        require_complete_products=True)
+    assert native_calls == ["01"] and ras_obj.native_kwargs["require_complete_products"] is True
+    assert result.preprocess_engine["engine_used"] == "native"
+    assert "require_complete_products" in result.preprocess_engine["fallback_reason"]
+    assert _sha(geom) == before
+
+
 def test_run_geometry_preprocessor_rejects_unknown_engine(stub_project):
     with pytest.raises(ValueError):
         GeomPreprocessor.run_geometry_preprocessor("01", ras_object=stub_project[0], engine="gpu")
@@ -449,3 +558,84 @@ def test_compute_plan_rejects_unknown_engine():
 def test_compute_plan_rejects_force_geompre_with_rust(engine):
     with pytest.raises(ValueError, match="force_geompre"):
         RasCmdr.compute_plan("01", force_geompre=True, preprocess_engine=engine)
+
+
+# ---------------------------------------------------------------------------
+# RasCmdr.compute_plan(preprocess_engine=...) run path (launcher doubles)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def simulated_tcu(monkeypatch):
+    """Launcher doubles, not installed engines: never read or change HKCU."""
+    from ras_commander.RasTcu import RasTcu, TcuStatus
+
+    monkeypatch.setattr(RasTcu, "status", staticmethod(
+        lambda **kwargs: TcuStatus(True, "test", None, None, "simulated-accepted")))
+
+
+def _rust_selection(geom_hdf: Path) -> "pe.PreprocessEngineSelection":
+    with h5py.File(geom_hdf, "w") as f:
+        f["Geometry/Table"] = np.arange(4, dtype=np.float32)
+    sel = pe.PreprocessEngineSelection(requested="rust", engine_used="rust", geometry_number="01",
+                                       geometry_hdf=str(geom_hdf))
+    sel.rust_written_datasets = ["Geometry/Table"]
+    sel.rust_written_hashes = pe._hash_datasets(geom_hdf, sel.rust_written_datasets)
+    return sel
+
+
+def test_compute_plan_checks_running_processes_before_the_rust_write(monkeypatch, tmp_path, simulated_tcu):
+    """Review (Greptile P1): a live run of the plan stops the call before any geometry access."""
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    order = []
+    monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
+        lambda plan_number, *, ras_object: order.append("inventory")
+        or SimpleNamespace(complete=True, matched=[SimpleNamespace(pid=99)])))
+    monkeypatch.setattr(pe, "select_and_run_rust",
+                        lambda *a, **k: order.append("rust") or pytest.fail("Rust wrote during a live run"))
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine="rust")
+    assert not result.success and order == ["inventory"] and not calls["ran"]
+    details = result.execution_details
+    assert details["failure_stage"] == "rust_preprocess" and "already active" in details["failure_detail"]
+
+
+def test_compute_plan_runs_on_rust_tables_with_reuse_flags(monkeypatch, tmp_path, simulated_tcu):
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    original = b"Plan Title=Plan 01\r\nGeom File=g01\r\nRun HTab= 1 \r\nUNET Use Existing IB Tables= 0 \r\n"
+    plan.write_bytes(original)
+    sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine="rust")
+    assert result.success, result.execution_details
+    import re
+
+    at_launch = calls["plan_at_launch"].decode()
+    assert re.search(r"^Run HTab=\s*0\s*$", at_launch, re.M), at_launch
+    assert re.search(r"^UNET Use Existing IB Tables=\s*-1\s*$", at_launch, re.M), at_launch
+    record = result.execution_details["preprocess_engine"]
+    assert record["engine_used"] == "rust" and record["tables_unchanged_by_run"] is True
+    assert record["hecras_geometry_preprocessor_ran"] is False
+    assert plan.read_bytes() == original
+
+
+def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch, tmp_path, simulated_tcu):
+    from ras_commander.hdf import HdfResultsPlan
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
+    monkeypatch.setattr(HdfResultsPlan, "get_compute_messages", staticmethod(lambda *a, **k: ""))
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine="rust")
+    details = result.execution_details
+    assert calls["ran"] and not result.success
+    assert details["failure_stage"] == "rust_preprocess_tables_recomputed"
+    assert "could not be read" in details["failure_detail"]

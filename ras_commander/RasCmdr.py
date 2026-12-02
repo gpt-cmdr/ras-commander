@@ -4323,6 +4323,23 @@ class RasCmdr:
                     / f"{compute_ras.project_name}.g{_rust_geom_number}.hdf"
                 )
                 try:
+                    # A previous run of this plan must be proved absent before
+                    # the geometry HDF is read or written, exactly as before
+                    # the launch below.
+                    _rust_inventory = RasCmdr.inspect_plan_processes(
+                        plan_number,
+                        ras_object=compute_ras,
+                    )
+                    if not _rust_inventory.complete:
+                        raise RuntimeError(
+                            "Exact-plan process inventory was incomplete before Rust "
+                            "geometry preprocessing; the geometry was not touched"
+                        )
+                    if _rust_inventory.matched:
+                        raise RuntimeError(
+                            "An exact-plan HEC-RAS process was already active before Rust "
+                            "geometry preprocessing; the geometry was not touched"
+                        )
                     _preprocess_selection = select_and_run_rust(
                         RasUtils.normalize_ras_number(plan_number),
                         _rust_geom_number,
@@ -5350,6 +5367,10 @@ class RasCmdr:
                                 if changed else
                                 "HEC-RAS ran its geometric preprocessor during the run"
                                 if _preprocess_selection.hecras_geometry_preprocessor_ran else
+                                "the run's compute messages could not be read, so it is not "
+                                "confirmed that HEC-RAS used the Rust tables"
+                                if _preprocess_selection.hecras_geometry_preprocessor_ran is None
+                                and _preprocess_selection.tables_unchanged_by_run is not None else
                                 "the Rust-written geometry tables could not be checked after the run"
                             ),
                         )

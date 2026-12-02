@@ -392,7 +392,8 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
 - The engine opens the source read-only and resolves the terrain and layers
   relative to it. The products go into a copy at `out_path`.
   `in_place=True` writes the source itself, keeping a
-  `<name>.pre-rust.bak` backup beside it.
+  `<name>.<random>.pre-rust.bak` backup beside it (the receipt's `backup`). Each call
+  has its own backup, so an earlier retained backup is never overwritten.
 - **Native HEC-RAS is the default.** Without a correction argument the engine
   reproduces native HEC-RAS 7.0.1 and 7.0.2, including the unfixed defects
   D-4 and W-1. The D-5 default applies the base overrides as local HEC-RAS does. This is the output the harness qualifies, so a qualified
@@ -464,7 +465,8 @@ The hook is qualified for **HEC-RAS 7.0.2 only**. Before the engine runs, the
 - the geometry HDF exists (`geometry-hdf-missing`). The engine writes tables
   into an existing geometry HDF; it does not import the geometry text, so
   run native preprocessing once on a new or converted model;
-- the geometry HDF is newer than the `.g##` text (`geometry-hdf-stale`), so a
+- the geometry HDF is newer than the `.g##` text of the same geometry
+  (`geometry-hdf-stale`; `geometry-text-missing` without the text), so a
   text edit is imported natively first;
 - its `File Version` is `HEC-RAS 7.0.2 October 2026`
   (`unsupported-file-version`) and it is a complete geometry
@@ -476,6 +478,13 @@ structures and SA/SA connections without rating families; pipe networks and
 their pump stations. Bridges, culverts, inline structures, SA/2D connections
 and the other components in [Supported and refused inputs](#supported-and-refused-inputs)
 are refused before anything is written.
+
+In `run_geometry_preprocessor()`, the Rust route first waits, like the native
+route, for a previous native run of the plan to exit and refuses a geometry
+HDF the caller still holds open. One `max_wait` budget covers that wait, the
+Rust attempt and any native fallback. `require_complete_products=True` is a
+native completion check: `"rust"` rejects it with `ValueError` and `"auto"`
+preprocesses natively.
 
 With `"rust"`, `run_geometry_preprocessor()` raises
 `RustPreprocessRefusedError` (`exc.reason`, `exc.components`),
@@ -492,7 +501,8 @@ its state before the attempt; otherwise the call fails.
 ### What `compute_plan()` does with the Rust tables
 
 1. The smart skip and `skip_existing` are evaluated first; a skipped run does
-   not preprocess. `force_geompre=True` requests native processing and cannot
+   not preprocess. A HEC-RAS process still running for the plan stops the run
+   before the geometry HDF is read or written. `force_geompre=True` requests native processing and cannot
    be combined with `"rust"` or `"auto"` (`ValueError`).
 2. The engine writes the tables into the geometry HDF of the project that
    runs (the `dest_folder` copy when one is given). The file's modification
@@ -503,8 +513,8 @@ its state before the attempt; otherwise the call fails.
    modification time are restored after the run.
 4. After the run, every dataset the engine wrote, and the attributes of the
    groups that hold them, are hashed again, and the run's compute messages are
-   read. If HEC-RAS changed any of them, or its messages show the geometric
-   preprocessor (`Geometric Preprocessor` / `Finished Processing Geometry`),
+   read. If HEC-RAS changed any of them, if the messages cannot be read, or
+   if they show the geometric preprocessor (`Geometric Preprocessor` / `Finished Processing Geometry`),
    the run fails with `failure_stage="rust_preprocess_tables_recomputed"`.
    Tables equal to native would hide a native recompute from the hashes
    alone; the compute messages are the direct evidence

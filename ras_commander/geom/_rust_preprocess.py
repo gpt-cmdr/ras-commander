@@ -473,7 +473,7 @@ def _packaged_engine() -> Optional[Path]:
     return None
 
 
-def resolve_engine(engine_exe: Union[str, Path, None] = None) -> RustEngineInfo:
+def resolve_engine(engine_exe: Union[str, Path, None] = None, *, timeout: float = 60.0) -> RustEngineInfo:
     """Locate the engine.
 
     Order: ``engine_exe``; the ``RAS_COMMANDER_PREPROCESS_ENGINE`` environment
@@ -504,7 +504,8 @@ def resolve_engine(engine_exe: Union[str, Path, None] = None) -> RustEngineInfo:
         raise RustPreprocessNotFoundError(f"{source}: ras-preprocess executable not found: {path}")
     path = path.resolve()
     try:
-        out = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([str(path), "--version"], capture_output=True, text=True,
+                             timeout=max(1.0, float(timeout)))
     except (OSError, subprocess.SubprocessError) as exc:
         raise RustPreprocessError(f"cannot run {path} --version: {exc}") from exc
     version = (out.stdout or out.stderr).strip()
@@ -703,6 +704,8 @@ def run_engine(
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_engine_env())
         except subprocess.TimeoutExpired as exc:
             raise RustPreprocessError(f"ras-preprocess timed out after {timeout} s on {geom_hdf}") from exc
+        except OSError as exc:
+            raise RustPreprocessError(f"cannot launch {engine.path} on {geom_hdf}: {exc}") from exc
         stderr = (proc.stderr or "").strip()
         if proc.returncode == ENGINE_EXIT_REFUSED:
             raise _scope_refusal(proc.stdout, report_path, geom_hdf, stderr.splitlines()[-1] if stderr else "")
@@ -721,7 +724,12 @@ def run_engine(
             raise RustPreprocessError(f"ras-preprocess failed on {geom_hdf} (exit {proc.returncode}): {message}")
         if not report_path.is_file():
             raise RustPreprocessError("ras-preprocess exited 0 but wrote no report")
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RustPreprocessError(f"ras-preprocess wrote an unreadable report for {geom_hdf}: {exc}") from exc
+        if not isinstance(report, dict):
+            raise RustPreprocessError(f"ras-preprocess wrote a report that is not a JSON object for {geom_hdf}")
     if "components" not in report:
         raise RustPreprocessError(
             f"{engine.path} predates the engine's geometry scope check (its report has no "
@@ -1478,8 +1486,17 @@ def write_bundle(
         "areas": {},
         "not_restamped": {},
     }
-    backup = geom_hdf.with_name(geom_hdf.name + ".pre-rust.bak")
-    shutil.copy2(geom_hdf, backup)
+    # A unique sibling backup owned by this call: an earlier retained
+    # ``*.pre-rust.bak`` (for example from compute_rust_experimental(in_place=True))
+    # is never overwritten, and only this call's backup is restored or removed.
+    with tempfile.NamedTemporaryFile(prefix=geom_hdf.name + ".", suffix=".pre-rust.bak",
+                                     dir=geom_hdf.parent, delete=False) as stream:
+        backup = Path(stream.name)
+    try:
+        shutil.copy2(geom_hdf, backup)
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
     try:
         with h5py.File(geom_hdf, "r+") as f:
             for area, t in by_area.items():
@@ -1528,33 +1545,36 @@ def write_bundle(
             raise RustPreprocessError(f"attributes other than the currency stamps changed: {unexpected[:5]}")
         currency["attributes_changed"] = attrs_changed
         currency["attributes_tracked"] = len(attrs_before)
-    except Exception:
+        # Fallible finalization stays inside the transaction: a warning a
+        # caller promotes to an error, or a failed timestamp restore, rolls
+        # the file back instead of leaving written tables without a receipt.
+        rec["currency"] = currency
+        if currency["not_restamped"]:
+            msg = (
+                f"{geom_hdf.name}: {LC_HASH_ATTR} was kept from the source in "
+                f"{sorted(currency['not_restamped'])}. Native HEC-RAS recomputes it from the "
+                "land-cover inputs; the Rust write-back cannot reproduce it exactly and does not "
+                "guess. HEC-RAS treats the tables as current only while the source's hash still "
+                "matches its inputs; check the compute messages for 'Mesh property tables are current'."
+            )
+            logger.warning(msg)
+            warnings.warn(msg, ExperimentalWarning, stacklevel=3)
+        for area, v in currency["areas"].items():
+            if v[LAST_COMPUTED_ATTR]["status"] != "restamped":
+                logger.warning("%s/%s: %s", area, LAST_COMPUTED_ATTR, v[LAST_COMPUTED_ATTR]["note"])
+        if restore_mtime:
+            os.utime(geom_hdf, ns=(st.st_atime_ns, st.st_mtime_ns))
+        rec.update(
+            datasets_tracked=len(before),
+            datasets_written=len(written),
+            datasets_changed=changed,
+            sha256_after=_sha256(geom_hdf),
+            mtime_restored=restore_mtime,
+            backup=str(backup),
+        )
+    except BaseException:
         _restore(backup, geom_hdf)
         raise
-    rec["currency"] = currency
-    if currency["not_restamped"]:
-        msg = (
-            f"{geom_hdf.name}: {LC_HASH_ATTR} was kept from the source in "
-            f"{sorted(currency['not_restamped'])}. Native HEC-RAS recomputes it from the "
-            "land-cover inputs; the Rust write-back cannot reproduce it exactly and does not "
-            "guess. HEC-RAS treats the tables as current only while the source's hash still "
-            "matches its inputs; check the compute messages for 'Mesh property tables are current'."
-        )
-        logger.warning(msg)
-        warnings.warn(msg, ExperimentalWarning, stacklevel=3)
-    for area, v in currency["areas"].items():
-        if v[LAST_COMPUTED_ATTR]["status"] != "restamped":
-            logger.warning("%s/%s: %s", area, LAST_COMPUTED_ATTR, v[LAST_COMPUTED_ATTR]["note"])
-    if restore_mtime:
-        os.utime(geom_hdf, ns=(st.st_atime_ns, st.st_mtime_ns))
-    rec.update(
-        datasets_tracked=len(before),
-        datasets_written=len(written),
-        datasets_changed=changed,
-        sha256_after=_sha256(geom_hdf),
-        mtime_restored=restore_mtime,
-        backup=str(backup),
-    )
     return rec
 
 
@@ -1748,11 +1768,19 @@ def _compare_packed(area: str, name: str, category: str, info_a: np.ndarray, val
     ia = np.repeat(sa[same], lengths) + within
     ib = np.repeat(sb[same], lengths) + within
     owner = np.repeat(same, lengths)
-    a, b = vals_a[ia], vals_b[ib]
-    neq, diff, ulp = _value_diffs(a, b)
-    neq = np.asarray(neq).reshape(total, -1)
-    diff = diff.reshape(total, -1)
-    ulp = ulp.reshape(total, -1) if ulp is not None else None
+    # Values per row; explicit so that zero shared rows (every owner changed
+    # its count, or two empty tables) reshape to (0, width) instead of failing.
+    width = int(np.prod(vals_a.shape[1:], dtype=np.int64)) if vals_a.ndim > 1 else 1
+    if total:
+        a, b = vals_a[ia], vals_b[ib]
+        neq, diff, ulp = _value_diffs(a, b)
+        neq = np.asarray(neq).reshape(total, width)
+        diff = np.asarray(diff).reshape(total, width)
+        ulp = ulp.reshape(total, width) if ulp is not None else None
+    else:
+        neq = np.zeros((0, width), bool)
+        diff = np.zeros((0, width))
+        ulp = None
     neq_rows = np.zeros(info_a.shape[0], bool)
     if total:
         neq_rows[owner[neq.any(axis=1)]] = True
@@ -1802,8 +1830,9 @@ def compare_area_arrays(
 
     ``Values`` datasets of an ``Info``/``Values`` pair are compared per owner,
     so a face whose profile gains a point is reported as that face. Integer
-    datasets are always compared exactly; ``tolerance`` (absolute, in the
-    dataset's units) applies to floating-point values only. A mapping
+    datasets and input (non-product) datasets are always compared exactly;
+    ``tolerance`` (absolute, in the dataset's units) applies to floating-point
+    products only. A mapping
     tolerance is looked up by dataset path, then leaf name, then ``"*"``.
     """
     counts = _area_counts(native) or _area_counts(rust)
@@ -1816,7 +1845,9 @@ def compare_area_arrays(
             out.append(RustDatasetComparison(area=area, dataset=name, category=category, status=status, passed=False))
             continue
         a, b = np.asarray(native[name]), np.asarray(rust[name])
-        tol = _tolerance_for(tolerance, name) if a.dtype.kind == "f" else None
+        # Inputs (topology and other datasets neither side should change) are
+        # always exact; the tolerance applies to floating-point products only.
+        tol = _tolerance_for(tolerance, name) if a.dtype.kind == "f" and category == "product" else None
         info = name[: -len("Values")] + "Info" if name.endswith(" Values") else None
         if info and info in native and info in rust and a.ndim >= 1:
             out.append(_compare_packed(area, name, category, np.asarray(native[info]), a,
@@ -1913,7 +1944,13 @@ def _jsonable(v: Any) -> Any:
 
 
 def _contiguous(info: np.ndarray) -> bool:
+    """Packed ``Info`` rows: the first starts at offset 0 and each next row
+    starts where the previous one ends. An empty table is packed."""
     info = np.asarray(info).astype(np.int64)
+    if info.shape[0] == 0:
+        return True
+    if int(info[0, 0]) != 0:
+        return False
     return info.shape[0] < 2 or bool(np.array_equal(info[1:, 0], info[:-1, 0] + info[:-1, 1]))
 
 
@@ -3210,7 +3247,10 @@ def validate_rust_equivalence(
         version_notes.append(msg)
     engine = resolve_engine(engine_exe)
     src_folder, src_prj = _resolve_project(project)
-    work = Path(work_dir).resolve()
+    from ..RasUtils import RasUtils
+
+    # Keep mapped drive letters: native HEC-RAS runs in these folders.
+    work = RasUtils.safe_resolve(Path(work_dir))
     if work == src_folder or src_folder in work.parents:
         raise ValueError("work_dir must be outside the source project folder")
     if work.exists() and any(work.iterdir()):
@@ -3387,15 +3427,7 @@ def validate_rust_equivalence(
             # Match the pipe qualification protocol and force native to replace the mesh.
             networks = {path.split("/")[2] for path in component_datasets["pipes"]
                         if path.startswith("Geometry/Pipe Networks/")}
-            with h5py.File(native_live, "r+") as f:
-                for name in networks:
-                    f[f"Geometry/Pipe Networks/{name}"].attrs["Version"] = np.bytes_("1.0.18")
-            RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version)
-            with h5py.File(native_live, "r") as f:
-                for name in networks:
-                    version = f[f"Geometry/Pipe Networks/{name}"].attrs["Version"]
-                    if _decode(version) != "1.0.19":
-                        raise RustPreprocessError(f"native run {k} did not rebuild pipe network {name!r}")
+            _native_pipe_rebuild(native_live, networks, k, nras, hecras_version)
             native_stale_pumps = _stale_pump_cells(native_live, native_seeded_pumps)
             if native_stale_pumps:
                 raise RustPreprocessError(
@@ -3639,6 +3671,35 @@ def validate_rust_equivalence(
     return report
 
 
+def _native_pipe_rebuild(native_live: Path, networks: Sequence[str], run: int, nras,
+                         hecras_version: Optional[str]) -> None:
+    """Force native HEC-RAS to rebuild the pipe networks of ``native_live``.
+
+    The networks' ``Version`` is set back to ``1.0.18`` so native replaces the
+    mesh. A run that reports failure is never used as the reference, even if
+    it already wrote ``1.0.19`` and the compared arrays.
+    """
+    import h5py
+
+    from ..RasProcess import RasProcess
+
+    with h5py.File(native_live, "r+") as f:
+        for name in networks:
+            f[f"Geometry/Pipe Networks/{name}"].attrs["Version"] = np.bytes_("1.0.18")
+    outcome = RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version)
+    if getattr(outcome, "success", True) is False:
+        diagnostic = (getattr(outcome, "error", None) or getattr(outcome, "stderr", None)
+                      or getattr(outcome, "stdout", None) or "no diagnostic")
+        raise RustPreprocessError(
+            f"native run {run}: RasProcess.compute_geometry reported failure while rebuilding the pipe "
+            f"networks ({str(diagnostic).strip()[-_STDERR_TAIL:]}); the native side cannot serve as the reference")
+    with h5py.File(native_live, "r") as f:
+        for name in networks:
+            version = f[f"Geometry/Pipe Networks/{name}"].attrs["Version"]
+            if _decode(version) != "1.0.19":
+                raise RustPreprocessError(f"native run {run} did not rebuild pipe network {name!r}")
+
+
 def _missing_paths(geometry_hdf: Path, paths: Sequence[str]) -> List[str]:
     """Paths not present in the file (a side that should have rebuilt them did not)."""
     if not paths:
@@ -3697,11 +3758,12 @@ def _stage2_coverage(
 ) -> Dict[str, Dict[str, Any]]:
     """Per area: Stage 2 infiltration/impervious datasets present, compared and not compared.
 
-    A family dataset that the engine bundle did not write still holds the
-    staged input on the Rust side, so equal values prove nothing about the
-    engine. It is recategorized ``carried`` and labeled; it stays in the
-    table (and in the verdict, as an unchanged input) but is listed as not
-    compared.
+    A family dataset that the engine bundle did not write is not an engine
+    product: on the Rust side it holds the staged input, or NaN when inputs
+    are isolated, so neither equality nor difference says anything about the
+    engine. It is recategorized ``carried``, labeled, given the status
+    ``not_compared`` and kept in the table as coverage evidence; it does not
+    affect the verdict.
     """
     out: Dict[str, Dict[str, Any]] = {}
     for c in comparisons:
@@ -3717,6 +3779,7 @@ def _stage2_coverage(
         else:
             cov["not_compared"].append(c.dataset)
             c.category = "carried"
+            c.status, c.passed = "not_compared", True
             c.labels.append("not computed by the engine; carried from the input (not compared)")
     return out
 
