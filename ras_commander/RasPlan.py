@@ -95,7 +95,7 @@ import re
 from .LoggingConfig import get_logger
 from .fast_hdf import release_native_sessions
 from .Decorators import log_call
-from ._ras_text import _write_ras_text
+from ._ras_text import _replace_ras_bytes, _split_ras_records, _write_ras_text
 
 logger = get_logger(__name__)
 
@@ -773,6 +773,64 @@ class RasPlan:
 
     @staticmethod
     @log_call
+    def get_use_existing_ib_tables(
+        plan_number_or_path: Union[str, Number, Path], ras_object=None,
+    ) -> Optional[bool]:
+        """Read the unsteady plan's internal-boundary rating-curve reuse setting.
+
+        Args:
+            plan_number_or_path: Plan number or path to a .p## file.
+            ras_object: Project used to resolve a plan number. Defaults to the active project.
+
+        Returns:
+            True if reuse is allowed, False to recompute all tables, or None
+            if the plan omits the setting.
+
+        Raises:
+            FileNotFoundError: The plan could not be resolved.
+            ValueError: The stored value is unrecognized.
+        """
+        path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        if path is None:
+            raise FileNotFoundError(f"Plan not found: {plan_number_or_path}")
+        lines = _split_ras_records(path.read_bytes().decode("latin-1"))
+        for _, key, raw in _iter_plan_key_lines(lines):
+            if key.strip() == "UNET Use Existing IB Tables":
+                value = raw.strip()
+                if value in {"-1", "1", "0"}:
+                    return value != "0"
+                raise ValueError(f"Invalid UNET Use Existing IB Tables value in {path.name}: {value!r}")
+        return None
+
+    @staticmethod
+    @log_call
+    def set_use_existing_ib_tables(
+        plan_number_or_path: Union[str, Number, Path], use_existing: bool, ras_object=None,
+    ) -> None:
+        """Write the unsteady plan's internal-boundary rating-curve reuse setting.
+
+        Adds the plan setting if it is absent.
+
+        Args:
+            plan_number_or_path: Plan number or path to a .p## file.
+            use_existing: True selects “Use existing internal boundary tables
+                when possible” (-1). False selects “Recompute at all internal
+                boundaries” (0).
+            ras_object: Project used to resolve a plan number. Defaults to the active project.
+
+        Raises:
+            FileNotFoundError: The plan could not be resolved.
+            TypeError: use_existing is not a boolean.
+        """
+        if not isinstance(use_existing, bool):
+            raise TypeError("use_existing must be a bool")
+        path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        if path is None:
+            raise FileNotFoundError(f"Plan not found: {plan_number_or_path}")
+        RasPlan._write_preprocessor_flags(path, {"UNET Use Existing IB Tables": -1 if use_existing else 0})
+
+    @staticmethod
+    @log_call
     def set_geom_preprocessor(file_path, run_htab, use_ib_tables, ras_object=None):
         """
         Update the simulation plan file to modify the `Run HTab` and `UNET Use Existing IB Tables` settings.
@@ -781,10 +839,10 @@ class RasPlan:
         file_path (str): Path to the simulation plan file (.p06 or similar) that you want to modify.
         run_htab (int): Value for the `Run HTab` setting:
             - `0` : Do not run the geometry preprocessor, use existing geometry tables.
-            - `-1` : Run the geometry preprocessor, forcing a recomputation of the geometry tables.
+            - `-1`: Run the geometry preprocessor.
         use_ib_tables (int): Value for the `UNET Use Existing IB Tables` setting:
-            - `0` : Use existing interpolation/boundary (IB) tables without recomputing them.
-            - `-1` : Do not use existing IB tables, force a recomputation.
+            - `0`: Recompute at all internal boundaries.
+            - `-1`: Use existing internal boundary tables when possible.
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         
         Returns:
@@ -823,23 +881,28 @@ class RasPlan:
         if use_ib_tables not in [-1, 0]:
             raise ValueError("Invalid value for `UNET Use Existing IB Tables`. Expected `0` or `-1`.")
         
-        def update_geom_preprocessor(lines, run_htab, use_ib_tables):
-            updated_lines = []
-            for line in lines:
-                if line.lstrip().startswith("Run HTab="):
-                    updated_lines.append(f"Run HTab= {run_htab} \n")
-                elif line.lstrip().startswith("UNET Use Existing IB Tables="):
-                    updated_lines.append(f"UNET Use Existing IB Tables= {use_ib_tables} \n")
-                else:
-                    updated_lines.append(line)
-            return updated_lines
-        
-        try:
-            RasUtils.update_file(file_path, update_geom_preprocessor, run_htab, use_ib_tables)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"The file '{file_path}' does not exist.")
-        except IOError as e:
-            raise IOError(f"An error occurred while reading or writing the file: {e}")
+        RasPlan._write_preprocessor_flags(
+            Path(file_path), {"Run HTab": run_htab, "UNET Use Existing IB Tables": use_ib_tables},
+        )
+
+    @staticmethod
+    def _write_preprocessor_flags(path: Path, settings: Dict[str, int]) -> None:
+        """Write top-level flags without decoding or rewriting unrelated records."""
+        original = path.read_bytes().decode("latin-1")
+        lines = _split_ras_records(original)
+        missing = settings.copy()
+        for i, key, raw in _iter_plan_key_lines(lines):
+            if key.strip() in settings:
+                value = settings[key.strip()]
+                ending = raw[len(raw.rstrip("\r\n")):]
+                lines[i] = f"{key}= {value} {ending}"
+                missing.pop(key.strip(), None)
+        if missing:
+            RasPlan._terminate_line_before(lines, len(lines))
+            lines.extend(f"{key}= {value} \r\n" for key, value in missing.items())
+        updated = "".join(lines)
+        if updated != original:
+            _replace_ras_bytes(path, updated.encode("latin-1"))
 
     @staticmethod
     @log_call
@@ -3661,11 +3724,24 @@ class RasPlan:
     ) -> Optional[Path]:
         """
         Resolve a plan number or explicit path to a plan file path.
+
+        An explicit path (a ``Path``, a string with a directory separator,
+        or a ``*.p##`` file name) that does not exist resolves to ``None``.
+        It is never reinterpreted as a plan number, which could select a
+        different project's plan with the same number.
         """
         if isinstance(plan_number_or_path, (str, Path)):
             plan_file_path = Path(plan_number_or_path)
             if plan_file_path.is_file():
                 return plan_file_path
+            text = str(plan_number_or_path)
+            if (
+                isinstance(plan_number_or_path, Path)
+                or "/" in text
+                or "\\" in text
+                or re.search(r"\.p\d{2}$", text, re.IGNORECASE)
+            ):
+                return None
 
         ras_obj = ras_object or ras
         return RasPlan.get_plan_path(plan_number_or_path, ras_obj)

@@ -2258,6 +2258,7 @@ class GeomBridge:
                 backup_path = GeomParser.create_backup(geom_file)
                 logger.debug(f"Created backup: {backup_path}")
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             after = GeomBridge.get_hydraulic_methods(
@@ -2917,6 +2918,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_deck_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3028,6 +3030,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3141,6 +3144,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3254,6 +3258,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3354,6 +3359,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3546,7 +3552,7 @@ class GeomBridge:
                 f"{summary['removed']} legacy removed"
             )
 
-            # Write modified file
+            GeomParser._stamp_structure_node(lines, struct_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             logger.debug(f"Successfully wrote HTAB parameters for {river}/{reach}/RS {rs}")
@@ -3889,6 +3895,7 @@ class GeomBridge:
                 detail['action'] = 'replaced' if had_htab else 'inserted'
                 detail['migrated_legacy_records'] = summary['migrated_legacy']
 
+                GeomParser._stamp_structure_node(lines, marker_idx)
                 structures_detail.append(detail)
 
                 if struct_type == 'bridge':

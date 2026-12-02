@@ -153,7 +153,8 @@ class GeomPreprocessor:
             max_wait: Positive time budget in seconds, including setup and all
                 observed native children. Expiry returns a failed result.
             force: If True, set ``Run HTab=-1`` and
-                ``UNET Use Existing IB Tables=-1`` before running.
+                ``UNET Use Existing IB Tables=0`` to recompute rating curves
+                at all internal boundaries.
             clear_messages: Delete stale compute-message files before running.
             clear_geompre: Delete stale ``.c##`` files before running.
             geometry_only: If True, temporarily disables unsteady flow,
@@ -374,11 +375,8 @@ class GeomPreprocessor:
                 BcoMonitor.enable_detailed_logging(plan_path)
 
                 if force:
-                    RasPlan.set_geom_preprocessor(
-                        plan_path,
-                        run_htab=-1,
-                        use_ib_tables=-1,
-                        ras_object=ras_obj,
+                    RasPlan._update_geom_preprocessor_file(
+                        plan_path, run_htab=-1, use_ib_tables=0,
                     )
 
                 if geometry_only:
@@ -1131,8 +1129,10 @@ class GeomPreprocessor:
     @staticmethod
     def _restore_plan_file(plan_path: Path, original_text: bytes) -> None:
         """Restore the plan file exactly after temporary validation edits."""
+        from .._ras_text import _replace_ras_bytes
+
         try:
-            plan_path.write_bytes(original_text)
+            _replace_ras_bytes(plan_path, original_text)
         except OSError as exc:
             raise RuntimeError(f"GEOMETRY_PLAN_RESTORE_FAILED: {exc}") from exc
 
