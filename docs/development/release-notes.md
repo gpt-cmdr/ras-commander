@@ -30,7 +30,7 @@ alone does not identify a development checkout.
   approvals to later engines. fast-hdf, fast-map and fast-dss keep their current
   default behavior. The new `fast-mesh` extra (`ras-commander-fast-mesh>=0.1,<0.2`)
   is pending PyPI publication and stays out of `full` and `all` until then.
-  `SCHEMA_VERSION` 1.36 adds the `engine_mesh_qualification`, `engine_approvals` and
+  `SCHEMA_VERSION` 1.37 adds the `engine_mesh_qualification`, `engine_approvals` and
   `engine_registry` frames. See
   [Experimental mesh engine](../native-engine.md#mesh-engine).
 - **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
@@ -174,6 +174,29 @@ alone does not identify a development checkout.
   where HEC-RAS can stop at a modal dialog that cannot be dismissed. The
   warning names the cause and recommends an interactive session or
   `max_runtime`. The launch itself is unchanged.
+- **1D geometry authoring: vertical faces, new ineffective records, reaches
+  and junctions.**
+    - `GeomCrossSection.set_station_elevation()` accepts two consecutive points
+      at one station, which is how HEC-RAS represents a vertical face, and writes
+      them in the order given. A decreasing station or a third point at one
+      station raises `ValueError` before the file changes. **Behavior change:**
+      input is no longer re-sorted, so out-of-order stations that were silently
+      sorted before now raise.
+    - `GeomCrossSection.set_ineffective_flow()` creates a `#XS Ineff=` record
+      on a cross section that has none (normal or blocked mode), in the layout
+      and position HEC-RAS writes. Ineffective values now use the shortest text
+      that fits each 8-character field (`210`, `952.5518`) instead of two fixed
+      decimals, which previously rounded values such as `952.5518` to `952.55`.
+      Header rewrites use the native `#XS Ineff= 2 , 0` spacing.
+    - New `GeomNetwork` class: `add_reach()` writes a `River Reach=` block with
+      its centerline and cross sections (`build_cross_section()` results or
+      native node blocks), `add_junction()` writes a `Junct Name=` confluence or
+      flow split, and `get_junctions()` reads junctions (schema
+      `geometry_junctions`; `SCHEMA_VERSION` 1.36).
+    - Removing a native record, reach or junction from the `JunctionHydraulics`
+      (6.30) and Example 24 (6.50) geometries and re-adding it through these
+      methods reproduces the file byte for byte. HEC-RAS 7.0.2 preprocessed the
+      authored geometry without errors and ran the unsteady plan to completion.
 - **Column correction: `boundaries_df` location columns now match the
   `Boundary Location=` fields (#911).** Code that read the shifted columns must
   change. Through 0.124.0, 1D rows put the reach in `river_station`, the river
@@ -199,7 +222,17 @@ alone does not identify a development checkout.
   Notebooks 312 and 320 are updated. `RasMonteCarlo` boundary-name matching
   now checks `river` and `reach` against `boundaries_df`, as it already did
   against the unsteady file. `schemas.SCHEMA_VERSION` is now 1.35.
-
+- **`RasPlan` sets the 1D unsteady method and the computation reproducibility
+  mode.** `set_1d_methodology()` writes `UNET 1D Methodology=Finite Difference`
+  or `Finite Volume`. `set_computation_reproducibility_mode()` writes
+  `Computation Reproducibility Mode=0`, `1` or `2` (Hydraulics Accurate, More
+  Reproducible, Most Reproducible). Both replace existing lines or insert one in
+  the plan's default scope.
+- **`RasExamples` downloads the HEC-RAS 7.0.2 example projects.**
+  `get_example_projects("7.0.2")` fetches `Example_Projects_7_0_2.zip`
+  (hec-downloads release 1.0.48). That archive wraps its categories in a
+  `7.0.2 Examples/` folder, which the index and `extract_project()` now skip.
+  The default version stays 7.0.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

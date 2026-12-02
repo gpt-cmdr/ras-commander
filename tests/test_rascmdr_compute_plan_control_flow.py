@@ -879,7 +879,10 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
     plan_path = tmp_path / "TestProject.p01"
     geom_hdf_path = tmp_path / "TestProject.g01.hdf"
     prj_path.write_text("Proj Title=TestProject\n", encoding="utf-8")
-    plan_path.write_text("Plan Title=Plan 01\n", encoding="utf-8")
+    plan_path.write_bytes(
+        b"Plan Title=Plan 01\r\nGeom File=g01\r\nRun HTab=0\r\n"
+        b"UNET Use Existing IB Tables=-1\r\n"
+    )
     geom_hdf_path.write_bytes(b"fake hdf")
 
     ras_obj = _DummyRas()
@@ -896,9 +899,11 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
 
     def complete_run():
         calls["ran"] = True
+        calls["plan_at_launch"] = plan_path.read_bytes()
 
     def fake_rebuild(geom_hdf, **kwargs):
         calls["rebuilt"] = True
+        calls["rebuilt_path"] = geom_hdf
         if rebuild_error is not None:
             raise rebuild_error
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -915,11 +920,6 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
         staticmethod(
             lambda plan_number, ras_object, **kwargs: (True, "already current")
         ),
-    )
-    monkeypatch.setattr(
-        RasCurrency,
-        "get_geom_hdf_path",
-        staticmethod(lambda plan_number, ras_object: geom_hdf_path),
     )
     def fake_clear_geompre_files(plan_files=None, ras_object=None):
         calls["cleared_geompre"] = True
@@ -2194,6 +2194,12 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
     from ras_commander.RasCurrency import RasCurrency
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    geometry = tmp_path / "TestProject.g02.hdf"
+    geometry.write_bytes(b"authored associations and existing curves")
+    original = plan.read_bytes().replace(b"Geom File=g01", b"Geom File=g02")
+    plan.write_bytes(original)
+    original_mtime = plan.stat().st_mtime_ns
 
     deleted_whole_hdf = {"called": False}
     monkeypatch.setattr(
@@ -2213,10 +2219,56 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
 
     assert result.success is True
     assert calls["cleared_geompre"] is True
-    assert calls["rebuilt"] is True, "RasProcess.exe rebuild was not invoked"
+    assert calls["rebuilt_path"] == geometry
+    assert b"UNET Use Existing IB Tables= 0 " in calls["plan_at_launch"]
+    assert b"Run HTab= -1 " in calls["plan_at_launch"]
+    assert plan.read_bytes() == original
+    assert plan.stat().st_mtime_ns == original_mtime
+    assert geometry.read_bytes() == b"authored associations and existing curves"
     assert deleted_whole_hdf["called"] is False, (
         "force_geompre deleted the whole geometry HDF, destroying the land cover association"
     )
+
+
+def test_compute_plan_force_geompre_keeps_flags_when_launch_not_quiesced(
+    monkeypatch, tmp_path
+):
+    """Forced flags stay in place while owned execution may still be active.
+
+    A surviving launcher could otherwise read restored reuse-enabled flags
+    before the forced run ends. The original plan bytes go to a recovery
+    file whose path is reported.
+    """
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    original = plan.read_bytes()
+    monkeypatch.setattr(
+        RasCmdr,
+        "_confirm_plan_solver_quiescence",
+        staticmethod(lambda plan_number, ras_object: False),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(
+            lambda plan_number, ras_object: _cancellation_outcome(
+                quiescence_confirmed=False
+            )
+        ),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_geompre=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    assert calls["ran"] is True
+    assert b"UNET Use Existing IB Tables= 0 " in plan.read_bytes()
+    recovery = Path(result.execution_details["force_geometry_plan_recovery_path"])
+    assert recovery.read_bytes() == original
 
 
 def test_compute_plan_force_geompre_survives_missing_rasprocess(monkeypatch, tmp_path):

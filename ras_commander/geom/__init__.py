@@ -19,6 +19,7 @@ Classes:
     GeomHtabUtils - HTAB parameter calculation utilities
     GeomHtab - Unified HTAB optimization for all geometry elements
     GeomMetadata - Efficient geometry element count extraction
+    GeomNetwork - 1D reach and junction authoring
     GeomMeshEngine - 2D mesh generation: native HEC-RAS (default) or experimental fast-mesh
 
 Example:
@@ -66,6 +67,7 @@ from .GeomCulvertGIS import GeomCulvertGIS
 from .GeomHtabUtils import GeomHtabUtils
 from .GeomHtab import GeomHtab
 from .GeomMetadata import GeomMetadata
+from .GeomNetwork import GeomNetwork
 from .GeomReferenceFeatures import GeomReferenceFeatures
 from .GeomBcLines import GeomBcLines
 from .GeomMesh import GeomMesh
@@ -111,6 +113,7 @@ __all__ = [
     'GeomHtabUtils',
     'GeomHtab',
     'GeomMetadata',
+    'GeomNetwork',
     'GeomReferenceFeatures',
     'GeomBcLines',
     'GeomMesh',

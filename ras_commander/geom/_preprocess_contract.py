@@ -335,14 +335,16 @@ def snapshot(
     # ordinary cross-section type 1 is understood in the structure-free scope.
     from .GeomParser import GeomParser
 
-    unsupported_sections = any(
+    section_types = {
         GeomParser.extract_keyword_value(line, "Type RM Length L Ch R")
         .split(",", 1)[0]
         .strip()
-        != "1"
         for line in lines
         if line.startswith("Type RM Length L Ch R =")
-    )
+    }
+    unsupported_sections = bool(section_types - {"1"})
+    # Only 1D culverts, bridges and multiple openings have family curves here.
+    result["requires_1d_structure_curves"] = bool(section_types & {"2", "3", "4"})
     # Metadata helper includes storage areas; only authored Is2D=-1 blocks belong
     # in the required mesh contract, including an invalid empty seed block.
     from .GeomStorage import GeomStorage
@@ -546,7 +548,6 @@ def invalidate_products(hdf_path: Path) -> list[str]:
             "Geometry/GeomPreprocess",
             "Geometry/Cross Sections/Property Tables",
             "Geometry/Cross Sections/Flow Distribution",
-            "Geometry/Structures/Property Tables",
         ]
         for path in ("Geometry/Boundary Condition Lines", "Geometry/Reference Lines"):
             paths.extend(
@@ -1306,6 +1307,12 @@ def validate(
                     active,
                     {i: region["areas"] for i, region in enumerate(interactions)},
                 )
+        # A culvert, bridge or multiple-opening section (types 2-4) needs
+        # family curves even when its ``Bridge Culvert-`` marker is absent.
+        if expected.get("requires_1d_structure_curves"):
+            path = "Geometry/Structures/Property Tables"
+            if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
+                missing.append(path)
     if expected["areas"]:
         changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
     evidence.update(inputs_preserved=not changed, products_complete=not missing)

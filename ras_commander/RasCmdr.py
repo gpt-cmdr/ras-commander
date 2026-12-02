@@ -3656,9 +3656,9 @@ class RasCmdr:
                 Set to True when geometry has been modified to force recomputation of preprocessor files.
             force_geompre (bool, optional): Force full geometry reprocessing. Defaults to False.
                 Clears .c## files and requests native complete-geometry processing via
-                RasProcess.exe before running the plan. The geometry HDF is preserved:
-                ras-commander does not selectively delete solver-owned datasets, and the
-                land-cover and terrain associations remain intact.
+                RasProcess.exe before running the plan. During the plan run, HEC-RAS
+                recomputes all internal-boundary rating curves. The original plan
+                flags are restored after the run.
                 Implies force_rerun: the currency check compares only .p##/.g##/.u## mtimes against
                 the results HDF, so it cannot detect changes to land-cover sidecars. Skipping
                 would silently drop the reprocessing request. The RasProcess.exe request is
@@ -3854,6 +3854,8 @@ class RasCmdr:
         _prior_result_artifact_snapshot = None
         _prior_data_errors_identity = None
         _single_plan_guard = None
+        _original_preprocessor_plan = None
+        _original_preprocessor_plan_stat = None
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -3997,8 +3999,15 @@ class RasCmdr:
                 compute_ras = ras_obj
                 compute_prj_path = ras_obj.prj_file
 
-            # Determine the plan path
-            compute_plan_path = Path(plan_number) if isinstance(plan_number, (str, Path)) and Path(plan_number).is_file() else RasPlan.get_plan_path(plan_number, compute_ras)
+            # Resolve a plan in the staged project even when the caller gave a source path.
+            if dest_folder is not None:
+                compute_plan_path = RasPlan.get_plan_path(
+                    RasUtils.normalize_ras_number(plan_number), compute_ras,
+                )
+            elif isinstance(plan_number, (str, Path)) and Path(plan_number).is_file():
+                compute_plan_path = Path(plan_number)
+            else:
+                compute_plan_path = RasPlan.get_plan_path(plan_number, compute_ras)
 
             if not compute_prj_path or not compute_plan_path:
                 logger.error(f"Could not find project file or plan file for plan {plan_number}")
@@ -4156,11 +4165,13 @@ class RasCmdr:
             if force_geompre:
                 # Preserve the geometry HDF and its associations. Clear only .c##
                 # files, then ask HEC-RAS to perform complete geometry processing.
-                from .RasCurrency import RasCurrency
                 from .geom import GeomPreprocessor
                 try:
-                    geom_hdf_path = RasCurrency.get_geom_hdf_path(plan_number, compute_ras)
                     GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
+                    geometry_number = GeomPreprocessor._resolve_geometry_number(
+                        Path(compute_plan_path), str(plan_number), compute_ras,
+                    )
+                    geom_hdf_path = Path(compute_plan_path).with_suffix(f".g{geometry_number}.hdf")
                     logger.debug(f"Force-cleared .c## geometry preprocessor files for plan: {plan_number}")
 
                     # Best effort: RasProcess.exe may be absent, or CompleteGeometry
@@ -4329,6 +4340,14 @@ class RasCmdr:
                             raise
                         _execution_details["single_plan_project"] = (
                             _single_plan_guard.to_dict()
+                        )
+
+                    if force_geompre:
+                        _active_failure_stage = "force_geometry_plan_flags"
+                        _original_preprocessor_plan_stat = Path(compute_plan_path).stat()
+                        _original_preprocessor_plan = Path(compute_plan_path).read_bytes()
+                        RasPlan._update_geom_preprocessor_file(
+                            compute_plan_path, run_htab=-1, use_ib_tables=0,
                         )
 
                     # Re-prove the selected executable after process preflight
@@ -5006,6 +5025,61 @@ class RasCmdr:
                     plan_number,
                 )
                 _success = False
+
+            if _original_preprocessor_plan is not None and not (
+                not _did_execute or not _launch_observed or _execution_quiesced
+            ):
+                # A surviving launcher could read restored reuse-enabled flags
+                # before the forced run ends. Keep the forced flags in place,
+                # save the original plan bytes, and report the recovery path.
+                _plan_recovery_path = Path(compute_plan_path).with_name(
+                    Path(compute_plan_path).name + ".force_geompre.original"
+                )
+                try:
+                    _plan_recovery_path.write_bytes(_original_preprocessor_plan)
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place. "
+                        "Confirm all owned processes have stopped, then restore "
+                        f"{compute_plan_path} from {_plan_recovery_path}."
+                    )
+                    _execution_details["force_geometry_plan_recovery_path"] = str(
+                        _plan_recovery_path
+                    )
+                except OSError as recovery_error:
+                    _plan_recovery_detail = (
+                        f"HEC-RAS processes for plan {plan_number} could not be proved "
+                        "stopped, so the forced geometry plan flags remain in place, "
+                        f"and the original plan could not be saved to "
+                        f"{_plan_recovery_path}: {recovery_error}"
+                    )
+                _success = False
+                if _execution_details["failure_stage"] is None:
+                    _execution_details.update(
+                        failure_stage="force_geometry_plan_restore",
+                        failure_type="UnprovedQuiescence",
+                        failure_detail=_plan_recovery_detail,
+                    )
+                logger.critical(_plan_recovery_detail)
+            elif _original_preprocessor_plan is not None:
+                try:
+                    GeomPreprocessor._restore_plan_file(
+                        Path(compute_plan_path), _original_preprocessor_plan,
+                    )
+                    # Temporary flags do not make computed results older than the plan.
+                    os.utime(compute_plan_path, ns=(
+                        _original_preprocessor_plan_stat.st_atime_ns,
+                        _original_preprocessor_plan_stat.st_mtime_ns,
+                    ))
+                except (OSError, RuntimeError) as restore_error:
+                    _success = False
+                    if _execution_details["failure_stage"] is None:
+                        _execution_details.update(
+                            failure_stage="force_geometry_plan_restore",
+                            failure_type=type(restore_error).__name__,
+                            failure_detail=str(restore_error),
+                        )
+                    logger.error("Could not restore forced geometry plan flags: %s", restore_error)
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False

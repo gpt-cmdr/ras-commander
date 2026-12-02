@@ -125,6 +125,56 @@ class GeomBridge:
         23: 'use_ce_downstream_bridge',
     }
     WSPRO_BOOLEAN_FIELDS = set(range(16, 24))
+    WSPRO_FIELD_INDEXES = {name: idx for idx, name in WSPRO_FIELD_NAMES.items()}
+
+    # HEC-RAS WSPRO Data editor labels for the named WSPro= fields. Several
+    # historical key names differ from the editor label; these labels make
+    # refusal messages match the HEC-RAS interface and native data errors.
+    WSPRO_FIELD_LABELS = {
+        'left_top_elevation': 'elevation of the top of the left embankment',
+        'right_top_elevation': 'elevation of the top of the right embankment',
+        'left_toe_elevation': 'elevation of the toe of the left abutment',
+        'right_toe_elevation': 'elevation of the toe of the right abutment',
+        'abutment_type': 'abutment type',
+        'abutment_slope': 'slope of the abutments',
+        'bridge_opening_width': 'top width of the embankment',
+        'centroid_station': 'centroid stationing of the projected opening',
+        'wing_wall_type': 'wing wall type',
+        'wing_wall_width': 'length of the wing walls',
+        'wing_wall_angle': 'angle of the wing walls',
+        'wing_wall_radius': 'radius of the wing wall entrance rounding',
+        'guide_bank_type': 'guide bank type',
+        'guide_bank_length': 'length of the guide banks',
+        'guide_bank_offset': 'offset of the guide banks',
+        'guide_bank_angle': 'skew of the guide banks',
+    }
+
+    # Inputs that HEC-RAS 7.0.2 geometry preprocessing required whenever the
+    # WSPRO low-flow method was computed (Bridge Hydraulics example). Missing
+    # values failed preprocessing with "WSPro method selected for low flow
+    # but ... not set" data errors. Conditional rules below also follow the
+    # WSPRO data description in the HEC-RAS 6.1 User's Manual.
+    WSPRO_REQUIRED_FIELDS = (
+        'left_top_elevation',
+        'right_top_elevation',
+        'left_toe_elevation',
+        'right_toe_elevation',
+        'bridge_opening_width',
+    )
+    WSPRO_ABUTMENT_TYPES = {1, 2, 3, 4}
+    WSPRO_SLOPE_REQUIRED_ABUTMENT_TYPES = {3}
+    # 0 = none, 1 = angular, 2 = rounded.
+    WSPRO_WING_WALL_REQUIRED_FIELDS = {
+        0: (),
+        1: ('wing_wall_width', 'wing_wall_angle'),
+        2: ('wing_wall_width', 'wing_wall_radius'),
+    }
+    # 0 = none, 1 = straight, 2 = elliptical.
+    WSPRO_GUIDE_BANK_REQUIRED_FIELDS = {
+        0: (),
+        1: ('guide_bank_length', 'guide_bank_offset', 'guide_bank_angle'),
+        2: ('guide_bank_length', 'guide_bank_offset'),
+    }
 
     @staticmethod
     def _find_bridge(lines: List[str], river: str, reach: str, rs: str) -> Optional[int]:
@@ -415,6 +465,117 @@ class GeomBridge:
                 value = GeomBridge._parse_float_field(fields[idx])
                 wspro[name] = value if value is not None else None
         return wspro
+
+    @staticmethod
+    def _normalize_flag(value: Any, name: str) -> Optional[bool]:
+        """Return a method or option flag as bool, or None when not given.
+
+        Accepts ``bool``, ``numpy.bool_`` and the integers 0, 1 and -1 (HEC-RAS
+        writes -1 for on). Any other value, including strings such as
+        ``"false"``, is rejected rather than read by truthiness.
+        """
+        if value is None:
+            return None
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, (int, np.integer)) and int(value) in (0, 1, -1):
+            return int(value) != 0
+        raise ValueError(f"{name} must be a boolean, got {value!r}")
+
+    @staticmethod
+    def _finite_wspro_number(name: str, value: Any) -> float:
+        """Return a WSPRO numeric input as a finite float."""
+        if isinstance(value, (bool, np.bool_, str)):
+            raise ValueError(f"WSPRO {name} must be a number, got {value!r}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"WSPRO {name} must be a number, got {value!r}") from None
+        if not np.isfinite(number):
+            raise ValueError(f"WSPRO {name} must be finite, got {value!r}")
+        return number
+
+    @staticmethod
+    def _apply_wspro_inputs(fields: List[str], wspro: Dict[str, Any]) -> None:
+        """Merge named WSPRO inputs into WSPro= comma fields, preserving spacing."""
+        non_string = [key for key in wspro if not isinstance(key, str)]
+        if non_string:
+            raise ValueError(
+                f"WSPRO input names must be strings, got {', '.join(map(repr, non_string))}"
+            )
+        unknown = sorted(set(wspro) - set(GeomBridge.WSPRO_FIELD_INDEXES))
+        if unknown:
+            accepted = ', '.join(GeomBridge.WSPRO_FIELD_NAMES.values())
+            raise ValueError(
+                f"Unknown WSPRO input(s): {', '.join(unknown)}. Accepted keys: {accepted}"
+            )
+        for name, value in wspro.items():
+            idx = GeomBridge.WSPRO_FIELD_INDEXES[name]
+            if value is None:
+                while len(fields) <= idx:
+                    fields.append('')
+                fields[idx] = ''
+            elif idx in GeomBridge.WSPRO_BOOLEAN_FIELDS:
+                existing = fields[idx] if idx < len(fields) else ''
+                flag = GeomBridge._normalize_flag(value, f"WSPRO {name}")
+                GeomBridge._set_comma_field(
+                    fields, idx, GeomBridge._format_bool_field(flag, existing)
+                )
+            elif name in {'abutment_type', 'wing_wall_type', 'guide_bank_type'}:
+                code = GeomBridge._finite_wspro_number(name, value)
+                if not code.is_integer():
+                    raise ValueError(f"WSPRO {name} must be an integer code, got {value!r}")
+                GeomBridge._set_comma_field(fields, idx, int(code))
+            else:
+                # Write the shortest exact decimal: ``{:g}`` keeps only six
+                # significant digits and would move large stationing values.
+                number = GeomBridge._finite_wspro_number(name, value)
+                GeomBridge._set_comma_field(
+                    fields, idx, np.format_float_positional(number, trim='-')
+                )
+
+    @staticmethod
+    def _missing_wspro_inputs(wspro: Dict[str, Any]) -> List[str]:
+        """
+        Return the WSPRO inputs HEC-RAS requires but the record does not set.
+
+        Each entry is ``"<key> (<HEC-RAS editor label>)"``. Unsupported type
+        codes are reported as invalid entries instead of missing inputs.
+        """
+        def describe(name: str) -> str:
+            return f"{name} ({GeomBridge.WSPRO_FIELD_LABELS[name]})"
+
+        required = list(GeomBridge.WSPRO_REQUIRED_FIELDS)
+        problems = []
+
+        # A record value may be NaN (for example a non-finite number read
+        # back from an existing record); treat it as not set.
+        abutment_type = wspro.get('abutment_type')
+        if GeomBridge._is_missing(abutment_type):
+            problems.append(describe('abutment_type'))
+        elif abutment_type not in GeomBridge.WSPRO_ABUTMENT_TYPES:
+            problems.append(
+                f"abutment_type must be one of "
+                f"{sorted(GeomBridge.WSPRO_ABUTMENT_TYPES)}, got {abutment_type:g}"
+            )
+        elif abutment_type in GeomBridge.WSPRO_SLOPE_REQUIRED_ABUTMENT_TYPES:
+            required.append('abutment_slope')
+
+        for type_name, rules in (
+            ('wing_wall_type', GeomBridge.WSPRO_WING_WALL_REQUIRED_FIELDS),
+            ('guide_bank_type', GeomBridge.WSPRO_GUIDE_BANK_REQUIRED_FIELDS),
+        ):
+            code = wspro.get(type_name)
+            code = 0 if GeomBridge._is_missing(code) else code
+            if code not in rules:
+                problems.append(f"{type_name} must be one of {sorted(rules)}, got {code:g}")
+            else:
+                required.extend(rules[code])
+
+        missing = [
+            describe(name) for name in required if GeomBridge._is_missing(wspro.get(name))
+        ]
+        return missing + problems
 
     @staticmethod
     def _parse_br_coef_fields(fields: List[str]) -> Dict[str, Any]:
@@ -1991,7 +2152,8 @@ class GeomBridge:
                               weir_coefficient: Optional[float] = None,
                               opening_index: int = 0,
                               create_backup: bool = True,
-                              validate: bool = True) -> Dict[str, Any]:
+                              validate: bool = True,
+                              wspro: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Set bridge low-flow/high-flow hydraulic method selections.
 
@@ -2004,6 +2166,29 @@ class GeomBridge:
         require an existing or supplied coefficient. Existing comma-field
         spacing is preserved for updated ``BR Coef=`` and deck/weir fields,
         and a ``.bak`` backup is created by default before writing.
+        Updated ``WSPro=`` fields keep their spacing too.
+
+        HEC-RAS geometry preprocessing checks the input data of every low-flow
+        method that is computed, not only the method whose answer is used.
+        When ``validate`` is True and a call selects or enables a method, the
+        call is refused unless that method's inputs are present:
+
+        - Momentum requires a drag coefficient (``momentum_cd``).
+        - Yarnell requires a pier shape coefficient (``yarnell_k``).
+        - WSPRO requires the existing ``WSPro=`` record of the opening to
+          define, after merging ``wspro``, the left and right embankment top
+          elevations, the left and right abutment toe elevations, the
+          embankment top width, and an abutment type of 1 to 4. Abutment type
+          3 also requires the abutment slope. Angular wing walls require
+          length and angle, rounded wing walls length and radius. Straight
+          guide banks require length, offset, and skew, elliptical guide
+          banks length and offset. Centroid stationing is optional.
+
+        These requirements follow the WSPRO data description in the HEC-RAS
+        6.1 User's Manual and the data errors that HEC-RAS 7.0.2 geometry
+        preprocessing reported for the Bridge Hydraulics example. No WSPRO
+        value is defaulted; the inputs describe the physical bridge and must
+        come from the caller or the existing record.
 
         Parameters:
             geom_file: Path to geometry file (.g##)
@@ -2024,11 +2209,19 @@ class GeomBridge:
                 ``Deck Dist Width WeirC`` record
             opening_index: Zero-based bridge opening/coefficient record index
             create_backup: Create ``.bak`` backup before writing (default True)
-            validate: Validate method names and unsupported combinations
+            validate: Validate method names, unsupported combinations, and
+                the required inputs of selected or enabled methods
+            wspro: Optional named WSPRO inputs merged into the opening's
+                existing ``WSPro=`` record. Keys are the names returned in
+                ``get_hydraulic_methods()['wspro']``. Elevations and lengths
+                use the geometry's units. ``bridge_opening_width`` is the
+                embankment top width, ``wing_wall_width`` is the wing wall
+                length, and ``guide_bank_angle`` is the guide bank skew. A
+                value of None clears the field.
 
         Returns:
-            dict with before/after method dictionaries, changed line text, and
-            backup path.
+            dict with before/after method dictionaries, changed line text
+            (including ``wspro_before`` and ``wspro_after``), and backup path.
 
         Raises:
             FileNotFoundError: If geometry file doesn't exist
@@ -2041,6 +2234,18 @@ class GeomBridge:
             ...     low_flow_method="yarnell",
             ...     high_flow_method="energy",
             ...     yarnell_k=1.05
+            ... )
+            >>> GeomBridge.set_hydraulic_methods(
+            ...     "model.g01", "Beaver Creek", "Kentwood", "5.4",
+            ...     low_flow_method="wspro",
+            ...     wspro={
+            ...         "left_top_elevation": 216.93,
+            ...         "right_top_elevation": 216.93,
+            ...         "left_toe_elevation": 213.4,
+            ...         "right_toe_elevation": 213.5,
+            ...         "abutment_type": 1,
+            ...         "bridge_opening_width": 40.0,
+            ...     },
             ... )
         """
         geom_file = Path(geom_file)
@@ -2059,6 +2264,12 @@ class GeomBridge:
             'high_flow_method'
         )
 
+        # Normalize once so enabling a method and validating its inputs agree.
+        use_energy = GeomBridge._normalize_flag(use_energy, "use_energy")
+        use_momentum = GeomBridge._normalize_flag(use_momentum, "use_momentum")
+        use_yarnell = GeomBridge._normalize_flag(use_yarnell, "use_yarnell")
+        use_wspro = GeomBridge._normalize_flag(use_wspro, "use_wspro")
+
         if all(value is None for value in [
             normalized_low,
             normalized_high,
@@ -2071,8 +2282,10 @@ class GeomBridge:
             pressure_flow_submerged_inlet_cd,
             pressure_flow_submerged_inlet_outlet_cd,
             weir_coefficient,
-        ]):
+        ]) and not wspro:
             raise ValueError("At least one hydraulic method or coefficient must be specified")
+        if wspro is not None and not isinstance(wspro, dict):
+            raise ValueError("wspro must be a dict of named WSPRO inputs")
 
         if validate and weir_coefficient is not None and float(weir_coefficient) <= 0:
             raise ValueError("weir_coefficient must be positive")
@@ -2131,28 +2344,36 @@ class GeomBridge:
                 geom_file, river, reach, rs, opening_index=opening_index
             )
 
-            if validate and normalized_low == 'momentum':
+            # HEC-RAS checks the inputs of every computed method, so enabling
+            # a method needs the same inputs as selecting its answer.
+            if validate and (normalized_low == 'momentum' or use_momentum is True):
                 effective_momentum_cd = (
                     momentum_cd
                     if momentum_cd is not None
                     else current['coefficients']['momentum_cd']
                 )
                 if effective_momentum_cd is None:
+                    action = (
+                        "low_flow_method 'momentum'" if normalized_low == 'momentum'
+                        else "use_momentum=True"
+                    )
                     raise ValueError(
-                        "low_flow_method 'momentum' requires momentum_cd when no "
-                        "existing momentum Cd is set"
+                        f"{action} requires momentum_cd when no existing momentum Cd is set"
                     )
 
-            if validate and normalized_low == 'yarnell':
+            if validate and (normalized_low == 'yarnell' or use_yarnell is True):
                 effective_yarnell_k = (
                     yarnell_k
                     if yarnell_k is not None
                     else current['coefficients']['yarnell_k']
                 )
                 if effective_yarnell_k is None:
+                    action = (
+                        "low_flow_method 'yarnell'" if normalized_low == 'yarnell'
+                        else "use_yarnell=True"
+                    )
                     raise ValueError(
-                        "low_flow_method 'yarnell' requires yarnell_k when no "
-                        "existing Yarnell K is set"
+                        f"{action} requires yarnell_k when no existing Yarnell K is set"
                     )
 
             explicit_enabled = {
@@ -2188,6 +2409,81 @@ class GeomBridge:
                     wspro_idx,
                     require_selected_enabled=require_selected_enabled,
                 )
+
+            wspro_fields = None
+            wspro_before = None
+            wspro_after = None
+            if wspro:
+                if wspro_idx is None:
+                    raise ValueError(
+                        f"wspro inputs require an existing WSPro= record for opening "
+                        f"{opening_index} of bridge {river}/{reach}/RS {rs}"
+                    )
+            if wspro_idx is not None:
+                wspro_before = lines[wspro_idx].rstrip('\r\n')
+                wspro_fields = GeomBridge._split_comma_fields_from_line(
+                    lines[wspro_idx], "WSPro="
+                )
+                if wspro:
+                    GeomBridge._apply_wspro_inputs(wspro_fields, wspro)
+
+            wspro_touched = normalized_low == 'wspro' or use_wspro is True or bool(wspro)
+            if validate and wspro_touched and enabled.get('wspro'):
+                if wspro_fields is None:
+                    raise ValueError(
+                        f"WSPRO requires an existing WSPro= record for opening "
+                        f"{opening_index} of bridge {river}/{reach}/RS {rs}"
+                    )
+                missing = GeomBridge._missing_wspro_inputs(
+                    GeomBridge._parse_wspro_fields(wspro_fields)
+                )
+                if missing:
+                    raise ValueError(
+                        f"WSPRO for bridge {river}/{reach}/RS {rs} is missing required "
+                        f"inputs: {'; '.join(missing)}. Supply them with the wspro "
+                        f"argument; HEC-RAS requires them to compute WSPRO."
+                    )
+
+            if validate:
+                # A method enabled before this call is the model's existing
+                # state. Report its missing inputs, which HEC-RAS preprocessing
+                # rejects, without refusing an unrelated edit.
+                gaps = []
+                if (
+                    enabled.get('momentum')
+                    and not (normalized_low == 'momentum' or use_momentum is True)
+                    and momentum_cd is None
+                    and GeomBridge._is_missing(current['coefficients']['momentum_cd'])
+                ):
+                    gaps.append("momentum Cd")
+                if (
+                    enabled.get('yarnell')
+                    and not (normalized_low == 'yarnell' or use_yarnell is True)
+                    and yarnell_k is None
+                    and GeomBridge._is_missing(current['coefficients']['yarnell_k'])
+                ):
+                    gaps.append("Yarnell K")
+                if enabled.get('wspro') and not wspro_touched and wspro_fields is not None:
+                    wspro_gaps = GeomBridge._missing_wspro_inputs(
+                        GeomBridge._parse_wspro_fields(wspro_fields)
+                    )
+                    if wspro_gaps:
+                        gaps.append("WSPRO " + "; ".join(wspro_gaps))
+                if gaps:
+                    logger.warning(
+                        "Bridge %s/%s/RS %s already computes low-flow methods with "
+                        "missing inputs (%s). HEC-RAS geometry preprocessing rejects "
+                        "them until they are supplied.",
+                        river, reach, rs, ", ".join(gaps),
+                    )
+
+            if wspro and wspro_fields is not None:
+                _, wspro_line_ending = GeomBridge._split_line_ending(lines[wspro_idx])
+                lines[wspro_idx] = GeomBridge._format_comma_line(
+                    "WSPro=", wspro_fields, wspro_line_ending or '\n'
+                )
+            if wspro_idx is not None:
+                wspro_after = lines[wspro_idx].rstrip('\r\n')
 
             flag_fields = {
                 'energy': 0,
@@ -2258,6 +2554,7 @@ class GeomBridge:
                 backup_path = GeomParser.create_backup(geom_file)
                 logger.debug(f"Created backup: {backup_path}")
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             after = GeomBridge.get_hydraulic_methods(
@@ -2274,6 +2571,8 @@ class GeomBridge:
                 'inserted_br_coef': inserted_br_coef,
                 'br_coef_before': before_line,
                 'br_coef_after': after_line,
+                'wspro_before': wspro_before,
+                'wspro_after': wspro_after,
                 'deck_line_before': deck_line_before,
                 'deck_line_after': deck_line_after,
                 'backup_path': str(backup_path) if backup_path else None,
@@ -2917,6 +3216,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_deck_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3028,6 +3328,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3141,6 +3442,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3254,6 +3556,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3354,6 +3657,7 @@ class GeomBridge:
                 )
                 lines[insert_idx:insert_idx] = new_lines
 
+            GeomParser._stamp_structure_node(lines, bridge_idx)
             return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
@@ -3546,7 +3850,7 @@ class GeomBridge:
                 f"{summary['removed']} legacy removed"
             )
 
-            # Write modified file
+            GeomParser._stamp_structure_node(lines, struct_idx)
             _write_ras_text(geom_file, "".join(lines), encoding="utf-8")
 
             logger.debug(f"Successfully wrote HTAB parameters for {river}/{reach}/RS {rs}")
@@ -3889,6 +4193,7 @@ class GeomBridge:
                 detail['action'] = 'replaced' if had_htab else 'inserted'
                 detail['migrated_legacy_records'] = summary['migrated_legacy']
 
+                GeomParser._stamp_structure_node(lines, marker_idx)
                 structures_detail.append(detail)
 
                 if struct_type == 'bridge':
