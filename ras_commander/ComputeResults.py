@@ -910,6 +910,10 @@ class GeometryPreprocessResult:
     # it rejects the model data, each prefixed with its location header.
     data_errors: list[str] = field(default_factory=list)
     data_errors_path: Optional[Path] = None
+    # Engine selection record (``GeomPreprocessor.run_geometry_preprocessor(engine=...)``):
+    # requested and used engine, fallback reason, refused components and the
+    # Rust engine provenance. Empty for results not produced by that method.
+    preprocess_engine: dict = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return self.success

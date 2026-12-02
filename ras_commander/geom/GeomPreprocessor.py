@@ -126,6 +126,8 @@ class GeomPreprocessor:
         dialog_watchdog: bool = True,
         native_worker_threads: int | None = 1,
         require_complete_products: bool = False,
+        engine: str = "native",
+        rust_engine_path: Optional[Union[str, Path]] = None,
     ) -> GeometryPreprocessResult:
         """
         Run HEC-RAS geometry preprocessing and review detailed compute messages.
@@ -188,13 +190,119 @@ class GeomPreprocessor:
                 compatibility: structures run with the normal lifecycle checks,
                 but report completion contract not qualified for structures.
                 Structure-free geometry always receives the complete product checks.
+            engine: Geometry-preprocessing engine. ``"native"`` (default):
+                HEC-RAS preprocesses the geometry, as before. ``"rust"``
+                (EXPERIMENTAL, not for regulatory use): the ``ras-preprocess``
+                engine writes the tables into the existing HEC-RAS 7.0.2
+                geometry HDF in place; a refused component, a geometry or
+                runtime other than HEC-RAS 7.0.2, a missing, incomplete or
+                stale geometry HDF, or a missing engine raises (see Raises).
+                ``"auto"``: try the Rust engine and fall back to native
+                preprocessing when it refuses, is unavailable or fails without
+                changing the geometry HDF. Outputs of the two engines are
+                never mixed in one geometry. The choice, any fallback reason
+                and the refused components are in ``result.preprocess_engine``
+                and logged at INFO.
+            rust_engine_path: ``ras-preprocess`` executable for ``"rust"`` and
+                ``"auto"``. Default: ``RAS_COMMANDER_PREPROCESS_ENGINE``, then
+                ``ras-preprocess`` on ``PATH``. Ignored for ``"native"``.
 
         Returns:
             GeometryPreprocessResult: Bool-compatible validation result. When
             the run writes ``<project>.p##.data_errors.txt`` (HEC-RAS rejected
             the model data), its entries lead ``error`` as
             ``HEC_RAS_DATA_ERRORS: ...`` and are kept in ``data_errors``.
+            ``preprocess_engine`` records the requested and used engine.
+
+        Raises:
+            ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``.
+            RustPreprocessRefusedError: ``engine="rust"`` and the geometry is
+                outside the engine's qualified scope; ``exc.components`` lists
+                the refused components and ``exc.reason`` the reason id.
+            RustPreprocessNotFoundError: ``engine="rust"`` and no engine was found.
+            RustPreprocessError: ``engine="rust"`` and the engine failed, or
+                (``"rust"`` or ``"auto"``) the geometry HDF changed although the
+                Rust write did not complete.
         """
+        from ._preprocess_engine import _sha256, normalize_engine, select_and_run_rust
+
+        engine = normalize_engine(engine)
+        native_kwargs = dict(
+            ras_object=ras_object, max_wait=max_wait, force=force,
+            clear_messages=clear_messages, clear_geompre=clear_geompre,
+            geometry_only=geometry_only, restore_plan_settings=restore_plan_settings,
+            flow_start_signals=flow_start_signals, dialog_watchdog=dialog_watchdog,
+            native_worker_threads=native_worker_threads,
+            require_complete_products=require_complete_products,
+        )
+        if engine == "native":
+            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            result.preprocess_engine = {"requested": "native", "engine_used": "native"}
+            return result
+
+        start_time = time.time()
+        ras_obj = ras_object or ras
+        try:
+            ras_obj.check_initialized()
+            plan_path = GeomPreprocessor._resolve_plan_path(plan_number, ras_obj)
+            plan_num = GeomPreprocessor._extract_plan_number(plan_path)
+            geometry_number = GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj)
+            flow_type = GeomPreprocessor._resolve_flow_type(plan_num, ras_obj)
+        except Exception as exc:
+            return GeometryPreprocessResult(
+                success=False, error=f"Cannot resolve plan {plan_number}: {exc}",
+                elapsed_seconds=time.time() - start_time,
+                preprocess_engine={"requested": engine, "engine_used": None},
+            )
+        geometry_hdf_path = Path(ras_obj.project_folder) / f"{ras_obj.project_name}.g{geometry_number}.hdf"
+        selection = select_and_run_rust(
+            plan_num, geometry_number, geometry_hdf_path, ras_obj,
+            engine=engine, rust_engine_path=rust_engine_path, timeout=float(max_wait),
+        )
+        if selection.engine_used == "native":
+            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            selection.elapsed_seconds = result.elapsed_seconds
+            result.preprocess_engine = selection.to_dict()
+            return result
+
+        rust = selection.rust_result
+        after = _sha256(geometry_hdf_path)
+        return GeometryPreprocessResult(
+            success=True,
+            plan_number=plan_num,
+            geometry_number=geometry_number,
+            flow_type=flow_type,
+            elapsed_seconds=time.time() - start_time,
+            command=subprocess.list2cmdline([str(c) for c in rust.command]),
+            return_code=0,
+            executable_path=Path(rust.engine.path),
+            executable_sha256=rust.engine.sha256,
+            input_hdf_path=geometry_hdf_path,
+            input_hdf_sha256_before=rust.source_sha256,
+            input_hdf_sha256_after=after,
+            output_changed=after != rust.source_sha256,
+            hdf_readable=True,
+            geometry_group_present=True,
+            artifact_paths=[geometry_hdf_path],
+            preprocess_engine=selection.to_dict(),
+        )
+
+    @staticmethod
+    def _run_native_geometry_preprocessor(
+        plan_number: Union[str, int, float, Path],
+        ras_object=None,
+        max_wait: int = 600,
+        force: bool = True,
+        clear_messages: bool = True,
+        clear_geompre: bool = False,
+        geometry_only: bool = True,
+        restore_plan_settings: bool = True,
+        flow_start_signals: Optional[List[str]] = None,
+        dialog_watchdog: bool = True,
+        native_worker_threads: int | None = 1,
+        require_complete_products: bool = False,
+    ) -> GeometryPreprocessResult:
+        """Native HEC-RAS implementation of :meth:`run_geometry_preprocessor`."""
         start_time = time.time()
         ras_obj = ras_object or ras
         stdio = None
@@ -2212,7 +2320,8 @@ class GeomPreprocessor:
                 written by HEC-RAS 7.0.1 or 7.0.2 (see
                 ``require_supported_version``).
             engine_exe: ``ras-preprocess`` executable. Default: the
-                ``RAS_COMMANDER_PREPROCESS_EXE`` environment variable, then
+                ``RAS_COMMANDER_PREPROCESS_ENGINE`` environment variable (legacy
+                ``RAS_COMMANDER_PREPROCESS_EXE``), then
                 ``PATH``. The engine is not distributed with RAS Commander.
             out_path: New geometry HDF to write. Required unless ``in_place``.
             in_place: Write the products into ``geom`` itself (a backup is
@@ -2467,7 +2576,7 @@ class GeomPreprocessor:
             work_dir: New or empty folder for the copies and reports, outside
                 the project folder.
             engine_exe: ``ras-preprocess`` executable (else
-                ``RAS_COMMANDER_PREPROCESS_EXE``, then ``PATH``).
+                ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``PATH``).
             hecras_version: Native HEC-RAS version. ``None`` (default) uses
                 the newest checked version installed: ``"7.0.2"`` when
                 present, otherwise ``"7.0.1"``. Other versions are allowed and

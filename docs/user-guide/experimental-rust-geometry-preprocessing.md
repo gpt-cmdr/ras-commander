@@ -11,7 +11,8 @@ description: Run the experimental Rust geometry preprocessor and prove its equiv
     keep its report. That comparison is the preferred way to qualify the
     experimental workflow. A result on one model, engine build or HEC-RAS
     version does not qualify another. Equivalent property tables are not a
-    hydraulic review.
+    hydraulic review. The engine and every workflow on this page are
+    **not for regulatory use**.
 
 RAS Commander can run an external Rust engine, `ras-preprocess`, that
 computes the 2D flow-area property tables native HEC-RAS 7.0.1 and 7.0.2
@@ -24,6 +25,8 @@ Both entry points are static methods of `GeomPreprocessor`. Every call emits
 |---|---|
 | `GeomPreprocessor.validate_rust_equivalence(project, geom, work_dir=...)` | Qualification: native and Rust preprocessing on separate copies, compared dataset by dataset, with a JSON and markdown evidence report |
 | `GeomPreprocessor.compute_rust_experimental(geom_hdf, out_path=...)` | Write the engine's products into a copy of a geometry HDF, with provenance |
+| `GeomPreprocessor.run_geometry_preprocessor(plan, engine="rust" \| "auto")` | Preprocess a plan's geometry with the engine in place, or fall back to native (see [Select the engine](#select-the-engine-for-preprocessing-and-plan-runs)) |
+| `RasCmdr.compute_plan(plan, preprocess_engine="rust" \| "auto")` | Preprocess with the engine, then run the plan with HEC-RAS on those tables |
 
 ## What the engine computes
 
@@ -164,9 +167,14 @@ The engine is not distributed with RAS Commander and is not installed by
 `pip`. It is built from the `ras-commander-fast-preprocess` repository, which
 is not public. RAS Commander locates the executable in this order:
 
-1. the `engine_exe` argument;
-2. the `RAS_COMMANDER_PREPROCESS_EXE` environment variable;
-3. `ras-preprocess` on `PATH`.
+1. the `engine_exe` argument (`rust_engine_path` in `run_geometry_preprocessor()`
+   and `compute_plan()`);
+2. the `RAS_COMMANDER_PREPROCESS_ENGINE` environment variable
+   (`RAS_COMMANDER_PREPROCESS_EXE`, the earlier name, is still read after it);
+3. `ras-preprocess` on `PATH`;
+4. an engine registered by an installed package under the
+   `ras_commander.engines` entry-point group. This is reserved for a future
+   optional `ras-commander[engines]` extra; no such package exists yet.
 
 If none resolves, the call raises `RustPreprocessNotFoundError`. Nothing is
 downloaded. The harness records the executable path, its
@@ -423,6 +431,114 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
 - The result records the engine path, version and SHA-256, the options, the
   exact command, the engine's report and notices, the write-back receipt and
   the source SHA-256.
+
+## Select the engine for preprocessing and plan runs
+
+`GeomPreprocessor.run_geometry_preprocessor()` takes `engine=` and
+`RasCmdr.compute_plan()` takes `preprocess_engine=`, each with
+`rust_engine_path=` for the executable:
+
+| Value | Behaviour |
+|---|---|
+| `"native"` (default) | HEC-RAS preprocesses the geometry. Nothing changes from earlier releases. |
+| `"rust"` | The engine writes the tables into the project's geometry HDF in place. Anything outside its qualified scope stops the call with the reason and the refused components. |
+| `"auto"` | Try the engine; when it refuses the geometry, is not installed or fails without changing the geometry HDF, use native HEC-RAS preprocessing instead. |
+
+```python
+from ras_commander import RasCmdr, init_ras_project
+
+ras = init_ras_project(r"D:\Work\Model", "7.0.2")
+result = RasCmdr.compute_plan(
+    "01", ras_object=ras, dest_folder="rust_run",
+    preprocess_engine="rust",                      # or "auto"
+    rust_engine_path=r"D:\Tools\ras-preprocess.exe",
+)
+record = result.execution_details["preprocess_engine"]
+record["engine_used"], record["fallback_reason"], record["refused_components"]
+```
+
+The hook is qualified for **HEC-RAS 7.0.2 only**. Before the engine runs, the
+`"rust"` and `"auto"` modes check that:
+
+- the project runs HEC-RAS 7.0.2 (`unsupported-hecras-version`);
+- the geometry HDF exists (`geometry-hdf-missing`). The engine writes tables
+  into an existing geometry HDF; it does not import the geometry text, so
+  run native preprocessing once on a new or converted model;
+- the geometry HDF is newer than the `.g##` text (`geometry-hdf-stale`), so a
+  text edit is imported natively first;
+- its `File Version` is `HEC-RAS 7.0.2 October 2026`
+  (`unsupported-file-version`) and it is a complete geometry
+  (`incomplete-geometry`).
+
+Then the engine's own scope check applies: 2D flow areas and 2D/2D
+connections; 1D cross sections, reaches and junctions; storage areas, lateral
+structures and SA/SA connections without rating families; pipe networks and
+their pump stations. Bridges, culverts, inline structures, SA/2D connections
+and the other components in [Supported and refused inputs](#supported-and-refused-inputs)
+are refused before anything is written.
+
+With `"rust"`, `run_geometry_preprocessor()` raises
+`RustPreprocessRefusedError` (`exc.reason`, `exc.components`),
+`RustPreprocessNotFoundError` or `RustPreprocessError`. `compute_plan()`
+returns `success=False` before launching HEC-RAS, with
+`failure_stage="rust_preprocess"` and the refused components in
+`failure_detail` and `execution_details["preprocess_engine"]`.
+
+The two engines' outputs are never mixed in one geometry. The engine refuses
+before writing, and its writer restores the geometry HDF from a backup on any
+failure. `"auto"` falls back only when the geometry HDF is byte-identical to
+its state before the attempt; otherwise the call fails.
+
+### What `compute_plan()` does with the Rust tables
+
+1. The smart skip and `skip_existing` are evaluated first; a skipped run does
+   not preprocess. `force_geompre=True` requests native processing and cannot
+   be combined with `"rust"` or `"auto"` (`ValueError`).
+2. The engine writes the tables into the geometry HDF of the project that
+   runs (the `dest_folder` copy when one is given). The file's modification
+   time is kept, so it stays current with its geometry text.
+3. For the launch, the plan gets `Run HTab= 0` and
+   `UNET Use Existing IB Tables=-1`, so HEC-RAS runs on the stored tables
+   instead of running its geometry preprocessor. The original plan bytes and
+   modification time are restored after the run.
+4. After the run, every dataset the engine wrote, and the attributes of the
+   groups that hold them, are hashed again, and the run's compute messages are
+   read. If HEC-RAS changed any of them, or its messages show the geometric
+   preprocessor (`Geometric Preprocessor` / `Finished Processing Geometry`),
+   the run fails with `failure_stage="rust_preprocess_tables_recomputed"`.
+   Tables equal to native would hide a native recompute from the hashes
+   alone; the compute messages are the direct evidence
+   (`hecras_geometry_preprocessor_ran`). HEC-RAS may still change the bytes of
+   the geometry HDF file without changing any dataset or attribute.
+
+`execution_details["preprocess_engine"]` (and
+`GeometryPreprocessResult.preprocess_engine`) holds `requested`,
+`engine_used`, `fallback_reason`, `refusal_reason`, `refusal_message`,
+`refused_components`, `components`, the engine path, version and SHA-256
+(`rust_engine`), the command, notices, the written datasets,
+`tables_unchanged_by_run`, `changed_by_run` and
+`hecras_geometry_preprocessor_ran`. The engine choice and any fallback are logged
+at INFO; a refusal under `"rust"` is logged at ERROR.
+
+### Plan run on the Rust tables, HEC-RAS 7.0.2 (2026-12-02)
+
+`tests/test_preprocess_engine_hook_integration.py` (opt-in with
+`RAS_COMMANDER_RUN_HECRAS_INTEGRATION=1`) ran on `RasExamples` Lateral
+Structure Overflow Weir (LatMultXS g01: 57 cross sections, a storage area and
+a lateral weir), with the project pruned to plan 01. The engine was built from
+`feat/integration-1d-pipes` (`5cb04d5`).
+
+| Step | Result |
+|---|---|
+| Native conversion of g01 to HEC-RAS 7.0.2 (`run_geometry_preprocessor`) | succeeded |
+| Native control run (`compute_plan`, plan flag `Run HTab= 1`) | compute messages include "Geometric Preprocessor" and "Finished Processing Geometry" |
+| `compute_plan(preprocess_engine="rust")` on a copy of the same staged project | 66 datasets written; all 66 unchanged after the run; no geometric preprocessor in the compute messages; "Finished Unsteady Flow Simulation" |
+| Plan flags after the Rust run | `Run HTab= 1` and `UNET Use Existing IB Tables=-1` restored; the rest of the plan unchanged apart from `Write Detailed= 1`, which `compute_plan()` always sets |
+| Cross-section water surface, native run vs Rust run | bitwise equal |
+
+The geometry HDF file's bytes changed during the Rust run even though no
+dataset or attribute did, so a file hash is not evidence that HEC-RAS
+recomputed anything. The compute messages are.
 
 ## Currency attributes
 

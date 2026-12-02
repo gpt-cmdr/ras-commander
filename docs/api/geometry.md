@@ -1136,8 +1136,17 @@ constitute hydraulic acceptance.
     for the qualification workflow, the supported and refused inputs and the
     native defect register.
 
-The engine path comes from `engine_exe`, then `RAS_COMMANDER_PREPROCESS_EXE`,
-then `ras-preprocess` on `PATH`. Both methods emit `ExperimentalWarning`.
+The engine path comes from `engine_exe`, then `RAS_COMMANDER_PREPROCESS_ENGINE`
+(the earlier `RAS_COMMANDER_PREPROCESS_EXE` is still read after it), then
+`ras-preprocess` on `PATH`. Both methods emit `ExperimentalWarning`. The engine
+is experimental and not for regulatory use.
+
+`run_geometry_preprocessor(engine="native" | "rust" | "auto")` and
+`RasCmdr.compute_plan(preprocess_engine=...)` select the engine for a plan's
+geometry (default `"native"`). The selection record is
+`GeometryPreprocessResult.preprocess_engine` and
+`ComputeResult.execution_details["preprocess_engine"]`; see
+[Select the engine](../user-guide/experimental-rust-geometry-preprocessing.md#select-the-engine-for-preprocessing-and-plan-runs).
 `RustEquivalenceReport.to_dataframe()` follows the
 `rust_preprocess_equivalence` schema in `ras_commander/schemas.py`.
 

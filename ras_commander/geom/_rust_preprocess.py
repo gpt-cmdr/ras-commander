@@ -26,8 +26,9 @@ Public entry points are the ``GeomPreprocessor.compute_rust_experimental`` and
 holds their implementation.
 
 The engine binary is not bundled. It is located from an explicit path, the
-``RAS_COMMANDER_PREPROCESS_EXE`` environment variable, or ``PATH``
-(``ras-preprocess``), in that order.
+``RAS_COMMANDER_PREPROCESS_ENGINE`` environment variable (legacy alias
+``RAS_COMMANDER_PREPROCESS_EXE``), or ``PATH`` (``ras-preprocess``), in that
+order.
 """
 
 from __future__ import annotations
@@ -56,6 +57,8 @@ logger = get_logger(__name__)
 
 __all__ = [
     "ENGINE_ENV_VAR",
+    "LEGACY_ENGINE_ENV_VAR",
+    "ENGINE_ENTRY_POINT_GROUP",
     "SUPPORTED_FILE_VERSIONS",
     "CHECKED_HECRAS_VERSIONS",
     "V1_NOTICE_ID",
@@ -74,7 +77,11 @@ __all__ = [
     "RustEquivalenceReport",
 ]
 
-ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_EXE"
+ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_ENGINE"
+# Earlier spelling, still honoured after ENGINE_ENV_VAR.
+LEGACY_ENGINE_ENV_VAR = "RAS_COMMANDER_PREPROCESS_EXE"
+# Entry-point group a future ``ras-commander[engines]`` package can register.
+ENGINE_ENTRY_POINT_GROUP = "ras_commander.engines"
 ENGINE_SCRIPTS_ENV_VAR = "RAS_COMMANDER_PREPROCESS_SCRIPTS"
 ENGINE_NAMES = ("ras-preprocess",)
 # The engine reproduces HEC-RAS 7.0.1 and 7.0.2 preprocessing (engine commit
@@ -417,7 +424,8 @@ class RustEngineInfo:
         path: Resolved executable path.
         version: ``ras-preprocess --version`` output.
         sha256: SHA-256 of the executable.
-        source: How it was found: ``engine_exe``, ``RAS_COMMANDER_PREPROCESS_EXE`` or ``PATH``.
+        source: How it was found: ``engine_exe``, ``RAS_COMMANDER_PREPROCESS_ENGINE``,
+            ``RAS_COMMANDER_PREPROCESS_EXE`` (legacy), ``PATH`` or ``ras_commander.engines``.
     """
 
     path: Path
@@ -437,21 +445,61 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _packaged_engine() -> Optional[Path]:
+    """An engine shipped by an installed package, or ``None``.
+
+    Hook for a future optional extra (``ras-commander[engines]``): a package
+    that ships ``ras-preprocess`` registers an entry point in the
+    ``ras_commander.engines`` group named ``ras-preprocess`` whose object is a
+    callable returning the executable path. No such package exists yet, so
+    this normally returns ``None``. A broken entry point is logged and skipped.
+    """
+    try:
+        from importlib.metadata import entry_points
+
+        candidates = entry_points(group=ENGINE_ENTRY_POINT_GROUP)
+    except Exception:  # pragma: no cover - metadata backends vary
+        return None
+    for ep in candidates:
+        if ep.name not in ENGINE_NAMES:
+            continue
+        try:
+            found = ep.load()()
+        except Exception as exc:
+            logger.warning("Ignoring engine entry point %s: %s", ep.name, exc)
+            continue
+        if found:
+            return Path(os.fspath(found))
+    return None
+
+
 def resolve_engine(engine_exe: Union[str, Path, None] = None) -> RustEngineInfo:
-    """Locate the engine: ``engine_exe``, then ``RAS_COMMANDER_PREPROCESS_EXE``, then ``PATH``."""
+    """Locate the engine.
+
+    Order: ``engine_exe``; the ``RAS_COMMANDER_PREPROCESS_ENGINE`` environment
+    variable (``RAS_COMMANDER_PREPROCESS_EXE`` is still read as a legacy
+    alias); ``ras-preprocess`` on ``PATH``; then an engine registered by an
+    installed package (see :func:`_packaged_engine`).
+    """
     if engine_exe is not None:
         path, source = Path(os.fspath(engine_exe)).expanduser(), "engine_exe"
     elif os.environ.get(ENGINE_ENV_VAR):
         path, source = Path(os.environ[ENGINE_ENV_VAR]).expanduser(), ENGINE_ENV_VAR
+    elif os.environ.get(LEGACY_ENGINE_ENV_VAR):
+        path, source = Path(os.environ[LEGACY_ENGINE_ENV_VAR]).expanduser(), LEGACY_ENGINE_ENV_VAR
     else:
         found = next((shutil.which(n) for n in ENGINE_NAMES if shutil.which(n)), None)
-        if not found:
-            raise RustPreprocessNotFoundError(
-                "The experimental Rust preprocessor (ras-preprocess) was not found. Pass "
-                f"engine_exe=..., or set {ENGINE_ENV_VAR} to the executable path. The engine "
-                "is not distributed with RAS Commander."
-            )
-        path, source = Path(found), "PATH"
+        if found:
+            path, source = Path(found), "PATH"
+        else:
+            packaged = _packaged_engine()
+            if packaged is None:
+                raise RustPreprocessNotFoundError(
+                    "The experimental Rust preprocessor (ras-preprocess) was not found. Pass "
+                    f"the executable path explicitly, set {ENGINE_ENV_VAR} to it, or put "
+                    "ras-preprocess on PATH. The engine is not distributed with RAS Commander."
+                )
+            path, source = packaged, ENGINE_ENTRY_POINT_GROUP
     if not path.is_file():
         raise RustPreprocessNotFoundError(f"{source}: ras-preprocess executable not found: {path}")
     path = path.resolve()

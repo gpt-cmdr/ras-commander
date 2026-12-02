@@ -3,7 +3,8 @@
 They run the real ``ras-preprocess`` engine and native HEC-RAS 7.0.1 (through
 RAS Commander only) on ``RasExamples`` projects, and skip cleanly when either
 is absent. The engine is not distributed with RAS Commander: point
-``RAS_COMMANDER_PREPROCESS_EXE`` at a build of it.
+``RAS_COMMANDER_PREPROCESS_ENGINE`` (or the legacy ``RAS_COMMANDER_PREPROCESS_EXE``)
+at a build of it.
 
 Cases:
 - Bald Eagle g09 (19,597 cells, SCS infiltration and impervious): equivalent.
@@ -50,7 +51,7 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def engine() -> Path:
-    exe = os.environ.get(rp.ENGINE_ENV_VAR)
+    exe = os.environ.get(rp.ENGINE_ENV_VAR) or os.environ.get(rp.LEGACY_ENGINE_ENV_VAR)
     if not exe or not Path(exe).is_file():
         pytest.skip(f"{rp.ENGINE_ENV_VAR} does not point at a ras-preprocess executable")
     return Path(exe)

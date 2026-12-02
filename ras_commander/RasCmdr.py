@@ -3693,6 +3693,8 @@ class RasCmdr:
         dialog_watchdog: bool = True,
         max_runtime: Optional[float] = None,
         disable_omp_affinity: bool = False,
+        preprocess_engine: str = "native",
+        rust_engine_path: Optional[Union[str, Path]] = None,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3795,6 +3797,34 @@ class RasCmdr:
                 only in the launched engine environment. Defaults to False.
                 Useful when Wine lacks NUMA/affinity APIs used by Intel OpenMP.
                 This preserves the scheduler CPU allocation and plan core count.
+            preprocess_engine (str, optional): Geometry-preprocessing engine.
+                ``"native"`` (default) leaves preprocessing to HEC-RAS, as before.
+                ``"rust"`` (EXPERIMENTAL, not for regulatory use) has the
+                ``ras-preprocess`` engine write the geometry tables into the
+                (destination) project's HEC-RAS 7.0.2 geometry HDF before the
+                launch, then runs the plan with ``Run HTab=0`` and
+                ``UNET Use Existing IB Tables=-1`` so HEC-RAS uses those tables
+                (the original plan flags are restored afterwards). After the
+                run the Rust-written datasets are hashed again; a run in which
+                HEC-RAS changed any of them fails with ``failure_stage``
+                ``"rust_preprocess_tables_recomputed"``. A refused component, a
+                geometry or runtime other than HEC-RAS 7.0.2, a missing,
+                incomplete or stale geometry HDF, or a missing engine fails the
+                run before launch (``failure_stage`` ``"rust_preprocess"``) with
+                the refused components in ``failure_detail``. ``"auto"`` tries
+                the Rust engine and falls back to the normal native run when
+                it refuses, is unavailable or fails without changing the
+                geometry HDF. Engine outputs are never mixed in one geometry.
+                For ``"rust"`` and ``"auto"``,
+                ``execution_details["preprocess_engine"]`` records the
+                requested and used engine, the fallback reason, the refused
+                components and the engine provenance; the choice is logged at
+                INFO. The smart skip and ``skip_existing`` are evaluated first,
+                so a skipped run does not preprocess.
+            rust_engine_path (str or Path, optional): ``ras-preprocess``
+                executable for ``"rust"`` and ``"auto"``. Default:
+                ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
+                ``PATH``.
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
                 Backward compatible with bool: ``if RasCmdr.compute_plan("01"):`` still works.
@@ -3816,7 +3846,10 @@ class RasCmdr:
         Raises:
             TypeError: If ``disable_omp_affinity`` is not a bool.
             ValueError: If ``max_runtime`` is not a positive finite number
-                within the Windows subprocess-wait range, or ``None``.
+                within the Windows subprocess-wait range, or ``None``; if
+                ``preprocess_engine`` is not ``"native"``, ``"rust"`` or
+                ``"auto"``; or if ``force_geompre=True`` is combined with a
+                non-native ``preprocess_engine``.
 
         Setup, launch, verification, and filesystem failures that occur after
         runtime validation are represented by ``ComputeResult(success=False)``
@@ -3899,6 +3932,13 @@ class RasCmdr:
         """
         if type(disable_omp_affinity) is not bool:
             raise TypeError("disable_omp_affinity must be a bool")
+        from .geom._preprocess_engine import normalize_engine as _normalize_preprocess_engine
+        preprocess_engine = _normalize_preprocess_engine(preprocess_engine, "preprocess_engine")
+        if force_geompre and preprocess_engine != "native":
+            raise ValueError(
+                "force_geompre=True requests native geometry processing; it cannot be "
+                f"combined with preprocess_engine={preprocess_engine!r}"
+            )
         from .fast_hdf import close_sessions
         close_sessions()
         _require_process_supervision("RasCmdr.compute_plan()")
@@ -3921,6 +3961,7 @@ class RasCmdr:
         _single_plan_guard = None
         _original_preprocessor_plan = None
         _original_preprocessor_plan_stat = None
+        _preprocess_selection = None
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -4264,6 +4305,58 @@ class RasCmdr:
                 except Exception as e:
                     logger.error(f"Error clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
 
+            # Experimental Rust geometry preprocessing (opt-in). It runs only
+            # after every skip path has committed to an actual run, on the
+            # (destination) project, and before the launch. A refusal or
+            # failure in "rust" mode stops here; "auto" falls back to the
+            # normal native run with the geometry untouched.
+            if preprocess_engine != "native":
+                from .geom import GeomPreprocessor
+                from .geom._preprocess_engine import select_and_run_rust
+
+                _active_failure_stage = "rust_preprocess"
+                _rust_geom_number = GeomPreprocessor._resolve_geometry_number(
+                    Path(compute_plan_path), str(plan_number), compute_ras,
+                )
+                _rust_geom_hdf = (
+                    Path(compute_ras.project_folder)
+                    / f"{compute_ras.project_name}.g{_rust_geom_number}.hdf"
+                )
+                try:
+                    _preprocess_selection = select_and_run_rust(
+                        RasUtils.normalize_ras_number(plan_number),
+                        _rust_geom_number,
+                        _rust_geom_hdf,
+                        compute_ras,
+                        engine=preprocess_engine,
+                        rust_engine_path=rust_engine_path,
+                    )
+                except Exception as rust_error:
+                    detail = str(rust_error)
+                    _execution_details["preprocess_engine"] = {
+                        "requested": preprocess_engine,
+                        "engine_used": None,
+                        "geometry_number": _rust_geom_number,
+                        "geometry_hdf": str(_rust_geom_hdf),
+                        "refusal_reason": getattr(rust_error, "reason", None),
+                        "refused_components": [
+                            dict(c) for c in getattr(rust_error, "components", None) or ()
+                        ],
+                        "error_type": type(rust_error).__name__,
+                    }
+                    _execution_details.update(
+                        failure_stage="rust_preprocess",
+                        failure_type=type(rust_error).__name__,
+                        failure_detail=detail,
+                    )
+                    logger.error(
+                        "Plan %s not run: Rust geometry preprocessing (%s) failed: %s",
+                        plan_number, preprocess_engine, detail,
+                    )
+                    raise
+                _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
+                _active_failure_stage = None
+
             # Set the number of cores if specified
             if num_cores is not None:
                 try:
@@ -4413,6 +4506,19 @@ class RasCmdr:
                         _original_preprocessor_plan = Path(compute_plan_path).read_bytes()
                         RasPlan._update_geom_preprocessor_file(
                             compute_plan_path, run_htab=-1, use_ib_tables=0,
+                        )
+                    elif (
+                        _preprocess_selection is not None
+                        and _preprocess_selection.engine_used == "rust"
+                    ):
+                        # Run on the Rust tables: no geometry preprocessor and
+                        # reuse of the existing internal-boundary tables. The
+                        # original plan bytes are restored after the run.
+                        _active_failure_stage = "rust_preprocess_plan_flags"
+                        _original_preprocessor_plan_stat = Path(compute_plan_path).stat()
+                        _original_preprocessor_plan = Path(compute_plan_path).read_bytes()
+                        RasPlan._update_geom_preprocessor_file(
+                            compute_plan_path, run_htab=0, use_ib_tables=-1,
                         )
 
                     # Re-prove the selected executable after process preflight
@@ -5203,6 +5309,50 @@ class RasCmdr:
                             failure_detail=str(restore_error),
                         )
                     logger.error("Could not restore forced geometry plan flags: %s", restore_error)
+
+            if (
+                _preprocess_selection is not None
+                and _preprocess_selection.engine_used == "rust"
+                and _did_execute
+                and _execution_quiesced
+            ):
+                from .geom._preprocess_engine import verify_rust_tables_unchanged
+                _rust_messages = None
+                try:
+                    from .hdf import HdfResultsPlan
+                    _rust_messages = HdfResultsPlan.get_compute_messages(
+                        Path(RasCmdr._get_hdf_path(plan_number, compute_ras))
+                    ) or None
+                except Exception as messages_error:
+                    logger.warning(
+                        "Could not read compute messages to confirm the Rust tables were used: %s",
+                        messages_error,
+                    )
+                try:
+                    _rust_tables_kept = verify_rust_tables_unchanged(
+                        _preprocess_selection, _rust_messages
+                    )
+                except Exception as check_error:
+                    _rust_tables_kept = False
+                    _preprocess_selection.tables_unchanged_by_run = None
+                    logger.error("Could not check the Rust-written geometry tables: %s", check_error)
+                _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
+                if not _rust_tables_kept:
+                    _success = False
+                    if _execution_details["failure_stage"] is None:
+                        changed = _preprocess_selection.changed_by_run
+                        _execution_details.update(
+                            failure_stage="rust_preprocess_tables_recomputed",
+                            failure_type="RustTablesNotUsed",
+                            failure_detail=(
+                                f"HEC-RAS changed {len(changed)} Rust-written geometry "
+                                f"dataset(s) during the run (first: {changed[0]})"
+                                if changed else
+                                "HEC-RAS ran its geometric preprocessor during the run"
+                                if _preprocess_selection.hecras_geometry_preprocessor_ran else
+                                "the Rust-written geometry tables could not be checked after the run"
+                            ),
+                        )
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False

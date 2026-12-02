@@ -225,6 +225,32 @@ alone does not identify a development checkout.
   `failure_stage="result_missing"`. Both failures call
   `on_exec_complete(..., False, ...)`, and a data-errors failure with
   `verify=True` also calls `on_verify_result(..., False)`.
+- **Experimental: choose the geometry-preprocessing engine.**
+  `GeomPreprocessor.run_geometry_preprocessor(engine=...)` and
+  `RasCmdr.compute_plan(preprocess_engine=...)` take `"native"` (the default;
+  behaviour unchanged), `"rust"` or `"auto"`, with `rust_engine_path=` for the
+  `ras-preprocess` executable. `"rust"` writes the engine's tables into the
+  project's HEC-RAS 7.0.2 geometry HDF and, in `compute_plan()`, runs the plan
+  with `Run HTab= 0` and `UNET Use Existing IB Tables=-1` (restored afterwards)
+  so HEC-RAS uses those tables; a run in which HEC-RAS changed a Rust-written
+  dataset fails with `failure_stage="rust_preprocess_tables_recomputed"`. A
+  refused component (bridges, culverts, inline structures, SA/2D connections
+  and the rest of the engine's refusal list), a geometry or runtime other than
+  HEC-RAS 7.0.2, a missing, incomplete or stale geometry HDF, or a missing
+  engine stops `"rust"` with the reason and the refused components
+  (`RustPreprocessRefusedError` from `run_geometry_preprocessor()`,
+  `failure_stage="rust_preprocess"` from `compute_plan()`). `"auto"` falls back
+  to native preprocessing in those cases, and only when the geometry HDF is
+  unchanged, so one geometry never mixes engine outputs. The engine used, the
+  fallback reason and the refused components are in
+  `GeometryPreprocessResult.preprocess_engine` and
+  `execution_details["preprocess_engine"]`, and are logged at INFO. The engine
+  is found from `rust_engine_path`, then the new
+  `RAS_COMMANDER_PREPROCESS_ENGINE` variable (the earlier
+  `RAS_COMMANDER_PREPROCESS_EXE` is still read after it), then `PATH`; an
+  entry-point group, `ras_commander.engines`, is reserved for a future
+  `ras-commander[engines]` extra. Experimental, not for regulatory use. See
+  [Select the engine](../user-guide/experimental-rust-geometry-preprocessing.md#select-the-engine-for-preprocessing-and-plan-runs).
 - **Experimental: Rust 2D geometry preprocessing and an equivalence harness.**
   `GeomPreprocessor.validate_rust_equivalence()` runs native HEC-RAS 7.0.1
   preprocessing (`RasMap.recompute_property_tables`) and the external
@@ -238,7 +264,7 @@ alone does not identify a development checkout.
   loudly. `GeomPreprocessor.compute_rust_experimental()` writes the engine's
   products into a copy of a 7.0.1 geometry HDF through a validated, backed-up
   write-back, with engine version, SHA-256 and options as provenance. The engine
-  is not distributed; pass `engine_exe` or set `RAS_COMMANDER_PREPROCESS_EXE`.
+  is not distributed; pass `engine_exe` or set `RAS_COMMANDER_PREPROCESS_ENGINE`.
   Both methods emit `ExperimentalWarning`, and neither replaces native
   preprocessing: qualify the engine on your own model first. On
   BaldEagleCrkMulti2D g09 and on Muncie g02 with a polygon terrain modification,
