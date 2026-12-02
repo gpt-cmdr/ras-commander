@@ -225,6 +225,16 @@ alone does not identify a development checkout.
   `failure_stage="result_missing"`. Both failures call
   `on_exec_complete(..., False, ...)`, and a data-errors failure with
   `verify=True` also calls `on_verify_result(..., False)`.
+- **`RasPreprocess.preprocess_plan()` now dismisses blocking HEC-RAS dialogs.**
+  It runs the same `DialogWatchdog` as `RasCmdr.compute_plan()`, from just
+  before the HEC-RAS launch until the method returns, and watches the launched
+  process tree and any `CompletePreProcess` repair. Before this change, HEC-RAS
+  7.0.2 could stop preprocessing at its modal notice that runtime conversion of
+  energy-method bridges to cross sections with lids has been discontinued, and
+  the call waited until `max_wait` expired. The new keyword-only
+  `dialog_watchdog` parameter defaults to `True`, as in `compute_plan()`; pass
+  `False` to disable it. The TCU wizard is still handled only through
+  `accept_tcu`. Existing calls are unchanged.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
