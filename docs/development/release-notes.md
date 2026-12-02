@@ -24,6 +24,30 @@ alone does not identify a development checkout.
   [Fast-Map changelog](https://github.com/gpt-cmdr/ras-commander-fast-map/blob/main/CHANGELOG.md).
   The mapping and terrain test suites pass against the published 0.23.0
   wheel.
+- **Experimental fast-mesh engine, opt-in per project after qualification.**
+  `GeomMeshEngine.build_mesh(engine=...)` writes a meshed project copy. It runs HEC-RAS
+  (`"native"`, the default), the experimental Rust engine `ras-commander-fast-mesh`
+  (`"fast-mesh"`, explicit opt-in, with `profile` and `repair`), or `"auto"`. `"auto"`
+  uses fast-mesh only when the project holds a valid approval. fast-mesh is
+  independent of HEC and is not official HEC software.
+  `RasEngineQualification.validate_mesh()` builds the HEC-RAS 7.0.1 mesh and the
+  fast-mesh mesh on staged copies and compares the 15 per-area mesh tables byte for
+  byte. It also checks the run manifest and confirms the source is unchanged.
+  `approve()` saves `<project>/.ras-commander/engine_approvals.json`, which is bound to
+  SHA-256 fingerprints of the geometry text, the geometry HDF and the `.prj`, and to
+  the engine version, commit and executable digest. Approvals belong to one `.prj`, and
+  `hec701-exact` qualifies only against a HEC-RAS 7.0.1 reference. `status()`, `list_approvals()` and `revoke()` manage approvals.
+  `write_gap_report()` writes an issue-ready markdown and JSON bundle with no project
+  data unless the user opts in. It never posts. Run the validation on your project
+  before relying on fast-mesh, and file an issue or PR for any gap. Muncie g02 and
+  BaldEagleCrkMulti2D g10 validate 15/15 against HEC-RAS 7.0.1 with fast-mesh
+  0.1.0-rc.1. An engine registry (`EngineSpec`, `register_engine`) generalizes
+  approvals to later engines. fast-hdf, fast-map and fast-dss keep their current
+  default behavior. The new `fast-mesh` extra (`ras-commander-fast-mesh>=0.1,<0.2`)
+  is pending PyPI publication and stays out of `full` and `all` until then.
+  `SCHEMA_VERSION` 1.37 adds the `engine_mesh_qualification`, `engine_approvals` and
+  `engine_registry` frames. See
+  [Experimental mesh engine](../native-engine.md#mesh-engine).
 - **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
   selector in `BR Coef=` field 11 is now 0 = `highest_energy`, 1 = `energy`,
   2 = `yarnell`, 3 = `wspro` and 6 = `momentum`. Before,
@@ -64,6 +88,10 @@ alone does not identify a development checkout.
   ERROR. A plan HDF that cannot be read no longer hides these records in the
   run's `.computeMsgs.txt` or `.comp_msgs.txt`. Verified with a native 7.0.2
   run of a Davis storm-system plan that went unstable at node N12-DMH010.
+  When the incomplete-plan-HDF check also fails such a run, HEC-RAS's own
+  diagnosis (`hec_ras_data_errors`, then `hec_ras_simulation_terminated`)
+  becomes `failure_stage`, and the generic stage is kept in
+  `execution_details["superseded_failure_stage"]`.
 - **Geometry preprocessing always restores the plan's run flags.** When
   restoring the HEC-RAS 7.0.2 project plan list failed,
   `run_geometry_preprocessor(geometry_only=True)` skipped the plan restore and
@@ -224,6 +252,28 @@ alone does not identify a development checkout.
   (hec-downloads release 1.0.48). That archive wraps its categories in a
   `7.0.2 Examples/` folder, which the index and `extract_project()` now skip.
   The default version stays 7.0.
+- **`RasCmdr.compute_plan()` reports data errors first and fails a run that
+  writes no result.** After a zero exit, a data-errors report the run wrote is
+  now checked before the plan HDF completion evidence, so a rejected run is
+  reported once, with `failure_stage="hec_ras_data_errors"`, instead of as an
+  unchanged or incomplete plan HDF. Example: a 1D plan switched to the finite
+  volume method whose upstream flow hydrograph has no energy slope (HEC-RAS
+  7.0.2). The data-errors parser now also reads that report's message, which
+  is indented under its location without a leading dash. With
+  `verify=False`, a zero exit that leaves no result file fails with
+  `failure_stage="result_missing"`. Both failures call
+  `on_exec_complete(..., False, ...)`, and a data-errors failure with
+  `verify=True` also calls `on_verify_result(..., False)`.
+- **`RasPreprocess.preprocess_plan()` now dismisses blocking HEC-RAS dialogs.**
+  It runs the same `DialogWatchdog` as `RasCmdr.compute_plan()`, from just
+  before the HEC-RAS launch until the method returns, and watches the launched
+  process tree and any `CompletePreProcess` repair. Before this change, HEC-RAS
+  7.0.2 could stop preprocessing at its modal notice that runtime conversion of
+  energy-method bridges to cross sections with lids has been discontinued, and
+  the call waited until `max_wait` expired. The new keyword-only
+  `dialog_watchdog` parameter defaults to `True`, as in `compute_plan()`; pass
+  `False` to disable it. The TCU wizard is still handled only through
+  `accept_tcu`. Existing calls are unchanged.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

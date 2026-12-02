@@ -218,6 +218,13 @@ _LAZY_EXPORTS = {
     },
     'RasProcess': ('.RasProcess', 'RasProcess'),
     'RasQualification': ('.RasQualification', 'RasQualification'),
+    **{
+        name: ('.RasEngineQualification', name)
+        for name in (
+            'RasEngineQualification', 'EngineSpec', 'EngineQualificationReport',
+            'MeshQualificationReport', 'EngineApprovalStatus',
+        )
+    },
     'ProjectionInfo': ('.RasProcess', 'ProjectionInfo'),
     'StoredMapProductsIncompleteError': (
         '.RasProcess', 'StoredMapProductsIncompleteError'
@@ -316,6 +323,8 @@ _LAZY_EXPORTS = {
             'GeomLateral', 'GeomInlineWeir', 'GeomBridge', 'GeomCulvert',
             'GeomCulvertGIS', 'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork',
             'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'MeshResult', 'BCConflict',
+            'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
+            'FastMeshEngineError', 'FastMeshNotFoundError',
             'BCFixResult', 'DomainContainmentResult',
             'DomainContainmentViolation', 'GridAnchor',
         )
@@ -463,6 +472,8 @@ __all__ = [
     'StageProjectResult', 'STAGE_PROJECT_TREE_FINGERPRINT_ALGORITHM',
     'inspect_project_assets', 'stage_project',
     'RasQualification',
+    'RasEngineQualification', 'EngineSpec', 'EngineQualificationReport',
+    'MeshQualificationReport', 'EngineApprovalStatus',
     'BoundaryMutationResult', 'BoundaryMutationError',
     'BoundaryStageOwnershipError', 'BoundarySelectorError',
     'BoundaryStaleEvidenceError', 'BoundaryFormatError',
@@ -520,6 +531,8 @@ __all__ = [
     'GeomStorage', 'GeomProjection', 'GeomLateral',
     'GeomInlineWeir', 'GeomBridge', 'GeomCulvert', 'GeomCulvertGIS',
     'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork', 'GeomMesh', 'GeomMeshRepair',
+    'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
+    'FastMeshEngineError', 'FastMeshNotFoundError',
     'GeomPipeNetwork',
     'MeshResult', 'BCConflict', 'BCFixResult', 'DomainContainmentResult',
     'DomainContainmentViolation', 'GridAnchor',

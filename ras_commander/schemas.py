@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.36"
+SCHEMA_VERSION = "1.37"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -2235,4 +2235,75 @@ DATAFRAME_SCHEMAS["dss_grid_zonal_statistics"] = {
         )
     ],
     "note": "The column set is fixed: zonal_statistics always returns all eight statistics, whatever grid_to_point's statistics argument would select. A statistic with no valid cell is NaN unless raw=True, which keeps the stored missing marker. The str columns are object dtype on pandas 2. The frame is the engine's result, returned unchanged; attrs are empty.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_mesh_qualification"] = {
+    "description": "One row per 2D area and mesh table: exact comparison of a candidate engine's mesh with the native HEC-RAS mesh.",
+    "accessor": "RasEngineQualification.validate_mesh(project, geometry).tables / RasEngineQualification.compare_mesh_tables(reference_hdf, candidate_hdf)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.compare_mesh_tables()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("area", "str", "2D flow area name from Geometry/2D Flow Areas/Attributes (reference areas first)."),
+            ("table", "str", "One of the 15 per-area mesh datasets (all HEC-RAS 7.0.1 mesh tables except Perimeter)."),
+            ("status", "str", "identical, value_mismatch, shape_mismatch, dtype_mismatch, missing_reference or missing_candidate."),
+            ("reference_shape", "str | None", "Reference dataset shape, as a tuple string."),
+            ("candidate_shape", "str | None", "Candidate dataset shape, as a tuple string."),
+            ("reference_dtype", "str | None", "Reference dataset dtype."),
+            ("candidate_dtype", "str | None", "Candidate dataset dtype."),
+            ("differing_elements", "int | None", "Elements whose bytes differ; None when shapes or dtypes differ."),
+            ("differing_rows", "int | None", "Rows with at least one differing element."),
+            ("first_differing_row", "int | None", "Zero-based index of the first differing row."),
+            ("max_abs_difference", "float | None", "Largest finite absolute numeric difference; None when not computable."),
+        )
+    ],
+    "note": "Byte equality: -0.0 and 0.0, or NaN payloads, differ. Values and coordinates are never copied into the frame. The report's checks, fingerprints and engine identity are on EngineQualificationReport and in qualification_report.json.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_approvals"] = {
+    "description": "One row per saved engine approval in <project>/.ras-commander/engine_approvals.json, with current validity.",
+    "accessor": "RasEngineQualification.list_approvals(project)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.list_approvals()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Approved engine, for example fast-mesh."),
+            ("family", "str", "Engine family: mesh, hdf, map, dss, preprocess or unsteady."),
+            ("scope", "str", "Approved scope; for fast-mesh the geometry, for example g02."),
+            ("config", "str", "Sorted JSON of the approved configuration (fast-mesh: profile, repair, seeds)."),
+            ("engine_version", "str", "Engine version recorded at approval."),
+            ("hecras_version", "str | None", "HEC-RAS version of the native reference."),
+            ("approved_utc", "str", "ISO 8601 UTC approval time."),
+            ("approved_by", "str", "Recorded approver."),
+            ("valid", "bool", "True only while every input fingerprint and the installed engine version and commit still match."),
+            ("reasons", "str", "Semicolon-separated reasons the approval is invalid; empty when valid."),
+        )
+    ],
+    "note": "Invalid approvals are kept until revoked; engine='auto' ignores them and runs the native engine.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_registry"] = {
+    "description": "Engines registered for qualification and default resolution.",
+    "accessor": "RasEngineQualification.registered_engines()",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.registered_engines()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Engine name."),
+            ("family", "str", "Engine family."),
+            ("platform_default", "bool", "True when the engine already runs by default; approvals are not consulted."),
+            ("status", "str", "experimental, default, optional or planned."),
+            ("has_equivalence_check", "bool", "Whether a per-project equivalence check is registered."),
+            ("description", "str", "One-line description."),
+        )
+    ],
 }

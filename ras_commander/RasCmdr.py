@@ -117,6 +117,14 @@ class IncompletePlanResultError(RuntimeError):
     """Internal marker: HEC-RAS exited but left no complete plan result."""
 
 
+class HecRasDataError(RuntimeError):
+    """HEC-RAS wrote a ``.p##.data_errors.txt`` report and did not compute."""
+
+
+class PlanResultMissingError(RuntimeError):
+    """The launcher stopped, and no plan result file exists."""
+
+
 
 def _require_process_supervision(api_name: str) -> None:
     """Fail before launch when psutil, required to supervise Ras.exe, is absent."""
@@ -858,6 +866,58 @@ class RasCmdr:
                 f"Result artifact changed while fingerprinting: {path}"
             )
         return path_after, digest.hexdigest()
+
+    @staticmethod
+    def _raise_for_new_data_errors(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number, Path],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_identity: Optional[tuple] = None,
+    ) -> None:
+        """Record and raise when this run wrote a non-empty data-errors report.
+
+        A report that still has its pre-launch identity (mtime, size and
+        SHA-256) belongs to an earlier run and is ignored. A rewrite by this
+        run counts even when its text matches the earlier report: a repeated
+        failure writes the same errors, so the check compares file identity,
+        not content.
+        """
+        from ._data_errors import summarize_data_errors
+
+        messages = RasCmdr._record_data_errors(
+            compute_ras,
+            plan_number,
+            start_time,
+            execution_details,
+            prior_identity=prior_identity,
+        )
+        if messages:
+            raise HecRasDataError(
+                f"HEC-RAS reported data errors for plan {plan_number} and did "
+                f"not compute: {summarize_data_errors(messages)}"
+            )
+
+    @staticmethod
+    def _raise_for_missing_result(
+        plan_number: Union[str, Number, Path],
+        result_path: Path,
+        result_format: Optional[str],
+    ) -> None:
+        """Raise when no result file exists after the launcher stopped."""
+        if result_path.is_file():
+            return
+        logger.error(
+            "No %s result for plan %s: %s was not written before the "
+            "launcher stopped.",
+            result_format,
+            plan_number,
+            result_path.name,
+        )
+        raise PlanResultMissingError(
+            f"HEC-RAS exited without writing a {result_format} result for "
+            f"plan {plan_number}: {result_path.name} was not written"
+        )
 
     @staticmethod
     def _result_artifact_changed_since(
@@ -3815,7 +3875,12 @@ class RasCmdr:
                 A fresh ``<project>.p##.data_errors.txt`` written by the run
                 (HEC-RAS rejected the model data) fails the run regardless of
                 ``verify``; its entries are in ``execution_details["data_errors"]``
-                and ``failure_detail``.
+                and ``failure_detail``. After a zero exit it is checked before
+                the plan HDF completion evidence, so the run is reported once,
+                with ``failure_stage="hec_ras_data_errors"``. With
+                ``verify=False``, a zero exit that writes no result file fails
+                with ``failure_stage="result_missing"``. Both report
+                ``on_exec_complete(..., False, ...)``.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4591,6 +4656,41 @@ class RasCmdr:
                     plan_number=plan_number,
                     max_runtime_seconds=max_runtime_seconds,
                 )
+                # HEC-RAS writes .p##.data_errors.txt and exits 0 without
+                # computing when plan input is invalid. That file names the
+                # cause, so check it before judging the plan HDF: a rejected
+                # run is reported once, as data errors, not also as an
+                # incomplete or missing result.
+                _active_failure_stage = "hec_ras_data_errors"
+                try:
+                    RasCmdr._raise_for_new_data_errors(
+                        compute_ras,
+                        plan_number,
+                        start_time,
+                        _execution_details,
+                        prior_identity=_prior_data_errors_identity,
+                    )
+                except HecRasDataError:
+                    # HEC-RAS rejected the input and computed nothing, so the
+                    # execution phase failed despite the zero exit.
+                    if stream_callback and hasattr(
+                        stream_callback, "on_exec_complete"
+                    ):
+                        _active_failure_stage = "on_exec_complete_callback"
+                        stream_callback.on_exec_complete(
+                            str(plan_number), False, run_time
+                        )
+                    if verify:
+                        _completion_verified = False
+                        if stream_callback and hasattr(
+                            stream_callback, "on_verify_result"
+                        ):
+                            _active_failure_stage = "on_verify_result_callback"
+                            stream_callback.on_verify_result(
+                                str(plan_number), False
+                            )
+                    _active_failure_stage = "hec_ras_data_errors"
+                    raise
                 if _execution_result_format == "hdf":
                     # A zero launcher exit code does not prove completion:
                     # HEC-RAS can exit normally after the solver stopped and
@@ -4618,6 +4718,29 @@ class RasCmdr:
                                     str(plan_number), False
                                 )
                         _active_failure_stage = "result_completion"
+                        raise
+                if async_verified is not True and not verify:
+                    # verify=True already requires a complete, current result.
+                    # The completion check above judges an HDF that exists;
+                    # this one rejects a zero exit that left no result file.
+                    _active_failure_stage = "result_missing"
+                    try:
+                        RasCmdr._raise_for_missing_result(
+                            plan_number,
+                            selected_result_path,
+                            _execution_result_format,
+                        )
+                    except PlanResultMissingError:
+                        # No result was written, so the execution phase
+                        # failed despite the zero exit.
+                        if stream_callback and hasattr(
+                            stream_callback, "on_exec_complete"
+                        ):
+                            _active_failure_stage = "on_exec_complete_callback"
+                            stream_callback.on_exec_complete(
+                                str(plan_number), False, run_time
+                            )
+                        _active_failure_stage = "result_missing"
                         raise
                 if async_verified is True:
                     if verify:
@@ -5087,29 +5210,49 @@ class RasCmdr:
             # HEC-RAS stops on rejected model data and explains why only in a
             # fresh .p##.data_errors.txt. Without verify=True such a run would
             # otherwise be reported as an unverified success.
+            # HEC-RAS's own diagnosis (rejected data, terminated run) explains
+            # a failure more precisely than the generic result-completion
+            # check, so it replaces that stage; any other earlier failure
+            # stage is kept.
+            def _hec_ras_diagnosis_may_set_stage() -> bool:
+                return _success or _execution_details.get("failure_stage") in (
+                    None,
+                    "result_completion",
+                )
+
+            def _set_hec_ras_diagnosis(stage: str, failure_type: str) -> None:
+                previous = _execution_details.get("failure_stage")
+                if previous is not None and previous != stage:
+                    _execution_details["superseded_failure_stage"] = previous
+                _execution_details["failure_stage"] = stage
+                _execution_details["failure_type"] = failure_type
+
             if _did_execute and 'compute_ras' in locals():
-                if RasCmdr._record_data_errors(
+                # The zero-exit path may already have recorded and raised for
+                # the report; record it once.
+                if "data_errors" not in _execution_details and RasCmdr._record_data_errors(
                     compute_ras,
                     plan_number,
                     start_time,
                     _execution_details,
                     prior_identity=_prior_data_errors_identity,
-                ) and _success:
+                ) and _hec_ras_diagnosis_may_set_stage():
                     _success = False
-                    _execution_details["failure_stage"] = "hec_ras_data_errors"
-                    _execution_details["failure_type"] = "HecRasDataError"
+                    _set_hec_ras_diagnosis("hec_ras_data_errors", "HecRasDataError")
                 # An unstable run that HEC-RAS stopped early still writes a
                 # plan HDF and exits 0; its own termination record decides.
+                # Data errors, when present, stay the reported stage.
                 if RasCmdr._record_terminal_failures(
                     compute_ras,
                     plan_number,
                     start_time,
                     _execution_details,
                     prior_result_snapshot=_prior_result_artifact_snapshot,
-                ) and _success:
+                ) and _hec_ras_diagnosis_may_set_stage():
                     _success = False
-                    _execution_details["failure_stage"] = "hec_ras_simulation_terminated"
-                    _execution_details["failure_type"] = "HecRasSimulationTerminated"
+                    _set_hec_ras_diagnosis(
+                        "hec_ras_simulation_terminated", "HecRasSimulationTerminated"
+                    )
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes

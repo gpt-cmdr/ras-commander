@@ -78,6 +78,10 @@ def parse_data_errors(text: str) -> list[str]:
         elif current is not None and raw[:1].isspace():
             # Continuation of a wrapped message.
             current.append(line)
+        elif header is not None and raw[:1].isspace():
+            # Some reports indent the message under its location without a
+            # leading dash (HEC-RAS 7.0.2, finite volume boundary checks).
+            current = [line]
         else:
             flush()
             current = None
