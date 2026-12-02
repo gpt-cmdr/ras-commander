@@ -365,6 +365,7 @@ class RasFastUnsteady:
                     ras_object=project,
                     fix_line_endings=False,
                     require_linux_solver_ready=False,
+                    dialog_watchdog=dialog_watchdog,
                     acknowledge_bridge_reprocess=dialog_watchdog,
                 )
                 details.update(

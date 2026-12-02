@@ -322,13 +322,17 @@ def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monk
 
     class Recorder:
         def __init__(self, pids=None, *args, **kwargs):
-            created.append((set(pids or ()), kwargs))
+            self.pids = set(pids or ())
+            created.append((self.pids, kwargs))
 
-        def __enter__(self):
-            return self
+        def start(self):
+            pass
 
-        def __exit__(self, *exc):
-            return False
+        def add_pid(self, pid):
+            self.pids.add(pid)
+
+        def stop(self):
+            pass
 
     process = SimpleNamespace(pid=1234, returncode=1)
     process.poll = lambda: process.returncode
@@ -366,11 +370,14 @@ def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monk
         "01", ras_object=ras, clear_existing=False, acknowledge_bridge_reprocess=True
     )
 
+    # One watchdog for the launch: the #916 owned-only watchdog also answers
+    # the bridge notice; no second watchdog is created.
     assert len(created) == 1
     pids, kwargs = created[0]
     assert pids == {1234}
     assert kwargs["owned_only"] is True
     assert kwargs["allowed_dialog"] == pre._BRIDGE_REPROCESS_DIALOG
+    assert kwargs["dismiss_others"] is True
 
 
 def test_owned_allowed_dialog_watchdog_keeps_both_filters():

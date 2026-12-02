@@ -106,9 +106,16 @@ engine times, with the native unsteady computation time when the HDF records it.
 Finite-volume and 2D plans have these deployment requirements. 1D
 finite-difference plans run in either CLI build.
 
-- **Use the `mkl-link` build** (`cargo build --release -p fast-unsteady-cli
-  --features mkl-link`). The default build refuses finite-volume and 2D plans
-  with `route.backend_unavailable`.
+- **Use a build with a linked solver backend.** Release builds carry both
+  oneMKL and faer (`cargo build --release -p fast-unsteady-cli --features
+  faer,mkl-link`); an `mkl-link`-only build also works. The default build
+  refuses finite-volume and 2D plans with `route.backend_unavailable`.
+- **Solver selection.** A CLI that carries both backends selects the linear
+  solver with `--solver mkl|faer`; `mkl` is the default, and `faer` is
+  opt-in. Earlier builds use `--backend faer|mkl` (alias `--fv-backend`).
+  `engine_report.solver` records the solver that ran. RAS Commander does not
+  pass `--solver`, so `compute_plan(engine="rust")` and
+  `RasValidate.compare_engines()` run the CLI default, oneMKL.
 - **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
   The CLI links it dynamically and cannot start without it, even for
   `capabilities`. RAS Commander passes its environment to the CLI unchanged.
@@ -123,13 +130,17 @@ finite-difference plans run in either CLI build.
 
 A refused plan fails before the Rust solve, and RAS Commander reports the CLI's
 refusal payload unchanged. Besides the existing feature keys, the routed CLI
-reports keys such as these:
+reports keys such as these. A supported plan names its route with an
+`engine.*` feature (`engine.fv1d`, `engine.2d_diffusion_wave`,
+`engine.2d_swe_elm` or `engine.1d_2d_coupled_diffusion_wave`); 1D
+finite-difference plans carry none.
 
 | Key | Meaning |
 |---|---|
 | `route.backend_unavailable` | The CLI build has no finite-volume or 2D solver backend. |
 | `route.unqualified_feature` | The routed engine is not qualified for a feature the bundle uses; the detail names it. |
 | `route.model_rejected` | The 2D model rejected the plan; the detail gives the reason. |
+| `route.solve_rejected` | `solve` only: the routed engine returned an error before writing anything. |
 | `plan.2d_with_fv1d` | Finite-volume 1D reaches with 2D areas. |
 | `plan.2d_equation_set` | A 2D equation set other than diffusion wave or uncoupled SWE-ELM. |
 | `plan.2d_matrix_solver` | A 2D matrix solver other than PARDISO. |

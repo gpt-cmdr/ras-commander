@@ -762,15 +762,28 @@ class _ExactDialogObserver:
 class DismissedDialog:
     """Record of a single dismissed dialog."""
 
-    __slots__ = ("pid", "process_name", "title", "body", "button", "timestamp")
+    __slots__ = (
+        "pid", "process_name", "title", "body", "button", "timestamp", "acknowledged",
+    )
 
-    def __init__(self, pid: int, process_name: str, title: str, body: str, button: str):
+    def __init__(
+        self,
+        pid: int,
+        process_name: str,
+        title: str,
+        body: str,
+        button: str,
+        acknowledged: bool = False,
+    ):
         self.pid = pid
         self.process_name = process_name
         self.title = title
         self.body = body
         self.button = button
         self.timestamp = time.time()
+        # True when the dialog matched ``allowed_dialog`` exactly and was
+        # answered with its OK button.
+        self.acknowledged = acknowledged
 
     def __repr__(self) -> str:
         return (
@@ -806,8 +819,13 @@ class DialogWatchdog:
         (host-wide discovery).
     allowed_dialog : tuple[str, str], optional
         Acknowledge only a dialog whose (title, body) matches exactly and that
-        has an OK button; every other dialog is left untouched. Default
-        ``None`` (dismiss any dialog of a watched process).
+        has an OK button, and record it with ``acknowledged=True``. Unless
+        ``dismiss_others`` is set, every other dialog is left untouched.
+        Default ``None`` (dismiss any dialog of a watched process).
+    dismiss_others : bool
+        With ``allowed_dialog``, keep dismissing every other dialog of a
+        watched process as usual, so one watchdog both acknowledges the
+        exact dialog and dismisses the rest. Default ``False``.
     """
 
     def __init__(
@@ -818,9 +836,11 @@ class DialogWatchdog:
         owned_only: bool = False,
         *,
         allowed_dialog: Optional[Tuple[str, str]] = None,
+        dismiss_others: bool = False,
     ):
         self._owned_only = bool(owned_only)
         self._allowed_dialog = allowed_dialog
+        self._dismiss_others = bool(dismiss_others)
         self._pids: Set[int] = set(pids) if pids else set()
         # Owned-only identities. Roots: PID -> creation time read when the
         # PID was registered; a PID whose creation time could not be read is
@@ -1196,7 +1216,15 @@ class DialogWatchdog:
         try:
             title = win32gui.GetWindowText(hwnd)
             body = self._read_body(hwnd)
-            if self._allowed_dialog is not None and (title, body) != self._allowed_dialog:
+            matched = (
+                self._allowed_dialog is not None
+                and (title, body) == self._allowed_dialog
+            )
+            if (
+                self._allowed_dialog is not None
+                and not matched
+                and not self._dismiss_others
+            ):
                 # Leave it untouched, but let later scans inspect this handle
                 # again: Windows can reuse it for the expected dialog.
                 self._seen_hwnds.discard(hwnd)
@@ -1216,8 +1244,15 @@ class DialogWatchdog:
                 preferred_labels=preferred_labels,
             )
 
-            if self._allowed_dialog is not None and (
-                not btn_hwnd or btn_text.strip().replace("&", "").casefold() != "ok"
+            acknowledged = bool(
+                matched
+                and btn_hwnd
+                and btn_text.strip().replace("&", "").casefold() == "ok"
+            )
+            if (
+                self._allowed_dialog is not None
+                and not acknowledged
+                and not self._dismiss_others
             ):
                 self._seen_hwnds.discard(hwnd)
                 return
@@ -1230,7 +1265,9 @@ class DialogWatchdog:
                 )
                 # BM_CLICK = 0x00F5
                 win32gui.SendMessage(btn_hwnd, 0x00F5, 0, 0)
-                record = DismissedDialog(pid, pname, title, body, btn_text)
+                record = DismissedDialog(
+                    pid, pname, title, body, btn_text, acknowledged=acknowledged
+                )
             else:
                 logger.warning(
                     "DialogWatchdog: closing dialog (no button found) — "

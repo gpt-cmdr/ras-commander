@@ -10,14 +10,18 @@ exit path. They reuse the exact-path fake launch route from
 ``test_702_plan_selection`` and do not execute HEC-RAS.
 """
 
+import importlib
 import inspect
 import subprocess
+import types
 
 import pytest
 
 import ras_commander.RasDialogWatchdog as watchdog_module
 from ras_commander.RasCmdr import RasCmdr
 from ras_commander.RasPreprocess import RasPreprocess
+
+preprocess_module = importlib.import_module("ras_commander.RasPreprocess")
 
 from test_702_plan_selection import (  # noqa: F401  (autouse TCU fixture)
     RELEASE_701,
@@ -122,6 +126,123 @@ def test_watchdog_starts_before_launch_watches_process_and_stops(
     ]
     # Stopped only after the 7.0.2 single-plan declaration was restored.
     _assert_pristine(prj)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("acknowledge", [False, True])
+def test_one_watchdog_in_both_acknowledgement_modes(
+    tmp_path, monkeypatch, watchdog_events, acknowledge
+):
+    """``acknowledge_bridge_reprocess`` reuses the launch watchdog; never a second one."""
+    _write_project(tmp_path)
+    executable = _make_executable(tmp_path, RELEASE_702)
+    ras_obj = _PreprocessRas(tmp_path, executable, "7.0.2")
+    process, _launches, _terminated = _patch_preprocess_route(monkeypatch, tmp_path)
+    _record_launches(monkeypatch, watchdog_events)
+
+    result = RasPreprocess.preprocess_plan(
+        "03", ras_object=ras_obj, clear_existing=False, fix_line_endings=False,
+        require_linux_solver_ready=False, acknowledge_bridge_reprocess=acknowledge,
+    )
+
+    assert result.success is True, result.error
+    assert len(_RecordingWatchdog.instances) == 1
+    kwargs = _RecordingWatchdog.instances[0].kwargs
+    if acknowledge:
+        assert kwargs == {
+            "owned_only": True,
+            "allowed_dialog": preprocess_module._BRIDGE_REPROCESS_DIALOG,
+            "dismiss_others": True,
+        }
+    else:
+        assert kwargs == {"owned_only": True}
+    assert watchdog_events == [
+        "watchdog.start",
+        "popen",
+        ("watchdog.add_pid", process.pid),
+        "watchdog.stop",
+    ]
+
+
+def test_acknowledgement_requires_the_dialog_watchdog(watchdog_events):
+    with pytest.raises(ValueError, match="requires dialog_watchdog=True"):
+        RasPreprocess.preprocess_plan(
+            "03", dialog_watchdog=False, acknowledge_bridge_reprocess=True
+        )
+    assert _RecordingWatchdog.instances == []
+
+
+def test_acknowledge_bridge_reprocess_rejects_non_bool():
+    with pytest.raises(ValueError, match="acknowledge_bridge_reprocess must be a bool"):
+        RasPreprocess.preprocess_plan("03", acknowledge_bridge_reprocess=1)
+
+
+def _show_dialog(monkeypatch, watchdog, title, body, button="OK"):
+    """Present one owned dialog to ``watchdog._dismiss`` without a desktop."""
+    clicks = []
+    monkeypatch.setattr(
+        watchdog_module,
+        "win32gui",
+        types.SimpleNamespace(
+            GetWindowText=lambda _hwnd: title,
+            SendMessage=lambda hwnd, *_a: clicks.append(hwnd),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(watchdog, "_read_body", lambda _hwnd: body)
+    monkeypatch.setattr(watchdog, "_find_button", lambda _hwnd, **_k: (202, button))
+    watchdog._dismiss(101, 4321)
+    return clicks
+
+
+@pytest.mark.parametrize("acknowledge", [False, True])
+def test_bridge_notice_is_acknowledged_only_in_acknowledge_mode(monkeypatch, acknowledge):
+    title, body = preprocess_module._BRIDGE_REPROCESS_DIALOG
+    if acknowledge:
+        watchdog = watchdog_module.DialogWatchdog(
+            owned_only=True,
+            allowed_dialog=preprocess_module._BRIDGE_REPROCESS_DIALOG,
+            dismiss_others=True,
+        )
+    else:
+        watchdog = watchdog_module.DialogWatchdog(owned_only=True)
+
+    clicks = _show_dialog(monkeypatch, watchdog, title, body)
+
+    # #916's default still dismisses the notice so preprocessing is not
+    # blocked; only acknowledge mode answers it as an explicit acknowledgement.
+    assert clicks == [202]
+    [record] = watchdog.dismissed
+    assert record.button == "OK"
+    assert record.acknowledged is acknowledge
+
+
+def test_acknowledge_mode_still_dismisses_other_owned_dialogs(monkeypatch):
+    watchdog = watchdog_module.DialogWatchdog(
+        owned_only=True,
+        allowed_dialog=preprocess_module._BRIDGE_REPROCESS_DIALOG,
+        dismiss_others=True,
+    )
+
+    clicks = _show_dialog(monkeypatch, watchdog, "RAS", "Some other notice")
+
+    assert clicks == [202]
+    [record] = watchdog.dismissed
+    assert record.acknowledged is False
+
+
+def test_bridge_notice_without_ok_is_not_acknowledged(monkeypatch):
+    title, body = preprocess_module._BRIDGE_REPROCESS_DIALOG
+    watchdog = watchdog_module.DialogWatchdog(
+        owned_only=True,
+        allowed_dialog=preprocess_module._BRIDGE_REPROCESS_DIALOG,
+        dismiss_others=True,
+    )
+
+    _show_dialog(monkeypatch, watchdog, title, body, button="Cancel")
+
+    [record] = watchdog.dismissed
+    assert record.acknowledged is False
 
 
 def test_watchdog_disabled_is_never_created(tmp_path, monkeypatch, watchdog_events):
