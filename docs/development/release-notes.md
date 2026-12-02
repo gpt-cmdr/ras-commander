@@ -145,6 +145,11 @@ alone does not identify a development checkout.
   missed (Dam Breaching g03: 10 expected, 19 native), and requires
   `Structures/Property Tables` only when the geometry has bridges or culverts;
   HEC-RAS 7.0.2 builds none for inline, lateral or connection structures.
+- **`RasCmdr.compute_plan()` warns when it launches from Windows session 0.**
+  Services, SSH sessions, and non-interactive scheduled tasks run in session 0,
+  where HEC-RAS can stop at a modal dialog that cannot be dismissed. The
+  warning names the cause and recommends an interactive session or
+  `max_runtime`. The launch itself is unchanged.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank
