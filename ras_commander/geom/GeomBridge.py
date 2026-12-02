@@ -460,8 +460,42 @@ class GeomBridge:
         return wspro
 
     @staticmethod
+    def _normalize_flag(value: Any, name: str) -> Optional[bool]:
+        """Return a method or option flag as bool, or None when not given.
+
+        Accepts ``bool``, ``numpy.bool_`` and the integers 0, 1 and -1 (HEC-RAS
+        writes -1 for on). Any other value, including strings such as
+        ``"false"``, is rejected rather than read by truthiness.
+        """
+        if value is None:
+            return None
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, (int, np.integer)) and int(value) in (0, 1, -1):
+            return int(value) != 0
+        raise ValueError(f"{name} must be a boolean, got {value!r}")
+
+    @staticmethod
+    def _finite_wspro_number(name: str, value: Any) -> float:
+        """Return a WSPRO numeric input as a finite float."""
+        if isinstance(value, (bool, np.bool_, str)):
+            raise ValueError(f"WSPRO {name} must be a number, got {value!r}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"WSPRO {name} must be a number, got {value!r}") from None
+        if not np.isfinite(number):
+            raise ValueError(f"WSPRO {name} must be finite, got {value!r}")
+        return number
+
+    @staticmethod
     def _apply_wspro_inputs(fields: List[str], wspro: Dict[str, Any]) -> None:
         """Merge named WSPRO inputs into WSPro= comma fields, preserving spacing."""
+        non_string = [key for key in wspro if not isinstance(key, str)]
+        if non_string:
+            raise ValueError(
+                f"WSPRO input names must be strings, got {', '.join(map(repr, non_string))}"
+            )
         unknown = sorted(set(wspro) - set(GeomBridge.WSPRO_FIELD_INDEXES))
         if unknown:
             accepted = ', '.join(GeomBridge.WSPRO_FIELD_NAMES.values())
@@ -476,16 +510,22 @@ class GeomBridge:
                 fields[idx] = ''
             elif idx in GeomBridge.WSPRO_BOOLEAN_FIELDS:
                 existing = fields[idx] if idx < len(fields) else ''
+                flag = GeomBridge._normalize_flag(value, f"WSPRO {name}")
                 GeomBridge._set_comma_field(
-                    fields, idx, GeomBridge._format_bool_field(bool(value), existing)
+                    fields, idx, GeomBridge._format_bool_field(flag, existing)
                 )
             elif name in {'abutment_type', 'wing_wall_type', 'guide_bank_type'}:
-                code = float(value)
+                code = GeomBridge._finite_wspro_number(name, value)
                 if not code.is_integer():
                     raise ValueError(f"WSPRO {name} must be an integer code, got {value!r}")
                 GeomBridge._set_comma_field(fields, idx, int(code))
             else:
-                GeomBridge._set_comma_field(fields, idx, float(value))
+                # Write the shortest exact decimal: ``{:g}`` keeps only six
+                # significant digits and would move large stationing values.
+                number = GeomBridge._finite_wspro_number(name, value)
+                GeomBridge._set_comma_field(
+                    fields, idx, np.format_float_positional(number, trim='-')
+                )
 
     @staticmethod
     def _missing_wspro_inputs(wspro: Dict[str, Any]) -> List[str]:
@@ -501,8 +541,10 @@ class GeomBridge:
         required = list(GeomBridge.WSPRO_REQUIRED_FIELDS)
         problems = []
 
+        # A record value may be NaN (for example a non-finite number read
+        # back from an existing record); treat it as not set.
         abutment_type = wspro.get('abutment_type')
-        if abutment_type is None:
+        if GeomBridge._is_missing(abutment_type):
             problems.append(describe('abutment_type'))
         elif abutment_type not in GeomBridge.WSPRO_ABUTMENT_TYPES:
             problems.append(
@@ -517,13 +559,15 @@ class GeomBridge:
             ('guide_bank_type', GeomBridge.WSPRO_GUIDE_BANK_REQUIRED_FIELDS),
         ):
             code = wspro.get(type_name)
-            code = 0 if code is None else code
+            code = 0 if GeomBridge._is_missing(code) else code
             if code not in rules:
                 problems.append(f"{type_name} must be one of {sorted(rules)}, got {code:g}")
             else:
                 required.extend(rules[code])
 
-        missing = [describe(name) for name in required if wspro.get(name) is None]
+        missing = [
+            describe(name) for name in required if GeomBridge._is_missing(wspro.get(name))
+        ]
         return missing + problems
 
     @staticmethod
@@ -2070,9 +2114,11 @@ class GeomBridge:
 
         Accepted ``low_flow_method`` values are ``energy``, ``momentum``,
         ``yarnell``, and ``wspro``. Accepted ``high_flow_method`` values are
-        ``energy`` and ``pressure_weir``. Existing comma-field spacing is
-        preserved for updated ``BR Coef=``, ``WSPro=``, and deck/weir fields,
+        ``energy`` and ``pressure_weir``. Momentum and Yarnell selections
+        require an existing or supplied coefficient. Existing comma-field
+        spacing is preserved for updated ``BR Coef=`` and deck/weir fields,
         and a ``.bak`` backup is created by default before writing.
+        Updated ``WSPro=`` fields keep their spacing too.
 
         HEC-RAS geometry preprocessing checks the input data of every low-flow
         method that is computed, not only the method whose answer is used.
@@ -2169,6 +2215,12 @@ class GeomBridge:
             GeomBridge.HIGH_FLOW_METHODS,
             'high_flow_method'
         )
+
+        # Normalize once so enabling a method and validating its inputs agree.
+        use_energy = GeomBridge._normalize_flag(use_energy, "use_energy")
+        use_momentum = GeomBridge._normalize_flag(use_momentum, "use_momentum")
+        use_yarnell = GeomBridge._normalize_flag(use_yarnell, "use_yarnell")
+        use_wspro = GeomBridge._normalize_flag(use_wspro, "use_wspro")
 
         if all(value is None for value in [
             normalized_low,
@@ -2341,6 +2393,39 @@ class GeomBridge:
                         f"WSPRO for bridge {river}/{reach}/RS {rs} is missing required "
                         f"inputs: {'; '.join(missing)}. Supply them with the wspro "
                         f"argument; HEC-RAS requires them to compute WSPRO."
+                    )
+
+            if validate:
+                # A method enabled before this call is the model's existing
+                # state. Report its missing inputs, which HEC-RAS preprocessing
+                # rejects, without refusing an unrelated edit.
+                gaps = []
+                if (
+                    enabled.get('momentum')
+                    and not (normalized_low == 'momentum' or use_momentum is True)
+                    and momentum_cd is None
+                    and GeomBridge._is_missing(current['coefficients']['momentum_cd'])
+                ):
+                    gaps.append("momentum Cd")
+                if (
+                    enabled.get('yarnell')
+                    and not (normalized_low == 'yarnell' or use_yarnell is True)
+                    and yarnell_k is None
+                    and GeomBridge._is_missing(current['coefficients']['yarnell_k'])
+                ):
+                    gaps.append("Yarnell K")
+                if enabled.get('wspro') and not wspro_touched and wspro_fields is not None:
+                    wspro_gaps = GeomBridge._missing_wspro_inputs(
+                        GeomBridge._parse_wspro_fields(wspro_fields)
+                    )
+                    if wspro_gaps:
+                        gaps.append("WSPRO " + "; ".join(wspro_gaps))
+                if gaps:
+                    logger.warning(
+                        "Bridge %s/%s/RS %s already computes low-flow methods with "
+                        "missing inputs (%s). HEC-RAS geometry preprocessing rejects "
+                        "them until they are supplied.",
+                        river, reach, rs, ", ".join(gaps),
                     )
 
             if wspro and wspro_fields is not None:

@@ -9,6 +9,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 
@@ -166,33 +167,6 @@ def test_set_hydraulic_methods_rejects_unsupported_combinations(tmp_path):
             "5.4",
             weir_coefficient=0,
         )
-
-
-def test_get_hydraulic_methods_reads_real_bridge_example():
-    project_path = RasExamples.extract_project(
-        "Bridge Hydraulics",
-        suffix="test_geom_bridge_methods_parse",
-    )
-    geom_file = _get_geom_file(project_path)
-    bridges = GeomBridge.get_bridges(geom_file)
-
-    assert not bridges.empty, "Expected at least one bridge in the example project"
-
-    row = bridges.iloc[0]
-    methods = GeomBridge.get_hydraulic_methods(
-        geom_file,
-        row["River"],
-        row["Reach"],
-        str(row["RS"]),
-    )
-
-    assert methods["raw"]["bridge_culvert_line"].startswith("Bridge Culvert-")
-    assert methods["raw"]["br_coef_line"].startswith("BR Coef=")
-    assert methods["low_flow_method"] in {"energy", "momentum", "yarnell", "wspro"}
-    assert methods["high_flow_method"] in {"energy", "pressure_weir"}
-    assert methods["coefficients"]["weir_coefficient"] == pytest.approx(2.6)
-    assert methods["coefficients"]["submerged_inlet_cd"] == pytest.approx(0.34)
-    assert methods["coefficients"]["submerged_inlet_outlet_cd"] == pytest.approx(0.7)
 
 
 # WSPRO inputs for the Kentwood bridge (RS 5.4) of the HEC-RAS Bridge
@@ -474,3 +448,133 @@ def test_wspro_bridge_set_through_api_preprocesses_in_hecras_702(tmp_path):
     passed, passed_errors = _preprocess_kentwood(authored, ras_exe, wspro=KENTWOOD_WSPRO)
     assert passed.success, passed
     assert passed_errors == ""
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_set_hydraulic_methods_rejects_non_finite_wspro_inputs(tmp_path, bad):
+    """A NaN or infinite dimension is not a usable WSPRO input."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    before_text = geom_file.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="left_top_elevation must be finite"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD,
+            low_flow_method="wspro",
+            wspro={**KENTWOOD_WSPRO, "left_top_elevation": bad},
+            create_backup=False,
+        )
+    assert geom_file.read_text(encoding="utf-8") == before_text
+
+
+def test_missing_wspro_inputs_treats_nan_as_not_set():
+    record = {**KENTWOOD_WSPRO, "right_toe_elevation": float("nan")}
+
+    missing = GeomBridge._missing_wspro_inputs(record)
+
+    assert any(item.startswith("right_toe_elevation") for item in missing)
+
+
+@pytest.mark.parametrize("flag", [1, -1, np.bool_(True)])
+def test_set_hydraulic_methods_truthy_flag_still_requires_inputs(tmp_path, flag):
+    """A flag that enables a method also triggers that method's input checks."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    before_text = geom_file.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="requires momentum_cd"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, use_momentum=flag, create_backup=False
+        )
+    with pytest.raises(ValueError, match="missing required inputs"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, use_wspro=flag, create_backup=False
+        )
+    assert geom_file.read_text(encoding="utf-8") == before_text
+
+
+@pytest.mark.parametrize("value", ["false", "0", 2, 0.5])
+def test_set_hydraulic_methods_rejects_non_boolean_flags(tmp_path, value):
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="must be a boolean"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, use_yarnell=value, create_backup=False
+        )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD,
+            wspro={"use_ce_downstream_bridge": value},
+            create_backup=False,
+        )
+
+
+def test_set_hydraulic_methods_rejects_non_string_wspro_keys(tmp_path):
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="names must be strings"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, wspro={1: 216.93}, create_backup=False
+        )
+
+
+def test_set_hydraulic_methods_keeps_wspro_precision(tmp_path):
+    """Large stationing survives the write; six significant digits would not."""
+    geom_file = _write_bridge_fixture(tmp_path)
+
+    result = GeomBridge.set_hydraulic_methods(
+        geom_file, *KENTWOOD,
+        wspro={"centroid_station": 1234567.89},
+        create_backup=False,
+    )
+
+    assert ",1234567.89," in result["wspro_after"]
+    assert result["after"]["wspro"]["centroid_station"] == 1234567.89
+
+
+def test_set_hydraulic_methods_warns_about_enabled_method_without_inputs(
+    tmp_path, caplog
+):
+    """An existing enabled method with missing inputs is reported, not refused."""
+    geom_file = _write_bridge_fixture(tmp_path)
+    text = geom_file.read_text(encoding="utf-8")
+    geom_file.write_text(
+        text.replace(
+            "BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,1,",
+            "BR Coef=-1 , 0 , 0 ,, -1 ,,0.34,0.7,0,,1,",
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("WARNING", logger="ras_commander.geom.GeomBridge"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, *KENTWOOD, weir_coefficient=2.7, create_backup=False
+        )
+
+    assert "already computes low-flow methods with missing inputs" in caplog.text
+    assert "WSPRO left_top_elevation" in caplog.text
+
+
+def test_get_hydraulic_methods_reads_real_bridge_example():
+    project_path = RasExamples.extract_project(
+        "Bridge Hydraulics",
+        suffix="test_geom_bridge_methods_parse",
+    )
+    geom_file = _get_geom_file(project_path)
+    bridges = GeomBridge.get_bridges(geom_file)
+
+    assert not bridges.empty, "Expected at least one bridge in the example project"
+
+    row = bridges.iloc[0]
+    methods = GeomBridge.get_hydraulic_methods(
+        geom_file,
+        row["River"],
+        row["Reach"],
+        str(row["RS"]),
+    )
+
+    assert methods["raw"]["bridge_culvert_line"].startswith("Bridge Culvert-")
+    assert methods["raw"]["br_coef_line"].startswith("BR Coef=")
+    assert methods["low_flow_method"] in {"energy", "momentum", "yarnell", "wspro"}
+    assert methods["high_flow_method"] in {"energy", "pressure_weir"}
+    assert methods["coefficients"]["weir_coefficient"] == pytest.approx(2.6)
+    assert methods["coefficients"]["submerged_inlet_cd"] == pytest.approx(0.34)
+    assert methods["coefficients"]["submerged_inlet_outlet_cd"] == pytest.approx(0.7)
