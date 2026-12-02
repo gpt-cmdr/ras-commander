@@ -36,8 +36,9 @@ class _RecordingWatchdog:
 
     instances = []
 
-    def __init__(self, events):
+    def __init__(self, events, **kwargs):
         self.events = events
+        self.kwargs = kwargs
         self.pids = set()
         _RecordingWatchdog.instances.append(self)
 
@@ -59,7 +60,7 @@ def watchdog_events(monkeypatch):
     monkeypatch.setattr(
         watchdog_module,
         "DialogWatchdog",
-        lambda *args, **kwargs: _RecordingWatchdog(events),
+        lambda *args, **kwargs: _RecordingWatchdog(events, **kwargs),
     )
     return events
 
@@ -111,6 +112,8 @@ def test_watchdog_starts_before_launch_watches_process_and_stops(
     assert result.success is True, result.error
     assert len(launches) == 1
     assert len(_RecordingWatchdog.instances) == 1
+    # Never answer dialogs of other HEC-RAS sessions on the host.
+    assert _RecordingWatchdog.instances[0].kwargs == {"owned_only": True}
     assert watchdog_events == [
         "watchdog.start",
         "popen",
@@ -207,3 +210,32 @@ def test_watchdog_not_started_when_preflight_fails(tmp_path, watchdog_events):
 def test_dialog_watchdog_rejects_non_bool():
     with pytest.raises(ValueError, match="dialog_watchdog must be a bool"):
         RasPreprocess.preprocess_plan("03", dialog_watchdog="yes")
+
+
+def test_completepreprocess_repair_registers_its_process(tmp_path, monkeypatch):
+    """A repair RasProcess.exe is not a Ras.exe descendant; register it."""
+    events = []
+    watchdog = _RecordingWatchdog(events)
+
+    class _Finished:
+        pid = 4321
+        returncode = 0
+
+        def __init__(self, *args, **kwargs):
+            events.append("popen")
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _Finished)
+    run = RasPreprocess._run_completepreprocess(
+        tmp_path / "RasProcess.exe",
+        tmp_path / "Project.rasmap",
+        tmp_path / "Project.p01.tmp.hdf",
+        working_dir=tmp_path,
+        timeout_seconds=5,
+        watchdog=watchdog,
+    )
+
+    assert run["error"] is None
+    assert events == ["popen", ("watchdog.add_pid", 4321)]

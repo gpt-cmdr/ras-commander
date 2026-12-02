@@ -246,7 +246,9 @@ class RasPreprocess:
                 HEC-RAS processes, such as the HEC-RAS 7.0.2 notice that
                 runtime conversion of energy-method bridges to lidded cross
                 sections has been discontinued, which otherwise blocks
-                preprocessing until ``max_wait`` expires. It never accepts
+                preprocessing until ``max_wait`` expires. It watches only the
+                processes this call launches and their descendants, never
+                other HEC-RAS sessions on the host. It never accepts
                 the TCU wizard; see ``accept_tcu``. Requires pywin32; without
                 it a warning is logged and preprocessing proceeds unwatched.
 
@@ -280,7 +282,9 @@ class RasPreprocess:
         if dialog_watchdog:
             from .RasDialogWatchdog import DialogWatchdog
 
-            watchdog = DialogWatchdog()
+            # Only this launch and its repair processes: never answer a
+            # dialog raised by another HEC-RAS session on the host.
+            watchdog = DialogWatchdog(owned_only=True)
         try:
             return RasPreprocess._preprocess_plan_lifecycle(
                 plan_number,
@@ -954,6 +958,7 @@ class RasPreprocess:
                     tmp_hdf=tmp_hdf,
                     precipitation_mode=precipitation_mode,
                     max_attempts=int(precipitation_repair_attempts),
+                    watchdog=watchdog,
                     timeout_seconds=(
                         max_wait
                         if precipitation_repair_timeout is None
@@ -1064,6 +1069,7 @@ class RasPreprocess:
         precipitation_mode: str,
         max_attempts: int,
         timeout_seconds: float,
+        watchdog=None,
     ) -> Tuple[bool, List[Dict[str, Any]], List[str], Optional[str]]:
         """Re-run ``RasProcess.exe CompletePreProcess`` until Event Conditions validate.
 
@@ -1103,6 +1109,7 @@ class RasPreprocess:
                 tmp_hdf,
                 working_dir=Path(project_folder),
                 timeout_seconds=timeout_seconds,
+                watchdog=watchdog,
             )
             stop_reason = run["error"]
             _stopped, surviving = RasPreprocess._terminate_exact_preprocess_residue(
@@ -1148,6 +1155,7 @@ class RasPreprocess:
         *,
         working_dir: Path,
         timeout_seconds: float,
+        watchdog=None,
     ) -> Dict[str, Any]:
         """Run one owned ``RasProcess.exe CompletePreProcess`` to completion.
 
@@ -1180,6 +1188,8 @@ class RasPreprocess:
             except OSError as exc:
                 result["error"] = f"could not launch {Path(rasprocess).name}: {exc}"
                 return result
+            if watchdog is not None:
+                watchdog.add_pid(process.pid)
 
             deadline = time.monotonic() + max(float(timeout_seconds), 1.0)
             while process.poll() is None:
