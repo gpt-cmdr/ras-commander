@@ -822,6 +822,21 @@ for line in msgs.split('\n'):
         print(f"⚠ {line}")  # Errors
 ```
 
+## Interactive Session Requirement
+
+On Windows, run `compute_plan()` from an interactive desktop session. Services,
+SSH sessions, and scheduled tasks that run without an interactive logon use
+session 0. There, HEC-RAS 7.0.2 stopped at a modal dialog ("The option to
+convert energy method bridges to cross sections with lids at runtime has been
+discontinued…") that no user could see and the dialog watchdog did not
+dismiss. Ras.exe never computed, and the call waited.
+
+`compute_plan()` logs a warning when it starts a plan from session 0. It still
+launches the plan. Set `max_runtime` so such a run fails instead of waiting
+indefinitely. For unattended runs, use a scheduled task that runs as the
+signed-in user with an interactive logon, or a remote worker that launches into
+the user's desktop session (for example, PsExec with `session_id`).
+
 ## Error Handling
 
 ```python
