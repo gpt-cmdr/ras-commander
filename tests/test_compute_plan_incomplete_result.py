@@ -62,8 +62,10 @@ def completed_run():
         PLAN, ras_object=ras, force_rerun=True, num_cores=1
     )
     hdf = _plan_hdf(ras)
-    if not hdf.is_file():
-        pytest.skip(f"HEC-RAS {RAS_VERSION} wrote no plan HDF: {result!r}")
+    # _require_engine() already skipped an unavailable engine; an available
+    # engine that writes no plan HDF is a regression, not a skip.
+    assert result.success is True, result.failure_reason
+    assert hdf.is_file(), f"HEC-RAS {RAS_VERSION} wrote no plan HDF: {result!r}"
     return result, hdf
 
 

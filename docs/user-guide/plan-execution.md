@@ -228,12 +228,17 @@ inspects the plan HDF and returns `success=False` when:
 | `failure_reason` | Evidence |
 |---|---|
 | `result_hdf_unreadable` | The plan HDF cannot be opened, for example a truncated file |
-| `plan_information_missing` | `Plan Data/Plan Information` is missing |
+| `plan_information_missing` | `Plan Data/Plan Information` is missing or is not an HDF group |
 | `complete_process_missing` | Compute messages exist but have no `Complete Process` record |
 | `simulation_window_incomplete` | The stored output clock ends before the simulation end by more than one output interval |
+| `result_hdf_not_updated` | A plan HDF that existed before the launch is unchanged, so its evidence belongs to an earlier run |
 
 The one-interval allowance accepts a completed run whose end time falls between
-output times. The evidence is recorded in
+output times. The interval is the plan's `Base Output Interval` when the HDF
+records it; otherwise it is inferred from the distinct stored output times. When
+neither gives an interval, for example a run shorter than one output interval
+that stored only its first row, the window is recorded but not judged. A nonzero
+launcher exit with an incomplete plan HDF is also reported at this stage. The evidence is recorded in
 `execution_details["completion_evidence"]`. A failed run has `failure_stage`
 `result_completion`, and `ComputeResult.failure_reason` gives a readable cause:
 
@@ -241,8 +246,11 @@ output times. The evidence is recorded in
 result = RasCmdr.compute_plan("01", force_rerun=True)
 if not result:
     print(result.failure_reason)
-    evidence = result.execution_details["completion_evidence"]
-    print(evidence["failure_reason"], evidence["simulation_window"])
+    # None when the run stopped before HEC-RAS was launched, for example at
+    # the Terms and Conditions preflight.
+    evidence = result.execution_details.get("completion_evidence")
+    if evidence is not None:
+        print(evidence["failure_reason"], evidence["simulation_window"])
 ```
 
 Without `verify=True`, a run that writes no plan HDF, or whose compute messages

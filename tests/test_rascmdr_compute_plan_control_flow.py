@@ -1117,6 +1117,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
             "hdf_open_error": None,
             "plan_information_present": None,
             "compute_messages_present": None,
+            "compute_messages_error": None,
             "complete_process_record": None,
             "simulation_window": None,
             "complete": None,
@@ -1126,6 +1127,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
                 "no plan HDF (TestProject.p01.hdf) to judge; verify=True "
                 "requires one"
             ),
+            "hdf_updated_by_run": None,
         },
     }
 
@@ -2409,6 +2411,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
 
     def fake_async_wait(*args, **kwargs):
         async_wait_calls.append((args, kwargs))
+        # The delegated solver rewrites the plan HDF before it verifies.
+        write_minimal_plan_hdf(hdf_path, marker="this run")
         return True
 
     monkeypatch.setattr(
@@ -2529,10 +2533,16 @@ def test_compute_plan_treats_verified_hdf_after_normal_return_as_success(
         staticmethod(lambda plan_path: None),
     )
     _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+
+    def fake_async_wait(*args, **kwargs):
+        # The delegated solver rewrites the plan HDF before it verifies.
+        write_minimal_plan_hdf(hdf_path, marker="this run")
+        return True
+
     monkeypatch.setattr(
         RasCmdr,
         "_wait_for_async_plan_completion",
-        staticmethod(lambda *args, **kwargs: True),
+        staticmethod(fake_async_wait),
     )
 
     result = RasCmdr.compute_plan(
@@ -4091,17 +4101,28 @@ def _write_plan_hdf_with_clock(
     output_hours=48.0,
     output_minutes=60,
     complete_process=True,
+    base_output_interval=None,
+    output_offsets_minutes=None,
 ):
-    """Write a plan HDF whose output clock covers ``output_hours``."""
+    """Write a plan HDF whose output clock covers ``output_hours``.
+
+    ``output_offsets_minutes`` replaces the regular clock with explicit
+    output times, in minutes after the simulation start; repeated values
+    model a seconds-only clock that repeats a timestamp.
+    """
     from datetime import timedelta
 
     import numpy as np
 
     end = _RUN_START + timedelta(hours=declared_hours)
-    steps = int(round(output_hours * 60 / output_minutes))
+    if output_offsets_minutes is None:
+        steps = int(round(output_hours * 60 / output_minutes))
+        output_offsets_minutes = [
+            output_minutes * index for index in range(steps + 1)
+        ]
     stamps = [
-        _RUN_START + timedelta(minutes=output_minutes * index)
-        for index in range(steps + 1)
+        _RUN_START + timedelta(minutes=offset)
+        for offset in output_offsets_minutes
     ]
     with h5py.File(path, "w") as hdf:
         info = hdf.create_group("Plan Data/Plan Information")
@@ -4109,12 +4130,20 @@ def _write_plan_hdf_with_clock(
             "%d%b%Y %H:%M:%S"
         )
         info.attrs["Simulation End Time"] = end.strftime("%d%b%Y %H:%M:%S")
+        if base_output_interval is not None:
+            info.attrs["Base Output Interval"] = base_output_interval
         clock = hdf.create_group(
             "Results/Unsteady/Output/Output Blocks/Base Output/"
             "Unsteady Time Series"
         )
+        # Strictly increasing numeric time, even where the seconds-only
+        # stamps repeat.
         clock["Time"] = np.asarray(
-            [(stamp - _RUN_START).total_seconds() / 86400.0 for stamp in stamps]
+            [
+                (stamp - _RUN_START).total_seconds() / 86400.0
+                + index * 1e-9
+                for index, stamp in enumerate(stamps)
+            ]
         )
         clock["Time Date Stamp"] = np.asarray(
             [stamp.strftime("%d%b%Y %H:%M:%S") for stamp in stamps],
@@ -4279,3 +4308,229 @@ def test_verify_completion_rejects_short_simulation_window(tmp_path):
     assert RasCmdr._verify_completion(
         _write_plan_hdf_with_clock(tmp_path / "full.p01.hdf")
     ) is True
+
+
+# --- Review follow-ups (PR #903) -------------------------------------------
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("base_output_interval", "expected"),
+    [(None, None), ("5MIN", True), ("1MIN", False)],
+)
+def test_single_row_clock_uses_configured_interval_or_is_not_judged(
+    tmp_path, base_output_interval, expected
+):
+    """A 2-minute run with 5-minute output stores only its first row."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "short_run.p01.hdf",
+        declared_hours=2 / 60,
+        output_offsets_minutes=[0],
+        base_output_interval=base_output_interval,
+    )
+
+    window = RasCmdr._inspect_simulation_window(path)
+
+    assert window["row_count"] == 1
+    assert window["shortfall_seconds"] == 120.0
+    assert window["window_complete"] is expected
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["complete"] is (expected is not False)
+    if base_output_interval is None:
+        assert window["output_interval_seconds"] is None
+        assert "interval is unknown" in window["detail"]
+    else:
+        assert window["output_interval_source"] == "Base Output Interval"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_repeated_seconds_only_stamps_do_not_shrink_the_interval(tmp_path):
+    """Distinct output times, not rows, set the inferred cadence."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "repeats.p01.hdf",
+        declared_hours=19 / 60,
+        output_offsets_minutes=[0, 0, 0, 0, 5, 10, 15],
+    )
+
+    window = RasCmdr._inspect_simulation_window(path)
+
+    # Seven rows would give 150 s; four distinct times give 300 s.
+    assert window["output_interval_seconds"] == 300.0
+    assert window["output_interval_source"] == "stored output times"
+    assert window["shortfall_seconds"] == 240.0
+    assert window["window_complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_late_starting_clock_is_still_checked_for_an_early_end(tmp_path):
+    late_short = _write_plan_hdf_with_clock(
+        tmp_path / "late_short.p01.hdf",
+        output_offsets_minutes=[60, 120],
+        base_output_interval="1HOUR",
+    )
+    late_full = _write_plan_hdf_with_clock(
+        tmp_path / "late_full.p01.hdf",
+        output_offsets_minutes=[60, 48 * 60],
+        base_output_interval="1HOUR",
+    )
+
+    short = RasCmdr._inspect_simulation_window(late_short)
+    full = RasCmdr._inspect_simulation_window(late_full)
+
+    assert short["reason"] == "start_not_observed"
+    assert short["window_complete"] is False
+    assert short["shortfall_seconds"] == 46 * 3600.0
+    evidence = RasCmdr._inspect_hdf_completion_evidence(late_short)
+    assert evidence["failure_reason"] == "simulation_window_incomplete"
+    assert full["reason"] == "start_not_observed"
+    assert full["window_complete"] is None
+    assert RasCmdr._inspect_hdf_completion_evidence(late_full)["complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_plan_information_must_be_a_group(tmp_path):
+    path = tmp_path / "malformed.p01.hdf"
+    with h5py.File(path, "w") as hdf:
+        hdf.create_group("Plan Data").create_dataset(
+            "Plan Information", data=[1]
+        )
+        hdf.require_group("Results/Summary").create_dataset(
+            "Compute Messages (text)",
+            data=[b"Complete Process\t1\r\n"],
+        )
+
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+
+    assert evidence["plan_information_present"] is False
+    assert evidence["complete"] is False
+    assert evidence["failure_reason"] == "plan_information_missing"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unreadable_hdf_evidence_keeps_only_the_file_name(tmp_path):
+    folder = tmp_path / "private project folder"
+    folder.mkdir()
+    path = _truncate(_write_plan_hdf_with_clock(folder / "Model.p01.hdf"))
+
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+
+    assert evidence["failure_reason"] == "result_hdf_unreadable"
+    assert "truncated" in evidence["hdf_open_error"]
+    assert "Model.p01.hdf" in evidence["failure_detail"]
+    for text in (evidence["hdf_open_error"], evidence["failure_detail"]):
+        assert "private project folder" not in text
+        assert str(tmp_path) not in text
+    # Some h5py builds embed the file name in the open error.
+    for message in (
+        f"Unable to open file (name = '{path}', errno = 2)",
+        f"cannot open {path} or {path.as_posix()} in {folder}",
+    ):
+        redacted = RasCmdr._redact_result_path(message, path)
+        assert "Model.p01.hdf" in redacted
+        assert "private project folder" not in redacted
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_message_read_errors(monkeypatch, tmp_path):
+    """Expected read errors are recorded; unexpected ones propagate."""
+    path = _write_plan_hdf_with_clock(tmp_path / "messages.p01.hdf")
+    hdf_results_plan = importlib.import_module(
+        "ras_commander.hdf.HdfResultsPlan"
+    ).HdfResultsPlan
+
+    def raise_os_error(_path):
+        raise OSError(f"cannot read {path}")
+
+    monkeypatch.setattr(
+        hdf_results_plan,
+        "get_compute_messages_hdf_only",
+        staticmethod(raise_os_error),
+    )
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["compute_messages_present"] is False
+    assert evidence["compute_messages_error"].startswith("OSError")
+    assert str(tmp_path) not in evidence["compute_messages_error"]
+
+    def raise_unexpected(_path):
+        raise RuntimeError("unexpected reader failure")
+
+    monkeypatch.setattr(
+        hdf_results_plan,
+        "get_compute_messages_hdf_only",
+        staticmethod(raise_unexpected),
+    )
+    with pytest.raises(RuntimeError, match="unexpected reader failure"):
+        RasCmdr._inspect_hdf_completion_evidence(path)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_fails_zero_exit_that_leaves_prior_hdf_unchanged(
+    monkeypatch, tmp_path
+):
+    """A complete HDF from an earlier run cannot pass for this run."""
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    hdf_path = _write_plan_hdf_with_clock(tmp_path / "TestProject.p01.hdf")
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *args, **kwargs: _cancellation_outcome()),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert hdf_path.is_file()
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "result_completion"
+    evidence = details["completion_evidence"]
+    assert evidence["hdf_updated_by_run"] is False
+    assert evidence["failure_reason"] == "result_hdf_not_updated"
+    assert "result_hdf_not_updated" in result.failure_reason
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_reports_incomplete_hdf_after_nonzero_exit(
+    monkeypatch, tmp_path
+):
+    """The incomplete HDF, not only the launcher code, is the failure."""
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    hdf_path = tmp_path / "TestProject.p01.hdf"
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        returncode=1,
+        on_wait=lambda: _truncate(_write_plan_hdf_with_clock(hdf_path)),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "_wait_for_async_plan_completion",
+        staticmethod(lambda *args, **kwargs: None),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *args, **kwargs: _cancellation_outcome()),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["launcher_returncode"] == 1
+    assert details["failure_stage"] == "result_completion"
+    assert details["failure_type"] == "IncompletePlanResultError"
+    evidence = details["completion_evidence"]
+    assert evidence["failure_reason"] == "result_hdf_unreadable"
+    assert "result_hdf_unreadable" in result.failure_reason
