@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasTauDem` runs on taudem-fast by default when it is installed.**
+  `get_taudem_info()` and `delineate()` take `engine="auto"` (the default, or the
+  `TAUDEM_ENGINE` environment variable), `"taudem-fast"` or `"taudem"`, and
+  `taudem_fast_path`. `"auto"` runs PitRemove, D8FlowDir, AreaD8, Threshold and
+  StreamNet on [taudem-fast](https://github.com/gpt-cmdr/TauDEM-fast), a Rust
+  port found through `taudem_fast_path`, `TAUDEM_FAST_EXE` or `PATH`. Without it,
+  they run on C++ TauDEM as before. taudem-fast needs no MPI. Its StreamNet
+  emulates `num_processes` ranks, so link numbers match a C++ run under
+  `mpiexec -n num_processes`. `TauDemDelineation` records `engine` and
+  `tool_engines`, and `taudem.log` names the engine. On the Logan test DEM, the
+  two engines wrote identical rasters and the same links, topology and
+  catchments. `get_taudem_info()["executables"]` now maps each tool to the
+  executable that runs it, and `cpp_executables` lists the C++ tools found.
+  Pass `engine="taudem"` to keep the previous behavior.
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux
