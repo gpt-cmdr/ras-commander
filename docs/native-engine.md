@@ -23,7 +23,7 @@ default mesh engine.
 | **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
-| **Mesh Engine** (fast-mesh, experimental) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh` executable; publication pending ([details](#mesh-engine)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Mesh Engine** (fast-mesh, experimental) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
 
 ## Choose an engine workflow
 
@@ -823,44 +823,92 @@ version, commit and executable SHA-256. A change to any of them makes it invalid
 HEC-RAS until you validate again.
 
 When a validation finds a gap, it writes a gap report. File an issue or prepare a pull request with it at
-[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh).
-That public repository is created after the v0.1.0 release. Until it exists, open
-the issue in [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues).
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues)
+(wrapper issues belong in [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues)).
 This is crowdsourced validation: the gap report holds no coordinates, values, paths or
 project names unless you opt in, and it is never posted automatically.
 
 The step-by-step procedure is in
 [Validating, approving and reporting gaps for fast-mesh](user-guide/fast-mesh-validation.md).
 
-### Evidence so far
+### Evidence and limits (0.1.0)
 
-On the RAS Commander side, `validate_mesh` reported 15/15 identical tables against
-HEC-RAS 7.0.1 on two HEC example projects. The runs used stored seeds and
-fast-mesh 0.1.0-rc.1:
+On the RAS Commander wrapper side, `RasEngineQualification.validate_mesh` reported 15/15
+identical tables against HEC-RAS 7.0.1 on two HEC example projects using stored seeds:
 
 | Project | Geometry | Real cells | Tables identical |
 |---|---|---|---|
 | Muncie | g02 | 5,391 | 15 / 15 |
 | BaldEagleCrkMulti2D | g10 | 5,330 | 15 / 15 |
 
-fast-mesh's own corpus results, and its register of known gaps, are published with the
-engine. The `--repair` path, generated seeds and larger models have not been
-qualified through this API yet.
+Engine qualification for `ras-commander-fast-mesh` **0.1.0**:
+
+- **Reference fixtures (`legacy-compare`):** 93 fixtures with mesher inputs pass stored-
+  and generated-seed checks (`legacy_matches_reference_topology`).
+- **Expanded corpus (34 areas, 11 to 1,511,766 cells):** 32 of 34 areas match all 15
+  native HEC-RAS 7.0.1 geometry HDF mesh tables byte for byte from stored seeds
+  (`hec701-exact`), including the 1.5M-cell eBFE area (`Cummins2D`, 1,511,766 cells,
+  15/15 stored-seed and 15/15 generated-seed with `--repair` on Windows). All 32 areas
+  under the 600k-cell cap mesh with `ras2025-exact`. Output is identical between 1 thread
+  and the default thread count across all runs.
+- **RAS2025 controls:** 134 native RAS2025 projects read (129 bit-exact facepoints, with
+  documented exceptions unchanged) and 142 face-centric parity controls (1,704 compared
+  fields) match.
+
+Stated limits in 0.1.0:
+
+- **Stored-seed corpus residuals:** LBSG_503 matches 13/15 native tables, and the
+  1.05M-cell LWI area matches 11/15 (`L701-21`).
+- **Curved RAS2025 channels (`FC-05`):** short, strongly curved RAS2025 channel regions
+  can fail to mesh on both quad paths.
+- **Non-Windows `--out-dir` publishing (`EXP-05`):** on Linux and other non-Windows hosts,
+  the directory rename is not race-free against an empty directory created at the
+  destination after the preflight check.
+- **Platform helper (`netpow32.exe`):** the deterministic x86 `Math.Pow` helper runs on
+  Windows only. Linux builds cannot invoke it and withhold the `official_equivalent` label
+  when x86 helper calls are needed.
+- **Out of scope for 0.1.0:** `hec701-fast`, `ras2025-fast`, and `rascmdr-7x` profiles.
+  See the engine's [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/known-gaps.md)
+  register for the full list. The `--repair` path, generated seeds, and larger models
+  should still be validated on your project before relying on the engine.
 
 ### Installation and discovery {#mesh-installation}
 
-The engine ships as a wheel that installs the `ras-commander-fast-mesh` executable,
-plus `netpow32.exe` on Windows. RAS Commander drives it as a subprocess; this does not
-launch HEC-RAS. The `fast-mesh` extra pins `ras-commander-fast-mesh>=0.1,<0.2`:
+!!! note "Published on PyPI and crates.io"
+    The current release of `ras-commander-fast-mesh` is **0.1.0** (MIT license):
+    [PyPI](https://pypi.org/project/ras-commander-fast-mesh/),
+    [crates.io](https://crates.io/crates/ras-commander-fast-mesh), and
+    [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)
+    ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/CHANGELOG.md)).
+
+The engine ships as a Python wheel that installs the `ras-commander-fast-mesh` executable
+(plus the verified `netpow32.exe` helper on Windows), and as a Rust crate on crates.io.
+RAS Commander drives the executable as a subprocess; this does not launch HEC-RAS.
+
+Install with `pip` through the `fast-mesh` extra (pins `ras-commander-fast-mesh>=0.1.0,<0.2`)
+or directly from PyPI:
 
 ```bash
 pip install "ras-commander[fast-mesh]"
+# or install the standalone engine wheel directly:
+pip install ras-commander-fast-mesh
 ```
 
-!!! note "Publication pending"
-    `ras-commander-fast-mesh` is not on PyPI yet, so the extra cannot install until
-    the first release is published. It is left out of the `full` and `all` extras
-    until then, so those installs keep working.
+Or install/use the Rust crate from crates.io:
+
+```bash
+cargo install ras-commander-fast-mesh --features hdf5
+# or add it as a Rust dependency:
+cargo add ras-commander-fast-mesh
+```
+
+Wheels are published for Windows x64 (`win_amd64`) and Linux x86_64
+(`manylinux_2_28_x86_64`, glibc 2.28+). The `fast-mesh`, `full`, and `all` extras use
+an OS/architecture environment marker so macOS and non-x86_64 hosts skip the dependency;
+Linux x86_64 hosts using musl or glibc older than 2.28 still match the marker and cannot
+use the `manylinux_2_28_x86_64` wheel (use `pip install --only-binary :all:` or install
+without the `fast-mesh` extra on those hosts). HEC-RAS (`engine="native"`) remains the
+default mesh engine even when the wheel is installed.
 
 The executable is found in this order:
 1. an explicit `engine_path=`;

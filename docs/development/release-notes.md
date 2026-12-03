@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`ras-commander-fast-mesh` 0.1.0 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`).**
+  `pip install "ras-commander[fast-mesh]"` (and the `full` and `all` extras) now installs
+  `ras-commander-fast-mesh>=0.1.0,<0.2` on Windows x64 and Linux x86_64
+  (`manylinux_2_28_x86_64`, glibc 2.28+) wheels. macOS and non-x86_64 hosts are skipped by
+  the environment marker (Linux x86_64 hosts with musl or glibc older than 2.28 still match
+  the marker; pass `--only-binary :all:` or omit `fast-mesh` there). Install hints,
+  gap-report repository metadata (`REPOSITORY_STATUS`), and the
+  [Experimental mesh engine](../native-engine.md#mesh-engine) documentation now point to the
+  public repository
+  ([gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)),
+  [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
+  [crates.io](https://crates.io/crates/ras-commander-fast-mesh). Native HEC-RAS
+  (`engine="native"`) remains the default mesh engine.
+
 ### 0.125.1 — 2026-12-03
 
 - **taudem-fast now installs with ras-commander.** On Windows x64 and Linux
