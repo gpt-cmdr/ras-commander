@@ -27,7 +27,14 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
     metadata = _setup_metadata(monkeypatch)
 
     assert metadata["install_requires"][:3] == ["h5py", "numpy", "pandas"]
-    assert len(metadata["install_requires"]) == 4
+    # The other two are platform-marked binary engines: fast-hdf and taudem-fast
+    # (the RasTauDem default engine; its wheels carry only the executable).
+    assert len(metadata["install_requires"]) == 5
+    assert metadata["install_requires"][3].startswith("ras-commander-fast-hdf>=")
+    assert metadata["install_requires"][4] == (
+        'taudem-fast>=0.1.1,<0.2; (platform_system == "Windows" and platform_machine == "AMD64")'
+        ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+    )
     expected = [
         "psutil>=5.6.6",
         'pywin32>=227; sys_platform == "win32"',

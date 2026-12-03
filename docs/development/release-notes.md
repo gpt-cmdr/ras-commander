@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **taudem-fast now installs with ras-commander.** On Windows x64 and Linux
+  x86_64, `pip install ras-commander` installs the
+  [`taudem-fast`](https://pypi.org/project/taudem-fast/) package
+  (`taudem-fast>=0.1.1,<0.2`), which carries the release executable, so
+  `RasTauDem`'s default `engine="auto"` runs on taudem-fast with no download or
+  `PATH` setup. `RasTauDem` finds it after `taudem_fast_path` and
+  `TAUDEM_FAST_EXE` and before `PATH`, from the package's install record
+  (`importlib.metadata`); the GPL package is never imported, and the executable
+  only runs as a separate process. `get_taudem_info()["taudem_fast_source"]` is
+  `"taudem-fast package"` when it is used. Other platforms are unchanged.
 ### 0.125.0 — 2026-12-03
 
 One default change: `RasTauDem` runs the TauDEM tools on taudem-fast when it is

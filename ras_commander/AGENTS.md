@@ -44,7 +44,10 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   ports pitremove, d8flowdir, aread8, threshold, streamnet, dinfflowdir and
   areadinf (without `-o`); every other TauDEM tool is C++ only. Keep the engine
   recorded in results and logs. TauDEM and taudem-fast are GPL-3 and only ever
-  run as separate processes: never import, link, vendor or install them. Keep
+  run as separate processes: never import, link or vendor them. The `taudem-fast`
+  PyPI package is a dependency on Windows x64 and Linux x86_64 only so pip
+  installs its executable; `RasTauDem` finds it from the package's install record
+  (`importlib.metadata`) and never imports it. Never install C++ TauDEM. Keep
   `RasTauDem` lazily exported so `import ras_commander.terrain` does not load
   geopandas.
 

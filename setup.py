@@ -28,6 +28,10 @@ FAST_HDF_WHEEL_MARKER = (
 # There are no macOS wheels; macOS users can build it from the sdist with
 # `pip install ras-commander-fast-dss` and a Rust toolchain.
 FAST_DSS_REQUIREMENT = 'ras-commander-fast-dss>=0.1.2,<0.2'
+# taudem-fast (Rust TauDEM) is RasTauDem's default engine. Its wheels carry the
+# executable for Windows x64 and Linux x86_64 only (no sdist), so the marker
+# matches FAST_MAP_WHEEL_MARKER. Elsewhere RasTauDem uses C++ TauDEM.
+TAUDEM_FAST_REQUIREMENT = 'taudem-fast>=0.1.1,<0.2'
 FAST_DSS_WHEEL_MARKER = (
     'platform_python_implementation == "CPython" and ('
     '(platform_system == "Windows" and platform_machine == "AMD64")'
@@ -59,6 +63,7 @@ CORE_DEPENDENCIES = [
     'numpy',
     'pandas',
     f'{FAST_HDF_REQUIREMENT}; {FAST_HDF_WHEEL_MARKER}',
+    f'{TAUDEM_FAST_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
 ]
 
 COMPUTE_DEPENDENCIES = [

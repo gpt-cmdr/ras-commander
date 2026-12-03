@@ -147,9 +147,9 @@ inflates peak velocity to ~25 fps.
 
 **Extra prerequisite for delineation:** **taudem-fast** (the default when found) or C++
 **TauDEM 5.x**. taudem-fast is a Rust port of the five tools that runs each one in a single
-multithreaded process without MPI. Download the release for your platform from
-[TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases), check it against
-`SHA256SUMS`, and put `taudem-fast` on PATH, set `TAUDEM_FAST_EXE`, or pass `--taudem-fast`.
+multithreaded process without MPI. On Windows x64 and Linux x86_64 it installs with
+ras-commander ([`taudem-fast` on PyPI](https://pypi.org/project/taudem-fast/)); elsewhere put
+it on PATH, set `TAUDEM_FAST_EXE`, or pass `--taudem-fast`.
 Without it, the script uses the C++ binaries (`PitRemove`, `D8FlowDir`, `AreaD8`, `Threshold`,
 `StreamNet`) on PATH or in `--taudem-dir`, with **MS-MPI** (`mpiexec`) for multi-process runs
 (optional — falls back to a single process). `--engine taudem-fast` or `--engine taudem`

@@ -11,10 +11,9 @@ Stream definition is a flow-accumulation threshold (``--stream-area-km2``).
 
 Prerequisites (external, not pip), one of:
   * taudem-fast (default when found) — the Rust port of these five tools, one
-    multithreaded process, no MPI. Download the release archive for your platform
-    from https://github.com/gpt-cmdr/TauDEM-fast/releases, check it against
-    SHA256SUMS, and put taudem-fast on PATH, set TAUDEM_FAST_EXE, or pass
-    --taudem-fast.
+    multithreaded process, no MPI. `pip install ras-commander` installs it on
+    Windows x64 and Linux x86_64 (`pip install taudem-fast`); elsewhere put it on
+    PATH, set TAUDEM_FAST_EXE, or pass --taudem-fast.
   * TauDEM 5.x binaries on PATH (PitRemove, D8FlowDir, AreaD8, Threshold,
     StreamNet) — https://hydrology.usu.edu/taudem/ — with MS-MPI (mpiexec) on
     PATH for multi-process runs (optional; falls back to a single process if
@@ -28,6 +27,7 @@ DEM's CRS (use the model's feet CRS so they drop straight into the .g## text).
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import shutil
@@ -52,7 +52,7 @@ def _which(name: str, exe_dir: Path | None) -> str:
 
 
 def _find_taudem_fast(path: Path | None) -> str | None:
-    """taudem-fast from --taudem-fast, then TAUDEM_FAST_EXE, then PATH."""
+    """taudem-fast from --taudem-fast, then TAUDEM_FAST_EXE, then the taudem-fast package, then PATH."""
     named = path or (Path(os.environ["TAUDEM_FAST_EXE"]) if os.environ.get("TAUDEM_FAST_EXE") else None)
     if named:
         if named.is_dir():
@@ -61,6 +61,12 @@ def _find_taudem_fast(path: Path | None) -> str | None:
         if not named.is_file():
             raise FileNotFoundError(f"taudem-fast not found: {named}")
         return str(named)
+    try:  # the taudem-fast PyPI package's executable, from its install record
+        for record in importlib.metadata.distribution("taudem-fast").files or []:
+            if record.name in ("taudem-fast", "taudem-fast.exe") and Path(record.locate()).is_file():
+                return str(Path(record.locate()).resolve())
+    except importlib.metadata.PackageNotFoundError:
+        pass
     return shutil.which("taudem-fast") or shutil.which("taudem-fast.exe")
 
 
@@ -289,7 +295,7 @@ def main():
     ap.add_argument("--engine", choices=("auto", "taudem-fast", "taudem"), default="auto",
                     help="auto (default): taudem-fast when found, else C++ TauDEM")
     ap.add_argument("--taudem-fast", type=Path, default=None,
-                    help="taudem-fast executable or its folder (else TAUDEM_FAST_EXE, then PATH)")
+                    help="taudem-fast executable or its folder (else TAUDEM_FAST_EXE, the taudem-fast package, then PATH)")
     ap.add_argument("--plot", type=Path, default=None,
                     help="also write a diagnostic PNG (hillshade + domain + streams + thalweg)")
     args = ap.parse_args()
