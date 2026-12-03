@@ -818,3 +818,38 @@ def test_rust_route_recovers_deferred_plan_settings(stub_project, fake_engine, g
     assert result.success and result.preprocess_engine["engine_used"] == "rust"
     assert plan_file.read_bytes() == original
     assert not backup.exists() and not manifest.exists()
+
+
+
+def _break_baseline_and_restore(monkeypatch, geom, failure):
+    """Make the post-write baseline unreadable and the restore fail as ``failure``."""
+    real_copy2 = rp.shutil.copy2
+
+    def copy2(src, dst, *args, **kwargs):
+        restoring = str(src).endswith(".pre-rust.bak") and Path(dst) == geom
+        if restoring and failure == "disk":
+            raise OSError(28, "No space left on device")
+        out = real_copy2(src, dst, *args, **kwargs)
+        if restoring and failure == "mismatch":
+            with open(dst, "ab") as stream:  # the restored copy is not the original
+                stream.write(b"garbage")
+        return out
+
+    def unreadable(path, names):
+        raise OSError("cannot reopen the geometry HDF")
+
+    monkeypatch.setattr(rp.shutil, "copy2", copy2)
+    monkeypatch.setattr(pe, "_hash_datasets", unreadable)
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "disk"])
+def test_failed_restore_keeps_the_backup_and_names_it(geom, ras_702, fake_engine, monkeypatch, failure):
+    """Review (CodeRabbit): the backup survives a restore that fails or does not match."""
+    _break_baseline_and_restore(monkeypatch, geom, failure)
+    with pytest.raises(RustPreprocessError) as info:
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="auto", rust_engine_path=fake_engine)
+    backups = list(geom.parent.glob("*.pre-rust.bak"))
+    assert len(backups) == 1 and str(backups[0]) in str(info.value)
+    assert "the backup is kept" in str(info.value)
+    expected = "does not match the original" if failure == "mismatch" else "No space left on device"
+    assert expected in str(info.value)

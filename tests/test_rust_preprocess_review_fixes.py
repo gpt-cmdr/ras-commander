@@ -360,3 +360,86 @@ def test_compute_budget_includes_the_geometry_checks(geom, tmp_path, monkeypatch
     info = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t")
     rp.compute_rust_experimental(geom, out_path=tmp_path / "out" / geom.name, engine_exe=info, timeout=30.0)
     assert seen and seen[0] <= 29.0
+
+
+# --- Round 4 (CodeRabbit) -----------------------------------------------------------
+
+
+class _Clock:
+    """A controllable perf_counter for rp; every other time function is the real one."""
+
+    def __init__(self):
+        import time as _time
+
+        self._time = _time
+        self.now = 0.0
+
+    def perf_counter(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(self._time, name)
+
+
+def test_negative_packed_counts_fall_back_to_whole_array_comparison():
+    info = np.array([[0, 2], [2, -1], [1, 1]])
+    values = np.array([[1.0], [2.0]], np.float32)
+    assert not rp._contiguous(info) and not rp._covers(info, values)
+    assert not rp._covers(np.array([[-1, 1], [0, 1]]), values)
+    cmp = rp._compare_packed("A", "Faces Area Elevation Values", "product", info, values, info,
+                             values.copy(), None, {}, 20)
+    assert cmp.passed is True and any("does not cover" in label for label in cmp.labels)
+    assert rp._differing_owners("Faces Profile Info", {"Faces Profile Info": info},
+                                {"Faces Profile Info": info}) is None
+
+
+def test_write_bundle_overrun_during_the_final_hash_rolls_back(geom, tmp_path, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(rp, "time", clock)
+    real_sha = rp._sha256
+    calls = []
+
+    def sha(path):
+        calls.append(path)
+        if len(calls) == 2:  # the post-write hash runs past the deadline
+            clock.now = 10.0
+        return real_sha(path)
+
+    monkeypatch.setattr(rp, "_sha256", sha)
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="geometry HDF was restored"):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"), deadline=5.0)
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+def test_component_write_back_overrun_restores_the_target(geom, tmp_path, monkeypatch):
+    """The staged 1D path: an overrun while replacing the target restores it."""
+    scripts = tmp_path / "scripts" / "xs_tables"
+    scripts.mkdir(parents=True)
+    (scripts / "write_back.py").write_text(
+        "import json, shutil, sys\n"
+        "staged, bundle, written = sys.argv[1:4]\n"
+        "shutil.copy2(staged, written)\n"
+        "json.dump({'datasets_written': [], 'connectivity_groups_replaced': []},"
+        " open(sys.argv[sys.argv.index('--receipt') + 1], 'w'))\n", encoding="utf-8")
+    monkeypatch.setenv(rp.ENGINE_SCRIPTS_ENV_VAR, str(tmp_path / "scripts"))
+    bundle = tmp_path / "bundle"
+    (bundle / "1d").mkdir(parents=True)
+    (bundle / "manifest.json").write_text(json.dumps({"areas": [], "datasets": [],
+                                                      "one_d": {"bundle": "1d"}}), encoding="utf-8")
+    clock = _Clock()
+    monkeypatch.setattr(rp, "time", clock)
+    real_replace = rp.os.replace
+
+    def replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst) == geom:  # the target was replaced, then the budget ran out
+            clock.now = 10.0
+
+    monkeypatch.setattr(rp.os, "replace", replace)
+    info = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t")
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="restored from its backup"):
+        rp._write_component_bundle(geom, bundle, info, timeout=5.0)
+    monkeypatch.undo()
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))

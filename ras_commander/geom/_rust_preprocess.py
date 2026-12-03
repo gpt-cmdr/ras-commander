@@ -994,6 +994,9 @@ def _write_component_bundle(
             os.utime(staged, ns=(original.st_atime_ns, original.st_mtime_ns))
         if _sha256(target) != source_sha:
             raise RustPreprocessError(f"{target} changed during component write-back")
+        if deadline is not None and time.perf_counter() > deadline:
+            raise RustPreprocessError("the time budget ran out before the component write-back replaced "
+                                      f"{target.name}; it was not changed")
         with tempfile.NamedTemporaryFile(prefix=target.name + ".", suffix=".pre-rust.bak",
                                          dir=target.parent, delete=False) as stream:
             backup = Path(stream.name)
@@ -1003,6 +1006,11 @@ def _write_component_bundle(
         except BaseException:
             backup.unlink(missing_ok=True)
             raise
+    # Last step before success: an overrun during the replacement restores the target.
+    if deadline is not None and time.perf_counter() > deadline:
+        _restore(backup, target, source_sha)
+        raise RustPreprocessError("the time budget ran out during the component write-back; "
+                                  f"{target.name} was restored from its backup")
     receipt.update(backup=str(backup), geometry=str(target), component_datasets=products,
                    connectivity_groups=connectivity_groups, land_cover_regions=region_record,
                    notices=manifest.get("notices", []), corrections=manifest.get("corrections", []))
@@ -1349,19 +1357,43 @@ def log_corrections(corrections: Sequence[Mapping[str, Any]], where: str) -> Non
             where, c.get("id"), c.get("name") or c.get("id"), affected_scope(c))
 
 
-def _restore(backup: Path, target: Path) -> None:
-    """Restore ``target`` from ``backup``; a failed h5py close can hold the file briefly."""
+def _restore(backup: Path, target: Path, expected_sha256: Optional[str] = None) -> None:
+    """Restore ``target`` from ``backup``; remove the backup only once the restore is proved.
+
+    A failed h5py close can hold the file briefly, so a ``PermissionError``
+    is retried. With ``expected_sha256`` the restored file must match it. Any
+    failure raises :class:`RustPreprocessError` naming the backup, which is kept.
+    """
     import gc
 
+    def keep(reason: str, cause: Optional[BaseException] = None) -> RustPreprocessError:
+        error = RustPreprocessError(
+            f"could not restore {target} from its backup {backup} ({reason}); the backup is kept: "
+            "restore it manually")
+        error.__cause__ = cause
+        return error
+
+    last: Optional[BaseException] = None
     for attempt in range(5):
         try:
             shutil.copy2(backup, target)
-            backup.unlink(missing_ok=True)
-            return
-        except PermissionError:
+            break
+        except PermissionError as exc:
+            last = exc
             gc.collect()
             time.sleep(0.5 * (attempt + 1))
-    raise RustPreprocessError(f"could not restore {target} from its backup {backup}; restore it manually")
+        except OSError as exc:
+            raise keep(str(exc), exc)
+    else:
+        raise keep(str(last), last)
+    if expected_sha256 is not None:
+        try:
+            restored = _sha256(target)
+        except OSError as exc:
+            raise keep(f"the restored file cannot be read: {exc}", exc)
+        if restored != expected_sha256:
+            raise keep("the restored file does not match the original")
+    backup.unlink(missing_ok=True)
 
 
 def _attribute_snapshot(path: Path) -> Dict[str, bytes]:
@@ -1590,17 +1622,19 @@ def write_bundle(
                 logger.warning("%s/%s: %s", area, LAST_COMPUTED_ATTR, v[LAST_COMPUTED_ATTR]["note"])
         if restore_mtime:
             os.utime(geom_hdf, ns=(st.st_atime_ns, st.st_mtime_ns))
+        sha_after = _sha256(geom_hdf)
+        # Last step before success: an overrun anywhere above rolls back.
         check_deadline("during the write-back; the geometry HDF was restored")
         rec.update(
             datasets_tracked=len(before),
             datasets_written=len(written),
             datasets_changed=changed,
-            sha256_after=_sha256(geom_hdf),
+            sha256_after=sha_after,
             mtime_restored=restore_mtime,
             backup=str(backup),
         )
     except BaseException:
-        _restore(backup, geom_hdf)
+        _restore(backup, geom_hdf, rec.get("sha256_before"))
         raise
     return rec
 
@@ -1990,6 +2024,8 @@ def _contiguous(info: np.ndarray) -> bool:
     info = np.asarray(info).astype(np.int64)
     if info.shape[0] == 0:
         return True
+    if info.ndim != 2 or info.shape[1] < 2 or (info[:, :2] < 0).any():
+        return False  # negative offsets or counts are not a packed layout
     if int(info[0, 0]) != 0:
         return False
     return info.shape[0] < 2 or bool(np.array_equal(info[1:, 0], info[:-1, 0] + info[:-1, 1]))

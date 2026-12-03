@@ -429,8 +429,10 @@ def select_and_run_rust(
         written_attributes = _hash_group_attributes(geom_hdf, sorted(set(written)))
     except Exception as exc:
         if backup is not None and backup.is_file():
-            rp._restore(backup, geom_hdf)  # raises, keeping the backup, if it cannot restore
-            restored = unchanged()
+            # Raises RustPreprocessError, keeping the backup, unless the
+            # restored file matches the original checksum.
+            rp._restore(backup, geom_hdf, before_sha)
+            restored = True
         else:
             restored = False
         failure = rp.RustPreprocessError(
