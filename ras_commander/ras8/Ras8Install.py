@@ -1,5 +1,9 @@
 """Locate Ras8 installations.
 
+EXPERIMENTAL: the Ras8 API is subject to change without notice or backwards
+compatibility and always tracks the latest Ras8 beta. Only
+``SUPPORTED_BUILD`` is supported; older builds are not.
+
 Ras8 ships as a portable folder (no installer, registry, or PATH
 entry). Its command-line driver is named ``ras.exe`` -- the same name as the
 HEC-RAS 6.x/7.x solver -- so a folder is accepted only when ``ras.exe`` sits
@@ -11,8 +15,10 @@ Search order:
 2. ``RAS_COMMANDER_RAS8_ROOT`` -- an install folder, or a folder whose
    immediate subfolders are install folders (one per build).
 3. ``%LOCALAPPDATA%\\CLB\\hec-ras-8\\<build>`` -- the CLB side-by-side
-   convention for extracted beta archives, then the older
-   ``%LOCALAPPDATA%\\CLB\\hec-ras-2025\\<build>`` folder.
+   convention for extracted beta archives.
+
+When several builds are present the newest is used. A build other than
+``SUPPORTED_BUILD`` logs a warning.
 """
 
 from __future__ import annotations
@@ -32,6 +38,9 @@ logger = get_logger(__name__)
 
 ENV_EXE = "RAS_COMMANDER_RAS8_EXE"
 ENV_ROOT = "RAS_COMMANDER_RAS8_ROOT"
+
+#: The only Ras8 build this API is aligned with (latest HEC beta, 2026-08-31).
+SUPPORTED_BUILD = "0.1.0.5048"
 
 INSTALL_COLUMNS = ["build", "ras_exe", "migrate_exe", "install_dir", "source"]
 
@@ -82,7 +91,6 @@ class Ras8Install:
         local = os.environ.get("LOCALAPPDATA")
         if local:
             roots.append(Path(local) / "CLB" / "hec-ras-8")
-            roots.append(Path(local) / "CLB" / "hec-ras-2025")
         return roots
 
     @staticmethod
@@ -137,17 +145,16 @@ class Ras8Install:
 
     @staticmethod
     @log_call
-    def resolve(ras_exe: Optional[Union[str, Path]] = None, build: Optional[str] = None) -> Path:
+    def resolve(ras_exe: Optional[Union[str, Path]] = None) -> Path:
         """Resolve a Ras8 ``ras.exe``.
 
         Args:
-            ras_exe: Explicit ``ras.exe`` path or install folder. Validated
-                against the Ras8 layout.
-            build: Exact build string (for example ``"0.1.0.5048"``) to select
-                among discovered installs. Defaults to the newest.
+            ras_exe: Explicit ``ras.exe`` path or install folder, validated
+                against the Ras8 layout. Defaults to the newest discovered
+                install.
 
         Raises:
-            Ras8NotFoundError: No matching installation was found.
+            Ras8NotFoundError: No installation was found.
         """
         if ras_exe is not None:
             candidate = Path(ras_exe)
@@ -157,19 +164,22 @@ class Ras8Install:
                     f"{candidate} is not a Ras8 install: expected ras.exe, ras.dll, "
                     f"and migrate.exe in {folder}."
                 )
-            return folder / "ras.exe"
-
-        installs = Ras8Install.find_installations()
-        if build is not None:
-            installs = installs[installs["build"] == build]
-        if installs.empty:
-            searched = [str(p) for p in Ras8Install.default_search_roots()]
-            raise Ras8NotFoundError(
-                "No Ras8 installation found"
-                + (f" for build {build}" if build else "")
-                + f". Searched {searched}; set {ENV_EXE} or {ENV_ROOT}, or pass ras_exe."
+            chosen = folder / "ras.exe"
+        else:
+            installs = Ras8Install.find_installations()
+            if installs.empty:
+                searched = [str(p) for p in Ras8Install.default_search_roots()]
+                raise Ras8NotFoundError(
+                    f"No Ras8 installation found (supported build {SUPPORTED_BUILD}). "
+                    f"Searched {searched}; set {ENV_EXE} or {ENV_ROOT}, or pass ras_exe."
+                )
+            chosen = Path(installs["ras_exe"].iloc[0])
+        build = Ras8Install.build_from_path(chosen.parent)
+        if build is not None and build != SUPPORTED_BUILD:
+            logger.warning(
+                "Ras8 build %s is not the supported build %s; the Ras8 API tracks only the latest beta.",
+                build, SUPPORTED_BUILD,
             )
-        chosen = Path(installs["ras_exe"].iloc[0])
         logger.debug("Resolved Ras8 ras.exe: %s", chosen)
         return chosen
 

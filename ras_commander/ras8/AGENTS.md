@@ -11,24 +11,32 @@ modules, environment variables, schemas, and docs, following the existing
 `RasPrj`/`RasCmdr` naming. Mention HEC's product name only where a reader
 needs it to find HEC material.
 
-## Status
+## Experimental policy
 
-Experimental. Ras8 is in beta, and HEC has not published an API.
-This subpackage is ras-commander's API for Ras8, in the same role
-`RasCmdr`, `RasPrj`, and `Hdf*` serve for HEC-RAS 4.x-7.x. It is not exported
-from the top-level `ras_commander` namespace until the surface stabilizes.
+**Every Ras8 API is experimental.** It is subject to change without notice
+and without backwards compatibility, and it always tracks the latest Ras8
+beta. Only `Ras8Install.SUPPORTED_BUILD` (currently `0.1.0.5048`, HEC's
+2026-08-31 beta) is supported. When HEC ships a new beta:
 
-As of 2026-12-03:
+1. Update `SUPPORTED_BUILD`.
+2. Re-read the help tree (`Ras8Cli.help(...)` for every group and command)
+   and change wrappers to the new forms. Delete the old forms; do not keep
+   compatibility paths for earlier builds.
+3. Re-run the live test (`RAS_COMMANDER_RUN_RAS8_LIVE=1`).
 
-- HEC's product page lists "a documented, public API" as a goal; it is not on
-  the published roadmap. A Fall 2024 HEC News article promised a selected,
-  documented C# API and command-line compute and mapping.
-- No release note through Beta 0.1.0.5048 (2026-08-31) announces an API,
-  Python interface, plugins, or scripting.
-- The shipped automation surface is the `ras.exe` and `migrate.exe`
-  command-line drivers (CommandLineParser verbs) and the project files.
+The subpackage is not exported from the top-level `ras_commander` namespace.
+
+## Status (2026-12-03)
+
+- HEC has not published an API. Its product page lists "a documented,
+  public API" as a goal; no release note through 0.1.0.5048 announces one.
+- The automation surface is the `ras.exe` and `migrate.exe` command-line
+  drivers plus the project files. `ras.exe` is organized into command groups
+  (`project`, `plan`, `result`, `geometry`, `terrain`, `boundarycondition`,
+  `sample`, `raster`, `h5`, `helpers`, `s3`, `benchmark`), and most `info`
+  and `list-*` commands emit JSON with `--format Json`.
 - There is no COM controller, external plugin loader, scripting host, or
-  network server. Named pipes connect only HEC's own processes.
+  network server.
 
 ## Architecture
 
@@ -36,55 +44,84 @@ As of 2026-12-03:
   `ras.exe`, `ras.dll`, and `migrate.exe` are side by side, so a HEC-RAS
   6.x/7.x `Ras.exe` is never mistaken for Ras8. Search order:
   `RAS_COMMANDER_RAS8_EXE`, `RAS_COMMANDER_RAS8_ROOT`, then
-  `%LOCALAPPDATA%\CLB\hec-ras-8\<build>`, then the older
-  `%LOCALAPPDATA%\CLB\hec-ras-2025\<build>` folder.
-- `Ras8Cli` - the only code path that launches Ras8 executables.
-  Arguments go as a list, never through a shell.
+  `%LOCALAPPDATA%\CLB\hec-ras-8\<build>`. The newest build wins; any build
+  other than `SUPPORTED_BUILD` logs a warning.
+- `Ras8Cli` - the only code path that launches Ras8 executables. Arguments
+  go as a list, never through a shell. Info methods return parsed JSON.
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
-  `init_ras_project()`. Read the `.ras` XML and inventory component folders
-  into `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute
-  names follow `RasPrj` (`project_folder`, `project_name`, `prj_file`,
-  `initialized`). There is no global Ras8 project object; pass
-  `ras_object=` to `Ras8Cli` methods.
+  `init_ras_project()`. Read the `.ras` XML and inventory `.h5` layers into
+  `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute names
+  follow `RasPrj` (`project_folder`, `project_name`, `prj_file`,
+  `initialized`). There is no global Ras8 project object; pass `ras_object=`
+  to `Ras8Cli` methods.
+
+## Observed behavior (0.1.0.5048)
+
+- Exit code 0 on success, -1 (4294967295 on Windows) on failure, with
+  `FAIL: <step>` lines; `Ras8CliResult.failed_steps` collects them.
+- `plan prepare` writes `Plans/<plan>/<plan>.r2r.h5`. `plan prepare` and
+  `plan solve` write property tables back into the geometry `.h5`.
+- `plan solve` on a plan writes `Results/<plan>.h5`, or `<plan> (Result).h5`
+  / a numbered copy when that exists (`--if-exists` controls this).
+- `result map` infers terrain, cell size, and projection from the parent
+  project; `--dry-run` reports them.
+- `migrate ... --generate-1d-lines if-needed|yes` saves lines into the
+  source 6.x HDF files. `Ras8Cli` refuses this unless
+  `allow_source_modification=True`.
+- HEC's "Tabletop" sample fails to prepare on this build (its boundary
+  condition does not cover the plan window). "Culverts Example - Tulsa"
+  prepares, solves (about 20 s), and maps.
+- `migrate project` on RasExamples "Muncie" (6.x) succeeds in about 2 s and
+  `init_ras8_project` loads the result, but the migrated plans have no
+  boundary-condition association and the geometries have no terrain or
+  Manning's n association, so `plan solve` fails at "Prepare Geometry"
+  until those are set. Steady flow files are not migrated.
+- Command-line runs showed no Terms and Conditions prompt. The GUI
+  (`ras ui`) is outside this layer.
 
 ## Rules
 
-- Never launch Ras8 executables outside `Ras8Cli`. Add a wrapper
-  method when a new verb is needed.
-- Tag every wrapper with the build its command form came from (*Alpha*
-  0.1.0.2089 argument classes, or *Beta* 0.1.0.5048 observed runs). When a
-  form changes between builds, keep both forms selectable and record which
-  build each was verified on.
-- Treat Ras8 HDF5 layouts as undocumented and build-specific. Gate
-  readers on observed layout and fail clearly on an unknown one.
-- Do not commit HEC binaries, decompiled HEC source, or reconstructed code.
-  Archaeology output stays in the ignored `workspace/` tree; only prose
-  findings may be committed.
-- The GUI (`ras ui`) and any Terms and Conditions interaction are outside
-  this layer. Command-line runs through 0.1.0.5048 showed no TCU prompt.
+- Never launch Ras8 executables outside `Ras8Cli`. Add a wrapper method
+  when a new command is needed, using the form shown by `--help` on the
+  supported build.
+- Run compute and authoring commands on project copies; Ras8 modifies
+  geometry files in place.
+- Treat Ras8 HDF5 layouts as undocumented. Prefer Ras8's JSON `info`
+  output; when reading HDF5 directly, fail clearly on an unexpected layout.
+- Do not commit HEC binaries, sample projects, decompiled HEC source, or
+  reconstructed code. Archaeology output stays in the ignored `workspace/`
+  tree; only prose findings may be committed.
 
-## Known CLI forms
+## Command forms (0.1.0.5048)
 
-| Purpose | Form | Source |
-|---|---|---|
-| Version | `ras --version` -> `ras 0.1.0.5048-dev` | Beta |
-| Create project | `ras project create --projection <prj>` (in an empty folder) | Beta |
-| Add component | `ras project add-new -t geometry` | Beta |
-| Mesh | `ras geometry generate-mesh <geom.h5>` | Beta |
-| Mesh (old) | `ras mesh -s <geom.h5> [--squeeze]` | Alpha |
-| Prepare | `ras prepare -s <src> [-o out] [-f]` -> `Plans/<p>/<p>.r2r.h5` | Alpha |
-| Solve | `ras solve -s <src> [-o out] [-f] [--core-count N] [--solver CPU\|GPU]` | Alpha |
-| Map | `ras map -r <result.h5> -m <type> -t <terrain> -c <cell> -o <tif> (-p <profile> \| -l <calc> [-x ctx]) [-j prj] [--overwrite] [-i ramp]` | Alpha |
-| Info | `ras info -s <file>` | Alpha |
-| Migrate 6.x project | `migrate project -s <prj> -d <dir> [-f] [--use-symlinks]` | Alpha |
-| Export mesh to 6.x | `migrate exportmesh -s <geom.h5> -d <out.hdf> -n <area> [-f] [--use-exact]` | Alpha, Beta |
+| Wrapper | Command |
+|---|---|
+| `info` | `ras info <file> --format Json` |
+| `project_info` | `ras project info -p <project> --format Json` |
+| `list_plans` | `ras project list-plan <project> --detailed --format Json` |
+| `plan_info` | `ras plan info <plan.h5> --format Json` |
+| `result_info` | `ras result info <result.h5> --format Json` |
+| `plan_prepare` / `plan_solve` | `ras plan prepare\|solve <plan.h5\|r2r.h5> [output] [--if-exists] [--core-count] [--processor CPU\|GPU] [--equation SWE\|DWE] [--time-stepping] [--name]` |
+| `project_prepare` | `ras project prepare <project> [output] [--if-exists]` |
+| `project_solve` | `ras project solve <project> [output] [--if-exists] [--max-cores] [--gpu-slots]` |
+| `result_map` | `ras result map <result.h5> [output] --type <type> (-p <profile> \| --calculation <calc> [--context]) [--terrain] [--cell-size] [--projection] [-f] [--no-infer] [--dry-run]` |
+| `result_postprocess` | `ras result postprocess <result.h5> [--force]` |
+| `project_create` | `ras project create --output <name.ras> --projection <prj\|EPSG:n\|PROJ:...>` |
+| `project_add_new` | `ras project add-new -p <project> -t <type> -n <name>` |
+| `project_add` | `ras project add -p <project> -f <layer.h5>` |
+| `generate_mesh` | `ras geometry generate-mesh <geometry.h5> [--squeeze]` |
+| `sample_list` / `sample_pull` | `ras sample list [-t tag] [--filter] --format Json` / `ras sample pull <title> <dir> [-f]` |
+| `migrate_project` | `migrate project -s <prj\|hdf\|dir> -d <dir> [-f] [--classic] [--use-symlinks] [--generate-1d-lines]` |
+| `migrate_geometry` | `migrate geometry -s <geom.hdf> -d <dest> [--classic] [--generate-1d-lines]` |
+| `export_mesh_v6` | `migrate exportmesh -s <geom.h5> -d <out.hdf> -n <area> [-f] [--use-exact]` |
 
 ## Roadmap
 
-1. Re-qualify every Alpha form above on the current beta with `Ras8Cli.help`.
-2. Plan, geometry, and boundary-condition HDF5 readers (`/Plan Data` group,
-   `/Geometry/Mesh Topology`), gated by build.
-3. Result readers for WSE, depth, and velocity, mirroring `HdfResultsMesh`.
-4. Execution integration: callbacks, evidence, and a `compute_plan`-style
-   wrapper over `prepare` + `solve`.
-5. Project authoring beyond `project create`.
+1. Result readers for WSE, depth, and velocity, mirroring `HdfResultsMesh`
+   (Ras8's `result postprocess` output is a candidate source).
+2. Execution integration: callbacks, evidence, and a `compute_plan`-style
+   wrapper that copies the project and runs `plan prepare` + `plan solve`.
+3. Migration qualification: migrate RasExamples 6.x projects and compare
+   results with HEC-RAS 6.x/7.x.
+4. Plan, geometry, and boundary-condition authoring (`plan modify`,
+   `geometry modify`, terrain commands).

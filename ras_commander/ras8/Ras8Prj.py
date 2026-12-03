@@ -1,23 +1,27 @@
 """Read a Ras8 project folder.
 
+EXPERIMENTAL: the Ras8 API is subject to change without notice or backwards
+compatibility and always tracks the latest Ras8 beta
+(``Ras8Install.SUPPORTED_BUILD``).
+
 A Ras8 project is one ``<name>.ras`` XML file per folder plus HDF5
 component files in fixed subfolders::
 
     <project>/<name>.ras
     <project>/Geometries/<geometry>.h5
     <project>/Plans/<plan>.h5
-    <project>/Plans/<plan>/<plan>.r2r.h5     (ready-to-run, from ``ras prepare``)
+    <project>/Plans/<plan>/<plan>.r2r.h5     (ready-to-run, from ``plan prepare``)
     <project>/Boundary Conditions/<bc>.h5
-    <project>/Results/<plan>.h5 or "<plan> (Result).h5"
-    <project>/Terrains/...
-    <project>/Surface Layers/...
+    <project>/Results/<plan>.h5, "<plan> (Result).h5", or "<plan> (N).h5"
+    <project>/Terrains/<terrain>.h5          (plus its source .tif inputs)
+    <project>/Surface Layers/<layer>.h5      (Manning's n, classification)
 
 The ``.ras`` file records the projection, description, default terrain, and
 only the *non-default* associations (plan -> geometry/boundary conditions;
 geometry -> terrain/Manning's n layer). This reader parses that file and
-inventories the folders without HEC software. The layout was read from the
-0.1.0.2089 Alpha ``Ras.Layers.Project`` class; HEC has not published a
-schema, and formats changed between betas.
+inventories the ``.h5`` layers without HEC software. HEC has not published
+a schema; the layout was confirmed on HEC's sample projects with the
+supported build. ``Ras8Cli.project_info`` returns Ras8's own view.
 """
 
 from __future__ import annotations
@@ -214,8 +218,7 @@ class Ras8Prj:
             folder = self.project_folder / folder_name
             if not folder.is_dir():
                 continue
-            pattern = "*" if kind in ("terrain", "surface_layer") else "*.h5"
-            for path in sorted(folder.glob(pattern)):
+            for path in sorted(folder.glob("*.h5")):
                 if not path.is_file() or path.name.lower().endswith(".r2r.h5"):
                     continue
                 stat = path.stat()
@@ -317,16 +320,14 @@ class Ras8Prj:
 def init_ras8_project(
     ras_project_folder: Union[str, Path],
     ras8_exe: Optional[Union[str, Path]] = None,
-    ras8_build: Optional[str] = None,
     ras_object: Optional[Ras8Prj] = None,
 ) -> Ras8Prj:
     """Initialize a Ras8 project, the Ras8 counterpart of ``init_ras_project``.
 
     Args:
         ras_project_folder: Project folder or ``.ras`` file.
-        ras8_exe: Explicit Ras8 ``ras.exe`` or install folder.
-        ras8_build: Build to select among discovered installs (for example
-            ``"0.1.0.5048"``). Ignored when ``ras8_exe`` is given.
+        ras8_exe: Explicit Ras8 ``ras.exe`` or install folder; defaults to
+            the newest discovered install.
         ras_object: Existing ``Ras8Prj`` to (re)initialize; a new one is
             created when None. There is no global Ras8 project object.
 
@@ -338,8 +339,8 @@ def init_ras8_project(
     from .Ras8Install import Ras8Install, Ras8NotFoundError
 
     exe = None
-    if ras8_exe is not None or ras8_build is not None:
-        exe = Ras8Install.resolve(ras8_exe, build=ras8_build)
+    if ras8_exe is not None:
+        exe = Ras8Install.resolve(ras8_exe)
     else:
         try:
             exe = Ras8Install.resolve()
