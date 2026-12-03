@@ -1237,9 +1237,16 @@ class RasMap:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers directly on a geometry HDF.
+
+        ``percent_impervious_hdf_path`` sets RAS Mapper's separate
+        % Impervious association. Pass a land-cover HDF whose
+        ``Percent Impervious`` variable holds the class values; it may be the
+        same file as ``landcover_hdf_path``. See
+        :meth:`GeomMesh.set_geometry_association` for the full contract.
         """
         from .geom.GeomMesh import GeomMesh
 
@@ -1252,6 +1259,7 @@ class RasMap:
             hecras_dir=hecras_dir,
             ras_object=ras_object,
             validate=validate,
+            percent_impervious_hdf_path=percent_impervious_hdf_path,
         )
 
     @staticmethod
