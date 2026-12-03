@@ -41,12 +41,10 @@ CAPABILITIES_SCHEMA = "fast-mesh-capabilities/v1"
 ERROR_SCHEMA = "fast-mesh-error/v1"
 ISSUES_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues/new"
 REPOSITORY_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh"
-#: The public repository is created after the v0.1.0 release; until then the
-#: links above do not resolve.
+#: Public repository status included in generated gap reports.
 REPOSITORY_STATUS = (
-    "pending: the public repository is created after the fast-mesh v0.1.0 release. Until it "
-    "exists, open the issue at https://github.com/gpt-cmdr/ras-commander/issues and say it "
-    "concerns fast-mesh."
+    "public: https://github.com/gpt-cmdr/ras-commander-fast-mesh (open fast-mesh "
+    "engine issues there; wrapper issues belong in https://github.com/gpt-cmdr/ras-commander/issues)."
 )
 
 #: Profiles the engine reports as official-equivalent. ``hec701-exact`` is the
@@ -108,8 +106,8 @@ def find_executable(engine_path: Optional[Union[str, Path]] = None) -> Path:
     if found is None:
         raise FastMeshNotFoundError(
             "The experimental fast-mesh engine was not found. Install it with "
-            "`pip install \"ras-commander[fast-mesh]\"` once ras-commander-fast-mesh is "
-            f"published, set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
+            "`pip install \"ras-commander[fast-mesh]\"` (or `pip install ras-commander-fast-mesh`), "
+            f"set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
             "never builds or downloads the engine. HEC-RAS (engine='native') remains the "
             "default mesh engine."
         )

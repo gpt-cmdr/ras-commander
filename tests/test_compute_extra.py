@@ -256,9 +256,10 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
     assert "pyjnius" in extras["dss"]
 
 
-def test_fast_mesh_extra_is_explicit_and_pending_publication(monkeypatch):
-    """The experimental mesh engine is opt-in and stays out of the broad extras
-    until ras-commander-fast-mesh is published, so ``[all]`` keeps resolving."""
+def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
+    """The experimental mesh engine is published on PyPI as Windows x64 and
+    Linux x86_64 wheels, stays out of core install_requires, and is included in
+    ``fast-mesh``, ``full``, and ``all`` with a platform marker."""
     from packaging.requirements import Requirement
 
     metadata = _setup_metadata(monkeypatch)
@@ -266,11 +267,48 @@ def test_fast_mesh_extra_is_explicit_and_pending_publication(monkeypatch):
     (spec,) = extras["fast-mesh"]
     requirement = Requirement(spec)
     assert requirement.name == "ras-commander-fast-mesh"
-    assert str(requirement.specifier) == "<0.2,>=0.1"
+    assert str(requirement.specifier) == "<0.2,>=0.1.0"
     assert requirement.marker is not None
     assert not any(dep.startswith("ras-commander-fast-mesh") for dep in metadata["install_requires"])
 
+    for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64")):
+        assert requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+    for system, machine in (("Darwin", "arm64"), ("Darwin", "x86_64"),
+                            ("Windows", "ARM64"), ("Linux", "aarch64")):
+        assert not requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+
     namespace = runpy.run_path(str(REPO_ROOT / "setup.py"), run_name="setup_inspection")
-    in_broad = [any(dep.startswith("ras-commander-fast-mesh") for dep in extras[name])
-                for name in ("all", "full")]
-    assert in_broad == [namespace["FAST_MESH_PUBLISHED"]] * 2
+    assert namespace["FAST_MESH_PUBLISHED"] is True
+    for name in ("full", "all"):
+        matching = [Requirement(dep) for dep in extras[name]
+                    if dep.startswith("ras-commander-fast-mesh")]
+        assert len(matching) == 1, name
+        assert str(matching[0].specifier) == "<0.2,>=0.1.0"
+        assert matching[0].marker == requirement.marker
+
+
+def test_fast_mesh_published_install_hint_and_repository_status(monkeypatch):
+    """Install errors and gap-report repository metadata reflect the published release."""
+    import pytest
+
+    from ras_commander.geom import _fast_mesh_engine as fm
+
+    assert "pending" not in fm.REPOSITORY_STATUS.lower()
+    assert "until it exists" not in fm.REPOSITORY_STATUS.lower()
+    assert fm.REPOSITORY_URL in fm.REPOSITORY_STATUS
+
+    monkeypatch.delenv(fm.ENV_VAR, raising=False)
+    monkeypatch.setattr(fm, "_installed_executable", lambda: None)
+    monkeypatch.setattr(fm.shutil, "which", lambda _name: None)
+    with pytest.raises(fm.FastMeshNotFoundError) as exc_info:
+        fm.find_executable()
+    message = str(exc_info.value)
+    assert 'pip install "ras-commander[fast-mesh]"' in message
+    assert "pip install ras-commander-fast-mesh" in message
+    assert "once ras-commander-fast-mesh is published" not in message.lower()

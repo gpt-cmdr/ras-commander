@@ -18,8 +18,9 @@ reporting a gap when the engines differ. The engine itself is described in
   preprocessing on a staged copy for the reference. Accepting HEC's Terms and
   Conditions for Use is a separate step that this procedure does not do.
 - The fast-mesh executable:
-  - `pip install "ras-commander[fast-mesh]"` once the package is published;
-  - until then, set `RAS_COMMANDER_FAST_MESH_EXE` to a built executable.
+  - `pip install "ras-commander[fast-mesh]"` (or `pip install ras-commander-fast-mesh`) on
+    Windows x64 and Linux x86_64;
+  - or set `RAS_COMMANDER_FAST_MESH_EXE` to a locally built executable.
   `GeomMeshEngine.is_fast_mesh_available()` checks either.
 - A plan that uses the geometry, because native preprocessing runs through a plan.
 - Free disk space for two copies of the project, and a short workspace path, because
@@ -136,10 +137,8 @@ To contribute:
 
 1. Open an issue at
    [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues)
-   with the pre-filled text. That public repository is created after the v0.1.0
-   release. Until then, use
-   [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues) and
-   say the issue concerns fast-mesh.
+   with the pre-filled text (wrapper issues belong in
+   [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues)).
 2. Better still, reproduce the gap on a public `RasExamples` project, or cut it down to
    one area with synthetic coordinates, and attach that instead of private model files.
 3. If you can fix it, prepare a pull request with a failing conformance case built

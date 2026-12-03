@@ -235,7 +235,11 @@ nav:
       - Rust API (docs.rs): https://docs.rs/ras-commander-fast-map
     - Mesh Engine (experimental):
       - Guide: https://rascommander.info/ras/native-engine/#mesh-engine
+      - Installation: https://rascommander.info/ras/native-engine/#mesh-installation
       - Validate, Approve and Report Gaps: user-guide/fast-mesh-validation.md
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-mesh
+      - Crate (crates.io): https://crates.io/crates/ras-commander-fast-mesh
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-mesh/
     - DSS Engine:
       - Guide: https://rascommander.info/ras/native-engine/#dss-engine
       - Installation: https://rascommander.info/ras/native-engine/#dss-installation
