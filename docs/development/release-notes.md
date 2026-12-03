@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Geometry associations can set % Impervious.**
+  `RasMap.set_geometry_association()` and
+  `GeomMesh.set_geometry_association()` accept `percent_impervious_hdf_path`,
+  a land-cover HDF whose `Percent Impervious` variable supplies the class
+  values (it can be the Manning's n land cover). RasMapperLib's
+  `SetGeometryAssociationCommand` has no slot for it in HEC-RAS 6.6 through
+  7.0.2, so the API sets the native `RASGeometry.PercentImperviousLayer`
+  property and reads the `/Geometry` attributes back. `get_geometry_association()` reports
+  `percent_impervious_hdf_path`, `percent_impervious_layer_name` and both
+  dates. With HEC-RAS 6.6 on the Muncie example, geometry preprocessing then
+  wrote the per-cell `Percent Impervious` dataset with each cell's class
+  value.
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux
