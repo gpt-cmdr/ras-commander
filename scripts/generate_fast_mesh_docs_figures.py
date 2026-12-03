@@ -414,6 +414,8 @@ def make_figure_1_hero(
     out_png: Path,
 ) -> None:
     """Figure 1: BaldEagleCrkMulti2D g01 fast-mesh 0.1.0 over hillshaded DEM + breakline zoom."""
+    matched, total, _ = compare_hdf_tables(be_ref_hdf, be_fm_hdf, "BaldEagleCr")
+    assert matched == total == 15, f"Expected 15/15 match on BaldEagle g01, got {matched}/{total}"
     segs_all, perim, fp = read_mesh_edges(be_fm_hdf, "BaldEagleCr")
     breaklines = read_breaklines(be_ref_hdf)
     bl = breaklines[0]
@@ -484,6 +486,7 @@ def make_figure_1_hero(
         ax_zoom.scatter(b_line[:, 0], b_line[:, 1], s=14, color="#FFFFFF", edgecolor=RUST, linewidth=1.1, zorder=7)
     ax_zoom.set_xlim(zoom_bbox[0], zoom_bbox[1])
     ax_zoom.set_ylim(zoom_bbox[2], zoom_bbox[3])
+    ax_zoom.set_aspect("equal", adjustable="box")
     _style_axis_clean(ax_zoom)
     for sp in ax_zoom.spines.values():
         sp.set_color(VIOLET)
@@ -645,6 +648,7 @@ def make_figure_2_side_by_side(
             ax.plot(bl[:, 0], bl[:, 1], color=RUST, lw=2.6, zorder=6)
         ax.set_xlim(zoom_bbox[0], zoom_bbox[1])
         ax.set_ylim(zoom_bbox[2], zoom_bbox[3])
+        ax.set_aspect("equal", adjustable="box")
         _style_axis_clean(ax)
         for sp in ax.spines.values():
             sp.set_color(AMBER)
@@ -918,6 +922,7 @@ def select_cummins_zoom_candidates(
                 ax.add_collection(LineCollection(zoom_bls, colors=RUST, linewidths=2.4, alpha=0.95, zorder=6))
             ax.set_xlim(x0, x1)
             ax.set_ylim(y0, y1)
+            ax.set_aspect("equal", adjustable="box")
             _style_axis_clean(ax)
             for sp in ax.spines.values():
                 sp.set_color(VIOLET)
@@ -946,10 +951,12 @@ def make_figure_3_cummins_scale(
     cummins_ref_hdf: Path,
     out_png: Path,
     preview_dir: Optional[Path] = None,
-    candidate_rank: int = 1,
+    candidate_rank: int = 3,
 ) -> List[Dict[str, object]]:
     """Figure 3: 1.5M-cell public FEMA eBFE Cummins2D mesh (full extent + objectively scored breakline zoom)."""
     area = "Cummins2D"
+    matched, total, _ = compare_hdf_tables(cummins_ref_hdf, cummins_fm_hdf, area)
+    assert matched == total == 15, f"Expected 15/15 match on Cummins2D g01, got {matched}/{total}"
     with h5py.File(cummins_fm_hdf, "r") as f:
         g = f[f"Geometry/2D Flow Areas/{area}"]
         fp = g["FacePoints Coordinate"][:]
@@ -1061,6 +1068,7 @@ def make_figure_3_cummins_scale(
         ax_zoom.add_collection(LineCollection(zoom_bls, colors=RUST, linewidths=2.4, alpha=0.95, zorder=6))
     ax_zoom.set_xlim(zoom_bbox[0], zoom_bbox[1])
     ax_zoom.set_ylim(zoom_bbox[2], zoom_bbox[3])
+    ax_zoom.set_aspect("equal", adjustable="box")
     _style_axis_clean(ax_zoom)
     for sp in ax_zoom.spines.values():
         sp.set_color(VIOLET)
@@ -1511,7 +1519,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--cummins-ref-hdf", type=Path, required=True)
     parser.add_argument("--social-dir", type=Path, default=None)
     parser.add_argument("--preview-dir", type=Path, default=None)
-    parser.add_argument("--cummins-candidate", type=int, default=1)
+    parser.add_argument("--cummins-candidate", type=int, default=3)
     args = parser.parse_args(argv)
 
     assets = args.repo_root / "docs/assets"
