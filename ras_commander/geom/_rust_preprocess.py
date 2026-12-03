@@ -1040,14 +1040,63 @@ def _decode(value: Any) -> str:
     return str(value)
 
 
-def _value_bytes(value: Any) -> bytes:
+def _reference_identity(ref: Any, h5file: Any) -> tuple:
+    """Comparable identity of an HDF5 object or region reference.
+
+    An object reference is its target's type and path; a region reference
+    adds the dataspace selection (points or hyperslab blocks). References
+    cannot be compared by their Python representation, which two different
+    references can share, so one without its file, to an anonymous object, or
+    with an unreadable selection raises :class:`TypeError`.
+    """
+    import h5py
+
+    if not ref:
+        return ("null-reference",)
+    if h5file is None:
+        raise TypeError("an HDF5 reference cannot be compared without the file that holds it")
+    try:
+        target = h5file[ref]
+    except Exception as exc:
+        raise TypeError(f"an HDF5 reference cannot be resolved ({exc})") from exc
+    if target.name is None:
+        raise TypeError("an HDF5 reference to an anonymous object cannot be compared")
+    identity = ("reference", type(target).__name__, target.name)
+    if isinstance(ref, h5py.RegionReference):
+        try:
+            space = h5py.h5r.get_region(ref, target.id)
+            kind = space.get_select_type()
+            if kind == h5py.h5s.SEL_POINTS:
+                selection = ("points", np.asarray(space.get_select_elem_pointlist()).tolist())
+            elif kind == h5py.h5s.SEL_HYPERSLABS:
+                selection = ("hyperslabs", np.asarray(space.get_select_hyper_blocklist()).tolist())
+            elif kind == h5py.h5s.SEL_ALL:
+                selection = ("all", list(space.shape))
+            else:
+                selection = ("none",)
+        except Exception as exc:
+            raise TypeError(f"the region of an HDF5 region reference cannot be read ({exc})") from exc
+        identity += ("region",) + selection
+    return identity
+
+
+def _value_bytes(value: Any, h5file: Any = None) -> bytes:
     """Stable bytes of an HDF value: raw bytes for fixed-width data, the
-    decoded values (with dtype and shape) for object-backed data."""
+    decoded values (with dtype and shape) for object-backed data.
+
+    HDF5 object and region references are encoded by target and region and
+    need ``h5file``, the open file that holds them (see
+    :func:`_reference_identity`).
+    """
+    import h5py
+
     a = np.asarray(value)
     if a.dtype.hasobject:
         def plain(v):
             if isinstance(v, (bytes, np.bytes_)):
                 return bytes(v)
+            if isinstance(v, h5py.h5r.Reference):  # object and region references
+                return _reference_identity(v, h5file)
             if isinstance(v, np.ndarray):
                 return [plain(x) for x in v.tolist()]
             if isinstance(v, (list, tuple)):
@@ -1065,7 +1114,7 @@ def _dataset_hashes(path: Path) -> Dict[str, str]:
         def visit(name, obj):
             if isinstance(obj, h5py.Dataset):
                 out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode()
-                                           + _value_bytes(obj[()])).hexdigest()
+                                           + _value_bytes(obj[()], f)).hexdigest()
         f.visititems(visit)
     return out
 
@@ -1436,7 +1485,7 @@ def _attribute_snapshot(path: Path) -> Dict[str, bytes]:
         def rec(name, obj):
             for k in obj.attrs:
                 aid = obj.attrs.get_id(k)
-                out[f"{name or '/'}@{k}"] = str(aid.dtype).encode() + b"|" + _value_bytes(obj.attrs[k])
+                out[f"{name or '/'}@{k}"] = str(aid.dtype).encode() + b"|" + _value_bytes(obj.attrs[k], f)
         rec("", f)
         f.visititems(rec)
     return out
@@ -1697,8 +1746,9 @@ class RustDatasetComparison:
         status: ``bitwise``, ``within_tolerance``, ``matches_other_native_run``,
             ``expected_difference`` (every differing ID is explained by a
             known HEC-RAS defect the engine follows the fix of, such as V-1
-            against a native 7.0.1 oracle), ``different``, ``missing_native``
-            or ``missing_rust``.
+            against a native 7.0.1 oracle), ``different``, ``missing_native``,
+            ``missing_rust`` or ``missing_both`` (an expected dataset, such as
+            the ``Values`` table of a product ``Info`` table, absent from both).
         passed: Whether the dataset counts as equivalent.
         values: Number of values compared.
         n_different: Values that are not bitwise equal.
@@ -1947,11 +1997,20 @@ def compare_area_arrays(
     """
     counts = _area_counts(native) or _area_counts(rust)
     names = sorted(set(native) | set(rust)) if datasets is None else list(datasets)
+    # A product Info table describes rows of its Values table: a pair whose
+    # Values is absent from both sides is reported, never passed silently.
+    for name in list(names):
+        if name.endswith(" Info"):
+            values = name[: -len("Info")] + "Values"
+            if (_is_product(values) and values not in names
+                    and values not in native and values not in rust):
+                names.append(values)
     out: List[RustDatasetComparison] = []
     for name in names:
         category = "product" if _is_product(name) else "input"
         if name not in native or name not in rust:
-            status = "missing_native" if name not in native else "missing_rust"
+            status = ("missing_both" if name not in native and name not in rust
+                      else "missing_native" if name not in native else "missing_rust")
             out.append(RustDatasetComparison(area=area, dataset=name, category=category, status=status, passed=False))
             continue
         a, b = np.asarray(native[name]), np.asarray(rust[name])
@@ -2079,20 +2138,28 @@ def _differing_owners(name: str, native: Mapping[str, np.ndarray], rust: Mapping
     if name not in native or name not in rust:
         return None
     a, b = np.asarray(native[name]), np.asarray(rust[name])
+    if a.dtype != b.dtype:
+        # A dtype change is not a value difference V-1 can cause: never
+        # attribute it to an owner (the comparison stays a mismatch).
+        return None
     if name.endswith(" Info"):
         if a.shape != b.shape or a.ndim != 2 or a.shape[1] < 2 or not (_contiguous(a) and _contiguous(b)):
             return None
         values = name[: -len("Info")] + "Values"
-        if values in native or values in rust:
-            # A count change can only be attributed to its owner when each
-            # Info table accounts for every row of its Values table.
-            if values not in native or values not in rust:
-                return None
-            if not (_covers(a, np.asarray(native[values])) and _covers(b, np.asarray(rust[values]))):
-                return None
+        # A count change can only be attributed to its owner when both sides
+        # have the Values table and each Info table accounts for every row of
+        # it. Without both Values arrays the coverage cannot be shown.
+        if values not in native or values not in rust:
+            return None
+        if np.asarray(native[values]).dtype != np.asarray(rust[values]).dtype:
+            return None
+        if not (_covers(a, np.asarray(native[values])) and _covers(b, np.asarray(rust[values]))):
+            return None
         return a[:, 1] != b[:, 1]
     info = name[: -len("Values")] + "Info" if name.endswith(" Values") else None
     if info and info in native and info in rust:
+        if np.asarray(native[info]).dtype != np.asarray(rust[info]).dtype:
+            return None
         ia, ib = np.asarray(native[info]).astype(np.int64), np.asarray(rust[info]).astype(np.int64)
         if ia.shape != ib.shape or ia.ndim != 2 or a.shape[1:] != b.shape[1:]:
             return None
@@ -3066,18 +3133,34 @@ def _resolve_project(project: Union[str, Path]) -> Tuple[Path, Optional[Path]]:
 
 
 def _resolve_geom(ras_obj, geom: Union[str, int, Path]) -> Tuple[str, Path]:
-    """Return (geometry number, plain-text geometry path) in the initialized project."""
-    folder = Path(ras_obj.project_folder)
-    name = ras_obj.project_name
+    """Return (geometry number, plain-text geometry path) in the initialized project.
+
+    The geometry comes from project metadata (``geom_df``), not from a path
+    built from the project name. A numeric selector names a ``geom_df`` row;
+    a path selector must name the text (or HDF) of that row. A selector that
+    ``geom_df`` does not list, or lists more than once, raises ``ValueError``.
+    """
+    from ._preprocess_engine import _geometry_metadata_row, _metadata_paths
+
     if isinstance(geom, Path) or (isinstance(geom, str) and ("." in geom or os.sep in geom or "/" in geom)):
         g = Path(geom)
         text = g.name[:-4] if g.name.lower().endswith(".hdf") else g.name
         suffix = text.rsplit(".", 1)[-1]
         if not (suffix[:1].lower() == "g" and suffix[1:].isdigit()):
             raise ValueError(f"not a geometry file: {geom}")
-        return suffix[1:].zfill(2), folder / text
-    num = str(geom).strip().lower().removeprefix("g").zfill(2)
-    return num, folder / f"{name}.g{num}"
+        num = suffix[1:].zfill(2)
+    else:
+        num = str(geom).strip().lower().removeprefix("g").zfill(2)
+        text = None
+    row, reason = _geometry_metadata_row(ras_obj, num)
+    if row is None:
+        raise ValueError(f"geometry selector {geom!r}: {reason}")
+    meta_text, _expected_hdf, _recorded = _metadata_paths(row)
+    if not meta_text.name.lower().endswith(f".g{num}"):
+        raise ValueError(f"geometry selector {geom!r}: geom_df names {meta_text.name} for g{num}")
+    if text is not None and text.lower() != meta_text.name.lower():
+        raise ValueError(f"geometry selector {geom!r} does not match {meta_text.name}, the g{num} of geom_df")
+    return num, Path(ras_obj.project_folder) / meta_text.name
 
 
 def _plan_for_geom(ras_obj, geom_num: str, plan_number: Optional[str]) -> Optional[str]:

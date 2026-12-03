@@ -46,6 +46,8 @@ __all__ = [
     "select_and_run_rust",
     "verify_rust_tables_unchanged",
     "geometric_preprocessor_ran",
+    "rust_geometry_hdf",
+    "discard_geometry_backup",
 ]
 
 PREPROCESS_ENGINES = ("native", "rust", "auto")
@@ -111,8 +113,10 @@ def ensure_geometry_not_in_use(ras_obj, geometry_number: str, plan_number: str) 
     incomplete inventory, or a plan whose geometry cannot be read raises
     :class:`GeometryInUseError`. Returns the plans checked.
 
-    This is a check, not a lock: a plan launched after it returns is not
-    blocked (see the guide's known limitations).
+    The check alone is a snapshot. Callers hold the geometry's advisory
+    exclusion (:class:`ras_commander._geometry_exclusion.GeometryExclusion`)
+    from before this check through the write-back; every RAS Commander launch
+    route honours that exclusion, so a launch cannot start in between.
     """
     from ..RasCmdr import RasCmdr
 
@@ -128,6 +132,102 @@ def ensure_geometry_not_in_use(ras_obj, geometry_number: str, plan_number: str) 
                 f"an exact-plan HEC-RAS process was already active for plan {plan}, which uses "
                 f"geometry g{geometry_number}; the geometry was not touched")
     return plans
+
+
+def _geometry_metadata_row(ras_obj, geometry_number: str):
+    """The single ``geom_df`` row of ``g##``, or ``None`` with the reason."""
+    from ..RasUtils import RasUtils
+
+    geom_df = getattr(ras_obj, "geom_df", None)
+    if geom_df is None or not hasattr(geom_df, "columns") or "geom_number" not in geom_df.columns:
+        return None, "the project's geom_df is not available"
+    num = RasUtils.normalize_ras_number(geometry_number)
+    try:
+        numbers = geom_df["geom_number"].map(lambda v: RasUtils.normalize_ras_number(str(v)))
+    except Exception as exc:
+        return None, f"geom_df geometry numbers cannot be read ({exc})"
+    rows = geom_df[numbers == num]
+    if len(rows) != 1:
+        return None, (f"geom_df lists g{num} {len(rows)} times" if len(rows)
+                      else f"geom_df does not list g{num}")
+    return rows.iloc[0], None
+
+
+def _metadata_paths(row) -> tuple:
+    """(geometry text, expected geometry HDF, recorded HDF or None) of a geom_df row."""
+    import pandas as pd
+
+    text = Path(str(row.get("full_path") or row.get("geom_file") or ""))
+    recorded = row.get("hdf_path")
+    recorded = None if recorded is None or (not isinstance(recorded, (str, Path)) and pd.isna(recorded)) else Path(str(recorded))
+    return text, text.with_name(text.name + ".hdf"), recorded
+
+
+def rust_geometry_hdf(ras_obj, geometry_number: str) -> Path:
+    """The geometry HDF of ``g##`` for the Rust route, from project metadata.
+
+    Uses ``geom_df`` (``full_path``/``hdf_path``). When the metadata cannot
+    name it, returns ``<project>.g##.hdf``; the engine selector then refuses
+    with the reason (see :func:`_check_geometry_metadata`).
+    """
+    from ..RasUtils import RasUtils
+
+    row, _reason = _geometry_metadata_row(ras_obj, geometry_number)
+    if row is not None:
+        text, expected, _recorded = _metadata_paths(row)
+        if text.name:
+            return expected
+    num = RasUtils.normalize_ras_number(geometry_number)
+    return Path(ras_obj.project_folder) / f"{ras_obj.project_name}.g{num}.hdf"
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    import os
+
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _check_geometry_metadata(ras_obj, geometry_number: str, geom_hdf: Path) -> None:
+    """Refuse unless ``geom_df`` names exactly ``geom_hdf`` for ``g##``.
+
+    ``geometry_number`` is the plan's live ``Geom File=`` reference. The Rust
+    route writes only the geometry HDF that project metadata records for it:
+    a missing or duplicated row, a text file whose suffix is not ``g##``, a
+    recorded ``hdf_path`` other than ``<text>.hdf``, or a write target other
+    than that HDF refuses before anything is read or written.
+    """
+    from ..RasUtils import RasUtils
+
+    num = RasUtils.normalize_ras_number(geometry_number)
+    row, reason = _geometry_metadata_row(ras_obj, num)
+    if row is None:
+        raise _refuse("geometry-metadata-mismatch",
+                      f"{reason}, so the plan's Geom File=g{num} cannot be reconciled with project "
+                      "metadata; reinitialize the project", geom_hdf)
+    text, expected, recorded = _metadata_paths(row)
+    if not text.name.lower().endswith(f".g{num}"):
+        raise _refuse("geometry-metadata-mismatch",
+                      f"geom_df names {text.name or '(no file)'} for g{num}", geom_hdf)
+    if recorded is not None and not _same_path(recorded, expected):
+        raise _refuse("geometry-metadata-mismatch",
+                      f"geom_df records {recorded.name} as the HDF of {text.name}, not {expected.name}",
+                      geom_hdf)
+    if not _same_path(geom_hdf, expected):
+        raise _refuse("geometry-metadata-mismatch",
+                      f"the Rust write target {Path(geom_hdf).name} is not {expected.name}, the HDF of "
+                      f"g{num} in geom_df", geom_hdf)
+
+
+def discard_geometry_backup(selection: "PreprocessEngineSelection") -> None:
+    """Delete a pre-attempt geometry backup kept with ``keep_backup=True``."""
+    if selection.geometry_backup:
+        Path(selection.geometry_backup).unlink(missing_ok=True)
+        if selection.rust_result is not None:
+            selection.rust_result.writeback["backup"] = None
+        selection.geometry_backup = None
 
 
 def normalize_engine(engine: Any, argument: str = "engine") -> str:
@@ -167,7 +267,7 @@ def _hash_datasets(path: Path, names: Sequence[str]) -> Dict[str, Optional[str]]
                 out[name] = None
                 continue
             out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode()
-                                       + rp._value_bytes(obj[()])).hexdigest()
+                                       + rp._value_bytes(obj[()], f)).hexdigest()
     return out
 
 
@@ -196,6 +296,9 @@ class PreprocessEngineSelection:
         tables_unchanged_by_run: After a plan compute, whether HEC-RAS left
             the Rust-written datasets unchanged (``None`` before a run).
         changed_by_run: Rust-written datasets HEC-RAS changed during the run.
+        geometry_backup: The pre-attempt geometry HDF backup, kept when the
+            caller asked for it (``keep_backup=True``) until the plan run
+            proves HEC-RAS used the Rust tables; ``None`` once discarded.
         hecras_geometry_preprocessor_ran: After a plan compute, whether the
             run's compute messages show HEC-RAS's geometric preprocessor
             (``None`` when the messages could not be read). Tables equal to
@@ -221,6 +324,7 @@ class PreprocessEngineSelection:
     changed_by_run: List[str] = field(default_factory=list)
     rust_written_attributes: Dict[str, str] = field(default_factory=dict)
     hecras_geometry_preprocessor_ran: Optional[bool] = None
+    geometry_backup: Optional[str] = None
     elapsed_seconds: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -244,6 +348,7 @@ class PreprocessEngineSelection:
             "tables_unchanged_by_run": self.tables_unchanged_by_run,
             "changed_by_run": list(self.changed_by_run),
             "hecras_geometry_preprocessor_ran": self.hecras_geometry_preprocessor_ran,
+            "geometry_backup": self.geometry_backup,
             "elapsed_seconds": self.elapsed_seconds,
         }
 
@@ -252,9 +357,12 @@ def _refuse(reason: str, message: str, geom_hdf: Optional[Path]) -> rp.RustPrepr
     return rp.RustPreprocessRefusedError(message, geom_hdf, reason=reason)
 
 
-def _preconditions(plan_number: str, ras_obj, geom_hdf: Path) -> None:
+def _preconditions(plan_number: str, ras_obj, geom_hdf: Path, geometry_number: Optional[str] = None) -> None:
     """Refuse anything the hook is not qualified for, before the engine runs."""
     from .._single_plan_project import ras_release_tuple
+
+    if geometry_number is not None:
+        _check_geometry_metadata(ras_obj, geometry_number, geom_hdf)
 
     release = ras_release_tuple(
         ras_exe_path=getattr(ras_obj, "ras_exe_path", None),
@@ -316,6 +424,7 @@ def select_and_run_rust(
     engine: str,
     rust_engine_path=None,
     timeout: Optional[float] = rp.DEFAULT_ENGINE_TIMEOUT,
+    keep_backup: bool = False,
 ) -> PreprocessEngineSelection:
     """Run the Rust engine for ``engine="rust"`` or ``"auto"``.
 
@@ -324,6 +433,15 @@ def select_and_run_rust(
     that left the geometry HDF unchanged returns ``engine_used="native"`` and a
     ``fallback_reason``; the caller then runs native preprocessing. With
     ``"rust"`` those cases raise.
+
+    ``geom_hdf`` must be the HDF that ``geom_df`` records for
+    ``geometry_number`` (see :func:`rust_geometry_hdf`); anything else is
+    refused (reason ``"geometry-metadata-mismatch"``).
+
+    With ``keep_backup=True`` the writer's pre-attempt backup of the geometry
+    HDF is kept on success and named in ``selection.geometry_backup``; the
+    caller discards it (:func:`discard_geometry_backup`) once a plan run has
+    proved HEC-RAS used the Rust tables, and reports it otherwise.
 
     Raises:
         RustPreprocessRefusedError: ``"rust"`` and the geometry is out of scope.
@@ -371,7 +489,7 @@ def select_and_run_rust(
             probe = remaining()
             info = rp.resolve_engine(rust_engine_path, timeout=min(60.0, probe) if probe else 60.0)
             selection.rust_engine = info.to_dict()
-            _preconditions(plan_number, ras_obj, geom_hdf)
+            _preconditions(plan_number, ras_obj, geom_hdf, geometry_number)
             # Pass the probed engine itself: compute_rust_experimental reuses it
             # instead of probing again, and spends only what is left.
             result = rp.compute_rust_experimental(
@@ -441,7 +559,8 @@ def select_and_run_rust(
         if engine == "auto" and restored:
             return fall_back(f"engine failed: {failure}", failure)
         raise failure from exc
-    if timeout is not None and time.perf_counter() - t0 > float(timeout):
+    # At the exact deadline the budget is spent, as remaining() treats it.
+    if timeout is not None and time.perf_counter() - t0 >= float(timeout):
         # The baseline reads ran past the budget: undo the write instead of
         # reporting a late success.
         if backup is not None and backup.is_file():
@@ -452,7 +571,9 @@ def select_and_run_rust(
         if engine == "auto" and backup is not None:
             return fall_back(f"engine failed: {failure}", failure)
         raise failure
-    if backup is not None:
+    if backup is not None and keep_backup and backup.is_file():
+        selection.geometry_backup = str(backup)
+    elif backup is not None:
         backup.unlink(missing_ok=True)
         result.writeback["backup"] = None
     selection.rust_result = result
@@ -481,7 +602,7 @@ def _hash_group_attributes(path: Path, dataset_names: Sequence[str]) -> Dict[str
             obj = f.get(g)
             if obj is None:
                 continue
-            items = sorted((k, str(obj.attrs.get_id(k).dtype), rp._value_bytes(obj.attrs[k])) for k in obj.attrs)
+            items = sorted((k, str(obj.attrs.get_id(k).dtype), rp._value_bytes(obj.attrs[k], f)) for k in obj.attrs)
             out[f"{g} (attributes)"] = hashlib.sha256(repr(items).encode()).hexdigest()
     return out
 
