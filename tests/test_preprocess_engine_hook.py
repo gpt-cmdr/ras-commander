@@ -718,3 +718,11 @@ def test_compute_plan_refuses_a_geometry_another_plan_may_be_solving(monkeypatch
     expected = {"other-plan-running": "plan 02", "other-plan-unverified": "incomplete",
                 "no-plan-list": "plan_df is unavailable"}[case]
     assert expected in details["failure_detail"]
+
+
+@pytest.mark.parametrize("kwargs", [{"preprocess_engine": "rust"}, {"preprocess_engine": "auto"},
+                                    {"rust_engine_path": "ras-preprocess.exe"}])
+def test_rust_unsteady_engine_rejects_rust_preprocessing(kwargs):
+    """engine="rust" (fast-unsteady) runs native preprocessing; the combination is refused."""
+    with pytest.raises(ValueError, match="does not accept"):
+        RasCmdr.compute_plan("01", engine="rust", **kwargs)

@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 try:
     import win32gui
@@ -759,18 +759,35 @@ class _ExactDialogObserver:
         }
 
 
+def _is_ok_label(text: Optional[str]) -> bool:
+    return bool(text) and text.replace("&", "").strip().casefold() == "ok"
+
+
 class DismissedDialog:
     """Record of a single dismissed dialog."""
 
-    __slots__ = ("pid", "process_name", "title", "body", "button", "timestamp")
+    __slots__ = (
+        "pid", "process_name", "title", "body", "button", "timestamp", "acknowledged",
+    )
 
-    def __init__(self, pid: int, process_name: str, title: str, body: str, button: str):
+    def __init__(
+        self,
+        pid: int,
+        process_name: str,
+        title: str,
+        body: str,
+        button: str,
+        acknowledged: bool = False,
+    ):
         self.pid = pid
         self.process_name = process_name
         self.title = title
         self.body = body
         self.button = button
         self.timestamp = time.time()
+        # True when the dialog matched ``allowed_dialog`` exactly and was
+        # answered with its OK button.
+        self.acknowledged = acknowledged
 
     def __repr__(self) -> str:
         return (
@@ -804,6 +821,15 @@ class DialogWatchdog:
         not hide the dialogs of the solver it started. A PID Windows reuses
         for another process is never treated as owned. Default ``False``
         (host-wide discovery).
+    allowed_dialog : tuple[str, str], optional
+        Acknowledge only a dialog whose (title, body) matches exactly and that
+        has an OK button, and record it with ``acknowledged=True``. Unless
+        ``dismiss_others`` is set, every other dialog is left untouched.
+        Default ``None`` (dismiss any dialog of a watched process).
+    dismiss_others : bool
+        With ``allowed_dialog``, keep dismissing every other dialog of a
+        watched process as usual, so one watchdog both acknowledges the
+        exact dialog and dismisses the rest. Default ``False``.
     """
 
     def __init__(
@@ -812,8 +838,13 @@ class DialogWatchdog:
         poll_interval: float = 1.5,
         process_names: Optional[Set[str]] = None,
         owned_only: bool = False,
+        *,
+        allowed_dialog: Optional[Tuple[str, str]] = None,
+        dismiss_others: bool = False,
     ):
         self._owned_only = bool(owned_only)
+        self._allowed_dialog = allowed_dialog
+        self._dismiss_others = bool(dismiss_others)
         self._pids: Set[int] = set(pids) if pids else set()
         # Owned-only identities. Roots: PID -> creation time read when the
         # PID was registered; a PID whose creation time could not be read is
@@ -1185,24 +1216,63 @@ class DialogWatchdog:
                 pass
         return f"PID:{pid}"
 
+    @staticmethod
+    def _dialog_closed(hwnd: int, timeout: float = 2.0) -> bool:
+        """Whether the dialog window is gone or hidden within ``timeout``."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                    return True
+            except Exception:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
     def _dismiss(self, hwnd: int, pid: int) -> None:
         try:
             title = win32gui.GetWindowText(hwnd)
             body = self._read_body(hwnd)
+            matched = (
+                self._allowed_dialog is not None
+                and (title, body) == self._allowed_dialog
+            )
+            if (
+                self._allowed_dialog is not None
+                and not matched
+                and not self._dismiss_others
+            ):
+                # Leave it untouched, but let later scans inspect this handle
+                # again: Windows can reuse it for the expected dialog.
+                self._seen_hwnds.discard(hwnd)
+                return
             pname = self._process_name(pid)
-            dialog_text = f"{title}\n{body}".casefold()
-            preferred_labels = (
-                _DECLINE_LABELS
-                if any(
-                    pattern in dialog_text
-                    for pattern in _OPTIONAL_INSTALL_PATTERNS
+            btn_hwnd = btn_text = None
+            acknowledged = False
+            if matched:
+                # The exact dialog is answered only with OK, before any
+                # generic policy can choose another of its buttons.
+                ok_hwnd, ok_text = self._find_button(hwnd, preferred_labels=("OK",))
+                if ok_hwnd and _is_ok_label(ok_text):
+                    btn_hwnd, btn_text, acknowledged = ok_hwnd, ok_text, True
+            if not acknowledged:
+                if self._allowed_dialog is not None and not self._dismiss_others:
+                    self._seen_hwnds.discard(hwnd)
+                    return
+                dialog_text = f"{title}\n{body}".casefold()
+                preferred_labels = (
+                    _DECLINE_LABELS
+                    if any(
+                        pattern in dialog_text
+                        for pattern in _OPTIONAL_INSTALL_PATTERNS
+                    )
+                    else None
                 )
-                else None
-            )
-            btn_hwnd, btn_text = self._find_button(
-                hwnd,
-                preferred_labels=preferred_labels,
-            )
+                btn_hwnd, btn_text = self._find_button(
+                    hwnd,
+                    preferred_labels=preferred_labels,
+                )
 
             if btn_hwnd:
                 logger.info(
@@ -1212,7 +1282,19 @@ class DialogWatchdog:
                 )
                 # BM_CLICK = 0x00F5
                 win32gui.SendMessage(btn_hwnd, 0x00F5, 0, 0)
-                record = DismissedDialog(pid, pname, title, body, btn_text)
+                if acknowledged and not self._dialog_closed(hwnd):
+                    # BM_CLICK reports no result: record the acknowledgement
+                    # only once the dialog is gone, and retry it otherwise.
+                    logger.warning(
+                        "DialogWatchdog: acknowledged dialog is still open; "
+                        "retrying - PID=%d title=%r",
+                        pid, title,
+                    )
+                    self._seen_hwnds.discard(hwnd)
+                    return
+                record = DismissedDialog(
+                    pid, pname, title, body, btn_text, acknowledged=acknowledged
+                )
             else:
                 logger.warning(
                     "DialogWatchdog: closing dialog (no button found) — "

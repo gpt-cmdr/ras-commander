@@ -359,6 +359,24 @@ alone does not identify a development checkout.
   `dialog_watchdog` parameter defaults to `True`, as in `compute_plan()`; pass
   `False` to disable it. The TCU wizard is still handled only through
   `accept_tcu`. Existing calls are unchanged.
+- **Compare native and Rust unsteady compute engines.**
+  `RasCmdr.compute_plan(engine="rust")` uses native preprocessing and the
+  opt-in fast-unsteady CLI. `RasValidate.compare_engines()` computes independent
+  project copies, reports dataset parity and timings, and preserves the comparison
+  evidence. See [plan execution](../user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
+  With `dialog_watchdog` on, its native preprocessing explicitly acknowledges
+  the HEC-RAS 7.0.2 bridge-curve regeneration notice through the new
+  `RasPreprocess.preprocess_plan(acknowledge_bridge_reprocess=True)` option.
+  The option defaults to `False` in `preprocess_plan()`, but a default
+  `compute_plan(engine="rust")` call enables it, because `dialog_watchdog`
+  defaults to `True`. `preprocess_plan()` still runs exactly one
+  owned-only `DialogWatchdog`: with the option, that watchdog answers the exact
+  notice with OK and records it as `acknowledged=True`, through the new
+  keyword-only `DialogWatchdog(allowed_dialog=(title, body),
+  dismiss_others=True)` arguments, and keeps dismissing other dialogs of the
+  launched process tree. `acknowledge_bridge_reprocess=True` with
+  `dialog_watchdog=False` raises `ValueError`. With `dialog_watchdog=False`,
+  `compute_plan(engine="rust")` runs native preprocessing with no watchdog.
 - **Constant precipitation now runs on unsteady files without meteorology
   records.** `RasUnsteady.set_constant_precipitation()` and
   `set_met_precipitation_mode("Constant")` complete absent or blank

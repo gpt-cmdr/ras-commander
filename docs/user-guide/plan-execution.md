@@ -26,6 +26,133 @@ acceptability. Check the selected result family, model diagnostics, and study
 criteria separately. Completion can verify even when later artifact handling
 fails and the overall result reports failure.
 
+## Compare a plan with the Rust unsteady engine
+
+The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
+bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
+installation and a compatible `fast-unsteady` CLI with the `capabilities` and
+`solve` commands. The CLI routes each plan by its content: 1D
+finite-difference, 1D finite-volume (including bridges and culverts), 2D
+diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
+diffusion-wave area through lateral structures. The CLI reports supported
+features and refusals for the specific bundle; see
+[Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
+project when comparing independent copies.
+
+```python
+from pathlib import Path
+
+from ras_commander import RasCmdr, RasValidate, init_ras_project
+
+project = init_ras_project(Path("models/JunctionHydraulics"), "7.0.2")
+cli = Path("tools/fast-unsteady.exe")
+
+run = RasCmdr.compute_plan(
+    "04",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="junction-rust",
+    verify=True,
+)
+print(run.execution_details)
+```
+
+The default `engine="native"` selects HEC-RAS. Rust runs always compute fresh
+results. With no `dest_folder`, the Rust run preprocesses a disposable project
+copy and publishes the computed plan HDF back to the original project. An
+explicit destination retains the copied project and preprocessing bundle. Use
+`RasFastUnsteady.check_bundle(tmp_hdf, executable=cli)` to inspect an existing
+bundle without starting either solver. Keep the matching `.b##` and `.x##` files
+beside the HDF.
+
+`max_runtime` bounds the Rust solve process. Native preprocessing has its own
+deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
+by default. With `dialog_watchdog=False`, native preprocessing runs with no
+watchdog, so that notice, or any other dialog, blocks preprocessing until
+someone dismisses it or the preprocessing deadline expires. `max_runtime`
+cannot shorten that wait. If the native solver completes before early termination, the
+preprocessor can supply its fresh HDF as bundle input. The Rust solver computes
+its own initial conditions and replaces the bundle's results. The run records
+this fallback as `preprocess_signal="full_result_copy"`.
+
+To measure parity, supply the matching fast-unsteady checkout's
+`harness/compare.py` and a fresh output folder. The API retains the two project
+copies, the comparator's original evidence, and a Markdown report with timings
+and the worst difference for each comparable dataset.
+
+```python
+comparison = RasValidate.compare_engines(
+    "04",
+    ras_object=project,
+    rust_executable=cli,
+    compare_script=Path("tools/fast-unsteady/harness/compare.py"),
+    output_folder=Path("runs/junction-parity"),
+    num_cores=1,
+)
+print(comparison.parity_level, comparison.report_path)
+```
+
+| Level | Criterion |
+|---|---|
+| L1 | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
+| L2 | Max absolute water surface elevation difference ≤ 0.01 ft. For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| L3 | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+
+For Intel libm parity mode, pass `intel_libm=Path(...)` pointing at the native
+installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commander
+passes the setting to the Rust process and checks that the CLI reports loading
+the DLL. The report gives both wall times and the Rust solve process and
+engine times, with the native unsteady computation time when the HDF records it.
+
+### Deploy the CLI for finite-volume and 2D plans
+
+Finite-volume and 2D plans have these deployment requirements. 1D
+finite-difference plans run in either CLI build.
+
+- **Use a build with a linked solver backend.** Release builds carry both
+  oneMKL and faer (`cargo build --release -p fast-unsteady-cli --features
+  faer,mkl-link`); an `mkl-link`-only build also works. The default build
+  refuses finite-volume and 2D plans with `route.backend_unavailable`.
+- **Solver selection.** A CLI that carries both backends selects the linear
+  solver with `--solver mkl|faer`; `mkl` is the default, and `faer` is
+  opt-in. Earlier builds use `--backend faer|mkl` (alias `--fv-backend`).
+  `engine_report.solver` records the solver that ran. RAS Commander does not
+  pass `--solver`, so `compute_plan(engine="rust")` and
+  `RasValidate.compare_engines()` run the CLI default, oneMKL.
+- **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
+  The CLI links it dynamically and cannot start without it, even for
+  `capabilities`. RAS Commander passes its environment to the CLI unchanged.
+- **MKL thread variables are not needed.** The CLI sets the solver thread
+  count itself, so `MKL_NUM_THREADS`, `OMP_NUM_THREADS` and `MKL_DYNAMIC` can
+  stay unset.
+- **Allow for 2D runtimes.** A 2D solve can take minutes; set `max_runtime`
+  to fit the mesh.
+- **Validate 2D at one core.** The Rust 2D engines run on one core, and 2D
+  results are reproducible bit for bit only at a fixed core count. Keep
+  `num_cores=1` in `RasValidate.compare_engines()` for 2D plans.
+
+A refused plan fails before the Rust solve, and RAS Commander reports the CLI's
+refusal payload unchanged. Besides the existing feature keys, the routed CLI
+reports keys such as these. A supported plan names its route with an
+`engine.*` feature (`engine.fv1d`, `engine.2d_diffusion_wave`,
+`engine.2d_swe_elm` or `engine.1d_2d_coupled_diffusion_wave`); 1D
+finite-difference plans carry none.
+
+| Key | Meaning |
+|---|---|
+| `route.backend_unavailable` | The CLI build has no finite-volume or 2D solver backend. |
+| `route.unqualified_feature` | The routed engine is not qualified for a feature the bundle uses; the detail names it. |
+| `route.model_rejected` | The 2D model rejected the plan; the detail gives the reason. |
+| `route.solve_rejected` | `solve` only: the routed engine returned an error before writing anything. |
+| `plan.2d_with_fv1d` | Finite-volume 1D reaches with 2D areas. |
+| `plan.2d_equation_set` | A 2D equation set other than diffusion wave or uncoupled SWE-ELM. |
+| `plan.2d_matrix_solver` | A 2D matrix solver other than PARDISO. |
+| `plan.2d_adaptive_time_step` | A Courant-controlled computation interval. |
+| `geometry.2d_multiple_areas` | More than one 2D flow area. |
+| `ic.2d_startup_mode` | A restart or other non-computed 2D start. |
+
+
 ## HEC-RAS 7.0.2 single-plan execution
 
 Use an installed, registered 7.0.2 runtime and initialize the project with its

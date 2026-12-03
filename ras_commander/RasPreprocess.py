@@ -52,6 +52,13 @@ from ._single_plan_project import (
 
 logger = get_logger(__name__)
 
+_BRIDGE_REPROCESS_DIALOG = (
+    "RAS",
+    "The option to convert energy method bridges to cross sections with lids "
+    "at runtime has been discontinued (The geometry preprocessor will be "
+    "rerun in order to create the internal bridge curves).",
+)
+
 
 class RasPreprocess:
     """
@@ -174,6 +181,7 @@ class RasPreprocess:
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
         dialog_watchdog: bool = True,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -232,6 +240,16 @@ class RasPreprocess:
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
                 during this launch. False by default; acceptance failures block
                 preprocessing and receipts are retained in the result.
+            acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
+                7.0.2 notice that the geometry preprocessor will be rerun to
+                create the internal bridge curves (default False). The same
+                owned-only watchdog that ``dialog_watchdog`` starts answers
+                that exact dialog with its OK button and records it with
+                ``acknowledged=True``; no second watchdog is started. Without
+                this flag the watchdog still dismisses the notice like any
+                other owned dialog, but does not record it as acknowledged.
+                Requires ``dialog_watchdog=True``; combining it with
+                ``dialog_watchdog=False`` raises ``ValueError``.
             precipitation_repair_attempts: Maximum ``CompletePreProcess``
                 re-runs used to complete point precipitation (default 6; 0
                 disables the repair). Repairs stop early on a timeout, a
@@ -278,6 +296,14 @@ class RasPreprocess:
         # this finally covers only exits that never built a result.
         if not isinstance(dialog_watchdog, bool):
             raise ValueError("dialog_watchdog must be a bool")
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        if acknowledge_bridge_reprocess and not dialog_watchdog:
+            raise ValueError(
+                "acknowledge_bridge_reprocess=True requires dialog_watchdog=True: "
+                "the bridge-reprocess notice is answered by the preprocessing "
+                "dialog watchdog"
+            )
         lifecycle = SinglePlanLaunchLifecycle()
         # Created here and started just before the launch, so every exit path
         # below stops it after owned processes have been stopped.
@@ -285,9 +311,19 @@ class RasPreprocess:
         if dialog_watchdog:
             from .RasDialogWatchdog import DialogWatchdog
 
-            # Only this launch and its repair processes: never answer a
-            # dialog raised by another HEC-RAS session on the host.
-            watchdog = DialogWatchdog(owned_only=True)
+            # One watchdog for the whole launch. Only this launch and its
+            # repair processes: never answer a dialog raised by another
+            # HEC-RAS session on the host. With acknowledge_bridge_reprocess
+            # the same watchdog also answers the exact bridge-reprocess
+            # notice with OK and records the acknowledgement.
+            if acknowledge_bridge_reprocess:
+                watchdog = DialogWatchdog(
+                    owned_only=True,
+                    allowed_dialog=_BRIDGE_REPROCESS_DIALOG,
+                    dismiss_others=True,
+                )
+            else:
+                watchdog = DialogWatchdog(owned_only=True)
         try:
             return RasPreprocess._preprocess_plan_lifecycle(
                 plan_number,
@@ -660,6 +696,8 @@ class RasPreprocess:
             alternate_signal_description=alternate_signal_description,
         )
 
+        # The bridge-reprocess acknowledgement, when requested, is handled
+        # by the single launch watchdog started above.
         signal_detected = monitor.monitor_until_signal(process)
         blocked_reason = getattr(monitor, "blocked_reason", None)
         monitor_source = getattr(monitor, "signal_source", None)
