@@ -409,7 +409,7 @@ def _set_file_version(g: Path, value) -> None:
 def _fake_engine(monkeypatch, tmp_path):
     """Replace only the engine invocation: the 'engine' returns the file's own products."""
     calls = []
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: rp.RustEngineInfo(
         path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
 
     def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
@@ -749,7 +749,7 @@ def test_worker_refusal_is_a_refusal():
 
 def _fake_engine_with(monkeypatch, tmp_path, corrections):
     seen = []
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: rp.RustEngineInfo(
         path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
 
     def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
@@ -829,7 +829,7 @@ def test_correction_effect_reports_faces_and_max_difference(chippewa_area):
 def test_compute_passes_notices_through_and_logs_once(pair, tmp_path, monkeypatch, caplog):
     _, src = pair
     _as_701(src)
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: rp.RustEngineInfo(
         path=tmp_path / "ras-preprocess.exe", version="fake 0", sha256="0" * 64, source="engine_exe"))
 
     def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
@@ -1196,7 +1196,7 @@ def test_compute_propagates_scope_refusal_and_writes_nothing(pair, tmp_path, mon
     _, src = pair
     _as_701(src)
     before = _sha(src)
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: _fake_info(tmp_path))
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: _fake_info(tmp_path))
     _refusing_engine(monkeypatch)
     out = tmp_path / "out" / "o.g02.hdf"
     with warnings.catch_warnings():
@@ -1352,7 +1352,7 @@ def test_compute_with_cross_sections_reaches_the_engine(tmp_path, monkeypatch):
         seen["options"] = options
         raise RustPreprocessRefusedError("stop here", Path(geom_hdf), reason="test")
 
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: rp.RustEngineInfo(
         path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"))
     monkeypatch.setattr(rp, "run_engine", run_engine)
     with warnings.catch_warnings():
@@ -1426,7 +1426,7 @@ def test_compute_defaults_processors_to_this_host_and_passes_corrections(tmp_pat
         seen["options"] = options
         raise RustPreprocessRefusedError("stop here", Path(geom_hdf), reason="test")
 
-    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None: rp.RustEngineInfo(
+    monkeypatch.setattr(rp, "resolve_engine", lambda exe=None, **_kw: rp.RustEngineInfo(
         path=tmp_path / "e.exe", version="0", sha256="0", source="engine_exe"))
     monkeypatch.setattr(rp, "run_engine", run_engine)
     monkeypatch.setattr(rp.os, "cpu_count", lambda: 6)

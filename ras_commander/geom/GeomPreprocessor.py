@@ -232,6 +232,7 @@ class GeomPreprocessor:
         from ._preprocess_engine import (
             PreprocessEngineSelection,
             _sha256,
+            ensure_geometry_not_in_use,
             normalize_engine,
             select_and_run_rust,
         )
@@ -304,6 +305,8 @@ class GeomPreprocessor:
                 timeout_seconds=min(30.0, max(0.0, deadline - time.time())),
             )
             GeomPreprocessor._require_closed_geometry_hdf(geometry_hdf_path)
+            # Any other plan that uses this geometry must not be running.
+            ensure_geometry_not_in_use(ras_obj, geometry_number, plan_num)
         except RuntimeError as exc:
             return GeometryPreprocessResult(
                 success=False, plan_number=plan_num, geometry_number=geometry_number,

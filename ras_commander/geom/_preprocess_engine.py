@@ -39,7 +39,9 @@ __all__ = [
     "PREPROCESS_ENGINES",
     "RUST_HECRAS_RELEASE",
     "RUST_FILE_VERSION",
+    "GeometryInUseError",
     "PreprocessEngineSelection",
+    "ensure_geometry_not_in_use",
     "normalize_engine",
     "select_and_run_rust",
     "verify_rust_tables_unchanged",
@@ -51,6 +53,56 @@ PREPROCESS_ENGINES = ("native", "rust", "auto")
 # and the runtime that computes the plan must both be 7.0.2.
 RUST_HECRAS_RELEASE = (7, 0, 2)
 RUST_FILE_VERSION = "HEC-RAS 7.0.2 October 2026"
+
+
+class GeometryInUseError(RuntimeError):
+    """A HEC-RAS run may be using the geometry HDF the Rust engine would write."""
+
+
+def _plans_using_geometry(ras_obj, geometry_number: str, plan_number: str) -> List[str]:
+    """Plan numbers whose ``plan_df`` geometry is ``geometry_number`` (always with ``plan_number``)."""
+    from ..RasUtils import RasUtils
+
+    norm = RasUtils.normalize_ras_number
+    df = getattr(ras_obj, "plan_df", None)
+    if df is None or "plan_number" not in getattr(df, "columns", ()) or "geometry_number" not in df.columns:
+        raise GeometryInUseError(
+            f"cannot tell which plans use g{geometry_number} (plan_df is unavailable), so no other "
+            "HEC-RAS run of that geometry can be ruled out; the geometry was not touched")
+    plans = {norm(plan_number)}
+    for plan, geom in zip(df["plan_number"], df["geometry_number"]):
+        try:
+            if geom is not None and str(geom).strip() and norm(geom) == norm(geometry_number):
+                plans.add(norm(plan))
+        except (TypeError, ValueError) as exc:
+            raise GeometryInUseError(
+                f"cannot read the geometry of plan {plan!r} in plan_df ({exc}); the geometry was not touched"
+            ) from exc
+    return sorted(plans)
+
+
+def ensure_geometry_not_in_use(ras_obj, geometry_number: str, plan_number: str) -> List[str]:
+    """Refuse when any plan that uses the geometry may be running.
+
+    Runs the exact-plan process inventory for every plan that ``plan_df``
+    lists with this geometry (and for ``plan_number``). An active run, an
+    incomplete inventory, or an unknown plan list raises
+    :class:`GeometryInUseError`. Returns the plans checked.
+    """
+    from ..RasCmdr import RasCmdr
+
+    plans = _plans_using_geometry(ras_obj, geometry_number, plan_number)
+    for plan in plans:
+        inventory = RasCmdr.inspect_plan_processes(plan, ras_object=ras_obj)
+        if not inventory.complete:
+            raise GeometryInUseError(
+                f"the process inventory of plan {plan} (geometry g{geometry_number}) was incomplete, "
+                "so its ownership cannot be verified; the geometry was not touched")
+        if inventory.matched:
+            raise GeometryInUseError(
+                f"an exact-plan HEC-RAS process was already active for plan {plan}, which uses "
+                f"geometry g{geometry_number}; the geometry was not touched")
+    return plans
 
 
 def normalize_engine(engine: Any, argument: str = "engine") -> str:
@@ -296,8 +348,10 @@ def select_and_run_rust(
             info = rp.resolve_engine(rust_engine_path, timeout=min(60.0, probe) if probe else 60.0)
             selection.rust_engine = info.to_dict()
             _preconditions(plan_number, ras_obj, geom_hdf)
+            # Pass the probed engine itself: compute_rust_experimental reuses it
+            # instead of probing again, and spends only what is left.
             result = rp.compute_rust_experimental(
-                geom_hdf, in_place=True, engine_exe=info.path,
+                geom_hdf, in_place=True, engine_exe=info,
                 require_supported_version=True, timeout=remaining(),
             )
         except (rp.RustPreprocessError, rp.RustPreprocessNotFoundError):

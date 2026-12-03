@@ -481,6 +481,8 @@ def resolve_engine(engine_exe: Union[str, Path, None] = None, *, timeout: float 
     alias); ``ras-preprocess`` on ``PATH``; then an engine registered by an
     installed package (see :func:`_packaged_engine`).
     """
+    if isinstance(engine_exe, RustEngineInfo):
+        return engine_exe  # already probed by the caller; do not spend its budget again
     if engine_exe is not None:
         path, source = Path(os.fspath(engine_exe)).expanduser(), "engine_exe"
     elif os.environ.get(ENGINE_ENV_VAR):
@@ -504,8 +506,10 @@ def resolve_engine(engine_exe: Union[str, Path, None] = None, *, timeout: float 
         raise RustPreprocessNotFoundError(f"{source}: ras-preprocess executable not found: {path}")
     path = path.resolve()
     try:
+        if float(timeout) <= 0:
+            raise RustPreprocessError(f"no time left to probe {path}")
         out = subprocess.run([str(path), "--version"], capture_output=True, text=True,
-                             timeout=max(1.0, float(timeout)))
+                             timeout=float(timeout))
     except (OSError, subprocess.SubprocessError) as exc:
         raise RustPreprocessError(f"cannot run {path} --version: {exc}") from exc
     version = (out.stdout or out.stderr).strip()
@@ -915,7 +919,12 @@ def _write_component_bundle(
         receipt["land_cover_regions"] = region_record
         return receipt
 
+    deadline = None if timeout is None else time.perf_counter() + float(timeout)
+
     def writer(relative: str, *args: Union[str, Path]) -> None:
+        rest = None if deadline is None else deadline - time.perf_counter()
+        if rest is not None and rest <= 0:
+            raise RustPreprocessError(f"Engine writer {relative}: the time budget ran out")
         configured = os.environ.get(ENGINE_SCRIPTS_ENV_VAR)
         roots = [Path(configured)] if configured else [d / "scripts" for d in engine.path.parents]
         script = next((root / relative for root in roots if (root / relative).is_file()), None)
@@ -925,9 +934,9 @@ def _write_component_bundle(
                 "to the scripts directory from the same engine checkout as the executable.")
         try:
             result = subprocess.run([sys.executable, str(script), *map(str, args)],
-                                    capture_output=True, text=True, timeout=timeout)
+                                    capture_output=True, text=True, timeout=rest)
         except subprocess.TimeoutExpired as exc:
-            raise RustPreprocessError(f"Engine writer {relative} timed out after {timeout} s") from exc
+            raise RustPreprocessError(f"Engine writer {relative} timed out after {rest:.1f} s") from exc
         if result.returncode:
             raise RustPreprocessError(f"Engine writer {relative} failed: {result.stderr[-_STDERR_TAIL:].strip()}")
 
@@ -2759,7 +2768,7 @@ def _as_geometry_hdf(geom: Union[str, Path]) -> Path:
 def compute_rust_experimental(
     geom: Union[str, Path],
     *,
-    engine_exe: Union[str, Path, None] = None,
+    engine_exe: Union[str, Path, "RustEngineInfo", None] = None,
     out_path: Union[str, Path, None] = None,
     in_place: bool = False,
     threads: Optional[int] = None,
@@ -2830,15 +2839,25 @@ def compute_rust_experimental(
                               hecras_processors=hecras_processors,
                               hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
                               rebuild_pipes=has_pipes)
-    engine = resolve_engine(engine_exe)
-    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.perf_counter()
+    engine = resolve_engine(engine_exe, timeout=min(60.0, timeout) if timeout else 60.0)
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def left() -> Optional[float]:
+        # ``timeout`` is one budget for the probe, the engine run and the writers.
+        if timeout is None:
+            return None
+        rest = float(timeout) - (time.perf_counter() - t0)
+        if rest <= 0:
+            raise RustPreprocessError(f"the {timeout:g} s time budget ran out before the Rust write-back finished")
+        return rest
+
     source_sha = _sha256(src)
     target.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="ras-preprocess-bundle-", dir=target.parent))
     bundle = work / "bundle"
     try:
-        report, cmd = run_engine(engine, src, out_bundle=bundle, options=options, timeout=timeout)
+        report, cmd = run_engine(engine, src, out_bundle=bundle, options=options, timeout=left())
         if _sha256(src) != source_sha:
             raise RustPreprocessError(f"{src} changed while computing the engine bundle")
         if not in_place:
@@ -2860,7 +2879,7 @@ def compute_rust_experimental(
             receipt = _write_component_bundle(target, bundle, engine, restore_mtime=restore_mtime,
                                    restamp_currency=restamp_currency,
                                    require_supported_version=strict,
-                                   timeout=timeout)
+                                   timeout=left())
         except Exception:
             if not in_place:
                 target.unlink(missing_ok=True)
@@ -3251,7 +3270,10 @@ def validate_rust_equivalence(
 
     # Keep mapped drive letters: native HEC-RAS runs in these folders.
     work = RasUtils.safe_resolve(Path(work_dir))
-    if work == src_folder or src_folder in work.parents:
+    # Containment compares canonical identities: on a mapped drive the source
+    # resolves to UNC while ``work`` keeps the drive letter.
+    work_id, src_id = Path(os.path.realpath(work)), Path(os.path.realpath(src_folder))
+    if work_id == src_id or src_id in work_id.parents:
         raise ValueError("work_dir must be outside the source project folder")
     if work.exists() and any(work.iterdir()):
         raise FileExistsError(f"work_dir exists and is not empty: {work}")
@@ -3687,9 +3709,13 @@ def _native_pipe_rebuild(native_live: Path, networks: Sequence[str], run: int, n
         for name in networks:
             f[f"Geometry/Pipe Networks/{name}"].attrs["Version"] = np.bytes_("1.0.18")
     outcome = RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version)
-    if getattr(outcome, "success", True) is False:
-        diagnostic = (getattr(outcome, "error", None) or getattr(outcome, "stderr", None)
-                      or getattr(outcome, "stdout", None) or "no diagnostic")
+    # compute_geometry() returns a dict whose ``success`` key is the verdict.
+    if not isinstance(outcome, Mapping) or outcome.get("success") is not True:
+        if not isinstance(outcome, Mapping):
+            diagnostic = f"unexpected result {type(outcome).__name__}"
+        else:
+            diagnostic = (outcome.get("stderr") or outcome.get("stdout")
+                          or f"return code {outcome.get('return_code')}")
         raise RustPreprocessError(
             f"native run {run}: RasProcess.compute_geometry reported failure while rebuilding the pipe "
             f"networks ({str(diagnostic).strip()[-_STDERR_TAIL:]}); the native side cannot serve as the reference")

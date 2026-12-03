@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import h5py
 import numpy as np
+import pandas as pd
 import pytest
 
 from ras_commander import (
@@ -65,6 +66,9 @@ FAKE_ENGINE = textwrap.dedent(
 
     def main(args):
         if args[:1] == ["--version"]:
+            if os.environ.get("FAKE_RAS_PREPROCESS_PROBES"):
+                with open(os.environ["FAKE_RAS_PREPROCESS_PROBES"], "a", encoding="utf-8") as log:
+                    log.write("probe\n")
             print("ras-preprocess 0.0.0-fake")
             return 0
         mode = os.environ.get("FAKE_RAS_PREPROCESS_MODE", "ok")
@@ -242,6 +246,25 @@ def test_success_writes_tables_and_records_rust(engine, geom, ras_702, fake_engi
     assert pe.verify_rust_tables_unchanged(sel, "Writing Geometry...\nFinished Unsteady Flow Simulation\n") and sel.tables_unchanged_by_run is True
 
 
+def test_real_selector_probes_once_and_spends_one_budget(geom, ras_702, fake_engine, tmp_path, monkeypatch):
+    """Review (CodeRabbit follow-up): no second 60 s probe; the engine run gets what is left."""
+    probes = tmp_path / "probes.log"
+    monkeypatch.setenv("FAKE_RAS_PREPROCESS_PROBES", str(probes))
+    seen = []
+    real_run = rp.run_engine
+
+    def spy(engine, geom_hdf, **kwargs):
+        seen.append(kwargs["timeout"])
+        return real_run(engine, geom_hdf, **kwargs)
+
+    monkeypatch.setattr(rp, "run_engine", spy)
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine,
+                                 timeout=120.0)
+    assert sel.engine_used == "rust"
+    assert probes.read_text(encoding="utf-8").count("probe") == 1
+    assert len(seen) == 1 and 0 < seen[0] < 120.0
+
+
 def test_tables_changed_after_run_are_detected(geom, ras_702, fake_engine):
     sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
     name = next(d for d in sel.rust_written_datasets if d.endswith("Cells Minimum Elevation"))
@@ -417,6 +440,12 @@ def stub_project(geom, ras_702, monkeypatch):
     """A RasPrj stand-in for run_geometry_preprocessor's plan resolution."""
     ras_702.check_initialized = lambda: None
     ras_702.prj_file = geom.parent / "Hook.prj"
+    ras_702.plan_df = pd.DataFrame({"plan_number": ["01", "02", "03"], "geometry_number": ["01", "01", "02"]})
+    inventories = []
+    monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
+        lambda plan_number, *, ras_object: inventories.append(plan_number)
+        or SimpleNamespace(complete=True, matched=[])))
+    ras_702.inventories = inventories
     G = GeomPreprocessor
     handoffs = []
     monkeypatch.setattr(G, "_wait_for_previous_native_exit", staticmethod(
@@ -487,6 +516,8 @@ def test_rust_route_waits_for_the_previous_native_writer(stub_project, fake_engi
     assert GeomPreprocessor.run_geometry_preprocessor(
         "01", ras_object=ras_obj, engine="rust", rust_engine_path=fake_engine).success
     assert ras_obj.handoffs and ras_obj.handoffs[0][:2] == ("Hook.p01", "Hook.p01.tmp.hdf")
+    # Plans 01 and 02 use g01; plan 03 (g02) is not checked.
+    assert sorted(ras_obj.inventories) == ["01", "02"]
 
     def busy(*args, **kwargs):
         raise RuntimeError("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT: previous native processes still active: 42")
@@ -497,6 +528,21 @@ def test_rust_route_waits_for_the_previous_native_writer(stub_project, fake_engi
         "01", ras_object=ras_obj, engine="rust", rust_engine_path=fake_engine)
     assert not result.success and result.timed_out and "HANDOFF_TIMEOUT" in result.error
     assert not native_calls
+
+
+def test_rust_route_refuses_while_another_plan_runs_the_geometry(stub_project, fake_engine, geom,
+                                                                monkeypatch):
+    """Review (CodeRabbit): another plan of the same geometry must not be running."""
+    ras_obj, native_calls = stub_project
+    before = _sha(geom)
+    monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
+        lambda plan_number, *, ras_object: SimpleNamespace(
+            complete=True, matched=[SimpleNamespace(pid=7)] if plan_number == "02" else [])))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust ran on a geometry in use"))
+    result = GeomPreprocessor.run_geometry_preprocessor(
+        "01", ras_object=ras_obj, engine="rust", rust_engine_path=fake_engine)
+    assert not result.success and "plan 02" in result.error and "g01" in result.error
+    assert _sha(geom) == before and not native_calls
 
 
 def test_one_budget_covers_rust_and_native_fallback(stub_project, monkeypatch):
@@ -589,6 +635,7 @@ def test_compute_plan_checks_running_processes_before_the_rust_write(monkeypatch
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     order = []
     monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
         lambda plan_number, *, ras_object: order.append("inventory")
@@ -606,6 +653,7 @@ def test_compute_plan_runs_on_rust_tables_with_reuse_flags(monkeypatch, tmp_path
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     plan = tmp_path / "TestProject.p01"
     original = b"Plan Title=Plan 01\r\nGeom File=g01\r\nRun HTab= 1 \r\nUNET Use Existing IB Tables= 0 \r\n"
     plan.write_bytes(original)
@@ -630,6 +678,7 @@ def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
     monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
     monkeypatch.setattr(HdfResultsPlan, "get_compute_messages", staticmethod(lambda *a, **k: ""))
@@ -639,3 +688,33 @@ def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch
     assert calls["ran"] and not result.success
     assert details["failure_stage"] == "rust_preprocess_tables_recomputed"
     assert "could not be read" in details["failure_detail"]
+
+
+@pytest.mark.parametrize("case", ["other-plan-running", "other-plan-unverified", "no-plan-list"])
+def test_compute_plan_refuses_a_geometry_another_plan_may_be_solving(monkeypatch, tmp_path, simulated_tcu,
+                                                                      case):
+    """Review (CodeRabbit): every plan that uses the geometry must be proved idle."""
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    ras_obj.plan_df = (None if case == "no-plan-list" else
+                       pd.DataFrame({"plan_number": ["01", "02"], "geometry_number": ["01", "01"]}))
+
+    def inventory(plan_number, *, ras_object):
+        if plan_number == "02" and case == "other-plan-running":
+            return SimpleNamespace(complete=True, matched=[SimpleNamespace(pid=7)])
+        if plan_number == "02" and case == "other-plan-unverified":
+            return SimpleNamespace(complete=False, matched=[])
+        return SimpleNamespace(complete=True, matched=[])
+
+    monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(inventory))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust ran on a geometry in use"))
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine="rust")
+    details = result.execution_details
+    assert not result.success and not calls["ran"]
+    assert details["failure_stage"] == "rust_preprocess"
+    assert details["failure_type"] == "GeometryInUseError"
+    expected = {"other-plan-running": "plan 02", "other-plan-unverified": "incomplete",
+                "no-plan-list": "plan_df is unavailable"}[case]
+    assert expected in details["failure_detail"]

@@ -8,7 +8,10 @@ geometry HDF (temporary copies).
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,11 +219,58 @@ def test_failed_native_pipe_rebuild_is_never_the_reference(tmp_path, monkeypatch
     def failing(path, **kwargs):
         with h5py.File(path, "r+") as f:  # wrote outputs, then reported failure
             f["Geometry/Pipe Networks/Net"].attrs["Version"] = np.bytes_("1.0.19")
-        return SimpleNamespace(success=False, error="mesh build failed", stdout="", stderr="")
+        # The real return shape of RasProcess.compute_geometry(): a dict.
+        return {"return_code": 1, "stdout": "", "stderr": "mesh build failed", "success": False}
 
     monkeypatch.setattr(RasProcess, "compute_geometry", staticmethod(failing))
     with pytest.raises(RustPreprocessError, match="reported failure.*mesh build failed"):
         rp._native_pipe_rebuild(g, ["Net"], 1, object(), "7.0.2")
+
+
+def test_successful_native_pipe_rebuild_dict_is_accepted(tmp_path, monkeypatch):
+    from ras_commander.RasProcess import RasProcess
+
+    g = tmp_path / "Model.g01.hdf"
+    with h5py.File(g, "w") as f:
+        f.create_group("Geometry/Pipe Networks/Net")
+
+    def ok(path, **kwargs):
+        with h5py.File(path, "r+") as f:
+            f["Geometry/Pipe Networks/Net"].attrs["Version"] = np.bytes_("1.0.19")
+        return {"return_code": 0, "stdout": "", "stderr": "", "success": True}
+
+    monkeypatch.setattr(RasProcess, "compute_geometry", staticmethod(ok))
+    rp._native_pipe_rebuild(g, ["Net"], 1, object(), "7.0.2")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="directory junctions are Windows-only")
+def test_harness_containment_uses_canonical_paths(tmp_path, monkeypatch):
+    """Review (CodeRabbit): a drive-preserving alias of the source is still inside it.
+
+    A junction stands in for a mapped drive: ``_resolve_project`` resolves the
+    project to its canonical path while ``safe_resolve`` keeps the alias spelling.
+    """
+    from ras_commander.RasUtils import RasUtils
+
+    real = tmp_path / "real"
+    project = real / "project"
+    project.mkdir(parents=True)
+    (project / "P.prj").write_text("Proj Title=P\n", encoding="utf-8")
+    alias = tmp_path / "alias"
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"cannot create a junction: {made.stderr.strip()}")
+    monkeypatch.setattr(RasUtils, "safe_resolve", staticmethod(lambda path: Path(path).absolute()))
+    monkeypatch.setattr(rp, "resolve_engine", lambda *a, **k: rp.RustEngineInfo(
+        path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t"))
+    monkeypatch.setattr(rp.shutil, "copytree", lambda *a, **k: pytest.fail("staged a copy inside the source"))
+    try:
+        with pytest.raises(ValueError, match="outside the source project"):
+            rp.validate_rust_equivalence(project, "01", work_dir=alias / "project" / "work",
+                                         hecras_version="7.0.2")
+        assert not (project / "work").exists()
+    finally:
+        os.rmdir(alias)
 
 
 # --- Carried Stage 2 rows do not decide the verdict (CodeRabbit) -------------------

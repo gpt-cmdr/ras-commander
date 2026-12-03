@@ -480,8 +480,9 @@ and the other components in [Supported and refused inputs](#supported-and-refuse
 are refused before anything is written.
 
 In `run_geometry_preprocessor()`, the Rust route first waits, like the native
-route, for a previous native run of the plan to exit and refuses a geometry
-HDF the caller still holds open. One `max_wait` budget covers that wait, the
+route, for a previous native run of the plan to exit, refuses a geometry
+HDF the caller still holds open, and refuses while any plan that uses the
+same geometry may be running. One `max_wait` budget covers that wait, the
 Rust attempt and any native fallback. `require_complete_products=True` is a
 native completion check: `"rust"` rejects it with `ValueError` and `"auto"`
 preprocesses natively.
@@ -501,8 +502,10 @@ its state before the attempt; otherwise the call fails.
 ### What `compute_plan()` does with the Rust tables
 
 1. The smart skip and `skip_existing` are evaluated first; a skipped run does
-   not preprocess. A HEC-RAS process still running for the plan stops the run
-   before the geometry HDF is read or written. `force_geompre=True` requests native processing and cannot
+   not preprocess. Before the geometry HDF is read or written, every plan that
+   `plan_df` lists with the same geometry (this plan included) must be shown
+   idle by the exact-plan process inventory. A running plan, an incomplete
+   inventory or a missing plan list stops the run (`GeometryInUseError`). `force_geompre=True` requests native processing and cannot
    be combined with `"rust"` or `"auto"` (`ValueError`).
 2. The engine writes the tables into the geometry HDF of the project that
    runs (the `dest_folder` copy when one is given). The file's modification

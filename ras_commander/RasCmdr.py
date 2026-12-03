@@ -4323,23 +4323,15 @@ class RasCmdr:
                     / f"{compute_ras.project_name}.g{_rust_geom_number}.hdf"
                 )
                 try:
-                    # A previous run of this plan must be proved absent before
-                    # the geometry HDF is read or written, exactly as before
-                    # the launch below.
-                    _rust_inventory = RasCmdr.inspect_plan_processes(
-                        plan_number,
-                        ras_object=compute_ras,
+                    # Every plan that uses this geometry (this one included)
+                    # must be proved idle before the shared geometry HDF is
+                    # read or written; unknown ownership refuses.
+                    from .geom._preprocess_engine import ensure_geometry_not_in_use
+                    ensure_geometry_not_in_use(
+                        compute_ras,
+                        _rust_geom_number,
+                        RasUtils.normalize_ras_number(plan_number),
                     )
-                    if not _rust_inventory.complete:
-                        raise RuntimeError(
-                            "Exact-plan process inventory was incomplete before Rust "
-                            "geometry preprocessing; the geometry was not touched"
-                        )
-                    if _rust_inventory.matched:
-                        raise RuntimeError(
-                            "An exact-plan HEC-RAS process was already active before Rust "
-                            "geometry preprocessing; the geometry was not touched"
-                        )
                     _preprocess_selection = select_and_run_rust(
                         RasUtils.normalize_ras_number(plan_number),
                         _rust_geom_number,
