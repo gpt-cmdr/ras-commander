@@ -9,6 +9,8 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+### 0.125.1 — 2026-12-03
+
 - **taudem-fast now installs with ras-commander.** On Windows x64 and Linux
   x86_64, `pip install ras-commander` installs the
   [`taudem-fast`](https://pypi.org/project/taudem-fast/) package
