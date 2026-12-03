@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.38"
+SCHEMA_VERSION = "1.39"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -1286,6 +1286,51 @@ DATAFRAME_SCHEMAS = {
             {"name": "inspection_state", "dtype": "string[pyarrow]", "description": "Available or explicit failed inspection state."},
             {"name": "reason_code", "dtype": "string[pyarrow]", "description": "Machine-readable inspection reason when present."},
             {"name": "detail", "dtype": "string[pyarrow]", "description": "Bounded human-readable diagnostic when present."},
+        ],
+    },
+    "ras2025_files": {
+        "description": "Experimental. HEC-RAS 2025 component files found in a project's default folders; ready-to-run files excluded.",
+        "accessor": "Ras2025Project(project).files_df",
+        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "kind", "dtype": "object", "description": "geometry, plan, boundary_condition, result, terrain, or surface_layer."},
+            {"name": "name", "dtype": "object", "description": "File name without the .h5 extension."},
+            {"name": "path", "dtype": "object", "description": "pathlib.Path to the file."},
+            {"name": "size_bytes", "dtype": "int64", "description": "Observed file size."},
+            {"name": "mtime", "dtype": "datetime64[ns]", "description": "Observed modification time (UTC, naive)."},
+        ],
+    },
+    "ras2025_plan_df": {
+        "description": "Experimental. One row per HEC-RAS 2025 plan file or plan association, with associated components and run artifacts.",
+        "accessor": "Ras2025Project(project).plan_df",
+        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "plan_name", "dtype": "object", "description": "Plan name (Plans/<name>.h5)."},
+            {"name": "plan_file", "dtype": "object", "description": "Plan file Path, or None when missing."},
+            {"name": "geometry_name", "dtype": "object", "description": "Associated geometry from the .ras file, or None."},
+            {"name": "boundary_condition_name", "dtype": "object", "description": "Associated boundary conditions from the .ras file, or None."},
+            {"name": "geometry_file", "dtype": "object", "description": "Existing geometry file Path, or None."},
+            {"name": "boundary_condition_file", "dtype": "object", "description": "Existing boundary-condition file Path, or None."},
+            {"name": "ready_to_run_file", "dtype": "object", "description": "Default ready-to-run Path, Plans/<plan>/<plan>.r2r.h5."},
+            {"name": "ready_to_run_exists", "dtype": "bool", "description": "Whether the ready-to-run file exists."},
+            {"name": "result_files", "dtype": "object", "description": "List of matching Results/*.h5 Paths."},
+        ],
+    },
+    "ras2025_geom_df": {
+        "description": "Experimental. One row per HEC-RAS 2025 geometry file or geometry association.",
+        "accessor": "Ras2025Project(project).geom_df",
+        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "geometry_name", "dtype": "object", "description": "Geometry name (Geometries/<name>.h5)."},
+            {"name": "geometry_file", "dtype": "object", "description": "Geometry file Path, or None when missing."},
+            {"name": "terrain_name", "dtype": "object", "description": "Associated terrain, else the project default terrain, or None."},
+            {"name": "n_value_layer_name", "dtype": "object", "description": "Associated Manning's n layer, or None."},
         ],
     },
     "plan_df": {
