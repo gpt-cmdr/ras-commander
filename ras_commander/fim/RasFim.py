@@ -1488,7 +1488,9 @@ class RasFim:
                 the modifications rasterized as for the export, without
                 rounding. Map on it to match RAS Mapper's stored maps.
                 Multi-source terrains need an engine that composes sources
-                on one lattice (``rasmapper-stored-map-composition/1``);
+                on one lattice (``rasmapper-stored-map-composition/1``, or
+                ``/2`` from Fast-Map 0.23.0; the receipt's
+                ``composition_rule_id`` names the rule applied);
                 otherwise they are refused before the engine runs. Composed
                 terrains can differ from RAS Mapper's stored maps on source
                 seams, where RAS Mapper composes per-source depth maps: on

@@ -29,7 +29,9 @@ the source's own grid from its own cells, with the modifications unrounded. The
 engine's stored-map basis writes that terrain (rule
 ``rasmapper-stored-map-terrain/1``) for single-source terrains, and for
 several sources on one lattice on engines that advertise
-``stored_map.multi_source`` (``rasmapper-stored-map-composition/1``); mapping
+``stored_map.multi_source`` (``rasmapper-stored-map-composition/1``, or ``/2``
+from Fast-Map 0.23.0, which clamps the neighbourhood at the outer lattice
+bounds for the 7.0.1 rule family); mapping
 on it matches RAS Mapper's stored maps where mapping on the export does not.
 The default stays the export.
 """
@@ -133,17 +135,29 @@ def _build_inputs(info: dict) -> dict:
 
 #: Multi-source composition on the stored-map basis (Fast-Map 0.21.0+).
 STORED_MAP_COMPOSITION_ID = "rasmapper-stored-map-composition/1"
+#: Fast-Map 0.23.0+: the 7.0.1 rule family clamps the 8-connected neighbourhood
+#: at the outer lattice bounds; it advertises ``/1`` as ``legacy_composition_rule_id``.
+STORED_MAP_COMPOSITION_ID_V2 = "rasmapper-stored-map-composition/2"
+STORED_MAP_COMPOSITION_IDS = (STORED_MAP_COMPOSITION_ID, STORED_MAP_COMPOSITION_ID_V2)
+
+
+def engine_stored_map_composition(engine: Path) -> str | None:
+    """The composition rule ``engine`` applies to several stored-map sources
+    on one lattice (``stored_map.multi_source.composition_rule_id``), or None
+    when it does not compose them or names an unknown rule."""
+    if not engine_supports_basis(engine, BASIS_STORED_MAP):
+        return None
+    multi = (_record(engine) or {}).get("stored_map", {}).get("multi_source")
+    rule = multi.get("composition_rule_id") if isinstance(multi, dict) else None
+    return rule if rule in STORED_MAP_COMPOSITION_IDS else None
 
 
 def engine_composes_stored_map_sources(engine: Path) -> bool:
     """Whether ``engine`` builds the stored-map basis for several sources
     on one lattice (its ``stored_map.multi_source`` record names
-    ``rasmapper-stored-map-composition/1``). The engine still refuses sources
-    whose cell size or origin is off the lattice."""
-    if not engine_supports_basis(engine, BASIS_STORED_MAP):
-        return False
-    multi = (_record(engine) or {}).get("stored_map", {}).get("multi_source")
-    return isinstance(multi, dict) and multi.get("composition_rule_id") == STORED_MAP_COMPOSITION_ID
+    ``rasmapper-stored-map-composition/1`` or ``/2``). The engine still refuses
+    sources whose cell size or origin is off the lattice."""
+    return engine_stored_map_composition(engine) is not None
 
 
 def _receipt_method(report: dict, schema: str) -> str:
@@ -573,11 +587,12 @@ def build(
     info = _terrain_scope.top_priority_source(terrain_hdf, rasmap_path)
     if downsample_factor != 1 and len(info["sources"]) != 1:
         raise FimUnsupportedError("downsample_factor requires exactly one registered terrain source")
-    if (basis == BASIS_STORED_MAP and len(info["sources"]) != 1
-            and not engine_composes_stored_map_sources(engine)):
+    composition_rule = (engine_stored_map_composition(engine)
+                        if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 else None)
+    if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 and composition_rule is None:
         raise FimUnsupportedError(
             f"basis {basis!r} needs an engine that composes several sources "
-            f"({STORED_MAP_COMPOSITION_ID}, ras-commander-fast-map 0.21.0+); "
+            f"({' or '.join(STORED_MAP_COMPOSITION_IDS)}, ras-commander-fast-map 0.21.0+); "
             f"{info['terrain_hdf'].name} has {len(info['sources'])} sources (use basis='export')"
         )
     layers = []
@@ -723,6 +738,7 @@ def build(
             "method_id": method_id,
             "basis": basis,
             "basis_rule_id": STORED_MAP_RULE_ID if basis == BASIS_STORED_MAP else None,
+            "composition_rule_id": composition_rule,
             "modification_layers": [
                 {"name": layer["name"], "kind": layer["kind"], "priority": layer["priority"],
                  "features": len(layer["features"])}
