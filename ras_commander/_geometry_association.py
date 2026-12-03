@@ -1,7 +1,7 @@
 """Shared helpers for HEC-RAS geometry HDF layer associations.
 
-HEC-RAS stores terrain, land-cover, infiltration, and sediment bed-material
-links as attributes on the ``/Geometry`` group.  This module keeps the
+HEC-RAS stores terrain, land-cover, infiltration, percent-impervious, and
+sediment bed-material links as attributes on the ``/Geometry`` group.  This module keeps the
 attribute names, RasProcess argument names, and comparison logic in one place
 so the Python-native RasMap workflow and the RasProcess reference validator do
 not drift apart.
@@ -64,6 +64,22 @@ GEOMETRY_ASSOCIATION_FIELDS: Dict[str, Dict[str, Any]] = {
         "date_attr": "Sediment Bed Material File Date",
         "date_key": "sediment_soils_file_date",
         "layer_kind": "sediment_soils",
+    },
+    # RasMapperLib's SetGeometryAssociationCommand (HEC-RAS 6.6 through 7.0.2)
+    # has no % Impervious slot, and RasProcess.exe accepts no argument for it.
+    # The native setter is RASGeometry.PercentImperviousLayer, which writes
+    # every /Geometry association through RASGeometry.WriteParameters().
+    "percent_impervious_hdf_path": {
+        "cli_arg": None,
+        "command_property": None,
+        "geometry_property": "PercentImperviousLayer",
+        "filename_attr": "Percent Impervious Filename",
+        "layer_attr": "Percent Impervious Layername",
+        "date_attr": "Percent Impervious File Date",
+        "date_key": "percent_impervious_file_date",
+        "extra_date_attrs": ("Percent Impervious Date Last Modified",),
+        "extra_date_keys": ("percent_impervious_date_last_modified",),
+        "layer_kind": "landcover",
     },
 }
 
@@ -558,6 +574,7 @@ def write_geometry_association(
     if {
         "landcover_hdf_path",
         "infiltration_hdf_path",
+        "percent_impervious_hdf_path",
     }.intersection(resolved_paths):
         validate_geometry_extents_for_2d_classification(hdf_path)
     expected_attrs = build_expected_geometry_association_attrs(
@@ -611,6 +628,12 @@ def build_set_geometry_association_args(
         if path_value is None:
             continue
         field = GEOMETRY_ASSOCIATION_FIELDS[key]
+        if not field.get("cli_arg"):
+            raise ValueError(
+                f"RasProcess.exe SetGeometryAssociation has no argument for {key}. "
+                "Use RasMap.set_geometry_association(), which calls the native "
+                "RasMapperLib setter."
+            )
         args.append(f"{field['cli_arg']}={formatter(safe_resolve_path(path_value))}")
     return args
 

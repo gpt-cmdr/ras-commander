@@ -3342,6 +3342,31 @@ def _validate_omitted_geometry_associations(
             )
 
 
+def _set_rasgeometry_associations(
+    hdf_path: Path,
+    resolved_paths: Mapping[str, Path],
+) -> None:
+    """Set associations that only RasMapperLib's ``RASGeometry`` exposes.
+
+    Mirrors ``SetGeometryAssociationCommand``: open ``RASGeometry`` on the
+    geometry HDF and assign a ``LandCoverLayer`` built from the file path.
+    Each property setter calls ``RASGeometry.WriteParameters()``, which
+    rewrites every ``/Geometry`` association and reports write errors only to
+    the RAS Mapper status bar, so the caller must read the attributes back.
+    """
+    from RasMapperLib import LandCoverLayer, RASGeometry  # type: ignore
+
+    try:
+        geometry = RASGeometry(str(hdf_path))
+        for key, resolved_path in resolved_paths.items():
+            geometry_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["geometry_property"]
+            setattr(geometry, geometry_property, LandCoverLayer(str(resolved_path)))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RASGeometry association update failed for {hdf_path.name}: {exc}"
+        ) from exc
+
+
 def _normalise_polygon_coords(polygon) -> "numpy.ndarray":
     """Convert a polygon argument to an (N, 2) float64 NumPy array.
 
@@ -5315,8 +5340,9 @@ class GeomMesh:
 
         Returns:
             Dict with keys ``terrain_hdf_path``, ``landcover_hdf_path``,
-            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``, matching
-            ``*_layer_name`` keys, and ``si_units``.
+            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``,
+            ``percent_impervious_hdf_path``, matching ``*_layer_name`` keys,
+            and ``si_units``.
         """
         hdf_path = _resolve_geom_hdf_path(
             geom_number,
@@ -5337,6 +5363,7 @@ class GeomMesh:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers to an existing geometry HDF.
@@ -5344,6 +5371,14 @@ class GeomMesh:
         This wraps RasMapperLib's ``SetGeometryAssociationCommand`` and writes
         attributes under ``/Geometry`` in the compiled ``.g##.hdf``. It does
         not create or refresh a missing geometry HDF.
+
+        ``SetGeometryAssociationCommand`` has no % Impervious slot, so
+        ``percent_impervious_hdf_path`` is set through RasMapperLib's
+        ``RASGeometry.PercentImperviousLayer``, the property that holds RAS
+        Mapper's % Impervious association. Its setter saves every
+        ``/Geometry`` association; with ``validate=True`` the read-back
+        confirms the supplied path and that omitted associations are
+        unchanged.
 
         Args:
             geom_number: Geometry number, .g## text path, or .g##.hdf path.
@@ -5358,6 +5393,13 @@ class GeomMesh:
             ras_object (RasPrj, optional): Optional RasPrj instance for geometry-number lookup.
             validate: Re-read ``/Geometry`` attributes after execution and
                 verify supplied paths were persisted.
+            percent_impervious_hdf_path: Land-cover HDF whose
+                ``Percent Impervious`` variable supplies per-cell impervious
+                percentages. It may be the same file as
+                ``landcover_hdf_path``. HEC-RAS writes the per-cell values to
+                ``/Geometry/2D Flow Areas/<area>/Percent Impervious`` when
+                property tables are next recomputed, for example with
+                ``RasMap.recompute_property_tables()``.
 
         Returns:
             Path to the existing geometry HDF that was updated.
@@ -5373,6 +5415,7 @@ class GeomMesh:
             "landcover_hdf_path": landcover_hdf_path,
             "infiltration_hdf_path": infiltration_hdf_path,
             "sediment_soils_hdf_path": sediment_soils_hdf_path,
+            "percent_impervious_hdf_path": percent_impervious_hdf_path,
         }
         if all(path is None for path in supplied.values()):
             raise ValueError("Provide at least one geometry association path.")
@@ -5402,20 +5445,35 @@ class GeomMesh:
         )
 
         _load_dlls(hecras_dir)
-        from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
+        command_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
+        }
+        geometry_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if key not in command_paths
+        }
 
-        cmd = SetGeometryAssociationCommand()
-        cmd.GeometryFilename = str(hdf_path)
-        for key, resolved_path in resolved_paths.items():
-            command_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
-            setattr(cmd, command_property, str(resolved_path))
+        if command_paths:
+            from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
 
-        try:
-            cmd.Execute(None)
-        except Exception as exc:
-            raise RuntimeError(
-                f"SetGeometryAssociationCommand failed for {hdf_path.name}: {exc}"
-            ) from exc
+            cmd = SetGeometryAssociationCommand()
+            cmd.GeometryFilename = str(hdf_path)
+            for key, resolved_path in command_paths.items():
+                command_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
+                setattr(cmd, command_property, str(resolved_path))
+
+            try:
+                cmd.Execute(None)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"SetGeometryAssociationCommand failed for {hdf_path.name}: {exc}"
+                ) from exc
+
+        if geometry_paths:
+            _set_rasgeometry_associations(hdf_path, geometry_paths)
 
         if validate:
             _validate_geometry_association(hdf_path, resolved_paths)
