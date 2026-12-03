@@ -22,6 +22,15 @@ alone does not identify a development checkout.
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
   [crates.io](https://crates.io/crates/ras-commander-fast-mesh). Native HEC-RAS
   (`engine="native"`) remains the default mesh engine.
+- **`RasTauDem` and `RasTerrain` import on the core install.** On
+  `pip install ras-commander` without extras, `from ras_commander.terrain
+  import RasTauDem` raised `ModuleNotFoundError: No module named 'psutil'`
+  ([#942](https://github.com/gpt-cmdr/ras-commander/issues/942)).
+  `ras_commander.RasterPerformance` now imports psutil on first use, so
+  `ras_commander.terrain`, `RasTauDem` and the raster option and result types
+  load without it. `get_system_memory_snapshot()` and `ProcessTreeProfiler`
+  still need psutil; without it they raise `OptionalDependencyError` (an
+  `ImportError`) that names `pip install "ras-commander[compute]"`.
 
 ### 0.125.1 — 2026-12-03
 
