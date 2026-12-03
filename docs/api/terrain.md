@@ -430,15 +430,45 @@ multi-raster VRT as a HEC-RAS terrain source; use `build_terrain_raster()`.
 
 ## RasTauDem
 
-D8 stream links and catchments from a DEM, using the TauDEM 5 command-line
-tools (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet). TauDEM is GPL-3
-software that RAS Commander runs only as separate processes; install it from
-[hydrology.usu.edu/taudem](https://hydrology.usu.edu/taudem/). MPI (MS-MPI on
-Windows, MPICH or Open MPI on Linux) is optional: without `mpiexec` each tool
-runs as one process.
+D8 stream links and catchments from a DEM, using the TauDEM D8 tools
+(PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet). Two engines run them as
+separate processes:
 
-- `get_taudem_info(taudem_dir=None, mpiexec_path=None)` - Locate the tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Raises `TauDemNotFoundError`
-- `delineate(dem_path, dest_folder, *, stream_area_sqmi=0.1, cell_size=None, num_processes=4, edge_contamination_check=False, taudem_dir=None, mpiexec_path=None, overwrite=False, timeout=None)` - Returns `TauDemDelineation`
+- **taudem-fast** ([gpt-cmdr/TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)),
+  a Rust port of these tools and the default when it is installed. It runs each
+  tool in one multithreaded process and needs no MPI. Its rasters match C++
+  TauDEM, and StreamNet's `--emulate-ranks` reproduces the C++ link numbering
+  for a given MPI rank count.
+- **C++ TauDEM 5** ([hydrology.usu.edu/taudem](https://hydrology.usu.edu/taudem/)).
+  MPI (MS-MPI on Windows, MPICH or Open MPI on Linux) is optional: without
+  `mpiexec` each tool runs as one process.
+
+Both are GPL-3 software that RAS Commander runs only as separate processes and
+never installs.
+
+`engine="auto"` (the default) uses taudem-fast when it is found and C++ TauDEM
+otherwise. `engine="taudem-fast"` requires taudem-fast, and `engine="taudem"`
+uses C++ TauDEM only. The `TAUDEM_ENGINE` environment variable sets the default.
+The result's `engine` and `tool_engines`, `taudem.log` and the INFO log record
+the engine that ran.
+
+On the Logan DEM from TauDEM's test data (985 x 1,660 cells),
+`RasTauDem.delineate` with taudem-fast 0.1.0 and with C++ TauDEM wrote
+identical fel, p, sd8, ad8, src and watershed rasters. The two runs gave the
+same link IDs, topology, stream geometries and catchments with 1 and 4 MPI
+ranks (`tests/test_ras_taudem_parity.py`, opt-in through `TAUDEM_PARITY_DEM`).
+In a direct StreamNet comparison at a 100-cell threshold, 3 of 7,287 DBF
+`Slope` values differed, by at most 1e-12, from rounding in the text format.
+
+**Install taudem-fast.** Download the Windows x64 ZIP or Linux x64 tarball and
+`SHA256SUMS` from [TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases).
+Check the archive with `Get-FileHash -Algorithm SHA256 <archive>` (PowerShell)
+or `sha256sum -c SHA256SUMS --ignore-missing` (Linux), extract it, and put the
+folder on `PATH` or set `TAUDEM_FAST_EXE` to the executable or its folder.
+`taudem-fast --version` confirms the install.
+
+- `get_taudem_info(taudem_dir=None, mpiexec_path=None, *, engine=None, taudem_fast_path=None)` - Select the engine and locate it. taudem-fast: argument, then `TAUDEM_FAST_EXE`, then `PATH`; a named location without it raises. C++ tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Returns `engine`, `tool_engines`, `executables` (the executable that runs each tool), `cpp_executables`, `taudem_fast_version` and the launcher. Raises `TauDemNotFoundError` when the selected engine is missing
+- `delineate(dem_path, dest_folder, *, stream_area_sqmi=0.1, cell_size=None, num_processes=4, edge_contamination_check=False, taudem_dir=None, mpiexec_path=None, overwrite=False, timeout=None, engine=None, taudem_fast_path=None)` - Returns `TauDemDelineation`. On C++ TauDEM, `num_processes` is the MPI rank count. On taudem-fast, StreamNet emulates `num_processes` ranks, so link numbers match a C++ run under `mpiexec -n num_processes`
 
 `TauDemDelineation.streams` holds one row per link (schema `taudem_streams`):
 `LINKNO`, `DSLINKNO` (-1 at an outlet), `USLINKNO1`, `USLINKNO2`, `strmOrder`,
