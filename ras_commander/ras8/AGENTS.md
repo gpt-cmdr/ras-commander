@@ -1,12 +1,20 @@
-# HEC-RAS 2025 Subpackage Contract
+# Ras8 Subpackage Contract
 
-This file is the canonical local instruction file for `ras_commander/ras2025/`.
+This file is the canonical local instruction file for `ras_commander/ras8/`.
 Parent guidance from `ras_commander/AGENTS.md` and the repository root applies.
+
+## Naming
+
+Ras8 is ras-commander's name for HEC's next-generation HEC-RAS, which HEC
+distributes as "HEC-RAS 2025" (beta builds 0.1.0.x). Use `Ras8` in code,
+modules, environment variables, schemas, and docs, following the existing
+`RasPrj`/`RasCmdr` naming. Mention HEC's product name only where a reader
+needs it to find HEC material.
 
 ## Status
 
-Experimental. HEC-RAS 2025 is in beta, and HEC has not published an API.
-This subpackage is ras-commander's API for HEC-RAS 2025, in the same role
+Experimental. Ras8 is in beta, and HEC has not published an API.
+This subpackage is ras-commander's API for Ras8, in the same role
 `RasCmdr`, `RasPrj`, and `Hdf*` serve for HEC-RAS 4.x-7.x. It is not exported
 from the top-level `ras_commander` namespace until the surface stabilizes.
 
@@ -24,25 +32,30 @@ As of 2026-12-03:
 
 ## Architecture
 
-- `Ras2025Install` - locate portable installs. A folder qualifies only when
+- `Ras8Install` - locate portable installs. A folder qualifies only when
   `ras.exe`, `ras.dll`, and `migrate.exe` are side by side, so a HEC-RAS
-  6.x/7.x `Ras.exe` is never mistaken for 2025. Search order:
-  `RAS_COMMANDER_RAS2025_EXE`, `RAS_COMMANDER_RAS2025_ROOT`, then
-  `%LOCALAPPDATA%\CLB\hec-ras-2025\<build>`.
-- `Ras2025Cli` - the only code path that launches HEC-RAS 2025 executables.
+  6.x/7.x `Ras.exe` is never mistaken for Ras8. Search order:
+  `RAS_COMMANDER_RAS8_EXE`, `RAS_COMMANDER_RAS8_ROOT`, then
+  `%LOCALAPPDATA%\CLB\hec-ras-8\<build>`, then the older
+  `%LOCALAPPDATA%\CLB\hec-ras-2025\<build>` folder.
+- `Ras8Cli` - the only code path that launches Ras8 executables.
   Arguments go as a list, never through a shell.
-- `Ras2025Project` - reads the `.ras` XML and inventories component folders
-  into `files_df`, `plan_df`, and `geom_df` without HEC software.
+- `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
+  `init_ras_project()`. Read the `.ras` XML and inventory component folders
+  into `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute
+  names follow `RasPrj` (`project_folder`, `project_name`, `prj_file`,
+  `initialized`). There is no global Ras8 project object; pass
+  `ras_object=` to `Ras8Cli` methods.
 
 ## Rules
 
-- Never launch HEC-RAS 2025 executables outside `Ras2025Cli`. Add a wrapper
+- Never launch Ras8 executables outside `Ras8Cli`. Add a wrapper
   method when a new verb is needed.
 - Tag every wrapper with the build its command form came from (*Alpha*
   0.1.0.2089 argument classes, or *Beta* 0.1.0.5048 observed runs). When a
   form changes between builds, keep both forms selectable and record which
   build each was verified on.
-- Treat HEC-RAS 2025 HDF5 layouts as undocumented and build-specific. Gate
+- Treat Ras8 HDF5 layouts as undocumented and build-specific. Gate
   readers on observed layout and fail clearly on an unknown one.
 - Do not commit HEC binaries, decompiled HEC source, or reconstructed code.
   Archaeology output stays in the ignored `workspace/` tree; only prose
@@ -68,7 +81,7 @@ As of 2026-12-03:
 
 ## Roadmap
 
-1. Re-qualify every Alpha form above on the current beta with `Ras2025Cli.help`.
+1. Re-qualify every Alpha form above on the current beta with `Ras8Cli.help`.
 2. Plan, geometry, and boundary-condition HDF5 readers (`/Plan Data` group,
    `/Geometry/Mesh Topology`), gated by build.
 3. Result readers for WSE, depth, and velocity, mirroring `HdfResultsMesh`.

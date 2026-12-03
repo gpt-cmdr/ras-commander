@@ -1,17 +1,18 @@
-"""Locate HEC-RAS 2025 installations.
+"""Locate Ras8 installations.
 
-HEC-RAS 2025 ships as a portable folder (no installer, registry, or PATH
+Ras8 ships as a portable folder (no installer, registry, or PATH
 entry). Its command-line driver is named ``ras.exe`` -- the same name as the
 HEC-RAS 6.x/7.x solver -- so a folder is accepted only when ``ras.exe`` sits
-beside the 2025-only ``ras.dll`` managed assembly and ``migrate.exe``.
+beside the Ras8-only ``ras.dll`` managed assembly and ``migrate.exe``.
 
 Search order:
 
-1. ``RAS_COMMANDER_RAS2025_EXE`` -- explicit path to a 2025 ``ras.exe``.
-2. ``RAS_COMMANDER_RAS2025_ROOT`` -- an install folder, or a folder whose
+1. ``RAS_COMMANDER_RAS8_EXE`` -- explicit path to a Ras8 ``ras.exe``.
+2. ``RAS_COMMANDER_RAS8_ROOT`` -- an install folder, or a folder whose
    immediate subfolders are install folders (one per build).
-3. ``%LOCALAPPDATA%\\CLB\\hec-ras-2025\\<build>`` -- the CLB side-by-side
-   convention for extracted beta archives.
+3. ``%LOCALAPPDATA%\\CLB\\hec-ras-8\\<build>`` -- the CLB side-by-side
+   convention for extracted beta archives, then the older
+   ``%LOCALAPPDATA%\\CLB\\hec-ras-2025\\<build>`` folder.
 """
 
 from __future__ import annotations
@@ -29,16 +30,16 @@ from ..LoggingConfig import get_logger
 
 logger = get_logger(__name__)
 
-ENV_EXE = "RAS_COMMANDER_RAS2025_EXE"
-ENV_ROOT = "RAS_COMMANDER_RAS2025_ROOT"
+ENV_EXE = "RAS_COMMANDER_RAS8_EXE"
+ENV_ROOT = "RAS_COMMANDER_RAS8_ROOT"
 
 INSTALL_COLUMNS = ["build", "ras_exe", "migrate_exe", "install_dir", "source"]
 
 _BUILD_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)\.(\d+)")
 
 
-class Ras2025NotFoundError(FileNotFoundError):
-    """Raised when no HEC-RAS 2025 installation can be resolved."""
+class Ras8NotFoundError(FileNotFoundError):
+    """Raised when no Ras8 installation can be resolved."""
 
 
 def _build_key(build: Optional[str]) -> tuple:
@@ -49,15 +50,15 @@ def _build_key(build: Optional[str]) -> tuple:
     return tuple(int(part) for part in match.groups()) if match else (-1,)
 
 
-class Ras2025Install:
-    """Static helpers for discovering HEC-RAS 2025 command-line tools."""
+class Ras8Install:
+    """Static helpers for discovering Ras8 command-line tools."""
 
     @staticmethod
     def is_install_dir(path: Union[str, Path]) -> bool:
-        """Return True when ``path`` holds the HEC-RAS 2025 CLI layout.
+        """Return True when ``path`` holds the Ras8 CLI layout.
 
         Requires ``ras.exe``, ``ras.dll``, and ``migrate.exe`` side by side,
-        which distinguishes a 2025 build from a HEC-RAS 6.x/7.x ``Ras.exe``.
+        which distinguishes a Ras8 build from a HEC-RAS 6.x/7.x ``Ras.exe``.
         """
         folder = Path(path)
         return all((folder / name).is_file() for name in ("ras.exe", "ras.dll", "migrate.exe"))
@@ -80,18 +81,19 @@ class Ras2025Install:
             roots.append(Path(env_root))
         local = os.environ.get("LOCALAPPDATA")
         if local:
+            roots.append(Path(local) / "CLB" / "hec-ras-8")
             roots.append(Path(local) / "CLB" / "hec-ras-2025")
         return roots
 
     @staticmethod
     @log_call
     def find_installations(search_roots: Optional[Iterable[Union[str, Path]]] = None) -> pd.DataFrame:
-        """List HEC-RAS 2025 installations, newest build first.
+        """List Ras8 installations, newest build first.
 
         Args:
             search_roots: Folders to scan. Each may be an install folder or a
                 parent of install folders (searched one level deep). Defaults
-                to :meth:`default_search_roots`. ``RAS_COMMANDER_RAS2025_EXE``
+                to :meth:`default_search_roots`. ``RAS_COMMANDER_RAS8_EXE``
                 is always considered first.
 
         Returns:
@@ -104,11 +106,11 @@ class Ras2025Install:
 
         def add(folder: Path, source: str) -> None:
             key = os.path.normcase(str(folder.resolve()))
-            if key in seen or not Ras2025Install.is_install_dir(folder):
+            if key in seen or not Ras8Install.is_install_dir(folder):
                 return
             seen.add(key)
             rows.append({
-                "build": Ras2025Install.build_from_path(folder),
+                "build": Ras8Install.build_from_path(folder),
                 "ras_exe": folder / "ras.exe",
                 "migrate_exe": folder / "migrate.exe",
                 "install_dir": folder,
@@ -119,7 +121,7 @@ class Ras2025Install:
         if explicit:
             add(Path(explicit).parent, ENV_EXE)
 
-        roots = Ras2025Install.default_search_roots() if search_roots is None else [Path(r) for r in search_roots]
+        roots = Ras8Install.default_search_roots() if search_roots is None else [Path(r) for r in search_roots]
         for root in roots:
             if not root.is_dir():
                 continue
@@ -136,46 +138,46 @@ class Ras2025Install:
     @staticmethod
     @log_call
     def resolve(ras_exe: Optional[Union[str, Path]] = None, build: Optional[str] = None) -> Path:
-        """Resolve a HEC-RAS 2025 ``ras.exe``.
+        """Resolve a Ras8 ``ras.exe``.
 
         Args:
             ras_exe: Explicit ``ras.exe`` path or install folder. Validated
-                against the 2025 layout.
+                against the Ras8 layout.
             build: Exact build string (for example ``"0.1.0.5048"``) to select
                 among discovered installs. Defaults to the newest.
 
         Raises:
-            Ras2025NotFoundError: No matching installation was found.
+            Ras8NotFoundError: No matching installation was found.
         """
         if ras_exe is not None:
             candidate = Path(ras_exe)
             folder = candidate if candidate.is_dir() else candidate.parent
-            if not Ras2025Install.is_install_dir(folder):
-                raise Ras2025NotFoundError(
-                    f"{candidate} is not a HEC-RAS 2025 install: expected ras.exe, ras.dll, "
+            if not Ras8Install.is_install_dir(folder):
+                raise Ras8NotFoundError(
+                    f"{candidate} is not a Ras8 install: expected ras.exe, ras.dll, "
                     f"and migrate.exe in {folder}."
                 )
             return folder / "ras.exe"
 
-        installs = Ras2025Install.find_installations()
+        installs = Ras8Install.find_installations()
         if build is not None:
             installs = installs[installs["build"] == build]
         if installs.empty:
-            searched = [str(p) for p in Ras2025Install.default_search_roots()]
-            raise Ras2025NotFoundError(
-                "No HEC-RAS 2025 installation found"
+            searched = [str(p) for p in Ras8Install.default_search_roots()]
+            raise Ras8NotFoundError(
+                "No Ras8 installation found"
                 + (f" for build {build}" if build else "")
                 + f". Searched {searched}; set {ENV_EXE} or {ENV_ROOT}, or pass ras_exe."
             )
         chosen = Path(installs["ras_exe"].iloc[0])
-        logger.debug("Resolved HEC-RAS 2025 ras.exe: %s", chosen)
+        logger.debug("Resolved Ras8 ras.exe: %s", chosen)
         return chosen
 
     @staticmethod
     @log_call
     def get_version(ras_exe: Optional[Union[str, Path]] = None, timeout: float = 60.0) -> str:
         """Return the build string reported by ``ras --version`` (e.g. ``0.1.0.5048-dev``)."""
-        exe = Ras2025Install.resolve(ras_exe)
+        exe = Ras8Install.resolve(ras_exe)
         completed = subprocess.run(
             [str(exe), "--version"], capture_output=True, text=True, timeout=timeout, check=False
         )
@@ -183,7 +185,7 @@ class Ras2025Install:
         match = re.search(r"\d+\.\d+\.\d+\.\d+(?:-[\w.]+)?", text)
         if completed.returncode != 0 or not match:
             raise RuntimeError(
-                f"Could not read a HEC-RAS 2025 version from {exe} "
+                f"Could not read a Ras8 version from {exe} "
                 f"(exit {completed.returncode}): {text.strip()[:500]}"
             )
         return match.group(0)

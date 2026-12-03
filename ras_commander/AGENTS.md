@@ -6,7 +6,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 
 - Parent guidance from the repository root `AGENTS.md` still applies.
 - This file adds library-local rules for code under `ras_commander/`.
-- Read a deeper `AGENTS.md` in a subpackage when the task is centered in `hdf/`, `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, or `ras2025/`.
+- Read a deeper `AGENTS.md` in a subpackage when the task is centered in `hdf/`, `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, or `ras8/`.
 
 ## Core Module Groups
 
@@ -22,7 +22,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - Engine qualification and approvals: `RasEngineQualification` (per-project approvals for experimental engines; fast-mesh mesh validation; see root `AGENTS.md`, "Experimental Engines")
 - HDF access: `Hdf*` classes and `ras_commander/hdf/` (native engine backend, its environment variables `RAS_COMMANDER_FAST_HDF`, `RAS_COMMANDER_HDF_SESSION_CACHE`, `RAS_COMMANDER_FAST_TEXT` and the session rules: see `ras_commander/hdf/AGENTS.md`, "Native Backend")
 - USGS IC generation: `usgs/initial_conditions.py` (`generate_ic_from_usgs()`: auto-discover gauges, match to XS, generate IC table from USGS snapshot)
-- Domain subpackages: `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, `terrain/`, `subdomain/`, `ras2025/` (experimental HEC-RAS 2025)
+- Domain subpackages: `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, `terrain/`, `subdomain/`, `ras8/` (experimental Ras8)
 - Gridded precipitation: `RasPrecipGrid` normalizes projected raster inputs;
   `PrecipCapabilities` and `RasUnsteady.get_gridded_precipitation_capabilities()`
   expose version/route evidence. Use `set_gridded_precipitation_geotiff()` or
@@ -125,7 +125,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - USGS workflows: [ras_commander/usgs/AGENTS.md](usgs/AGENTS.md)
 - QA and repair flows: [ras_commander/check/AGENTS.md](check/AGENTS.md), [ras_commander/fixit/AGENTS.md](fixit/AGENTS.md)
 - DSS and precipitation helpers: [ras_commander/dss/AGENTS.md](dss/AGENTS.md), [ras_commander/precip/AGENTS.md](precip/AGENTS.md)
-- HEC-RAS 2025 (experimental): [ras_commander/ras2025/AGENTS.md](ras2025/AGENTS.md)
+- Ras8 (experimental): [ras_commander/ras8/AGENTS.md](ras8/AGENTS.md)
 - Optional ras2fim-2D FIM mapping (`RasFim`): [ras_commander/fim/AGENTS.md](fim/AGENTS.md)
 
 ## Update Discipline

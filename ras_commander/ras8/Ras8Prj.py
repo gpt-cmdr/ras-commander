@@ -1,6 +1,6 @@
-"""Read a HEC-RAS 2025 project folder.
+"""Read a Ras8 project folder.
 
-A HEC-RAS 2025 project is one ``<name>.ras`` XML file per folder plus HDF5
+A Ras8 project is one ``<name>.ras`` XML file per folder plus HDF5
 component files in fixed subfolders::
 
     <project>/<name>.ras
@@ -83,35 +83,73 @@ def _children(element: Optional[ET.Element], name: str) -> List[ET.Element]:
     return [child for child in element if child.tag.lower() == lowered]
 
 
-class Ras2025Project:
-    """In-memory view of one HEC-RAS 2025 project folder.
+class Ras8Prj:
+    """Project object for one Ras8 project folder, the Ras8 counterpart of ``RasPrj``.
+
+    Create it with :func:`init_ras8_project`. Like ``RasPrj``, it exposes
+    ``project_folder``, ``project_name``, ``prj_file`` (here the ``.ras``
+    file), ``plan_df``, and ``geom_df``, plus ``files_df`` and
+    ``ras8_exe_path`` for ``Ras8Cli`` calls that pass ``ras_object``.
 
     Example:
-        >>> prj = Ras2025Project("C:/models/Tabletop")
-        >>> prj.plan_df[["plan_name", "geometry_name", "ready_to_run_exists"]]
+        >>> ras8 = init_ras8_project("C:/models/Tabletop")
+        >>> ras8.plan_df[["plan_name", "geometry_name", "ready_to_run_exists"]]
     """
 
-    @log_call
-    def __init__(self, project: Union[str, Path]):
-        self.project_file = self.find_project_file(project)
-        self.project_folder = self.project_file.parent
-        self.name = self.project_file.stem
+    def __init__(self):
+        self.initialized = False
+        self.project_folder: Optional[Path] = None
+        self.prj_file: Optional[Path] = None
+        self.project_name: Optional[str] = None
+        self.ras8_exe_path: Optional[Path] = None
         self.description: Optional[str] = None
         self.projection_type: Optional[str] = None
         self.projection: Optional[str] = None
         self.default_terrain: Optional[str] = None
         self.plan_associations: Dict[str, Dict[str, str]] = {}
         self.geometry_associations: Dict[str, Dict[str, str]] = {}
+        self.files_df = _frame([], FILES_COLUMNS)
+        self.plan_df = _frame([], PLAN_COLUMNS)
+        self.geom_df = _frame([], GEOMETRY_COLUMNS)
+
+    @log_call
+    def initialize(
+        self,
+        project_folder: Union[str, Path],
+        ras8_exe_path: Optional[Union[str, Path]] = None,
+        prj_file: Optional[Union[str, Path]] = None,
+    ) -> "Ras8Prj":
+        """Load a project. External callers should use :func:`init_ras8_project`.
+
+        Args:
+            project_folder: Project folder (or the ``.ras`` file itself).
+            ras8_exe_path: Resolved Ras8 ``ras.exe``; None leaves CLI
+                resolution to ``Ras8Install`` at call time.
+            prj_file: Explicit ``.ras`` file when the folder is ambiguous.
+        """
+        self.prj_file = self.find_ras8_prj(prj_file or project_folder)
+        self.project_folder = self.prj_file.parent
+        self.project_name = self.prj_file.stem
+        self.ras8_exe_path = Path(ras8_exe_path) if ras8_exe_path else None
+        self.plan_associations = {}
+        self.geometry_associations = {}
         self._parse_project_xml()
-        self.refresh()
+        self._load_project_data()
+        self.initialized = True
+        return self
+
+    def check_initialized(self) -> None:
+        """Raise RuntimeError when the project has not been initialized."""
+        if not self.initialized:
+            raise RuntimeError("Ras8 project not initialized. Call init_ras8_project() first.")
 
     @staticmethod
-    def find_project_file(project: Union[str, Path]) -> Path:
+    def find_ras8_prj(project: Union[str, Path]) -> Path:
         """Resolve a ``.ras`` file from a file path or its folder.
 
         Raises:
             FileNotFoundError: Path missing or folder has no ``.ras`` file.
-            ValueError: Folder has more than one ``.ras`` file (HEC-RAS 2025
+            ValueError: Folder has more than one ``.ras`` file (Ras8
                 allows one project per folder).
         """
         path = Path(project)
@@ -120,7 +158,7 @@ class Ras2025Project:
                 raise ValueError(f"Expected a {PROJECT_EXTENSION} project file: {path}")
             return path
         if not path.is_dir():
-            raise FileNotFoundError(f"HEC-RAS 2025 project not found: {path}")
+            raise FileNotFoundError(f"Ras8 project not found: {path}")
         matches = sorted(path.glob(f"*{PROJECT_EXTENSION}"))
         if not matches:
             raise FileNotFoundError(f"No {PROJECT_EXTENSION} project file in {path}")
@@ -129,10 +167,10 @@ class Ras2025Project:
         return matches[0]
 
     def _parse_project_xml(self) -> None:
-        root = ET.parse(self.project_file).getroot()
+        root = ET.parse(self.prj_file).getroot()
         project = root if root.tag.lower() == "project" else _child(root, "Project")
         if project is None:
-            logger.warning("No <Project> element in %s", self.project_file)
+            logger.warning("No <Project> element in %s", self.prj_file)
             return
 
         projection = _child(project, "Projection")
@@ -149,7 +187,7 @@ class Ras2025Project:
         for item in _children(_child(project, "PlanAssociations"), "PlanAssociation"):
             plan = item.get("Plan", "")
             if not plan:
-                logger.warning("Plan association without a plan name in %s", self.project_file)
+                logger.warning("Plan association without a plan name in %s", self.prj_file)
                 continue
             self.plan_associations[plan] = {
                 "geometry_name": item.get("Geometry", ""),
@@ -158,7 +196,7 @@ class Ras2025Project:
         for item in _children(_child(project, "GeometryAssociations"), "GeometryAssociation"):
             geometry = item.get("Geometry", "")
             if not geometry:
-                logger.warning("Geometry association without a geometry name in %s", self.project_file)
+                logger.warning("Geometry association without a geometry name in %s", self.prj_file)
                 continue
             self.geometry_associations[geometry] = {
                 "terrain_name": item.get("Terrain", ""),
@@ -169,8 +207,7 @@ class Ras2025Project:
         """Return the default folder for a component kind (see ``COMPONENT_FOLDERS``)."""
         return self.project_folder / COMPONENT_FOLDERS[kind]
 
-    @log_call
-    def refresh(self) -> None:
+    def _load_project_data(self) -> None:
         """Rebuild ``files_df``, ``plan_df``, and ``geom_df`` from disk."""
         rows = []
         for kind, folder_name in COMPONENT_FOLDERS.items():
@@ -190,8 +227,17 @@ class Ras2025Project:
                     "mtime": pd.Timestamp(stat.st_mtime, unit="s"),
                 })
         self.files_df = _frame(rows, FILES_COLUMNS, {"size_bytes": "int64", "mtime": "datetime64[ns]"})
-        self.plan_df = self._build_plan_df()
-        self.geom_df = self._build_geom_df()
+        self.plan_df = self.get_plan_entries()
+        self.geom_df = self.get_geom_entries()
+
+    @log_call
+    def refresh(self) -> None:
+        """Re-read the ``.ras`` file and rebuild the DataFrames from disk."""
+        self.check_initialized()
+        self.plan_associations = {}
+        self.geometry_associations = {}
+        self._parse_project_xml()
+        self._load_project_data()
 
     def _names(self, kind: str) -> List[str]:
         return list(self.files_df.loc[self.files_df["kind"] == kind, "name"])
@@ -202,7 +248,8 @@ class Ras2025Project:
         path = self.folder(kind) / f"{name}.h5"
         return path if path.is_file() else None
 
-    def _build_plan_df(self) -> pd.DataFrame:
+    def get_plan_entries(self) -> pd.DataFrame:
+        """Return one row per plan file or plan association (``plan_df`` contract)."""
         names = sorted(set(self._names("plan")) | set(self.plan_associations))
         results = self.files_df[self.files_df["kind"] == "result"]
         rows = []
@@ -229,7 +276,8 @@ class Ras2025Project:
             })
         return _frame(rows, PLAN_COLUMNS, {"ready_to_run_exists": "bool"})
 
-    def _build_geom_df(self) -> pd.DataFrame:
+    def get_geom_entries(self) -> pd.DataFrame:
+        """Return one row per geometry file or geometry association (``geom_df`` contract)."""
         names = sorted(set(self._names("geometry")) | set(self.geometry_associations))
         rows = []
         for name in names:
@@ -246,7 +294,7 @@ class Ras2025Project:
     @staticmethod
     @log_call
     def get_hdf_root_attributes(h5_file: Union[str, Path]) -> Dict[str, object]:
-        """Return root attributes of a RAS 2025 HDF5 file (for example ``Project Name``,
+        """Return root attributes of a Ras8 HDF5 file (for example ``Project Name``,
         ``Project Projection``, ``Project Units``), with bytes decoded to str."""
         import h5py
 
@@ -260,6 +308,42 @@ class Ras2025Project:
 
     def __repr__(self) -> str:
         return (
-            f"Ras2025Project(name={self.name!r}, plans={len(self.plan_df)}, "
+            f"Ras8Prj(project_name={self.project_name!r}, plans={len(self.plan_df)}, "
             f"geometries={len(self.geom_df)}, folder={str(self.project_folder)!r})"
         )
+
+
+@log_call
+def init_ras8_project(
+    ras_project_folder: Union[str, Path],
+    ras8_exe: Optional[Union[str, Path]] = None,
+    ras8_build: Optional[str] = None,
+    ras_object: Optional[Ras8Prj] = None,
+) -> Ras8Prj:
+    """Initialize a Ras8 project, the Ras8 counterpart of ``init_ras_project``.
+
+    Args:
+        ras_project_folder: Project folder or ``.ras`` file.
+        ras8_exe: Explicit Ras8 ``ras.exe`` or install folder.
+        ras8_build: Build to select among discovered installs (for example
+            ``"0.1.0.5048"``). Ignored when ``ras8_exe`` is given.
+        ras_object: Existing ``Ras8Prj`` to (re)initialize; a new one is
+            created when None. There is no global Ras8 project object.
+
+    Returns:
+        The initialized ``Ras8Prj``. Projects load without an install; when
+        none is found, ``ras8_exe_path`` stays None and ``Ras8Cli`` resolves
+        the executable at call time.
+    """
+    from .Ras8Install import Ras8Install, Ras8NotFoundError
+
+    exe = None
+    if ras8_exe is not None or ras8_build is not None:
+        exe = Ras8Install.resolve(ras8_exe, build=ras8_build)
+    else:
+        try:
+            exe = Ras8Install.resolve()
+        except Ras8NotFoundError:
+            logger.debug("No Ras8 install found; CLI calls will resolve one at call time.")
+    project = ras_object if ras_object is not None else Ras8Prj()
+    return project.initialize(ras_project_folder, ras8_exe_path=exe)

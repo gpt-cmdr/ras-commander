@@ -1,9 +1,9 @@
-"""Tests for the experimental HEC-RAS 2025 layer.
+"""Tests for the experimental Ras8 layer.
 
-No public HEC-RAS 2025 example project is retained in the repository, so the
+No public Ras8 example project is retained in the repository, so the
 project tests build the folder layout and ``.ras`` XML read from the
 0.1.0.2089 Alpha ``Ras.Layers.Project`` writer. CLI tests check argument
-construction. Live tests run only when a 2025 install is discoverable.
+construction. Live tests run only when a Ras8 install is discoverable.
 """
 
 from __future__ import annotations
@@ -13,12 +13,13 @@ from pathlib import Path
 
 import pytest
 
-from ras_commander.ras2025 import (
-    Ras2025Cli,
-    Ras2025CliError,
-    Ras2025Install,
-    Ras2025NotFoundError,
-    Ras2025Project,
+from ras_commander.ras8 import (
+    Ras8Cli,
+    Ras8CliError,
+    Ras8Install,
+    Ras8NotFoundError,
+    Ras8Prj,
+    init_ras8_project,
 )
 from ras_commander.schemas import DATAFRAME_SCHEMAS
 
@@ -59,8 +60,10 @@ def project_folder(tmp_path: Path) -> Path:
 
 
 def test_project_xml_and_inventory(project_folder: Path):
-    prj = Ras2025Project(project_folder)
-    assert prj.name == "Demo"
+    prj = init_ras8_project(project_folder, ras8_exe=None)
+    assert prj.initialized
+    assert prj.project_name == "Demo"
+    assert prj.prj_file == project_folder / "Demo.ras"
     assert prj.projection_type == "WKT"
     assert prj.projection == 'PROJCS["Test"]'
     assert prj.description == "Two plans"
@@ -89,23 +92,23 @@ def test_project_xml_and_inventory(project_folder: Path):
 
 @pytest.mark.parametrize(
     ("schema", "attr"),
-    [("ras2025_files", "files_df"), ("ras2025_plan_df", "plan_df"), ("ras2025_geom_df", "geom_df")],
+    [("ras8_files", "files_df"), ("ras8_plan_df", "plan_df"), ("ras8_geom_df", "geom_df")],
 )
 def test_frames_match_schemas(project_folder: Path, schema: str, attr: str):
-    frame = getattr(Ras2025Project(project_folder), attr)
+    frame = getattr(init_ras8_project(project_folder), attr)
     columns = DATAFRAME_SCHEMAS[schema]["columns"]
     assert list(frame.columns) == [c["name"] for c in columns]
     assert [str(d) for d in frame.dtypes] == [c["dtype"] for c in columns]
 
 
-def test_find_project_file_rules(tmp_path: Path):
+def test_find_ras8_prj_rules(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
-        Ras2025Project.find_project_file(tmp_path)
+        Ras8Prj.find_ras8_prj(tmp_path)
     _touch(tmp_path / "a.ras", b"<Project />")
-    assert Ras2025Project.find_project_file(tmp_path).name == "a.ras"
+    assert Ras8Prj.find_ras8_prj(tmp_path).name == "a.ras"
     _touch(tmp_path / "b.ras", b"<Project />")
     with pytest.raises(ValueError):
-        Ras2025Project.find_project_file(tmp_path)
+        Ras8Prj.find_ras8_prj(tmp_path)
 
 
 def _fake_install(folder: Path) -> Path:
@@ -115,15 +118,15 @@ def _fake_install(folder: Path) -> Path:
 
 
 def test_install_discovery_orders_builds_and_rejects_legacy(tmp_path: Path, monkeypatch):
-    monkeypatch.delenv("RAS_COMMANDER_RAS2025_EXE", raising=False)
-    root = tmp_path / "hec-ras-2025"
+    monkeypatch.delenv("RAS_COMMANDER_RAS8_EXE", raising=False)
+    root = tmp_path / "hec-ras-8"
     _fake_install(root / "0.1.0.2889")
     _fake_install(root / "0.1.0.5048")
     _touch(root / "6.6" / "Ras.exe")  # HEC-RAS 6.x layout: no ras.dll / migrate.exe
-    installs = Ras2025Install.find_installations([root])
+    installs = Ras8Install.find_installations([root])
     assert list(installs["build"]) == ["0.1.0.5048", "0.1.0.2889"]
-    with pytest.raises(Ras2025NotFoundError):
-        Ras2025Install.resolve(root / "6.6" / "Ras.exe")
+    with pytest.raises(Ras8NotFoundError):
+        Ras8Install.resolve(root / "6.6" / "Ras.exe")
 
 
 def test_cli_builds_argument_lists(tmp_path: Path, monkeypatch):
@@ -137,21 +140,21 @@ def test_cli_builds_argument_lists(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     exe = install / "ras.exe"
 
-    Ras2025Cli.solve("p.ras", out="out", force=True, core_count=-1, solver="gpu", ras_exe=exe)
+    Ras8Cli.solve("p.ras", out="out", force=True, core_count=-1, solver="gpu", ras_exe=exe)
     assert calls[-1][1:] == ["solve", "-s", "p.ras", "-o", "out", "-f", "--core-count", "-1", "--solver", "GPU"]
 
-    Ras2025Cli.map("r.h5", "depth", "t.h5", 2.0, "d.tif", profile="Max", ras_exe=exe)
+    Ras8Cli.map("r.h5", "depth", "t.h5", 2.0, "d.tif", profile="Max", ras_exe=exe)
     assert calls[-1][1:] == ["map", "-r", "r.h5", "-m", "depth", "-t", "t.h5", "-c", "2.0", "-o", "d.tif", "-p", "Max"]
 
-    Ras2025Cli.export_mesh_v6("g.h5", "g.hdf", "2D Area 1", force=True, use_exact=True, ras_exe=exe)
+    Ras8Cli.export_mesh_v6("g.h5", "g.hdf", "2D Area 1", force=True, use_exact=True, ras_exe=exe)
     assert Path(calls[-1][0]).name == "migrate.exe"
     assert calls[-1][1:] == ["exportmesh", "-s", "g.h5", "-d", "g.hdf", "-n", "2D Area 1", "-f", "--use-exact"]
 
-    Ras2025Cli.generate_mesh("g.h5", ras_exe=exe)
+    Ras8Cli.generate_mesh("g.h5", ras_exe=exe)
     assert calls[-1][1:] == ["geometry", "generate-mesh", "g.h5"]
 
     with pytest.raises(ValueError):
-        Ras2025Cli.map("r.h5", "depth", "t.h5", 2.0, "d.tif", ras_exe=exe)
+        Ras8Cli.map("r.h5", "depth", "t.h5", 2.0, "d.tif", ras_exe=exe)
 
 
 def test_cli_raises_on_failure(tmp_path: Path, monkeypatch):
@@ -160,19 +163,36 @@ def test_cli_raises_on_failure(tmp_path: Path, monkeypatch):
         subprocess, "run",
         lambda command, **kw: subprocess.CompletedProcess(command, 3, stdout="", stderr="bad source"),
     )
-    with pytest.raises(Ras2025CliError, match="bad source"):
-        Ras2025Cli.info("missing.h5", ras_exe=install / "ras.exe")
+    with pytest.raises(Ras8CliError, match="bad source"):
+        Ras8Cli.info("missing.h5", ras_exe=install / "ras.exe")
 
 
 def _live_install():
     try:
-        return Ras2025Install.resolve()
-    except Ras2025NotFoundError:
+        return Ras8Install.resolve()
+    except Ras8NotFoundError:
         return None
 
 
-@pytest.mark.skipif(_live_install() is None, reason="No HEC-RAS 2025 install found")
+@pytest.mark.skipif(_live_install() is None, reason="No Ras8 install found")
 def test_live_version_and_help():
-    version = Ras2025Install.get_version()
+    version = Ras8Install.get_version()
     assert version.startswith("0.")
-    assert "solve" in Ras2025Cli.help()
+    assert "solve" in Ras8Cli.help()
+
+
+def test_uninitialized_project_and_ras_object_exe(project_folder: Path, tmp_path: Path, monkeypatch):
+    with pytest.raises(RuntimeError):
+        Ras8Prj().check_initialized()
+
+    install = _fake_install(tmp_path / "0.1.0.5048")
+    ras8 = init_ras8_project(project_folder, ras8_exe=install / "ras.exe")
+    assert ras8.ras8_exe_path == install / "ras.exe"
+
+    calls = []
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda command, **kw: calls.append(command) or subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    Ras8Cli.prepare(ras8.prj_file, ras_object=ras8)
+    assert calls[-1] == [str(install / "ras.exe"), "prepare", "-s", str(ras8.prj_file)]

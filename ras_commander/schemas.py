@@ -1288,10 +1288,10 @@ DATAFRAME_SCHEMAS = {
             {"name": "detail", "dtype": "string[pyarrow]", "description": "Bounded human-readable diagnostic when present."},
         ],
     },
-    "ras2025_files": {
-        "description": "Experimental. HEC-RAS 2025 component files found in a project's default folders; ready-to-run files excluded.",
-        "accessor": "Ras2025Project(project).files_df",
-        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+    "ras8_files": {
+        "description": "Experimental. Ras8 component files found in a project's default folders; ready-to-run files excluded.",
+        "accessor": "init_ras8_project(project).files_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
         "extra_columns": False,
         "dynamic": False,
         "columns": [
@@ -1302,10 +1302,10 @@ DATAFRAME_SCHEMAS = {
             {"name": "mtime", "dtype": "datetime64[ns]", "description": "Observed modification time (UTC, naive)."},
         ],
     },
-    "ras2025_plan_df": {
-        "description": "Experimental. One row per HEC-RAS 2025 plan file or plan association, with associated components and run artifacts.",
-        "accessor": "Ras2025Project(project).plan_df",
-        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+    "ras8_plan_df": {
+        "description": "Experimental. One row per Ras8 plan file or plan association, with associated components and run artifacts.",
+        "accessor": "init_ras8_project(project).plan_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
         "extra_columns": False,
         "dynamic": False,
         "columns": [
@@ -1320,10 +1320,10 @@ DATAFRAME_SCHEMAS = {
             {"name": "result_files", "dtype": "object", "description": "List of matching Results/*.h5 Paths."},
         ],
     },
-    "ras2025_geom_df": {
-        "description": "Experimental. One row per HEC-RAS 2025 geometry file or geometry association.",
-        "accessor": "Ras2025Project(project).geom_df",
-        "source": "ras_commander.ras2025.Ras2025Project.Ras2025Project.refresh()",
+    "ras8_geom_df": {
+        "description": "Experimental. One row per Ras8 geometry file or geometry association.",
+        "accessor": "init_ras8_project(project).geom_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
         "extra_columns": False,
         "dynamic": False,
         "columns": [
