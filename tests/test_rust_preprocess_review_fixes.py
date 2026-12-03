@@ -8,6 +8,7 @@ geometry HDF (temporary copies).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -285,3 +286,77 @@ def test_carried_stage2_row_is_coverage_not_a_failure():
     assert carried.category == "carried" and carried.status == "not_compared" and carried.passed is True
     assert cov["A"]["not_compared"] == ["Infiltration/Properties"]
     assert cov["A"]["compared"] == ["Infiltration/Curve Number"]
+
+
+# --- Round 3 (CodeRabbit) -----------------------------------------------------------
+
+
+def test_packed_layout_must_cover_all_values_rows():
+    """Info=[[0, 1]] on both sides: an extra Rust Values row is a difference, not bitwise."""
+    info = np.array([[0, 1]])
+    native = np.array([[10.0]], np.float32)
+    rust = np.array([[10.0], [99.0]], np.float32)
+    cmp = rp._compare_packed("A", "Faces Perimeter Values", "input", info, native, info, rust, None, {}, 20)
+    assert cmp.passed is False and cmp.status == "different"
+    assert any("does not cover" in label for label in cmp.labels)
+    # A properly packed count change stays on the per-owner path.
+    ok = rp._compare_packed("A", "Faces Perimeter Values", "input", np.array([[0, 1]]), native,
+                            np.array([[0, 2]]), rust, None, {}, 20)
+    assert ok.ids_different == [0] and not any("does not cover" in label for label in ok.labels)
+
+
+def test_write_bundle_rejects_datasets_of_undeclared_areas(geom, tmp_path):
+    bundle = _bundle_from(geom, tmp_path / "b")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["areas"] = []  # the dataset entries still name "Perimeter 1"
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="undeclared 2D areas"):
+        rp.write_bundle(geom, bundle)
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+def test_write_bundle_deadline_before_and_during_the_write(geom, tmp_path, monkeypatch):
+    import time as _time
+
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="before the write-back"):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b1"), deadline=_time.perf_counter() - 1)
+    assert _sha(geom) == before
+    real_hashes = rp._dataset_hashes
+    calls = []
+
+    def slow(path):
+        calls.append(path)
+        if len(calls) == 2:  # the post-write hash: the budget runs out here
+            _time.sleep(0.6)
+        return real_hashes(path)
+
+    monkeypatch.setattr(rp, "_dataset_hashes", slow)
+    with pytest.raises(RustPreprocessError, match="geometry HDF was restored"):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b2"), deadline=_time.perf_counter() + 0.4)
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+def test_compute_budget_includes_the_geometry_checks(geom, tmp_path, monkeypatch):
+    """Review (CodeRabbit): time spent in the checks comes out of the engine's timeout."""
+    import time as _time
+
+    real_pre = rp.geometry_preconditions
+
+    def slow_preconditions(path):
+        _time.sleep(1.0)
+        return real_pre(path)
+
+    seen = []
+
+    def run_engine(engine, geom_hdf, *, out_bundle, options, compare=False, timeout=None):
+        seen.append(timeout)
+        _bundle_from(Path(geom_hdf), Path(out_bundle))
+        return {"areas": [], "components": []}, ["ras-preprocess", "all", str(geom_hdf)]
+
+    monkeypatch.setattr(rp, "geometry_preconditions", slow_preconditions)
+    monkeypatch.setattr(rp, "run_engine", run_engine)
+    info = rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t")
+    rp.compute_rust_experimental(geom, out_path=tmp_path / "out" / geom.name, engine_exe=info, timeout=30.0)
+    assert seen and seen[0] <= 29.0

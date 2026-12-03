@@ -60,34 +60,59 @@ class GeometryInUseError(RuntimeError):
 
 
 def _plans_using_geometry(ras_obj, geometry_number: str, plan_number: str) -> List[str]:
-    """Plan numbers whose ``plan_df`` geometry is ``geometry_number`` (always with ``plan_number``)."""
+    """Plans that currently use ``geometry_number``, read from the files on disk.
+
+    The project file's ``Plan File=`` list and each plan file's ``Geom File=``
+    are read now, not taken from ``plan_df`` (which can be stale after a plan
+    is relinked). ``plan_number`` is always included. A project or plan file
+    that cannot be read, or a plan that names no geometry, refuses: its run
+    could use this geometry.
+    """
+    import re
+
     from ..RasUtils import RasUtils
 
     norm = RasUtils.normalize_ras_number
-    df = getattr(ras_obj, "plan_df", None)
-    if df is None or "plan_number" not in getattr(df, "columns", ()) or "geometry_number" not in df.columns:
+    folder = Path(ras_obj.project_folder)
+    name = ras_obj.project_name
+    prj = Path(getattr(ras_obj, "prj_file", None) or folder / f"{name}.prj")
+    try:
+        project_text = prj.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
         raise GeometryInUseError(
-            f"cannot tell which plans use g{geometry_number} (plan_df is unavailable), so no other "
-            "HEC-RAS run of that geometry can be ruled out; the geometry was not touched")
+            f"cannot read {prj.name} to find the plans that use g{geometry_number} ({exc}); "
+            "the geometry was not touched") from exc
+    listed = {norm(m) for m in re.findall(r"^\s*Plan File\s*=\s*p?(\w+)\s*$", project_text, re.M | re.I)}
+    target = norm(geometry_number)
     plans = {norm(plan_number)}
-    for plan, geom in zip(df["plan_number"], df["geometry_number"]):
+    for plan in sorted(listed | plans):
+        plan_file = folder / f"{name}.p{plan}"
         try:
-            if geom is not None and str(geom).strip() and norm(geom) == norm(geometry_number):
-                plans.add(norm(plan))
-        except (TypeError, ValueError) as exc:
+            match = re.search(r"^\s*Geom File\s*=\s*g?(\w+)\s*$",
+                              plan_file.read_text(encoding="utf-8", errors="replace"), re.M | re.I)
+        except OSError as exc:
             raise GeometryInUseError(
-                f"cannot read the geometry of plan {plan!r} in plan_df ({exc}); the geometry was not touched"
-            ) from exc
+                f"cannot read {plan_file.name} to tell whether it uses g{geometry_number} ({exc}); "
+                "the geometry was not touched") from exc
+        if match is None:
+            raise GeometryInUseError(
+                f"{plan_file.name} names no geometry, so it may use g{geometry_number}; "
+                "the geometry was not touched")
+        if norm(match.group(1)) == target:
+            plans.add(plan)
     return sorted(plans)
 
 
 def ensure_geometry_not_in_use(ras_obj, geometry_number: str, plan_number: str) -> List[str]:
     """Refuse when any plan that uses the geometry may be running.
 
-    Runs the exact-plan process inventory for every plan that ``plan_df``
-    lists with this geometry (and for ``plan_number``). An active run, an
-    incomplete inventory, or an unknown plan list raises
+    Runs the exact-plan process inventory for every plan whose plan file on
+    disk names this geometry (and for ``plan_number``). An active run, an
+    incomplete inventory, or a plan whose geometry cannot be read raises
     :class:`GeometryInUseError`. Returns the plans checked.
+
+    This is a check, not a lock: a plan launched after it returns is not
+    blocked (see the guide's known limitations).
     """
     from ..RasCmdr import RasCmdr
 
@@ -391,23 +416,39 @@ def select_and_run_rust(
                 f"{exc} ({geom_hdf.name} changed during the failed Rust run)") from exc
         raise
 
-    # Success. The in-place writer keeps a backup beside the geometry; the
-    # tables are verified, so the backup is not part of the project.
-    backup = result.writeback.get("backup")
-    if backup:
-        Path(backup).unlink(missing_ok=True)
-        result.writeback["backup"] = None
-    selection.rust_result = result
-    selection.engine_used = "rust"
-    selection.components = result.components
+    # Success. The in-place writer kept a backup beside the geometry; it is
+    # removed only after the baseline the post-run check needs is recorded.
+    backup = Path(result.writeback["backup"]) if result.writeback.get("backup") else None
     written: List[str] = []
     for area, record in (result.writeback.get("areas") or {}).items():
         written += [f"{rp.AREAS}/{area}/{d}" for d in record.get("datasets") or ()]
     for paths in (result.writeback.get("component_datasets") or {}).values():
         written += list(paths)
+    try:
+        written_hashes = _hash_datasets(geom_hdf, sorted(set(written)))
+        written_attributes = _hash_group_attributes(geom_hdf, sorted(set(written)))
+    except Exception as exc:
+        if backup is not None and backup.is_file():
+            rp._restore(backup, geom_hdf)  # raises, keeping the backup, if it cannot restore
+            restored = unchanged()
+        else:
+            restored = False
+        failure = rp.RustPreprocessError(
+            f"the Rust tables were written but could not be read back for verification ({exc}); "
+            + (f"{geom_hdf.name} was restored from its backup" if restored
+               else f"restore {geom_hdf.name} manually" + (f" from {backup}" if backup else "")))
+        if engine == "auto" and restored:
+            return fall_back(f"engine failed: {failure}", failure)
+        raise failure from exc
+    if backup is not None:
+        backup.unlink(missing_ok=True)
+        result.writeback["backup"] = None
+    selection.rust_result = result
+    selection.engine_used = "rust"
+    selection.components = result.components
     selection.rust_written_datasets = sorted(set(written))
-    selection.rust_written_hashes = _hash_datasets(geom_hdf, selection.rust_written_datasets)
-    selection.rust_written_attributes = _hash_group_attributes(geom_hdf, selection.rust_written_datasets)
+    selection.rust_written_hashes = written_hashes
+    selection.rust_written_attributes = written_attributes
     selection.elapsed_seconds = time.perf_counter() - t0
     logger.info(
         "Geometry preprocessing engine for g%s: Rust (requested '%s'; %d datasets written by %s in %.2f s)",

@@ -533,6 +533,19 @@ its state before the attempt; otherwise the call fails.
 `hecras_geometry_preprocessor_ran`. The engine choice and any fallback are logged
 at INFO; a refusal under `"rust"` is logged at ERROR.
 
+### Known limitations of the engine selector
+
+- **The shared-geometry check is not a lock.** Before the write, every plan
+  whose plan file names the geometry must be idle. A native HEC-RAS run of
+  another plan on the same geometry that starts after the check, while the
+  engine writes, is not blocked. Do not start other plans on the same
+  geometry while Rust preprocessing runs.
+- **A rejected run still leaves a complete native result.** When a run fails
+  with `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS
+  recomputed the tables itself and its plan HDF is a complete native result.
+  A later `compute_plan(..., skip_existing=True)` accepts that result. Use
+  `force_rerun=True` when the run must use the Rust tables.
+
 ### Plan run on the Rust tables, HEC-RAS 7.0.2 (2026-12-02)
 
 `tests/test_preprocess_engine_hook_integration.py` (opt-in with

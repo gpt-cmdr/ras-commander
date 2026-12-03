@@ -173,6 +173,27 @@ def fake_engine(tmp_path, monkeypatch) -> Path:
     return _write_fake_engine(tmp_path / "engine")
 
 
+def _write_plans(folder: Path, name: str, plans: dict) -> None:
+    """Write ``<name>.prj`` listing ``plans`` and each ``<name>.p##`` with its geometry.
+
+    A plan mapped to ``None`` gets no ``Geom File=`` line; one mapped to ``...``
+    is listed in the project but has no plan file.
+    """
+    prj = folder / f"{name}.prj"
+    lines = [f"Proj Title={name}"] + [f"Plan File=p{p}" for p in plans]
+    prj.write_bytes(("\r\n".join(lines) + "\r\n").encode())
+    for plan, geometry in plans.items():
+        plan_file = folder / f"{name}.p{plan}"
+        if geometry is ...:
+            plan_file.unlink(missing_ok=True)
+            continue
+        body = f"Plan Title=Plan {plan}\r\n" + (f"Geom File=g{geometry}\r\n" if geometry else "")
+        if plan_file.exists():
+            kept = [ln for ln in plan_file.read_bytes().split(b"\r\n") if ln and not ln.startswith(b"Geom File=")]
+            body = (b"\r\n".join(kept) + b"\r\n").decode() + (f"Geom File=g{geometry}\r\n" if geometry else "")
+        plan_file.write_bytes(body.encode())
+
+
 def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
@@ -440,7 +461,7 @@ def stub_project(geom, ras_702, monkeypatch):
     """A RasPrj stand-in for run_geometry_preprocessor's plan resolution."""
     ras_702.check_initialized = lambda: None
     ras_702.prj_file = geom.parent / "Hook.prj"
-    ras_702.plan_df = pd.DataFrame({"plan_number": ["01", "02", "03"], "geometry_number": ["01", "01", "02"]})
+    _write_plans(geom.parent, "Hook", {"01": "01", "02": "01", "03": "02"})
     inventories = []
     monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
         lambda plan_number, *, ras_object: inventories.append(plan_number)
@@ -635,7 +656,6 @@ def test_compute_plan_checks_running_processes_before_the_rust_write(monkeypatch
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     order = []
     monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
         lambda plan_number, *, ras_object: order.append("inventory")
@@ -653,7 +673,6 @@ def test_compute_plan_runs_on_rust_tables_with_reuse_flags(monkeypatch, tmp_path
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     plan = tmp_path / "TestProject.p01"
     original = b"Plan Title=Plan 01\r\nGeom File=g01\r\nRun HTab= 1 \r\nUNET Use Existing IB Tables= 0 \r\n"
     plan.write_bytes(original)
@@ -678,7 +697,6 @@ def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01"], "geometry_number": ["01"]})
     sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
     monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
     monkeypatch.setattr(HdfResultsPlan, "get_compute_messages", staticmethod(lambda *a, **k: ""))
@@ -690,18 +708,21 @@ def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch
     assert "could not be read" in details["failure_detail"]
 
 
-@pytest.mark.parametrize("case", ["other-plan-running", "other-plan-unverified", "no-plan-list"])
+@pytest.mark.parametrize("case", ["other-plan-running", "other-plan-unverified", "relinked-plan",
+                                  "unknown-geometry", "unreadable-plan"])
 def test_compute_plan_refuses_a_geometry_another_plan_may_be_solving(monkeypatch, tmp_path, simulated_tcu,
                                                                       case):
     """Review (CodeRabbit): every plan that uses the geometry must be proved idle."""
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    ras_obj.plan_df = (None if case == "no-plan-list" else
-                       pd.DataFrame({"plan_number": ["01", "02"], "geometry_number": ["01", "01"]}))
+    second = {"unknown-geometry": None, "unreadable-plan": ...}.get(case, "01")
+    _write_plans(tmp_path, "TestProject", {"01": "01", "02": second})
+    # plan_df is stale on purpose: it says p02 uses g02. The check reads the files.
+    ras_obj.plan_df = pd.DataFrame({"plan_number": ["01", "02"], "geometry_number": ["01", "02"]})
 
     def inventory(plan_number, *, ras_object):
-        if plan_number == "02" and case == "other-plan-running":
+        if plan_number == "02" and case in ("other-plan-running", "relinked-plan"):
             return SimpleNamespace(complete=True, matched=[SimpleNamespace(pid=7)])
         if plan_number == "02" and case == "other-plan-unverified":
             return SimpleNamespace(complete=False, matched=[])
@@ -716,7 +737,8 @@ def test_compute_plan_refuses_a_geometry_another_plan_may_be_solving(monkeypatch
     assert details["failure_stage"] == "rust_preprocess"
     assert details["failure_type"] == "GeometryInUseError"
     expected = {"other-plan-running": "plan 02", "other-plan-unverified": "incomplete",
-                "no-plan-list": "plan_df is unavailable"}[case]
+                "relinked-plan": "plan 02", "unknown-geometry": "names no geometry",
+                "unreadable-plan": "cannot read TestProject.p02"}[case]
     assert expected in details["failure_detail"]
 
 
@@ -726,3 +748,73 @@ def test_rust_unsteady_engine_rejects_rust_preprocessing(kwargs):
     """engine="rust" (fast-unsteady) runs native preprocessing; the combination is refused."""
     with pytest.raises(ValueError, match="does not accept"):
         RasCmdr.compute_plan("01", engine="rust", **kwargs)
+
+
+def test_compute_plan_checks_ownership_before_clearing_the_geometry_cache(monkeypatch, tmp_path, simulated_tcu):
+    """Review (CodeRabbit): clear_geompre must not delete a .c## another run of the geometry uses."""
+    from ras_commander.geom import GeomPreprocessor
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _write_plans(tmp_path, "TestProject", {"01": "01", "02": "01"})
+    monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
+        lambda plan_number, *, ras_object: SimpleNamespace(
+            complete=True, matched=[SimpleNamespace(pid=7)] if plan_number == "02" else [])))
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  clear_geompre=True, preprocess_engine="rust")
+    assert not result.success and not calls["cleared_geompre"] and not calls["ran"]
+    assert result.execution_details["failure_type"] == "GeometryInUseError"
+
+
+def test_backup_is_kept_until_the_baseline_is_recorded(geom, ras_702, fake_engine, monkeypatch):
+    """Review (CodeRabbit): a failed baseline read restores from the backup, never after deleting it."""
+    before = _sha(geom)
+
+    def unreadable(path, names):
+        raise OSError("cannot reopen the geometry HDF")
+
+    monkeypatch.setattr(pe, "_hash_datasets", unreadable)
+    with pytest.raises(RustPreprocessError, match="restored from its backup"):
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="auto", rust_engine_path=fake_engine)
+    assert sel.engine_used == "native" and "could not be read back" in sel.fallback_reason
+    assert _sha(geom) == before
+
+
+def test_tables_only_rust_route_refuses_geometry_only_false(stub_project, fake_engine, geom):
+    """Review (CodeRabbit): geometry_only=False asks for a native plan run."""
+    ras_obj, native_calls = stub_project
+    before = _sha(geom)
+    with pytest.raises(ValueError, match="geometry_only=False"):
+        GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                   rust_engine_path=fake_engine, geometry_only=False)
+    assert _sha(geom) == before and not native_calls
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="auto",
+                                                        rust_engine_path=fake_engine, geometry_only=False)
+    assert native_calls == ["01"] and ras_obj.native_kwargs["geometry_only"] is False
+    assert "geometry_only=False" in result.preprocess_engine["fallback_reason"]
+
+
+def test_rust_route_recovers_deferred_plan_settings(stub_project, fake_engine, geom):
+    """Review (CodeRabbit): a verified deferred plan backup is restored on the Rust route too."""
+    import hashlib as _hashlib
+    import json as _json
+
+    ras_obj, _ = stub_project
+    plan_file = geom.parent / "Hook.p01"
+    original = plan_file.read_bytes()
+    modified = original + b"Run UNet=0\r\n"
+    plan_file.write_bytes(modified)
+    backup, manifest = GeomPreprocessor._plan_backup_paths(plan_file)
+    backup.write_bytes(original)
+    manifest.write_text(_json.dumps({
+        "plan": plan_file.name,
+        "original_sha256": _hashlib.sha256(original).hexdigest(),
+        "modified_sha256": _hashlib.sha256(modified).hexdigest(),
+    }), encoding="utf-8")
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                        rust_engine_path=fake_engine)
+    assert result.success and result.preprocess_engine["engine_used"] == "rust"
+    assert plan_file.read_bytes() == original
+    assert not backup.exists() and not manifest.exists()

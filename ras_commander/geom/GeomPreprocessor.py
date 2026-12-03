@@ -220,8 +220,8 @@ class GeomPreprocessor:
         Raises:
             ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
                 or ``engine="rust"`` with ``require_complete_products=True``
-                (a native completion check; ``"auto"`` then preprocesses
-                natively).
+                (a native completion check) or ``geometry_only=False`` (a
+                native plan run); ``"auto"`` then preprocesses natively.
             RustPreprocessRefusedError: ``engine="rust"`` and the geometry is
                 outside the engine's qualified scope; ``exc.components`` lists
                 the refused components and ``exc.reason`` the reason id.
@@ -262,21 +262,26 @@ class GeomPreprocessor:
                 error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive",
             )
         deadline = start_time + float(max_wait)
-        if require_complete_products:
-            # The completion contract is a native product check; the Rust
-            # route cannot satisfy it, so it never reports it as checked.
+        # Requests only native preprocessing can honour: the completion
+        # contract is a native product check, and geometry_only=False asks for
+        # the plan itself to run, which the tables-only Rust route never does.
+        native_only = (
+            "require_complete_products=True requests the native completion contract"
+            if require_complete_products else
+            "geometry_only=False runs the plan with native HEC-RAS"
+            if not geometry_only else None
+        )
+        if native_only:
             if engine == "rust":
                 raise ValueError(
-                    "require_complete_products=True checks native preprocessing products; "
-                    "use engine='native' (or 'auto', which then preprocesses natively)"
+                    f"engine='rust' cannot honour this request: {native_only}; use engine='native' "
+                    "(or 'auto', which then preprocesses natively)"
                 )
             result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
             result.preprocess_engine = PreprocessEngineSelection(
-                requested=engine, engine_used="native",
-                fallback_reason="require_complete_products=True requests the native completion contract",
+                requested=engine, engine_used="native", fallback_reason=native_only,
             ).to_dict()
-            logger.info("Geometry preprocessing engine: native HEC-RAS (requested 'auto'; "
-                        "require_complete_products=True)")
+            logger.info("Geometry preprocessing engine: native HEC-RAS (requested 'auto'; %s)", native_only)
             return result
 
         ras_obj = ras_object or ras
@@ -308,6 +313,17 @@ class GeomPreprocessor:
             GeomPreprocessor._require_closed_geometry_hdf(geometry_hdf_path)
             # Any other plan that uses this geometry must not be running.
             ensure_geometry_not_in_use(ras_obj, geometry_number, plan_num)
+            if restore_plan_settings:
+                # A previous native call that had to defer restoring this
+                # plan's temporary run flags left a verified backup; with its
+                # processes now proved gone, restore it as the native route does.
+                deferred = GeomPreprocessor._adopt_deferred_plan_backup(plan_path)
+                if deferred is not None:
+                    GeomPreprocessor._restore_plan_file(plan_path, deferred)
+                    if plan_path.read_bytes() != deferred:
+                        raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
+                    GeomPreprocessor._discard_plan_backup(plan_path)
+                    logger.info("Restored the deferred original settings of %s", plan_path.name)
         except RuntimeError as exc:
             return GeometryPreprocessResult(
                 success=False, plan_number=plan_num, geometry_number=geometry_number,

@@ -898,6 +898,7 @@ def _write_component_bundle(
     only when every step succeeded. A backup of ``target`` is kept and named in
     the receipt.
     """
+    deadline = None if timeout is None else time.perf_counter() + float(timeout)
     if not os.access(target, os.W_OK):
         raise RustPreprocessError(f"{target} is read-only; nothing was written")
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
@@ -915,11 +916,10 @@ def _write_component_bundle(
     if not (one_d or pipes):
         receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
                                restamp_currency=restamp_currency,
-                               require_supported_version=require_supported_version, warn_on_mismatch=False)
+                               require_supported_version=require_supported_version, warn_on_mismatch=False,
+                               deadline=deadline)
         receipt["land_cover_regions"] = region_record
         return receipt
-
-    deadline = None if timeout is None else time.perf_counter() + float(timeout)
 
     def writer(relative: str, *args: Union[str, Path]) -> None:
         rest = None if deadline is None else deadline - time.perf_counter()
@@ -985,7 +985,8 @@ def _write_component_bundle(
             os.replace(written, staged)
         if manifest.get("areas"):
             receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
-                                   require_supported_version=require_supported_version, warn_on_mismatch=False)
+                                   require_supported_version=require_supported_version, warn_on_mismatch=False,
+                                   deadline=deadline)
         else:
             receipt = {"areas": {}, "currency": {}}
         shutil.copymode(target, staged)
@@ -1418,8 +1419,13 @@ def write_bundle(
     require_supported_version: bool = False,
     warn_on_mismatch: bool = True,
     allow_file_version_mismatch: Optional[bool] = None,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``geom_hdf`` in place, guarded, and return a receipt.
+
+    ``deadline`` (a ``time.perf_counter()`` value) bounds the write-back: it
+    is checked before the file is changed and again before the receipt is
+    returned; expiry after the change rolls the file back.
 
     Preconditions: a supported ``File Version`` (HEC-RAS 7.0.1 or 7.0.2; any
     other label is written with a warning recorded in the receipt's
@@ -1449,6 +1455,16 @@ def write_bundle(
     by_area: Dict[str, Dict[str, np.ndarray]] = {}
     for (area, ds), a in arrays.items():
         by_area.setdefault(area, {})[ds] = a
+    # Every area the bundle writes must be declared, so it is validated below
+    # (attributes, dtypes, product invariants) before anything is written.
+    declared = {am["area"] for am in manifest.get("areas") or ()}
+    undeclared = sorted(set(by_area) - declared)
+    if undeclared:
+        raise RustPreprocessError(f"the engine bundle writes datasets of undeclared 2D areas {undeclared}")
+
+    def check_deadline(stage: str) -> None:
+        if deadline is not None and time.perf_counter() > deadline:
+            raise RustPreprocessError(f"the time budget ran out {stage}")
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch)
     fv, complete, _ = geometry_preconditions(geom_hdf)
     rec["file_version"] = fv
@@ -1495,6 +1511,7 @@ def write_bundle(
         "areas": {},
         "not_restamped": {},
     }
+    check_deadline("before the write-back")
     # A unique sibling backup owned by this call: an earlier retained
     # ``*.pre-rust.bak`` (for example from compute_rust_experimental(in_place=True))
     # is never overwritten, and only this call's backup is restored or removed.
@@ -1573,6 +1590,7 @@ def write_bundle(
                 logger.warning("%s/%s: %s", area, LAST_COMPUTED_ATTR, v[LAST_COMPUTED_ATTR]["note"])
         if restore_mtime:
             os.utime(geom_hdf, ns=(st.st_atime_ns, st.st_mtime_ns))
+        check_deadline("during the write-back; the geometry HDF was restored")
         rec.update(
             datasets_tracked=len(before),
             datasets_written=len(written),
@@ -1767,6 +1785,12 @@ def _compare_packed(area: str, name: str, category: str, info_a: np.ndarray, val
     cmp.id_kind = _id_kind(name, info_a.shape[0], counts)
     if info_a.shape != info_b.shape or vals_a.shape[1:] != vals_b.shape[1:]:
         return _compare_plain(area, name, category, vals_a, vals_b, tol, counts, max_ids)
+    if not (_covers(info_a, vals_a) and _covers(info_b, vals_b)):
+        # A layout that leaves Values rows unaccounted for cannot be compared
+        # per owner: compare the whole Values arrays instead.
+        out = _compare_plain(area, name, category, vals_a, vals_b, tol, counts, max_ids)
+        out.labels.append("packed Info layout does not cover its Values rows; compared whole")
+        return out
     ca, cb = info_a[:, 1].astype(np.int64), info_b[:, 1].astype(np.int64)
     sa, sb = info_a[:, 0].astype(np.int64), info_b[:, 0].astype(np.int64)
     structural = ca != cb
@@ -1950,6 +1974,14 @@ def _jsonable(v: Any) -> Any:
 #
 # Every other difference, including one outside the gate in an otherwise
 # explained dataset, stays a mismatch and fails the run.
+
+
+def _covers(info: np.ndarray, values: np.ndarray) -> bool:
+    """Whether a packed ``Info`` table accounts for every ``Values`` row exactly once."""
+    info = np.asarray(info)
+    if info.ndim != 2 or info.shape[1] < 2:
+        return False
+    return _contiguous(info) and int(info[:, 1].astype(np.int64).sum()) == int(np.asarray(values).shape[0])
 
 
 def _contiguous(info: np.ndarray) -> bool:
@@ -2791,6 +2823,7 @@ def compute_rust_experimental(
     correct_node_terrain_mods: bool = False,
 ) -> RustPreprocessResult:
     """Implementation of :meth:`GeomPreprocessor.compute_rust_experimental`."""
+    t0 = time.perf_counter()  # ``timeout`` covers the checks, probe, engine run and write-back
     _warn_experimental("compute_rust_experimental()")
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     correct_composite_mask, correct_face_mann_overrides, units = _resolve_native_compatible(
@@ -2839,18 +2872,17 @@ def compute_rust_experimental(
                               hecras_processors=hecras_processors,
                               hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
                               rebuild_pipes=has_pipes)
-    t0 = time.perf_counter()
-    engine = resolve_engine(engine_exe, timeout=min(60.0, timeout) if timeout else 60.0)
-    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
     def left() -> Optional[float]:
-        # ``timeout`` is one budget for the probe, the engine run and the writers.
         if timeout is None:
             return None
         rest = float(timeout) - (time.perf_counter() - t0)
         if rest <= 0:
             raise RustPreprocessError(f"the {timeout:g} s time budget ran out before the Rust write-back finished")
         return rest
+
+    probe_budget = left()
+    engine = resolve_engine(engine_exe, timeout=min(60.0, probe_budget) if probe_budget else 60.0)
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     source_sha = _sha256(src)
     target.parent.mkdir(parents=True, exist_ok=True)

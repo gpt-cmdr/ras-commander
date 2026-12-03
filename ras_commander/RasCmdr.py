@@ -3830,7 +3830,12 @@ class RasCmdr:
                 requested and used engine, the fallback reason, the refused
                 components and the engine provenance; the choice is logged at
                 INFO. The smart skip and ``skip_existing`` are evaluated first,
-                so a skipped run does not preprocess.
+                so a skipped run does not preprocess. Known limitations: the
+                check that no other plan on the same geometry is running is not
+                a lock (do not start such plans while Rust preprocessing runs),
+                and a run rejected with ``rust_preprocess_tables_recomputed``
+                leaves a complete native result that ``skip_existing`` accepts
+                later (use ``force_rerun=True``).
             rust_engine_path (str or Path, optional): ``ras-preprocess``
                 executable for ``"rust"`` and ``"auto"``. Default:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
@@ -4320,64 +4325,11 @@ class RasCmdr:
             if stream_callback and hasattr(stream_callback, 'on_prep_start'):
                 stream_callback.on_prep_start(str(plan_number))
 
-            # Handle geometry preprocessor clearing
-            if force_geompre:
-                # Preserve the geometry HDF and its associations. Clear only .c##
-                # files, then ask HEC-RAS to perform complete geometry processing.
-                from .geom import GeomPreprocessor
-                try:
-                    GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
-                    geometry_number = GeomPreprocessor._resolve_geometry_number(
-                        Path(compute_plan_path), str(plan_number), compute_ras,
-                    )
-                    geom_hdf_path = Path(compute_plan_path).with_suffix(f".g{geometry_number}.hdf")
-                    logger.debug(f"Force-cleared .c## geometry preprocessor files for plan: {plan_number}")
-
-                    # Best effort: RasProcess.exe may be absent, or CompleteGeometry
-                    # may differ on other HEC-RAS versions. The plan run still
-                    # proceeds after .c## clearing if this native request is unavailable.
-                    if geom_hdf_path is not None and Path(geom_hdf_path).exists():
-                        try:
-                            from .RasProcess import RasProcess
-                            geometry_result = RasProcess.compute_geometry(
-                                geom_hdf_path, ras_object=compute_ras
-                            )
-                            if not geometry_result.get("success", False):
-                                # The plan run below repeats full geometry
-                                # writing because .c## files were cleared.
-                                # Compute messages are checked only when
-                                # verify=True, so promise that check only then.
-                                logger.warning(
-                                    "RasProcess geometry rebuild failed for plan %s: %s. "
-                                    "Continuing; %s",
-                                    plan_number,
-                                    geometry_result.get("error"),
-                                    "the plan's own geometry preprocessing and "
-                                    "compute-message verification decide the run."
-                                    if verify else
-                                    "the plan's own geometry preprocessing decides the "
-                                    "run. Pass verify=True to also check its compute "
-                                    "messages.",
-                                )
-                        except Exception as e:
-                            logger.debug(
-                                f"RasProcess geometry rebuild unavailable for plan {plan_number} "
-                                f"({e}); continuing with the plan run."
-                            )
-                except Exception as e:
-                    logger.error(f"Error force-clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
-            elif clear_geompre:
-                # Original behavior - only clear .c## files
-                from .geom import GeomPreprocessor
-                try:
-                    GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
-                    logger.debug(f"Cleared geometry preprocessor files for plan: {plan_number}")
-                except Exception as e:
-                    logger.error(f"Error clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
-
             # Experimental Rust geometry preprocessing (opt-in). It runs only
             # after every skip path has committed to an actual run, on the
-            # (destination) project, and before the launch. A refusal or
+            # (destination) project, before any geometry cache is cleared
+            # (the ownership check must precede that mutation too) and before
+            # the launch. A refusal or
             # failure in "rust" mode stops here; "auto" falls back to the
             # normal native run with the geometry untouched.
             if preprocess_engine != "native":
@@ -4435,6 +4387,61 @@ class RasCmdr:
                     raise
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
                 _active_failure_stage = None
+
+            # Handle geometry preprocessor clearing
+            if force_geompre:
+                # Preserve the geometry HDF and its associations. Clear only .c##
+                # files, then ask HEC-RAS to perform complete geometry processing.
+                from .geom import GeomPreprocessor
+                try:
+                    GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
+                    geometry_number = GeomPreprocessor._resolve_geometry_number(
+                        Path(compute_plan_path), str(plan_number), compute_ras,
+                    )
+                    geom_hdf_path = Path(compute_plan_path).with_suffix(f".g{geometry_number}.hdf")
+                    logger.debug(f"Force-cleared .c## geometry preprocessor files for plan: {plan_number}")
+
+                    # Best effort: RasProcess.exe may be absent, or CompleteGeometry
+                    # may differ on other HEC-RAS versions. The plan run still
+                    # proceeds after .c## clearing if this native request is unavailable.
+                    if geom_hdf_path is not None and Path(geom_hdf_path).exists():
+                        try:
+                            from .RasProcess import RasProcess
+                            geometry_result = RasProcess.compute_geometry(
+                                geom_hdf_path, ras_object=compute_ras
+                            )
+                            if not geometry_result.get("success", False):
+                                # The plan run below repeats full geometry
+                                # writing because .c## files were cleared.
+                                # Compute messages are checked only when
+                                # verify=True, so promise that check only then.
+                                logger.warning(
+                                    "RasProcess geometry rebuild failed for plan %s: %s. "
+                                    "Continuing; %s",
+                                    plan_number,
+                                    geometry_result.get("error"),
+                                    "the plan's own geometry preprocessing and "
+                                    "compute-message verification decide the run."
+                                    if verify else
+                                    "the plan's own geometry preprocessing decides the "
+                                    "run. Pass verify=True to also check its compute "
+                                    "messages.",
+                                )
+                        except Exception as e:
+                            logger.debug(
+                                f"RasProcess geometry rebuild unavailable for plan {plan_number} "
+                                f"({e}); continuing with the plan run."
+                            )
+                except Exception as e:
+                    logger.error(f"Error force-clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
+            elif clear_geompre:
+                # Original behavior - only clear .c## files
+                from .geom import GeomPreprocessor
+                try:
+                    GeomPreprocessor.clear_geompre_files(compute_plan_path, ras_object=compute_ras)
+                    logger.debug(f"Cleared geometry preprocessor files for plan: {plan_number}")
+                except Exception as e:
+                    logger.error(f"Error clearing geometry preprocessor files for plan {plan_number}: {str(e)}")
 
             # Set the number of cores if specified
             if num_cores is not None:
