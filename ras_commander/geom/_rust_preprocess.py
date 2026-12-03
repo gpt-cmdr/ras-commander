@@ -1002,6 +1002,9 @@ def _write_component_bundle(
             backup = Path(stream.name)
         try:
             shutil.copy2(target, backup)
+            if deadline is not None and time.perf_counter() > deadline:
+                raise RustPreprocessError(f"the time budget ran out while backing up {target.name}; "
+                                          "it was not changed")
             os.replace(staged, target)
         except BaseException:
             backup.unlink(missing_ok=True)
@@ -1552,6 +1555,7 @@ def write_bundle(
         backup = Path(stream.name)
     try:
         shutil.copy2(geom_hdf, backup)
+        check_deadline("while backing up the geometry HDF; it was not changed")
     except BaseException:
         backup.unlink(missing_ok=True)
         raise
@@ -2045,6 +2049,8 @@ def _differing_owners(name: str, native: Mapping[str, np.ndarray], rust: Mapping
         ia, ib = np.asarray(native[info]).astype(np.int64), np.asarray(rust[info]).astype(np.int64)
         if ia.shape != ib.shape or ia.ndim != 2 or a.shape[1:] != b.shape[1:]:
             return None
+        if not (_covers(ia, a) and _covers(ib, b)):
+            return None  # not a valid packed layout (negative or uncovered rows): not decidable
         mask = ia[:, 1] != ib[:, 1]
         same = np.flatnonzero(~mask)
         lengths = ia[same, 1]

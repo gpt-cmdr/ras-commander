@@ -443,3 +443,33 @@ def test_component_write_back_overrun_restores_the_target(geom, tmp_path, monkey
         rp._write_component_bundle(geom, bundle, info, timeout=5.0)
     monkeypatch.undo()
     assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+
+def test_v1_values_branch_rejects_negative_counts():
+    """Review (CodeRabbit): the Values branch of _differing_owners must not reach np.repeat."""
+    info = np.array([[0, 2], [2, -1], [1, 1]])
+    values = np.array([[1.0], [2.0]], np.float32)
+    native = {"Faces Profile Info": info, "Faces Profile Values": values}
+    rust = {"Faces Profile Info": info.copy(), "Faces Profile Values": values.copy()}
+    assert rp._differing_owners("Faces Profile Values", native, rust) is None
+
+
+def test_write_bundle_overrun_during_the_backup_copy_changes_nothing(geom, tmp_path, monkeypatch):
+    """Review (CodeRabbit): the deadline is checked after the backup copy, before any change."""
+    clock = _Clock()
+    monkeypatch.setattr(rp, "time", clock)
+    real_copy2 = rp.shutil.copy2
+
+    def copy2(src, dst, *args, **kwargs):
+        out = real_copy2(src, dst, *args, **kwargs)
+        if str(dst).endswith(".pre-rust.bak"):
+            clock.now = 10.0  # the backup copy ran past the deadline
+        return out
+
+    monkeypatch.setattr(rp.shutil, "copy2", copy2)
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="while backing up the geometry HDF; it was not changed"):
+        rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"), deadline=5.0)
+    monkeypatch.undo()
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
