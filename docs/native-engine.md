@@ -882,8 +882,8 @@ Engine qualification for `ras-commander-fast-mesh` **0.1.0**:
 
 Stated limits in 0.1.0:
 
-- **Stored-seed corpus residuals:** `LBSG_503` matches 13/15 native tables, and one
-  1.05M-cell corpus area matches 11/15 (known gap `L701-21`).
+- **Stored-seed corpus residuals:** one Texas eBFE area matches 13/15 native tables,
+  and one 1.05M-cell corpus area matches 11/15 (known gap `L701-21`).
 - **Curved RAS2025 channels (`FC-05`):** short, strongly curved RAS2025 channel regions
   can fail to mesh on both quad paths.
 - **Non-Windows `--out-dir` publishing (`EXP-05`):** on Linux and other non-Windows hosts,

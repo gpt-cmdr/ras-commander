@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -71,10 +72,12 @@ GRID_COLOR = "#E2E8F0"
 
 # Trusted benchmark medians (n = 5 interleaved runs, warm-up discarded) from
 # ras-commander-fast-mesh docs/benchmarks/2026-11-25-trusted.md (15/15 identical).
+# Provenance for the 403,801-cell row: public FEMA eBFE / TWDB BLE Texas HUC8 12070205
+# (SanGabriel_12070205, LBSG_504 g05); relabeled generically for public figures.
 TRUSTED_BENCHMARK = [
     {"label": "BaldEagle g12\n(3,439 cells)", "cells": 3439, "hec": 4.68, "fm1": 0.165, "fm8": 0.150},
     {"label": "BaldEagle g01\n(87,039 cells)", "cells": 87039, "hec": 11.97, "fm1": 0.832, "fm8": 0.477},
-    {"label": "San Gabriel\nLBSG_504\n(403,801 cells)", "cells": 403801, "hec": 70.96, "fm1": 5.99, "fm8": 3.13},
+    {"label": "Texas eBFE area\n(403,801 cells)", "cells": 403801, "hec": 70.96, "fm1": 5.99, "fm8": 3.13},
     {"label": "Cummins2D\n200 ft eBFE\n(1,511,766 cells)", "cells": 1511766, "hec": 180.76, "fm1": 16.04, "fm8": 8.10},
 ]
 
@@ -729,17 +732,230 @@ def make_figure_2_side_by_side(
     optimize_png(out_png)
 
 
+def _poly_quality_metrics(pts: np.ndarray) -> Tuple[float, float, int]:
+    """Return (min_interior_angle_deg, isoperimetric_q, n_faces) for a 2D cell polygon."""
+    n = len(pts)
+    if n < 3:
+        return 0.0, 0.0, n
+    x, y = pts[:, 0], pts[:, 1]
+    area = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    diffs = np.roll(pts, -1, axis=0) - pts
+    lens = np.hypot(diffs[:, 0], diffs[:, 1])
+    perim = float(lens.sum())
+    if perim <= 1e-9 or area <= 1e-9:
+        return 0.0, 0.0, n
+    iso = 4.0 * math.pi * area / (perim * perim)
+    v_prev = np.roll(pts, 1, axis=0) - pts
+    v_next = np.roll(pts, -1, axis=0) - pts
+    n_prev = np.hypot(v_prev[:, 0], v_prev[:, 1])
+    n_next = np.hypot(v_next[:, 0], v_next[:, 1])
+    cos_a = np.sum(v_prev * v_next, axis=1) / np.maximum(n_prev * n_next, 1e-12)
+    angles_deg = np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0)))
+    return float(angles_deg.min()), float(iso), n
+
+
+def select_cummins_zoom_candidates(
+    fp: np.ndarray,
+    f_fp: np.ndarray,
+    cc_real: np.ndarray,
+    c_fp_idx: np.ndarray,
+    bls: List[np.ndarray],
+    preview_dir: Optional[Path] = None,
+) -> List[Dict[str, object]]:
+    """Score Cummins2D breakline windows objectively and return top spatially distinct candidates."""
+    candidates = []
+    for bi, b in enumerate(bls):
+        if len(b) < 4:
+            continue
+        seglens = np.hypot(np.diff(b[:, 0]), np.diff(b[:, 1]))
+        total_len = float(seglens.sum())
+        if total_len < 2800.0:
+            continue
+        cum = np.concatenate([[0.0], np.cumsum(seglens)])
+        for s in np.arange(1500.0, total_len - 1500.0, 3500.0):
+            idx = min(max(int(np.searchsorted(cum, s)), 1), len(b) - 2)
+            p = b[idx]
+            candidates.append((float(p[0]), float(p[1]), bi))
+
+    bl_bboxes = np.array([[b[:, 0].min(), b[:, 0].max(), b[:, 1].min(), b[:, 1].max()] for b in bls])
+    half_w, half_h = 1800.0, 1450.0  # 3,600 x 2,900 ft window (~250 cells)
+
+    bsize = 2000.0
+    x0_all, y0_all = float(cc_real[:, 0].min()), float(cc_real[:, 1].min())
+    gx = ((cc_real[:, 0] - x0_all) / bsize).astype(np.int32)
+    gy = ((cc_real[:, 1] - y0_all) / bsize).astype(np.int32)
+    keys = gx.astype(np.int64) * 100000 + gy.astype(np.int64)
+    order = np.argsort(keys)
+    keys_s = keys[order]
+    uniq_k, starts, counts = np.unique(keys_s, return_index=True, return_counts=True)
+    bucket_map = dict(zip(uniq_k.tolist(), zip(starts.tolist(), counts.tolist())))
+
+    scored: List[Dict[str, object]] = []
+    for cx, cy, bi in candidates:
+        x0, x1 = cx - half_w, cx + half_w
+        y0, y1 = cy - half_h, cy + half_h
+        ix0, ix1 = int((x0 - x0_all) / bsize), int((x1 - x0_all) / bsize)
+        iy0, iy1 = int((y0 - y0_all) / bsize), int((y1 - y0_all) / bsize)
+        cell_ids = []
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                hit = bucket_map.get(ix * 100000 + iy)
+                if hit is not None:
+                    st, cnt = hit
+                    cell_ids.append(order[st : st + cnt])
+        if not cell_ids:
+            continue
+        cids = np.concatenate(cell_ids)
+        cxy = cc_real[cids]
+        cids = cids[(cxy[:, 0] >= x0) & (cxy[:, 0] <= x1) & (cxy[:, 1] >= y0) & (cxy[:, 1] <= y1)]
+        if len(cids) < 180 or len(cids) > 420:
+            continue
+
+        bl_hits = np.where(
+            (bl_bboxes[:, 1] >= x0) & (bl_bboxes[:, 0] <= x1) & (bl_bboxes[:, 3] >= y0) & (bl_bboxes[:, 2] <= y1)
+        )[0]
+        bl_len_in = 0.0
+        for hbi in bl_hits:
+            b = bls[hbi]
+            m = (b[:, 0] >= x0) & (b[:, 0] <= x1) & (b[:, 1] >= y0) & (b[:, 1] <= y1)
+            if m.sum() >= 2:
+                pts_in = b[m]
+                bl_len_in += float(np.hypot(np.diff(pts_in[:, 0]), np.diff(pts_in[:, 1])).sum())
+        if bl_len_in < 2400.0:
+            continue
+
+        min_angles = []
+        isos = []
+        n_faces_list = []
+        non_quad = 0
+        for cid in cids:
+            row = c_fp_idx[cid]
+            vids = row[row >= 0]
+            if len(vids) < 3:
+                continue
+            ang, iso, nv = _poly_quality_metrics(fp[vids])
+            min_angles.append(ang)
+            isos.append(iso)
+            n_faces_list.append(nv)
+            if nv != 4:
+                non_quad += 1
+        if len(min_angles) < 150 or non_quad < 12:
+            continue
+
+        ang_a = np.array(min_angles)
+        iso_a = np.array(isos)
+        nf_a = np.array(n_faces_list)
+        worst_ang = float(ang_a.min())
+        p05_ang = float(np.percentile(ang_a, 5))
+        worst_iso = float(iso_a.min())
+        p05_iso = float(np.percentile(iso_a, 5))
+        sliver_frac = float(np.mean((ang_a < 45.0) | (iso_a < 0.55)))
+        max_faces = int(nf_a.max())
+        mean_faces = float(nf_a.mean())
+        high_face_frac = float(np.mean(nf_a >= 7))
+
+        # Objective composite mesh-quality score (rewards high interior angle, high isoperimetric
+        # quotient, zero slivers, bounded faces/cell, and full-width breakline coverage).
+        score = (
+            1.4 * worst_ang
+            + 0.8 * p05_ang
+            + 75.0 * worst_iso
+            + 40.0 * p05_iso
+            - 240.0 * sliver_frac
+            - 25.0 * max(0, max_faces - 6)
+            - 100.0 * high_face_frac
+            + 12.0 * min(bl_len_in, 4500.0) / 4500.0
+        )
+        scored.append(
+            {
+                "score": score,
+                "cx": cx,
+                "cy": cy,
+                "bbox": (x0, x1, y0, y1),
+                "n_cells": len(cids),
+                "bl_len_in": bl_len_in,
+                "worst_angle": worst_ang,
+                "p05_angle": p05_ang,
+                "worst_iso": worst_iso,
+                "p05_iso": p05_iso,
+                "sliver_pct": 100.0 * sliver_frac,
+                "max_faces": max_faces,
+                "mean_faces": mean_faces,
+                "bi": bi,
+            }
+        )
+
+    scored.sort(key=lambda d: float(d["score"]), reverse=True)
+    top: List[Dict[str, object]] = []
+    for cand in scored:
+        if all(math.hypot(float(cand["cx"]) - float(t["cx"]), float(cand["cy"]) - float(t["cy"])) >= 8000.0 for t in top):
+            top.append(cand)
+            if len(top) >= 3:
+                break
+
+    if preview_dir is not None and top:
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        p0_all = fp[f_fp[:, 0]]
+        p1_all = fp[f_fp[:, 1]]
+        for rank, t in enumerate(top, 1):
+            x0, x1, y0, y1 = t["bbox"]  # type: ignore[misc]
+            mask = (
+                (np.maximum(p0_all[:, 0], p1_all[:, 0]) >= x0)
+                & (np.minimum(p0_all[:, 0], p1_all[:, 0]) <= x1)
+                & (np.maximum(p0_all[:, 1], p1_all[:, 1]) >= y0)
+                & (np.minimum(p0_all[:, 1], p1_all[:, 1]) <= y1)
+            )
+            segs = np.stack([p0_all[mask], p1_all[mask]], axis=1)
+            zoom_bls = [
+                b
+                for b in bls
+                if (b[:, 0].max() >= x0 and b[:, 0].min() <= x1 and b[:, 1].max() >= y0 and b[:, 1].min() <= y1)
+            ]
+            fig, ax = plt.subplots(figsize=(7.4, 6.1), dpi=150, facecolor="#FFFFFF")
+            ax.set_facecolor("#FFFFFF")
+            ax.add_collection(LineCollection(segs, colors=NAVY, linewidths=0.78, alpha=0.88, zorder=3))
+            if zoom_bls:
+                ax.add_collection(LineCollection(zoom_bls, colors=RUST, linewidths=2.4, alpha=0.95, zorder=6))
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y0, y1)
+            _style_axis_clean(ax)
+            for sp in ax.spines.values():
+                sp.set_color(VIOLET)
+                sp.set_linewidth(2.0)
+            _add_scalebar(ax, 1000.0, "1,000 ft", loc="lower right")
+            ax.set_title(
+                f"Cummins2D Zoom Candidate #{rank} — Objective Score {t['score']:.1f}\n"
+                f"min angle {t['worst_angle']:.1f}° (p05 {t['p05_angle']:.1f}°) · min iso {t['worst_iso']:.2f} · "
+                f"slivers {t['sliver_pct']:.1f}% · faces {t['mean_faces']:.2f} (max {t['max_faces']}) · {t['n_cells']} cells",
+                fontsize=8.4,
+                fontweight="bold",
+                color=NAVY,
+                pad=8,
+            )
+            out_prev = preview_dir / f"cummins-zoom-preview-{rank}.png"
+            fig.tight_layout()
+            fig.savefig(out_prev, dpi=150, facecolor="#FFFFFF")
+            plt.close(fig)
+            optimize_png(out_prev)
+
+    return top
+
+
 def make_figure_3_cummins_scale(
     cummins_fm_hdf: Path,
     cummins_ref_hdf: Path,
     out_png: Path,
-) -> None:
-    """Figure 3: 1.5M-cell public FEMA eBFE Cummins2D mesh (full extent + zoomed detail)."""
+    preview_dir: Optional[Path] = None,
+    candidate_rank: int = 1,
+) -> List[Dict[str, object]]:
+    """Figure 3: 1.5M-cell public FEMA eBFE Cummins2D mesh (full extent + objectively scored breakline zoom)."""
     area = "Cummins2D"
     with h5py.File(cummins_fm_hdf, "r") as f:
         g = f[f"Geometry/2D Flow Areas/{area}"]
         fp = g["FacePoints Coordinate"][:]
+        f_fp = g["Faces FacePoint Indexes"][:]
         cc = g["Cells Center Coordinate"][:]
+        c_fp_idx = g["Cells FacePoint Indexes"][:1511766]
         perim = g["Perimeter"][:]
         n_faces = int(g["Faces Cell Indexes"].shape[0])
     n_real = 1511766
@@ -751,23 +967,16 @@ def make_figure_3_cummins_scale(
     pad_x, pad_y = 0.04 * (x1 - x0), 0.06 * (y1 - y0)
     full_bbox = (x0 - pad_x, x1 + pad_x, y0 - pad_y, y1 + pad_y)
 
-    # Pick a high-refinement breakline corridor inside the watershed for the zoomed detail
     # Compute local cell-center density on a grid aligned to 1,000 ft (exact 5x multiple of 200 ft base cell)
     # so regular 200 ft cells have uniform density with zero moire aliasing and breakline refinement pops cleanly
     x_grid = np.arange(full_bbox[0], full_bbox[1] + 1000.0, 1000.0)
     y_grid = np.arange(full_bbox[2], full_bbox[3] + 1000.0, 1000.0)
     H, xedges, yedges = np.histogram2d(cc_real[:, 0], cc_real[:, 1], bins=[x_grid, y_grid])
-    gx, gy = H.shape
-    # Find the cell-density peak near the central half of the watershed (breakline refinement)
-    h_mid = H.copy()
-    h_mid[: gx // 4, :] = 0
-    h_mid[3 * gx // 4 :, :] = 0
-    h_mid[:, : gy // 4] = 0
-    h_mid[:, 3 * gy // 4 :] = 0
-    ix, iy = np.unravel_index(int(np.argmax(h_mid)), h_mid.shape)
-    zx = float(0.5 * (xedges[ix] + xedges[ix + 1]))
-    zy = float(0.5 * (yedges[iy] + yedges[iy + 1]))
-    zoom_bbox = (zx - 2600.0, zx + 2600.0, zy - 2200.0, zy + 2200.0)
+
+    # Objectively select the cleanest breakline-aligned band in Cummins2D
+    top_candidates = select_cummins_zoom_candidates(fp, f_fp, cc_real, c_fp_idx, bls, preview_dir=preview_dir)
+    chosen = top_candidates[min(max(candidate_rank - 1, 0), len(top_candidates) - 1)]
+    zoom_bbox = chosen["bbox"]  # type: ignore[assignment]
     segs_zoom, _, _ = read_mesh_edges(cummins_fm_hdf, area, bbox=zoom_bbox)
 
     fig = plt.figure(figsize=(12.2, 6.2), dpi=160, facecolor=BG_CARD)
@@ -794,13 +1003,24 @@ def make_figure_3_cummins_scale(
     bl_lc = LineCollection(bls, colors=RUST, linewidths=0.48, alpha=0.72, zorder=4)
     ax_full.add_collection(bl_lc)
     ax_full.plot(perim[:, 0], perim[:, 1], color=NAVY, lw=1.2, zorder=5)
+    # Highlight the chosen zoom window clearly on the watershed extent
+    rect_halo = Rectangle(
+        (zoom_bbox[0] - 800.0, zoom_bbox[2] - 800.0),
+        (zoom_bbox[1] - zoom_bbox[0]) + 1600.0,
+        (zoom_bbox[3] - zoom_bbox[2]) + 1600.0,
+        linewidth=2.4,
+        edgecolor="#FFFFFF",
+        facecolor="none",
+        zorder=7,
+    )
+    ax_full.add_patch(rect_halo)
     rect = Rectangle(
         (zoom_bbox[0], zoom_bbox[2]),
         zoom_bbox[1] - zoom_bbox[0],
         zoom_bbox[3] - zoom_bbox[2],
         linewidth=2.2,
         edgecolor=VIOLET,
-        facecolor=(123 / 255, 63 / 255, 191 / 255, 0.16),
+        facecolor=(123 / 255, 63 / 255, 191 / 255, 0.25),
         zorder=8,
     )
     ax_full.add_patch(rect)
@@ -829,16 +1049,16 @@ def make_figure_3_cummins_scale(
         zorder=15,
     )
 
-    # Zoomed panel: actual individual faces + breaklines
+    # Zoomed panel: clean breakline-aligned band transitioning smoothly into the 200 ft base grid
     ax_zoom.set_facecolor("#FFFFFF")
-    ax_zoom.add_collection(LineCollection(segs_zoom, colors=NAVY, linewidths=0.45, alpha=0.82, zorder=3))
+    ax_zoom.add_collection(LineCollection(segs_zoom, colors=NAVY, linewidths=0.72, alpha=0.88, zorder=3))
     zoom_bls = [
         b
         for b in bls
         if (b[:, 0].max() >= zoom_bbox[0] and b[:, 0].min() <= zoom_bbox[1] and b[:, 1].max() >= zoom_bbox[2] and b[:, 1].min() <= zoom_bbox[3])
     ]
     if zoom_bls:
-        ax_zoom.add_collection(LineCollection(zoom_bls, colors=RUST, linewidths=2.0, alpha=0.92, zorder=6))
+        ax_zoom.add_collection(LineCollection(zoom_bls, colors=RUST, linewidths=2.4, alpha=0.95, zorder=6))
     ax_zoom.set_xlim(zoom_bbox[0], zoom_bbox[1])
     ax_zoom.set_ylim(zoom_bbox[2], zoom_bbox[3])
     _style_axis_clean(ax_zoom)
@@ -847,8 +1067,8 @@ def make_figure_3_cummins_scale(
         sp.set_linewidth(2.0)
     _add_scalebar(ax_zoom, 1000.0, "1,000 ft", loc="lower right")
     ax_zoom.set_title(
-        f"Cell-level zoom ({len(segs_zoom):,} faces in 5,200 × 4,400 ft window)",
-        fontsize=10.5,
+        f"Breakline-aligned zoom ({chosen['n_cells']} cells · 3,600 × 2,900 ft window)",
+        fontsize=10.3,
         fontweight="bold",
         color=VIOLET,
         pad=7,
@@ -857,7 +1077,7 @@ def make_figure_3_cummins_scale(
     handles = [
         mpatches.Patch(facecolor="#38BDF8", edgecolor=NAVY, label="Cell density (darker = finer breakline refinement)"),
         plt.Line2D([0], [0], color=RUST, lw=2.0, label="Enforced breaklines (899)"),
-        mpatches.Patch(facecolor=(123 / 255, 63 / 255, 191 / 255, 0.18), edgecolor=VIOLET, lw=1.8, label="Zoom window"),
+        mpatches.Patch(facecolor=(123 / 255, 63 / 255, 191 / 255, 0.22), edgecolor=VIOLET, lw=1.8, label="Zoom window"),
     ]
     fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.032), ncol=3, frameon=False, fontsize=9.0)
 
@@ -887,6 +1107,7 @@ def make_figure_3_cummins_scale(
     fig.savefig(out_png, dpi=160, facecolor=BG_CARD)
     plt.close(fig)
     optimize_png(out_png)
+    return top_candidates
 
 
 def make_figure_4_timing(out_png: Path) -> None:
@@ -946,7 +1167,7 @@ def make_figure_4_timing(out_png: Path) -> None:
     short_y = [
         "BaldEagle g12\n(3,439 cells)",
         "BaldEagle g01\n(87,039 cells)",
-        "San Gabriel\n(403,801 cells)",
+        "Texas eBFE area\n(403,801 cells)",
         "Cummins2D\n(1,511,766 cells)",
     ]
     ax_ratio.set_yticks(y_pos)
@@ -1043,8 +1264,10 @@ def make_figure_5_qualification(out_png: Path) -> None:
         FancyBboxPatch((0.015, 0.03), 0.97, 0.94, boxstyle="round,pad=0.01,rounding_size=0.03", facecolor="#FFFBEB", edgecolor=AMBER, lw=1.5)
     )
     ax_lim.text(0.035, 0.92, "Documented residuals & stated limits (0.1.0)", fontsize=10.2, fontweight="bold", color="#92400E", va="top")
+    # Provenance for the 13/15 residual: public FEMA eBFE / TWDB BLE Texas HUC8 12070205
+    # (SanGabriel_12070205, LBSG_503); relabeled generically for public figures.
     limit_bullets = [
-        "• Expanded corpus (2 of 34 areas below 15/15 stored-seed): one area at 13/15\n  (LBSG_503) and one 1.05M-cell area at 11/15 (known gap L701-21).",
+        "• Expanded corpus (2 of 34 areas below 15/15 stored-seed): one Texas eBFE area\n  at 13/15 and one 1.05M-cell corpus area at 11/15 (known gap L701-21).",
         "• RAS2025 native projects: 5 of 134 projects have pinned documented exceptions.",
         "• Curved RAS2025 channels (FC-05): short, strongly curved channel regions can\n  fail to mesh on both quad paths (3 of 120 stress cases).",
         "• Non-Windows publishing (EXP-05): POSIX directory rename is not race-free\n  against an empty directory created after the preflight check.",
@@ -1287,6 +1510,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--cummins-fm-hdf", type=Path, required=True)
     parser.add_argument("--cummins-ref-hdf", type=Path, required=True)
     parser.add_argument("--social-dir", type=Path, default=None)
+    parser.add_argument("--preview-dir", type=Path, default=None)
+    parser.add_argument("--cummins-candidate", type=int, default=1)
     args = parser.parse_args(argv)
 
     assets = args.repo_root / "docs/assets"
@@ -1312,7 +1537,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     make_figure_1_hero(args.baldeagle_fm_hdf, args.baldeagle_ref_hdf, args.baldeagle_terrain_tif, fig_paths["hero"])
     make_figure_2_side_by_side(args.muncie_ref_hdf, args.muncie_fm_hdf, args.muncie_terrain_tif, fig_paths["side-by-side"])
-    make_figure_3_cummins_scale(args.cummins_fm_hdf, args.cummins_ref_hdf, fig_paths["cummins-1p5m"])
+    top_cummins = make_figure_3_cummins_scale(
+        args.cummins_fm_hdf,
+        args.cummins_ref_hdf,
+        fig_paths["cummins-1p5m"],
+        preview_dir=args.preview_dir,
+        candidate_rank=args.cummins_candidate,
+    )
+    print("Top 3 objectively scored Cummins2D zoom windows:")
+    for rank, cand in enumerate(top_cummins, 1):
+        print(
+            f"  #{rank}: score={cand['score']:.1f} center=({cand['cx']:.0f},{cand['cy']:.0f}) "
+            f"cells={cand['n_cells']} min_ang={cand['worst_angle']:.1f}deg p05_ang={cand['p05_angle']:.1f}deg "
+            f"min_iso={cand['worst_iso']:.2f} slivers={cand['sliver_pct']:.1f}% "
+            f"faces={cand['mean_faces']:.2f} (max {cand['max_faces']})"
+        )
     make_figure_4_timing(fig_paths["timing"])
     make_figure_5_qualification(fig_paths["qualification"])
 
