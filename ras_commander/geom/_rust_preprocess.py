@@ -3714,7 +3714,7 @@ def _native_pipe_rebuild(native_live: Path, networks: Sequence[str], run: int, n
         if not isinstance(outcome, Mapping):
             diagnostic = f"unexpected result {type(outcome).__name__}"
         else:
-            diagnostic = (outcome.get("stderr") or outcome.get("stdout")
+            diagnostic = (outcome.get("error") or outcome.get("stderr") or outcome.get("stdout")
                           or f"return code {outcome.get('return_code')}")
         raise RustPreprocessError(
             f"native run {run}: RasProcess.compute_geometry reported failure while rebuilding the pipe "

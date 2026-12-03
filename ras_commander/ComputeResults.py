@@ -902,6 +902,9 @@ class GeometryPreprocessResult:
     warning_count: int = 0
     first_error_line: Optional[str] = None
     error: Optional[str] = None
+    # Records HEC-RAS labels ``WARNING:``, each with its detail lines joined by
+    # " | ". They do not fail the operation.
+    warnings: List[str] = field(default_factory=list)
 
     missing_geometry_inventory: list[str] = field(default_factory=list)
     missing_geometry_products: list[str] = field(default_factory=list)

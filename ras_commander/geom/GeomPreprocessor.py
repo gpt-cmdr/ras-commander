@@ -50,6 +50,7 @@ from .._data_errors import (
     summarize_data_errors,
 )
 from .._ras_text import _write_ras_text
+from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
@@ -835,9 +836,16 @@ class GeomPreprocessor:
             )
 
             native_messages = (
-                f"{messages}\n{stdout}"
+                GeomPreprocessor._join_message_sources(messages, stdout)
                 if expected_contract["contract_qualified"] else messages
             )
+            native_warnings = list(dict.fromkeys(native_warning_messages(native_messages)))
+            if native_warnings:
+                logger.warning(
+                    "HEC-RAS reported %d geometry warning(s): %s",
+                    len(native_warnings),
+                    "; ".join(native_warnings),
+                )
             parsed = ResultsParser.parse_compute_messages(native_messages)
             blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
             # HEC-RAS records why it rejected the model data only in
@@ -923,6 +931,7 @@ class GeomPreprocessor:
                 completion_contract=completion_contract,
                 signal_detected=signal_detected,
                 compute_message_paths=existing_message_paths,
+                warnings=native_warnings,
                 artifact_paths=artifact_paths,
                 error_count=parsed["error_count"] + len(blocking_lines) + len(data_errors),
                 warning_count=parsed["warning_count"],
@@ -1793,7 +1802,17 @@ class GeomPreprocessor:
                 logger.debug(
                     f"Could not read HDF compute messages from {hdf_message_path}: {exc}"
                 )
-        return existing_paths, "\n".join(chunks)
+        return existing_paths, GeomPreprocessor._join_message_sources(*chunks)
+
+    @staticmethod
+    def _join_message_sources(*sources: str) -> str:
+        """Join independently read message sources with a blank line.
+
+        A blank line ends a HEC-RAS ``WARNING:`` record. The indented first
+        line of one source therefore cannot become a detail line of a warning
+        that ends the previous source and escape the blocking-message check.
+        """
+        return "\n\n".join(source for source in sources if source)
 
     @staticmethod
     def _preprocessor_artifacts(
@@ -1834,11 +1853,14 @@ class GeomPreprocessor:
 
     @staticmethod
     def _find_blocking_message_lines(messages: str) -> List[str]:
-        """Find message lines that indicate broken project assembly."""
+        """Find message lines that indicate broken project assembly.
+
+        Lines in a record HEC-RAS labels ``WARNING:`` are warnings, not
+        blocking failures.
+        """
         blocking_lines = []
-        for line in messages.splitlines():
-            stripped = line.strip()
-            if not stripped:
+        for stripped, warning_block in iter_native_lines(messages):
+            if not stripped or warning_block is not None:
                 continue
             if any(pattern.search(stripped) for pattern in GEOMETRY_PREPROCESSOR_BLOCKING_PATTERNS):
                 # Avoid common non-blocking metric text.
