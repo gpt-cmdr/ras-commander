@@ -127,6 +127,22 @@ This file is the canonical shared instruction contract for repository-local codi
 - Details: `docs/native-engine.md#mesh-engine`, `docs/user-guide/fast-mesh-validation.md`,
   `ras_commander/geom/AGENTS.md`.
 
+## TauDEM Delineation (taudem-fast By Default)
+
+- `RasTauDem` runs TauDEM's D8 tools on taudem-fast (gpt-cmdr/TauDEM-fast, a Rust
+  port; `taudem-fast` PyPI dependency on Windows x64 and Linux x86_64) when it can,
+  and on C++ TauDEM otherwise. Unlike fast-mesh, taudem-fast is the default
+  (`engine="auto"`), because its outputs match C++ TauDEM on the qualified cases.
+- Before running TauDEM, read the shared
+  [.claude/skills/taudem-fast/SKILL.md](.claude/skills/taudem-fast/SKILL.md) skill:
+  supported tools and options, rank emulation, memory modes and receipts.
+- Before relying on taudem-fast for a project, or when a delineation looks wrong,
+  follow [.claude/skills/taudem-fast-validation/SKILL.md](.claude/skills/taudem-fast-validation/SKILL.md):
+  run the project's DEM through `engine="taudem"` and `engine="taudem-fast"` and
+  compare, and report the status with its accepted differences.
+- Both skills are identical copies of the canonical files in gpt-cmdr/TauDEM-fast.
+  Change them there first, then copy them here unchanged.
+
 ## Controlled CLB runtime qualification
 
 On 2026-09-11, the maintainer explicitly authorized accepting the HEC-RAS
