@@ -37,6 +37,7 @@ List of Functions in RasCmdr:
         
 """
 import hashlib
+import json
 import math
 import ntpath
 import os
@@ -49,7 +50,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import cycle
 from numbers import Number
 from pathlib import Path
@@ -3676,6 +3677,128 @@ class RasCmdr:
         return result.matched_count > 0 and result.quiescence_confirmed is True
     
     @staticmethod
+    def _acquire_launch_gate(ras_obj, plan_path, plan_number):
+        """Hold the advisory exclusion of the plan's geometry for a launch.
+
+        Returns the held :class:`GeometryExclusion`, or ``None`` when the
+        plan's geometry cannot be resolved (the launch then proceeds as
+        before). Raises :class:`GeometryExclusionHeldError` when another live
+        owner (such as the experimental Rust preprocessing route) still holds
+        the geometry after the bounded wait.
+        """
+        from ._geometry_exclusion import LAUNCH_GATE_WAIT_SECONDS, GeometryExclusion
+        from .geom import GeomPreprocessor
+
+        try:
+            geometry_number = GeomPreprocessor._resolve_geometry_number(
+                Path(plan_path), str(plan_number), ras_obj,
+            )
+        except Exception as exc:
+            logger.debug("No geometry exclusion for plan %s: %s", plan_number, exc)
+            return None
+        return GeometryExclusion(
+            ras_obj.project_folder,
+            ras_obj.project_name,
+            geometry_number,
+            owner="RasCmdr.compute_plan",
+            purpose=f"launch of plan {plan_number}",
+            wait=LAUNCH_GATE_WAIT_SECONDS,
+        ).acquire()
+
+    #: Suffix of the record that binds a plan result to the experimental Rust
+    #: preprocessing check of the run that wrote it.
+    RUST_CHECK_SUFFIX = ".ras-commander-preprocess.json"
+
+    @staticmethod
+    def _result_identity(path: Path) -> Dict[str, Any]:
+        import hashlib
+
+        stat = path.stat()
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        return {"sha256": digest.hexdigest(), "mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
+
+    @staticmethod
+    def _plan_result_path(plan_number, ras_obj, output_format: str) -> Path:
+        paths = get_plan_result_artifact_paths(plan_number, ras_object=ras_obj)
+        return Path(paths.hdf if output_format == "hdf" else paths.legacy_output)
+
+    @staticmethod
+    def _record_rust_check(plan_number, ras_obj, output_format: str, *, rust_tables_used: bool,
+                           selection=None) -> Optional[Path]:
+        """Bind the Rust preprocessing check outcome to the result it judged.
+
+        Writes ``<result>.ras-commander-preprocess.json`` with the result's
+        SHA-256, mtime and size. A later ``skip_existing=True`` resume with
+        ``preprocess_engine="rust"`` reads it (see
+        :meth:`_rust_resume_eligible`). Returns the record path, or ``None``
+        when there is no result to bind.
+        """
+        try:
+            result_path = RasCmdr._plan_result_path(plan_number, ras_obj, output_format)
+            if not result_path.is_file():
+                return None
+            record = {
+                "schema": 1,
+                "preprocess_engine": "rust",
+                "rust_tables_used": bool(rust_tables_used),
+                "result": result_path.name,
+                **RasCmdr._result_identity(result_path),
+                "geometry_number": getattr(selection, "geometry_number", None),
+                "changed_by_run": list(getattr(selection, "changed_by_run", None) or []),
+                "hecras_geometry_preprocessor_ran": getattr(
+                    selection, "hecras_geometry_preprocessor_ran", None
+                ),
+                "recorded_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            record_path = result_path.with_name(result_path.name + RasCmdr.RUST_CHECK_SUFFIX)
+            tmp = record_path.with_name(record_path.name + ".tmp")
+            tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+            os.replace(tmp, record_path)
+            return record_path
+        except Exception as exc:
+            logger.warning("Could not record the Rust preprocessing check of plan %s: %s",
+                           plan_number, exc)
+            return None
+
+    @staticmethod
+    def _rust_resume_eligible(plan_number, ras_obj, preprocess_engine: str, output_format: str) -> bool:
+        """Whether ``skip_existing`` may accept the existing result.
+
+        Only a ``preprocess_engine="rust"`` resume is restricted: it does not
+        accept a result whose bound Rust check record (same SHA-256, mtime and
+        size) says HEC-RAS did not use the Rust tables. A result without a
+        record, or whose record no longer matches it, stays eligible.
+        """
+        if preprocess_engine != "rust":
+            return True
+        try:
+            result_path = RasCmdr._plan_result_path(plan_number, ras_obj, output_format)
+            record_path = result_path.with_name(result_path.name + RasCmdr.RUST_CHECK_SUFFIX)
+            if not record_path.is_file():
+                return True
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            identity = RasCmdr._result_identity(result_path)
+        except Exception as exc:
+            logger.warning(
+                "Plan %s: the Rust preprocessing check record could not be read (%s); "
+                "rerunning instead of skipping", plan_number, exc,
+            )
+            return False
+        if any(record.get(k) != identity[k] for k in ("sha256", "mtime_ns", "size")):
+            return True  # the result changed since: the record does not describe it
+        if record.get("rust_tables_used") is True:
+            return True
+        logger.info(
+            "Plan %s: the existing result was rejected by the Rust preprocessing check "
+            "(HEC-RAS did not use the Rust tables); skip_existing reruns it",
+            plan_number,
+        )
+        return False
+
+    @staticmethod
     @log_call
     def compute_plan(
         plan_number: Union[str, Number, Path],
@@ -3830,12 +3953,19 @@ class RasCmdr:
                 requested and used engine, the fallback reason, the refused
                 components and the engine provenance; the choice is logged at
                 INFO. The smart skip and ``skip_existing`` are evaluated first,
-                so a skipped run does not preprocess. Known limitations: the
-                check that no other plan on the same geometry is running is not
-                a lock (do not start such plans while Rust preprocessing runs),
-                and a run rejected with ``rust_preprocess_tables_recomputed``
-                leaves a complete native result that ``skip_existing`` accepts
-                later (use ``force_rerun=True``).
+                so a skipped run does not preprocess. The geometry's advisory
+                exclusion (``<project>.g##.ras-commander-lock``) is held from
+                the check that no other plan on the geometry is running
+                through this plan's launch; every RAS Commander launch on the
+                geometry honours it. The write target is the geometry HDF that
+                ``geom_df`` records for the plan's ``Geom File=``. The
+                pre-attempt geometry backup is kept until the run proves
+                HEC-RAS used the Rust tables and is otherwise reported in
+                ``execution_details["preprocess_engine"]["geometry_backup"]``.
+                The check outcome is bound to the result in
+                ``<result>.ras-commander-preprocess.json``, so a later
+                ``skip_existing=True`` resume with ``preprocess_engine="rust"``
+                reruns a result that HEC-RAS computed on recomputed tables.
             rust_engine_path (str or Path, optional): ``ras-preprocess``
                 executable for ``"rust"`` and ``"auto"``. Default:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
@@ -4020,6 +4150,8 @@ class RasCmdr:
         _original_preprocessor_plan = None
         _original_preprocessor_plan_stat = None
         _preprocess_selection = None
+        _geometry_exclusion = None
+        _launch_gate = None
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -4212,6 +4344,11 @@ class RasCmdr:
                     compute_ras,
                     output_format=_execution_result_format,
                     check_errors=False,
+                ) and RasCmdr._rust_resume_eligible(
+                    plan_number,
+                    compute_ras,
+                    preprocess_engine,
+                    _execution_result_format,
                 ):
                     logger.info(
                         "Skipping plan %s: verified %s results already exist",
@@ -4340,11 +4477,27 @@ class RasCmdr:
                 _rust_geom_number = GeomPreprocessor._resolve_geometry_number(
                     Path(compute_plan_path), str(plan_number), compute_ras,
                 )
-                _rust_geom_hdf = (
-                    Path(compute_ras.project_folder)
-                    / f"{compute_ras.project_name}.g{_rust_geom_number}.hdf"
-                )
+                # The write target comes from project metadata (geom_df); the
+                # engine selector refuses one that does not match it.
+                from .geom._preprocess_engine import rust_geometry_hdf
+                _rust_geom_hdf = rust_geometry_hdf(compute_ras, _rust_geom_number)
                 try:
+                    # The geometry's advisory exclusion is held from the
+                    # in-use check through this plan's own launch, so no
+                    # other RAS Commander launch on the geometry can start
+                    # while the Rust tables are written.
+                    from ._geometry_exclusion import (
+                        LAUNCH_GATE_WAIT_SECONDS,
+                        GeometryExclusion,
+                    )
+                    _geometry_exclusion = GeometryExclusion(
+                        compute_ras.project_folder,
+                        compute_ras.project_name,
+                        _rust_geom_number,
+                        owner="RasCmdr.compute_plan",
+                        purpose=f"Rust geometry preprocessing for plan {plan_number}",
+                        wait=LAUNCH_GATE_WAIT_SECONDS,
+                    ).acquire()
                     # Every plan that uses this geometry (this one included)
                     # must be proved idle before the shared geometry HDF is
                     # read or written; unknown ownership refuses.
@@ -4361,6 +4514,8 @@ class RasCmdr:
                         compute_ras,
                         engine=preprocess_engine,
                         rust_engine_path=rust_engine_path,
+                        # Kept until the run proves HEC-RAS used the tables.
+                        keep_backup=True,
                     )
                 except Exception as rust_error:
                     detail = str(rust_error)
@@ -4387,6 +4542,26 @@ class RasCmdr:
                     raise
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
                 _active_failure_stage = None
+
+            # The geometry's advisory exclusion, held from here (geometry
+            # cache clearing) until the launcher is visible to the process
+            # inventory: a launch never starts while the experimental Rust
+            # route writes this geometry. Reentrant when the Rust section
+            # above already holds it.
+            try:
+                _launch_gate = RasCmdr._acquire_launch_gate(
+                    compute_ras, compute_plan_path, plan_number
+                )
+            except Exception as exclusion_error:
+                _execution_details.update(
+                    failure_stage="geometry_exclusion",
+                    failure_type=type(exclusion_error).__name__,
+                    failure_detail=str(exclusion_error),
+                )
+                logger.error("Plan %s not run: %s", plan_number, exclusion_error)
+                raise
+            if _launch_gate is not None and _launch_gate.reclaimed:
+                _execution_details["geometry_exclusion"] = _launch_gate.to_dict()
 
             # Handle geometry preprocessor clearing
             if force_geompre:
@@ -4687,6 +4862,10 @@ class RasCmdr:
                         shell=False,
                     )
                     _launch_observed = True
+                    # The launcher is now visible to every process inventory.
+                    for _held in (_launch_gate, _geometry_exclusion):
+                        if _held is not None:
+                            _held.release()
                     _active_failure_stage = "launcher_identity"
                     launcher_pid = process.pid
                     if (
@@ -5226,6 +5405,9 @@ class RasCmdr:
             else:
                 raise
         finally:
+            for _held in (_launch_gate, _geometry_exclusion):
+                if _held is not None:
+                    _held.release()
             if _watchdog:
                 _watchdog.stop()
             if _wmic_compat_dir is not None:
@@ -5422,6 +5604,16 @@ class RasCmdr:
                     _rust_tables_kept = False
                     _preprocess_selection.tables_unchanged_by_run = None
                     logger.error("Could not check the Rust-written geometry tables: %s", check_error)
+                if _rust_tables_kept:
+                    from .geom._preprocess_engine import discard_geometry_backup
+                    discard_geometry_backup(_preprocess_selection)
+                RasCmdr._record_rust_check(
+                    plan_number,
+                    compute_ras,
+                    _execution_result_format,
+                    rust_tables_used=_rust_tables_kept,
+                    selection=_preprocess_selection,
+                )
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
                 if not _rust_tables_kept:
                     _success = False
@@ -5443,6 +5635,24 @@ class RasCmdr:
                                 "the Rust-written geometry tables could not be checked after the run"
                             ),
                         )
+
+            if (
+                _preprocess_selection is not None
+                and _preprocess_selection.geometry_backup
+            ):
+                # The run did not prove that HEC-RAS used the Rust tables.
+                # Keep the pre-attempt geometry for recovery; it is never
+                # restored automatically while solver quiescence is unproved.
+                _backup_note = (
+                    "The geometry HDF as it was before the Rust attempt is kept at "
+                    f"{_preprocess_selection.geometry_backup}"
+                )
+                _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
+                if _execution_details.get("failure_detail"):
+                    _execution_details["failure_detail"] = (
+                        f"{_execution_details['failure_detail']}. {_backup_note}"
+                    )
+                logger.warning("Plan %s: %s", plan_number, _backup_note)
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False

@@ -43,6 +43,11 @@ from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
 from .RasPlan import RasPlan
 from .RasPrj import ras
+from ._geometry_exclusion import (
+    LAUNCH_GATE_WAIT_SECONDS,
+    GeometryExclusion,
+    GeometryExclusionHeldError,
+)
 from ._single_plan_project import (
     SinglePlanLaunchLifecycle,
     SinglePlanProjectError,
@@ -591,7 +596,19 @@ class RasPreprocess:
         # and any CompletePreProcess repair cannot block until max_wait.
         if watchdog is not None:
             watchdog.start()
+        # The geometry's advisory exclusion: never launch while the
+        # experimental Rust preprocessing route writes this geometry, and
+        # make this launch visible to its process inventory before it can
+        # start. Held only until the launcher exists.
+        launch_gate = None
         try:
+            if geometry_number:
+                launch_gate = GeometryExclusion(
+                    project_folder, project_name, geometry_number,
+                    owner="RasPreprocess.preprocess_plan",
+                    purpose=f"preprocessing launch of plan {plan_num}",
+                    wait=LAUNCH_GATE_WAIT_SECONDS,
+                ).acquire()
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
@@ -599,7 +616,7 @@ class RasPreprocess:
                 cwd=str(project_folder),
                 shell=False,
             )
-        except OSError as e:
+        except (OSError, GeometryExclusionHeldError) as e:
             return make_result(
                 success=False,
                 plan_number=plan_num,
@@ -607,6 +624,9 @@ class RasPreprocess:
                 error=f"Could not launch HEC-RAS preprocessing: {e}",
                 elapsed_seconds=time.time() - start_time,
             )
+        finally:
+            if launch_gate is not None:
+                launch_gate.release()
 
         def _owned_launch_quiescent() -> bool:
             # Restore the project only after the owned launcher and any

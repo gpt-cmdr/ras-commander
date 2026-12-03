@@ -538,18 +538,48 @@ its state before the attempt; otherwise the call fails.
 `hecras_geometry_preprocessor_ran`. The engine choice and any fallback are logged
 at INFO; a refusal under `"rust"` is logged at ERROR.
 
-### Known limitations of the engine selector
+### Shared geometry, resumes and recovery
 
-- **The shared-geometry check is not a lock.** Before the write, every plan
-  whose plan file names the geometry must be idle. A native HEC-RAS run of
-  another plan on the same geometry that starts after the check, while the
-  engine writes, is not blocked. Do not start other plans on the same
-  geometry while Rust preprocessing runs.
-- **A rejected run still leaves a complete native result.** When a run fails
-  with `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS
-  recomputed the tables itself and its plan HDF is a complete native result.
-  A later `compute_plan(..., skip_existing=True)` accepts that result. Use
-  `force_rerun=True` when the run must use the Rust tables.
+- **Geometry exclusion.** The Rust route holds an advisory lock on the
+  geometry, `<project>.g##.ras-commander-lock` beside the geometry text, from
+  the check that no plan on the geometry is running through the write-back.
+  `compute_plan()` holds it until its own launch. Every RAS Commander launch
+  on the geometry (`RasCmdr.compute_plan()`,
+  `GeomPreprocessor.run_geometry_preprocessor()`,
+  `RasPreprocess.preprocess_plan()`) holds the same lock briefly around the
+  launch, and waits up to 30 seconds for another owner before it fails with
+  the owner named. Remote executors check the lock before staging a plan.
+  The lock records the owner's host, PID and process creation time; a lock
+  whose owner on this host has exited is taken over, and a lock written on
+  another host is honoured until it is removed. The lock is advisory: the
+  HEC-RAS GUI and other programs do not read it.
+- **Resume after a rejected run.** When a run fails with
+  `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS recomputed the
+  tables itself and its plan HDF is a complete native result. Each Rust run
+  that reaches the post-run check writes
+  `<result>.ras-commander-preprocess.json`, which binds the outcome to the
+  result's SHA-256, modification time and size. A later
+  `compute_plan(..., skip_existing=True, preprocess_engine="rust")` reruns a
+  result whose record says HEC-RAS did not use the Rust tables. A result
+  without a record, or one that changed after its record was written, stays
+  eligible, and `"native"` and `"auto"` resumes are unchanged.
+- **Pre-attempt geometry backup.** `compute_plan(preprocess_engine="rust")`
+  keeps the writer's backup of the geometry HDF
+  (`<name>.<random>.pre-rust.bak`) until the post-run check proves HEC-RAS
+  used the Rust tables, then deletes it. When the run fails or is not proved,
+  the backup is kept, its path is in
+  `execution_details["preprocess_engine"]["geometry_backup"]` and
+  `failure_detail`, and it is never restored automatically.
+- **Geometry from project metadata.** The Rust write target is the geometry
+  HDF that `geom_df` records for the plan's live `Geom File=` reference. A
+  geometry that `geom_df` does not list (or lists twice), a recorded
+  `hdf_path` other than `<geometry text>.hdf`, or a different write target is
+  refused with reason `geometry-metadata-mismatch` (`"auto"` falls back to
+  native). The equivalence harness resolves geometry selectors the same way.
+- **Cleanup options.** With the Rust route, `run_geometry_preprocessor()`
+  honours `clear_messages` (stale compute messages of the plan are deleted
+  before the write) and treats `clear_geompre=True` as a native request:
+  `engine="rust"` raises `ValueError` and `"auto"` preprocesses natively.
 
 ### Plan run on the Rust tables, HEC-RAS 7.0.2 (2026-12-02)
 

@@ -22,6 +22,37 @@ alone does not identify a development checkout.
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
   [crates.io](https://crates.io/crates/ras-commander-fast-mesh). Native HEC-RAS
   (`engine="native"`) remains the default mesh engine.
+- **Experimental Rust geometry preprocessing: shared-geometry lock, resume
+  check and recovery (#932).** Applies only to `preprocess_engine="rust"`/
+  `"auto"` and `run_geometry_preprocessor(engine="rust"|"auto")`; the native
+  default is unchanged.
+    - The Rust route holds an advisory, crash-safe lock on the geometry
+      (`<project>.g##.ras-commander-lock`) from its in-use check through the
+      write-back, and `compute_plan()`, `run_geometry_preprocessor()` and
+      `RasPreprocess.preprocess_plan()` hold it around their launches; remote
+      executors check it before staging. A lock whose owner on this host has
+      exited is taken over.
+    - A run rejected with `rust_preprocess_tables_recomputed` no longer
+      satisfies a later `skip_existing=True` resume with
+      `preprocess_engine="rust"`: the check outcome is bound to the result's
+      SHA-256, mtime and size in `<result>.ras-commander-preprocess.json`.
+      Results without a record stay eligible.
+    - `compute_plan()` keeps the pre-attempt geometry backup until the run
+      proves HEC-RAS used the Rust tables and reports its path otherwise
+      (`execution_details["preprocess_engine"]["geometry_backup"]`).
+    - The Rust write target and the harness's geometry selector come from
+      `geom_df`, reconciled with the plan's `Geom File=`; a mismatch is
+      refused (`geometry-metadata-mismatch`).
+    - With the Rust route, `run_geometry_preprocessor()` honours
+      `clear_messages`; `clear_geompre=True` raises for `"rust"` and runs
+      natively for `"auto"`.
+    - Equivalence harness: an `Info` count change is attributed to defect
+      V-1 only when both sides have the paired `Values` table, a dtype change
+      is never attributed, a product `Values` table missing from both sides is
+      reported (`missing_both`), and HDF5 object and region references are
+      compared by target and region instead of their `repr()`.
+    - The selector's post-baseline budget check treats the exact deadline as
+      expired, as `remaining()` does.
 
 ### 0.125.1 — 2026-12-03
 
