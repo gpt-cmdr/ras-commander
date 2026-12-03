@@ -117,71 +117,130 @@ RUST_COG_PATH = (
 )
 
 
-def _hex_grid_svg() -> str:
-    """Clipped hexagonal mesh motif with a refined diagonal breakline inside the emblem."""
-    r = 10.5
-    dx = r * 1.7320508
-    dy = r * 1.5
-    polys: List[str] = []
-    for row in range(6):
-        y = 123.0 + row * dy
-        x_off = 0.5 * dx if (row % 2 == 1) else 0.0
-        for col in range(-1, 13):
-            cx = 126.0 + col * dx + x_off
-            pts = []
-            for k in range(6):
-                ang = np.deg2rad(60 * k + 30)
-                pts.append(f"{cx + r * np.cos(ang):.1f},{y + r * np.sin(ang):.1f}")
-            polys.append(
-                f'    <polygon points="{" ".join(pts)}" fill="none" stroke="#5CDB95" stroke-width="1.6" />'
-            )
-    # Refined breakline diagonal crossing the lower mesh
-    bl = (
-        '    <polyline points="122,175 162,163 204,154 248,149 292,140 328,130" '
-        'fill="none" stroke="#A7F3D0" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />\n'
-        '    <g fill="#EDF5E1" stroke="#05386B" stroke-width="1.0">\n'
-        '      <circle cx="162" cy="163" r="3.0" /><circle cx="204" cy="154" r="3.0" />\n'
-        '      <circle cx="248" cy="149" r="3.0" /><circle cx="292" cy="140" r="3.0" />\n'
-        "    </g>"
+def extract_real_mesh_svg_paths(
+    fm_hdf: Path,
+    ref_hdf: Path,
+    area_name: str,
+    n_real_cells: int,
+    world_center: Tuple[float, float],
+    world_half_w: float,
+    svg_center: Tuple[float, float],
+    svg_half_w: float,
+    pad_factor: float = 1.25,
+) -> Tuple[str, str, int]:
+    """Export real fast-mesh face polylines and enforced breaklines into SVG path strings.
+
+    Preserves exact 1:1 geometric aspect ratio (y inverted to SVG coordinates) and verifies
+    15/15 byte equality against the native HEC-RAS 7.0.1 reference HDF before exporting.
+    """
+    matched, total, _ = compare_hdf_tables(ref_hdf, fm_hdf, area_name)
+    assert matched == total == 15, f"Expected 15/15 match on {area_name} for logo motif, got {matched}/{total}"
+
+    cx, cy = world_center
+    sx_c, sy_c = svg_center
+    scale = svg_half_w / world_half_w
+    pad_w = world_half_w * pad_factor
+    x0, x1 = cx - pad_w, cx + pad_w
+    y0, y1 = cy - pad_w, cy + pad_w
+
+    with h5py.File(fm_hdf, "r") as f:
+        g = f[f"Geometry/2D Flow Areas/{area_name}"]
+        fp = g["FacePoints Coordinate"][:]
+        f_fp = g["Faces FacePoint Indexes"][:]
+        cc = g["Cells Center Coordinate"][:n_real_cells]
+
+    n_cells_visible = int(np.sum(np.hypot(cc[:, 0] - cx, cc[:, 1] - cy) <= world_half_w))
+
+    p0 = fp[f_fp[:, 0]]
+    p1 = fp[f_fp[:, 1]]
+    mask = (
+        (np.maximum(p0[:, 0], p1[:, 0]) >= x0)
+        & (np.minimum(p0[:, 0], p1[:, 0]) <= x1)
+        & (np.maximum(p0[:, 1], p1[:, 1]) >= y0)
+        & (np.minimum(p0[:, 1], p1[:, 1]) <= y1)
     )
-    return "\n".join(polys) + "\n" + bl
+    seg0 = p0[mask]
+    seg1 = p1[mask]
+
+    def to_svg(pts: np.ndarray) -> np.ndarray:
+        sx = sx_c + (pts[:, 0] - cx) * scale
+        sy = sy_c - (pts[:, 1] - cy) * scale
+        return np.column_stack([sx, sy])
+
+    s0 = to_svg(seg0)
+    s1 = to_svg(seg1)
+    face_cmds = [f"M{a[0]:.1f},{a[1]:.1f}L{b[0]:.1f},{b[1]:.1f}" for a, b in zip(s0, s1)]
+
+    bls = read_breaklines(ref_hdf)
+    bl_cmds: List[str] = []
+    for b in bls:
+        if b[:, 0].max() < x0 or b[:, 0].min() > x1 or b[:, 1].max() < y0 or b[:, 1].min() > y1:
+            continue
+        b0 = b[:-1]
+        b1 = b[1:]
+        seg_in = (
+            (np.maximum(b0[:, 0], b1[:, 0]) >= x0)
+            & (np.minimum(b0[:, 0], b1[:, 0]) <= x1)
+            & (np.maximum(b0[:, 1], b1[:, 1]) >= y0)
+            & (np.minimum(b0[:, 1], b1[:, 1]) <= y1)
+        )
+        idxs = np.where(seg_in)[0]
+        if len(idxs) == 0:
+            continue
+        splits = np.where(np.diff(idxs) > 1)[0] + 1
+        for run in np.split(idxs, splits):
+            sub = b[run[0] : run[-1] + 2]
+            sb = to_svg(sub)
+            parts = [f"M{sb[0, 0]:.1f},{sb[0, 1]:.1f}"] + [f"L{pt[0]:.1f},{pt[1]:.1f}" for pt in sb[1:]]
+            bl_cmds.append("".join(parts))
+
+    return " ".join(face_cmds), " ".join(bl_cmds), n_cells_visible
 
 
-def build_logo_svg(square: bool = False) -> str:
-    """Build the original ras-commander-fast-mesh SVG in the RAS Commander family style."""
-    mesh_motif = _hex_grid_svg()
-    if not square:
-        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 450 300" width="450" height="300">
-  <!-- RAS Commander Native Rust Mesh Engine (fast-mesh): original family mark, no HEC/USACE marks -->
-  <defs>
-    <linearGradient id="bg-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+def build_logo_svg(faces_d: str, breaklines_d: str, square: bool = False) -> str:
+    """Build the ras-commander-fast-mesh SVG using real Muncie T-junction mesh paths."""
+    mesh_layer = (
+        '      <circle cx="225" cy="150" r="98" fill="url(#mesh-loupe-bg)" />\n'
+        f'      <path d="{faces_d}" fill="none" stroke="#05386B" stroke-width="2.00" '
+        'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.88" />\n'
+        f'      <path d="{breaklines_d}" fill="none" stroke="#FFFFFF" stroke-width="7.00" '
+        'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.72" />\n'
+        f'      <path d="{breaklines_d}" fill="none" stroke="#C2410C" stroke-width="4.80" '
+        'stroke-linecap="round" stroke-linejoin="round" />'
+    )
+    emblem_defs = """    <linearGradient id="bg-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#05386B" />
       <stop offset="100%" stop-color="#0B93C7" />
     </linearGradient>
+    <radialGradient id="mesh-loupe-bg" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </radialGradient>
     <pattern id="circuit-pattern" patternUnits="userSpaceOnUse" width="50" height="50" patternTransform="rotate(45)">
       <path d="M10,0 L10,50 M0,10 L50,10 M20,20 L30,20 L30,30 M40,10 L40,40 L30,40" fill="none" stroke="#5CDB95" stroke-width="0.5" stroke-opacity="0.3" />
     </pattern>
     <clipPath id="emblem-clip">
-      <circle cx="225" cy="150" r="97" />
-    </clipPath>
+      <circle cx="225" cy="150" r="97.5" />
+    </clipPath>"""
+    if not square:
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 450 300" width="450" height="300">
+  <!-- RAS Commander Native Rust Mesh Engine (fast-mesh): real Muncie g02 breakline T-junction crop from fast-mesh 0.1.0; no HEC/USACE marks -->
+  <defs>
+{emblem_defs}
   </defs>
   <rect width="450" height="300" fill="url(#bg-gradient)" />
   <rect width="450" height="300" fill="url(#circuit-pattern)" opacity="0.2" />
 
   <path d="{RUST_COG_PATH}" fill="#B7410E" stroke="#E5652E" stroke-width="2" stroke-linejoin="round" />
-  <circle cx="225" cy="150" r="100" fill="#05386B" stroke="#5CDB95" stroke-width="2" />
-
-  <g clip-path="url(#emblem-clip)" opacity="0.78">
-{mesh_motif}
+  <circle cx="225" cy="150" r="100" fill="#05386B" stroke="#5CDB95" stroke-width="2.5" />
+  <g clip-path="url(#emblem-clip)">
+{mesh_layer}
   </g>
+  <circle cx="225" cy="150" r="99" fill="none" stroke="#5CDB95" stroke-width="2.4" />
 
   <rect x="55" y="185" width="340" height="50" fill="#05386B" stroke="#5CDB95" stroke-width="2" rx="2" ry="2" />
-  <rect x="160" y="75" width="130" height="55" rx="5" ry="5" fill="#000" fill-opacity="0.86" />
-  <text x="170" y="95" font-family="Consolas, monospace" font-size="16" fill="#5CDB95">$ pip install</text>
-  <text x="170" y="120" font-family="Consolas, monospace" font-size="16" fill="#5CDB95">ras-commander</text>
-  <rect x="170" y="125" width="8" height="2" fill="#5CDB95" />
-
   <text x="225" y="222" font-family="Arial, sans-serif" font-size="36" font-weight="bold" text-anchor="middle" fill="#EDF5E1">RAS-COMMANDER</text>
+
   <rect x="60" y="262" width="114" height="24" rx="12" ry="12" fill="#7B3FBF" />
   <text x="117" y="279" font-family="Arial, sans-serif" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">FAST-MESH</text>
   <text x="186" y="280" font-family="Arial, sans-serif" font-size="17" font-style="italic" fill="#8EE4AF">Native Rust Mesh Engine</text>
@@ -189,33 +248,21 @@ def build_logo_svg(square: bool = False) -> str:
 """
     # Square 450x450 emblem for 512x512 and 1024x1024 PNG renders
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 450 450" width="450" height="450">
-  <!-- RAS Commander Native Rust Mesh Engine (fast-mesh) square mark: no HEC/USACE marks -->
+  <!-- RAS Commander Native Rust Mesh Engine (fast-mesh) square mark: real Muncie g02 breakline T-junction crop from fast-mesh 0.1.0; no HEC/USACE marks -->
   <defs>
-    <linearGradient id="bg-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#05386B" />
-      <stop offset="100%" stop-color="#0B93C7" />
-    </linearGradient>
-    <pattern id="circuit-pattern" patternUnits="userSpaceOnUse" width="50" height="50" patternTransform="rotate(45)">
-      <path d="M10,0 L10,50 M0,10 L50,10 M20,20 L30,20 L30,30 M40,10 L40,40 L30,40" fill="none" stroke="#5CDB95" stroke-width="0.5" stroke-opacity="0.3" />
-    </pattern>
-    <clipPath id="emblem-clip">
-      <circle cx="225" cy="150" r="97" />
-    </clipPath>
+{emblem_defs}
   </defs>
   <rect width="450" height="450" fill="url(#bg-gradient)" />
   <rect width="450" height="450" fill="url(#circuit-pattern)" opacity="0.2" />
 
   <g transform="translate(0, 52)">
     <path d="{RUST_COG_PATH}" fill="#B7410E" stroke="#E5652E" stroke-width="2" stroke-linejoin="round" />
-    <circle cx="225" cy="150" r="100" fill="#05386B" stroke="#5CDB95" stroke-width="2" />
-    <g clip-path="url(#emblem-clip)" opacity="0.78">
-{mesh_motif}
+    <circle cx="225" cy="150" r="100" fill="#05386B" stroke="#5CDB95" stroke-width="2.5" />
+    <g clip-path="url(#emblem-clip)">
+{mesh_layer}
     </g>
+    <circle cx="225" cy="150" r="99" fill="none" stroke="#5CDB95" stroke-width="2.4" />
     <rect x="45" y="185" width="360" height="52" fill="#05386B" stroke="#5CDB95" stroke-width="2" rx="3" ry="3" />
-    <rect x="160" y="75" width="130" height="55" rx="5" ry="5" fill="#000" fill-opacity="0.86" />
-    <text x="170" y="95" font-family="Consolas, monospace" font-size="16" fill="#5CDB95">$ pip install</text>
-    <text x="170" y="120" font-family="Consolas, monospace" font-size="16" fill="#5CDB95">ras-commander</text>
-    <rect x="170" y="125" width="8" height="2" fill="#5CDB95" />
     <text x="225" y="223" font-family="Arial, sans-serif" font-size="37" font-weight="bold" text-anchor="middle" fill="#EDF5E1">RAS-COMMANDER</text>
   </g>
 
@@ -239,10 +286,18 @@ def find_edge() -> Path:
 
 def render_svg_to_png(svg_text: str, out_png: Path, width: int, height: int) -> None:
     edge = find_edge()
+    render_w = max(width, 256) if width < 256 else width
+    render_h = max(height, 256) if height < 256 else height
     with tempfile.TemporaryDirectory(prefix="fm-logo-") as tmp:
         tmp_dir = Path(tmp)
-        sized = svg_text.replace('width="450" height="300"', f'width="{width}" height="{height}"').replace(
-            'width="450" height="450"', f'width="{width}" height="{height}"'
+        sized = svg_text.replace(
+            'viewBox="0 0 450 300" width="450" height="300"',
+            f'viewBox="0 0 450 300" width="{render_w}" height="{render_h}"',
+            1,
+        ).replace(
+            'viewBox="0 0 450 450" width="450" height="450"',
+            f'viewBox="0 0 450 450" width="{render_w}" height="{render_h}"',
+            1,
         )
         html = (
             "<!doctype html><html><head><style>"
@@ -250,6 +305,7 @@ def render_svg_to_png(svg_text: str, out_png: Path, width: int, height: int) -> 
             f"</style></head><body>{sized}</body></html>"
         )
         page = tmp_dir / "render.html"
+        raw_png = tmp_dir / "raw.png"
         page.write_text(html, encoding="utf-8")
         cmd = [
             str(edge),
@@ -258,13 +314,17 @@ def render_svg_to_png(svg_text: str, out_png: Path, width: int, height: int) -> 
             "--hide-scrollbars",
             "--force-device-scale-factor=1",
             f"--user-data-dir={tmp_dir / 'profile'}",
-            f"--window-size={width},{height}",
-            f"--screenshot={out_png}",
+            f"--window-size={render_w},{render_h}",
+            f"--screenshot={raw_png}",
             page.as_uri(),
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if not out_png.is_file():
-        raise RuntimeError(f"Edge failed to render {out_png}")
+        if not raw_png.is_file():
+            raise RuntimeError(f"Edge failed to render {out_png}")
+        img = Image.open(raw_png).convert("RGBA")
+        if img.size != (width, height):
+            img = img.resize((width, height), Image.Resampling.LANCZOS)
+        img.save(out_png, format="PNG", optimize=True, compress_level=9)
     optimize_png(out_png)
 
 
@@ -1526,10 +1586,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fm_dir = assets / "fast-mesh"
     fm_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Logo family (SVG + 512 and 1024 PNGs)
+    # 1. Logo family (SVG + 512 and 1024 PNGs) using real Muncie g02 breakline T-junction mesh paths
+    logo_faces_d, logo_bl_d, logo_cells = extract_real_mesh_svg_paths(
+        args.muncie_fm_hdf,
+        args.muncie_ref_hdf,
+        area_name="2D Interior Area",
+        n_real_cells=5391,
+        world_center=(409050.0, 1802410.0),
+        world_half_w=220.0,
+        svg_center=(225.0, 124.0),
+        svg_half_w=100.0,
+    )
+    print(f"Logo real-mesh motif (Muncie g02 T-junction): ~{logo_cells} cells in emblem")
     logo_svg_path = assets / "ras-commander-fast-mesh_logo.svg"
-    logo_svg_path.write_text(build_logo_svg(square=False), encoding="utf-8")
-    square_svg = build_logo_svg(square=True)
+    logo_svg_path.write_text(build_logo_svg(logo_faces_d, logo_bl_d, square=False), encoding="utf-8")
+    square_svg = build_logo_svg(logo_faces_d, logo_bl_d, square=True)
     logo_512 = assets / "ras-commander-fast-mesh_logo_512.png"
     logo_1024 = assets / "ras-commander-fast-mesh_logo_1024.png"
     render_svg_to_png(square_svg, logo_512, 512, 512)
