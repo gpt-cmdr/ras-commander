@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+### 0.125.0 — 2026-12-03
+
+One default change: `RasTauDem` runs the TauDEM tools on taudem-fast when it is
+installed, and `engine="taudem"` restores C++ TauDEM. `java` remains the default
+DSS backend. Read the `boundaries_df` column correction before upgrading.
+
 - **`RasTauDem` runs on taudem-fast by default when it is installed.**
   `get_taudem_info()` and `delineate()` take `engine="auto"` (the default, or the
   `TAUDEM_ENGINE` environment variable), `"taudem-fast"` or `"taudem"`, and
