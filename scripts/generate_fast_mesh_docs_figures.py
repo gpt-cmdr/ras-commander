@@ -134,7 +134,8 @@ def extract_real_mesh_svg_paths(
     15/15 byte equality against the native HEC-RAS 7.0.1 reference HDF before exporting.
     """
     matched, total, _ = compare_hdf_tables(ref_hdf, fm_hdf, area_name)
-    assert matched == total == 15, f"Expected 15/15 match on {area_name} for logo motif, got {matched}/{total}"
+    if matched != total or total != 15:
+        raise ValueError(f"Expected 15/15 match on {area_name} for logo motif, got {matched}/{total}")
 
     cx, cy = world_center
     sx_c, sy_c = svg_center
@@ -475,7 +476,8 @@ def make_figure_1_hero(
 ) -> None:
     """Figure 1: BaldEagleCrkMulti2D g01 fast-mesh 0.1.0 over hillshaded DEM + breakline zoom."""
     matched, total, _ = compare_hdf_tables(be_ref_hdf, be_fm_hdf, "BaldEagleCr")
-    assert matched == total == 15, f"Expected 15/15 match on BaldEagle g01, got {matched}/{total}"
+    if matched != total or total != 15:
+        raise ValueError(f"Expected 15/15 match on BaldEagle g01, got {matched}/{total}")
     segs_all, perim, fp = read_mesh_edges(be_fm_hdf, "BaldEagleCr")
     breaklines = read_breaklines(be_ref_hdf)
     bl = breaklines[0]
@@ -609,7 +611,8 @@ def make_figure_2_side_by_side(
     segs_fm, perim_fm, _ = read_mesh_edges(muncie_fm_hdf, area)
     bls = read_breaklines(muncie_ref_hdf)
     matched, total, digests = compare_hdf_tables(muncie_ref_hdf, muncie_fm_hdf, area)
-    assert matched == total == 15, f"Expected 15/15 match on Muncie g02, got {matched}/{total}"
+    if matched != total or total != 15:
+        raise ValueError(f"Expected 15/15 match on Muncie g02, got {matched}/{total}")
 
     with h5py.File(muncie_ref_hdf, "r") as f:
         cc_ref = f[f"Geometry/2D Flow Areas/{area}/Cells Center Coordinate"][:5391]
@@ -1016,7 +1019,8 @@ def make_figure_3_cummins_scale(
     """Figure 3: 1.5M-cell public FEMA eBFE Cummins2D mesh (full extent + objectively scored breakline zoom)."""
     area = "Cummins2D"
     matched, total, _ = compare_hdf_tables(cummins_ref_hdf, cummins_fm_hdf, area)
-    assert matched == total == 15, f"Expected 15/15 match on Cummins2D g01, got {matched}/{total}"
+    if matched != total or total != 15:
+        raise ValueError(f"Expected 15/15 match on Cummins2D g01, got {matched}/{total}")
     with h5py.File(cummins_fm_hdf, "r") as f:
         g = f[f"Geometry/2D Flow Areas/{area}"]
         fp = g["FacePoints Coordinate"][:]
