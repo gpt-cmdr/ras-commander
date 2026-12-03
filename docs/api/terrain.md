@@ -460,6 +460,49 @@ ranks (`tests/test_ras_taudem_parity.py`, opt-in through `TAUDEM_PARITY_DEM`).
 In a direct StreamNet comparison at a 100-cell threshold, 3 of 7,287 DBF
 `Slope` values differed, by at most 1e-12, from rounding in the text format.
 
+### Speed, and how it compares with WhiteboxTools
+
+Fill, flow direction and flow accumulation (PitRemove → D8FlowDir → AreaD8) on
+real LiDAR terrains, outputs written:
+
+| Terrain | Cells | C++ TauDEM | WhiteboxTools 2.4 | taudem-fast | TauDEM stream cells within 3 cells of a WhiteboxTools stream |
+|---|---:|---:|---:|---:|---:|
+| Spring Creek, IL | 56 M | 280 s | 7.5 s | 2.1 s | 90% |
+| HEC-RAS 7.0 template mosaic | 83 M | 1,036 s | 18.3 s | 3.9 s | 87% |
+| Muncie (HEC-RAS example), 73% flat | 36 M | 1,951 s | 17.5 s | 1.8 s | 36% |
+| Lake Maurepas (FEMA eBFE) | 608 M | not finished in 3 h | 370 s | 35 s | 58% |
+
+C++ TauDEM ran on a 6-core Linux server at its fastest MPI rank count. There
+taudem-fast took 2.5, 4.6, 1.9 and 31 s. WhiteboxTools and the taudem-fast
+column ran on an 8-core Windows workstation.
+
+**The output does not change.** taudem-fast's rasters match C++ TauDEM's on
+every cell of these terrains. The speed comes from doing TauDEM's own steps in a
+cheaper order, not from approximating them. Almost all of the C++ time is flat
+routing (Garbrecht and Martz): the C++ code rescans every flat cell once per
+step of the longest drainage path across a flat, about 68 billion cell visits on
+Muncie. The values it builds are distances from where each flat drains, so
+taudem-fast computes the same values in one breadth-first pass that visits each
+cell once. On Muncie that step takes 0.7 s instead of 32 minutes. Filling has a
+single correct answer, so taudem-fast's parallel Priority-Flood gives the same
+elevations, and accumulation adds each cell's upstream areas in TauDEM's order,
+so the float32 values match. See
+[Where the speed comes from](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/docs/why-its-fast.md).
+
+**WhiteboxTools is fast but gives different answers.** WhiteboxTools, also written
+in Rust, was 3.6 to 10.5 times slower than taudem-fast and differs from TauDEM:
+
+- **Edges:** its `FillDepressions` raises flats and depressions that touch the
+  raster edge or nodata, which TauDEM drains. On Muncie it raised 13% of cells,
+  by up to 35 ft.
+- **Flats:** its `--fix_flats` slope builds up across wide flats. It raised
+  parts of Lake Maurepas by up to 9.6 ft.
+- **Ties:** it breaks ties between equally steep neighbours differently.
+
+On steep terrain the stream networks are close. On flat floodplain and coastal
+terrain, where most HEC-RAS and HEC-HMS models are built, they are not. See the
+[WhiteboxTools comparison](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/whitebox-2026-12.md).
+
 **taudem-fast installs with ras-commander.** On Windows x64 and Linux x86_64,
 `pip install ras-commander` also installs the
 [`taudem-fast`](https://pypi.org/project/taudem-fast/) package, which carries the
