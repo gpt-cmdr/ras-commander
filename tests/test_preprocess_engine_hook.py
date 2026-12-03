@@ -699,7 +699,10 @@ def test_compute_plan_fails_when_messages_cannot_confirm_rust_tables(monkeypatch
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
     sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
     monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
-    monkeypatch.setattr(HdfResultsPlan, "get_compute_messages", staticmethod(lambda *a, **k: ""))
+    monkeypatch.setattr(RasCmdr, "_fresh_compute_messages", staticmethod(lambda *a, **k: ""))
+    # Messages from an earlier run in the plan HDF are not evidence for this run.
+    monkeypatch.setattr(HdfResultsPlan, "get_compute_messages",
+                        staticmethod(lambda *a, **k: "Finished Unsteady Flow Simulation"))
     result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
                                   preprocess_engine="rust")
     details = result.execution_details
@@ -853,3 +856,77 @@ def test_failed_restore_keeps_the_backup_and_names_it(geom, ras_702, fake_engine
     assert "the backup is kept" in str(info.value)
     expected = "does not match the original" if failure == "mismatch" else "No space left on device"
     assert expected in str(info.value)
+
+
+
+# --- Round 5 (CodeRabbit) -----------------------------------------------------------
+
+
+def test_budget_is_checked_before_the_backup_is_discarded(geom, ras_702, fake_engine, monkeypatch):
+    """Review (CodeRabbit): a baseline read that overruns the budget restores the geometry."""
+    import time as _time
+
+    class Clock:
+        now = 0.0
+
+        def perf_counter(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(_time, name)
+
+    clock = Clock()
+    monkeypatch.setattr(pe, "time", clock)
+    real = pe._hash_group_attributes
+
+    def slow(path, names):
+        clock.now = 1000.0  # the baseline reads ran past the budget
+        return real(path, names)
+
+    monkeypatch.setattr(pe, "_hash_group_attributes", slow)
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="ran out while verifying"):
+        pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine,
+                               timeout=60.0)
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+    clock.now = 0.0
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="auto", rust_engine_path=fake_engine,
+                                 timeout=60.0)
+    assert sel.engine_used == "native" and "ran out while verifying" in sel.fallback_reason
+    assert _sha(geom) == before
+
+
+def test_blank_compute_messages_are_not_evidence(geom, ras_702, fake_engine):
+    """Review (CodeRabbit): whitespace-only messages count as unavailable."""
+    sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine)
+    assert pe.geometric_preprocessor_ran(" \r\n") is None
+    assert pe.verify_rust_tables_unchanged(sel, " \r\n") is False
+    assert sel.hecras_geometry_preprocessor_ran is None
+
+
+def test_rust_route_gets_no_time_after_max_wait(stub_project, fake_engine, monkeypatch):
+    """Review (CodeRabbit): no minimum timeout is granted once max_wait is used up."""
+    import time as _time
+
+    ras_obj, native_calls = stub_project
+    monkeypatch.setattr(GeomPreprocessor, "_wait_for_previous_native_exit", staticmethod(
+        lambda *a, **k: _time.sleep(0.3)))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("ran after max_wait"))
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                        rust_engine_path=fake_engine, max_wait=0.2)
+    assert not result.success and result.timed_out and "max_wait was used up" in result.error
+    assert not native_calls
+
+
+def test_deferred_plan_recovery_filesystem_error_is_a_failed_result(stub_project, fake_engine, monkeypatch):
+    """Review (CodeRabbit): an unreadable plan during recovery fails the call, it does not raise."""
+    ras_obj, _ = stub_project
+
+    def unreadable(plan_path):
+        raise PermissionError("plan file is locked")
+
+    monkeypatch.setattr(GeomPreprocessor, "_adopt_deferred_plan_backup", staticmethod(unreadable))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust ran"))
+    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                        rust_engine_path=fake_engine)
+    assert not result.success and "plan file is locked" in result.error

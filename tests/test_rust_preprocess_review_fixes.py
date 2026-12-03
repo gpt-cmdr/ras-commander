@@ -420,6 +420,8 @@ def test_component_write_back_overrun_restores_the_target(geom, tmp_path, monkey
         "import json, shutil, sys\n"
         "staged, bundle, written = sys.argv[1:4]\n"
         "shutil.copy2(staged, written)\n"
+        "import h5py\n"
+        "h5py.File(written, 'r+').attrs['ras-commander test sentinel'] = 1\n"
         "json.dump({'datasets_written': [], 'connectivity_groups_replaced': []},"
         " open(sys.argv[sys.argv.index('--receipt') + 1], 'w'))\n", encoding="utf-8")
     monkeypatch.setenv(rp.ENGINE_SCRIPTS_ENV_VAR, str(tmp_path / "scripts"))
@@ -473,3 +475,121 @@ def test_write_bundle_overrun_during_the_backup_copy_changes_nothing(geom, tmp_p
         rp.write_bundle(geom, _bundle_from(geom, tmp_path / "b"), deadline=5.0)
     monkeypatch.undo()
     assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+
+# --- Round 5 (CodeRabbit) -----------------------------------------------------------
+
+
+def _component_bundle(tmp_path, monkeypatch):
+    """A staged 1D write-back whose fake writer changes the file's bytes."""
+    scripts = tmp_path / "scripts" / "xs_tables"
+    scripts.mkdir(parents=True)
+    (scripts / "write_back.py").write_text(
+        "import json, shutil, sys\n"
+        "import h5py\n"
+        "staged, bundle, written = sys.argv[1:4]\n"
+        "shutil.copy2(staged, written)\n"
+        "h5py.File(written, 'r+').attrs['ras-commander test sentinel'] = 1\n"
+        "json.dump({'datasets_written': [], 'connectivity_groups_replaced': []},"
+        " open(sys.argv[sys.argv.index('--receipt') + 1], 'w'))\n", encoding="utf-8")
+    monkeypatch.setenv(rp.ENGINE_SCRIPTS_ENV_VAR, str(tmp_path / "scripts"))
+    bundle = tmp_path / "bundle"
+    (bundle / "1d").mkdir(parents=True)
+    (bundle / "manifest.json").write_text(json.dumps({"areas": [], "datasets": [],
+                                                      "one_d": {"bundle": "1d"}}), encoding="utf-8")
+    return bundle, rp.RustEngineInfo(path=tmp_path / "e.exe", version="ras-preprocess 0", sha256="0", source="t")
+
+
+def test_scratch_cleanup_failure_after_replacement_restores_the_target(geom, tmp_path, monkeypatch):
+    """Review (CodeRabbit): cleanup of the scratch folder is inside the transaction."""
+    bundle, info = _component_bundle(tmp_path, monkeypatch)
+    real = rp.tempfile.TemporaryDirectory
+
+    class FailingCleanup(real):
+        def __exit__(self, *exc):
+            super().__exit__(*exc)
+            raise PermissionError("scratch file still open")
+
+    monkeypatch.setattr(rp.tempfile, "TemporaryDirectory", FailingCleanup)
+    before = _sha(geom)
+    with pytest.raises(PermissionError, match="scratch file still open"):
+        rp._write_component_bundle(geom, bundle, info, timeout=60.0)
+    monkeypatch.undo()
+    assert _sha(geom) == before and not list(geom.parent.glob("*.pre-rust.bak"))
+
+
+def test_write_bundle_rejects_a_packed_layout_that_does_not_cover_its_values(geom, tmp_path):
+    """Review (CodeRabbit): a replaced Info table must still cover the stored Values rows."""
+    with h5py.File(geom, "r") as f:
+        g = f[f"{rp.AREAS}/{AREA}"]
+        info = g["Faces Perimeter Info"][()].copy()
+        attrs = {k: (int(np.asarray(g.attrs[k]).ravel()[0]) if np.asarray(g.attrs[k]).dtype.kind in "iu"
+                     else float(np.asarray(g.attrs[k]).ravel()[0]))
+                 for k in ("Manning's n", "Cell Volume Tolerance", "Face Area Elevation Tolerance") if k in g.attrs}
+    info[0, 0] = 1  # offset 1: the first Values row is no longer owned
+    bundle = tmp_path / "b"
+    bundle.mkdir()
+    info.astype(info.dtype.newbyteorder("<")).tofile(bundle / "info.bin")
+    (bundle / "manifest.json").write_text(json.dumps({"mode": "native", "areas": [{"area": AREA, "attributes": attrs}],
+        "datasets": [{"area": AREA, "dataset": "Faces Perimeter Info", "stage": 0,
+                      "dtype": info.dtype.newbyteorder("<").str, "shape": list(info.shape), "file": "info.bin"}]}))
+    before = _sha(geom)
+    with pytest.raises(RustPreprocessError, match="does not cover"):
+        rp.write_bundle(geom, bundle)
+    assert _sha(geom) == before
+
+
+def test_object_backed_attributes_compare_by_value(tmp_path):
+    """Review (CodeRabbit): variable-length string attributes are not compared by pointer."""
+    def make(path):
+        with h5py.File(path, "w") as f:
+            f.attrs.create("names", ["alpha", "beta"], dtype=h5py.string_dtype())
+            f.create_dataset("labels", data=np.array(["x", "y"], dtype=object), dtype=h5py.string_dtype())
+    make(tmp_path / "a.hdf")
+    make(tmp_path / "b.hdf")
+    assert rp._attribute_snapshot(tmp_path / "a.hdf") == rp._attribute_snapshot(tmp_path / "b.hdf")
+    assert rp._dataset_hashes(tmp_path / "a.hdf") == rp._dataset_hashes(tmp_path / "b.hdf")
+
+
+def test_dtype_changes_are_differences_on_both_paths():
+    a64 = np.array([[1.0, 2.0]], np.float64)
+    a32 = a64.astype(np.float32)
+    plain = rp._compare_plain("A", "FacePoints Coordinate", "input", a64, a32, None, {}, 20)
+    assert plain.passed is False and plain.status == "different"
+    info = np.array([[0, 1]])
+    packed = rp._compare_packed("A", "Faces Perimeter Values", "input", info, a64, info, a32, None, {}, 20)
+    assert packed.passed is False
+
+
+def test_v1_info_exemption_requires_values_coverage():
+    """Review (CodeRabbit): a count change on Info is only attributable when Values are covered."""
+    values = np.array([[1.0], [2.0]], np.float32)
+    native = {"Faces Profile Info": np.array([[0, 2]]), "Faces Profile Values": values}
+    rust = {"Faces Profile Info": np.array([[0, 1]]), "Faces Profile Values": values.copy()}
+    assert rp._differing_owners("Faces Profile Info", native, rust) is None
+    covered = {"Faces Profile Info": np.array([[0, 1]]), "Faces Profile Values": values[:1]}
+    assert rp._differing_owners("Faces Profile Info", native, covered).tolist() == [True]
+
+
+def test_explicit_native_plan_must_use_the_requested_geometry(tmp_path):
+    (tmp_path / "P.p02").write_text("Plan Title=Two\nGeom File=g02\n", encoding="utf-8")
+    ras_obj = SimpleNamespace(project_folder=tmp_path, project_name="P")
+    with pytest.raises(RustPreprocessError, match="uses g02, not g01"):
+        rp._plan_for_geom(ras_obj, "01", "02")
+    assert rp._plan_for_geom(ras_obj, "02", "2") == "02"
+
+
+def test_carried_stage2_values_are_restored_in_the_kept_rust_hdf(tmp_path):
+    path = f"{rp.AREAS}/A/Infiltration/Properties"
+    with h5py.File(tmp_path / "staged.hdf", "w") as f:
+        f[path] = np.arange(4, dtype=np.float32)
+        f[f"{rp.AREAS}/A/Infiltration/Curve Number"] = np.ones(4, np.float32)
+    with h5py.File(tmp_path / "rust.hdf", "w") as f:
+        f[path] = np.full(4, np.nan, np.float32)  # isolated, not written by the engine
+        f[f"{rp.AREAS}/A/Infiltration/Curve Number"] = np.full(4, np.nan, np.float32)  # compared, failed
+    coverage = {"A": {"not_compared": ["Infiltration/Properties"], "compared": ["Infiltration/Curve Number"]}}
+    assert rp._restore_carried(tmp_path / "rust.hdf", tmp_path / "staged.hdf", coverage) == ["A/Infiltration/Properties"]
+    with h5py.File(tmp_path / "rust.hdf", "r") as f:
+        assert f[path][()].tolist() == [0.0, 1.0, 2.0, 3.0]
+        assert np.isnan(f[f"{rp.AREAS}/A/Infiltration/Curve Number"][()]).all()

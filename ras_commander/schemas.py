@@ -147,8 +147,8 @@ DATAFRAME_SCHEMAS = {
         "extra_columns": False,
         "dynamic": False,
         "columns": [
-            {"name": "area", "dtype": "str", "description": "2D flow area name."},
-            {"name": "dataset", "dtype": "str", "description": "Dataset path below the area group, e.g. 'Faces Area Elevation Values' or 'Infiltration/Curve Number'."},
+            {"name": "area", "dtype": "str", "description": "2D flow area name, or the component group of a non-2D row: '1d', 'connectivity', 'pipes' or 'pumps'."},
+            {"name": "dataset", "dtype": "str", "description": "Dataset path below the area group for 2D rows (e.g. 'Faces Area Elevation Values' or 'Infiltration/Curve Number'); for component rows the full HDF path, or a group path ending in ' (attributes)' for a group-attribute comparison."},
             {"name": "category", "dtype": "str", "description": "'product' (a preprocessing output), 'input' (topology and other datasets neither side should change) or 'carried' (a Stage 2 family dataset the engine does not compute; listed as not compared and outside the verdict)."},
             {"name": "status", "dtype": "str", "description": "'bitwise', 'within_tolerance', 'matches_other_native_run', 'expected_difference' (explained by a known HEC-RAS defect the engine follows the fix of, such as V-1 against native 7.0.1), 'not_compared' (a carried dataset the engine does not write; coverage evidence outside the verdict), 'different', 'missing_native' or 'missing_rust'."},
             {"name": "passed", "dtype": "bool", "description": "Whether the dataset counts as equivalent."},

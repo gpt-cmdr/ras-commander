@@ -166,9 +166,8 @@ def _hash_datasets(path: Path, names: Sequence[str]) -> Dict[str, Optional[str]]
             if not isinstance(obj, h5py.Dataset):
                 out[name] = None
                 continue
-            a = obj[()]
-            b = a.tobytes() if isinstance(a, np.ndarray) else repr(a).encode()
-            out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode() + b).hexdigest()
+            out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode()
+                                       + rp._value_bytes(obj[()])).hexdigest()
     return out
 
 
@@ -442,6 +441,17 @@ def select_and_run_rust(
         if engine == "auto" and restored:
             return fall_back(f"engine failed: {failure}", failure)
         raise failure from exc
+    if timeout is not None and time.perf_counter() - t0 > float(timeout):
+        # The baseline reads ran past the budget: undo the write instead of
+        # reporting a late success.
+        if backup is not None and backup.is_file():
+            rp._restore(backup, geom_hdf, before_sha)
+        failure = rp.RustPreprocessError(
+            f"the {timeout:g} s time budget ran out while verifying the Rust tables; "
+            f"{geom_hdf.name} was restored from its backup")
+        if engine == "auto" and backup is not None:
+            return fall_back(f"engine failed: {failure}", failure)
+        raise failure
     if backup is not None:
         backup.unlink(missing_ok=True)
         result.writeback["backup"] = None
@@ -471,7 +481,7 @@ def _hash_group_attributes(path: Path, dataset_names: Sequence[str]) -> Dict[str
             obj = f.get(g)
             if obj is None:
                 continue
-            items = sorted((k, repr(np.asarray(obj.attrs[k]).tolist())) for k in obj.attrs)
+            items = sorted((k, str(obj.attrs.get_id(k).dtype), rp._value_bytes(obj.attrs[k])) for k in obj.attrs)
             out[f"{g} (attributes)"] = hashlib.sha256(repr(items).encode()).hexdigest()
     return out
 
@@ -481,8 +491,8 @@ GEOMETRIC_PREPROCESSOR_MARKERS = ("geometric preprocessor", "finished processing
 
 def geometric_preprocessor_ran(compute_messages: Optional[str]) -> Optional[bool]:
     """Whether HEC-RAS compute messages show its geometric preprocessor running."""
-    if compute_messages is None:
-        return None
+    if compute_messages is None or not compute_messages.strip():
+        return None  # no compute evidence at all
     low = compute_messages.lower()
     return any(m in low for m in GEOMETRIC_PREPROCESSOR_MARKERS)
 

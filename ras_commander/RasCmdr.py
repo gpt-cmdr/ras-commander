@@ -5405,9 +5405,9 @@ class RasCmdr:
                 from .geom._preprocess_engine import verify_rust_tables_unchanged
                 _rust_messages = None
                 try:
-                    from .hdf import HdfResultsPlan
-                    _rust_messages = HdfResultsPlan.get_compute_messages(
-                        Path(RasCmdr._get_hdf_path(plan_number, compute_ras))
+                    # Only messages this run wrote count as evidence.
+                    _rust_messages = RasCmdr._fresh_compute_messages(
+                        compute_ras, plan_number, start_time, _prior_result_artifact_snapshot,
                     ) or None
                 except Exception as messages_error:
                     logger.warning(

@@ -942,73 +942,85 @@ def _write_component_bundle(
 
     original = target.stat()
     source_sha = _sha256(target)
-    with tempfile.TemporaryDirectory(prefix=".ras-preprocess-write-", dir=target.parent) as folder:
-        work = Path(folder)
-        staged = work / target.name
-        products: Dict[str, List[str]] = {}
-        if pipes:
-            pipe_dir = bundle / pipes
-            sub = json.loads((pipe_dir / "manifest.json").read_text(encoding="utf-8"))
-            pipe_source = Path(sub["geometry"])
-            if _sha256(pipe_source) != source_sha:
-                raise RustPreprocessError("The pipe bundle source differs from the write-back target")
-            writer("pipe_networks/write_back.py", pipe_dir, staged)
-            if _sha256(pipe_source) != source_sha:
-                raise RustPreprocessError("The pipe bundle source changed during write-back")
-            products["pipes"] = [
-                f"Geometry/Pipe Networks/{network['name']}/{row['name']}"
-                for network in sub["networks"] for row in network["datasets"]
-            ] + [f"Geometry/Pipe Conduits/{row['name']}" for row in sub["conduit_terrain_profiles"]]
-            # Pump stations in a 7.0.2 pipe geometry (P1): rebuilt Inlet/Outlet Cells.
-            pump_rows = sub.get("pump_cells") or []
-            if pump_rows:
-                products["pumps"] = [f"{PUMP_CELLS}/{row['name']}" for row in pump_rows]
-        else:
-            shutil.copy2(target, staged)
-        connectivity_groups: List[str] = []
-        if one_d:
-            written, xs_receipt = work / "1d.hdf", work / "1d-receipt.json"
-            writer("xs_tables/write_back.py", staged, bundle / one_d, written, "--receipt", xs_receipt)
-            xs = json.loads(xs_receipt.read_text(encoding="utf-8"))
-            # Storage areas, laterals and SA/SA connections (S2): the compiled solver
-            # connectivity and Polygon Area, written with the 1D tables.
-            # Group names relative to Geometry/GeomPreprocess (the writer gives full paths).
-            connectivity_groups = [str(g).removeprefix(GEOM_PREPROCESS + "/")
-                                   for g in xs.get("connectivity_groups_replaced") or []]
-            connectivity = [p for p in xs["datasets_written"]
-                            if (p.startswith(GEOM_PREPROCESS + "/")
-                                and not p.startswith(GEOM_PREPROCESS + "/XSEC Properties"))
-                            or p == POLYGON_AREA]
-            products["1d"] = [p for p in xs["datasets_written"] if p not in set(connectivity)]
-            if connectivity:
-                products["connectivity"] = connectivity
-            os.replace(written, staged)
-        if manifest.get("areas"):
-            receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
-                                   require_supported_version=require_supported_version, warn_on_mismatch=False,
-                                   deadline=deadline)
-        else:
-            receipt = {"areas": {}, "currency": {}}
-        shutil.copymode(target, staged)
-        if restore_mtime:
-            os.utime(staged, ns=(original.st_atime_ns, original.st_mtime_ns))
-        if _sha256(target) != source_sha:
-            raise RustPreprocessError(f"{target} changed during component write-back")
-        if deadline is not None and time.perf_counter() > deadline:
-            raise RustPreprocessError("the time budget ran out before the component write-back replaced "
-                                      f"{target.name}; it was not changed")
-        with tempfile.NamedTemporaryFile(prefix=target.name + ".", suffix=".pre-rust.bak",
-                                         dir=target.parent, delete=False) as stream:
-            backup = Path(stream.name)
-        try:
-            shutil.copy2(target, backup)
+    backup: Optional[Path] = None
+    replaced = False
+    try:
+        with tempfile.TemporaryDirectory(prefix=".ras-preprocess-write-", dir=target.parent) as folder:
+            work = Path(folder)
+            staged = work / target.name
+            products: Dict[str, List[str]] = {}
+            if pipes:
+                pipe_dir = bundle / pipes
+                sub = json.loads((pipe_dir / "manifest.json").read_text(encoding="utf-8"))
+                pipe_source = Path(sub["geometry"])
+                if _sha256(pipe_source) != source_sha:
+                    raise RustPreprocessError("The pipe bundle source differs from the write-back target")
+                writer("pipe_networks/write_back.py", pipe_dir, staged)
+                if _sha256(pipe_source) != source_sha:
+                    raise RustPreprocessError("The pipe bundle source changed during write-back")
+                products["pipes"] = [
+                    f"Geometry/Pipe Networks/{network['name']}/{row['name']}"
+                    for network in sub["networks"] for row in network["datasets"]
+                ] + [f"Geometry/Pipe Conduits/{row['name']}" for row in sub["conduit_terrain_profiles"]]
+                # Pump stations in a 7.0.2 pipe geometry (P1): rebuilt Inlet/Outlet Cells.
+                pump_rows = sub.get("pump_cells") or []
+                if pump_rows:
+                    products["pumps"] = [f"{PUMP_CELLS}/{row['name']}" for row in pump_rows]
+            else:
+                shutil.copy2(target, staged)
+            connectivity_groups: List[str] = []
+            if one_d:
+                written, xs_receipt = work / "1d.hdf", work / "1d-receipt.json"
+                writer("xs_tables/write_back.py", staged, bundle / one_d, written, "--receipt", xs_receipt)
+                xs = json.loads(xs_receipt.read_text(encoding="utf-8"))
+                # Storage areas, laterals and SA/SA connections (S2): the compiled solver
+                # connectivity and Polygon Area, written with the 1D tables.
+                # Group names relative to Geometry/GeomPreprocess (the writer gives full paths).
+                connectivity_groups = [str(g).removeprefix(GEOM_PREPROCESS + "/")
+                                       for g in xs.get("connectivity_groups_replaced") or []]
+                connectivity = [p for p in xs["datasets_written"]
+                                if (p.startswith(GEOM_PREPROCESS + "/")
+                                    and not p.startswith(GEOM_PREPROCESS + "/XSEC Properties"))
+                                or p == POLYGON_AREA]
+                products["1d"] = [p for p in xs["datasets_written"] if p not in set(connectivity)]
+                if connectivity:
+                    products["connectivity"] = connectivity
+                os.replace(written, staged)
+            if manifest.get("areas"):
+                receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
+                                       require_supported_version=require_supported_version, warn_on_mismatch=False,
+                                       deadline=deadline)
+            else:
+                receipt = {"areas": {}, "currency": {}}
+            shutil.copymode(target, staged)
+            if restore_mtime:
+                os.utime(staged, ns=(original.st_atime_ns, original.st_mtime_ns))
+            if _sha256(target) != source_sha:
+                raise RustPreprocessError(f"{target} changed during component write-back")
             if deadline is not None and time.perf_counter() > deadline:
-                raise RustPreprocessError(f"the time budget ran out while backing up {target.name}; "
-                                          "it was not changed")
-            os.replace(staged, target)
-        except BaseException:
-            backup.unlink(missing_ok=True)
-            raise
+                raise RustPreprocessError("the time budget ran out before the component write-back replaced "
+                                          f"{target.name}; it was not changed")
+            with tempfile.NamedTemporaryFile(prefix=target.name + ".", suffix=".pre-rust.bak",
+                                             dir=target.parent, delete=False) as stream:
+                backup = Path(stream.name)
+            try:
+                shutil.copy2(target, backup)
+                if deadline is not None and time.perf_counter() > deadline:
+                    raise RustPreprocessError(f"the time budget ran out while backing up {target.name}; "
+                                              "it was not changed")
+                os.replace(staged, target)
+                replaced = True
+            except BaseException:
+                if not replaced:
+                    backup.unlink(missing_ok=True)
+                    backup = None
+                raise
+    except BaseException:
+        # Anything that fails after the replacement, including the scratch
+        # folder's cleanup, restores the target from this call's backup.
+        if replaced and backup is not None:
+            _restore(backup, target, source_sha)
+        raise
     # Last step before success: an overrun during the replacement restores the target.
     if deadline is not None and time.perf_counter() > deadline:
         _restore(backup, target, source_sha)
@@ -1028,6 +1040,23 @@ def _decode(value: Any) -> str:
     return str(value)
 
 
+def _value_bytes(value: Any) -> bytes:
+    """Stable bytes of an HDF value: raw bytes for fixed-width data, the
+    decoded values (with dtype and shape) for object-backed data."""
+    a = np.asarray(value)
+    if a.dtype.hasobject:
+        def plain(v):
+            if isinstance(v, (bytes, np.bytes_)):
+                return bytes(v)
+            if isinstance(v, np.ndarray):
+                return [plain(x) for x in v.tolist()]
+            if isinstance(v, (list, tuple)):
+                return [plain(x) for x in v]
+            return v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
+        return repr((str(a.dtype), a.shape, plain(a.tolist()))).encode()
+    return str(a.dtype).encode() + b"|" + str(a.shape).encode() + b"|" + a.tobytes()
+
+
 def _dataset_hashes(path: Path) -> Dict[str, str]:
     import h5py
 
@@ -1035,9 +1064,8 @@ def _dataset_hashes(path: Path) -> Dict[str, str]:
     with h5py.File(path, "r") as f:
         def visit(name, obj):
             if isinstance(obj, h5py.Dataset):
-                a = obj[()]
-                b = a.tobytes() if isinstance(a, np.ndarray) else repr(a).encode()
-                out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode() + b).hexdigest()
+                out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode()
+                                           + _value_bytes(obj[()])).hexdigest()
         f.visititems(visit)
     return out
 
@@ -1408,9 +1436,7 @@ def _attribute_snapshot(path: Path) -> Dict[str, bytes]:
         def rec(name, obj):
             for k in obj.attrs:
                 aid = obj.attrs.get_id(k)
-                a = np.asarray(obj.attrs[k])
-                out[f"{name or '/'}@{k}"] = (str(aid.dtype).encode() + b"|" + str(a.shape).encode()
-                                            + b"|" + a.tobytes())
+                out[f"{name or '/'}@{k}"] = str(aid.dtype).encode() + b"|" + _value_bytes(obj.attrs[k])
         rec("", f)
         f.visititems(rec)
     return out
@@ -1529,6 +1555,17 @@ def write_bundle(
                         raise RustPreprocessError(f"{area}/{ds}: shape {a.shape} incompatible with {d.shape}")
                     if d.maxshape[0] is not None and d.maxshape[0] < a.shape[0]:
                         raise RustPreprocessError(f"{area}/{ds}: {a.shape[0]} rows exceed maxshape {d.maxshape}")
+            for ds in sorted(t):
+                if not (ds.endswith(" Info") or ds.endswith(" Values")):
+                    continue
+                stem = ds[: -len(" Info")] if ds.endswith(" Info") else ds[: -len(" Values")]
+                info_name, values_name = f"{stem} Info", f"{stem} Values"
+                info = t[info_name] if info_name in t else (g[info_name][()] if info_name in g else None)
+                values = t[values_name] if values_name in t else (g[values_name][()] if values_name in g else None)
+                if info is not None and values is not None and not _covers(info, values):
+                    raise RustPreprocessError(
+                        f"{area}/{info_name}: the packed layout written with {values_name} does not cover its "
+                        "rows exactly once")
             rec["areas"][area] = {
                 "validation": _validate_area(t, g),
                 "attributes_verified": sorted(am["attributes"]),
@@ -1790,7 +1827,8 @@ def _compare_plain(area: str, name: str, category: str, a: np.ndarray, b: np.nda
     )
     rows = a.shape[0] if a.ndim else 1
     cmp.id_kind = _id_kind(name, rows, counts)
-    if a.shape != b.shape or a.dtype.kind != b.dtype.kind:
+    if a.shape != b.shape or a.dtype.newbyteorder("=") != b.dtype.newbyteorder("="):
+        # A changed storage type is a difference even when the values agree.
         cmp.status, cmp.passed = "different", False
         cmp.n_different = max(a.size, b.size)
         cmp.max_abs_diff = math.inf
@@ -1821,7 +1859,8 @@ def _compare_packed(area: str, name: str, category: str, info_a: np.ndarray, val
         values=int(vals_b.size), tolerance=tol,
     )
     cmp.id_kind = _id_kind(name, info_a.shape[0], counts)
-    if info_a.shape != info_b.shape or vals_a.shape[1:] != vals_b.shape[1:]:
+    if (info_a.shape != info_b.shape or vals_a.shape[1:] != vals_b.shape[1:]
+            or vals_a.dtype.newbyteorder("=") != vals_b.dtype.newbyteorder("=")):
         return _compare_plain(area, name, category, vals_a, vals_b, tol, counts, max_ids)
     if not (_covers(info_a, vals_a) and _covers(info_b, vals_b)):
         # A layout that leaves Values rows unaccounted for cannot be compared
@@ -2043,6 +2082,14 @@ def _differing_owners(name: str, native: Mapping[str, np.ndarray], rust: Mapping
     if name.endswith(" Info"):
         if a.shape != b.shape or a.ndim != 2 or a.shape[1] < 2 or not (_contiguous(a) and _contiguous(b)):
             return None
+        values = name[: -len("Info")] + "Values"
+        if values in native or values in rust:
+            # A count change can only be attributed to its owner when each
+            # Info table accounts for every row of its Values table.
+            if values not in native or values not in rust:
+                return None
+            if not (_covers(a, np.asarray(native[values])) and _covers(b, np.asarray(rust[values]))):
+                return None
         return a[:, 1] != b[:, 1]
     info = name[: -len("Values")] + "Info" if name.endswith(" Values") else None
     if info and info in native and info in rust:
@@ -3035,7 +3082,23 @@ def _resolve_geom(ras_obj, geom: Union[str, int, Path]) -> Tuple[str, Path]:
 
 def _plan_for_geom(ras_obj, geom_num: str, plan_number: Optional[str]) -> Optional[str]:
     if plan_number is not None:
-        return str(plan_number).zfill(2)
+        plan = str(plan_number).zfill(2)
+        # The native reference is only valid if that plan preprocesses this
+        # geometry: read its Geom File= from the staged plan file.
+        import re
+
+        plan_file = Path(ras_obj.project_folder) / f"{ras_obj.project_name}.p{plan}"
+        try:
+            text = plan_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise RustPreprocessError(f"cannot read {plan_file.name} to check its geometry: {exc}") from exc
+        match = re.search(r"^\s*Geom File\s*=\s*g?(\w+)\s*$", text, re.M | re.I)
+        if match is None or match.group(1).zfill(2) != str(geom_num).zfill(2):
+            found = f"g{match.group(1)}" if match else "no geometry"
+            raise RustPreprocessError(
+                f"plan_number={plan} uses {found}, not g{str(geom_num).zfill(2)}; its native run cannot "
+                "serve as the reference for this geometry")
+        return plan
     df = ras_obj.plan_df
     for col in ("geometry_number", "Geom File"):
         if col in df.columns:
@@ -3364,7 +3427,10 @@ def validate_rust_equivalence(
 
     # 1. Stage: one copy of the project; the original is never written.
     staged = work / "staged"
-    shutil.copytree(src_folder, staged, ignore=_COPY_IGNORE)
+    shutil.copytree(
+        src_folder, staged,
+        ignore=lambda d, names: set(_COPY_IGNORE(d, names)) | set(RasUtils.ignore_windows_reserved(d, names)),
+    )
     sras = init_ras_project(_matching_copied_prj_file(staged, src_prj) or staged, hecras_version, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     geom_num, geom_text = _resolve_geom(sras, geom)
     if not geom_text.is_file():
@@ -3373,6 +3439,8 @@ def validate_rust_equivalence(
     fv = complete = None
     if g_hdf.is_file():
         fv, complete, _ = geometry_preconditions(g_hdf)
+    if plan_number is not None:
+        _plan_for_geom(sras, geom_num, plan_number)  # an explicit plan must use this geometry
     if _needs_native_conversion(fv, complete, hecras_version, strict):
         plan = _plan_for_geom(sras, geom_num, plan_number)
         if plan is None:
@@ -3635,6 +3703,10 @@ def validate_rust_equivalence(
             notes.append(f"{a}: {len(meta['long_faces'])} faces have more than {LONG_FACE_POINTS} profile "
                          f"points (L-1); native output on them is not reproducible.")
     report.stage2_coverage = _stage2_coverage(comparisons, written_sets)
+    restored_carried = _restore_carried(rust_hdf, staged_hdf, report.stage2_coverage)
+    if restored_carried:
+        notes.append("Carried Stage 2 datasets restored to their staged values in the kept Rust HDF "
+                     f"(isolation had set them to NaN; not compared): {restored_carried}")
     for k, native in enumerate(native_hdfs, start=1):
         reference = rust_hdf if k == 1 else native_hdfs[0]
         with h5py.File(native, "r") as fn, h5py.File(reference, "r") as fr:
@@ -3882,6 +3954,29 @@ def _stage2_coverage(
             c.status, c.passed = "not_compared", True
             c.labels.append("not computed by the engine; carried from the input (not compared)")
     return out
+
+
+def _restore_carried(rust_hdf: Path, staged_hdf: Path, coverage: Mapping[str, Mapping[str, Any]]) -> List[str]:
+    """Put the staged values back into carried (not engine-written) datasets.
+
+    Isolation sets every stored float product to NaN before the engine runs.
+    A Stage 2 family dataset the engine does not write is only coverage
+    evidence, so the kept Rust HDF gets its original values back. Only
+    datasets listed as ``not_compared`` are touched; compared products,
+    including failed ones, are left as the engine wrote them.
+    """
+    import h5py
+
+    restored: List[str] = []
+    with h5py.File(staged_hdf, "r") as src, h5py.File(rust_hdf, "r+") as dst:
+        for area, cov in coverage.items():
+            for dataset in cov.get("not_compared") or ():
+                path = f"{AREAS}/{area}/{dataset}"
+                if path in src and path in dst and src[path].shape == dst[path].shape \
+                        and src[path].dtype == dst[path].dtype:
+                    dst[path][...] = src[path][()]
+                    restored.append(f"{area}/{dataset}")
+    return restored
 
 
 def _flag(attrs, name: str) -> bool:

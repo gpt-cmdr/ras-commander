@@ -324,17 +324,24 @@ class GeomPreprocessor:
                         raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
                     GeomPreprocessor._discard_plan_backup(plan_path)
                     logger.info("Restored the deferred original settings of %s", plan_path.name)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             return GeometryPreprocessResult(
                 success=False, plan_number=plan_num, geometry_number=geometry_number,
                 flow_type=flow_type, error=str(exc), elapsed_seconds=time.time() - start_time,
                 timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
                 preprocess_engine=unrun,
             )
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return GeometryPreprocessResult(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                flow_type=flow_type, timed_out=True, elapsed_seconds=time.time() - start_time,
+                error="GEOMETRY_PREPROCESS_TIMEOUT: max_wait was used up before the Rust engine could start",
+                preprocess_engine=unrun,
+            )
         selection = select_and_run_rust(
             plan_num, geometry_number, geometry_hdf_path, ras_obj,
-            engine=engine, rust_engine_path=rust_engine_path,
-            timeout=max(0.001, deadline - time.time()),
+            engine=engine, rust_engine_path=rust_engine_path, timeout=remaining,
         )
         if selection.engine_used == "native":
             left = deadline - time.time()

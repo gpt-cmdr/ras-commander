@@ -253,7 +253,7 @@ Each dataset row reports:
 
 | Column | Meaning |
 |---|---|
-| `status` | `bitwise`, `within_tolerance`, `matches_other_native_run`, `expected_difference` (every difference is explained by a HEC-RAS defect whose fix the engine follows; see [HEC-RAS version compatibility](#hec-ras-version-compatibility)), `different`, `missing_native` or `missing_rust` |
+| `status` | `bitwise`, `within_tolerance`, `matches_other_native_run`, `expected_difference` (every difference is explained by a HEC-RAS defect whose fix the engine follows; see [HEC-RAS version compatibility](#hec-ras-version-compatibility)), `not_compared` (a carried Stage 2 dataset the engine does not write; coverage evidence outside the verdict), `different`, `missing_native` or `missing_rust` |
 | `n_different`, `max_abs_diff`, `max_ulp` | Values not bitwise equal; largest absolute difference in dataset units; largest float32 units-in-the-last-place distance |
 | `id_kind`, `n_ids_different`, `ids_different` | Cells, faces or face points with any difference, and the first of them (`max_ids`, default 20) |
 | `labels` | Known native behaviours that bear on the dataset (see [Known native defects](#known-native-defects)) |
@@ -304,7 +304,7 @@ tests, `tests/test_rust_preprocess_integration.py`.
 
 | Model | Native runs | Datasets compared | Verdict | Wall time |
 |---|---:|---|---|---:|
-| BaldEagleCrkMulti2D g09 (19,597 cells, 37,594 faces; SCS infiltration and percent impervious) | 2 | 37, all bitwise: 20 products, 16 inputs and `Infiltration/Properties` (carried, not computed by the engine); 8 of the 9 Stage 2 family datasets compared as engine output | equivalent | 224 s |
+| BaldEagleCrkMulti2D g09 (19,597 cells, 37,594 faces; SCS infiltration and percent impervious) | 2 | 36 compared, all bitwise (20 products and 16 inputs; 8 of the 9 Stage 2 family datasets compared as engine output), plus `Infiltration/Properties` listed as carried and not compared | equivalent | 224 s |
 | Muncie g02 with a SetValue polygon terrain modification crossing 195 faces and 96 cells | 1 | 28 (12 products), all bitwise | equivalent | 36 s |
 | Muncie g02 with a rotated ellipse terrain modification (30°, 200 × 80 ft) | — | none | refused: ``Basin (Type="Circle" …): rotated ellipse (30 degrees, radii 200 x 80); its native Stage 1 face intersection is not reproduced`` | 15 s |
 
@@ -423,12 +423,17 @@ result.engine.sha256, result.options, result.writeback["datasets_changed"]
   it validates the products: finite, positive cell
   Manning's n; contiguous `Info` tables; strictly increasing elevations;
   volume curves that start at 0; ghost-cell conventions; and every cell
-  minimum at or below each adjacent face minimum. Every write is read back
-  exactly. The receipt lists the SHA-256 of every dataset before and after,
-  which proves that no other dataset changed. It also lists a before/after
-  snapshot of every attribute in the file, which proves that only the
-  currency stamps changed. The file is restored from its backup on any
-  failure.
+  minimum at or below each adjacent face minimum; and every packed `Info`
+  table written with its `Values` accounts for each row exactly once. Every
+  write is read back exactly. The 2D writer hashes every dataset and snapshots
+  every attribute before and after the write; a change outside the written
+  datasets, or to any attribute other than the currency stamps and the
+  `ras-commander Corrections` marker (set for corrected output, removed
+  otherwise), rolls the write back. The receipt reports the counts, the
+  changed dataset and attribute names and the file's SHA-256 before and after,
+  not every hash. On any failure the file is restored from this call's backup;
+  if the restore itself fails, the backup is kept and named in the error for
+  manual recovery.
 - The result records the engine path, version and SHA-256, the options, the
   exact command, the engine's report and notices, the write-back receipt and
   the source SHA-256.
@@ -690,13 +695,14 @@ unchecked.
 A staged geometry HDF labeled 7.0.1 or 7.0.2 is used as is, whichever native
 version runs. Any other label is first converted with native `hecras_version`
 through `GeomPreprocessor.run_geometry_preprocessor()`. HEC-RAS 7.0.2 ignores
-the `-c` plan argument of `Ras.exe` and computes every plan in the project.
-A 7.0.2 conversion therefore needs the single-plan guard in
-`run_geometry_preprocessor()` (pull request #904). Until that change is in your
-installed RAS Commander, convert the geometry with 7.0.1, or pass
-`hecras_version="7.0.1"`, when the source label is older than 7.0.1. The
-native comparison itself uses `RasMap.recompute_property_tables()`, which does
-not launch `Ras.exe`.
+the `-c` plan argument of `Ras.exe` and computes every plan in the project;
+`run_geometry_preprocessor()` exposes only the selected plan to that launch
+(its single-plan guard) and restores the project file afterwards. The native
+reference depends on the component: 2D tables come from
+`RasMap.recompute_property_tables()`, 1D tables and the solver connectivity
+from a geometry-only plan compute, and pipe networks and pump cells from
+`RasProcess.compute_geometry()`. An explicit `plan_number` must use the
+requested geometry; otherwise the harness refuses before any native run.
 
 ### Engine notices
 
