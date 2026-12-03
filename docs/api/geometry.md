@@ -1124,6 +1124,50 @@ constitute hydraulic acceptance.
         - clear_geompre_hdf
         - invalidate_legacy_geometry_hdf_preprocessor_cache
         - run_geometry_preprocessor
+        - compute_rust_experimental
+        - validate_rust_equivalence
+
+### Experimental Rust geometry preprocessing
+
+!!! warning "Experimental"
+    `compute_rust_experimental()` and `validate_rust_equivalence()` drive the
+    external, non-public `ras-preprocess` engine. Neither is a drop-in
+    replacement for native preprocessing: qualify the engine on your own
+    model with `validate_rust_equivalence()` before any production use. See
+    [Experimental Rust geometry preprocessing](../user-guide/experimental-rust-geometry-preprocessing.md)
+    for the qualification workflow, the supported and refused inputs and the
+    native defect register.
+
+The engine path comes from `engine_exe`, then `RAS_COMMANDER_PREPROCESS_ENGINE`
+(the earlier `RAS_COMMANDER_PREPROCESS_EXE` is still read after it), then
+`ras-preprocess` on `PATH`. Both methods emit `ExperimentalWarning`. The engine
+is experimental and not for regulatory use.
+
+`run_geometry_preprocessor(engine="native" | "rust" | "auto")` and
+`RasCmdr.compute_plan(preprocess_engine=...)` select the engine for a plan's
+geometry (default `"native"`). The selection record is
+`GeometryPreprocessResult.preprocess_engine` and
+`ComputeResult.execution_details["preprocess_engine"]`; see
+[Select the engine](../user-guide/experimental-rust-geometry-preprocessing.md#select-the-engine-for-preprocessing-and-plan-runs).
+`RustEquivalenceReport.to_dataframe()` follows the
+`rust_preprocess_equivalence` schema in `ras_commander/schemas.py`.
+`compute_rust_experimental()` and `validate_rust_equivalence()` are documented
+with the other `GeomPreprocessor` methods above.
+
+::: ras_commander.geom._rust_preprocess
+    options:
+      show_root_heading: false
+      heading_level: 4
+      show_source: false
+      members:
+        - RustPreprocessResult
+        - RustEquivalenceReport
+        - RustDatasetComparison
+        - RustEngineInfo
+        - ExperimentalWarning
+        - RustPreprocessError
+        - RustPreprocessNotFoundError
+        - RustPreprocessRefusedError
 
 ### GeomLandCover source reference
 
