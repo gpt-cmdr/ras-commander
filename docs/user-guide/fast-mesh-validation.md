@@ -56,6 +56,10 @@ The source project is only read. `validate_mesh` does the following:
 It writes the full report to `qualification_report.json` in the workspace. The
 staged copies are deleted afterward unless `keep_projects=True`.
 
+![Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side byte-for-byte verification on Muncie g02](../assets/fast-mesh/fast-mesh-native-vs-fastmesh-muncie.png)
+
+*Example `validate_mesh` equivalence outcome on the public HEC example project `Muncie` (`g02`, 5,391 real cells), with a 76-cell breakline-junction zoom showing face-for-face identity: all 15 geometry HDF mesh tables produced by `ras-commander-fast-mesh 0.1.0` match native HEC-RAS 7.0.1 byte for byte with identical SHA-256 digests.*
+
 | `status` | Meaning | Next step |
 |---|---|---|
 | `equivalent` | Every table is identical, every check passed, and the source is unchanged | [Approve](#2-approve) |
@@ -147,3 +151,7 @@ To contribute:
 
 Every reported gap, and every project that validates cleanly, widens the inputs on
 which the engine's equivalence is demonstrated.
+
+![fast-mesh 0.1.0 qualification summary and documented residuals](../assets/fast-mesh/fast-mesh-qualification-summary.png)
+
+*Published `ras-commander-fast-mesh 0.1.0` qualification baseline, including the two corpus areas below 15/15 and the Windows-vs-Linux difference on generated-seed `--repair` runs (`netpow32.exe` runs on Windows only).*
