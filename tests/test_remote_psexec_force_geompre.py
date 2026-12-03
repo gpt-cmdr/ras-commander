@@ -66,7 +66,9 @@ def _run_force_geompre(monkeypatch, tmp_path, ras_exe_path):
     share = tmp_path / "share"
     share.mkdir()
 
-    (source / "TestProject.prj").write_text("Proj Title=Test\n", encoding="utf-8")
+    (source / "TestProject.prj").write_text(
+        "Proj Title=Test\nCurrent Plan=p01\nPlan File=p01\n", encoding="utf-8"
+    )
     original_plan = (
         b"Plan Title=Test\r\nGeom File=g01\r\nRun HTab=0\r\n"
         b"UNET Use Existing IB Tables=-1\r\n"

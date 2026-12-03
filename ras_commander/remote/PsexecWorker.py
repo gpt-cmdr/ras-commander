@@ -36,7 +36,12 @@ from ..RasCurrency import RasCurrency
 from ..RasPlan import RasPlan
 from ..RasPrj import _matching_copied_prj_file
 from ..RasUtils import RasUtils
-from .._single_plan_project import SinglePlanProjectTransaction, single_plan_project_required
+from .._single_plan_project import (
+    SinglePlanProjectError,
+    SinglePlanProjectTransaction,
+    filter_project_declaration,
+    single_plan_project_required,
+)
 from ..geom import GeomPreprocessor
 from ..fast_hdf import release_native_sessions
 
@@ -564,6 +569,31 @@ def execute_psexec_plan(
             staged_ras = copy(ras_obj)
             staged_ras.prj_file = prj_file
             staged_ras.set_current_plan(plan_number)
+        # HEC-RAS 7.0.2+ ignores the plan argument and computes every listed
+        # plan. The staged project is a disposable worker copy whose .prj is
+        # never copied back, so declare only the requested plan in it. PsExec
+        # runs the worker's Ras.exe pathname, so decide from its release
+        # folder alone (a controller file at that path proves nothing).
+        if single_plan_project_required(
+            ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
+        ):
+            try:
+                filtered_prj, summary = filter_project_declaration(
+                    prj_file.read_bytes(), plan_number, project_name=prj_file.name
+                )
+                prj_file.write_bytes(filtered_prj)
+            except (SinglePlanProjectError, OSError) as e:
+                logger.error(
+                    "Could not expose plan %s as the only staged project plan: %s",
+                    plan_number,
+                    e,
+                )
+                return False
+            logger.debug(
+                "Staged project declares only %s (hid %s)",
+                summary["exposed_plan"],
+                ", ".join(summary["removed_plan_entries"]) or "nothing",
+            )
         prj_file_local = convert_unc_to_local_path(str(prj_file), worker.share_path, worker.worker_folder)
         plan_file_local = convert_unc_to_local_path(str(plan_file), worker.share_path, worker.worker_folder)
 

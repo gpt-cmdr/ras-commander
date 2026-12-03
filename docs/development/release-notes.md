@@ -22,6 +22,14 @@ alone does not identify a development checkout.
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
   [crates.io](https://crates.io/crates/ras-commander-fast-mesh). Native HEC-RAS
   (`engine="native"`) remains the default mesh engine.
+- **The HEC-RAS single-plan guard now covers PsExec workers and stays on for
+  releases after 7.0.2.** The PsExec worker declares only the requested plan in
+  its disposable staged project copy, whose `.prj` is never copied back, so a
+  remote `Ras.exe -c` launch on 7.0.2 no longer computes every listed plan. The
+  guard now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a
+  release is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honouring the
+  requested plan; before, it applied to exactly 7.0.2. Releases through 7.0.1
+  are unchanged.
 
 ### 0.125.1 — 2026-12-03
 
