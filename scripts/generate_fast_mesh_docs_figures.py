@@ -537,7 +537,7 @@ def make_figure_2_side_by_side(
     muncie_terrain_tif: Path,
     out_png: Path,
 ) -> None:
-    """Figure 2: Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side on Muncie g02."""
+    """Figure 2: Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side on Muncie g02 with cell-level zoom."""
     area = "2D Interior Area"
     segs_ref, perim_ref, fp_ref = read_mesh_edges(muncie_ref_hdf, area)
     segs_fm, perim_fm, _ = read_mesh_edges(muncie_fm_hdf, area)
@@ -545,17 +545,56 @@ def make_figure_2_side_by_side(
     matched, total, digests = compare_hdf_tables(muncie_ref_hdf, muncie_fm_hdf, area)
     assert matched == total == 15, f"Expected 15/15 match on Muncie g02, got {matched}/{total}"
 
+    with h5py.File(muncie_ref_hdf, "r") as f:
+        cc_ref = f[f"Geometry/2D Flow Areas/{area}/Cells Center Coordinate"][:5391]
+    with h5py.File(muncie_fm_hdf, "r") as f:
+        cc_fm = f[f"Geometry/2D Flow Areas/{area}/Cells Center Coordinate"][:5391]
+
     x0, x1 = float(fp_ref[:, 0].min()), float(fp_ref[:, 0].max())
     y0, y1 = float(fp_ref[:, 1].min()), float(fp_ref[:, 1].max())
     pad_x, pad_y = 0.05 * (x1 - x0), 0.08 * (y1 - y0)
     bbox = (x0 - pad_x, x1 + pad_x, y0 - pad_y, y1 + pad_y)
-    dem, hs, ext = load_terrain_window(muncie_terrain_tif, bbox, max_dim=900)
+    dem, hs, ext = load_terrain_window(muncie_terrain_tif, bbox, max_dim=800)
 
-    fig = plt.figure(figsize=(12.6, 5.4), dpi=160, facecolor=BG_CARD)
-    gs = GridSpec(1, 3, width_ratios=[1.15, 1.15, 0.92], wspace=0.06, left=0.02, right=0.98, top=0.82, bottom=0.10)
+    # Locate the breakline T-junction and build a ~76-cell zoom window (520 x 340 ft)
+    d_mat = np.linalg.norm(bls[0][:, None, :] - bls[1][None, :, :], axis=-1)
+    i0, i1 = np.unravel_index(int(np.argmin(d_mat)), d_mat.shape)
+    jx, jy = 0.5 * (bls[0][i0] + bls[1][i1])
+    zoom_bbox = (float(jx - 260.0), float(jx + 260.0), float(jy - 170.0), float(jy + 170.0))
+    segs_ref_z, _, _ = read_mesh_edges(muncie_ref_hdf, area, bbox=zoom_bbox)
+    segs_fm_z, _, _ = read_mesh_edges(muncie_fm_hdf, area, bbox=zoom_bbox)
+    cc_ref_z = cc_ref[
+        (cc_ref[:, 0] >= zoom_bbox[0])
+        & (cc_ref[:, 0] <= zoom_bbox[1])
+        & (cc_ref[:, 1] >= zoom_bbox[2])
+        & (cc_ref[:, 1] <= zoom_bbox[3])
+    ]
+    cc_fm_z = cc_fm[
+        (cc_fm[:, 0] >= zoom_bbox[0])
+        & (cc_fm[:, 0] <= zoom_bbox[1])
+        & (cc_fm[:, 1] >= zoom_bbox[2])
+        & (cc_fm[:, 1] <= zoom_bbox[3])
+    ]
+    n_zoom_cells = len(cc_ref_z)
+
+    fig = plt.figure(figsize=(12.6, 6.7), dpi=145, facecolor=BG_CARD)
+    gs = GridSpec(
+        2,
+        3,
+        height_ratios=[1.0, 1.05],
+        width_ratios=[1.15, 1.15, 0.88],
+        wspace=0.06,
+        hspace=0.18,
+        left=0.02,
+        right=0.98,
+        top=0.855,
+        bottom=0.075,
+    )
     ax_ref = fig.add_subplot(gs[0, 0])
     ax_fm = fig.add_subplot(gs[0, 1])
-    ax_card = fig.add_subplot(gs[0, 2])
+    ax_ref_z = fig.add_subplot(gs[1, 0])
+    ax_fm_z = fig.add_subplot(gs[1, 1])
+    ax_card = fig.add_subplot(gs[:, 2])
 
     vmin, vmax = float(np.nanpercentile(dem, 2)), float(np.nanpercentile(dem, 98))
     norm = np.clip((dem - vmin) / max(vmax - vmin, 1.0), 0.0, 1.0)
@@ -564,85 +603,117 @@ def make_figure_2_side_by_side(
     bg = np.clip(rgb * shade, 0.0, 1.0)
     bg = np.where(np.isfinite(dem)[..., None], bg, 0.97)
 
+    # Top row: full Muncie 2D area with matching amber zoom box
     for ax, segs, perim, color, title in (
-        (ax_ref, segs_ref, perim_ref, BLUE, "Native HEC-RAS 7.0.1 (.g02.hdf)"),
-        (ax_fm, segs_fm, perim_fm, VIOLET, "fast-mesh 0.1.0 (hec701-exact)"),
+        (ax_ref, segs_ref, perim_ref, BLUE, "Native HEC-RAS 7.0.1 (.g02.hdf) — Full area"),
+        (ax_fm, segs_fm, perim_fm, VIOLET, "fast-mesh 0.1.0 (hec701-exact) — Full area"),
     ):
         ax.imshow(bg, extent=ext, origin="upper", aspect="equal", zorder=1)
-        ax.add_collection(LineCollection(segs, colors=color, linewidths=0.48, alpha=0.85, zorder=3))
-        ax.plot(perim[:, 0], perim[:, 1], color=SLATE_DARK, lw=1.4, zorder=4)
+        ax.add_collection(LineCollection(segs, colors=color, linewidths=0.45, alpha=0.82, zorder=3))
+        ax.plot(perim[:, 0], perim[:, 1], color=SLATE_DARK, lw=1.3, zorder=4)
         for bl in bls:
-            ax.plot(bl[:, 0], bl[:, 1], color=RUST, lw=1.9, zorder=5)
+            ax.plot(bl[:, 0], bl[:, 1], color=RUST, lw=1.7, zorder=5)
+        ax.add_patch(
+            Rectangle(
+                (zoom_bbox[0], zoom_bbox[2]),
+                zoom_bbox[1] - zoom_bbox[0],
+                zoom_bbox[3] - zoom_bbox[2],
+                linewidth=2.0,
+                edgecolor=AMBER,
+                facecolor=(217 / 255, 119 / 255, 6 / 255, 0.22),
+                zorder=8,
+            )
+        )
         ax.set_xlim(bbox[0], bbox[1])
         ax.set_ylim(bbox[2], bbox[3])
         _style_axis_clean(ax)
         _add_scalebar(ax, 2000.0, "2,000 ft", loc="lower left")
-        ax.set_title(title, fontsize=10.5, fontweight="bold", color=color, pad=7)
+        ax.set_title(title, fontsize=10.0, fontweight="bold", color=color, pad=5)
 
-    # Third panel: byte-for-byte verification card
+    # Bottom row: ~76-cell breakline junction zoom so individual polygonal faces read crisply at social sizes
+    for ax, segs_z, cc_z, color, title in (
+        (ax_ref_z, segs_ref_z, cc_ref_z, BLUE, f"Native HEC-RAS 7.0.1 — Breakline zoom ({n_zoom_cells} cells)"),
+        (ax_fm_z, segs_fm_z, cc_fm_z, VIOLET, f"fast-mesh 0.1.0 — Breakline zoom ({n_zoom_cells} cells)"),
+    ):
+        ax.set_facecolor("#FFFFFF")
+        ax.add_collection(LineCollection(segs_z, colors=color, linewidths=1.35, alpha=0.95, zorder=3))
+        ax.scatter(cc_z[:, 0], cc_z[:, 1], s=11, color=color, alpha=0.55, zorder=4)
+        for bl in bls:
+            ax.plot(bl[:, 0], bl[:, 1], color=RUST, lw=2.6, zorder=6)
+        ax.set_xlim(zoom_bbox[0], zoom_bbox[1])
+        ax.set_ylim(zoom_bbox[2], zoom_bbox[3])
+        _style_axis_clean(ax)
+        for sp in ax.spines.values():
+            sp.set_color(AMBER)
+            sp.set_linewidth(2.0)
+        _add_scalebar(ax, 100.0, "100 ft", loc="lower left")
+        ax.set_title(title, fontsize=9.8, fontweight="bold", color=color, pad=5)
+
+    # Third column: full-height byte-for-byte verification card
     ax_card.set_xlim(0, 1)
     ax_card.set_ylim(0, 1)
     ax_card.axis("off")
     card = FancyBboxPatch(
-        (0.02, 0.02),
+        (0.02, 0.015),
         0.96,
-        0.96,
-        boxstyle="round,pad=0.02,rounding_size=0.03",
+        0.97,
+        boxstyle="round,pad=0.015,rounding_size=0.03",
         facecolor=BG_SUBTLE,
         edgecolor=TEAL,
         linewidth=1.8,
     )
     ax_card.add_patch(card)
-    ax_card.text(0.5, 0.90, "BYTE-FOR-BYTE CHECK", ha="center", va="center", fontsize=10.5, fontweight="bold", color=TEAL)
-    ax_card.text(0.5, 0.78, f"{matched} / {total}", ha="center", va="center", fontsize=28, fontweight="bold", color=NAVY)
+    ax_card.text(0.5, 0.91, "BYTE-FOR-BYTE CHECK", ha="center", va="center", fontsize=10.5, fontweight="bold", color=TEAL)
+    ax_card.text(0.5, 0.80, f"{matched} / {total}", ha="center", va="center", fontsize=30, fontweight="bold", color=NAVY)
     ax_card.text(
         0.5,
-        0.68,
+        0.70,
         "HDF mesh tables identical\n0 byte differences",
         ha="center",
         va="center",
-        fontsize=9.5,
+        fontsize=9.6,
         fontweight="bold",
         color=SLATE_DARK,
     )
-    ax_card.plot([0.10, 0.90], [0.59, 0.59], color=SLATE_LIGHT, lw=1.0)
+    ax_card.plot([0.10, 0.90], [0.61, 0.61], color=SLATE_LIGHT, lw=1.0)
     stats_lines = [
         ("Real cells", "5,391"),
         ("Faces", "11,164"),
         ("FacePoints", "5,774"),
         ("Breaklines", "2"),
+        ("Zoom crop", f"{n_zoom_cells} cells"),
     ]
-    y = 0.53
+    y = 0.545
     for k, v in stats_lines:
-        ax_card.text(0.10, y, k, ha="left", va="center", fontsize=9.0, color=SLATE_MID)
-        ax_card.text(0.90, y, v, ha="right", va="center", fontsize=9.0, fontweight="bold", color=SLATE_DARK)
-        y -= 0.068
-    ax_card.plot([0.10, 0.90], [0.255, 0.255], color=SLATE_LIGHT, lw=1.0)
-    ax_card.text(0.10, 0.21, "Matching SHA-256 prefixes:", ha="left", va="center", fontsize=8.0, fontweight="bold", color=SLATE_MID)
+        ax_card.text(0.10, y, k, ha="left", va="center", fontsize=9.1, color=SLATE_MID)
+        ax_card.text(0.90, y, v, ha="right", va="center", fontsize=9.1, fontweight="bold", color=SLATE_DARK)
+        y -= 0.062
+    ax_card.plot([0.10, 0.90], [0.24, 0.24], color=SLATE_LIGHT, lw=1.0)
+    ax_card.text(0.10, 0.195, "Matching SHA-256 prefixes:", ha="left", va="center", fontsize=8.2, fontweight="bold", color=SLATE_MID)
     key_tables = [
         ("FacePoints Coord.", digests["FacePoints Coordinate"]),
         ("Cells Center Coord.", digests["Cells Center Coordinate"]),
         ("Faces Cell Indexes", digests["Faces Cell Indexes"]),
     ]
-    y = 0.155
+    y = 0.145
     for label, dig in key_tables:
-        ax_card.text(0.10, y, f"{label}:", ha="left", va="center", fontsize=7.6, color=SLATE_MID)
-        ax_card.text(0.90, y, f"{dig}…", ha="right", va="center", fontsize=7.6, family="monospace", color=TEAL, fontweight="bold")
-        y -= 0.048
+        ax_card.text(0.10, y, f"{label}:", ha="left", va="center", fontsize=7.8, color=SLATE_MID)
+        ax_card.text(0.90, y, f"{dig}…", ha="right", va="center", fontsize=7.8, family="monospace", color=TEAL, fontweight="bold")
+        y -= 0.044
 
     fig.suptitle(
         "Native HEC-RAS 7.0.1 vs ras-commander-fast-mesh 0.1.0 — Muncie (g02)",
         fontsize=13.8,
         fontweight="bold",
         color=NAVY,
-        y=0.945,
+        y=0.955,
     )
     fig.text(
         0.5,
-        0.885,
-        "2D Interior Area · Stored seeds · Both engines produce byte-identical geometry HDF mesh tables (red: enforced breaklines)",
+        0.905,
+        "2D Interior Area · Stored seeds · Full extent (top) and 76-cell breakline junction zoom (bottom, amber box) match face for face",
         ha="center",
-        fontsize=9.5,
+        fontsize=9.4,
         color=SLATE_MID,
     )
     fig.text(
@@ -653,7 +724,7 @@ def make_figure_2_side_by_side(
         fontsize=8.0,
         color=SLATE_MID,
     )
-    fig.savefig(out_png, dpi=160, facecolor=BG_CARD)
+    fig.savefig(out_png, dpi=145, facecolor=BG_CARD)
     plt.close(fig)
     optimize_png(out_png)
 

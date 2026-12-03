@@ -849,7 +849,7 @@ identical tables against HEC-RAS 7.0.1 on two HEC example projects using stored 
 
 ![Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side on Muncie g02 with 15/15 byte-for-byte verification](assets/fast-mesh/fast-mesh-native-vs-fastmesh-muncie.png)
 
-*Figure 2: Side-by-side comparison of native HEC-RAS 7.0.1 (`Muncie.g02.hdf`) and `ras-commander-fast-mesh 0.1.0` (`hec701-exact`) on the public HEC example project `Muncie` (`g02`, 5,391 real cells, 11,164 faces, 2 enforced breaklines). All 15 geometry HDF mesh tables match byte for byte with identical SHA-256 digests.*
+*Figure 2: Side-by-side comparison of native HEC-RAS 7.0.1 (`Muncie.g02.hdf`) and `ras-commander-fast-mesh 0.1.0` (`hec701-exact`) on the public HEC example project `Muncie` (`g02`, 5,391 real cells, 11,164 faces, 2 enforced breaklines), showing full extent (top) and a 76-cell breakline-junction zoom (bottom). All 15 geometry HDF mesh tables match byte for byte with identical SHA-256 digests.*
 
 Engine qualification for `ras-commander-fast-mesh` **0.1.0**:
 

@@ -58,7 +58,7 @@ staged copies are deleted afterward unless `keep_projects=True`.
 
 ![Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side byte-for-byte verification on Muncie g02](../assets/fast-mesh/fast-mesh-native-vs-fastmesh-muncie.png)
 
-*Example `validate_mesh` equivalence outcome on the public HEC example project `Muncie` (`g02`, 5,391 real cells): all 15 geometry HDF mesh tables produced by `ras-commander-fast-mesh 0.1.0` match native HEC-RAS 7.0.1 byte for byte with identical SHA-256 digests.*
+*Example `validate_mesh` equivalence outcome on the public HEC example project `Muncie` (`g02`, 5,391 real cells), with a 76-cell breakline-junction zoom showing face-for-face identity: all 15 geometry HDF mesh tables produced by `ras-commander-fast-mesh 0.1.0` match native HEC-RAS 7.0.1 byte for byte with identical SHA-256 digests.*
 
 | `status` | Meaning | Next step |
 |---|---|---|
