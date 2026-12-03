@@ -460,14 +460,16 @@ ranks (`tests/test_ras_taudem_parity.py`, opt-in through `TAUDEM_PARITY_DEM`).
 In a direct StreamNet comparison at a 100-cell threshold, 3 of 7,287 DBF
 `Slope` values differed, by at most 1e-12, from rounding in the text format.
 
-**Install taudem-fast.** Download the Windows x64 ZIP or Linux x64 tarball and
-`SHA256SUMS` from [TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases).
-Check the archive with `Get-FileHash -Algorithm SHA256 <archive>` (PowerShell)
-or `sha256sum -c SHA256SUMS --ignore-missing` (Linux), extract it, and put the
-folder on `PATH` or set `TAUDEM_FAST_EXE` to the executable or its folder.
-`taudem-fast --version` confirms the install.
+**taudem-fast installs with ras-commander.** On Windows x64 and Linux x86_64,
+`pip install ras-commander` also installs the
+[`taudem-fast`](https://pypi.org/project/taudem-fast/) package, which carries the
+release executable, and `RasTauDem` finds it without any `PATH` setup. On other
+platforms, build it from [TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)
+and put it on `PATH` or set `TAUDEM_FAST_EXE`; otherwise `engine="auto"` uses
+C++ TauDEM. `RasTauDem.get_taudem_info()["taudem_fast_source"]` says where it
+was found.
 
-- `get_taudem_info(taudem_dir=None, mpiexec_path=None, *, engine=None, taudem_fast_path=None)` - Select the engine and locate it. taudem-fast: argument, then `TAUDEM_FAST_EXE`, then `PATH`; a named location without it raises. C++ tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Returns `engine`, `tool_engines`, `executables` (the executable that runs each tool), `cpp_executables`, `taudem_fast_version` and the launcher. Raises `TauDemNotFoundError` when the selected engine is missing
+- `get_taudem_info(taudem_dir=None, mpiexec_path=None, *, engine=None, taudem_fast_path=None)` - Select the engine and locate it. taudem-fast: argument, then `TAUDEM_FAST_EXE`, then the installed `taudem-fast` package, then `PATH`; a named location without it raises. C++ tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Returns `engine`, `tool_engines`, `executables` (the executable that runs each tool), `cpp_executables`, `taudem_fast_version` and the launcher. Raises `TauDemNotFoundError` when the selected engine is missing
 - `delineate(dem_path, dest_folder, *, stream_area_sqmi=0.1, cell_size=None, num_processes=4, edge_contamination_check=False, taudem_dir=None, mpiexec_path=None, overwrite=False, timeout=None, engine=None, taudem_fast_path=None)` - Returns `TauDemDelineation`. On C++ TauDEM, `num_processes` is the MPI rank count. On taudem-fast, StreamNet emulates `num_processes` ranks, so link numbers match a C++ run under `mpiexec -n num_processes`
 
 `TauDemDelineation.streams` holds one row per link (schema `taudem_streams`):

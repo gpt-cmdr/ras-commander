@@ -14,8 +14,9 @@ GeoDataFrames. Two engines can run them:
   process.
 
 ``engine="auto"`` (the default) uses taudem-fast when it is found and C++
-TauDEM otherwise. Both are GPL-3 software, installed separately and never
-imported, linked or redistributed.
+TauDEM otherwise. Both are GPL-3 software that only ever runs as a separate
+process: never imported, linked or redistributed. On Windows x64 and Linux
+x86_64 pip installs the ``taudem-fast`` package, which carries the executable.
 
 The stream links and catchments feed :class:`ras_commander.subdomain.RasSubdomain`,
 which uses the downstream end of each link as a pour point and the union of a
@@ -34,6 +35,7 @@ Example:
 
 from __future__ import annotations
 
+import importlib.metadata
 import math
 import os
 import shutil
@@ -76,7 +78,8 @@ _DEFAULT_WINDOWS_MPIEXEC = Path(r"C:\Program Files\Microsoft MPI\Bin\mpiexec.exe
 class TauDemNotFoundError(FileNotFoundError):
     """A TauDEM or taudem-fast executable, or the requested MPI launcher, could not be found.
 
-    RAS Commander never downloads or installs TauDEM or taudem-fast.
+    RAS Commander never downloads TauDEM. taudem-fast comes from its PyPI package, a
+    dependency on Windows x64 and Linux x86_64.
     """
 
 
@@ -204,8 +207,25 @@ def _which_taudem_fast() -> Optional[Path]:
     return None
 
 
+def _installed_taudem_fast() -> Optional[Path]:
+    """The executable installed by the taudem-fast PyPI package (a dependency on Windows x64
+    and Linux x86_64), found from the package's install record. Nothing from the GPL package
+    is imported; the executable only ever runs as a separate process."""
+    try:
+        files = importlib.metadata.distribution("taudem-fast").files or []
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    for record in files:
+        if record.name in _TAUDEM_FAST_NAMES:
+            path = Path(record.locate())
+            if path.is_file():
+                return path.resolve()
+    return None
+
+
 def _resolve_taudem_fast(taudem_fast_path) -> Tuple[Optional[Path], str]:
-    """taudem-fast from the argument, then TAUDEM_FAST_EXE, then PATH (file or folder)."""
+    """taudem-fast from the argument, then TAUDEM_FAST_EXE (file or folder), then the
+    installed taudem-fast package, then PATH."""
     for value, source in ((taudem_fast_path, "taudem_fast_path"),
                           (os.environ.get(TAUDEM_FAST_ENV_VAR), TAUDEM_FAST_ENV_VAR)):
         if value is None or value == "":
@@ -216,6 +236,9 @@ def _resolve_taudem_fast(taudem_fast_path) -> Tuple[Optional[Path], str]:
         if not path.is_file():
             raise TauDemNotFoundError(f"{source}: taudem-fast executable not found: {path}")
         return path.resolve(), source
+    found = _installed_taudem_fast()
+    if found:
+        return found, "taudem-fast package"
     found = _which_taudem_fast()
     return (found, "PATH") if found else (None, "not found")
 
@@ -259,7 +282,9 @@ class RasTauDem:
         ``"taudem"`` uses C++ TauDEM only.
 
         Search order for taudem-fast: ``taudem_fast_path`` (file or folder), then
-        the ``TAUDEM_FAST_EXE`` environment variable, then ``PATH``. A named
+        the ``TAUDEM_FAST_EXE`` environment variable, then the installed
+        ``taudem-fast`` package (a dependency on Windows x64 and Linux x86_64),
+        then ``PATH``. A named
         location that does not hold it raises. For the C++ tools:
         ``taudem_dir``, then ``RAS_COMMANDER_TAUDEM_DIR``, then ``PATH``, then
         the default Windows install folder. For the launcher: ``mpiexec_path``,
@@ -293,9 +318,9 @@ class RasTauDem:
         if requested == ENGINE_TAUDEM_FAST and fast_path is None:
             raise TauDemNotFoundError(
                 f"engine='taudem-fast' but taudem-fast was not found via taudem_fast_path, "
-                f"{TAUDEM_FAST_ENV_VAR} or PATH. Download the release for your platform from "
-                f"{TAUDEM_FAST_RELEASES}, verify it against SHA256SUMS, and put taudem-fast on "
-                f"PATH or set {TAUDEM_FAST_ENV_VAR}. RAS Commander does not install it."
+                f"{TAUDEM_FAST_ENV_VAR}, the taudem-fast package or PATH. On Windows x64 and "
+                f"Linux x86_64, `pip install taudem-fast`; elsewhere build it from "
+                f"{TAUDEM_FAST_RELEASES} and put it on PATH or set {TAUDEM_FAST_ENV_VAR}."
             )
         use_fast = fast_path is not None
 
@@ -319,8 +344,8 @@ class RasTauDem:
         if missing and not use_fast:
             raise TauDemNotFoundError(
                 f"TauDEM tools not found ({', '.join(missing)}) via {source}, and taudem-fast was "
-                f"not found ({fast_source}). Install taudem-fast ({TAUDEM_FAST_RELEASES}; verify "
-                f"SHA256SUMS, then put it on PATH or set {TAUDEM_FAST_ENV_VAR}), or install "
+                f"not found ({fast_source}). Install taudem-fast (`pip install taudem-fast` on "
+                f"Windows x64 and Linux x86_64; {TAUDEM_FAST_RELEASES}), or install "
                 f"TauDEM 5 (https://hydrology.usu.edu/taudem/) and pass taudem_dir, set "
                 f"{TAUDEM_DIR_ENV_VAR}, or put its executables on PATH. RAS Commander installs "
                 "neither."
