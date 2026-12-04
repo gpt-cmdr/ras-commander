@@ -317,7 +317,7 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
 
 
 def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
-    """The experimental mesh engine is published on PyPI as Windows x64 and
+    """The opt-in fast-mesh engine is published on PyPI as Windows x64 and
     Linux x86_64 wheels, stays out of core install_requires, and is included in
     ``fast-mesh``, ``full``, and ``all`` with a platform marker."""
     from packaging.requirements import Requirement

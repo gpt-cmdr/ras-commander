@@ -17,7 +17,7 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - HTAB logic: `GeomHtab`, `GeomHtabUtils`
 - Metadata and reference features: `GeomMetadata`, `GeomReferenceFeatures`
 - Preprocessor helpers: `GeomPreprocessor`
-- Mesh engine selection: `GeomMeshEngine` (native HEC-RAS default; experimental fast-mesh adapter in `_fast_mesh_engine.py`)
+- Mesh engine selection: `GeomMeshEngine` (native HEC-RAS default; opt-in fast-mesh adapter in `_fast_mesh_engine.py`)
 
 ## Mesh Engine Selection (`GeomMeshEngine`)
 
@@ -25,7 +25,7 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   project copy; the source project is never meshed in place.
   - `native` (default): copy, optionally run `GeomMesh.generate_all` (`seeds="generated"`),
     then `GeomPreprocessor.run_geometry_preprocessor`.
-  - `fast-mesh`: explicit experimental opt-in. It runs `ras-commander-fast-mesh mesh ... --out-dir`
+  - `fast-mesh`: explicit opt-in (released engine). It runs `ras-commander-fast-mesh mesh ... --out-dir`
     as a subprocess, which is allowed because it is not `Ras.exe`. It emits
     `ExperimentalEngineWarning`.
   - `auto`: fast-mesh only with a valid approval from `RasEngineQualification`, else native.

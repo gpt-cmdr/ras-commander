@@ -1,6 +1,6 @@
 """fast-mesh engine runs and HEC-RAS 7.0.1 qualification on real RasExamples projects.
 
-Skips cleanly unless the experimental ``ras-commander-fast-mesh`` executable
+Skips cleanly unless the ``ras-commander-fast-mesh`` executable
 resolves (installed wheel, ``RAS_COMMANDER_FAST_MESH_EXE`` or ``PATH``). The
 qualification tests also need HEC-RAS 7.0.1, which runs only through
 ras-commander (``GeomPreprocessor``) on staged copies.
@@ -25,7 +25,7 @@ from ras_commander import (
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(not GeomMeshEngine.is_fast_mesh_available(),
-                       reason="experimental fast-mesh executable not installed"),
+                       reason="fast-mesh executable not installed"),
 ]
 
 
@@ -83,7 +83,7 @@ def test_engine_info_contract():
 def test_explicit_fast_mesh_build_warns_and_keeps_source(examples, workspace):
     source = examples["Muncie"]
     before = RasQualification.project_tree_fingerprint(source)
-    with pytest.warns(ExperimentalEngineWarning, match="EXPERIMENTAL"):
+    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN"):
         result = GeomMeshEngine.build_mesh("02", workspace / "Muncie", engine="fast-mesh",
                                            project=source)
     assert result.engine == "fast-mesh" and result.requested_engine == "fast-mesh"

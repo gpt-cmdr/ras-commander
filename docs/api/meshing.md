@@ -715,8 +715,8 @@ are operation-specific states, not hydraulic acceptance criteria.
 ## Mesh engine selection and qualification (experimental fast-mesh)
 
 HEC-RAS is the default mesh engine. `GeomMeshEngine.build_mesh` writes a meshed
-project copy with `engine="native"` (default), `"fast-mesh"` (explicit experimental
-opt-in; not HEC software) or `"auto"`. `"auto"` uses fast-mesh only with a valid
+project copy with `engine="native"` (default), `"fast-mesh"` (explicit
+opt-in; released, not HEC software) or `"auto"`. `"auto"` uses fast-mesh only with a valid
 approval from `RasEngineQualification`. Run `RasEngineQualification.validate_mesh` on
 your project before relying on fast-mesh, and report any gap with
 `write_gap_report`. See the [Mesh Engine guide](../native-engine.md#mesh-engine) and

@@ -5,7 +5,7 @@ An engine runs by default for a project only when it is the platform default
 still-valid qualification for it. This module provides:
 
 - an engine registry (:class:`EngineSpec`), with a fully implemented
-  equivalence check for the experimental fast-mesh engine and documented
+  equivalence check for the opt-in fast-mesh engine and documented
   extension points for the others;
 - :meth:`RasEngineQualification.validate_mesh`, which stages copies of a
   project, builds the HEC-RAS 7.0.1 mesh natively and with fast-mesh, and
@@ -273,7 +273,7 @@ _REGISTRY: Dict[str, EngineSpec] = {}
 
 def _register_builtin() -> None:
     _REGISTRY["fast-mesh"] = EngineSpec(
-        name="fast-mesh", family="mesh", platform_default=False, status="experimental",
+        name="fast-mesh", family="mesh", platform_default=False, status="optional",
         description="Rust 2D mesh engine (HEC-RAS 7.0.1 and RAS2025 meshers); not HEC software.",
         validator=lambda project, **kwargs: RasEngineQualification.validate_mesh(project, **kwargs),
         fingerprint=_mesh_fingerprint, version_probe=_mesh_version_probe)
@@ -1372,7 +1372,7 @@ def _gap_markdown(title: str, body: str, include_project_data: bool) -> str:
 
     return "\n".join([
         "# fast-mesh gap report", "",
-        "Nothing has been posted. fast-mesh is an experimental engine, independent of HEC and "
+        "Nothing has been posted. fast-mesh is an opt-in engine, independent of HEC and "
         "not official HEC software; the native HEC-RAS engine remains the default.", "",
         "## File an issue", "",
         f"Open {ISSUES_URL} and paste the title and body below. Search the existing issues "
