@@ -151,9 +151,10 @@ This file is the canonical shared instruction contract for repository-local codi
 - Thread tuning (`RAYON_NUM_THREADS`): on 8+ core hosts, `RAYON_NUM_THREADS=6`
   is typically the best single-job balance of speed and parallel efficiency
   (`88%–91%` of 8T fused-pipeline speed at `65%–83%` efficiency on `36 M–608 M`
-  DEMs, flat peak RAM); `RAYON_NUM_THREADS=4` is typically preferred for
-  concurrent multi-terrain batches or `< 5 M`-cell DEMs. Treat this as typical,
-  not universal (`docs/api/terrain.md`).
+  DEMs, flat fused-pipeline peak RAM); as a practical heuristic (concurrent
+  batches were not directly benchmarked), `RAYON_NUM_THREADS=4` is typically
+  preferred for concurrent multi-terrain batches or `< 5 M`-cell DEMs. Treat
+  this as typical, not universal (`docs/api/terrain.md`).
 - Both skills are identical copies of the canonical files in gpt-cmdr/TauDEM-fast.
   Change them there first, then copy them here unchanged.
 

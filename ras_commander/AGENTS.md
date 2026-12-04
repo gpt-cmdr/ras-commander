@@ -50,8 +50,9 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   (`importlib.metadata`) and never imports it. Never install C++ TauDEM. Keep
   `RasTauDem` lazily exported so `import ras_commander.terrain` does not load
   geopandas. For `RAYON_NUM_THREADS` on 8+ core hosts, `6` is typically the
-  best single-job balance of speed and efficiency (`4` for concurrent batches
-  or `< 5 M`-cell DEMs; typical, not universal; see `docs/api/terrain.md`).
+  best single-job balance of speed and efficiency (`4` as a practical heuristic
+  for concurrent batches or `< 5 M`-cell DEMs; typical, not universal; see
+  `docs/api/terrain.md`).
 
 ## Coding Rules
 

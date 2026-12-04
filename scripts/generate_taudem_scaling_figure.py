@@ -202,10 +202,13 @@ MEASURED_CLB04_20261204: Dict[str, Any] = {
 def load_summary(summary_path: Path | None) -> Dict[str, Any]:
     """Load dataset from a raw benchmark summary.json or return embedded data."""
     if summary_path is None:
-        return MEASURED_CLB04_20261204
+        return {**MEASURED_CLB04_20261204, "is_embedded": True}
     raw = json.loads(summary_path.read_text(encoding="utf-8"))
     by = {(r["dataset"], r["impl"], r["mode"], r["step"], int(r["workers"])): r for r in raw["summary"]}
-    timeouts = {(t["dataset"], t["step"]): t for t in raw.get("timeouts", [])}
+    timeouts = {
+        (t["dataset"], t["impl"], t["mode"], t["step"], int(t["workers"])): t
+        for t in raw.get("timeouts", [])
+    }
 
     out_ds: Dict[str, Any] = {}
     for st in DATASET_STYLES:
@@ -224,14 +227,14 @@ def load_summary(summary_path: Path | None) -> Dict[str, Any]:
             if rc:
                 cpp_ranks_s[rnk] = float(rc["median_s"])
                 cpp_ranks_gib[rnk] = float(rc["median_peak_gib"])
-        timed_out = (did, "d8flowdir") in timeouts
+        cpp_d8_to = timeouts.get((did, "taudem-cpp-5.3.7", "separate", "d8flowdir", 4))
+        timed_out = (4 not in cpp_ranks_s) and (cpp_d8_to is not None)
         if timed_out:
             pit = by[(did, "taudem-cpp-5.3.7", "separate", "pitremove", 4)]
-            to = timeouts[(did, "d8flowdir")]
-            cpp_4r_s = float(pit["median_s"]) + float(to["wall_s"])
-            cpp_4r_gib = max(float(pit["median_peak_gib"]), float(to["peak_wset_gib"]))
-            cpp_ranks_s = {4: cpp_4r_s}
-            cpp_ranks_gib = {4: cpp_4r_gib}
+            cpp_4r_s = float(pit["median_s"]) + float(cpp_d8_to["wall_s"])
+            cpp_4r_gib = max(float(pit["median_peak_gib"]), float(cpp_d8_to["peak_wset_gib"]))
+            cpp_ranks_s[4] = cpp_4r_s
+            cpp_ranks_gib[4] = cpp_4r_gib
         else:
             cpp_4r_s = cpp_ranks_s[4]
             cpp_4r_gib = cpp_ranks_gib[4]
@@ -243,6 +246,7 @@ def load_summary(summary_path: Path | None) -> Dict[str, Any]:
             "cpp_ranks_s": cpp_ranks_s,
             "cpp_ranks_gib": cpp_ranks_gib,
             "cpp_timed_out": timed_out,
+            "cpp_d8_cap_s": float(cpp_d8_to["wall_s"]) if timed_out and cpp_d8_to else None,
             "rs_s": rs_s,
             "rs_min_s": rs_min,
             "rs_max_s": rs_max,
@@ -257,11 +261,13 @@ def load_summary(summary_path: Path | None) -> Dict[str, Any]:
 
     stage_share: Dict[str, Any] = {}
     for did in ("muncie", "spring_creek", "ras70_mosaic", "lake_maurepas"):
-        d8_capped = (did, "d8flowdir") in timeouts
+        cpp_d8_to = timeouts.get((did, "taudem-cpp-5.3.7", "separate", "d8flowdir", 4))
+        has_completed_d8 = (did, "taudem-cpp-5.3.7", "separate", "d8flowdir", 4) in by
+        d8_capped = (not has_completed_d8) and (cpp_d8_to is not None)
         cpp_d: Dict[str, Any] = {
             "pitremove": float(by[(did, "taudem-cpp-5.3.7", "separate", "pitremove", 4)]["median_s"]),
-            "d8flowdir": float(timeouts[(did, "d8flowdir")]["wall_s"])
-            if d8_capped
+            "d8flowdir": float(cpp_d8_to["wall_s"])
+            if d8_capped and cpp_d8_to is not None
             else float(by[(did, "taudem-cpp-5.3.7", "separate", "d8flowdir", 4)]["median_s"]),
             "aread8": 0.0
             if d8_capped
@@ -275,7 +281,12 @@ def load_summary(summary_path: Path | None) -> Dict[str, Any]:
         }
         stage_share[did] = {"cpp": cpp_d, "rs6": rs6_d}
 
-    return {"datasets": out_ds, "per_step_ras70": per_step_ras70, "stage_share_chain3": stage_share}
+    return {
+        "datasets": out_ds,
+        "per_step_ras70": per_step_ras70,
+        "stage_share_chain3": stage_share,
+        "is_embedded": False,
+    }
 
 
 def spread_labels_linear(
@@ -555,10 +566,16 @@ def render_4panel_figure(
             else None,
         )
 
+    completed_cpp_s = [data[st["id"]]["cpp_4r_s"] for st in DATASET_STYLES if not data[st["id"]]["cpp_timed_out"]]
+    lm_d = data["lake_maurepas"]
+    cpp_note = (
+        f"C++ TauDEM 5.3.7 ({min(completed_cpp_s):.1f} s – {max(completed_cpp_s):,.0f} s"
+        + (f"; Maurepas >{lm_d['cpp_4r_s']:,.0f} s cap*)" if lm_d["cpp_timed_out"] else ")")
+    )
     ax_time.text(
         1.05,
         2900.0,
-        "C++ TauDEM 5.3.7 (1.0 s – 1,782 s; Maurepas >1,630 s cap*)",
+        cpp_note,
         fontsize=7.2 * font_scale,
         color=SLATE_MID,
         style="italic",
@@ -618,13 +635,18 @@ def render_4panel_figure(
             else None,
         )
 
-    m_s8 = data["muncie"]["cpp_4r_s"] / data["muncie"]["rs_s"][8]
-    sc_s8 = data["spring_creek"]["cpp_4r_s"] / data["spring_creek"]["rs_s"][8]
+    completed_lidar = [k for k in ("muncie", "spring_creek", "ras70_mosaic") if not data[k]["cpp_timed_out"]]
+    lidar_s8 = [data[k]["cpp_4r_s"] / data[k]["rs_s"][8] for k in completed_lidar]
+    lm_s8 = data["lake_maurepas"]["cpp_4r_s"] / data["lake_maurepas"]["rs_s"][8]
+    lm_line = (
+        f"*Maurepas (608M): >{lm_s8:.0f}× vs cap (>{10800.0 / data['lake_maurepas']['rs_s'][8]:.0f}× vs 3h Linux)"
+        if data["lake_maurepas"]["cpp_timed_out"]
+        else f"Maurepas (608M): {lm_s8:.0f}× vs C++ 4r"
+    )
     ax_spd.text(
         3.55,
         10.2,
-        f"36M–83M LiDAR at 8T: {sc_s8:.0f}×–{m_s8:.0f}× vs C++ 4r\n"
-        f"*Maurepas (608M): >65× vs 20m cap (>433× vs 3h Linux)",
+        f"36M–83M LiDAR at 8T: {min(lidar_s8):.0f}×–{max(lidar_s8):.0f}× vs C++ 4r\n{lm_line}",
         fontsize=6.9 * font_scale,
         color=SLATE_DARK,
         va="center",
@@ -697,17 +719,25 @@ def render_4panel_figure(
         )
 
     lidar_ids = ["muncie", "spring_creek", "ras70_mosaic", "lake_maurepas"]
+    eff4_vals = [100.0 * data[k]["rs_s"][1] / (4 * data[k]["rs_s"][4]) for k in lidar_ids]
     eff6_vals = [100.0 * data[k]["rs_s"][1] / (6 * data[k]["rs_s"][6]) for k in lidar_ids]
     cap6_vals = [100.0 * data[k]["rs_s"][8] / data[k]["rs_s"][6] for k in lidar_ids]
     cap4_vals = [100.0 * data[k]["rs_s"][8] / data[k]["rs_s"][4] for k in lidar_ids]
+    logan_eff4 = 100.0 * data["logan"]["rs_s"][1] / (4 * data["logan"]["rs_s"][4])
+    r70_eff2 = 100.0 * data["ras70_mosaic"]["rs_s"][1] / (2 * data["ras70_mosaic"]["rs_s"][2])
+    extra_eff_line = (
+        f"• RAS70 2T {r70_eff2:.0f}%: tiled Priority-Flood L3 cache"
+        if r70_eff2 > 100.0
+        else f"• Logan 1.6M at 4T: {logan_eff4:.0f}% eff."
+    )
     ax_eff.text(
         1.00,
         4.5,
-        f"36M–608M LiDAR:\n"
+        f"36M–608M LiDAR (Logan 1.6M: {logan_eff4:.0f}% at 4T):\n"
         f"• 6T (typical): {min(cap6_vals):.0f}–{max(cap6_vals):.0f}% of 8T ({min(eff6_vals):.0f}–{max(eff6_vals):.0f}% eff.)\n"
-        f"• 4T (batch): {min(cap4_vals):.0f}–{max(cap4_vals):.0f}% of 8T (77–95% eff.)\n"
-        f"• 2T >100%: tiled Priority-Flood L3 cache",
-        fontsize=6.6 * font_scale,
+        f"• 4T: {min(cap4_vals):.0f}–{max(cap4_vals):.0f}% of 8T ({min(eff4_vals):.0f}–{max(eff4_vals):.0f}% eff.)\n"
+        f"{extra_eff_line}",
+        fontsize=6.5 * font_scale,
         color=SLATE_DARK,
         va="bottom",
         bbox={"boxstyle": "round,pad=0.26", "facecolor": BG_CARD, "edgecolor": BORDER_COLOR, "alpha": 0.95},
@@ -801,12 +831,14 @@ def render_4panel_figure(
             else None,
         )
 
+    pct_savings = [100.0 * (1.0 - data[st["id"]]["rs_gib"][8] / data[st["id"]]["cpp_4r_gib"]) for st in DATASET_STYLES]
+    lm_cpp_tag = "partial C++" if data["lake_maurepas"]["cpp_timed_out"] else "C++"
     ax_mem.text(
         1.05,
-        10.2,
-        f"72–77% lower peak RAM than C++ on all 5 DEMs\n"
-        f"(Maurepas 608M: {data['lake_maurepas']['rs_gib'][8]:.2f} vs {data['lake_maurepas']['cpp_4r_gib']:.1f} GiB; flat 1T→8T)",
-        fontsize=6.9 * font_scale,
+        10.8,
+        f"{min(pct_savings):.0f}–{max(pct_savings):.0f}% lower peak RAM than C++ (fused pipeline)\n"
+        f"(Maurepas 608M: {data['lake_maurepas']['rs_gib'][8]:.2f} vs {data['lake_maurepas']['cpp_4r_gib']:.1f} GiB {lm_cpp_tag}; flat 1T→8T)",
+        fontsize=6.7 * font_scale,
         color=SLATE_DARK,
         va="center",
         bbox={"boxstyle": "round,pad=0.28", "facecolor": BG_CARD, "edgecolor": BORDER_COLOR, "alpha": 0.94},
@@ -823,30 +855,34 @@ def render_4panel_figure(
     ax_mem.set_ylabel("Peak working set (GiB)", fontsize=8.5 * font_scale, color=SLATE_DARK)
 
     # ---- Footer ----
+    lm_pit_s = bundle["stage_share_chain3"]["lake_maurepas"]["cpp"]["pitremove"]
+    lm_d8_s = bundle["stage_share_chain3"]["lake_maurepas"]["cpp"]["d8flowdir"]
+    lm_tot_s = data["lake_maurepas"]["cpp_4r_s"]
+    lm_gib = data["lake_maurepas"]["cpp_4r_gib"]
     if layout_mode == "square":
         footer = (
             "Measured medians (n = 5 interleaved rounds, warm-up discarded) on quiet 8-core Xeon W-1370P Windows 11 host (B: NVMe).\n"
             "taudem-fast 0.1.1 (fused pipeline, --mode in-memory) vs C++ TauDEM 5.3.7 + MS-MPI (summed worker PeakWorkingSetSize; 1 GiB = 1,024 MiB).\n"
-            "*Lake Maurepas C++ 4r: PitRemove 430 s (19.6 GiB) + D8FlowDir hit 1,200 s cap (>1,630 s lower bound; >10,800 s in prior 3 h Linux run).\n"
-            "All 5 DEMs × 5 thread counts verified exact (0 differing cells, 0 mask mismatch) across 1–8 threads and vs C++ TauDEM."
+            f"*Lake Maurepas C++ 4r: PitRemove {lm_pit_s:.0f} s ({lm_gib:.1f} GiB observed peak) + D8FlowDir stopped at {lm_d8_s:,.0f} s cap (>{lm_tot_s:,.0f} s; AreaD8 unrun).\n"
+            "All 5 DEMs × 5 thread counts verified exact (0 differing cells, 0 mask mismatch) across 1–8 threads; exact vs C++ TauDEM on completed terrains (see report)."
         )
-        foot_fs = 6.8 * font_scale
+        foot_fs = 6.7 * font_scale
     elif layout_mode in ("linkedin", "x"):
         footer = (
             "taudem-fast 0.1.1 (fused pipeline, --mode in-memory, n = 5 medians) vs C++ TauDEM 5.3.7 + MS-MPI on quiet 8-core Xeon W-1370P Windows 11 host.\n"
-            "*Lake Maurepas C++ 4r: PitRemove 430 s (19.6 GiB) + D8FlowDir hit 1,200 s cap (>1,630 s lower bound). "
-            "Memory = Windows kernel PeakWorkingSetSize (summed across C++ MPI ranks); 1 GiB = 1,024 MiB. Cross-thread output exact across 1–8 threads."
+            f"*Lake Maurepas C++ 4r: PitRemove {lm_pit_s:.0f} s ({lm_gib:.1f} GiB observed peak) + D8FlowDir stopped at {lm_d8_s:,.0f} s cap (>{lm_tot_s:,.0f} s; AreaD8 unrun). "
+            "Memory = Windows kernel PeakWorkingSetSize (summed across C++ MPI ranks); 1 GiB = 1,024 MiB. Cross-thread exact across 1–8 threads."
         )
-        foot_fs = 6.8 * font_scale
+        foot_fs = 6.7 * font_scale
     else:
         footer = (
-            "Measured medians (n = 5 interleaved rounds, warm-up discarded) on quiet 8-core Xeon W-1370P Windows 11 host (24 GiB RAM, B: virtio-SCSI NVMe); "
-            "100% cross-thread exact across 1–8 threads.\n"
-            "C++ TauDEM 5.3.7 + MS-MPI ran on the same host (all 5 ranks on Logan & Spring Creek; 4 ranks on Muncie, RAS 7.0 mosaic, and Maurepas). "
-            "*Lake Maurepas C++ 4r: PitRemove 430 s (19.6 GiB) + D8FlowDir hit 1,200 s cap (>1,630 s lower bound).\n"
+            "Measured medians (n = 5 interleaved rounds, warm-up discarded) on quiet 8-core Xeon W-1370P Windows 11 host (24 GiB RAM, B: NVMe); "
+            "cross-thread exact across 1–8 threads (exact vs C++ on completed terrains; see report).\n"
+            f"C++ TauDEM 5.3.7 + MS-MPI on same host (1–8r Logan/Spring Crk; 4r Muncie/RAS70/Maurepas). "
+            f"*Maurepas C++ 4r: PitRemove {lm_pit_s:.0f} s ({lm_gib:.1f} GiB peak) + D8FlowDir stopped at {lm_d8_s:,.0f} s cap (>{lm_tot_s:,.0f} s; AreaD8 unrun).\n"
             "Memory = Windows kernel PeakWorkingSetSize (single process for taudem-fast; summed worker processes for C++ MPI), 1 GiB = 1,024 MiB."
         )
-        foot_fs = 7.1 * font_scale
+        foot_fs = 6.9 * font_scale
 
     fig.text(
         0.025,
@@ -882,6 +918,14 @@ def render_per_step_figure(
     ax_dom = fig.add_subplot(gs[0, 0])
     ax_tools = fig.add_subplot(gs[0, 1])
 
+    share = bundle["stage_share_chain3"]
+    completed_cpp_d8_pcts = [
+        100.0 * share[k]["cpp"]["d8flowdir"] / (share[k]["cpp"]["pitremove"] + share[k]["cpp"]["d8flowdir"] + share[k]["cpp"]["aread8"])
+        for k in ("muncie", "spring_creek", "ras70_mosaic", "lake_maurepas")
+        if not share[k]["cpp"].get("d8_capped")
+    ]
+    pit_2t_scale = bundle["per_step_ras70"]["pitremove"][1] / bundle["per_step_ras70"]["pitremove"][2]
+
     fig.text(
         0.025,
         0.955,
@@ -894,14 +938,13 @@ def render_per_step_figure(
     fig.text(
         0.025,
         0.892,
-        "Left: C++ spends 90–99.6% of wall time in D8FlowDir flat resolution; taudem-fast balances all three stages. Right: scaling across all 7 ported tools (83.2M cells).",
-        fontsize=8.8,
+        f"Left: On completed chains, C++ spends {min(completed_cpp_d8_pcts):.0f}–{max(completed_cpp_d8_pcts):.1f}% of wall time in D8FlowDir flat resolution; taudem-fast balances all three stages. Right: 7-tool scaling (83.2M cells).",
+        fontsize=8.6,
         color=SLATE_MID,
         va="top",
     )
 
-    # Panel A: Horizontal stacked bar share (log-time labels) for C++ 4r vs taudem-fast 6T
-    share = bundle["stage_share_chain3"]
+    # Panel A: Horizontal stacked bar share for completed chains; hatched stopped bar for capped Maurepas C++
     labels = [
         "Muncie 35.8M\n(73% flat)",
         "Spring Crk 55.5M\n(13% flat)",
@@ -925,18 +968,45 @@ def render_per_step_figure(
         for offset, key, tag in [(+h / 2 + 0.02, "cpp", "C++ 4r"), (-h / 2 - 0.02, "rs6", "Rust 6T")]:
             st = share[did][key]
             tot = st["pitremove"] + st["d8flowdir"] + st["aread8"]
-            p_pit = 100.0 * st["pitremove"] / tot
-            p_d8 = 100.0 * st["d8flowdir"] / tot
-            p_ad8 = 100.0 * st["aread8"] / tot
             y = y_pos[i] + offset
-            ax_dom.barh(y, p_pit, height=h, left=0, color=c_pit, edgecolor="white", linewidth=0.6, zorder=3)
-            ax_dom.barh(y, p_d8, height=h, left=p_pit, color=c_d8, edgecolor="white", linewidth=0.6, zorder=3)
-            ax_dom.barh(y, p_ad8, height=h, left=p_pit + p_d8, color=c_ad8, edgecolor="white", linewidth=0.6, zorder=3)
-            tot_lbl = f">{tot:.0f}s*" if st.get("d8_capped") else (f"{tot:.0f}s" if tot >= 100 else f"{tot:.2f}s")
-            ax_dom.text(101.5, y, f"{tag}: {tot_lbl}", va="center", ha="left", fontsize=7.6, color=SLATE_DARK, fontweight="bold" if key == "rs6" else "normal")
-            if p_d8 >= 22:
-                pct_txt = f"{p_d8:.1f}%" if p_d8 > 99.0 else f"{p_d8:.0f}%"
-                ax_dom.text(p_pit + p_d8 / 2, y, pct_txt, va="center", ha="center", fontsize=7.2, color="white", fontweight="bold", zorder=4)
+            if st.get("d8_capped"):
+                # Do not normalize an unfinished run into completed-chain percentages; show hatched stopped bar.
+                ax_dom.barh(
+                    y,
+                    100.0,
+                    height=h,
+                    left=0,
+                    color="#E2E8F0",
+                    edgecolor=c_d8,
+                    linewidth=1.0,
+                    hatch="///",
+                    zorder=3,
+                )
+                ax_dom.text(
+                    50.0,
+                    y,
+                    f"Stopped at {st['d8flowdir']:,.0f}s D8 cap (Pit {st['pitremove']:.0f}s; AreaD8 unrun)",
+                    va="center",
+                    ha="center",
+                    fontsize=6.6,
+                    color=SLATE_DARK,
+                    fontweight="bold",
+                    bbox={"boxstyle": "round,pad=0.14", "facecolor": BG_CARD, "edgecolor": "none", "alpha": 0.92},
+                    zorder=4,
+                )
+                ax_dom.text(101.5, y, f"{tag}: >{tot:.0f}s*", va="center", ha="left", fontsize=7.6, color=SLATE_DARK)
+            else:
+                p_pit = 100.0 * st["pitremove"] / tot
+                p_d8 = 100.0 * st["d8flowdir"] / tot
+                p_ad8 = 100.0 * st["aread8"] / tot
+                ax_dom.barh(y, p_pit, height=h, left=0, color=c_pit, edgecolor="white", linewidth=0.6, zorder=3)
+                ax_dom.barh(y, p_d8, height=h, left=p_pit, color=c_d8, edgecolor="white", linewidth=0.6, zorder=3)
+                ax_dom.barh(y, p_ad8, height=h, left=p_pit + p_d8, color=c_ad8, edgecolor="white", linewidth=0.6, zorder=3)
+                tot_lbl = f"{tot:.0f}s" if tot >= 100 else f"{tot:.2f}s"
+                ax_dom.text(101.5, y, f"{tag}: {tot_lbl}", va="center", ha="left", fontsize=7.6, color=SLATE_DARK, fontweight="bold" if key == "rs6" else "normal")
+                if p_d8 >= 22:
+                    pct_txt = f"{p_d8:.1f}%" if p_d8 > 99.0 else f"{p_d8:.0f}%"
+                    ax_dom.text(p_pit + p_d8 / 2, y, pct_txt, va="center", ha="center", fontsize=7.2, color="white", fontweight="bold", zorder=4)
 
     ax_dom.set_yticks(y_pos)
     ax_dom.set_yticklabels(labels, fontsize=8.3, color=SLATE_DARK)
@@ -944,24 +1014,25 @@ def render_per_step_figure(
     ax_dom.set_xlim(0, 138)
     ax_dom.set_xticks([0, 20, 40, 60, 80, 100])
     ax_dom.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{int(v)}%"))
-    ax_dom.set_xlabel("Share of 3-step chain wall time (%)", fontsize=8.5, color=SLATE_DARK)
-    ax_dom.set_title("A. Stage Time Share: C++ 4r vs taudem-fast 6T (separate)", fontsize=9.8, fontweight="bold", color=NAVY, loc="left", pad=8)
+    ax_dom.set_xlabel("Share of completed 3-step chain wall time (%)", fontsize=8.5, color=SLATE_DARK)
+    ax_dom.set_title("A. Stage Time Share (Completed Chains): C++ 4r vs taudem-fast 6T", fontsize=9.5, fontweight="bold", color=NAVY, loc="left", pad=8)
 
     bar_handles = [
         plt.Rectangle((0, 0), 1, 1, facecolor=c_pit, label="PitRemove"),
         plt.Rectangle((0, 0), 1, 1, facecolor=c_d8, label="D8FlowDir (flat routing)"),
         plt.Rectangle((0, 0), 1, 1, facecolor=c_ad8, label="AreaD8"),
+        plt.Rectangle((0, 0), 1, 1, facecolor="#E2E8F0", edgecolor=c_d8, hatch="///", label="Stopped at timeout cap"),
     ]
     fig.legend(
         handles=bar_handles,
         loc="upper left",
         bbox_to_anchor=(0.125, 0.842),
-        ncol=3,
+        ncol=4,
         frameon=True,
         facecolor=BG_SUBTLE,
         edgecolor=BORDER_COLOR,
-        fontsize=7.8,
-        columnspacing=1.2,
+        fontsize=7.6,
+        columnspacing=1.0,
         borderpad=0.35,
     )
 
@@ -1008,12 +1079,13 @@ def render_per_step_figure(
     ax_tools.set_xlabel("RAYON_NUM_THREADS (p)", fontsize=8.5, color=SLATE_DARK)
     ax_tools.set_ylabel("Speedup vs 1 thread (T₁ / Tₚ)", fontsize=8.5, color=SLATE_DARK)
 
+    lm_cpp = share["lake_maurepas"]["cpp"]
     fig.text(
         0.025,
         0.022,
-        "Measured medians (n = 5) on quiet 8-core Xeon W-1370P Windows 11 host. *Lake Maurepas C++ 4r: PitRemove finished in 430 s; D8FlowDir hit the 1,200 s cap.\n"
-        "pitremove exceeds linear scaling at 2T–6T (2.77× at 2T) because T >= 2 switches from whole-grid to tile-parallel 512×512 Priority-Flood with L2/L3 cache locality.",
-        fontsize=7.3,
+        f"Measured medians (n = 5) on quiet 8-core Xeon W-1370P Windows 11 host. *Lake Maurepas C++ 4r: PitRemove finished in {lm_cpp['pitremove']:.0f} s; D8FlowDir stopped at the {lm_cpp['d8flowdir']:,.0f} s cap (AreaD8 unrun; excluded from percentage shares).\n"
+        f"pitremove exceeds linear scaling at 2T–6T ({pit_2t_scale:.2f}× at 2T) because T >= 2 switches from whole-grid to tile-parallel 512×512 Priority-Flood with L2/L3 cache locality.",
+        fontsize=7.2,
         color=SLATE_MUTED,
         va="bottom",
         ha="left",
