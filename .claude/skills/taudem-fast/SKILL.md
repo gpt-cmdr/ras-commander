@@ -70,7 +70,15 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
   `--emulate-ranks N` (standalone `streamnet` defaults to 1; `delineate`
   defaults to 8). Every other tool's output is independent of rank and
   thread counts.
-- **Threads:** `RAYON_NUM_THREADS` limits workers. Results do not depend on it.
+- **Threads:** `RAYON_NUM_THREADS` limits workers. Results do not depend on it
+  (verified cross-thread exact across `1–8` threads) and peak memory stays flat
+  across `1–8` threads (`72%–77%` below C++ TauDEM). On 8+ core hosts,
+  `RAYON_NUM_THREADS=6` is typically the best single-job balance of speed and
+  efficiency (`88%–91%` of 8-thread pipeline speed at `65%–83%` efficiency on
+  `36 M–608 M` DEMs); `RAYON_NUM_THREADS=4` is typically preferred for
+  concurrent multi-terrain batches or smaller (`< 5 M` cells) DEMs. This is
+  typical, not universal (depends on DEM size, flat fraction, host cores, and
+  concurrency; see `bench/results/2026-12-04-thread-scaling.md`).
 - Output conventions match TauDEM: fel Float32 nodata `-3e38`, p and src
   Int16 nodata `-32768`, sd8 and ad8 Float32 nodata `-1`, D8 direction 1 =
   east, counterclockwise. Outputs are tiled Deflate GeoTIFF (BigTIFF when
