@@ -544,8 +544,9 @@ single-row `5,908`-cell `NaN` artifact in the single CLB-04 C++ `5.3.7` Muncie
   speed (`86%–99%` across all seven standalone tools on `36 M–608 M` terrains,
   and `87.5%–98.5%` on the `83.2 M` HEC-RAS 7.0 mosaic) at **`65%–83%`**
   parallel efficiency on `36 M–608 M` LiDAR terrains while leaving cores free
-  for the OS and I/O. As a **practical heuristic** (concurrent multi-terrain
-  batches were not directly benchmarked), **`RAYON_NUM_THREADS=4`** is
+  for the OS and I/O. As **practical guidance** rather than a directly measured
+  optimum (concurrent multi-terrain batches were not directly benchmarked, and
+  only one benchmarked DEM was under `5 M` cells), **`RAYON_NUM_THREADS=4`** is
   typically preferred for concurrent batches on shared hosts — where
   `36 M–608 M` LiDAR terrains retain **`77%–95%`** fused-pipeline efficiency —
   as well as for smaller `< 5 M`-cell DEMs (where parallel efficiency drops
@@ -556,12 +557,12 @@ single-row `5,908`-cell `NaN` artifact in the single CLB-04 C++ `5.3.7` Muncie
 - **Peak memory (fused D8 pipeline):** `taudem-fast` fused `pipeline` uses
   **`72%–77%` less peak working set** than 4-rank C++ TauDEM 5.3.7 on the four
   completed datasets (`0.75 GiB` vs `3.32 GiB` on 83.2 M RAS 7.0 mosaic) and
-  `−74%` against the `19.61 GiB` observed peak of the partial C++ run on 608 M
-  Lake Maurepas (`5.18 GiB`), and remains flat across `1–8` threads, whereas
-  C++ memory grows with every added MPI rank (`+35%` from 1r to 8r on Spring
-  Creek). (Standalone `pitremove` steps up once from `1T` to `2T` when
-  tile-parallel Priority-Flood activates; C++ D-infinity memory was not
-  measured.)
+  `−74%` against the `19.61 GiB` highest observed peak before timeout on the
+  partial C++ run for 608 M Lake Maurepas (`5.18 GiB`), and remains flat across
+  `1–8` threads, whereas C++ memory grows with every added MPI rank (`+35%`
+  from 1r to 8r on Spring Creek). (Standalone `pitremove` steps up once from
+  `1T` to `2T` when tile-parallel Priority-Flood activates — e.g.,
+  `0.161 → 0.240 GiB` on Muncie — and C++ D-infinity memory was not measured.)
 - **Full report, figures, & benchmark harness:**
   [2026-12-04-thread-scaling.md](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/2026-12-04-thread-scaling.md).
   Figures in this page can be regenerated from the recorded measurements (or a

@@ -80,16 +80,17 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
   For the fused D8 `pipeline`, peak working set stayed flat across `1–8`
   threads and `72%–77%` below 4-rank C++ TauDEM 5.3.7 (including the partial
   C++ run on 608 M Lake Maurepas; standalone `pitremove` steps up once from
-  `1T` to `2T` when tile-parallel Priority-Flood activates, and C++ D-infinity
-  memory was not measured). On 8+ core hosts, `RAYON_NUM_THREADS=6` is
-  typically the best single-job balance of speed and efficiency (`88%–91%` of
-  8-thread fused-pipeline speed at `65%–83%` efficiency on `36 M–608 M` DEMs).
-  As a practical heuristic (concurrent multi-terrain batches were not directly
-  benchmarked, and small-DEM efficiency is lower — e.g., `41%` at `4T` on
-  `1.64 M` Logan vs `77%–95%` on `36 M–608 M` terrains), `RAYON_NUM_THREADS=4`
-  is typically preferred for concurrent batches or `< 5 M`-cell DEMs. Treat
-  these settings as typical, not universal (depends on DEM size, flat fraction,
-  host cores, and concurrency; see the
+  `1T` to `2T` when tile-parallel Priority-Flood activates — e.g.,
+  `0.161 → 0.240 GiB` on Muncie — and C++ D-infinity memory was not measured).
+  On 8+ core hosts, `RAYON_NUM_THREADS=6` is typically the best single-job
+  balance of speed and efficiency (`88%–91%` of 8-thread fused-pipeline speed
+  at `65%–83%` efficiency on `36 M–608 M` DEMs). As practical guidance
+  (concurrent multi-terrain batches were not directly benchmarked, and only
+  one benchmarked DEM was under `5 M` cells — `1.64 M` Logan, at `41%`
+  efficiency at `4T` vs `77%–95%` on `36 M–608 M` terrains),
+  `RAYON_NUM_THREADS=4` is typically preferred for concurrent batches or
+  `< 5 M`-cell DEMs. Treat these settings as typical, not universal (depends
+  on DEM size, flat fraction, host cores, and concurrency; see the
   [2026-12-04 thread-scaling report](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/2026-12-04-thread-scaling.md)).
 - Output conventions match TauDEM: fel Float32 nodata `-3e38`, p and src
   Int16 nodata `-32768`, sd8 and ad8 Float32 nodata `-1`, D8 direction 1 =
