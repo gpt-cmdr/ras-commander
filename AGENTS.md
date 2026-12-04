@@ -124,6 +124,13 @@ This file is the canonical shared instruction contract for repository-local codi
 - Do not change the default behavior of fast-hdf, fast-map or fast-dss through the
   engine registry. A new engine adds its equivalence check with
   `RasEngineQualification.register_engine`.
+- When running fast-mesh (directly or through `GeomMeshEngine.build_mesh`), set
+  `FAST_MESH_THREADS=4` as the default when the host has 4 or more cores, and use fewer
+  threads on smaller hosts. Four threads is typically the best balance of performance and
+  efficiency (typical, not universal; measured on an 8-core Windows host: `84%–98%` of
+  8-thread speed, `36%–44%` parallel efficiency vs `19%–26%` at 8 threads, limited beyond
+  4 threads by single-threaded triangulation and HDF writing). Results are byte-identical
+  at any thread count.
 - Details: `docs/native-engine.md#mesh-engine`, `docs/user-guide/fast-mesh-validation.md`,
   `ras_commander/geom/AGENTS.md`.
 
