@@ -11,10 +11,10 @@ backwards compatibility and always tracks the latest Ras8 beta. Only
 ``Ras8Install.SUPPORTED_BUILD`` is supported.
 
 Usage:
-    from ras_commander.ras8 import Ras8Cli, Ras8Install, init_ras8_project
+    from ras_commander.ras8 import Ras8Cli, Ras8Examples, init_ras8_project
 
-    installs = Ras8Install.find_installations()
-    ras8 = init_ras8_project("C:/models/Tulsa")          # work on a copy
+    folder = Ras8Examples.extract_project("Culverts Example - Tulsa")
+    ras8 = init_ras8_project(folder)
     plan_file = ras8.plan_df.loc[0, "plan_file"]
     result = ras8.project_folder / "Results" / "Run 1.h5"
     Ras8Cli.plan_solve(plan_file, result, if_exists="force", ras_object=ras8)
@@ -23,6 +23,7 @@ Usage:
 """
 
 from .Ras8Cli import Ras8Cli, Ras8CliError, Ras8CliResult
+from .Ras8Examples import Ras8Examples
 from .Ras8Install import SUPPORTED_BUILD, Ras8Install, Ras8NotFoundError
 from .Ras8Prj import Ras8Prj, init_ras8_project
 
@@ -30,6 +31,7 @@ __all__ = [
     "Ras8Cli",
     "Ras8CliError",
     "Ras8CliResult",
+    "Ras8Examples",
     "Ras8Install",
     "Ras8NotFoundError",
     "SUPPORTED_BUILD",

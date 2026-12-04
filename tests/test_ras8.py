@@ -3,8 +3,8 @@
 Offline tests build a project folder shaped like HEC's Ras8 samples (layout
 and ``.ras`` XML confirmed on "Culverts Example - Tulsa" and "Tabletop" with
 build 0.1.0.5048) and check CLI argument construction. ``test_live_version``
-runs when a Ras8 install is discoverable. The end-to-end test downloads a HEC
-sample, solves it, and maps it; it runs only with
+runs when a Ras8 install is discoverable. The end-to-end test extracts a HEC
+sample through ``Ras8Examples``, solves it, and maps it; it runs only with
 ``RAS_COMMANDER_RUN_RAS8_LIVE=1``.
 """
 
@@ -21,6 +21,7 @@ from ras_commander.ras8 import (
     SUPPORTED_BUILD,
     Ras8Cli,
     Ras8CliError,
+    Ras8Examples,
     Ras8Install,
     Ras8NotFoundError,
     Ras8Prj,
@@ -258,8 +259,7 @@ def test_live_version_and_help():
     reason="Set RAS_COMMANDER_RUN_RAS8_LIVE=1 with a Ras8 install to run",
 )
 def test_live_sample_solve_and_map(tmp_path: Path):
-    project = tmp_path / "Tulsa"
-    Ras8Cli.sample_pull("Culverts Example - Tulsa", project)
+    project = Ras8Examples.extract_project("Culverts Example - Tulsa", output_path=tmp_path)
     ras8 = init_ras8_project(project)
 
     # Offline reader agrees with Ras8's own view of the project.

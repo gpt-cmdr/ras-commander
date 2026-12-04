@@ -46,6 +46,15 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   `RAS_COMMANDER_RAS8_EXE`, `RAS_COMMANDER_RAS8_ROOT`, then
   `%LOCALAPPDATA%\CLB\hec-ras-8\<build>`. The newest build wins; any build
   other than `SUPPORTED_BUILD` logs a warning.
+- `Ras8Examples` - the Ras8 counterpart of `RasExamples`: `get_example_projects()`,
+  `list_projects()`, `list_categories()`, `extract_project()`,
+  `is_project_extracted()`, `clean_projects_directory()`, plus
+  `download_project()`. Samples come from HEC's example server through
+  `ras sample pull`, are verified against the manifest SHA-256 and length,
+  and are cached once per manifest under `<user data dir>/ras8_examples`.
+  Extraction copies the pristine cache. `PROJECT_STATUS` records how each
+  sample behaves on `SUPPORTED_BUILD`; re-run the qualification and update it
+  with every new beta.
 - `Ras8Cli` - the only code path that launches Ras8 executables. Arguments
   go as a list, never through a shell. Info methods return parsed JSON.
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
@@ -68,9 +77,11 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
 - `migrate ... --generate-1d-lines if-needed|yes` saves lines into the
   source 6.x HDF files. `Ras8Cli` refuses this unless
   `allow_source_modification=True`.
-- HEC's "Tabletop" sample fails to prepare on this build (its boundary
-  condition does not cover the plan window). "Culverts Example - Tulsa"
-  prepares, solves (about 20 s), and maps.
+- Sample qualification (`project solve` on every HEC sample): Tulsa, Muncie
+  2025, and Tuolumne River solve; Escondida and Iao solve one plan each (other
+  geometries lack terrain or Manning's n associations); Berryessa goes
+  unstable; Tabletop's boundary condition does not cover its plan window.
+  Details are in `Ras8Examples.PROJECT_STATUS`.
 - `migrate project` on RasExamples "Muncie" (6.x) succeeds in about 2 s and
   `init_ras8_project` loads the result, but the migrated plans have no
   boundary-condition association and the geometries have no terrain or
