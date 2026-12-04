@@ -4,6 +4,7 @@ These tests cover file-cache behavior, not HEC-RAS model semantics or execution.
 """
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import io
@@ -19,6 +20,12 @@ import pytest
 from ras_commander import RasExamples
 
 
+@pytest.fixture(autouse=True)
+def download_dependencies(request):
+    if request.node.name != "test_valid_cache_needs_no_writable_lock_or_requests":
+        pytest.importorskip("requests")
+
+
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setattr(RasExamples, "_user_data_dir", tmp_path)
@@ -28,17 +35,18 @@ def cache(tmp_path, monkeypatch):
     return tmp_path / "Example_Projects_7_0.zip"
 
 
-def archive_bytes():
+def archive_bytes(project="Project", padding=0):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
         archive.writestr(
-            zipfile.ZipInfo("Category/Project/example.prj"), "synthetic cache fixture"
+            zipfile.ZipInfo(f"Category/{project}/example.prj"),
+            "synthetic cache fixture" + "x" * padding,
         )
     return stream.getvalue()
 
 
 @contextmanager
-def serve_archive(payload, *, pause=False, status=200, advertised_size=None):
+def serve_archive(payload, *, pause=False, status=200, advertised_size=None, pause_timeout=20):
     started = threading.Event()
     release = threading.Event()
     requests = []
@@ -46,19 +54,20 @@ def serve_archive(payload, *, pause=False, status=200, advertised_size=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            body = payload(self.path) if callable(payload) else payload
             self.send_response(status)
             self.send_header("Content-Length", str(
-                len(payload) if advertised_size is None else advertised_size
+                len(body) if advertised_size is None else advertised_size
             ))
             self.end_headers()
-            split = len(payload) // 2
+            split = len(body) // 2
             try:
-                self.wfile.write(payload[:split])
+                self.wfile.write(body[:split])
                 self.wfile.flush()
                 started.set()
                 if pause:
-                    release.wait(20)
-                self.wfile.write(payload[split:])
+                    release.wait(pause_timeout)
+                self.wfile.write(body[split:])
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             self.close_connection = True
@@ -116,8 +125,10 @@ def test_failed_transfer_leaves_no_final_archive_and_can_retry(cache, monkeypatc
     assert zipfile.is_zipfile(cache)
 
 
-def test_replaces_an_incomplete_legacy_cache(cache, monkeypatch):
-    cache.write_bytes(archive_bytes()[:30])
+@pytest.mark.parametrize("damage", ["truncated", "bad-directory"])
+def test_replaces_an_incomplete_legacy_cache(cache, monkeypatch, damage):
+    payload = archive_bytes()
+    cache.write_bytes(payload[:30] if damage == "truncated" else payload.replace(b"PK\x01\x02", b"NOPE"))
     with serve_archive(archive_bytes()) as (url, requests, _, __):
         monkeypatch.setattr(RasExamples, "base_url", url)
         RasExamples.get_example_projects()
@@ -141,14 +152,114 @@ def test_valid_cache_needs_no_writable_lock_or_requests(cache, monkeypatch):
         sidecar.chmod(0o666)
 
 
+def test_stalled_transfer_times_out_cleans_up_and_allows_retry(cache, monkeypatch):
+    module = importlib.import_module("ras_commander.RasExamples")
+    monkeypatch.setattr(module, "_EXAMPLE_DOWNLOAD_TIMEOUT", (0.5, 0.1), raising=False)
+    requests_module = pytest.importorskip("requests")
+    with serve_archive(archive_bytes(), pause=True, pause_timeout=1) as (url, _, __, release):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        try:
+            with pytest.raises(requests_module.exceptions.RequestException):
+                RasExamples.get_example_projects()
+        finally:
+            release.set()
+    assert not cache.exists()
+    assert not list(cache.parent.glob("*.part"))
+    with serve_archive(archive_bytes()) as (url, requests, _, __):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        RasExamples.get_example_projects()
+    assert len(requests) == 1
+    assert zipfile.is_zipfile(cache)
+
+
+def test_concurrent_versions_keep_their_own_archive_and_index(cache, monkeypatch):
+    module = importlib.import_module("ras_commander.RasExamples")
+    lock = module._example_archive_lock
+    first_locked = threading.Event()
+    second_transfer = threading.Event()
+    selected = []
+
+    @contextmanager
+    def scheduled_lock(path):
+        with lock(path):
+            if path.name == cache.name:
+                first_locked.set()
+                # Before the fix, the second version can replace the active
+                # class path while the first call still holds its own ZIP lock.
+                second_transfer.wait(1)
+            yield
+
+    original_load = RasExamples._load_project_data
+
+    def record_index(cls):
+        original_load()
+        selected.append((cls._zip_file_path.name, cls.list_projects("Category")))
+
+    def payload(path):
+        if path.endswith("Example_Projects_6_6.zip"):
+            second_transfer.set()
+            return archive_bytes("Version66")
+        return archive_bytes("Version70")
+
+    monkeypatch.setattr(module, "_example_archive_lock", scheduled_lock)
+    monkeypatch.setattr(RasExamples, "_load_project_data", classmethod(record_index))
+    with serve_archive(payload) as (url, requests, _, __):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(RasExamples.get_example_projects, "7.0")
+            assert first_locked.wait(5)
+            second = pool.submit(RasExamples.get_example_projects, "6.6")
+            first.result(timeout=10)
+            second.result(timeout=10)
+    assert cache.read_bytes() == archive_bytes("Version70")
+    assert (cache.parent / "Example_Projects_6_6.zip").read_bytes() == archive_bytes("Version66")
+    assert set((path, tuple(projects)) for path, projects in selected) == {
+        (cache.name, ("Version70",)), ("Example_Projects_6_6.zip", ("Version66",))
+    }
+    assert len(requests) == 2
+
+
+def test_extract_project_repairs_incomplete_discovered_cache(cache, monkeypatch):
+    cache.write_bytes(archive_bytes()[:30])
+    monkeypatch.setattr(RasExamples, "_legacy_dir", cache.parent / "no-legacy-cache")
+    with serve_archive(archive_bytes()) as (url, requests, _, __):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        project = RasExamples.extract_project("Project", output_path=cache.parent / "extracted")
+    assert (project / "example.prj").read_text() == "synthetic cache fixture"
+    assert len(requests) == 1
+
+
 _WORKER = """
 from pathlib import Path
-import sys
+import os, sys
 from ras_commander import RasExamples
 root = Path(sys.argv[1])
 RasExamples._user_data_dir = root
 RasExamples.csv_file_path = root / 'index.csv'
 RasExamples.base_url = sys.argv[2]
+blocked = Path(sys.argv[3] + '.blocked')
+if os.name == 'nt':
+    import errno, msvcrt
+    original_lock = msvcrt.locking
+    def observe_lock(fd, operation, size):
+        try:
+            return original_lock(fd, operation, size)
+        except OSError as exc:
+            if operation == msvcrt.LK_NBLCK and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                blocked.touch()
+            raise
+    msvcrt.locking = observe_lock
+else:
+    import fcntl
+    original_lock = fcntl.flock
+    def observe_lock(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return original_lock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                blocked.touch()
+        return original_lock(fd, operation)
+    fcntl.flock = observe_lock
 Path(sys.argv[3]).touch()
 RasExamples.get_example_projects()
 assert RasExamples.list_categories() == ['Category']
@@ -162,9 +273,19 @@ def wait_for_file(path):
     assert path.exists(), "Download worker did not reach the cache call"
 
 
+def wait_for_partial_file(cache):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if any(path.stat().st_size > 0 for path in cache.parent.glob("*.part")):
+            return
+        time.sleep(0.02)
+    pytest.fail("Download worker did not write a temporary archive")
+
+
 def test_parallel_processes_wait_for_one_complete_download(cache):
     workers = []
-    with serve_archive(archive_bytes(), pause=True) as (url, requests, started, release):
+    payload = archive_bytes(padding=4 * 1024 * 1024)
+    with serve_archive(payload, pause=True) as (url, requests, started, release):
         try:
             for index in range(2):
                 ready = cache.parent / f"ready-{index}"
@@ -176,6 +297,8 @@ def test_parallel_processes_wait_for_one_complete_download(cache):
                 wait_for_file(ready)
                 if index == 0:
                     assert started.wait(20), "First transfer did not start"
+                    wait_for_partial_file(cache)
+            wait_for_file(cache.parent / "ready-1.blocked")
             # The second caller must wait while the first response is incomplete.
             with pytest.raises(subprocess.TimeoutExpired):
                 workers[1].wait(timeout=0.5)
@@ -185,7 +308,7 @@ def test_parallel_processes_wait_for_one_complete_download(cache):
                 stdout, stderr = worker.communicate(timeout=20)
                 assert worker.returncode == 0, stdout + stderr
             assert len(requests) == 1
-            assert cache.read_bytes() == archive_bytes()
+            assert cache.read_bytes() == payload
         finally:
             release.set()
             for worker in workers:
@@ -195,7 +318,8 @@ def test_parallel_processes_wait_for_one_complete_download(cache):
 
 
 def test_process_exit_releases_lock_and_retry_ignores_partial_file(cache):
-    with serve_archive(archive_bytes(), pause=True) as (url, requests, started, release):
+    payload = archive_bytes(padding=4 * 1024 * 1024)
+    with serve_archive(payload, pause=True) as (url, requests, started, release):
         ready = cache.parent / "ready"
         worker = subprocess.Popen(
             [sys.executable, "-c", _WORKER, str(cache.parent), url, str(ready)],
@@ -203,6 +327,8 @@ def test_process_exit_releases_lock_and_retry_ignores_partial_file(cache):
         )
         try:
             assert started.wait(20), "Interrupted transfer did not start"
+            wait_for_partial_file(cache)
+            assert not cache.exists()
             worker.kill()
             worker.communicate(timeout=20)
             assert not cache.exists()
@@ -212,7 +338,7 @@ def test_process_exit_releases_lock_and_retry_ignores_partial_file(cache):
                 capture_output=True, text=True, timeout=20,
             )
             assert result.returncode == 0, result.stdout + result.stderr
-            assert cache.read_bytes() == archive_bytes()
+            assert cache.read_bytes() == payload
             assert len(requests) == 2
         finally:
             release.set()
