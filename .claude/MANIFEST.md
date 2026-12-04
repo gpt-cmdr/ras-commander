@@ -42,6 +42,8 @@ the HMS repository's `hms-commander` skill. GIS reads current ras2cng/hms2cng gu
 | `ras-land-surface` | shared skill + Claude adapter | `.claude/skills/ras-land-surface/SKILL.md`; `.claude/agents/ras-land-surface.md` |
 | `ras-cloud-native-export` | shared skill + Claude adapter | `.claude/skills/ras-cloud-native-export/SKILL.md`; `.claude/agents/ras-cloud-native-export.md` |
 | `ras-terrain` | shared skill + Claude adapter | `.claude/skills/ras-terrain/SKILL.md`; `.claude/agents/ras-terrain.md` |
+| `taudem-fast` | shared skill (copy of gpt-cmdr/TauDEM-fast) | `.claude/skills/taudem-fast/SKILL.md` |
+| `taudem-fast-validation` | shared skill (copy of gpt-cmdr/TauDEM-fast) | `.claude/skills/taudem-fast-validation/SKILL.md` |
 | `ras-hms-integration` | shared skill + Claude adapter | `.claude/skills/ras-hms-integration/SKILL.md`; `.claude/agents/ras-hms-integration.md` |
 | `ras-consequences` | shared skill + Claude adapter | `.claude/skills/ras-consequences/SKILL.md`; `.claude/agents/ras-consequences.md` |
 | `flood-science-research` | shared skill + Claude adapter | `.claude/skills/flood-science-research/SKILL.md`; `.claude/agents/flood-science-research.md` |
