@@ -16,13 +16,15 @@ accelerates existing `Hdf*` calls. The optional Mapping Engine runs through
 DSS Engine (FAST-DSS) is a backend of the existing `RasDss` methods, and its
 gridded importer replaces HEC-Vortex for gridded data. The experimental
 [Mesh Engine](#mesh-engine) (fast-mesh) is opt-in per project; HEC-RAS stays the
-default mesh engine.
+default mesh engine. The experimental [unsteady engine](#unsteady-engine) (fast-unsteady) is opt-in
+per call; HEC-RAS stays the default unsteady solver.
 
 | Engine | Operation | Python entry points | Installation and status |
 |---|---|---|---|
 | **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
+| **Unsteady Engine** (fast-unsteady, experimental) | Solve 1D, 2D and coupled unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` CLI from the [ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) release archive or crates.io ([install](#unsteady-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
 | **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
 
 ## Choose an engine workflow
@@ -979,6 +981,92 @@ an equivalence check and a fingerprint function without changing the approval st
 - `java` remains the default DSS backend.
 
 fast-preprocess and fast-unsteady are registered as planned.
+
+<a id="unsteady-engine"></a>
+
+## Experimental unsteady engine (fast-unsteady)
+
+!!! warning "Experimental, independent of HEC, not for regulatory use"
+    fast-unsteady (`ras-commander-fast-unsteady`) is an experimental Rust unsteady-flow engine. It
+    is not HEC-RAS, it is independent of HEC, and it is not official HEC software or endorsed by
+    HEC. It is not for regulatory use. HEC-RAS stays the default unsteady solver; run the Rust
+    engine per call and validate each plan against HEC-RAS before relying on it.
+
+fast-unsteady reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes and writes a
+`Results/Unsteady` tree in the plan HDF layout, so the `Hdf*` readers open it like a native run. It
+routes each plan by its content: 1D finite difference, 1D finite volume, 2D diffusion wave, 2D
+SWE-ELM, and a 1D finite-difference reach coupled to one 2D diffusion-wave area. A plan with any
+feature it cannot reproduce (for example a breach or gridded meteorology) is refused before any
+output is written. [Run a plan with it and compare engines](user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
+
+### Evidence and limits (0.1.1-exp)
+
+- **Parity.** The qualified plan classes are listed in the engine repository's equivalence record.
+  With the default oneMKL solver most qualified plans reproduce one-core HEC-RAS 7.0.2 results bit
+  for bit (L1), and the rest are within 0.01 ft (L2). The opt-in faer solver reaches L2 on the
+  qualified 2D diffusion-wave plans and is not qualified on every SWE-ELM plan.
+- **Model size.** The largest qualified 2D model is 5,391 cells. Larger meshes (LWI and eBFE
+  scale) are not yet qualified.
+- **Platforms.** Windows x86-64 is the qualified platform. Linux builds are experimental.
+
+<a id="unsteady-thread-scaling"></a>
+
+#### Thread scaling and peak memory (qualified parity cases)
+
+Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P, 24 GB
+RAM): fast-unsteady 0.1.1-exp at `--threads` 1, 2, 4, 6 and 8 with `--solver mkl` (default) and
+`--solver faer`, against HEC-RAS 7.0.2 unsteady computation run through `RasCmdr.compute_plan` at its
+default core setting (All Available) and at matched core counts. Medians of `n = 5` interleaved runs
+after a discarded warm-up. **These are small cases** (12 cross sections to 5,391 cells), and
+**`--threads` acts only on SWE-ELM**; the other routes run one worker.
+
+![fast-unsteady 0.1.1-exp thread scaling, speedup over HEC-RAS 7.0.2, parallel efficiency and peak memory on the qualified parity cases](assets/fast-unsteady/fast-unsteady-thread-scaling.png)
+
+*fast-unsteady time is the whole `solve` process (read the bundle, run, write the HDF). HEC-RAS time
+is the "Unsteady Flow Computations" time HEC-RAS records, which excludes its start-up,
+preprocessing and post-processing. Memory: kernel `PeakWorkingSetSize` for fast-unsteady, the
+Ras.exe process-tree peak for HEC-RAS.*
+
+| Case | Engine | Size | HEC-RAS unsteady, 1 core / default | fast-unsteady mkl | fast-unsteady faer | Peak memory, fast-unsteady mkl / HEC-RAS |
+|---|---|---|---:|---:|---:|---:|
+| JunctionHydraulics p04 | 1D FD | 12 XS | 0.44 / 0.38 s | 0.025 s | — | 9 / 292 MiB |
+| Canal p01 | 1D FD | 775 XS | 3.70 / 3.84 s | 0.40 s | — | 133 / 722 MiB |
+| MixedFlow p02 | 1D FV | 153 XS | 7.72 / 30.23 s | 3.77 s | — | 26 / 295 MiB |
+| Chippewa p02 | 2D DW | 354 cells | 12.73 / 34.69 s | 10.30 s | 3.00 s | 38 / 271 MiB |
+| Chippewa p02 | 2D SWE-ELM | 354 cells | 21.09 / 54.36 s | 16.66 s | 7.93 s | 48 / 273 MiB |
+| BaldEagle p19 | 2D DW | 3,439 cells | 73.94 / 62.05 s | 62.15 s | 20.55 s | 150 / 427 MiB |
+| BaldEagle p19 | 2D SWE-ELM | 3,439 cells | 142.41 / 151.27 s | 110.96 s | 53.80 s | 122 / 434 MiB |
+| BaldEagle p18 (2 areas) | 2D DW | 4,425 cells | 95.11 / 98.41 s | 81.55 s | 27.02 s | 226 / 445 MiB |
+| Muncie p03 | 1D FD + 2D DW | 5,391 cells + 61 XS | 31.50 / 23.88 s | 27.19 s | 12.69 s | 190 / 475 MiB |
+
+- **Speed.** 1D plans solve 2–15× faster than HEC-RAS's recorded unsteady time (at its best
+  measured core count and at its default). 2D plans run at 0.6–3.4× HEC-RAS speed with oneMKL and
+  1.3–11.6× with faer, depending on HEC-RAS's core setting.
+- **Threads.** On both SWE-ELM plans, every `--threads` value above 1 was slower than one thread,
+  with both solvers (1.1–1.9× slower at 2 threads; 6–10% parallel efficiency at 8). Results were
+  bitwise identical at every thread count, and peak memory did not change.
+- **Recommended setting: one thread** (the CLI default, which `compute_plan(engine="rust")` uses).
+  Keep `--threads` for experiments; larger SWE-ELM meshes are not yet qualified or measured.
+- **HEC-RAS cores.** HEC-RAS's default (All Available) was slower than one core on Chippewa and
+  MixedFlow, and its multi-core results differ from its one-core results (up to 0.136 ft WSE on
+  Chippewa SWE-ELM). Validate engines at one core, as `RasValidate.compare_engines(num_cores=1)` does.
+- **Correctness.** Every fast-unsteady configuration kept its qualified level against the one-core
+  HEC-RAS reference (110 comparisons, including thread invariance and run-to-run repeatability).
+
+The full protocol, per-step times, spreads and every configuration are in the engine repository's
+[thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
+
+### Installation {#unsteady-installation}
+
+Download the Windows archive from the
+[GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases): it holds
+`fast-unsteady.exe` and the oneMKL runtime it needs. Keep the files together and pass the
+executable as `rust_executable=` (or put the folder on `PATH`). A pure-Rust build (faer only) is
+available from crates.io:
+
+```powershell
+cargo install ras-commander-fast-unsteady-cli --version 0.1.1-exp --features faer
+```
 
 ## DSS engine
 
