@@ -57,6 +57,13 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   with every new beta.
 - `Ras8Cli` - the only code path that launches Ras8 executables. Arguments
   go as a list, never through a shell. Info methods return parsed JSON.
+- `Ras8Cmdr` - the Ras8 counterpart of `RasCmdr`. `compute_plan()` copies
+  the project to `dest_folder` (a name beside the project or a full path),
+  runs `plan prepare` then `plan solve` into `Results/<plan or
+  result_name>.h5`, and checks `ComputedSuccessfully` with `result info`.
+  `compute_project()` wraps `project solve` and reports one result per plan.
+  Solver failures return `success=False` with `error`, `failed_steps`, and
+  the raw `commands`; argument errors, a missing install, and timeouts raise.
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
   `init_ras_project()`. Read the `.ras` XML and inventory `.h5` layers into
   `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute names
@@ -66,8 +73,14 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
 
 ## Observed behavior (0.1.0.5048)
 
-- Exit code 0 on success, -1 (4294967295 on Windows) on failure, with
-  `FAIL: <step>` lines; `Ras8CliResult.failed_steps` collects them.
+- Exit code 0 on success, -1 (4294967295 on Windows) on failure.
+  `project` commands print `FAIL: <step>` lines, which
+  `Ras8CliResult.failed_steps` collects. `plan prepare` prints the cause as
+  a plain message (for example, a boundary condition that "doesn't cover the
+  necessary time-window") and no `FAIL:` line; `Ras8Cmdr` uses the last
+  output line as `error`.
+- Some HEC samples ship result files (Tabletop has `Results/Pl1.h5`), so a
+  result file's presence does not show that a run succeeded.
 - `plan prepare` writes `Plans/<plan>/<plan>.r2r.h5`. `plan prepare` and
   `plan solve` write property tables back into the geometry `.h5`.
 - `plan solve` on a plan writes `Results/<plan>.h5`, or `<plan> (Result).h5`
@@ -130,8 +143,8 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
 
 1. Result readers for WSE, depth, and velocity, mirroring `HdfResultsMesh`
    (Ras8's `result postprocess` output is a candidate source).
-2. Execution integration: callbacks, evidence, and a `compute_plan`-style
-   wrapper that copies the project and runs `plan prepare` + `plan solve`.
+2. Execution integration: progress callbacks and run evidence for
+   `Ras8Cmdr` (output is currently captured, not streamed).
 3. Migration qualification: migrate RasExamples 6.x projects and compare
    results with HEC-RAS 6.x/7.x.
 4. Plan, geometry, and boundary-condition authoring (`plan modify`,
