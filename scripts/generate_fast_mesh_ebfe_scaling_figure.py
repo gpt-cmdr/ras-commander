@@ -460,10 +460,15 @@ def render_4panel_figure(
             else None,
         )
 
+    hec_min_s = min(data[st["id"]]["hec_s"] for st in CASE_STYLES)
+    hec_max_s = max(data[st["id"]]["hec_s"] for st in CASE_STYLES)
+    fm_min_s = min(data[st["id"]]["fm_s"][t] for st in CASE_STYLES for t in THREADS)
+    fm_max_s = max(data[st["id"]]["fm_s"][t] for st in CASE_STYLES for t in THREADS)
+
     ax_time.text(
         1.05,
         265.0,
-        "HEC-RAS 7.0.1 baselines (14–180 s)",
+        f"HEC-RAS 7.0.1 baselines ({hec_min_s:.0f}–{hec_max_s:.0f} s)",
         fontsize=7.6 * font_scale,
         color=SLATE_MID,
         style="italic",
@@ -472,7 +477,7 @@ def render_4panel_figure(
     ax_time.text(
         1.05,
         0.37,
-        "fast-mesh 0.1.0 (0.48–16.0 s)",
+        f"fast-mesh 0.1.0 ({fm_min_s:.2f}–{fm_max_s:.1f} s)",
         fontsize=7.6 * font_scale,
         color=NAVY,
         fontweight="bold",
@@ -528,10 +533,14 @@ def render_4panel_figure(
             else None,
         )
 
+    s1_vals = [data[st["id"]]["hec_s"] / data[st["id"]]["fm_s"][1] for st in CASE_STYLES]
+    s4_vals = [data[st["id"]]["hec_s"] / data[st["id"]]["fm_s"][4] for st in CASE_STYLES]
+    s8_vals = [data[st["id"]]["hec_s"] / data[st["id"]]["fm_s"][8] for st in CASE_STYLES]
+
     ax_spd.text(
         1.05,
         3.2,
-        "1T: 11.1×–21.9×  |  4T: 19.3×–33.0×  |  8T: 22.5×–36.1×",
+        f"1T: {min(s1_vals):.1f}×–{max(s1_vals):.1f}×  |  4T: {min(s4_vals):.1f}×–{max(s4_vals):.1f}×  |  8T: {min(s8_vals):.1f}×–{max(s8_vals):.1f}×",
         fontsize=7.4 * font_scale,
         color=SLATE_MID,
         bbox={"boxstyle": "round,pad=0.3", "facecolor": BG_CARD, "edgecolor": BORDER_COLOR, "alpha": 0.92},
@@ -600,12 +609,17 @@ def render_4panel_figure(
             else None,
         )
 
+    c_d = data["cummins_g01"]
+    c_s8 = c_d["fm_s"][1] / c_d["fm_s"][8]
+    c_eff4 = 100.0 * c_d["fm_s"][1] / (4 * c_d["fm_s"][4])
+    cap4_pcts = [100.0 * (data[st["id"]]["fm_s"][8] / data[st["id"]]["fm_s"][4]) for st in CASE_STYLES]
+
     ax_eff.text(
         4.10,
         75.5,
         "Measured 8T scaling vs 1T:\n"
-        "• 1.51M cells: 2.10× (44% eff. at 4T)\n"
-        "• 4T captures 84–98% of 8T speed\n"
+        f"• 1.51M cells: {c_s8:.2f}× ({c_eff4:.0f}% eff. at 4T)\n"
+        f"• 4T captures {min(cap4_pcts):.0f}–{max(cap4_pcts):.0f}% of 8T speed\n"
         "• Serial TIN & HDF I/O cap >4T gain",
         fontsize=7.3 * font_scale,
         color=SLATE_DARK,
@@ -656,20 +670,12 @@ def render_4panel_figure(
             zorder=2,
         )
 
-    combined_mem = [
-        (data["cummins_g01"]["hec_gib"], "HEC 1.98", "#C84B14"),
-        (data["cummins_g01"]["fm_gib"][8], "1.37 GiB", "#C84B14"),
-        (data["dmf3_g01"]["fm_gib"][8], "1.19 GiB", "#D97706"),
-        (data["dmf3_g01"]["hec_gib"], "HEC 1.03", "#D97706"),
-        (data["dmf2_g01"]["hec_gib"], "HEC 1.00", "#7B3FBF"),
-        (data["dmf2_g01"]["fm_gib"][8], "0.78 GiB", "#7B3FBF"),
-        (data["sg504_g05"]["hec_gib"], "HEC 0.80", "#1E8E62"),
-        (data["sg505_g06"]["hec_gib"], "HEC 0.63", "#0B93C7"),
-        (data["sg504_g05"]["fm_gib"][8], "0.50 GiB", "#1E8E62"),
-        (data["sg505_g06"]["fm_gib"][8], "0.34 GiB", "#0B93C7"),
-        (data["be_g01"]["hec_gib"], "HEC 0.33", "#475569"),
-        (data["be_g01"]["fm_gib"][8], "0.09 GiB", "#475569"),
-    ]
+    combined_mem: List[Tuple[float, str, str]] = []
+    for st in CASE_STYLES:
+        d = data[st["id"]]
+        combined_mem.append((d["hec_gib"], f"HEC {d['hec_gib']:.2f}", st["color"]))
+        combined_mem.append((d["fm_gib"][8], f"{d['fm_gib'][8]:.2f} GiB", st["color"]))
+
     for yo, yp, txt, col in spread_labels_linear(combined_mem, 0.158, 0.08, 2.16):
         is_hec = txt.startswith("HEC")
         ax_mem.annotate(
@@ -686,11 +692,15 @@ def render_4panel_figure(
             else None,
         )
 
+    n_lower_ram = sum(1 for st in CASE_STYLES if data[st["id"]]["fm_gib"][8] < data[st["id"]]["hec_gib"])
+    c_fm8_gib = data["cummins_g01"]["fm_gib"][8]
+    c_hec_gib = data["cummins_g01"]["hec_gib"]
+
     ax_mem.text(
         1.05,
         1.78,
-        "Lower RAM than HEC-RAS on 5 of 6 areas\n"
-        "(1.51M: 1.37 vs 1.98 GiB; flat 2T→8T)",
+        f"Lower RAM than HEC-RAS on {n_lower_ram} of {len(CASE_STYLES)} areas\n"
+        f"(1.51M: {c_fm8_gib:.2f} vs {c_hec_gib:.2f} GiB; flat 2T→8T)",
         fontsize=7.3 * font_scale,
         color=SLATE_DARK,
         va="center",
