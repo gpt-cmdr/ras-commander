@@ -171,8 +171,7 @@ mesh tables byte for byte — with identical hashes across `FAST_MESH_THREADS` =
 
 *\*Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. Medians of `n = 5` interleaved runs (warm-up discarded). HEC-RAS 7.0.1 runs terrain-less geometry preprocessing via RAS Commander (`native_worker_threads=1`; `8` and default tested within `2.2%–3.6%` wall time) and also performs geometry work (startup, connections, boundary lines, property-table checks) that `fast-mesh` does not. Memory is Windows kernel `PeakWorkingSetSize` (`fast-mesh`) and `Ras.exe` process-tree peak working set (HEC-RAS), in GiB (`1 GiB = 1,024 MiB`).*
 
-For multi-model batches on shared machines, setting `FAST_MESH_THREADS=4` captures `84%–98%`
-of 8-thread speed with flat peak memory (`2T–8T`) and leaves cores free for other jobs.
+**Recommended thread count:** **4 threads (`FAST_MESH_THREADS=4`) is typically the best balance of performance and efficiency** on hosts with 4 or more cores (use fewer threads on smaller hosts). This is typical, not universal, based on the 8-core Windows benchmark above: 4 threads deliver `84%–98%` of 8-thread speed with `36%–44%` parallel efficiency (compared with `19%–26%` at 8 threads), because triangulation and HDF5 library writes run on one thread (even though HDF5 chunk precompression runs in parallel) and limit further gains. Peak memory stays flat from `2` to `8` threads, and the 15 geometry HDF mesh tables are deterministic across thread counts (verified **byte-identical across `1, 2, 4, 6, 8` threads** on all six benchmarked areas; HDF5 timestamps such as `Data Date` still vary per run).
 
 ![fast-mesh 0.1.0 thread scaling and peak memory across 1–8 threads on public eBFE models](../assets/fast-mesh/fast-mesh-ebfe-thread-scaling.png)
 

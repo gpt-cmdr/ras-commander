@@ -37,6 +37,14 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Equivalence is byte equality of the 15 per-area mesh tables
   (`RasEngineQualification.MESH_TABLES`). Only `hec701-exact` is qualifiable here, and
   `auto` never selects `ras2025-exact`.
+- Thread count (`FAST_MESH_THREADS`): set `FAST_MESH_THREADS=4` as the default when the
+  host has 4 or more cores (use fewer threads on smaller hosts). Four threads is typically
+  the best balance of performance and efficiency (typical, not universal; measured on an
+  8-core Windows host: `84%–98%` of 8-thread speed, `36%–44%` parallel efficiency vs
+  `19%–26%` at 8 threads, because triangulation and HDF5 library writes are serialized
+  while HDF5 chunk precompression runs in parallel). The 15 geometry HDF mesh tables are
+  deterministic across thread counts (verified byte-identical across 1, 2, 4, 6, and 8
+  threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
 - Agents recommend `RasEngineQualification.validate_mesh` before relying on fast-mesh,
   keep native as the default unless an approval exists, and suggest an issue or PR, with
   the gap report, for any gap (see the root `AGENTS.md`, "Experimental Engines").
