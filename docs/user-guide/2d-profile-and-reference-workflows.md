@@ -231,6 +231,44 @@ they are proposals to inspect, not proof of a valid hydraulic section.
 See [314 — reference-line generation](../notebooks/314_reference_line_generation.md)
 and [207 — reference lines and points](../notebooks/207_reference_lines_and_points.md).
 
+### HEC-RAS 7.0.1 and 7.0.2: reference-line face connectivity
+
+When a HEC-RAS 7.0.1 or 7.0.2 plan computation imports new or changed 2D
+reference lines, it can write `Geometry/Reference Lines/Internal Cells`
+without `Internal Faces`. This includes lines added with `add_reference_lines`
+and 6.x reference-line tables upgraded during the run. The unsteady solver then
+stops before the first time step. The compute messages report
+`HDF_ERROR` in `READ_UN_HDF_REF_PROF2`. The omission occurred in every
+observed run of a project on a mapped network drive (7 of 7, HEC-RAS 7.0.1
+and 7.0.2, including FEMA eBFE models). It did not occur for the same
+BaldEagleCrkMulti2D case on a local disk (0 of 5). HEC-RAS 6.6 wrote the
+dataset on the network drive.
+
+`RasCmdr.compute_plan` recognizes this failure and asks HEC-RAS to complete
+the run's geometry HDF through `RasProcess.compute_geometry` (RasProcess
+`CompleteGeometry`, the RAS Mapper *Compute Geometry* pipeline). It confirms
+that `Internal Faces` now exists, then relaunches the plan once in the same
+folder. HEC-RAS keeps the completed table on that and later runs.
+`execution_details["reference_line_connectivity"]` records the first failure,
+the native completion report and the relaunch. RAS Commander writes no
+connectivity table itself. Keep reference lines in the model; removing them
+is not necessary.
+
+To check or prepare a geometry HDF yourself:
+
+```python
+from ras_commander import GeomReferenceFeatures
+
+status = GeomReferenceFeatures.get_reference_line_connectivity("model/Project.g01.hdf")
+if status["needs_native_completion"]:
+    report = GeomReferenceFeatures.complete_reference_line_connectivity(
+        "model/Project.g01.hdf", ras_object=project
+    )
+    assert report["success"], report
+```
+
+The completion modifies the geometry HDF in place, so run it on a working copy.
+
 The `add_reference_points` writer now writes native Reference Point records and
 preserves literal names. Existing IC-prefixed records are unchanged and excluded
 from native readback; migrate explicitly by supplying native names/coordinates.
