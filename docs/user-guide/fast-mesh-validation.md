@@ -152,6 +152,32 @@ To contribute:
 Every reported gap, and every project that validates cleanly, widens the inputs on
 which the engine's equivalence is demonstrated.
 
+## Measured scaling and peak memory on large eBFE meshes
+
+On a quiet 8-core Windows 11 workstation (Intel Xeon W-1370P, 24 GiB RAM), published
+`ras-commander-fast-mesh 0.1.0` (`a46d6774`) matched all 15 HEC-RAS 7.0.1 geometry HDF
+mesh tables byte for byte — with identical hashes across `FAST_MESH_THREADS` = `1, 2, 4, 6, 8`
+— on all five qualifying public Texas eBFE areas (`291k–1.51M` cells) plus `BaldEagle g01`
+(`87k` cells).
+
+| Area (cells) | HEC-RAS 7.0.1 (1w) | HEC Peak RAM | `fast-mesh` 1T / 4T / 8T | Speedup (8T) | Efficiency (4T / 8T) | `fast-mesh` Peak RAM (1T / 8T) |
+|---|---:|---:|---:|---:|---:|---:|
+| BaldEagle g01 (87,039) | 13.99 s | 0.33 GiB | 0.73 / 0.49 / 0.48 s | 29.0× | 37% / 19% | 0.08 / 0.09 GiB |
+| Texas eBFE area A (291,423) | 48.22 s | 0.63 GiB | 4.18 / 2.46 / 2.11 s | 22.9× | 42% / 25% | 0.29 / 0.34 GiB |
+| Texas eBFE area B (403,801) | 70.67 s | 0.80 GiB | 6.10 / 3.66 / 3.14 s | 22.5× | 42% / 24% | 0.41 / 0.50 GiB |
+| Texas eBFE area C (440,086)* | 154.95 s | 1.03 GiB | 8.87 / 6.14 / 5.61 s | 27.6× | 36% / 20% | 1.19 / 1.19 GiB |
+| Texas eBFE area D (460,815)* | 180.18 s | 1.00 GiB | 8.24 / 5.46 / 4.99 s | 36.1× | 38% / 21% | 0.78 / 0.78 GiB |
+| Cummins2D eBFE (1,511,766) | 178.28 s | 1.98 GiB | 16.00 / 9.02 / 7.61 s | 23.4× | 44% / 26% | 1.16 / 1.37 GiB |
+
+*\*Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. Medians of `n = 5` interleaved runs (warm-up discarded). HEC-RAS 7.0.1 runs terrain-less geometry preprocessing via RAS Commander (`native_worker_threads=1`; `8` and default tested within `2.3%–3.6%` wall time) and also performs geometry work (startup, connections, boundary lines, property-table checks) that `fast-mesh` does not. Memory is Windows kernel `PeakWorkingSetSize` (`fast-mesh`) and `Ras.exe` process-tree peak working set (HEC-RAS), in GiB (`1 GiB = 1,024 MiB`).*
+
+For multi-model batches on shared machines, setting `FAST_MESH_THREADS=4` captures `84%–98%`
+of 8-thread speed with flat peak memory (`2T–8T`) and leaves cores free for other jobs.
+
+![fast-mesh 0.1.0 thread scaling and peak memory across 1–8 threads on public eBFE models](../assets/fast-mesh/fast-mesh-ebfe-thread-scaling.png)
+
+*Measured thread scaling, speedup vs HEC-RAS 7.0.1, parallel efficiency, and peak working set across `1–8` threads for `ras-commander-fast-mesh 0.1.0` (15/15 byte-identical on all 30 area × thread pairs).*
+
 ![fast-mesh 0.1.0 qualification summary and documented residuals](../assets/fast-mesh/fast-mesh-qualification-summary.png)
 
 *Published `ras-commander-fast-mesh 0.1.0` qualification baseline, including the two corpus areas below 15/15 and the Windows-vs-Linux difference on generated-seed `--repair` runs (`netpow32.exe` runs on Windows only).*

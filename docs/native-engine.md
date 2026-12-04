@@ -876,9 +876,32 @@ Engine qualification for `ras-commander-fast-mesh` **0.1.0**:
 
 *Figure 4: Controlled wall-clock timing (`n = 5` interleaved medians after warm-up, same Windows host, stored seeds) on the four identity-checked 15/15 areas from 3,439 to 1,511,766 cells at 1 and 8 threads. HEC-RAS 7.0.1 timings measure terrain-less geometry preprocessing launched via RAS Commander (`native_worker_threads=1`); HEC-RAS also performs geometry work (process startup, connections, boundary lines, and property-table checks) that `fast-mesh` does not.*
 
+#### Thread scaling and peak memory (public eBFE corpus)
+
+Measured in a single quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published `ras-commander-fast-mesh 0.1.0` (`a46d6774`) across `FAST_MESH_THREADS` = `1, 2, 4, 6, 8` against HEC-RAS 7.0.1 terrain-less geometry preprocessing launched through `GeomPreprocessor.run_geometry_preprocessor` (`native_worker_threads=1`). All values are medians of `n = 5` interleaved runs after a discarded warm-up round; all 30 `(area, thread)` pairs verified **15/15 byte-identical** to HEC-RAS 7.0.1 and cross-thread byte-deterministic across `1–8` threads.
+
+![fast-mesh 0.1.0 thread scaling, speedup vs HEC-RAS 7.0.1, parallel efficiency, and peak memory on public eBFE models](assets/fast-mesh/fast-mesh-ebfe-thread-scaling.png)
+
+*Figure 5: Wall-clock time (log scale), speedup vs HEC-RAS 7.0.1 terrain-less preprocessing, parallel efficiency `T₁ / (p · Tₚ)`, and peak working set (GiB, `1 GiB = 1,024 MiB`) across `1–8` threads on five public Texas eBFE areas (`291k–1.51M` cells) plus `BaldEagle g01` (`87k` cells). Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. HEC-RAS 7.0.1 also performs geometry work (process startup, connections, boundary lines, and property-table checks) that `fast-mesh` does not.*
+
+| Area (real cells) | HEC-RAS 7.0.1 (1w) | HEC Peak RAM | `fast-mesh` 1T | `fast-mesh` 2T | `fast-mesh` 4T | `fast-mesh` 6T | `fast-mesh` 8T | Speedup vs HEC (1T → 8T) | Efficiency (4T / 8T) | `fast-mesh` Peak RAM (1T → 8T) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BaldEagle g01 (87,039) | 13.99 s | 0.33 GiB | 0.727 s | 0.626 s | 0.494 s | 0.476 s | 0.482 s | 19.2× → 29.0× | 37% / 19% | 0.08 → 0.09 GiB |
+| Texas eBFE area A (291,423) | 48.22 s | 0.63 GiB | 4.177 s | 3.383 s | 2.461 s | 2.187 s | 2.105 s | 11.5× → 22.9× | 42% / 25% | 0.29 → 0.34 GiB |
+| Texas eBFE area B (403,801) | 70.67 s | 0.80 GiB | 6.101 s | 5.038 s | 3.661 s | 3.300 s | 3.140 s | 11.6× → 22.5× | 42% / 24% | 0.41 → 0.50 GiB |
+| Texas eBFE area C (440,086)* | 154.95 s | 1.03 GiB | 8.875 s | 7.357 s | 6.142 s | 5.752 s | 5.606 s | 17.5× → 27.6× | 36% / 20% | 1.19 → 1.19 GiB |
+| Texas eBFE area D (460,815)* | 180.18 s | 1.00 GiB | 8.240 s | 6.836 s | 5.463 s | 5.082 s | 4.992 s | 21.9× → 36.1× | 38% / 21% | 0.78 → 0.78 GiB |
+| Cummins2D eBFE (1,511,766) | 178.28 s | 1.98 GiB | 16.000 s | 12.566 s | 9.024 s | 7.991 s | 7.610 s | 11.1× → 23.4× | 44% / 26% | 1.16 → 1.37 GiB |
+
+*\*Areas C and D include internal SA/2D bridge connections and run with `--hdf standalone --source-hdf` to match all 15 HEC-RAS 7.0.1 tables. Peak memory reports Windows kernel `PeakWorkingSetSize` for `fast-mesh` and the simultaneous `Ras.exe` process-tree peak working set for HEC-RAS 7.0.1.*
+
+- **Scaling vs threads:** Larger meshes scale further (`Cummins2D 1.51M` reaches `2.10×` at 8 threads vs 1 thread; `4` threads already capture `84%–98%` of 8-thread speed across all six areas because the exact HEC TIN and HDF5 write lock bound higher thread counts).
+- **Peak memory:** `fast-mesh 0.1.0` uses **less peak memory than HEC-RAS 7.0.1 on 5 of 6 areas** (`1.37 GiB` vs `1.98 GiB` at `1.51M` cells, `-31%`; `0.09` vs `0.33 GiB` at `87k` cells, `-73%`), and `1.19` vs `1.03 GiB` (`+16%`) on Area C (`--source-hdf`). Peak memory steps up once from `1` to `2` threads on text-only models (overlapped pipeline buffers) and stays flat from `2` to `8` threads.
+- **HEC-RAS native thread check:** Repeating HEC-RAS 7.0.1 with `native_worker_threads=8` and `None` (default) on `87k`, `404k`, and `1.51M` cells (`n = 3`) changed wall time by only `-2.3%` to `-3.6%` (`172.8 s` / `172.2 s` vs `178.3 s` at `1.51M` cells) while raising HEC-RAS peak memory by `4%–14%` (`2.07` vs `1.98 GiB` at `1.51M` cells). The full raw protocol and per-run spreads are in the engine repository's [eBFE thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/benchmarks/2026-12-03-ebfe-thread-scaling.md).
+
 ![fast-mesh 0.1.0 qualification summary and honest stated limits](assets/fast-mesh/fast-mesh-qualification-summary.png)
 
-*Figure 5: Qualification summary and documented residuals for `ras-commander-fast-mesh 0.1.0` across reference fixtures (93/93), the 34-area expanded corpus (32/34 at 15/15 stored-seed, with two documented areas below 15/15), RAS2025 face-centric parity controls (142/142), and RAS2025 native projects (129/134 bit-exact facepoints).*
+*Figure 6: Qualification summary and documented residuals for `ras-commander-fast-mesh 0.1.0` across reference fixtures (93/93), the 34-area expanded corpus (32/34 at 15/15 stored-seed, with two documented areas below 15/15), RAS2025 face-centric parity controls (142/142), and RAS2025 native projects (129/134 bit-exact facepoints).*
 
 Stated limits in 0.1.0:
 
