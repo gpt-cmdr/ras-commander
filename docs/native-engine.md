@@ -23,7 +23,7 @@ default mesh engine.
 | **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
-| **Mesh Engine** (fast-mesh, experimental) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
 
 ## Choose an engine workflow
 
@@ -766,12 +766,12 @@ Depth/WSE values, without an added depth cutoff.
 
 <a id="mesh-engine"></a>
 
-## Experimental mesh engine (fast-mesh)
+## Mesh engine (fast-mesh, opt-in)
 
 <p align="center"><img src="../assets/ras-commander-fast-mesh_logo.svg" alt="RAS Commander Fast-Mesh: Native Rust Mesh Engine" width="450"></p>
 
-!!! warning "Experimental, independent of HEC, native by default"
-    fast-mesh (`ras-commander-fast-mesh`) is an experimental Rust reimplementation
+!!! note "Released and opt-in, independent of HEC, native by default"
+    fast-mesh (`ras-commander-fast-mesh`) is a released (0.1.0), opt-in Rust reimplementation
     of HEC-RAS 2D mesh generation. It is independent of HEC, and it is not official HEC
     software or endorsed by HEC. HEC-RAS stays the default mesh engine.
     A project uses fast-mesh by default only after it has been qualified on that

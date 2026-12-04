@@ -1,4 +1,4 @@
-"""Subprocess adapter for the experimental ``ras-commander-fast-mesh`` engine.
+"""Subprocess adapter for the opt-in ``ras-commander-fast-mesh`` engine.
 
 fast-mesh is an independent Rust reimplementation of HEC-RAS 2D mesh
 generation. It is not HEC software and is not endorsed by HEC. RAS Commander
@@ -105,7 +105,7 @@ def find_executable(engine_path: Optional[Union[str, Path]] = None) -> Path:
     found = _installed_executable() or shutil.which(EXECUTABLE)
     if found is None:
         raise FastMeshNotFoundError(
-            "The experimental fast-mesh engine was not found. Install it with "
+            "The fast-mesh engine was not found. Install it with "
             "`pip install \"ras-commander[fast-mesh]\"` (or `pip install ras-commander-fast-mesh`), "
             f"set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
             "never builds or downloads the engine. HEC-RAS (engine='native') remains the "

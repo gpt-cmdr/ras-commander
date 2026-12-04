@@ -1,16 +1,16 @@
 ---
 title: Validating, approving and reporting gaps for fast-mesh
-description: Qualify the experimental fast-mesh engine on your own HEC-RAS project, save an approval so engine="auto" can use it, and report any gap without sharing project data.
+description: Qualify the opt-in fast-mesh engine on your own HEC-RAS project, save an approval so engine="auto" can use it, and report any gap without sharing project data.
 ---
 
 # Validating, approving and reporting gaps for fast-mesh
 
-fast-mesh is an experimental Rust mesh engine. It is independent of HEC, and it is not
+fast-mesh is a released, opt-in Rust mesh engine. It is independent of HEC, and it is not
 official HEC software. HEC-RAS stays RAS Commander's default mesh engine. This page
 shows how to prove, on your own project, that fast-mesh reproduces HEC-RAS 7.0.1's
 mesh. It also covers saving an approval so that `engine="auto"` uses fast-mesh, and
 reporting a gap when the engines differ. The engine itself is described in
-[Experimental mesh engine](../native-engine.md#mesh-engine).
+[Mesh engine (fast-mesh)](../native-engine.md#mesh-engine).
 
 ## Prerequisites
 

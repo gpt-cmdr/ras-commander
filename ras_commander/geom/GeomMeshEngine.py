@@ -1,4 +1,4 @@
-"""2D mesh generation with a selectable engine: native HEC-RAS (default) or experimental fast-mesh.
+"""2D mesh generation with a selectable engine: native HEC-RAS (default) or the opt-in fast-mesh engine.
 
 ``GeomMeshEngine.build_mesh`` writes a meshed copy of a HEC-RAS project and
 never changes the source project:
@@ -7,7 +7,7 @@ never changes the source project:
   optional seed generation runs through ``GeomMesh.generate_all``, and HEC-RAS
   geometry preprocessing (``GeomPreprocessor.run_geometry_preprocessor``)
   compiles the mesh into the copy's geometry HDF.
-- ``engine="fast-mesh"``: explicit opt-in to the **experimental** Rust engine
+- ``engine="fast-mesh"``: explicit opt-in to the released Rust engine
   ``ras-commander-fast-mesh``. It is an independent reimplementation; it is not
   HEC software and is not endorsed by HEC. It writes the mesh and locks the
   area so HEC-RAS keeps it.
@@ -43,7 +43,11 @@ DEFAULT_REFERENCE_VERSION = "7.0.1"
 
 
 class ExperimentalEngineWarning(UserWarning):
-    """An experimental, non-HEC engine produced or will produce a result."""
+    """An opt-in, non-HEC engine produced or will produce a result.
+
+    The class keeps its original name for backward compatibility; fast-mesh is
+    released (0.1.0) and opt-in, not experimental.
+    """
 
 
 @dataclass
@@ -207,9 +211,9 @@ def _copy_project(source: Path, dest: Path) -> None:
 
 
 def warn_experimental(context: str) -> None:
-    """Emit the standard experimental-engine warning and log line."""
+    """Emit the standard opt-in (non-HEC) engine warning and log line."""
     message = (
-        f"{context}: fast-mesh is an EXPERIMENTAL mesh engine, independent of HEC and not "
+        f"{context}: fast-mesh is an OPT-IN mesh engine, independent of HEC and not "
         "official HEC software. HEC-RAS (engine='native') remains the default. Run "
         "RasEngineQualification.validate_mesh on your project before relying on it, and file "
         f"an issue or PR for any gap ({_engine.REPOSITORY_URL}); keep private project data out."
@@ -219,7 +223,7 @@ def warn_experimental(context: str) -> None:
 
 
 class GeomMeshEngine:
-    """Engine-selectable 2D mesh generation (native HEC-RAS default; fast-mesh experimental).
+    """Engine-selectable 2D mesh generation (native HEC-RAS default; fast-mesh released, opt-in).
 
     All methods are static; do not instantiate this class.
     """
@@ -246,7 +250,7 @@ class GeomMeshEngine:
     @staticmethod
     @log_call
     def get_engine_info(engine_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-        """Describe the installed experimental fast-mesh engine.
+        """Describe the installed fast-mesh engine.
 
         Args:
             engine_path: Explicit executable path (see :meth:`is_fast_mesh_available`).
@@ -301,7 +305,7 @@ class GeomMeshEngine:
         if engine == "native":
             return {"engine": "native", "reason": "requested"}
         if engine == "fast-mesh":
-            return {"engine": "fast-mesh", "reason": "requested (explicit experimental opt-in)"}
+            return {"engine": "fast-mesh", "reason": "requested (explicit opt-in)"}
         if profile not in _engine.QUALIFIABLE_PROFILES:
             return {"engine": "native",
                     "reason": f"auto never selects profile {profile!r}; it has no qualification path"}
@@ -338,7 +342,7 @@ class GeomMeshEngine:
         """Write a meshed copy of a project with the selected engine.
 
         The native HEC-RAS engine is the default. ``engine="fast-mesh"`` is an
-        explicit opt-in to the experimental Rust engine (not HEC software).
+        explicit opt-in to the released Rust engine (not HEC software).
         ``engine="auto"`` uses fast-mesh only when the project holds a valid
         approval from :meth:`RasEngineQualification.approve`; any change to the
         approved inputs or engine version reverts it to native. Run
@@ -454,7 +458,7 @@ def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair
     info = info if info is not None else _engine.engine_info(engine_path)
     if not info["hdf5_feature"]:
         raise FastMeshEngineError("unsupported", "this fast-mesh build cannot write HDF (no hdf5 feature)")
-    logger.info("Running experimental fast-mesh %s (profile %s, seeds %s, repair %s)",
+    logger.info("Running fast-mesh %s (profile %s, seeds %s, repair %s)",
                 info["version"], profile, seeds, repair)
     logger.debug("fast-mesh executable: %s", info["executable"])
     source_hdf = files["geometry_hdf"] if files["geometry_hdf"].is_file() else None

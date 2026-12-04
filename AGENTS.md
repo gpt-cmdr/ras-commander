@@ -104,7 +104,7 @@ This file is the canonical shared instruction contract for repository-local codi
 ## Experimental Engines (Native By Default)
 
 - Native engines stay the default. HEC-RAS builds 2D meshes unless the caller
-  explicitly opts in to the experimental fast-mesh engine
+  explicitly opts in to the released, opt-in fast-mesh engine
   (`GeomMeshEngine.build_mesh(engine="fast-mesh")`), or the project holds a valid
   approval and the caller uses `engine="auto"`. fast-mesh is independent of HEC and is not
   official HEC software; say so when recommending it.
