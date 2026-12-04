@@ -1009,6 +1009,90 @@ output is written. [Run a plan with it and compare engines](user-guide/plan-exec
   scale) are not yet qualified.
 - **Platforms.** Windows x86-64 is the qualified platform. Linux builds are experimental.
 
+### How it relates to preprocessing and pre-compute {#unsteady-preprocessing}
+
+HEC-RAS runs an unsteady plan in three stages:
+
+1. **Geometry preprocessing** computes the hydraulic property tables for cross sections and for 2D
+   cells and faces, and the structure rating tables, and stores them with the geometry.
+2. **Plan pre-compute** ("Completing Geometry, Flow and Plan") writes the *pre-solve bundle*: the
+   plan HDF `<project>.p##.tmp.hdf` (geometry, plan settings, boundary and initial conditions), the
+   boundary file `.b##` and the execution file `.x##`.
+3. **The unsteady solver** (RasUnsteady) reads that bundle and writes the results.
+
+fast-unsteady replaces **stage 3 only**. It reads the same bundle RasUnsteady reads, so it uses the
+geometry property tables, the compiled network topology, the structure rating tables and the
+boundary-condition series exactly as stages 1 and 2 prepared them. It computes everything after
+that itself: the initial conditions (a computed startup), the time stepping, every hydraulic
+calculation including structure flows and the 1D–2D exchange, and the results, summary and volume
+accounting.
+
+- **RAS Commander:** `compute_plan(engine="rust")` runs native HEC-RAS 7.0.2 for stages 1 and 2 on
+  a copy of the project, then fast-unsteady. HEC-RAS 7.0.2 is therefore required.
+- **fast-preprocess** ([experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md))
+  is an alternative for stage 1 that writes the same tables into the geometry HDF; HEC-RAS stage 2
+  then builds the bundle. fast-unsteady reads whichever tables the bundle carries and does not call
+  fast-preprocess. That chain is not part of fast-unsteady's qualification.
+- **Rust pre-compute** (stage 2) is a separate experimental engine still in development and not
+  released. In a check on ten HEC-RAS example plans, bundles it wrote gave fast-unsteady results
+  bitwise identical to those from the HEC-RAS bundles. fast-unsteady 0.1.1-exp does not include it.
+
+### Supported and refused inputs {#unsteady-supported-inputs}
+
+The engine refuses any plan feature it does not reproduce, **before any output is written**:
+`fast-unsteady capabilities <plan HDF>` lists every feature with a stable key, and a refused plan
+exits with code 3. RAS Commander reports the refusal and does not fall back to HEC-RAS. The policy
+is default-deny: an unrecognised plan, event or geometry group is refused.
+
+| Input | Status in 0.1.1-exp | Scope-guard behaviour |
+|---|---|---|
+| 1D cross sections and junctions, finite difference | **Supported** for the qualified plan classes (31 HEC example plans and 12 USGS ScienceBase plans, L1) | `plan.1d_finite_difference`, `geometry.cross_sections`, `geometry.junctions` |
+| 1D finite volume | **Supported**: river reaches, junctions, rated river crossings (oneMKL), a level-pool lateral weir | `plan.1d_finite_volume`; FV with 2D areas refused (`plan.2d_with_fv1d`) |
+| 1D methods and options outside the qualified set (theta, windows, friction-slope methods, warm-up output) | **Refused** | `plan.1d_methodology`, `plan.theta`, `plan.window`, `plan.friction_slope_method`, `plan.hdf_write_warmup` |
+| 2D diffusion wave | **Supported**: one 2D area; or two areas joined only by the qualified SA/2D Dam connection | `engine.2d_diffusion_wave`; others `geometry.2d_multiple_areas`, `route.model_rejected` |
+| 2D SWE-ELM | **Supported** in 2D-only plans (one area, structure-free or level-pool) | `engine.2d_swe_elm`; with 1D reaches `plan.2d_equation_set` |
+| 2D SWE-EM and other or mixed equation sets | **Refused** | `plan.2d_equation_set` |
+| 2D mesh authoring (breaklines, refinement regions) | **Supported**: the preprocessed mesh already contains them | handled by the 2D path (`geometry.2d_mesh_authoring`) |
+| 2D time step | Fixed step **supported**; Courant-adaptive step **refused** | `plan.2d_adaptive_time_step` |
+| 2D matrix solver | PARDISO **supported**; iterative solvers **refused** | `plan.2d_matrix_solver` |
+| 1D–2D coupling | **Supported**: one finite-difference reach to one diffusion-wave area through the qualified lateral-weir form | `structure.lateral_to_2d` for other forms or active breach |
+| Storage areas | **Supported** in qualified 1D forms (storage-area connections, lateral and gated pools) and the 2D level-pool form | `geometry.storage_areas`, `structure.storage_*` for other forms |
+| SA/2D connections | Only the qualified Dam form between two diffusion-wave areas **supported**; same-mesh connections (levees, dams inside one area) **refused** | `geometry.sa_2d_connections`, `route.model_rejected` |
+| Inline structures (weirs, gates, elevation-controlled and overflow gates) | **Supported** in qualified 1D forms | `geometry.inline_structure`, `structure.*` for other forms |
+| Lateral structures (weirs, culverts, gates) | **Supported** in qualified 1D forms; to 2D only the qualified lateral weir | `structure.lateral_*`, `structure.lateral_to_2d` |
+| Bridges and culverts | **Supported** in 1D (finite difference, and finite-volume river crossings) using the preprocessed rating tables; 2D bridges and culverts **refused** | `geometry.structures`, `geometry.river_crossings`, `route.model_rejected` |
+| Pump stations | **Supported** in qualified 1D forms | `geometry.pump_station` |
+| Pipe networks | **Refused** (out of scope) | `geometry.pipe_networks` |
+| Rain-on-grid and precipitation (gridded meteorology, precipitation hydrographs) | **Refused**; not yet qualified | `event.meteorology`; `bc.unsupported_type` (Precipitation Hydrographs) |
+| Infiltration and percent impervious | **Refused** | `geometry.2d_infiltration` |
+| Dam and levee breach | **Refused** when active; plans with breach data disabled may run | `plan.breach` |
+| Boundary conditions | Flow and stage hydrographs and normal depth **supported** (1D and 2D); rating curves and lateral and uniform lateral inflow hydrographs **supported** on 1D finite-difference plans; internal stage and flow, gate openings, elevation-controlled gates, navigation dams and rule operations **supported** in qualified 1D forms; other types and forms **refused** | `bc.*`, `bc.unsupported_type` |
+| Initial conditions | Computed startup **supported** (fast-unsteady computes it); 1D restart files **supported** in qualified forms; 2D IC points and other startup modes **refused** | `ic.computed`, `ic.restart_file`, `ic.2d_startup_mode`, `geometry.2d_ic_points`, `ic.*` |
+| 2D ineffective flow areas | **Refused** | `geometry.2d_ineffective_areas` |
+| 2D reference lines and points | **Refused** | `geometry.2d_reference_output` |
+| Units | US Customary **supported**; SI **refused** | `units.other` |
+| Sediment, water quality and other unrecognised groups | **Refused** (default-deny) | `*.unknown_group` |
+| Model size | No coded limit; qualified up to 5,391 cells | — |
+
+#### eBFE models (assessment, 2026-12-04)
+
+None of the FEMA eBFE anchor models used by the other engines runs in 0.1.1-exp. Every one
+applies rainfall to the 2D area:
+
+| Model | Cells | Engine | Refused for |
+|---|---:|---|---|
+| Cummins2D (12090301) | 1,511,766 | 2D DW | gridded rainfall (`event.meteorology`); adaptive time step |
+| LBSG_505 (12070205) | 291,423 | 2D DW | precipitation hydrograph; reference lines; infiltration layer (association to be confirmed) |
+| LBSG_504 (12070205) | 403,801 | 2D DW | precipitation hydrograph; reference lines; infiltration layer (association to be confirmed) |
+| DMF3 (12050004) | 440,086 | 2D DW | gridded rainfall; adaptive time step; same-mesh SA/2D connection; reference lines |
+| DMF2 (12050004) | 460,815 | 2D DW | gridded rainfall; adaptive time step; four same-mesh SA/2D connections |
+| Upper Guadalupe 3 (12100201) | 292,677 | 2D DW | gridded rainfall; adaptive time step; reference lines |
+| Tickfaw (08070203) | about 510,000 | 2D DW | precipitation hydrograph; four same-mesh SA/2D connections |
+| Lake Maurepas (08070204) | 593,581 | 2D DW | precipitation hydrograph |
+
+Rain-on-grid support (precipitation hydrographs, then gridded rainfall), the Courant-adaptive
+time step and same-mesh connections are the gaps that matter for eBFE models.
+
 <a id="unsteady-thread-scaling"></a>
 
 #### Thread scaling and peak memory (qualified parity cases)
