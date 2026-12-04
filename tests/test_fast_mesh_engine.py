@@ -83,9 +83,10 @@ def test_engine_info_contract():
 def test_explicit_fast_mesh_build_warns_and_keeps_source(examples, workspace):
     source = examples["Muncie"]
     before = RasQualification.project_tree_fingerprint(source)
-    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN"):
+    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN") as record:
         result = GeomMeshEngine.build_mesh("02", workspace / "Muncie", engine="fast-mesh",
                                            project=source)
+    assert not any("EXPERIMENTAL" in str(w.message) for w in record)
     assert result.engine == "fast-mesh" and result.requested_engine == "fast-mesh"
     assert result.manifest["profile"] == "hec701-exact"
     assert result.manifest["official_equivalent"] is True

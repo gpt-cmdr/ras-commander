@@ -712,7 +712,7 @@ are operation-specific states, not hydraulic acceptance criteria.
     options:
       heading_level: 3
 
-## Mesh engine selection and qualification (experimental fast-mesh)
+## Mesh engine selection and qualification (fast-mesh, opt-in)
 
 HEC-RAS is the default mesh engine. `GeomMeshEngine.build_mesh` writes a meshed
 project copy with `engine="native"` (default), `"fast-mesh"` (explicit
