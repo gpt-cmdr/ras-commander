@@ -642,8 +642,16 @@ def render_4panel_figure(
     # =========================================================================
     style_axes(ax_mem, font_scale)
     ax_mem.set_xlim(0.75, 10.05 if layout_mode == "square" else 9.85)
-    ax_mem.set_ylim(0.0, 2.28)
-    ax_mem.set_yticks([0.0, 0.5, 1.0, 1.5, 2.0])
+    max_mem_gib = max(
+        max(data[st["id"]]["hec_gib"], max(data[st["id"]]["fm_gib"].values()))
+        for st in CASE_STYLES
+    )
+    mem_ylim = max(2.28, max_mem_gib * 1.15)
+    ax_mem.set_ylim(0.0, mem_ylim)
+    if mem_ylim <= 2.35:
+        ax_mem.set_yticks([0.0, 0.5, 1.0, 1.5, 2.0])
+    else:
+        ax_mem.yaxis.set_major_locator(mticker.MaxNLocator(nbins=5))
     ax_mem.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:.1f}"))
 
     for st in CASE_STYLES:
@@ -676,7 +684,10 @@ def render_4panel_figure(
         combined_mem.append((d["hec_gib"], f"HEC {d['hec_gib']:.2f}", st["color"]))
         combined_mem.append((d["fm_gib"][8], f"{d['fm_gib'][8]:.2f} GiB", st["color"]))
 
-    for yo, yp, txt, col in spread_labels_linear(combined_mem, 0.158, 0.08, 2.16):
+    mem_gap = 0.158 * (mem_ylim / 2.28)
+    for yo, yp, txt, col in spread_labels_linear(
+        combined_mem, mem_gap, 0.035 * mem_ylim, 0.947 * mem_ylim
+    ):
         is_hec = txt.startswith("HEC")
         ax_mem.annotate(
             txt,
@@ -688,7 +699,7 @@ def render_4panel_figure(
             alpha=0.88 if is_hec else 1.0,
             va="center",
             arrowprops={"arrowstyle": "-", "color": col, "lw": 0.55, "alpha": 0.42}
-            if abs(yp - yo) > 0.035
+            if abs(yp - yo) > 0.015 * mem_ylim
             else None,
         )
 
@@ -698,7 +709,7 @@ def render_4panel_figure(
 
     ax_mem.text(
         1.05,
-        1.78,
+        0.781 * mem_ylim,
         f"Lower RAM than HEC-RAS on {n_lower_ram} of {len(CASE_STYLES)} areas\n"
         f"(1.51M: {c_fm8_gib:.2f} vs {c_hec_gib:.2f} GiB; flat 2T→8T)",
         fontsize=7.3 * font_scale,
