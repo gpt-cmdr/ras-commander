@@ -41,8 +41,9 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   host has 4 or more cores (use fewer threads on smaller hosts). Four threads is typically
   the best balance of performance and efficiency (typical, not universal; measured on an
   8-core Windows host: `84%–98%` of 8-thread speed, `36%–44%` parallel efficiency vs
-  `19%–26%` at 8 threads, because triangulation and HDF writing run on one thread). Results
-  are byte-identical at any thread count.
+  `19%–26%` at 8 threads, because triangulation and HDF5 library writes are serialized
+  while HDF5 chunk precompression runs in parallel). Results are byte-identical at any
+  thread count.
 - Agents recommend `RasEngineQualification.validate_mesh` before relying on fast-mesh,
   keep native as the default unless an approval exists, and suggest an issue or PR, with
   the gap report, for any gap (see the root `AGENTS.md`, "Experimental Engines").
