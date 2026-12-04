@@ -443,8 +443,9 @@ separate processes:
   MPI (MS-MPI on Windows, MPICH or Open MPI on Linux) is optional: without
   `mpiexec` each tool runs as one process.
 
-Both are GPL-3 software that RAS Commander runs only as separate processes and
-never installs.
+Both are GPL-3 software that RAS Commander runs only as separate processes.
+`pip install ras-commander` installs taudem-fast on Windows x64 and Linux x86_64
+(see below); RAS Commander never installs C++ TauDEM.
 
 taudem-fast is listed with the other native engines, and its benchmark terrains
 next to theirs, in [Native engine compatibility](../engine-compatibility.md).
