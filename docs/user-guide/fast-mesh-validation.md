@@ -169,7 +169,7 @@ mesh tables byte for byte — with identical hashes across `FAST_MESH_THREADS` =
 | Texas eBFE area D (460,815)* | 180.18 s | 1.00 GiB | 8.24 / 5.46 / 4.99 s | 36.1× | 38% / 21% | 0.78 / 0.78 GiB |
 | Cummins2D eBFE (1,511,766) | 178.28 s | 1.98 GiB | 16.00 / 9.02 / 7.61 s | 23.4× | 44% / 26% | 1.16 / 1.37 GiB |
 
-*\*Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. Medians of `n = 5` interleaved runs (warm-up discarded). HEC-RAS 7.0.1 runs terrain-less geometry preprocessing via RAS Commander (`native_worker_threads=1`; `8` and default tested within `2.3%–3.6%` wall time) and also performs geometry work (startup, connections, boundary lines, property-table checks) that `fast-mesh` does not. Memory is Windows kernel `PeakWorkingSetSize` (`fast-mesh`) and `Ras.exe` process-tree peak working set (HEC-RAS), in GiB (`1 GiB = 1,024 MiB`).*
+*\*Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. Medians of `n = 5` interleaved runs (warm-up discarded). HEC-RAS 7.0.1 runs terrain-less geometry preprocessing via RAS Commander (`native_worker_threads=1`; `8` and default tested within `2.2%–3.6%` wall time) and also performs geometry work (startup, connections, boundary lines, property-table checks) that `fast-mesh` does not. Memory is Windows kernel `PeakWorkingSetSize` (`fast-mesh`) and `Ras.exe` process-tree peak working set (HEC-RAS), in GiB (`1 GiB = 1,024 MiB`).*
 
 For multi-model batches on shared machines, setting `FAST_MESH_THREADS=4` captures `84%–98%`
 of 8-thread speed with flat peak memory (`2T–8T`) and leaves cores free for other jobs.

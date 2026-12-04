@@ -603,10 +603,10 @@ def render_4panel_figure(
     ax_eff.text(
         4.10,
         75.5,
-        "Larger meshes scale better:\n"
-        "• 1.51M cells: 2.10× at 8T (44% eff. at 4T)\n"
+        "Measured 8T scaling vs 1T:\n"
+        "• 1.51M cells: 2.10× (44% eff. at 4T)\n"
         "• 4T captures 84–98% of 8T speed\n"
-        "• Serial TIN & HDF lock cap >4T gain",
+        "• Serial TIN & HDF I/O cap >4T gain",
         fontsize=7.3 * font_scale,
         color=SLATE_DARK,
         va="center",
