@@ -90,7 +90,7 @@ Each cell uses one of these values, with a short qualifier:
 |---|---|
 | **Supported** | The engine's documentation or scope guard lists the feature as qualified, in the forms named. |
 | **Refused** | The engine's scope guard rejects the input before writing anything. Use HEC-RAS. |
-| **Not yet qualified** | The engine reads the feature but its documentation does not claim parity. |
+| **Not yet qualified** | The engine accepts the feature or passes it through, but no qualified model covers it. |
 | **Not applicable** | The feature is not an input to this stage. |
 | **Not documented** | The engine's documentation does not say. Do not assume support. |
 
@@ -108,20 +108,28 @@ pre-compute engine has no public scope record and is not in the matrix.
 | Inline structures | **Not applicable** (1D) | **Refused** | **Supported** in qualified 1D forms (weirs and gates) |
 | Lateral structures | **Supported** with a source geometry HDF; text-only runs do not enforce lateral-structure centrelines and withhold `official_equivalent` (gap L701-16) | **Supported** in 1D-only 7.0.2 geometry; **Refused** in mixed 1D/2D geometry | **Supported** in qualified 1D forms; to a 2D area only the qualified lateral weir |
 | Bridges and culverts | **Not applicable** for 1D; 2D connection bridges as in the connections row | 1D bridges, culverts and multiple openings **Refused**; 2D/2D connections in bridge-opening mode **Supported** | **Supported** in 1D (finite difference, and finite-volume river crossings); 2D bridges and culverts **Refused** |
-| Pipe networks and pump stations | **Not documented** | **Supported**: 7.0.2 pipe networks with their pump stations; pipes outside 7.0.2 and pump stations outside a pipe geometry **Refused** | Pipe networks **Refused**; pump stations **Supported** in qualified 1D forms |
+| Pipe networks and pump stations | **Supported** (pipes, 15/15 on Davis) / **Not yet qualified** (pumps). Pipe networks: DavisStormSystem g02 matches 15/15 (`area2`, 2,705 cells, stored and generated seeds; `DS Channel`, stored seeds); pipes are ignored during meshing and their `.g##` text is kept verbatim; no HEC-RAS plan run with pipes after fast-mesh yet. Pump stations: ignored during meshing with their text kept; no pump-station model in the corpus | **Supported**: 7.0.2 pipe networks with their pump stations; pipes outside 7.0.2 and pump stations outside a pipe geometry **Refused** | Pipe networks **Refused**; pump stations **Supported** in qualified 1D forms |
 | Terrain modifications | **Not applicable**: mesh tables are compared with terrain-less HEC-RAS 7.0.1 compiles | **Supported**, including face crossings, for polygons, circles, ellipses and channel and levee ground lines; Encroachment Polygon, Levee1, Pier, Tree, Rectangle and Triangle types, vertex-Z polygons and named ground-line systems with layer control points **Refused** | **Not applicable**: uses the tables in the bundle |
 | Land cover and Manning's n | **Not applicable** to the mesh tables; standalone HDF mode drops land-cover, soil and sediment associations (gap EXP-01) | **Supported**: point sampling, `LCMann Table` overrides, calibration regions, Composite LC and Multiple Face Mann n; user Manning's n regions are compared, not written | **Supported** through the bundle's tables (the Muncie p04 derivative is L1, including its calibration-region layout) |
 | Rain-on-grid and precipitation | **Not applicable** | **Not applicable** (plan input) | **Refused** (gridded meteorology and precipitation hydrographs) |
 | Infiltration and percent impervious | **Not applicable** | **Supported**: classification families computed (BaldEagle g09 SCS, bitwise); the engine's own `--compare` does not yet cover them | **Refused** |
 | Dam and levee breach | **Not applicable** | **Not applicable** (plan input) | **Refused** when active; plans with breach disabled may run |
 | Boundary condition types | **Not applicable** | **Not applicable**: boundary-condition lines are part of the 2D areas and series are plan input | **Supported**: flow and stage hydrographs and normal depth (1D and 2D); rating curves and lateral inflows on 1D finite-difference plans; internal stage and flow, gates, navigation dams and rule operations in qualified 1D forms; other types **Refused** |
-| Reference lines and points | **Not documented** | **Not documented** | **Refused** (2D reference output) |
+| Reference lines and points | **Not applicable**: they do not affect the mesh and are neither read nor refused; their text is kept. Not qualified end to end on a corpus model that has them | **Not documented** | **Refused** (2D reference output) |
 
 Sources, per column:
 
 - **fast-mesh:** [Mesh engine](native-engine.md#mesh-engine) and the engine's
   [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/known-gaps.md)
-  (L701-16, EXP-01).
+  (L701-16, EXP-01). Pipe networks, pump stations and reference lines: the
+  engine repository at `a0d6fba`, in
+  [corpus-expanded](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/corpus-expanded.md),
+  [corpus-results](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/corpus-results.md),
+  [hdf-writer](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/hdf-writer.md)
+  and the sources `src/gtext.rs`, `src/pipeline/lines.rs` and `src/pipeline/text.rs`.
+  In replace mode the HDF writer leaves groups other than `Geometry/2D Flow Areas`
+  untouched; a standalone HDF holds only that group, and HEC-RAS rebuilds the
+  rest from the geometry text.
 - **fast-preprocess:** [Geometry scope](user-guide/experimental-rust-geometry-preprocessing.md#geometry-scope)
   and [Supported and refused inputs](user-guide/experimental-rust-geometry-preprocessing.md#supported-and-refused-inputs);
   `result.qualified_components` reports the engine's own list for a model.
