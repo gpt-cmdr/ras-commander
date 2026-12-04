@@ -129,8 +129,9 @@ This file is the canonical shared instruction contract for repository-local codi
   threads on smaller hosts. Four threads is typically the best balance of performance and
   efficiency (typical, not universal; measured on an 8-core Windows host: `84%–98%` of
   8-thread speed, `36%–44%` parallel efficiency vs `19%–26%` at 8 threads, limited beyond
-  4 threads by single-threaded triangulation and serialized HDF5 writes). Results are
-  byte-identical at any thread count.
+  4 threads by single-threaded triangulation and serialized HDF5 writes). The 15 geometry
+  HDF mesh tables are deterministic across thread counts (verified byte-identical across
+  1, 2, 4, 6, and 8 threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
 - Details: `docs/native-engine.md#mesh-engine`, `docs/user-guide/fast-mesh-validation.md`,
   `ras_commander/geom/AGENTS.md`.
 
