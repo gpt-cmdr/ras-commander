@@ -154,6 +154,7 @@ fel, `d8.tif` = p, `d8_slope.tif` = sd8, `d8_area_checked.tif` = ad8,
 | `aread8 --exact-area` above 2^24 cells | opt-in exact rounding | do not use it for equivalence runs |
 | `.dat` / DBF decimal ties on non-Windows | taudem-fast follows 5.3.7's legacy ties on Windows, ties-to-even elsewhere | compare against a C++ run on the same OS family |
 | StreamNet link IDs / record order | depend on the MPI rank count | always match `--emulate-ranks` to C++ `-n` |
+| taudem-fast 0.1.1 and earlier only: shapefile DBF `Slope` values 1e-12 apart (one unit in the 12th decimal) for a few links | these releases rounded DBF numbers by the exact binary value; 5.3.7's MSVCR120 runtime rounds to 17 digits first. Fixed by #7 (Logan, threshold 200: 3 of 3,592 links on 0.1.1, 0 after #7) | on 0.1.1 or earlier, report the count and max difference and pass only if every difference is in `Slope` and at most 1e-12; anything else is a defect. A build with #7 must match every DBF record |
 
 Any other difference is a defect until explained: rerun once to rule out
 setup errors (different threshold, `-nc`, rank count, input, or C++ version),
