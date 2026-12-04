@@ -446,6 +446,9 @@ separate processes:
 Both are GPL-3 software that RAS Commander runs only as separate processes and
 never installs.
 
+taudem-fast is listed with the other native engines, and its benchmark terrains
+next to theirs, in [Native engine compatibility](../engine-compatibility.md).
+
 `engine="auto"` (the default) uses taudem-fast when it is found and C++ TauDEM
 otherwise. `engine="taudem-fast"` requires taudem-fast, and `engine="taudem"`
 uses C++ TauDEM only. The `TAUDEM_ENGINE` environment variable sets the default.

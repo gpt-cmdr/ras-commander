@@ -37,7 +37,9 @@ diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
 diffusion-wave area through lateral structures. The CLI reports supported
 features and refusals for the specific bundle; see
 [Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
-project when comparing independent copies.
+project when comparing independent copies. For the plan stages fast-unsteady
+replaces and the features it supports next to the other native engines, see
+[Native engine compatibility](../engine-compatibility.md).
 
 ```python
 from pathlib import Path
