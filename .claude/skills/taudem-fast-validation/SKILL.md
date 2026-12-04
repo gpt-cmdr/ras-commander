@@ -87,8 +87,9 @@ print(len(a), len(b), a.geometry.geom_equals_exact(b.geometry, 0).all()); \
 Pass: every raster `EXACT` (or `CRSDIFF` only, see below), both `.dat` files
 byte-identical, and the shapefile comparison `EXACT` or differing only as
 listed in section 3. Reference run (TauDEM 5.3.7 on Windows, 4 ranks, Logan,
-threshold 200, taudem-fast 0.1.1): all seven rasters `EXACT`, both `.dat`
-files identical, geometry identical, 3 of 3,592 `Slope` values 1e-12 apart. To use one fill for
+threshold 200, taudem-fast after #7): all seven rasters `EXACT`, both `.dat`
+files identical, geometry and all 3,592 DBF records identical. (taudem-fast
+0.1.1 and earlier wrote 3 of those `Slope` values 1e-12 apart; #7 fixed it.) To use one fill for
 both engines (isolating a downstream tool), feed the C++ `fel.tif` to both;
 `parity.py run --inputs reference` does this for the test data.
 
@@ -153,7 +154,6 @@ fel, `d8.tif` = p, `d8_slope.tif` = sd8, `d8_area_checked.tif` = ad8,
 | `aread8 --exact-area` above 2^24 cells | opt-in exact rounding | do not use it for equivalence runs |
 | `.dat` / DBF decimal ties on non-Windows | taudem-fast follows 5.3.7's legacy ties on Windows, ties-to-even elsewhere | compare against a C++ run on the same OS family |
 | StreamNet link IDs / record order | depend on the MPI rank count | always match `--emulate-ranks` to C++ `-n` |
-| **Known open issue:** shapefile DBF float fields (seen in `Slope`) differ by 1e-12 in the 12th decimal for a few links | the value is an exact decimal tie and the two DBF writers round it differently (Logan, threshold 200: 3 of 3,592 links; `tree.dat`/`coord.dat` and geometry identical) | report count and max difference; treat anything larger, or in any other field, as a defect. Fixing the tie rounding is tracked as a taudem-fast defect, not an accepted difference |
 
 Any other difference is a defect until explained: rerun once to rule out
 setup errors (different threshold, `-nc`, rank count, input, or C++ version),
