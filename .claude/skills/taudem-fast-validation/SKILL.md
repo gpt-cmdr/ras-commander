@@ -88,8 +88,9 @@ Pass: every raster `EXACT` (or `CRSDIFF` only, see below), both `.dat` files
 byte-identical, and the shapefile comparison `EXACT` or differing only as
 listed in section 3. Reference run (TauDEM 5.3.7 on Windows, 4 ranks, Logan,
 threshold 200, taudem-fast after #7): all seven rasters `EXACT`, both `.dat`
-files identical, geometry and all 3,592 DBF records identical. (taudem-fast
-0.1.1 and earlier wrote 3 of those `Slope` values 1e-12 apart; #7 fixed it.) To use one fill for
+files identical, geometry and all 3,592 DBF records identical
+([bench/results/wp-d2-streamnet-2026-12.md](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/wp-d2-streamnet-2026-12.md#logan-dbf-after-the-6-fix-2026-12-03)).
+taudem-fast 0.1.1 and earlier wrote 3 of those `Slope` values 1e-12 apart; #7 fixed it. To use one fill for
 both engines (isolating a downstream tool), feed the C++ `fel.tif` to both;
 `parity.py run --inputs reference` does this for the test data.
 
@@ -154,7 +155,7 @@ fel, `d8.tif` = p, `d8_slope.tif` = sd8, `d8_area_checked.tif` = ad8,
 | `aread8 --exact-area` above 2^24 cells | opt-in exact rounding | do not use it for equivalence runs |
 | `.dat` / DBF decimal ties on non-Windows | taudem-fast follows 5.3.7's legacy ties on Windows, ties-to-even elsewhere | compare against a C++ run on the same OS family |
 | StreamNet link IDs / record order | depend on the MPI rank count | always match `--emulate-ranks` to C++ `-n` |
-| taudem-fast 0.1.1 and earlier only: shapefile DBF `Slope` values 1e-12 apart (one unit in the 12th decimal) for a few links | these releases rounded DBF numbers by the exact binary value; 5.3.7's MSVCR120 runtime rounds to 17 digits first. Fixed by #7 (Logan, threshold 200: 3 of 3,592 links on 0.1.1, 0 after #7) | on 0.1.1 or earlier, report the count and max difference and pass only if every difference is in `Slope` and at most 1e-12; anything else is a defect. A build with #7 must match every DBF record |
+| taudem-fast 0.1.1 and earlier only: shapefile DBF `Slope` values 1e-12 apart (one unit in the 12th decimal) for a few links | these releases rounded DBF numbers by the exact binary value; 5.3.7's MSVCR120 runtime rounds to 17 digits first. Fixed by #7 (Logan, threshold 200: 3 of 3,592 links on 0.1.1, 0 after #7) | on 0.1.1 or earlier, report the count and max difference. The DBF comparison passes only if every differing DBF value is in `Slope` and at most 1e-12 apart; any other DBF difference is a defect. The other rows of this table still apply. A build with #7 must match every DBF record |
 
 Any other difference is a defect until explained: rerun once to rule out
 setup errors (different threshold, `-nc`, rank count, input, or C++ version),
