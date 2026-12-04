@@ -752,13 +752,14 @@ class GeomProjection:
         destination_crs: Any,
         *,
         projection_filename: Optional[str],
+        subfolder: Optional[str] = "Projection",
     ) -> Path:
-        projection_dir = project_folder / "Projection"
-        projection_dir.mkdir(parents=True, exist_ok=True)
+        projection_dir = project_folder / subfolder if subfolder else project_folder
         filename = projection_filename or f"{project_name}_Projection.prj"
         if not filename.lower().endswith(".prj"):
             filename = f"{filename}.prj"
         projection_path = projection_dir / filename
+        projection_path.parent.mkdir(parents=True, exist_ok=True)
         _write_ras_text(
             projection_path,
             destination_crs.to_wkt(version="WKT1_ESRI"),
