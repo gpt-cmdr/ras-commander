@@ -167,6 +167,23 @@ class _Project:
     prj_file = "Model.prj"
 
 
+@pytest.fixture(autouse=True)
+def _no_active_sibling_plans(monkeypatch):
+    """The stub project has no process inventory; treat the geometry as idle."""
+    from ras_commander.geom import _preprocess_engine
+
+    calls = []
+    monkeypatch.setattr(
+        _preprocess_engine,
+        "ensure_geometry_not_in_use",
+        lambda ras_obj, geometry_number, plan_number: calls.append(
+            (geometry_number, plan_number)
+        )
+        or [plan_number],
+    )
+    return calls
+
+
 def _patch_completion(monkeypatch, geom_path, write_faces=True):
     calls = []
 
@@ -514,3 +531,164 @@ def test_delete_pending_geometry_hdf_is_treated_as_not_created(
     assert record["failure_form"] == "geometry_hdf_not_created"
     assert record["geometry_hdf_state_before_relaunch"] == "absent"
     assert record["geometry_verified"] is True
+
+
+# --- Review follow-ups -------------------------------------------------------------
+
+
+def test_completion_readback_error_is_a_failed_report(tmp_path, monkeypatch):
+    geom = _write_geometry_hdf(tmp_path / f"{STEM}.g01.hdf")
+    from ras_commander import RasProcess
+
+    def corrupting_completion(geom_hdf, **kwargs):
+        Path(geom_hdf).write_bytes(b"left unreadable")
+        return {"success": False, "error": "CompleteGeometry failed"}
+
+    monkeypatch.setattr(RasProcess, "compute_geometry", corrupting_completion)
+    report = rlc.complete_reference_line_connectivity(geom)
+    assert report["success"] is False
+    assert report["native_success"] is False
+    assert report["native_error"] == "CompleteGeometry failed"
+    assert report["after"] is None and report["readback_error"]
+
+
+def test_compute_plan_returns_failure_when_completion_leaves_unreadable_hdf(
+    failed_project, monkeypatch
+):
+    from ras_commander import RasProcess
+
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        return _failed_attempt(failed_project)
+
+    def corrupting_completion(geom_hdf, **kwargs):
+        Path(geom_hdf).write_bytes(b"left unreadable")
+        return {"success": False, "error": "CompleteGeometry failed"}
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    monkeypatch.setattr(RasProcess, "compute_geometry", corrupting_completion)
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result.success is False
+    assert attempts == ["01"]
+    completion = result.execution_details["reference_line_connectivity"]["native_completion"]
+    assert completion["readback_error"]
+
+
+def test_completion_is_skipped_while_a_sibling_plan_uses_the_geometry(
+    failed_project, monkeypatch
+):
+    from ras_commander.geom import _preprocess_engine
+
+    def in_use(ras_obj, geometry_number, plan_number):
+        raise _preprocess_engine.GeometryInUseError("plan 02 is running on g01")
+
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        return _failed_attempt(failed_project)
+
+    monkeypatch.setattr(_preprocess_engine, "ensure_geometry_not_in_use", in_use)
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    calls = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result.success is False
+    assert attempts == ["01"] and calls == []
+    record = result.execution_details["reference_line_connectivity"]
+    assert "plan 02 is running" in record["geometry_in_use"]
+    assert record["relaunched"] is False
+    assert result.execution_details["failure_stage"] == "result_verification"
+
+
+def test_relaunch_gets_only_the_remaining_runtime_budget(failed_project, monkeypatch):
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            # The first execution used 50 of the caller's 60 seconds.
+            return _failed_attempt(
+                failed_project,
+                execution_started_monotonic=100.0,
+                execution_ended_monotonic=150.0,
+            )
+        return ComputeResult(success=True, completion_verified=True, execution_details={})
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    calls = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project(), max_runtime=60)
+
+    assert result.success is True and len(calls) == 1
+    assert attempts[0]["max_runtime"] == 60
+    assert 0 < attempts[1]["max_runtime"] <= 10
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["relaunch_max_runtime_seconds"] == attempts[1]["max_runtime"]
+
+
+def test_exhausted_runtime_budget_does_not_relaunch(failed_project, monkeypatch):
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        return _failed_attempt(
+            failed_project,
+            execution_started_monotonic=100.0,
+            execution_ended_monotonic=170.0,
+        )
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    calls = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project(), max_runtime=60)
+
+    assert result.success is False
+    assert attempts == ["01"] and calls == []
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["runtime_budget_exhausted"] is True
+    assert record["relaunched"] is False
+
+
+def test_post_relaunch_readback_error_keeps_the_relaunch_outcome(
+    uncreated_project, monkeypatch
+):
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        if len(attempts) == 1:
+            return _failed_attempt(uncreated_project)
+        return ComputeResult(
+            success=True,
+            completion_verified=True,
+            execution_details={"solver_quiescence_confirmed": True, "launch": 2},
+        )
+
+    def unreadable(path):
+        raise OSError("errno 13 while reading the geometry HDF")
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    monkeypatch.setattr(rlc, "wait_for_geometry_hdf_release", lambda path, **k: "absent")
+
+    def state_after_relaunch(path):
+        # Absent at the gate; listed but unreadable after the relaunch.
+        return "present" if len(attempts) == 2 else "absent"
+
+    monkeypatch.setattr(rlc, "geometry_hdf_state", state_after_relaunch)
+    monkeypatch.setattr(rlc, "reference_line_connectivity", unreadable)
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert attempts == ["01", "01"]
+    assert result.success is False  # geometry could not be verified
+    details = result.execution_details
+    assert details["launch"] == 2 and details["solver_quiescence_confirmed"] is True
+    record = details["reference_line_connectivity"]
+    assert "errno 13" in record["geometry_readback_error"]
+    assert record["relaunch_success"] is True and record["geometry_verified"] is False

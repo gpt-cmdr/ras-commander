@@ -29,6 +29,19 @@ from ras_commander.RasTcu import RasTcu, TcuStatus
 rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
 
 
+class _AnyMonotonic:
+    """Equals any float: monotonic clock stamps differ on every run."""
+
+    def __eq__(self, other):
+        return isinstance(other, float)
+
+    def __repr__(self):
+        return "<any monotonic float>"
+
+
+_ANY_MONOTONIC = _AnyMonotonic()
+
+
 @pytest.fixture(autouse=True)
 def simulated_engine_tcu(monkeypatch):
     # These launchers are test doubles, not installed engines. Dedicated TCU
@@ -1011,6 +1024,8 @@ def test_compute_plan_smart_skip_fires_when_results_are_current(monkeypatch, tmp
         "launcher_create_time": None,
         "launcher_returncode": None,
         "max_runtime_seconds": None,
+        "execution_started_monotonic": None,
+        "execution_ended_monotonic": None,
         "launch_details": None,
         "runtime_timed_out": False,
         "failure_stage": None,
@@ -1113,6 +1128,8 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
         "launcher_create_time": 456.75,
         "launcher_returncode": 0,
         "max_runtime_seconds": None,
+        "execution_started_monotonic": _ANY_MONOTONIC,
+        "execution_ended_monotonic": _ANY_MONOTONIC,
         "launch_details": {
             "plan_number": "01",
             "command": expected_command,

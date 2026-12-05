@@ -281,6 +281,12 @@ project folder on a local NTFS disk, for example with
 `dest_folder=r"D:\work\run"`. No observed local-disk run needed either
 recovery.
 
+Native completion rewrites the geometry HDF in place, so `compute_plan` skips
+it while another plan that uses the same geometry may be running
+(`geometry_in_use` in the record). A `max_runtime` budget covers both
+launches. The relaunch receives only the time that remains, and no relaunch
+happens once the budget is spent (`runtime_budget_exhausted`).
+
 To check or prepare a geometry HDF yourself:
 
 ```python

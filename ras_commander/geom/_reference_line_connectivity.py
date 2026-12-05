@@ -127,7 +127,8 @@ def complete_reference_line_connectivity(
     CompleteGeometry``) on the geometry HDF in place, then reads the file
     again. ``success`` is True only when no completion was needed, or the
     native run succeeded and the ``Internal Faces`` dataset now exists.
-    The returned dictionary is JSON-safe.
+    A file that cannot be read back gives ``success=False`` with
+    ``readback_error`` set. The returned dictionary is JSON-safe.
     """
     before = reference_line_connectivity(geom_hdf)
     report: Dict[str, Any] = {
@@ -192,7 +193,20 @@ def complete_reference_line_connectivity(
     report["rasprocess_path"] = (
         None if native.get("rasprocess_path") is None else str(native.get("rasprocess_path"))
     )
-    after = reference_line_connectivity(geom_hdf)
+    try:
+        after = reference_line_connectivity(geom_hdf)
+    except Exception as error:  # an unreadable HDF is a failed completion
+        report.update(
+            success=False,
+            after=None,
+            readback_error=f"{type(error).__name__}: {error}",
+        )
+        logger.error(
+            "Could not read %s after native geometry completion: %s",
+            Path(geom_hdf).name,
+            report["readback_error"],
+        )
+        return report
     report["after"] = after
     report["success"] = bool(
         report["native_success"] and not after["needs_native_completion"]

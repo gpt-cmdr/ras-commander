@@ -3983,7 +3983,11 @@ class RasCmdr:
             records the failure form, the first failure, the native
             completion report, and the relaunch. ras-commander writes no
             connectivity table itself. ``stream_callback`` receives the
-            events of both launches.
+            events of both launches. Native completion is skipped while
+            another plan that uses the same geometry may be running. A
+            ``max_runtime`` budget spans both launches: the first launch's
+            execution and the recovery count against it, and the relaunch
+            receives only what remains (no relaunch once it is spent).
         """
         attempt_kwargs = dict(
             dest_folder=dest_folder,
@@ -4171,7 +4175,72 @@ class RasCmdr:
                 execution_details=base_details,
             )
 
+        def _stopped(reason_key, message):
+            # Recovery stopped for a reason unrelated to the drive: return the
+            # first failure, with the reason recorded and no relaunch.
+            record[reason_key] = message
+            stopped_details = dict(details)
+            stopped_details["reference_line_connectivity"] = record
+            logger.warning(
+                "Plan %s: reference-line recovery not attempted: %s",
+                plan_number,
+                message,
+            )
+            return ComputeResult(
+                success=False,
+                results_df_row=result.results_df_row,
+                completion_verified=result.completion_verified,
+                execution_details=stopped_details,
+            )
+
+        # The caller-wide max_runtime budget spans both launches. The first
+        # attempt's execution path and the recovery work below both count;
+        # each attempt's own preparation stays excluded as documented.
+        max_runtime_seconds = RasCmdr._normalize_max_runtime(
+            attempt_kwargs.get("max_runtime")
+        )
+        started = details.get("execution_started_monotonic")
+        ended = details.get("execution_ended_monotonic")
+        first_execution_seconds = (
+            max(0.0, float(ended) - float(started))
+            if started is not None and ended is not None
+            else 0.0
+        )
+        recovery_started = time.monotonic()
+
+        def _budget_left() -> Optional[float]:
+            if max_runtime_seconds is None:
+                return None
+            return (
+                max_runtime_seconds
+                - first_execution_seconds
+                - (time.monotonic() - recovery_started)
+            )
+
+        def _budget_exhausted() -> bool:
+            left = _budget_left()
+            if left is None or left > 0:
+                return False
+            record["runtime_budget_exhausted"] = True
+            return True
+
         if failure_form == "internal_faces_missing":
+            from .geom._preprocess_engine import (
+                GeometryInUseError,
+                ensure_geometry_not_in_use,
+            )
+
+            # CompleteGeometry rewrites the geometry HDF in place; never do
+            # that while another plan that uses this geometry may be running.
+            try:
+                ensure_geometry_not_in_use(compute_ras, geom_number, plan_number)
+            except GeometryInUseError as in_use_error:
+                return _stopped("geometry_in_use", str(in_use_error))
+            if _budget_exhausted():
+                return _stopped(
+                    "runtime_budget_message",
+                    f"max_runtime={max_runtime_seconds} s was used by the first launch",
+                )
             logger.warning(
                 "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
                 "Requesting native geometry completion, then relaunching once.",
@@ -4181,8 +4250,12 @@ class RasCmdr:
                 _rlc.REFERENCE_LINES_GROUP,
                 _rlc.INTERNAL_FACES,
             )
+            left = _budget_left()
+            completion_timeout = (
+                1800 if left is None else max(1, min(1800, int(left)))
+            )
             completion = _rlc.complete_reference_line_connectivity(
-                geom_hdf, ras_object=compute_ras
+                geom_hdf, ras_object=compute_ras, timeout=completion_timeout
             )
             record["native_completion"] = completion
             if not completion["success"]:
@@ -4199,8 +4272,12 @@ class RasCmdr:
             record["geometry_hdf_create_failure"] = create_failure
             # A delete-pending geometry HDF on a network share must clear
             # before HEC-RAS can create the file again.
+            left = _budget_left()
             record["geometry_hdf_state_before_relaunch"] = (
-                _rlc.wait_for_geometry_hdf_release(geom_hdf)
+                _rlc.wait_for_geometry_hdf_release(
+                    geom_hdf,
+                    timeout=30.0 if left is None else max(0.0, min(30.0, left)),
+                )
             )
             record["native_completion"] = {
                 "attempted": False,
@@ -4220,14 +4297,31 @@ class RasCmdr:
             overwrite_dest=False,
             skip_existing=False,
         )
+        if _budget_exhausted():
+            return _stopped(
+                "runtime_budget_message",
+                f"max_runtime={max_runtime_seconds} s was used before the relaunch",
+            )
+        left = _budget_left()
+        if left is not None:
+            # The relaunch gets only what remains of the caller's budget.
+            retry_kwargs["max_runtime"] = left
+            record["relaunch_max_runtime_seconds"] = left
         retried = RasCmdr._compute_plan_attempt(plan_number, **retry_kwargs)
         record["relaunched"] = True
         record["relaunch_success"] = bool(retried.success)
-        after = (
-            _rlc.reference_line_connectivity(geom_hdf)
-            if _rlc.geometry_hdf_state(geom_hdf) == "present"
-            else None
-        )
+        try:
+            after = (
+                _rlc.reference_line_connectivity(geom_hdf)
+                if _rlc.geometry_hdf_state(geom_hdf) == "present"
+                else None
+            )
+        except Exception as readback_error:
+            # Diagnostics must never discard the relaunch's own outcome.
+            after = None
+            record["geometry_readback_error"] = (
+                f"{type(readback_error).__name__}: {readback_error}"
+            )
         record["geometry_after_relaunch"] = after
         record["geometry_verified"] = bool(after and after["has_internal_faces"])
         retried_details = dict(retried.execution_details or {})
@@ -4370,6 +4464,8 @@ class RasCmdr:
             "launcher_create_time": None,
             "launcher_returncode": None,
             "max_runtime_seconds": max_runtime_seconds,
+            "execution_started_monotonic": None,
+            "execution_ended_monotonic": None,
             "launch_details": None,
             "runtime_timed_out": False,
             "failure_stage": None,
@@ -5000,6 +5096,9 @@ class RasCmdr:
                     # can never launch Ras.exe and immediately expire.
                     start_time = time.time()
                     execution_started_monotonic = time.monotonic()
+                    _execution_details[
+                        "execution_started_monotonic"
+                    ] = execution_started_monotonic
                     _deadline_monotonic = (
                         execution_started_monotonic + max_runtime_seconds
                         if max_runtime_seconds is not None
@@ -5653,6 +5752,11 @@ class RasCmdr:
                     ),
                     "result_artifacts_finalized": (
                         _result_artifacts_finalized
+                    ),
+                    # Monotonic end of this attempt's execution path, so a
+                    # caller-wide max_runtime can be carried into a relaunch.
+                    "execution_ended_monotonic": (
+                        time.monotonic() if _did_execute else None
                     ),
                 }
             )
