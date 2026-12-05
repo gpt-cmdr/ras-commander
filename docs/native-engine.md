@@ -25,7 +25,7 @@ per call; HEC-RAS stays the default unsteady solver.
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
 | **Unsteady Engine** (fast-unsteady, experimental) | Solve 1D, 2D and coupled unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` CLI from the [ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) release archive or crates.io ([install](#unsteady-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
-| **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
 | **Geometry Preprocessing Engine** (fast-preprocess, released, opt-in) | Compute the geometry property tables HEC-RAS 7.0.1 and 7.0.2 write into a geometry HDF: 2D face and cell tables, Manning's n and classification layers; for 7.0.2, 1D cross-section tables, solver connectivity and pipe networks | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.compute_rust_experimental`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` 0.1.0 (the `ras-preprocess` executable), published on PyPI and crates.io and not installed with RAS Commander ([get the engine](user-guide/experimental-rust-geometry-preprocessing.md#get-the-engine)). Released, opt-in; the engine labels itself experimental and not for regulatory use. HEC-RAS (`engine="native"`) remains the default. |
 | **TauDEM Engine** (taudem-fast) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet), with the same rasters as C++ TauDEM | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI and crates.io), installed with RAS Commander as `taudem-fast>=0.1.1,<0.2` on Windows x64 and Linux x86_64 ([RasTauDem](api/terrain.md#rastaudem)). `RasTauDem` uses it by default when it is found (`engine="auto"`) and C++ TauDEM otherwise. It does not replace a HEC-RAS stage. |
 
@@ -821,7 +821,19 @@ from ras_commander import GeomMeshEngine
 result = GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed",
                                    engine="auto", project=r"D:\models\Muncie")
 print(result.engine, result.resolution_reason)
+
+# Optional per-call thread override for fast-mesh (sets FAST_MESH_THREADS for the subprocess only)
+result = GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed_8t",
+                                   engine="fast-mesh", project=r"D:\models\Muncie",
+                                   threads=8)
 ```
+
+For fast-mesh runs, the optional `threads` parameter sets `FAST_MESH_THREADS` for the
+fast-mesh subprocess only without modifying `os.environ`. When `threads=None` (default),
+`FAST_MESH_THREADS` is inherited if set in the environment; otherwise
+`ras-commander-fast-mesh` (`>=0.1.1`) defaults to 4 threads (`min(4, logical CPUs)`).
+Passing `threads` with `engine="native"` raises `ValueError`; with `engine="auto"`, it
+applies only when fast-mesh is selected.
 
 ### Validate before relying on it
 
@@ -905,7 +917,7 @@ Measured in a single quiet-host session on an 8-core Windows 11 workstation (Int
 
 *\*Areas C and D include internal SA/2D bridge connections and run with `--hdf standalone --source-hdf` to match all 15 HEC-RAS 7.0.1 tables. Peak memory reports Windows kernel `PeakWorkingSetSize` for `fast-mesh` and the simultaneous `Ras.exe` process-tree peak working set for HEC-RAS 7.0.1.*
 
-- **Recommended thread count (`FAST_MESH_THREADS=4`):** **4 threads is typically the best balance of performance and efficiency** on hosts with 4 or more cores (use fewer threads on smaller hosts). This is typical rather than universal, measured on an 8-core Windows host: 4 threads deliver **`84%–98%`** of 8-thread speed (`19.3×–33.0×` vs HEC-RAS 7.0.1) at **`36%–44%`** parallel efficiency (`36.1%–44.3%`) versus **`19%–26%`** (`18.8%–26.3%`) at 8 threads, because triangulation and HDF5 library writes run on one thread (while HDF5 chunk precompression runs in parallel) and limit further gains. The 15 geometry HDF mesh tables are deterministic across thread counts (verified **byte-identical across `1, 2, 4, 6, 8` threads** on all six benchmarked areas; HDF5 container timestamps such as `Data Date` still vary per run).
+- **Default and recommended thread count (`min(4, logical CPUs)`):** **4 threads is typically the best balance of performance and efficiency** on hosts with 4 or more cores (use fewer threads on smaller hosts). From `ras-commander-fast-mesh 0.1.1`, `fast-mesh` defaults to `min(4, logical CPUs)` when `FAST_MESH_THREADS` is unset (in `0.1.0`, unset defaulted to all logical CPUs); pass `threads=N` to `GeomMeshEngine.build_mesh` (subprocess-only) or set `FAST_MESH_THREADS` to override it. This is typical rather than universal, measured on an 8-core Windows host: 4 threads deliver **`84%–98%`** of 8-thread speed (`19.3×–33.0×` vs HEC-RAS 7.0.1) at **`36%–44%`** parallel efficiency (`36.1%–44.3%`) versus **`19%–26%`** (`18.8%–26.3%`) at 8 threads, because triangulation and HDF5 library writes run on one thread (while HDF5 chunk precompression runs in parallel) and limit further gains. The 15 geometry HDF mesh tables are deterministic across thread counts (verified **byte-identical across `1, 2, 4, 6, 8` threads** on all six benchmarked areas; HDF5 container timestamps such as `Data Date` still vary per run).
 - **Scaling by area:** `Cummins2D 1.51M` reaches `2.10×` at 8 threads vs 1 thread (`44%` efficiency at 4T), text-only `291k–404k` eBFE areas reach `1.94×–1.98×`, `--source-hdf` `440k–461k` areas reach `1.58×–1.65×`, and `BaldEagle 87k` reaches `1.51×`.
 - **Peak memory:** `fast-mesh 0.1.0` uses **less peak memory than HEC-RAS 7.0.1 on 5 of 6 areas** (`1.37 GiB` vs `1.98 GiB` at `1.51M` cells, `-31%`; `0.09` vs `0.33 GiB` at `87k` cells, `-73%`), and `1.19` vs `1.03 GiB` (`+16%`) on Area C (`--source-hdf`). Peak memory steps up once from `1` to `2` threads on text-only models (overlapped pipeline buffers) and stays flat from `2` to `8` threads.
 - **HEC-RAS native thread check:** Repeating HEC-RAS 7.0.1 with `native_worker_threads=8` and `None` (default) on `87k`, `404k`, and `1.51M` cells (`n = 3`) changed wall time by only `-2.2%` to `-3.6%` (`172.8 s` / `172.2 s` vs `178.3 s` at `1.51M` cells) while raising HEC-RAS peak memory by `4%–14%` (`2.07` vs `1.98 GiB` at `1.51M` cells). The full raw protocol and per-run spreads are in the engine repository's [eBFE thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/benchmarks/2026-12-03-ebfe-thread-scaling.md).
@@ -934,7 +946,7 @@ Stated limits in 0.1.0:
 ### Installation and discovery {#mesh-installation}
 
 !!! note "Published on PyPI and crates.io"
-    The current release of `ras-commander-fast-mesh` is **0.1.0** (MIT license):
+    The current release of `ras-commander-fast-mesh` is **0.1.1** (MIT license):
     [PyPI](https://pypi.org/project/ras-commander-fast-mesh/),
     [crates.io](https://crates.io/crates/ras-commander-fast-mesh), and
     [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)
@@ -944,7 +956,7 @@ The engine ships as a Python wheel that installs the `ras-commander-fast-mesh` e
 (plus the verified `netpow32.exe` helper on Windows), and as a Rust crate on crates.io.
 RAS Commander drives the executable as a subprocess; this does not launch HEC-RAS.
 
-Install with `pip` through the `fast-mesh` extra (pins `ras-commander-fast-mesh>=0.1.0,<0.2`)
+Install with `pip` through the `fast-mesh` extra (pins `ras-commander-fast-mesh>=0.1.1,<0.2`)
 or directly from PyPI:
 
 ```bash
