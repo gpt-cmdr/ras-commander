@@ -288,11 +288,14 @@ def _register_builtin() -> None:
         name="fast-dss", family="dss", status="optional",
         description="Native DSS backend; RasDss.backend='java' stays the default (unchanged).")
     _REGISTRY["fast-preprocess"] = EngineSpec(
-        name="fast-preprocess", family="preprocess", status="planned",
-        description="Planned geometry preprocessor engine; no equivalence check yet.")
+        name="fast-preprocess", family="preprocess", status="optional",
+        description=("Released, opt-in Rust geometry preprocessor behind GeomPreprocessor and "
+                     "compute_plan(preprocess_engine=); native stays the default. Qualify with "
+                     "GeomPreprocessor.validate_rust_equivalence (not registered here)."))
     _REGISTRY["fast-unsteady"] = EngineSpec(
-        name="fast-unsteady", family="unsteady", status="planned",
-        description="Planned unsteady solver engine; no equivalence check yet.")
+        name="fast-unsteady", family="unsteady", status="experimental",
+        description=("Experimental Rust unsteady solver behind compute_plan(engine='rust'); native "
+                     "stays the default. Compare with RasValidate.compare_engines (not registered here)."))
 
 
 # ---------------------------------------------------------------------------

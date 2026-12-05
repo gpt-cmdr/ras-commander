@@ -1,0 +1,167 @@
+---
+title: Native Engine Compatibility
+description: Which HEC-RAS plan stages and model features RAS Commander's native Rust engines (fast-mesh, fast-preprocess and fast-unsteady) support, refuse or have not yet qualified, and which models each engine was benchmarked on.
+---
+# Native engine compatibility
+
+Three of RAS Commander's native Rust engines each replace one stage of HEC-RAS
+plan computation, and each one refuses inputs it does not reproduce. This page shows
+which stage each engine covers, which model features each engine supports, and
+which models each engine was benchmarked on. HEC-RAS stays the default for every
+stage. The engines are independent open-source projects; they are not HEC
+software and are not endorsed by HEC.
+
+Each engine's own page is the authority for its scope. This page summarizes
+them; where a cell here and an engine page disagree, the engine page and the
+engine's scope guard decide.
+
+| Engine | Stage | Release and status | HEC-RAS version it reproduces | Details |
+|---|---|---|---|---|
+| fast-mesh | 2D mesh generation | 0.1.0, released, opt-in | 7.0.1 (`hec701-exact`); RAS2025 build 0.1.0.5048 mesher (`ras2025-exact`) | [Mesh engine](native-engine.md#mesh-engine) |
+| fast-preprocess | Geometry preprocessing | 0.1.0, released, opt-in; the engine labels itself experimental | 7.0.1 and 7.0.2 for 2D areas; 7.0.2 only for 1D geometry and pipe networks; the `compute_plan` hook is qualified for 7.0.2 only | [Experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md) |
+| Rust pre-compute | Plan pre-compute | Unreleased, in development | — | Not documented on this site yet |
+| fast-unsteady | Unsteady solve | 0.1.1-exp, experimental, opt-in | 7.0.2 | [Unsteady engine](native-engine.md#unsteady-engine) |
+| taudem-fast | Terrain analysis (outside the plan pipeline) | 0.1.2 on PyPI and crates.io (`taudem-fast>=0.1.1,<0.2` installed with RAS Commander on Windows x64 and Linux x86_64); GPL-3.0 | Reproduces C++ TauDEM, not HEC-RAS | [RasTauDem](api/terrain.md#rastaudem) |
+
+## Plan pipeline
+
+HEC-RAS computes an unsteady plan in stages. The diagram shows each stage, the
+native engine that can replace it, and what still comes from HEC-RAS.
+
+```text
+ HEC-RAS stage                                  Native engine (opt-in)                  Default
+ ---------------------------------------------  --------------------------------------  -------
+ 0. 2D mesh                                     fast-mesh 0.1.0                         HEC-RAS
+    cell centres, faces, the 15 mesh tables     GeomMeshEngine.build_mesh(
+    of each 2D area in the geometry HDF           engine="fast-mesh" | "auto")
+                     |
+                     v
+ 1. Geometry preprocessing                      fast-preprocess 0.1.0                   HEC-RAS
+    2D face and cell property tables, Manning's GeomPreprocessor.run_geometry_
+    n and classification layers, 1D cross-        preprocessor(engine="rust" | "auto")
+    section tables, connectivity, pipe tables   RasCmdr.compute_plan(
+                                                  preprocess_engine="rust" | "auto")
+                     |
+                     v
+ 2. Plan pre-compute                            Rust pre-compute engine:                HEC-RAS
+    ("Completing Geometry, Flow and Plan")      unreleased, in development              (7.0.2 for
+    writes the pre-solve bundle:                                                        fast-unsteady)
+    <project>.p##.tmp.hdf + .b## + .x##
+                     |
+                     v
+ 3. Unsteady solve (RasUnsteady)                fast-unsteady 0.1.1-exp                 HEC-RAS
+    initial conditions, time stepping,          RasCmdr.compute_plan(engine="rust")
+    results in the plan HDF                     RasValidate.compare_engines()
+```
+
+Reading the diagram:
+
+- **Each engine replaces one stage and reads the previous stage's output.**
+  fast-preprocess writes its tables into the geometry HDF that HEC-RAS then uses;
+  it takes the mesh from that geometry HDF and does not build one. fast-unsteady
+  reads the stage 2 bundle and computes its own initial conditions.
+- **"Pre-compute" is stage 2, a separate stage.** It is often used loosely for
+  everything before the solve (stages 1 and 2). In a released engine, stage 1 is
+  covered by fast-preprocess; stage 2 is not. A Rust pre-compute engine for
+  stage 2 is in development and is not in any release. Its developers report
+  91 of 92 stock HEC-RAS example plans equivalent, and, on 10 HEC example plans,
+  fast-unsteady results from its bundles bitwise identical to results from
+  HEC-RAS bundles. Its bundles still reuse the stage 1 geometry from HEC-RAS.
+  Elsewhere in these docs, "precompute" also names the Wine/Linux
+  `hec-ras-wine-precompute` runtime images, which run HEC-RAS itself.
+- **What comes from HEC-RAS today.** `compute_plan(engine="rust")` runs native
+  HEC-RAS 7.0.2 for stages 1 and 2 on a copy of the project and then
+  fast-unsteady, so HEC-RAS 7.0.2 is required. Running fast-preprocess for
+  stage 1 and then fast-unsteady is not part of fast-unsteady's qualification.
+  An input an engine refuses is computed by HEC-RAS instead. fast-preprocess's
+  `"auto"` mode falls back to native preprocessing on a refusal; fast-mesh's
+  `"auto"` mode uses HEC-RAS unless the project holds a valid approval; and
+  fast-unsteady does not fall back, so rerun a refused plan with the native engine.
+- **Outside the pipeline.** taudem-fast (`RasTauDem`) delineates streams and
+  catchments from a DEM; it is not part of HEC-RAS plan computation. The HDF,
+  Mapping and DSS engines read and write results and data around the pipeline;
+  see [Native Rust Engines](native-engine.md).
+
+## Feature matrix
+
+Each cell uses one of these values, with a short qualifier:
+
+| Value | Meaning |
+|---|---|
+| **Supported** | The engine's documentation or scope guard lists the feature as qualified, in the forms named. |
+| **Refused** | The engine's scope guard rejects the input before writing anything. Use HEC-RAS. |
+| **Not yet qualified** | The engine accepts the feature or passes it through, but no qualified model covers it. |
+| **Not applicable** | The feature is not an input to this stage. |
+| **Not documented** | The engine's documentation does not say. Do not assume support. |
+
+Qualified HEC-RAS versions: fast-mesh 7.0.1; fast-preprocess 7.0.1 and 7.0.2
+(2D), 7.0.2 (1D, storage areas, pipe networks); fast-unsteady 7.0.2. The Rust
+pre-compute engine has no public scope record and is not in the matrix.
+
+| HEC-RAS feature | fast-mesh 0.1.0 | fast-preprocess 0.1.0 | fast-unsteady 0.1.1-exp |
+|---|---|---|---|
+| 2D mesh generation (perimeter, breaklines, refinement regions) | **Supported**: 32 of 34 corpus areas match all 15 mesh tables from stored seeds; refinement regions are read from the geometry HDF and shape generated seeds only | **Not applicable**: uses the mesh in the geometry HDF; generate it natively | **Not applicable**: uses the preprocessed mesh in the bundle |
+| 1D cross sections, reaches and junctions | **Not applicable**: meshes 2D areas only (Muncie g02, with a 1D reach, matches 15/15) | **Supported** in 1D-only 7.0.2 geometry; **Refused** in mixed 1D/2D geometry, and for lidded cross sections and pilot channels | **Supported**: 1D finite difference and finite volume, qualified plan classes |
+| 2D areas, diffusion wave and SWE | **Supported**: the mesh does not depend on the equation set | **Supported**: 2D property tables for 7.0.1 and 7.0.2 | **Supported**: diffusion wave (one area, or two joined by the qualified SA/2D Dam connection) and SWE-ELM in 2D-only plans; SWE-EM, mixed equation sets and Courant-adaptive time steps **Refused** |
+| Storage areas | **Not applicable**: not meshed (BaldEagle g01, with a storage area, matches 15/15) | **Supported** in 1D-only 7.0.2 geometry with cross sections; **Refused** otherwise | **Supported** in qualified 1D forms and the 2D level-pool form; other forms **Refused** |
+| SA/2D and 2D/2D connections | **Supported**: connection centrelines are enforced (eBFE DMF2 and DMF3 match 15/15 with `--source-hdf`) | 2D/2D connections (weir and bridge-opening modes) **Supported**; SA/2D connections **Refused**; SA/SA connections **Supported** in 1D-only 7.0.2 geometry without a rating family | Only the qualified SA/2D Dam connection between two diffusion-wave areas **Supported**; same-mesh connections **Refused** |
+| Inline structures | **Not applicable** (1D) | **Refused** | **Supported** in qualified 1D forms (weirs and gates) |
+| Lateral structures | **Supported** with a source geometry HDF; text-only runs do not enforce lateral-structure centrelines and withhold `official_equivalent` (gap L701-16) | **Supported** in 1D-only 7.0.2 geometry; **Refused** in mixed 1D/2D geometry | **Supported** in qualified 1D forms; to a 2D area only the qualified lateral weir |
+| Bridges and culverts | **Not applicable** for 1D; 2D connection bridges as in the connections row | 1D bridges, culverts and multiple openings **Refused**; 2D/2D connections in bridge-opening mode **Supported** | **Supported** in 1D (finite difference, and finite-volume river crossings); 2D bridges and culverts **Refused** |
+| Pipe networks and pump stations | **Supported** (pipes, 15/15 on Davis) / **Not yet qualified** (pumps). Pipe networks: DavisStormSystem g02 matches 15/15 (`area2`, 2,705 cells, stored and generated seeds; `DS Channel`, stored seeds); pipes are ignored during meshing and their `.g##` text is kept verbatim; no HEC-RAS plan run with pipes after fast-mesh yet. Pump stations: ignored during meshing with their text kept; no pump-station model in the corpus | **Supported**: 7.0.2 pipe networks with their pump stations; pipes outside 7.0.2 and pump stations outside a pipe geometry **Refused** | Pipe networks **Refused**; pump stations **Supported** in qualified 1D forms |
+| Terrain modifications | **Not applicable**: mesh tables are compared with terrain-less HEC-RAS 7.0.1 compiles | **Supported**, including face crossings, for polygons, circles, ellipses and channel and levee ground lines; Encroachment Polygon, Levee1, Pier, Tree, Rectangle and Triangle types, vertex-Z polygons and named ground-line systems with layer control points **Refused** | **Not applicable**: uses the tables in the bundle |
+| Land cover and Manning's n | **Not applicable** to the mesh tables; standalone HDF mode drops land-cover, soil and sediment associations (gap EXP-01) | **Supported**: point sampling, `LCMann Table` overrides, calibration regions, Composite LC and Multiple Face Mann n; user Manning's n regions are compared, not written | **Supported** through the bundle's tables (the Muncie p04 derivative is L1, including its calibration-region layout) |
+| Rain-on-grid and precipitation | **Not applicable** | **Not applicable** (plan input) | **Refused** (gridded meteorology and precipitation hydrographs) |
+| Infiltration and percent impervious | **Not applicable** | **Supported**: classification families computed (BaldEagle g09 SCS, bitwise); the engine's own `--compare` does not yet cover them | **Refused** |
+| Dam and levee breach | **Not applicable** | **Not applicable** (plan input) | **Refused** when active; plans with breach disabled may run |
+| Boundary condition types | **Not applicable** | **Not applicable**: boundary-condition lines are part of the 2D areas and series are plan input | **Supported**: flow and stage hydrographs and normal depth (1D and 2D); rating curves and lateral inflows on 1D finite-difference plans; internal stage and flow, gates, navigation dams and rule operations in qualified 1D forms; other types **Refused** |
+| Reference lines and points | **Not applicable**: they do not affect the mesh and are neither read nor refused; their text is kept. Not qualified end to end on a corpus model that has them | **Not applicable**: `Geometry/Reference Lines` and `Geometry/Reference Points` are neither computed nor refused; write-back leaves them as stored, so HEC-RAS owns them | **Refused** (2D reference output) |
+
+Sources, per column:
+
+- **fast-mesh:** [Mesh engine](native-engine.md#mesh-engine) and the engine's
+  [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/known-gaps.md)
+  (L701-16, EXP-01). Pipe networks, pump stations and reference lines: the
+  engine repository at `a0d6fba`, in
+  [corpus-expanded](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/corpus-expanded.md),
+  [corpus-results](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/corpus-results.md),
+  [hdf-writer](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/a0d6fba/docs/hdf-writer.md)
+  and the sources `src/gtext.rs`, `src/pipeline/lines.rs` and `src/pipeline/text.rs`.
+  In replace mode the HDF writer leaves groups other than `Geometry/2D Flow Areas`
+  untouched; a standalone HDF holds only that group, and HEC-RAS rebuilds the
+  rest from the geometry text.
+- **fast-preprocess:** [Geometry scope](user-guide/experimental-rust-geometry-preprocessing.md#geometry-scope)
+  and [Supported and refused inputs](user-guide/experimental-rust-geometry-preprocessing.md#supported-and-refused-inputs);
+  `result.qualified_components` reports the engine's own list for a model.
+  Reference lines and points: the engine repository's component list
+  (`crates/ras-preprocess-hdf/src/features.rs`), its qualified scope
+  (`crates/ras-preprocess-cli/src/scope.rs`) and the write-back check in
+  `scripts/hdf_writeback.py`, which asserts that datasets outside the
+  engine's components are unchanged.
+- **fast-unsteady:** [Supported and refused inputs](native-engine.md#unsteady-supported-inputs),
+  the engine's [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/known-gaps.md)
+  and its [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/equivalence/evidence.json).
+  `fast-unsteady capabilities <plan HDF>` reports the decision for a specific plan.
+
+A supported cell means the feature is inside the engine's qualified scope; it
+does not qualify your model. Validate each model with the engine's own check
+before relying on it: `RasEngineQualification.validate_mesh`,
+`GeomPreprocessor.validate_rust_equivalence` or `RasValidate.compare_engines`.
+
+## Benchmark model set
+
+The engines' benchmarks use public models. Where an engine could not use a
+model the others used, the table says why.
+
+| Engine | Models benchmarked | Baseline | Excluded, and why |
+|---|---|---|---|
+| fast-mesh 0.1.0 ([thread scaling](native-engine.md#thread-scaling-and-peak-memory-public-ebfe-corpus)) | BaldEagle g01 (87,039 cells); Texas eBFE areas A to D: LBSG_505 g06 (291,423), LBSG_504 g05 (403,801), DMF3 g01 (440,086), DMF2 g01 (460,815); Cummins2D (1,511,766). The earlier timing figure used four 15/15 areas from 3,439 to 1,511,766 cells | HEC-RAS 7.0.1 terrain-less geometry preprocessing through RAS Commander, one worker | The benchmarks timed only areas verified at 15/15. The two corpus areas below 15/15 (one Texas eBFE area at 13/15 and LWI Lower Red at 11/15) are not in them |
+| fast-preprocess 0.1.0 | **In progress.** Planned set: BaldEagle g09; Cummins2D with 10 m terrain; Upper Guadalupe 3; Tickfaw; Lake Maurepas; Cummins2D with 1 m terrain (the same 1.51M-cell mesh as fast-mesh); and, for HEC-RAS 7.0.2, LatMultXS g01 (1D, storage area, lateral weir) and Davis g02 (2D with pipe network and pump station) | HEC-RAS 7.0.1 full geometry preprocessing with terrain (2D cases); HEC-RAS 7.0.2 (1D and pipe cases) | BaldEagle g01: refused by the scope guard (it mixes a storage area and an SA/2D connection with the 2D area); BaldEagle g09 takes its place. Texas eBFE A to D are all in scope (`ras-preprocess inspect`), but none is in the set yet. DMF3 (C) and DMF2 (D): their connections are 2D/2D weirs inside one mesh, not SA/2D connections; the models are being re-fetched from FEMA's public archive for 7.0.1 qualification. LBSG_505 (A) and LBSG_504 (B): FEMA's delivery omits the original compiled terrain and its 3 terrain-modification layers, so they were checked only on a diagnostic mosaic of 3 TIFFs. On that mosaic 2,457 cells differ along the mosaic seam, a known fast-preprocess gap (`stitch_tin_masked_nodata`) with a fix planned for 0.1.1 |
+| taudem-fast 0.1.1 ([thread scaling](api/terrain.md#thread-scaling-and-peak-memory)) | Logan (1.64 M cells), Muncie (35.8 M), Spring Creek (55.5 M), HEC-RAS 7.0 template mosaic (83.2 M), Lake Maurepas eBFE (608.1 M) | C++ TauDEM 5.3.7 with MS-MPI, 4 ranks (TauDEM has no HEC-RAS baseline) | None excluded. On Lake Maurepas the C++ run stopped at the 1,200 s `D8FlowDir` timeout, so its speedup is a lower bound |
+| fast-unsteady 0.1.1-exp ([thread scaling](native-engine.md#unsteady-thread-scaling)) | The nine qualified parity cases: JunctionHydraulics p04, Canal p01, MixedFlow p02, Chippewa p02 (diffusion wave and SWE-ELM), BaldEagle p19 (diffusion wave and SWE-ELM), BaldEagle p18 (two areas), Muncie p03 (1D coupled to 2D); 12 cross sections to 5,391 cells | HEC-RAS 7.0.2 unsteady computation, at one core and at its default core setting | The eBFE models the other engines use are all refused (each applies rainfall to the 2D area; see [eBFE models](native-engine.md#unsteady-supported-inputs)). eBFE-scale unsteady benchmarks are in progress |
+
+Models shared across engines: Cummins2D (fast-mesh; fast-preprocess planned),
+Texas eBFE A to D (fast-mesh; fast-preprocess pending qualification),
+Lake Maurepas (taudem-fast terrain; fast-preprocess planned), Muncie
+(taudem-fast terrain, fast-mesh qualification, fast-unsteady p03) and Bald
+Eagle Creek (fast-mesh g01, fast-preprocess g09, fast-unsteady p18 and p19).

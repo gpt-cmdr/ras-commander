@@ -28,6 +28,10 @@ Both entry points are static methods of `GeomPreprocessor`. Every call emits
 | `GeomPreprocessor.run_geometry_preprocessor(plan, engine="rust" \| "auto")` | Preprocess a plan's geometry with the engine in place, or fall back to native (see [Select the engine](#select-the-engine-for-preprocessing-and-plan-runs)) |
 | `RasCmdr.compute_plan(plan, preprocess_engine="rust" \| "auto")` | Preprocess with the engine, then run the plan with HEC-RAS on those tables |
 
+How this stage relates to mesh generation, plan pre-compute and the unsteady
+solve, and which features each native engine supports, is in
+[Native engine compatibility](../engine-compatibility.md).
+
 ## What the engine computes
 
 For every 2D flow area of a complete HEC-RAS 7.0.1 or 7.0.2 geometry HDF, the engine
@@ -163,9 +167,14 @@ runs the engine's writers with the active Python interpreter. The receipt
 lists the written HDF paths under `writeback["component_datasets"]`.
 
 
-The engine is not distributed with RAS Commander and is not installed by
-`pip`. It is built from the `ras-commander-fast-preprocess` repository, which
-is not public. RAS Commander locates the executable in this order:
+The engine is not installed with RAS Commander. Release 0.1.0 of
+`ras-commander-fast-preprocess` is published on
+[PyPI](https://pypi.org/project/ras-commander-fast-preprocess/) (the wheel
+provides the `ras-preprocess` command) and
+[crates.io](https://crates.io/crates/ras-commander-fast-preprocess), and its
+source is public at
+[gpt-cmdr/ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess).
+RAS Commander locates the executable in this order:
 
 1. the `engine_exe` argument (`rust_engine_path` in `run_geometry_preprocessor()`
    and `compute_plan()`);

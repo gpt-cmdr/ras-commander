@@ -120,6 +120,11 @@ def test_registry_lists_builtin_engines_and_keeps_defaults():
     assert engines.loc["fast-mesh", "has_equivalence_check"]
     assert not engines.loc["fast-mesh", "platform_default"]
     assert engines.loc["fast-hdf", "platform_default"]
+    assert engines.loc["fast-mesh", "status"] == "optional"
+    assert engines.loc["fast-preprocess", "status"] == "optional"
+    assert engines.loc["fast-unsteady", "status"] == "experimental"
+    assert not engines.loc[["fast-preprocess", "fast-unsteady"], "platform_default"].any()
+    assert not engines.loc[["fast-preprocess", "fast-unsteady"], "has_equivalence_check"].any()
 
 
 @pytest.mark.parametrize("engine", ["fast-hdf", "fast-map", "fast-dss",

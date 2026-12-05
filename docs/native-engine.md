@@ -26,6 +26,12 @@ per call; HEC-RAS stays the default unsteady solver.
 | **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
 | **Unsteady Engine** (fast-unsteady, experimental) | Solve 1D, 2D and coupled unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` CLI from the [ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) release archive or crates.io ([install](#unsteady-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
 | **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.0,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Geometry Preprocessing Engine** (fast-preprocess, released, opt-in) | Compute the geometry property tables HEC-RAS 7.0.1 and 7.0.2 write into a geometry HDF: 2D face and cell tables, Manning's n and classification layers; for 7.0.2, 1D cross-section tables, solver connectivity and pipe networks | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.compute_rust_experimental`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` 0.1.0 (the `ras-preprocess` executable), published on PyPI and crates.io and not installed with RAS Commander ([get the engine](user-guide/experimental-rust-geometry-preprocessing.md#get-the-engine)). Released, opt-in; the engine labels itself experimental and not for regulatory use. HEC-RAS (`engine="native"`) remains the default. |
+| **TauDEM Engine** (taudem-fast) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet), with the same rasters as C++ TauDEM | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI and crates.io), installed with RAS Commander as `taudem-fast>=0.1.1,<0.2` on Windows x64 and Linux x86_64 ([RasTauDem](api/terrain.md#rastaudem)). `RasTauDem` uses it by default when it is found (`engine="auto"`) and C++ TauDEM otherwise. It does not replace a HEC-RAS stage. |
+
+The HEC-RAS plan stage each engine replaces, the model features each one supports or
+refuses, and the models each one was benchmarked on are in
+[Native engine compatibility](engine-compatibility.md).
 
 ## Choose an engine workflow
 
@@ -791,6 +797,8 @@ HEC-RAS 7.0.1 writes 15 mesh tables per 2D area in the geometry HDF. These are e
 per-area mesh dataset except `Perimeter`. fast-mesh's equivalence claim is byte
 equality of all 15 ("15/15") on qualified inputs. Every claim depends on your
 project's inputs, so verify it on your own project before relying on the engine.
+Which model features fast-mesh handles, next to the preprocessing and unsteady
+engines, is in [Native engine compatibility](engine-compatibility.md).
 
 ![fast-mesh 0.1.0 mesh over terrain on BaldEagleCrkMulti2D g01 with breakline refinement inset](assets/fast-mesh/fast-mesh-hero-baldeagle.png)
 
@@ -980,7 +988,11 @@ an equivalence check and a fingerprint function without changing the approval st
 - mapping still runs only through explicit `RasFim` calls;
 - `java` remains the default DSS backend.
 
-fast-preprocess and fast-unsteady are registered as planned.
+fast-preprocess is registered with status `optional` (released, opt-in) and fast-unsteady
+with status `experimental`. Neither has a check registered here: qualify fast-preprocess
+with `GeomPreprocessor.validate_rust_equivalence` and fast-unsteady with
+`RasValidate.compare_engines`. HEC-RAS stays the default for both. See
+[Native engine compatibility](engine-compatibility.md) for what each engine supports.
 
 <a id="unsteady-engine"></a>
 
