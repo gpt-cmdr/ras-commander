@@ -394,11 +394,12 @@ the 2D area by 2 lateral structures. Since the engine's geometry scope check
 
 ## Thread scaling, per-stage breakdown, and peak memory
 
-Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P,
-8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI `ras-commander-fast-preprocess 0.1.0`
-across `--threads` = `1, 2, 4, 6, 8` against native HEC-RAS 7.0.1 (`RasMap.recompute_property_tables`,
-`native_worker_threads=1`) on 8 public 2D models (`18k–1.51M` real cells, including Texas eBFE C
-`DMF3 g01` and D `DMF2 g01`) plus 2 HEC-RAS 7.0.2 release-gate models (`latweir_1d`, `davis_pipes`).
+Measured in one quiet-host session (2026-12-04 EST / 2026-12-05 UTC) on an 8-core Windows 11
+workstation (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI
+`ras-commander-fast-preprocess 0.1.0` across `--threads` = `1, 2, 4, 6, 8` against native
+**HEC-RAS 7.0.1** (`RasMap.recompute_property_tables`, `native_worker_threads=1`) on 8 public 2D
+models (`18k–1.51M` real cells, including Texas eBFE C `DMF3 g01` and D `DMF2 g01`), and against
+native **HEC-RAS 7.0.2** on 2 release-gate models (`latweir_1d`, `davis_pipes`).
 All 50 tested `(model, thread)` runs were `100%` cross-thread byte-deterministic across the tested counts `1, 2, 4, 6, 8`.
 
 ![fast-preprocess 0.1.0 thread scaling and peak memory vs native HEC-RAS 7.0.1](../assets/fast-preprocess/fast-preprocess-thread-scaling.png)
@@ -416,7 +417,7 @@ All 50 tested `(model, thread)` runs were `100%` cross-thread byte-deterministic
 | Lake Maurepas (593,581) | 363.82 s | 2.56 GiB | 63.406 s | 35.542 s | 19.089 s | 13.705 s | 11.233 s | `26.5× / 32.4×` | `1.81 → 1.80 GiB` (`-30%`) | 6.14 s |
 | Cummins2D 1m (1,511,766) | 2,478.71 s | 13.66 GiB | 389.241 s | 220.158 s | 131.356 s | 102.896 s | 95.403 s | `24.1× / 26.0×` | `5.14 → 5.55 GiB` (`-59%`) | 48.98 s |
 
-*\*Sub-second `BaldEagle g09` external wall times were quantized by the `0.15 s` memory-sampler interval; exact Rust internal times (`total_internal_s`) are in parentheses.*
+*\*Speedups compare `ras-preprocess all` compute wall time against native HEC-RAS 7.0.1 and exclude the separately measured HDF write-back column (e.g., `DMF2` at 6T is `30.6×` compute-only or `18.9×` including `18.33 s` write-back; `Cummins2D 1m` at 6T is `24.1×` compute-only or `16.3×` including `48.98 s` write-back). Sub-second `BaldEagle g09` external wall times were quantized by the `0.15 s` memory-sampler interval; exact Rust internal times (`total_internal_s`) are in parentheses.*
 
 - **Recommended typical thread count (`threads=6` single-job; `threads=4` batches/small/mod-heavy):**
   Pass `threads=6` to `GeomPreprocessor.compute_rust_experimental()` or `validate_rust_equivalence()`

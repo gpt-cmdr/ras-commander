@@ -134,18 +134,21 @@ This file is the canonical shared instruction contract for repository-local codi
   triangulation and serialized HDF5 writes). The 15 geometry HDF mesh tables are
   deterministic across thread counts (verified byte-identical across 1, 2, 4, 6, and 8
   threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
-- When running `ras-commander-fast-preprocess` (`ras-preprocess`, directly or through
-  `GeomPreprocessor.compute_rust_experimental(..., threads=N)` / `validate_rust_equivalence`),
-  use `threads=6` (`--threads 6`) as the typical single-job setting on hosts with 8 or more
-  cores (scale down on smaller hosts), and `threads=4` for concurrent multi-model batches,
-  small (`< 50k`-cell) models, or modification/region-heavy models. This guidance is
-  **typical, not universal** (measured on an 8-core Windows host across 8 public 2D models
-  `18k–1.51M` cells plus 2 HEC-RAS 7.0.2 models: on the 6 standard 2D eBFE models, `6` threads
-  retains `61%–77%` parallel efficiency and captures `82%–93%` of 8-thread speed while leaving
-  2 cores for OS/I/O, whereas modification-heavy Upper Guadalupe 3 reaches `30%` efficiency
-  and `96%` of 8-thread speed at `6` threads; all 10 benchmarked models were verified `100%`
-  cross-thread byte-deterministic across tested counts `1, 2, 4, 6, 8`, with `29%–60%` lower
-  peak working set than native HEC-RAS 7.0.1).
+- When running `ras-commander-fast-preprocess` (`ras-preprocess` directly via `--threads N`,
+  or through `GeomPreprocessor.compute_rust_experimental(..., threads=N)` /
+  `GeomPreprocessor.validate_rust_equivalence(..., threads=N)`; note
+  `run_geometry_preprocessor(engine="rust"|"auto")` does not accept `threads` and uses the
+  engine default), use `threads=6` (`--threads 6`) as the typical single-job setting on hosts
+  with 8 or more cores (scale down on smaller hosts), and `threads=4` for concurrent
+  multi-model batches, small (`< 50k`-cell) models, or modification/region-heavy models. This
+  guidance is **typical, not universal** (measured on an 8-core Windows host across 8 public
+  2D models `18k–1.51M` cells vs HEC-RAS 7.0.1, plus 2 HEC-RAS 7.0.2 models: on the 6
+  standard 2D eBFE models, `6` threads retains `61%–77%` parallel efficiency and captures
+  `82%–93%` of 8-thread speed while leaving 2 cores for OS/I/O, whereas modification-heavy
+  Upper Guadalupe 3 reaches `30%` efficiency and `96%` of 8-thread speed at `6` threads; all
+  10 benchmarked models were verified `100%` cross-thread byte-deterministic across tested
+  counts `1, 2, 4, 6, 8`; peak working set was `29%–60%` lower across the 8 2D models vs
+  HEC-RAS 7.0.1 and `67%–94%` lower on the 2 HEC-RAS 7.0.2 models).
 - Details: `docs/native-engine.md#mesh-engine`, `docs/native-engine.md#preprocess-engine`,
   `docs/user-guide/fast-mesh-validation.md`,
   `docs/user-guide/experimental-rust-geometry-preprocessing.md`, `ras_commander/geom/AGENTS.md`.

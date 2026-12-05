@@ -647,13 +647,20 @@ def render_main_4panel(data: Dict[str, Any], out_path: Path) -> int:
     ax_ram.set_ylabel("Peak working set (GiB, lower is better)", fontsize=8.8, color=SLATE_DARK)
     ax_ram.set_xlabel("fast-preprocess --threads (dashed = HEC-RAS 7.0.1, 1w)", fontsize=8.3, color=SLATE_MID)
 
-    # Footnote summarizing full scope & parity
+    # Footnote summarizing full scope & parity (signed RAM wording handles any future dataset)
+    if max(ram_deltas) <= 0.0:
+        ram_phrase = f"uses {abs(max(ram_deltas)):.0f}–{abs(min(ram_deltas)):.0f}% less peak RAM across all 8 models"
+    elif min(ram_deltas) >= 0.0:
+        ram_phrase = f"uses {min(ram_deltas):.0f}–{max(ram_deltas):.0f}% more peak RAM across all 8 models"
+    else:
+        ram_phrase = f"changes peak RAM by {min(ram_deltas):+.0f}% to {max(ram_deltas):+.0f}% across all 8 models"
+
     fig.text(
         0.07,
         0.014,
         f"Source: CLB-04 quiet-host benchmark (2026-12-04 EST / 2026-12-05 UTC; n=5 interleaved rounds, n=7 adaptive on be_g09/cummins1m, n=3 native on DMF3/DMF2, n=1 completed native on Cummins2D 1m). 1 GiB = 1,024 MiB.\n"
         f"fast-preprocess 0.1.0 is {min(sp6_all8):.1f}–{max(sp6_all8):.1f}× faster at 6T ({min(sp8_all8):.1f}–{max(sp8_all8):.1f}× at 8T) across all 8 2D models ({min(sp6_ebfe6):.1f}–{max(sp6_ebfe6):.1f}× at 6T on the 6 standard eBFE models),\n"
-        f"uses {abs(max(ram_deltas)):.0f}–{abs(min(ram_deltas)):.0f}% less peak RAM across all 8 models, and is 100% cross-thread byte-deterministic across tested counts 1, 2, 4, 6, 8. HDF write-back measured separately (0.4–49.0 s).",
+        f"{ram_phrase}, and is 100% cross-thread byte-deterministic across tested counts 1, 2, 4, 6, 8. HDF write-back measured separately (0.4–49.0 s).",
         fontsize=6.9,
         color=SLATE_MUTED,
         va="bottom",
@@ -860,14 +867,25 @@ def render_social_pngs(data: Dict[str, Any], out_dir: Path) -> Dict[str, Tuple[P
         bar_ids = ["cummins10m", "upgu3", "maurepas", "tickfaw", "dmf2_g01", "dmf3_g01", "cummins1m"]
         hec_vals = [cases[i]["hec_gib"] for i in bar_ids]
         fp_vals = [cases[i]["fp_gib"][6] for i in bar_ids]
-        ram_pcts_6 = [abs(100.0 * (fv - hv) / hv) for hv, fv in zip(hec_vals, fp_vals)]
-        ram_save_1m_6 = abs(100.0 * (c1m["fp_gib"][6] - c1m["hec_gib"]) / c1m["hec_gib"])
+        ram_deltas_6 = [100.0 * (fv - hv) / hv for hv, fv in zip(hec_vals, fp_vals)]
+        ram_delta_1m_6 = 100.0 * (c1m["fp_gib"][6] - c1m["hec_gib"]) / c1m["hec_gib"]
+        ram_1m_phrase = (
+            f"{abs(ram_delta_1m_6):.0f}% less peak RAM"
+            if ram_delta_1m_6 <= 0.0
+            else f"{ram_delta_1m_6:+.0f}% peak RAM"
+        )
+        if max(ram_deltas_6) <= 0.0:
+            ram_panel_title = f"Peak Memory: {abs(max(ram_deltas_6)):.0f}–{abs(min(ram_deltas_6)):.0f}% Lower Across 2D Models (6T)"
+        elif min(ram_deltas_6) >= 0.0:
+            ram_panel_title = f"Peak Memory: {min(ram_deltas_6):.0f}–{max(ram_deltas_6):.0f}% Higher Across 2D Models (6T)"
+        else:
+            ram_panel_title = f"Peak Memory: {min(ram_deltas_6):+.0f}% to {max(ram_deltas_6):+.0f}% vs HEC-RAS (6T)"
 
         fig.text(0.5, 0.925 if not is_sq else 0.945, "ras-commander-fast-preprocess 0.1.0", ha="center", fontsize=title_fs, fontweight="bold", color=NAVY)
         fig.text(
             0.5,
             0.855 if not is_sq else 0.900,
-            f"Up to {sp_d2_8:.0f}× faster than HEC-RAS 7.0.1 • {ram_save_1m_6:.0f}% less peak RAM at 1.51M cells • Bitwise-verified on public eBFE models",
+            f"Up to {sp_d2_8:.0f}× faster than HEC-RAS 7.0.1 • {ram_1m_phrase} at 1.51M cells • Bitwise-verified on public eBFE models",
             ha="center",
             fontsize=sub_fs * (0.94 if w_px <= 1200 else 1.0),
             color=SLATE_MID,
@@ -914,7 +932,7 @@ def render_social_pngs(data: Dict[str, Any], out_dir: Path) -> Dict[str, Tuple[P
         ax2.set_xticklabels(["Cum10m\n192k", "UPGU3\n293k", "Maurepas\n594k", "Tickfaw\n509k", "DMF2\n461k", "DMF3\n440k", "Cum1m\n1.51M"], fontsize=sub_fs * 0.72)
         ax2.set_ylim(0, max(hec_vals) * 1.18)
         ax2.set_ylabel("Peak working set (GiB)", fontsize=sub_fs * 0.85)
-        ax2.set_title(f"Peak Memory: {min(ram_pcts_6):.0f}–{max(ram_pcts_6):.0f}% Lower Across 2D Models (6T)", fontsize=sub_fs, fontweight="bold", color=NAVY, loc="left")
+        ax2.set_title(ram_panel_title, fontsize=sub_fs, fontweight="bold", color=NAVY, loc="left")
         ax2.legend(loc="upper left", fontsize=sub_fs * 0.76, frameon=True, facecolor=BG_SUBTLE, edgecolor=BORDER_COLOR)
 
         fig.text(

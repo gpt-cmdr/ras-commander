@@ -1032,15 +1032,17 @@ for the complete workflow, scope guard, currency rules, and write-back verificat
 
 ### Thread scaling, per-stage breakdown, and peak memory
 
-Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P,
-8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI `ras-commander-fast-preprocess 0.1.0`
-(`ras-preprocess.exe`, SHA-256 `48f6052c...`) across `--threads` = `1, 2, 4, 6, 8` against native
-HEC-RAS 7.0.1 full terrain-backed 2D property-table preprocessing launched through
-`RasMap.recompute_property_tables` (`native_worker_threads=1`) on **8 public 2D models
-(`18k–1.51M` real cells)**, plus **2 HEC-RAS 7.0.2 release-gate models** (`latweir_1d` and
-`davis_pipes`). All values are medians of `n = 5` interleaved rounds after a discarded warm-up
-(`n = 7` adaptive on `be_g09`/`cummins1m`, `n = 3` native on `dmf3_g01`/`dmf2_g01`, `n = 1`
-completed native on `cummins1m`).
+Measured in one quiet-host session (2026-12-04 EST / 2026-12-05 UTC) on an 8-core Windows 11
+workstation (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI
+`ras-commander-fast-preprocess 0.1.0` (`ras-preprocess.exe`, SHA-256 `48f6052c...`) across
+`--threads` = `1, 2, 4, 6, 8` against:
+
+- **HEC-RAS 7.0.1** full terrain-backed 2D property-table preprocessing (`RasMap.recompute_property_tables`, `native_worker_threads=1`) on **8 public 2D models (`18k–1.51M` real cells)**; and
+- **HEC-RAS 7.0.2** native preprocessing on **2 release-gate models** (`latweir_1d` 1D + storage area + lateral weir, and `davis_pipes` 2D + pipe network).
+
+All values are medians of `n = 5` interleaved rounds after a discarded warm-up (`n = 7` adaptive on
+`be_g09`/`cummins1m`, `n = 3` native on `dmf3_g01`/`dmf2_g01`, `n = 1` completed native on
+`cummins1m`).
 
 All **50 `(model, thread)` pairs** tested in this 10-model benchmark were verified **100% cross-thread byte-deterministic** across the tested thread counts `1, 2, 4, 6, 8` (`10/10` models identical bundle digest). Nine of ten models matched native HEC-RAS
 **100% bitwise (`0` differing values)** on CLB-04; the tenth (`dmf2_g01`) matched CLB01 native
@@ -1063,7 +1065,7 @@ consistent with HEC-RAS's documented N-2 binary32 station-tie behavior).
 | Lake Maurepas (593,581) | 363.82 s | 2.56 GiB | 63.406 s | 35.542 s | 19.089 s | 13.705 s | 11.233 s | `5.7× → 26.5× → 32.4×` | `83% / 77% / 71%` | `1.81 → 1.80 GiB` (`-30%`) | 6.14 s |
 | Cummins2D 1m (1,511,766) | 2,478.71 s | 13.66 GiB | 389.241 s | 220.158 s | 131.356 s | 102.896 s | 95.403 s | `6.4× → 24.1× → 26.0×` | `74% / 63% / 51%` | `5.14 → 5.55 GiB` (`-59%`) | 48.98 s |
 
-*\*Sub-second cases (`BaldEagle g09`, plus 7.0.2 `latweir_1d` and `davis_pipes`): the harness process sampler polled at `0.15 s` intervals, quantizing external `wall_s` to `~0.15 s` multiples; exact microsecond Rust internal times (`total_internal_s`) are shown in parentheses and used for `BaldEagle g09` efficiency.*
+*\*Speedups compare `ras-preprocess all` compute wall time against native HEC-RAS 7.0.1 and exclude the separately measured HDF write-back column (e.g., on `DMF2` at 6T, `29.72 s` compute gives `30.6×`, or `18.9×` including `18.33 s` write-back; on `Cummins2D 1m` at 6T, `102.9 s` compute gives `24.1×`, or `16.3×` including `48.98 s` write-back). On sub-second cases (`BaldEagle g09`, plus 7.0.2 `latweir_1d` and `davis_pipes`), the harness process sampler polled at `0.15 s` intervals, quantizing external `wall_s` to `~0.15 s` multiples; exact microsecond Rust internal times (`total_internal_s`) are shown in parentheses and used for `BaldEagle g09` efficiency.*
 
 On the two HEC-RAS 7.0.2 release-gate models, `latweir_1d` (57 XS, 1 SA, 1 lateral weir, compiled connectivity; `72/72` 1D + `47/47` connectivity bitwise) ran in `0.023 s` internal (`0.156 s` wall, single-threaded, `0.012 GiB` vs `0.205 GiB`, `-94%`) versus `8.72 s` natively; `davis_pipes` (`2,847` cells + `Davis` pipe network, `24/24` 2D + pipes bitwise) ran in `0.159–0.364 s` internal (`0.308–0.458 s` wall, `0.040 GiB` vs `0.121 GiB`, `-67%`) versus `6.55 s` natively.
 
