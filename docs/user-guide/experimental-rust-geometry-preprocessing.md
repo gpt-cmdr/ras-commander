@@ -169,11 +169,19 @@ lists the written HDF paths under `writeback["component_datasets"]`.
 
 The engine is not installed with RAS Commander. Release 0.1.0 of
 `ras-commander-fast-preprocess` is published on
-[PyPI](https://pypi.org/project/ras-commander-fast-preprocess/) (the wheel
-provides the `ras-preprocess` command) and
+[PyPI](https://pypi.org/project/ras-commander-fast-preprocess/) (wheels for
+Windows `win_amd64` and Linux `manylinux_2_28_x86_64`, providing the
+`ras-preprocess` command) and
 [crates.io](https://crates.io/crates/ras-commander-fast-preprocess), and its
 source is public at
-[gpt-cmdr/ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess).
+[gpt-cmdr/ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess):
+
+```bash
+pip install ras-commander-fast-preprocess
+# or install from crates.io:
+cargo install ras-commander-fast-preprocess-cli
+```
+
 RAS Commander locates the executable in this order:
 
 1. the `engine_exe` argument (`rust_engine_path` in `run_geometry_preprocessor()`
@@ -383,6 +391,45 @@ the 2D area by 2 lateral structures. Since the engine's geometry scope check
 `allow_unqualified_components=("river-reaches", "cross-sections",
 "lateral-structures")` is given, as the integration tests do to compare its
 2D tables.
+
+## Thread scaling, per-stage breakdown, and peak memory
+
+Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P,
+8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI `ras-commander-fast-preprocess 0.1.0`
+across `--threads` = `1, 2, 4, 6, 8` against native HEC-RAS 7.0.1 (`RasMap.recompute_property_tables`,
+`native_worker_threads=1`) on 8 public 2D models (`18k–1.51M` real cells, including Texas eBFE C
+`DMF3 g01` and D `DMF2 g01`) plus 2 HEC-RAS 7.0.2 release-gate models (`latweir_1d`, `davis_pipes`).
+All 50 `(model, thread)` runs were `100%` cross-thread byte-deterministic across `1–8` threads.
+
+![fast-preprocess 0.1.0 thread scaling and peak memory vs native HEC-RAS 7.0.1](../assets/fast-preprocess/fast-preprocess-thread-scaling.png)
+
+![fast-preprocess 0.1.0 per-stage breakdown and scaling bottlenecks](../assets/fast-preprocess/fast-preprocess-stage-breakdown.png)
+
+| Model (real cells) | HEC 7.0.1 (1w) | HEC RAM | `fp` 1T | `fp` 2T | `fp` 4T | `fp` 6T | `fp` 8T | Speedup (`6T / 8T`) | `fp` RAM (`1T → 8T`) | Write-back |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BaldEagle g09 (18,066) | 18.08 s | 0.32 GiB | 2.874 s (`2.706`*) | 1.670 s (`1.540`*) | 1.064 s (`0.896`*) | 0.763 s (`0.722`*) | 0.728 s (`0.581`*) | `23.7× / 24.8×` | `0.19 → 0.19 GiB` (`-41%`) | 0.38 s |
+| Cummins2D 10m (191,810) | 124.41 s | 1.05 GiB | 22.201 s | 11.943 s | 6.667 s | 4.884 s | 4.243 s | `25.5× / 29.3×` | `0.74 → 0.74 GiB` (`-29%`) | 3.02 s |
+| Up. Guadalupe 3 (292,677, 806 mods) | 468.08 s | 3.71 GiB | 123.065 s | 91.233 s | 75.098 s | 69.148 s | 66.435 s | `6.8× / 7.0×` | `2.20 → 2.20 GiB` (`-41%`) | 11.07 s |
+| Texas eBFE C / DMF3 (440,086) | 722.67 s | 6.68 GiB | 220.591 s | 124.567 s | 74.477 s | 60.481 s | 55.965 s | `11.9× / 12.9×` | `2.48 → 2.72 GiB` (`-59%`) | 18.89 s |
+| Texas eBFE D / DMF2 (460,815) | 907.95 s | 5.06 GiB | 120.189 s | 66.347 s | 39.058 s | 29.719 s | 26.720 s | `30.6× / 34.0×` | `2.82 → 2.85 GiB` (`-44%`) | 18.33 s |
+| Tickfaw eBFE (508,891) | 659.11 s | 4.74 GiB | 106.893 s | 58.937 s | 33.304 s | 24.332 s | 20.798 s | `27.1× / 31.7×` | `2.01 → 2.03 GiB` (`-57%`) | 12.56 s |
+| Lake Maurepas (593,581) | 363.82 s | 2.56 GiB | 63.406 s | 35.542 s | 19.089 s | 13.705 s | 11.233 s | `26.5× / 32.4×` | `1.81 → 1.80 GiB` (`-30%`) | 6.14 s |
+| Cummins2D 1m (1,511,766) | 2,478.71 s | 13.66 GiB | 389.241 s | 220.158 s | 131.356 s | 102.896 s | 95.403 s | `24.1× / 26.0×` | `5.14 → 5.55 GiB` (`-59%`) | 48.98 s |
+
+*\*Sub-second `BaldEagle g09` external wall times were quantized by the `0.15 s` memory-sampler interval; exact Rust internal times (`total_internal_s`) are in parentheses.*
+
+- **Recommended typical thread count (`threads=6` single-job; `threads=4` batches/small/mod-heavy):**
+  Pass `threads=6` to `GeomPreprocessor.compute_rust_experimental()` or `validate_rust_equivalence()`
+  (or `--threads 6` on the CLI) on 8+ core hosts (scale down on smaller hosts). This guidance is
+  **typical, not universal**: across the six standard 2D eBFE models (`192k–1.51M`), `6` threads
+  retains `61%–77%` parallel efficiency and captures `82%–96%` of 8-thread speed while leaving 2
+  cores for OS/I/O. Use `threads=4` for concurrent multi-model batches, small (`< 50k`-cell)
+  models, or modification/region-heavy models like Upper Guadalupe 3 (`39.0 s` serial calibration
+  regions). 1D-only models (`latweir_1d`: `23 ms` internal vs `8.72 s` natively) are single-threaded.
+- **Full tables, bottlenecks & case-set notes:** See
+  [Native Rust Engines — Geometry preprocessing engine](../native-engine.md#preprocess-thread-scaling)
+  and the engine repository's
+  [2026-12-04 thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
 
 ## Use the products
 
