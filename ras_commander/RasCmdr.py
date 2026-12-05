@@ -4064,6 +4064,9 @@ class RasCmdr:
         """
         from .geom import _reference_line_connectivity as _rlc
 
+        # Recovery time, including the inspection below, counts against the
+        # caller's max_runtime budget.
+        recovery_started = time.monotonic()
         details = dict(result.execution_details or {})
         launch = details.get("launch_details")
         if (
@@ -4194,8 +4197,9 @@ class RasCmdr:
             )
 
         # The caller-wide max_runtime budget spans both launches. The first
-        # attempt's execution path and the recovery work below both count;
-        # each attempt's own preparation stays excluded as documented.
+        # attempt's deadline-governed execution and all recovery work (from
+        # the start of this method) count; each attempt's preparation and
+        # terminal cleanup stay excluded as documented.
         max_runtime_seconds = RasCmdr._normalize_max_runtime(
             attempt_kwargs.get("max_runtime")
         )
@@ -4206,7 +4210,6 @@ class RasCmdr:
             if started is not None and ended is not None
             else 0.0
         )
-        recovery_started = time.monotonic()
 
         def _budget_left() -> Optional[float]:
             if max_runtime_seconds is None:
@@ -5278,6 +5281,12 @@ class RasCmdr:
                     plan_number=plan_number,
                     max_runtime_seconds=max_runtime_seconds,
                 )
+                # The max_runtime deadline governs execution up to here.
+                # Data-error checks, verification, and artifact
+                # finalization below are terminal work outside the budget.
+                _execution_details["execution_ended_monotonic"] = (
+                    time.monotonic()
+                )
                 # HEC-RAS writes .p##.data_errors.txt and exits 0 without
                 # computing when plan input is invalid. That file names the
                 # cause, so check it before judging the plan HDF: a rejected
@@ -5491,6 +5500,12 @@ class RasCmdr:
                     plan_number=plan_number,
                     max_runtime_seconds=max_runtime_seconds,
                 )
+                # The max_runtime deadline governs execution up to here.
+                # Data-error checks, verification, and artifact
+                # finalization below are terminal work outside the budget.
+                _execution_details["execution_ended_monotonic"] = (
+                    time.monotonic()
+                )
                 _incomplete_after_nonzero_exit = None
                 if _execution_result_format == "hdf":
                     # Record completion evidence for every nonzero exit, so
@@ -5609,6 +5624,15 @@ class RasCmdr:
                         "failure_type": failure_type,
                         "failure_detail": str(e),
                     }
+                )
+            if (
+                _did_execute
+                and _execution_details.get("execution_ended_monotonic") is None
+            ):
+                # Execution ended in an exception: stamp before exact-plan
+                # cancellation, which is terminal work outside the budget.
+                _execution_details["execution_ended_monotonic"] = (
+                    time.monotonic()
                 )
             if _launch_observed and not _post_launch_failure_handled:
                 _execution_details.update(
@@ -5753,13 +5777,16 @@ class RasCmdr:
                     "result_artifacts_finalized": (
                         _result_artifacts_finalized
                     ),
-                    # Monotonic end of this attempt's execution path, so a
-                    # caller-wide max_runtime can be carried into a relaunch.
-                    "execution_ended_monotonic": (
-                        time.monotonic() if _did_execute else None
-                    ),
                 }
             )
+            if (
+                _did_execute
+                and _execution_details.get("execution_ended_monotonic") is None
+            ):
+                # Fallback for a path that left neither stamp above.
+                _execution_details["execution_ended_monotonic"] = (
+                    time.monotonic()
+                )
             if _did_execute and not all(
                 (
                     _execution_details[

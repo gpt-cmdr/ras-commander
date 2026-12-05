@@ -1195,6 +1195,72 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
     }
 
 
+def test_execution_end_stamp_precedes_terminal_checks_and_cleanup(
+    monkeypatch,
+    tmp_path,
+):
+    """The max_runtime window closes at solver quiescence, before terminal work.
+
+    A reference-line relaunch charges only this window against the caller's
+    budget, so data-error checks, verification and artifact finalization must
+    fall after ``execution_ended_monotonic``.
+    """
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+
+    class QuickPopen:
+        pid = 7654
+
+        def __init__(self, argv, **kwargs):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            _write_synthetic_plan_result(ras_obj, "01")
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "Popen", QuickPopen)
+    monkeypatch.setattr(
+        RasCmdr, "_launcher_create_time", staticmethod(lambda pid: 456.75)
+    )
+    terminal_starts = {}
+    real_data_errors = RasCmdr._raise_for_new_data_errors
+    real_finalize = rascmdr_module.finalize_plan_execution_artifacts
+
+    def slow_data_errors(*args, **kwargs):
+        terminal_starts.setdefault("data_errors", time.monotonic())
+        time.sleep(0.2)
+        return real_data_errors(*args, **kwargs)
+
+    def slow_finalize(*args, **kwargs):
+        terminal_starts.setdefault("finalize", time.monotonic())
+        time.sleep(0.2)
+        return real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        RasCmdr, "_raise_for_new_data_errors", staticmethod(slow_data_errors)
+    )
+    monkeypatch.setattr(
+        rascmdr_module, "finalize_plan_execution_artifacts", slow_finalize
+    )
+
+    result = RasCmdr.compute_plan(
+        "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+    )
+
+    assert result.success is True
+    details = result.execution_details
+    started = details["execution_started_monotonic"]
+    ended = details["execution_ended_monotonic"]
+    assert started <= ended
+    assert set(terminal_starts) == {"data_errors", "finalize"}
+    assert ended <= terminal_starts["data_errors"]
+    assert ended <= terminal_starts["finalize"]
+    # The 0.4 s of simulated terminal work is not in the execution window.
+    assert ended - started < 0.4
+
+
 def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
     monkeypatch,
     tmp_path,

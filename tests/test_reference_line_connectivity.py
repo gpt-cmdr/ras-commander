@@ -692,3 +692,89 @@ def test_post_relaunch_readback_error_keeps_the_relaunch_outcome(
     record = details["reference_line_connectivity"]
     assert "errno 13" in record["geometry_readback_error"]
     assert record["relaunch_success"] is True and record["geometry_verified"] is False
+
+
+class _FakeClock:
+    """Stands in for RasCmdr's ``time`` module with a controllable monotonic clock."""
+
+    def __init__(self, start=1000.0):
+        import time as _time
+
+        self._time = _time
+        self.now = start
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(self._time, name)
+
+
+def test_recovery_inspection_time_counts_against_the_budget(failed_project, monkeypatch):
+    import importlib
+
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    clock = _FakeClock()
+    monkeypatch.setattr(rascmdr_module, "time", clock)
+    real_check = rlc.compute_messages_report_failure
+
+    def slow_check(*args, **kwargs):
+        clock.now += 15.0  # 15 s of compute-message and HDF inspection
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(rlc, "compute_messages_report_failure", slow_check)
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(kwargs)
+        # 50 s of the 60 s budget used by the first execution.
+        return _failed_attempt(
+            failed_project,
+            execution_started_monotonic=100.0,
+            execution_ended_monotonic=150.0,
+        )
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    calls = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project(), max_runtime=60)
+
+    # 50 s execution + 15 s inspection > 60 s: no completion, no relaunch.
+    assert result.success is False
+    assert len(attempts) == 1 and calls == []
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["runtime_budget_exhausted"] is True and record["relaunched"] is False
+
+
+def test_recovery_inspection_time_reduces_the_relaunch_budget(failed_project, monkeypatch):
+    import importlib
+
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    clock = _FakeClock()
+    monkeypatch.setattr(rascmdr_module, "time", clock)
+    real_check = rlc.compute_messages_report_failure
+
+    def slow_check(*args, **kwargs):
+        clock.now += 4.0
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(rlc, "compute_messages_report_failure", slow_check)
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return _failed_attempt(
+                failed_project,
+                execution_started_monotonic=100.0,
+                execution_ended_monotonic=150.0,
+            )
+        return ComputeResult(success=True, completion_verified=True, execution_details={})
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project(), max_runtime=60)
+
+    assert result.success is True
+    assert attempts[1]["max_runtime"] == pytest.approx(6.0)  # 60 - 50 - 4
