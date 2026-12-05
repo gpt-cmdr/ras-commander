@@ -115,7 +115,7 @@ pre-compute engine has no public scope record and is not in the matrix.
 | Infiltration and percent impervious | **Not applicable** | **Supported**: classification families computed (BaldEagle g09 SCS, bitwise); the engine's own `--compare` does not yet cover them | **Refused** |
 | Dam and levee breach | **Not applicable** | **Not applicable** (plan input) | **Refused** when active; plans with breach disabled may run |
 | Boundary condition types | **Not applicable** | **Not applicable**: boundary-condition lines are part of the 2D areas and series are plan input | **Supported**: flow and stage hydrographs and normal depth (1D and 2D); rating curves and lateral inflows on 1D finite-difference plans; internal stage and flow, gates, navigation dams and rule operations in qualified 1D forms; other types **Refused** |
-| Reference lines and points | **Not applicable**: they do not affect the mesh and are neither read nor refused; their text is kept. Not qualified end to end on a corpus model that has them | **Not documented** | **Refused** (2D reference output) |
+| Reference lines and points | **Not applicable**: they do not affect the mesh and are neither read nor refused; their text is kept. Not qualified end to end on a corpus model that has them | **Not applicable**: `Geometry/Reference Lines` and `Geometry/Reference Points` are neither computed nor refused; write-back leaves them as stored, so HEC-RAS owns them | **Refused** (2D reference output) |
 
 Sources, per column:
 
@@ -133,6 +133,11 @@ Sources, per column:
 - **fast-preprocess:** [Geometry scope](user-guide/experimental-rust-geometry-preprocessing.md#geometry-scope)
   and [Supported and refused inputs](user-guide/experimental-rust-geometry-preprocessing.md#supported-and-refused-inputs);
   `result.qualified_components` reports the engine's own list for a model.
+  Reference lines and points: the engine repository's component list
+  (`crates/ras-preprocess-hdf/src/features.rs`), its qualified scope
+  (`crates/ras-preprocess-cli/src/scope.rs`) and the write-back check in
+  `scripts/hdf_writeback.py`, which asserts that datasets outside the
+  engine's components are unchanged.
 - **fast-unsteady:** [Supported and refused inputs](native-engine.md#unsteady-supported-inputs),
   the engine's [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/known-gaps.md)
   and its [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/equivalence/evidence.json).
