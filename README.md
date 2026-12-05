@@ -288,7 +288,7 @@ Install only what you need using pip extras:
 | `usgs` | USGS gauge data (dataretrieval) | `pip install ras-commander[usgs]` |
 | `notebooks` | Example notebook deps (rasterio, pyproj, aiohttp, dataretrieval) | `pip install ras-commander[notebooks]` |
 | `dss` | DSS file operations (pyjnius; requires Java JRE/JDK 8+) | `pip install ras-commander[dss]` |
-| `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.0,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
+| `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.1,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
 | `precip-huc12` | HUC12 watershed boundaries (pygeohydro) | `pip install ras-commander[precip-huc12]` |
 
 Combine extras as needed: `pip install ras-commander[notebooks,usgs,dss]`
