@@ -1647,6 +1647,34 @@ boundary-condition line ends must still touch the repaired perimeter (within
 1e-6 model unit for text serialization). Breakout also audits compiled feature
 containment and connection/BC geometry after native preprocessing.
 
+#### Seed-only mode
+
+Pass `seed_only=True` when only computation points may change, for example to let
+HEC-RAS 7.0.x regenerate a mesh authored in an earlier version. It previews at
+the area's own face-length ratio (`2D Face Min Length Ratio` in the geometry
+text, or 0.05 when the text sets none). It never edits the perimeter.
+
+- **MaxFaces:** repairs add midpoint seeds as in the default mode.
+- **Perimeter connection:** a `FacePerimeterConnectionError` removes the supplied
+  seeds that native RasMapper reports in `BadIndexes`, and fails when it reports
+  none.
+- **Evidence:** removed seeds count toward `max_parent_seed_loss_fraction`. The
+  evidence records `mode`, `validation_ratios`, `ratio_source` and each round's
+  `removed_seeds`.
+- **Containment audit:** because the perimeter is unchanged, the breakline and
+  connection audit is recorded as skipped. A breakline that already crosses the
+  authored perimeter does not block the repair.
+
+```python
+plan = GeomMesh.plan_computation_point_repair(
+    geometry, existing_points, mesh_name="Area", ras_object=project, seed_only=True,
+)
+```
+
+The single-ratio validation is narrower than the default three-ratio ladder. It
+establishes that the selected runtime builds the mesh at the area's setting, not
+that the mesh is robust to other ratios.
+
 The default loss limits are 0.001 of supplied parent seeds and 0.001 of the
 original perimeter area. Set `max_parent_seed_loss_fraction` and
 `max_area_loss_fraction` explicitly when planning if the reviewed workflow needs

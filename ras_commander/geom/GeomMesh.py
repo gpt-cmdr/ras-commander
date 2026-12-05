@@ -5671,6 +5671,7 @@ class GeomMesh:
         max_parent_seed_loss_fraction: float = 0.001,
         max_area_loss_fraction: float = 0.001,
         allow_extended_connection_support: bool = False,
+        seed_only: bool = False,
     ) -> ComputationPointRepairPlan:
         """Preview bounded native repair of supplied seeds without changing text.
 
@@ -5698,6 +5699,15 @@ class GeomMesh:
                 repair, between zero and one; default 0.001 (0.1 percent).
             allow_extended_connection_support: Audit verified extended connection
                 footprints as supported by GeomLateral.classify_connections.
+            seed_only: Edit seeds only and validate at the area's own face-length
+                ratio. The perimeter is never changed. MaxFaces repairs add midpoint
+                seeds as in the default mode. A FacePerimeterConnectionError removes
+                the supplied seeds that native ``BadIndexes`` names, within
+                ``max_parent_seed_loss_fraction``. The repair fails when native
+                reports none. The ratio is the area's ``2D Face Min Length Ratio``,
+                or 0.05, the HEC-RAS default, when the text sets none.
+                ``evidence["ratio_source"]`` records the source. Default False: the
+                three-ratio ladder and perimeter repairs are unchanged.
 
         Returns:
             Identity-bound plan with original/final seeds, removed vertices,
@@ -5716,6 +5726,7 @@ class GeomMesh:
         return _plan(
             geom_number, computation_points, mesh_name, mesh_index, hecras_dir, ras_object,
             max_parent_seed_loss_fraction, max_area_loss_fraction, allow_extended_connection_support,
+            seed_only=seed_only,
         )
 
     @staticmethod
