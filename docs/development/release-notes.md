@@ -9,6 +9,28 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
+  computation imports new or changed 2D reference lines, including 6.x
+  reference-line tables upgraded during the run, HEC-RAS can write
+  `Geometry/Reference Lines/Internal Cells` without `Internal Faces`
+  (observed for projects on a mapped network drive, not on a local disk).
+  The solver then
+  stops in `READ_UN_HDF_REF_PROF2` before the first time step.
+  `RasCmdr.compute_plan` now recognizes that failure and asks HEC-RAS to
+  complete the geometry HDF through `RasProcess.compute_geometry`. It confirms
+  that `Internal Faces` exists, then relaunches the plan once.
+  `execution_details["reference_line_connectivity"]` records the native
+  completion and the relaunch.
+  On a mapped drive HEC-RAS 7.0.2 can also fail to create the geometry HDF
+  (`H5Fcreate` `Permission denied` in the captured console output) and stop
+  with the same message. `compute_plan` then relaunches once so HEC-RAS
+  creates the file, and checks that it holds `Internal Faces`. When recovery
+  fails, `failure_detail` asks the user to run from a local NTFS folder. A
+  missing optional dependency of `RasProcess` now yields a failed result
+  instead of an exception from `compute_plan`. The new
+  `GeomReferenceFeatures.get_reference_line_connectivity` and
+  `complete_reference_line_connectivity` methods check or prepare a geometry
+  HDF. See [2D profiles and reference locations](../user-guide/2d-profile-and-reference-workflows.md#hec-ras-701-and-702-reference-line-face-connectivity).
 - **`ras-commander-fast-mesh` 0.1.0 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`).**
   `pip install "ras-commander[fast-mesh]"` (and the `full` and `all` extras) now installs
   `ras-commander-fast-mesh>=0.1.0,<0.2` on Windows x64 and Linux x86_64
