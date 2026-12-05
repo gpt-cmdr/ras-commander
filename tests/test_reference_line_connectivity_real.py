@@ -1,21 +1,24 @@
 """Real HEC-RAS: a 2D reference line added in text runs in HEC-RAS 7.0.2.
 
 For a project on a mapped network drive, HEC-RAS 7.0.1 and 7.0.2 plan
-computations wrote new 2D reference lines to the geometry HDF without
-``Geometry/Reference Lines/Internal Faces`` in every observed run (7 of 7). The
-unsteady solver then stops in ``READ_UN_HDF_REF_PROF2``. The same case on a
-local disk wrote the dataset (5 of 5), as did HEC-RAS 6.6 on the network drive.
-``RasCmdr.compute_plan`` asks HEC-RAS to complete the geometry (RasProcess
-CompleteGeometry) and relaunches once.
+computations with new 2D reference lines stop in ``READ_UN_HDF_REF_PROF2`` in
+two observed forms:
 
-The stock BaldEagleCrkMulti2D example has no reference lines. The test adds the
-reference line used by example notebook 207 and runs six simulated hours of
-plan 03.
+* ``internal_faces_missing``: the geometry HDF is written without
+  ``Geometry/Reference Lines/Internal Faces`` (BaldEagleCrkMulti2D plan 03).
+  ``RasCmdr.compute_plan`` asks HEC-RAS to complete the geometry (RasProcess
+  CompleteGeometry) and relaunches once.
+* ``geometry_hdf_not_created``: HEC-RAS cannot create the geometry HDF at all
+  (``H5Fcreate`` ``Permission denied``; Muncie plan 03). ``compute_plan``
+  relaunches once and HEC-RAS creates the file.
+
+The same cases on a local disk run without either failure. The stock examples
+have no reference lines, so the test adds one across the 2D area.
 
 Opt in with ``RAS_COMMANDER_RUN_REAL_RAS=1``. ``RAS_COMMANDER_REFLINE_RAS_VERSION``
 selects the HEC-RAS version (default ``7.0.2``). Set
 ``RAS_COMMANDER_REFLINE_WORKDIR`` to a folder on a mapped network drive, and
-``RAS_COMMANDER_REFLINE_EXPECT_RELAUNCH=1``, to require the completion path.
+``RAS_COMMANDER_REFLINE_EXPECT_RELAUNCH=1``, to require the recovery path.
 Run from an interactive desktop session.
 """
 
@@ -48,19 +51,50 @@ pytestmark = [
 
 RAS_VERSION = os.environ.get("RAS_COMMANDER_REFLINE_RAS_VERSION", "7.0.2")
 PLAN = "03"
-REFERENCE_LINE = {
-    "name": "RL_Mid",
-    "coordinates": [(2017750.0, 325250.0), (2016750.0, 325750.0), (2015750.0, 326250.0)],
+
+CASES = {
+    # 19,597 cells; six simulated hours. The line used by example notebook 207.
+    "BaldEagleCrkMulti2D": dict(
+        storage_area="BaldEagleCr",
+        line={
+            "name": "RL_Mid",
+            "coordinates": [
+                (2017750.0, 325250.0),
+                (2016750.0, 325750.0),
+                (2015750.0, 326250.0),
+            ],
+        },
+        window=(datetime(1999, 1, 1, 12), datetime(1999, 1, 1, 18)),
+        # Every observed mapped-drive run needed the recovery.
+        relaunch_deterministic=True,
+    ),
+    # 5,765 cells; full 24-hour event. A line across the 2D Interior Area.
+    "Muncie": dict(
+        storage_area="2D Interior Area",
+        line={
+            "name": "RL_Mid",
+            "coordinates": [
+                (405799.9, 1803024.147),
+                (407275.0, 1803024.147),
+                (408750.2, 1803024.147),
+            ],
+        },
+        window=None,
+        # On a mapped drive HEC-RAS sometimes fails to create the geometry HDF
+        # and stops (recovered by one relaunch), and sometimes completes the
+        # plan without writing the geometry HDF at all.
+        relaunch_deterministic=False,
+    ),
 }
 
 
 def _work_folder(tmp_path):
     """Local tmp_path, or a fresh folder below RAS_COMMANDER_REFLINE_WORKDIR.
 
-    The omission was observed only for projects on a mapped network drive.
-    Point the variable at a folder on such a drive to exercise the native
-    completion and relaunch. The path is kept as given, because a
-    resolved UNC path changes how HEC-RAS opens the project.
+    The failures were observed only for projects on a mapped network drive.
+    Point the variable at a folder on such a drive to exercise the recovery
+    and relaunch. The path is kept as given, because a resolved UNC path
+    changes how HEC-RAS opens the project.
     """
     root = os.environ.get("RAS_COMMANDER_REFLINE_WORKDIR")
     if not root:
@@ -70,20 +104,21 @@ def _work_folder(tmp_path):
     return folder
 
 
-def test_new_2d_reference_line_runs_after_native_completion(tmp_path):
+@pytest.mark.parametrize("project_name", sorted(CASES))
+def test_new_2d_reference_line_runs_after_recovery(tmp_path, project_name):
+    case = CASES[project_name]
     tmp_path = _work_folder(tmp_path)
     project_path = RasExamples.extract_project(
-        "BaldEagleCrkMulti2D", output_path=tmp_path / "source"
+        project_name, output_path=tmp_path / "source"
     )
     ras = init_ras_project(project_path, RAS_VERSION, ras_object="new")
     plan = ras.plan_df.loc[ras.plan_df["plan_number"] == PLAN].iloc[0]
     geom = Path(plan["Geom Path"])
     GeomReferenceFeatures.add_reference_lines(
-        geom, [REFERENCE_LINE], storage_area="BaldEagleCr"
+        geom, [case["line"]], storage_area=case["storage_area"]
     )
-    RasPlan.update_simulation_date(
-        PLAN, datetime(1999, 1, 1, 12), datetime(1999, 1, 1, 18), ras_object=ras
-    )
+    if case["window"]:
+        RasPlan.update_simulation_date(PLAN, *case["window"], ras_object=ras)
     run_folder = tmp_path / "run"
 
     result = RasCmdr.compute_plan(
@@ -100,19 +135,29 @@ def test_new_2d_reference_line_runs_after_native_completion(tmp_path):
     details = result.execution_details
     assert result.success is True, details
     geom_hdf = run_folder / f"{geom.name}.hdf"
-    status = GeomReferenceFeatures.get_reference_line_connectivity(geom_hdf)
-    assert status["lines_with_faces"] == ["RL_Mid"], status
-    # On a mapped network drive, every observed 7.0.1/7.0.2 run of this case
-    # stopped in READ_UN_HDF_REF_PROF2; on a local disk none did. When the
-    # first launch stopped, the record must show the native completion and the
-    # single relaunch.
     record = details.get("reference_line_connectivity")
-    if os.environ.get("RAS_COMMANDER_REFLINE_EXPECT_RELAUNCH") == "1":
+    if (
+        os.environ.get("RAS_COMMANDER_REFLINE_EXPECT_RELAUNCH") == "1"
+        and case["relaunch_deterministic"]
+    ):
         assert record is not None, details
+    if record is not None or geom_hdf.is_file():
+        status = GeomReferenceFeatures.get_reference_line_connectivity(geom_hdf)
+        assert status["lines_with_faces"] == ["RL_Mid"], status
     if record is not None:
         assert record["solver_signature"] == "READ_UN_HDF_REF_PROF2"
-        assert record["native_completion"]["success"] is True
+        assert record["failure_form"] in (
+            "internal_faces_missing",
+            "geometry_hdf_not_created",
+        )
+        if record["failure_form"] == "internal_faces_missing":
+            assert record["native_completion"]["success"] is True
+        else:
+            assert "H5Fcreate" in record["geometry_hdf_create_failure"] or (
+                geom_hdf.name in record["geometry_hdf_create_failure"]
+            )
         assert record["relaunched"] is True and record["relaunch_success"] is True
+        assert record["geometry_verified"] is True
 
     plan_hdf = run_folder / f"{Path(ras.prj_file).stem}.p{PLAN}.hdf"
     with h5py.File(plan_hdf, "r") as hdf:

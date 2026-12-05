@@ -20,7 +20,14 @@ alone does not identify a development checkout.
   complete the geometry HDF through `RasProcess.compute_geometry`. It confirms
   that `Internal Faces` exists, then relaunches the plan once.
   `execution_details["reference_line_connectivity"]` records the native
-  completion and the relaunch. The new
+  completion and the relaunch.
+  On a mapped drive HEC-RAS 7.0.2 can also fail to create the geometry HDF
+  (`H5Fcreate` `Permission denied` in the captured console output) and stop
+  with the same message. `compute_plan` then relaunches once so HEC-RAS
+  creates the file, and checks that it holds `Internal Faces`. When recovery
+  fails, `failure_detail` asks the user to run from a local NTFS folder. A
+  missing optional dependency of `RasProcess` now yields a failed result
+  instead of an exception from `compute_plan`. The new
   `GeomReferenceFeatures.get_reference_line_connectivity` and
   `complete_reference_line_connectivity` methods check or prepare a geometry
   HDF. See [2D profiles and reference locations](../user-guide/2d-profile-and-reference-workflows.md#hec-ras-701-and-702-reference-line-face-connectivity).

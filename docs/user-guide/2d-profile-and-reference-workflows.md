@@ -254,6 +254,33 @@ the native completion report and the relaunch. RAS Commander writes no
 connectivity table itself. Keep reference lines in the model; removing them
 is not necessary.
 
+On a mapped network drive, HEC-RAS 7.0.2 can instead fail to create the
+geometry HDF at all. The console output that `compute_plan` captures in
+`_compute_p##.log` shows an HDF5 `H5Fcreate` failure for `<project>.g##.hdf`
+(`errno = 13`, `Permission denied`), and the solver stops with the same
+`READ_UN_HDF_REF_PROF2` message. For a few seconds or longer the file can stay
+listed while it cannot be opened. Native completion needs an existing file, so
+for this form `compute_plan` waits up to 30 seconds for that file to clear,
+relaunches the plan once, and HEC-RAS creates the geometry HDF itself. The
+recovery runs only when all of these hold: the plan HDF was written by
+HEC-RAS 7.x, the compute messages carry the solver signature, the geometry
+text assigns a reference line to a 2D area, and the console output names that
+exact geometry HDF in the `H5Fcreate` failure. In Muncie plan 03 with an added
+reference line on a mapped drive, the first launch hit this form in 7 of 12
+observed runs. Four completed without writing the geometry HDF; the plan
+HDF still held `Internal Faces` and reference-line results. One
+stopped in a different mapped-drive error (`Muncie.p03.tmp.hdf already
+exists` in RasProcess `CompletePreprocess`), which this recovery does not
+handle.
+
+In both forms, the record's `failure_form` is `internal_faces_missing` or
+`geometry_hdf_not_created`. After the relaunch the geometry HDF must exist
+with `Internal Faces`. If native completion or the relaunch fails, the
+result is a failure whose `failure_detail` asks you to run the plan from a
+project folder on a local NTFS disk, for example with
+`dest_folder=r"D:\work\run"`. No observed local-disk run needed either
+recovery.
+
 To check or prepare a geometry HDF yourself:
 
 ```python

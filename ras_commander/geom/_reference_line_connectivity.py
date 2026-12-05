@@ -143,8 +143,6 @@ def complete_reference_line_connectivity(
     if not before["needs_native_completion"]:
         return report
 
-    from ..RasProcess import RasProcess
-
     report["attempted"] = True
     logger.warning(
         "Geometry HDF %s has %d 2D reference line(s) without the "
@@ -155,6 +153,22 @@ def complete_reference_line_connectivity(
         REFERENCE_LINES_GROUP,
         INTERNAL_FACES,
     )
+    try:
+        # Imported here so that a missing optional dependency of RasProcess
+        # becomes a failed report rather than an exception from compute_plan.
+        from ..RasProcess import RasProcess
+    except ImportError as error:
+        report.update(
+            success=False,
+            native_success=False,
+            native_error=(
+                f"{type(error).__name__}: {error}. Native geometry completion "
+                "uses RasProcess, which needs the optional geospatial "
+                'dependencies: pip install "ras-commander[full]"'
+            ),
+        )
+        logger.error("Native geometry completion is unavailable: %s", report["native_error"])
+        return report
     try:
         native = RasProcess.compute_geometry(
             geom_hdf,
@@ -238,3 +252,114 @@ def compute_messages_report_failure(
         except (OSError, KeyError, IndexError, TypeError):
             continue
     return False
+
+
+#: Guidance returned when the mapped-drive failure cannot be recovered.
+LOCAL_NTFS_GUIDANCE = (
+    "HEC-RAS 7.0.x could not complete the 2D reference-line geometry for this "
+    "project folder. The failure has been observed only for projects on a "
+    "mapped network drive. Run the plan from a project folder on a local NTFS "
+    "disk (for example dest_folder=r'D:\\work\\run'), then copy the results back."
+)
+
+
+def geometry_text_has_2d_reference_lines(geom_text: Union[str, Path]) -> bool:
+    """True when a plain-text geometry file assigns a reference line to a 2D area."""
+    path = Path(geom_text)
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if line.startswith("Reference Line Storage Area="):
+            if line.split("=", 1)[1].strip():
+                return True
+    return False
+
+
+def geometry_hdf_state(geom_hdf: Union[str, Path]) -> str:
+    """Return ``"present"``, ``"absent"``, or ``"unreadable"`` for a geometry HDF.
+
+    On a mapped network drive a geometry HDF that HEC-RAS deleted and failed
+    to recreate can stay listed for a few seconds in a delete-pending state:
+    it exists, but opening it fails with ``Permission denied``. That state is
+    reported as ``"unreadable"``.
+    """
+    import h5py
+
+    path = Path(geom_hdf)
+    if not path.is_file():
+        return "absent"
+    try:
+        with h5py.File(path, "r"):
+            return "present"
+    except OSError:
+        return "absent" if not path.exists() else "unreadable"
+
+
+def wait_for_geometry_hdf_release(
+    geom_hdf: Union[str, Path], timeout: float = 30.0, interval: float = 1.0
+) -> str:
+    """Wait until an ``"unreadable"`` geometry HDF is gone or readable; return the state."""
+    import time
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    state = geometry_hdf_state(geom_hdf)
+    while state == "unreadable" and time.monotonic() < deadline:
+        time.sleep(interval)
+        state = geometry_hdf_state(geom_hdf)
+    return state
+
+
+def hdf_file_version(path: Union[str, Path]) -> Optional[str]:
+    """Return the ``File Version`` attribute of an HDF file, or None."""
+    import h5py
+
+    try:
+        with h5py.File(Path(path), "r") as hdf:
+            return _text(hdf.attrs.get("File Version")) or None
+    except (OSError, KeyError):
+        return None
+
+
+def geometry_hdf_create_failure(
+    console_log: Union[str, Path], geom_hdf: Union[str, Path]
+) -> Optional[str]:
+    """Return HEC-RAS's diagnostic when it could not create ``geom_hdf``.
+
+    HEC-RAS 7.0.x writes HDF5 diagnostics to the console output that
+    ``compute_plan`` captures in ``_compute_p##.log``. On a mapped network
+    drive the geometry HDF can fail to be recreated, for example::
+
+        H5Fcreate(): unable to create file
+        ... unable to open file: name = 'H:\\...\\Model.g02.hdf', errno = 13,
+        error message = 'Permission denied'
+
+    Only an ``H5Fcreate`` failure whose ``name = '...'`` is this exact
+    geometry HDF counts. Returns the matching diagnostic line, preferring
+    the one that carries the operating-system error, else None.
+    """
+    path = Path(console_log)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if "H5Fcreate" not in text or "unable to create file" not in text:
+        return None
+    target = Path(geom_hdf).name.lower()
+    matches: List[str] = []
+    for line in text.splitlines():
+        marker = "name = '"
+        start = line.find(marker)
+        if start < 0:
+            continue
+        end = line.find("'", start + len(marker))
+        if end < 0:
+            continue
+        named = line[start + len(marker):end].replace("/", "\\").rsplit("\\", 1)[-1]
+        if named.lower() == target:
+            matches.append(line.strip())
+    for line in matches:
+        if "errno" in line:
+            return line
+    return matches[0] if matches else None

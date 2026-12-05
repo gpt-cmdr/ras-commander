@@ -9,6 +9,7 @@ HDF layouts and pin the gate. ``test_reference_line_connectivity_real.py``
 runs the full path in HEC-RAS 7.0.2.
 """
 
+import sys
 from pathlib import Path
 
 import h5py
@@ -275,3 +276,241 @@ def test_rust_engine_failures_are_not_retried(monkeypatch):
     monkeypatch.setattr(RasCmdr, "_retry_after_reference_line_completion", staticmethod(fail))
     assert RasCmdr.compute_plan("01", engine="rust") is first
     assert RasCmdr.compute_plan("01", preprocess_engine="rust") is first
+
+
+# --- Optional dependency missing for native completion ---------------------------
+
+
+def test_completion_reports_missing_optional_dependency(tmp_path, monkeypatch):
+    geom = _write_geometry_hdf(tmp_path / f"{STEM}.g01.hdf")
+    # A None entry makes ``from ..RasProcess import RasProcess`` raise ImportError,
+    # as a missing rasterio/scipy does under the [compute] extra.
+    monkeypatch.setitem(sys.modules, "ras_commander.RasProcess", None)
+    report = rlc.complete_reference_line_connectivity(geom)
+    assert report["attempted"] is True
+    assert report["success"] is False and report["native_success"] is False
+    assert "ras-commander[full]" in report["native_error"]
+
+
+def test_compute_plan_returns_failure_when_completion_cannot_import(
+    failed_project, monkeypatch
+):
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        return _failed_attempt(failed_project)
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    monkeypatch.setitem(sys.modules, "ras_commander.RasProcess", None)
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result.success is False
+    assert attempts == ["01"]
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["failure_form"] == "internal_faces_missing"
+    assert "ras-commander[full]" in record["native_completion"]["native_error"]
+    assert "local NTFS" in result.execution_details["failure_detail"]
+
+
+# --- Geometry HDF not created (mapped network drive) -----------------------------
+
+GEOM_TEXT_WITH_REFLINE = (
+    "Geom Title=x\n"
+    "Reference Line Name=RL_0\n"
+    "Reference Line Storage Area=Area1\n"
+    "Reference Line Start Position= 0 , 0\n"
+    "Reference Line End Position= 10 , 0\n"
+)
+
+
+def _create_failure_log(geom_name: str) -> str:
+    # Shape of HEC-RAS 7.0.2 console output captured in _compute_p##.log.
+    return (
+        "HDF5-DIAG: Error detected in HDF5 (1.10.6) thread 1:\n"
+        "  #000: H5F.c line 444 in H5Fcreate(): unable to create file\n"
+        "  #001: H5Fint.c line 1509 in H5F_open(): unable to open file: time = x\n"
+        f", name = 'H:\\Testing\\run\\{geom_name}', tent_flags = 13\n"
+        "  #003: H5FDsec2.c line 346 in H5FD_sec2_open(): unable to open file: "
+        f"name = 'H:\\Testing\\run\\{geom_name}', errno = 13, "
+        "error message = 'Permission denied', flags = 13, o_flags = 302\n"
+    )
+
+
+def _write_versioned_plan_hdf(path: Path, message: str, version: str):
+    with h5py.File(path, "w") as hdf:
+        hdf.attrs["File Version"] = np.bytes_(version)
+        hdf["Results/Summary/Compute Messages (text)"] = np.bytes_(message)
+    return path
+
+
+@pytest.fixture
+def uncreated_project(tmp_path):
+    (tmp_path / f"{STEM}.p01").write_text("Plan Title=x\nGeom File=g01\nFlow File=u01\n")
+    (tmp_path / f"{STEM}.g01").write_text(GEOM_TEXT_WITH_REFLINE)
+    _write_versioned_plan_hdf(
+        tmp_path / f"{STEM}.p01.hdf", SOLVER_FAILURE, "HEC-RAS 7.0.2 October 2026"
+    )
+    (tmp_path / "_compute_p01.log").write_text(_create_failure_log(f"{STEM}.g01.hdf"))
+    return tmp_path
+
+
+def test_create_failure_diagnostic_must_name_the_geometry_hdf(tmp_path):
+    log = tmp_path / "_compute_p01.log"
+    log.write_text(_create_failure_log(f"{STEM}.g01.hdf"))
+    found = rlc.geometry_hdf_create_failure(log, tmp_path / f"{STEM}.g01.hdf")
+    assert found is not None and f"{STEM}.g01.hdf" in found
+    assert rlc.geometry_hdf_create_failure(log, tmp_path / f"{STEM}.g02.hdf") is None
+    assert rlc.geometry_hdf_create_failure(tmp_path / "absent.log", tmp_path / "x.hdf") is None
+
+
+def test_geometry_text_reference_line_detection(tmp_path):
+    with_line = tmp_path / "a.g01"
+    with_line.write_text(GEOM_TEXT_WITH_REFLINE)
+    without = tmp_path / "b.g01"
+    without.write_text("Geom Title=x\nReference Line Storage Area=\n")
+    assert rlc.geometry_text_has_2d_reference_lines(with_line)
+    assert not rlc.geometry_text_has_2d_reference_lines(without)
+
+
+def test_uncreated_geometry_hdf_relaunches_once_without_native_completion(
+    uncreated_project, monkeypatch
+):
+    attempts = []
+    geom_hdf = uncreated_project / f"{STEM}.g01.hdf"
+
+    def attempt(plan_number, **kwargs):
+        attempts.append((plan_number, kwargs))
+        if len(attempts) == 1:
+            return _failed_attempt(uncreated_project)
+        _write_geometry_hdf(geom_hdf, faces=True)  # HEC-RAS creates it on relaunch
+        return ComputeResult(success=True, completion_verified=True, execution_details={})
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    calls = _patch_completion(monkeypatch, geom_hdf)
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project(), clear_geompre=True)
+
+    assert result.success is True
+    assert len(attempts) == 2 and calls == []
+    assert attempts[1][1]["clear_geompre"] is False
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["failure_form"] == "geometry_hdf_not_created"
+    assert "Permission denied" in record["geometry_hdf_create_failure"]
+    assert record["native_completion"]["attempted"] is False
+    assert record["relaunched"] is True and record["geometry_verified"] is True
+
+
+@pytest.mark.parametrize("outcome", ["relaunch_fails", "file_still_missing"])
+def test_uncreated_geometry_hdf_failed_recovery_points_to_local_ntfs(
+    uncreated_project, monkeypatch, outcome
+):
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        if len(attempts) == 1 or outcome == "relaunch_fails":
+            return _failed_attempt(uncreated_project)
+        return ComputeResult(success=True, completion_verified=True, execution_details={})
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result.success is False
+    assert attempts == ["01", "01"]  # exactly one relaunch
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["geometry_verified"] is False
+    assert record["guidance"] == rlc.LOCAL_NTFS_GUIDANCE
+    assert "local NTFS" in result.execution_details["failure_detail"]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no_create_diagnostic",
+        "diagnostic_for_other_file",
+        "no_console_log",
+        "no_reference_lines_in_text",
+        "hec_ras_6_plan_hdf",
+        "other_solver_message",
+    ],
+)
+def test_uncreated_geometry_hdf_gate_ignores_unrelated_failures(
+    uncreated_project, monkeypatch, scenario
+):
+    log = uncreated_project / "_compute_p01.log"
+    if scenario == "no_create_diagnostic":
+        log.write_text("Error: unrelated failure\n")
+    elif scenario == "diagnostic_for_other_file":
+        log.write_text(_create_failure_log(f"{STEM}.p01.tmp.hdf"))
+    elif scenario == "no_console_log":
+        log.unlink()
+    elif scenario == "no_reference_lines_in_text":
+        (uncreated_project / f"{STEM}.g01").write_text("Geom Title=x\n")
+    elif scenario == "hec_ras_6_plan_hdf":
+        _write_versioned_plan_hdf(
+            uncreated_project / f"{STEM}.p01.hdf", SOLVER_FAILURE, "HEC-RAS 6.6 September 2024"
+        )
+    else:
+        _write_versioned_plan_hdf(
+            uncreated_project / f"{STEM}.p01.hdf", "Error: other", "HEC-RAS 7.0.2 October 2026"
+        )
+    first = _failed_attempt(uncreated_project)
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        return first
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result is first
+    assert attempts == ["01"]
+
+
+def test_geometry_hdf_state_and_release_wait(tmp_path):
+    geom = tmp_path / f"{STEM}.g01.hdf"
+    assert rlc.geometry_hdf_state(geom) == "absent"
+    geom.write_bytes(b"not an hdf file")  # listed but cannot be opened
+    assert rlc.geometry_hdf_state(geom) == "unreadable"
+    assert rlc.wait_for_geometry_hdf_release(geom, timeout=0.2, interval=0.05) == "unreadable"
+    _write_geometry_hdf(geom, faces=True)
+    assert rlc.geometry_hdf_state(geom) == "present"
+
+
+def test_delete_pending_geometry_hdf_is_treated_as_not_created(
+    uncreated_project, monkeypatch
+):
+    # On a mapped drive the geometry HDF HEC-RAS failed to recreate can stay
+    # listed for seconds while it cannot be opened (errno 13).
+    geom_hdf = uncreated_project / f"{STEM}.g01.hdf"
+    geom_hdf.write_bytes(b"delete pending")
+    attempts = []
+
+    def attempt(plan_number, **kwargs):
+        attempts.append(plan_number)
+        if len(attempts) == 1:
+            return _failed_attempt(uncreated_project)
+        _write_geometry_hdf(geom_hdf, faces=True)
+        return ComputeResult(success=True, completion_verified=True, execution_details={})
+
+    def released(path, **kwargs):
+        Path(path).unlink()
+        return "absent"
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    monkeypatch.setattr(rlc, "wait_for_geometry_hdf_release", released)
+    calls = _patch_completion(monkeypatch, geom_hdf)
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+
+    assert result.success is True
+    assert attempts == ["01", "01"] and calls == []
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["failure_form"] == "geometry_hdf_not_created"
+    assert record["geometry_hdf_state_before_relaunch"] == "absent"
+    assert record["geometry_verified"] is True

@@ -3970,10 +3970,20 @@ class RasCmdr:
             requests HEC-RAS's own geometry completion
             (``RasProcess.compute_geometry``) on that geometry HDF, confirms
             that ``Internal Faces`` now exists, and relaunches the plan once
-            in the same folder. ``execution_details["reference_line_connectivity"]``
-            records the first failure, the native completion report, and the
-            relaunch. ras-commander writes no connectivity table itself.
-            ``stream_callback`` receives the events of both launches.
+            in the same folder. On a mapped network drive HEC-RAS 7.0.2 can
+            instead fail to create the geometry HDF at all (``H5Fcreate``
+            ``Permission denied`` in the captured console output) and stop
+            with the same message. When the geometry text has 2D reference
+            lines and that diagnostic names the plan's geometry HDF,
+            ``compute_plan`` relaunches once so HEC-RAS creates the file. In
+            both forms the geometry HDF must afterwards hold
+            ``Internal Faces``. If recovery fails, the result is a failure
+            whose ``failure_detail`` asks the user to run from a local NTFS
+            folder. ``execution_details["reference_line_connectivity"]``
+            records the failure form, the first failure, the native
+            completion report, and the relaunch. ras-commander writes no
+            connectivity table itself. ``stream_callback`` receives the
+            events of both launches.
         """
         attempt_kwargs = dict(
             dest_folder=dest_folder,
@@ -4022,12 +4032,31 @@ class RasCmdr:
         dest_folder,
         attempt_kwargs: Dict[str, Any],
     ) -> 'ComputeResult':
-        """Complete HEC-RAS 7.x reference-line face connectivity natively and relaunch once.
+        """Recover the HEC-RAS 7.0.x reference-line geometry failure and relaunch once.
 
         Acts only on a quiescent native run whose compute messages report
-        ``READ_UN_HDF_REF_PROF2`` and whose HEC-RAS 7.x geometry HDF has 2D
-        reference lines without ``Internal Faces``. Any other failure is
-        returned unchanged.
+        ``READ_UN_HDF_REF_PROF2``, in one of two observed forms:
+
+        ``internal_faces_missing``
+            The HEC-RAS 7.x geometry HDF has 2D reference lines without
+            ``Internal Faces``. HEC-RAS's own geometry completion
+            (``RasProcess.compute_geometry``) writes the dataset, then the
+            plan is relaunched once.
+        ``geometry_hdf_not_created``
+            The geometry HDF does not exist, or is still listed in a
+            delete-pending state that cannot be opened, the plan HDF was
+            written by HEC-RAS 7.x, the geometry text assigns reference lines
+            to a 2D area, and the captured console output shows HEC-RAS's
+            ``H5Fcreate`` failure for exactly that geometry HDF (observed as
+            ``Permission denied`` on a mapped network drive). Native
+            completion needs an existing file, so after the delete-pending
+            file clears (up to 30 s) the plan is relaunched once and HEC-RAS
+            creates the geometry HDF itself.
+
+        After the relaunch the geometry HDF must exist with reference-line
+        ``Internal Faces``. If completion or the relaunch fails, the result
+        is a failure whose detail tells the user to run from a local NTFS
+        folder. Any other failure is returned unchanged.
         """
         from .geom import _reference_line_connectivity as _rlc
 
@@ -4042,6 +4071,7 @@ class RasCmdr:
             or not launch.get("plan_path")
         ):
             return result
+        create_failure = None
         try:
             project_path = Path(launch["project_path"])
             plan_path = Path(launch["plan_path"])
@@ -4050,20 +4080,46 @@ class RasCmdr:
             )
             geom_number = RasCmdr._plan_geometry_number(plan_path)
             if geom_number is None:
+                logger.debug("Reference-line recovery skipped: plan names no geometry")
                 return result
-            geom_hdf = project_path.with_name(
-                f"{project_path.stem}.g{geom_number}.hdf"
-            )
-            if not geom_hdf.is_file():
-                return result
-            status = _rlc.reference_line_connectivity(geom_hdf)
-            if not (
-                status["needs_native_completion"]
-                and _rlc.is_hec_ras_7_file(status)
-                and _rlc.compute_messages_report_failure(
-                    project_path.parent, project_path.stem, plan_number
-                )
+            stem = project_path.stem
+            geom_hdf = project_path.with_name(f"{stem}.g{geom_number}.hdf")
+            skip_reason = None
+            if not _rlc.compute_messages_report_failure(
+                project_path.parent, stem, plan_number
             ):
+                skip_reason = f"no {_rlc.SOLVER_FAILURE_SIGNATURE} compute message"
+            elif _rlc.geometry_hdf_state(geom_hdf) == "present":
+                status = _rlc.reference_line_connectivity(geom_hdf)
+                if not (
+                    status["needs_native_completion"]
+                    and _rlc.is_hec_ras_7_file(status)
+                ):
+                    skip_reason = (
+                        f"{geom_hdf.name} needs no completion or is not a 7.x file"
+                    )
+                failure_form = "internal_faces_missing"
+            else:
+                plan_hdf = project_path.with_name(f"{stem}.p{plan_number}.hdf")
+                plan_version = _rlc.hdf_file_version(plan_hdf)
+                failure_form = "geometry_hdf_not_created"
+                if not _rlc.is_hec_ras_7_file({"file_version": plan_version}):
+                    skip_reason = f"{plan_hdf.name} version {plan_version!r} is not 7.x"
+                elif not _rlc.geometry_text_has_2d_reference_lines(
+                    project_path.with_name(f"{stem}.g{geom_number}")
+                ):
+                    skip_reason = "geometry text has no 2D reference lines"
+                else:
+                    create_failure = _rlc.geometry_hdf_create_failure(
+                        project_path.parent / f"_compute_p{plan_number}.log", geom_hdf
+                    )
+                    if create_failure is None:
+                        skip_reason = (
+                            f"{geom_hdf.name} is absent without an H5Fcreate "
+                            "failure for it in the console output"
+                        )
+            if skip_reason is not None:
+                logger.debug("Reference-line recovery skipped: %s", skip_reason)
                 return result
         except Exception as inspect_error:
             logger.debug(
@@ -4082,6 +4138,7 @@ class RasCmdr:
                 **_copied_prj_init_kwargs(project_path.parent, source_ras.prj_file),
             )
         record: Dict[str, Any] = {
+            "failure_form": failure_form,
             "first_attempt": {
                 key: details.get(key)
                 for key in ("failure_stage", "failure_type", "failure_detail")
@@ -4089,27 +4146,69 @@ class RasCmdr:
             "solver_signature": _rlc.SOLVER_FAILURE_SIGNATURE,
             "relaunched": False,
         }
-        logger.warning(
-            "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
-            "Requesting native geometry completion, then relaunching once.",
-            plan_number,
-            _rlc.SOLVER_FAILURE_SIGNATURE,
-            geom_hdf.name,
-            _rlc.REFERENCE_LINES_GROUP,
-            _rlc.INTERNAL_FACES,
-        )
-        completion = _rlc.complete_reference_line_connectivity(
-            geom_hdf, ras_object=compute_ras
-        )
-        record["native_completion"] = completion
-        if not completion["success"]:
-            details["reference_line_connectivity"] = record
+
+        def _guided_failure(base_result, base_details, first_attempt):
+            record["guidance"] = _rlc.LOCAL_NTFS_GUIDANCE
+            base_details = dict(base_details)
+            detail = base_details.get("failure_detail")
+            base_details["failure_detail"] = (
+                f"{detail}. {_rlc.LOCAL_NTFS_GUIDANCE}"
+                if detail
+                else _rlc.LOCAL_NTFS_GUIDANCE
+            )
+            base_details["reference_line_connectivity"] = record
+            logger.error(
+                "Plan %s: reference-line geometry recovery failed (%s). %s",
+                plan_number,
+                failure_form,
+                _rlc.LOCAL_NTFS_GUIDANCE,
+            )
+            keep_row = first_attempt or dest_folder is None
             return ComputeResult(
                 success=False,
-                results_df_row=result.results_df_row,
-                completion_verified=result.completion_verified,
-                execution_details=details,
+                results_df_row=base_result.results_df_row if keep_row else None,
+                completion_verified=base_result.completion_verified,
+                execution_details=base_details,
             )
+
+        if failure_form == "internal_faces_missing":
+            logger.warning(
+                "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
+                "Requesting native geometry completion, then relaunching once.",
+                plan_number,
+                _rlc.SOLVER_FAILURE_SIGNATURE,
+                geom_hdf.name,
+                _rlc.REFERENCE_LINES_GROUP,
+                _rlc.INTERNAL_FACES,
+            )
+            completion = _rlc.complete_reference_line_connectivity(
+                geom_hdf, ras_object=compute_ras
+            )
+            record["native_completion"] = completion
+            if not completion["success"]:
+                return _guided_failure(result, details, True)
+        else:
+            logger.warning(
+                "Plan %s stopped in %s: HEC-RAS 7.x could not create %s (%s). "
+                "Relaunching once so HEC-RAS creates the geometry HDF.",
+                plan_number,
+                _rlc.SOLVER_FAILURE_SIGNATURE,
+                geom_hdf.name,
+                create_failure,
+            )
+            record["geometry_hdf_create_failure"] = create_failure
+            # A delete-pending geometry HDF on a network share must clear
+            # before HEC-RAS can create the file again.
+            record["geometry_hdf_state_before_relaunch"] = (
+                _rlc.wait_for_geometry_hdf_release(geom_hdf)
+            )
+            record["native_completion"] = {
+                "attempted": False,
+                "reason": (
+                    "geometry HDF absent; RasProcess CompleteGeometry needs an "
+                    "existing file, and HEC-RAS creates it on relaunch"
+                ),
+            }
 
         retry_kwargs = dict(attempt_kwargs)
         retry_kwargs.update(
@@ -4124,10 +4223,16 @@ class RasCmdr:
         retried = RasCmdr._compute_plan_attempt(plan_number, **retry_kwargs)
         record["relaunched"] = True
         record["relaunch_success"] = bool(retried.success)
-        record["geometry_after_relaunch"] = (
-            _rlc.reference_line_connectivity(geom_hdf) if geom_hdf.is_file() else None
+        after = (
+            _rlc.reference_line_connectivity(geom_hdf)
+            if _rlc.geometry_hdf_state(geom_hdf) == "present"
+            else None
         )
+        record["geometry_after_relaunch"] = after
+        record["geometry_verified"] = bool(after and after["has_internal_faces"])
         retried_details = dict(retried.execution_details or {})
+        if not (retried.success and record["geometry_verified"]):
+            return _guided_failure(retried, retried_details, False)
         retried_details["reference_line_connectivity"] = record
         return ComputeResult(
             success=retried.success,
