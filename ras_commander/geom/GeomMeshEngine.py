@@ -383,9 +383,10 @@ class GeomMeshEngine:
                 ``os.environ``). Must be a positive integer when set. When
                 ``None`` (default), ``FAST_MESH_THREADS`` is inherited if set in
                 the environment; otherwise ``ras-commander-fast-mesh`` (>=0.1.1)
-                defaults to 4 threads (``min(4, logical CPUs)``). Raises
-                ``ValueError`` with ``engine="native"``; with ``engine="auto"``,
-                applies only when fast-mesh is selected.
+                defaults to 4 threads (``min(4, logical CPUs)``; ``0.1.0``
+                defaulted to all logical CPUs, so pass ``threads=4`` if using a
+                ``0.1.0`` binary). Raises ``ValueError`` with ``engine="native"``;
+                with ``engine="auto"``, applies only when fast-mesh is selected.
 
         Returns:
             MeshBuildResult: Engine used, reason, version and output paths.
