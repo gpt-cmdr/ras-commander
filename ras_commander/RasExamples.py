@@ -43,8 +43,13 @@ List of Functions in RasExamples:
 - clean_projects_directory()
 
 """
+from contextlib import contextmanager
+import errno
 import os
 import sys
+import tempfile
+import threading
+import time
 import zipfile
 
 # Download dependencies are optional; the core install has only h5py, numpy,
@@ -74,6 +79,8 @@ logger = get_logger(__name__)
 
 
 _DOWNLOAD_EXTRA_HINT = 'pip install "ras-commander[full]"'
+_EXAMPLE_DOWNLOAD_TIMEOUT = (10, 60)
+_example_projects_lock = threading.RLock()
 
 
 def _require_requests():
@@ -90,6 +97,68 @@ def _require_requests():
             f"Install it with: {_DOWNLOAD_EXTRA_HINT} (or: pip install requests)"
         )
     return requests
+
+
+def _is_example_archive(path: Path) -> bool:
+    """Check the ZIP central directory without decompressing cached payloads."""
+    try:
+        with zipfile.ZipFile(path):
+            return True
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+@contextmanager
+def _example_archive_lock(archive_path: Path):
+    """Serialize cache writers with an OS lock released on process exit."""
+    # Keep the sidecar inode: another process may already be waiting on it.
+    with archive_path.with_suffix(".zip.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _download_example_archive(url: str, archive_path: Path):
+    """Download and check ZIP integrity before replacing the cache path."""
+    descriptor, name = tempfile.mkstemp(
+        prefix=f".{archive_path.name}.", suffix=".part", dir=archive_path.parent
+    )
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            with requests.get(url, stream=True, timeout=_EXAMPLE_DOWNLOAD_TIMEOUT) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    target.write(chunk)
+        with zipfile.ZipFile(temporary) as archive:
+            bad_member = archive.testzip()
+            if bad_member is not None:
+                raise zipfile.BadZipFile(f"Downloaded example ZIP has a bad CRC: {bad_member}")
+        os.replace(temporary, archive_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class _NoProgress:
@@ -417,7 +486,7 @@ class RasExamples:
     @classmethod
     def _find_zip_file(cls):
         """
-        Locate the example projects zip file.
+        Locate an example ZIP with a readable central directory.
 
         Checks multiple locations in order:
         1. User data directory (primary location for new downloads)
@@ -435,7 +504,7 @@ class RasExamples:
 
             for version in cls.valid_versions:
                 potential_zip = search_dir / f"Example_Projects_{version.replace('.', '_')}.zip"
-                if potential_zip.exists():
+                if _is_example_archive(potential_zip):
                     cls._zip_file_path = potential_zip
                     if search_dir == cls._legacy_dir:
                         logger.debug(f"Found zip file in legacy location: {cls._zip_file_path}")
@@ -444,13 +513,23 @@ class RasExamples:
                         logger.debug(f"Found zip file: {cls._zip_file_path}")
                     return
 
+        cls._zip_file_path = None
         logger.debug("No existing example projects zip file found.")
 
     @classmethod
     @log_call(logger)
     def get_example_projects(cls, version_number='7.0'):
         """
-        Download and extract HEC-RAS example projects for a specified version.
+        Download and index HEC-RAS example projects for a specified version.
+
+        Concurrent callers wait for the cache writer. Downloads are checked for
+        ZIP integrity and moved into the cache only after the transfer closes.
+        Connection and read inactivity timeouts are 10 and 60 seconds. Calls
+        within one process serialize selection of the shared active catalog;
+        the last selected catalog remains active after the call returns.
+        An interrupted transfer can be retried without reusing a partial ZIP.
+        The lock sidecar is retained. Forced process termination can leave an
+        ignored temporary ``.part`` file, but releases the OS lock.
 
         Downloads the ZIP file to the user data directory, which is writable
         without administrator privileges:
@@ -463,7 +542,20 @@ class RasExamples:
 
         Returns:
             Path: Directory where projects will be extracted
+
+        Raises:
+            ValueError: If the version has no supported example download.
+            ImportError: If a download needs the optional requests package.
+            OSError: If the cache cannot be locked or written.
+            requests.exceptions.RequestException: If an HTTP request fails.
+            zipfile.BadZipFile: If the downloaded ZIP fails integrity checks.
         """
+        with _example_projects_lock:
+            return cls._get_example_projects(version_number)
+
+    @classmethod
+    def _get_example_projects(cls, version_number):
+        """Download and select a catalog while holding the process-local lock."""
         logger.debug(f"Getting example projects for version {version_number}")
         if version_number not in cls.valid_versions:
             error_msg = f"Invalid version number. Valid versions are: {', '.join(cls.valid_versions)}"
@@ -492,35 +584,39 @@ class RasExamples:
 
         cls._zip_file_path = cls._user_data_dir / f"Example_Projects_{version_number.replace('.', '_')}.zip"
 
-        if not cls._zip_file_path.exists():
-            logger.info(
-                "Downloading HEC-RAS example projects for version %s (over 400 MB; may take a few minutes).",
-                version_number,
-            )
-            logger.debug("Example projects download URL: %s", zip_url)
-            logger.debug("Saving example projects zip to: %s", cls._zip_file_path)
-            _require_requests()
-            try:
-                response = requests.get(zip_url, stream=True)
-                response.raise_for_status()
-                with open(cls._zip_file_path, 'wb') as file:
-                    shutil.copyfileobj(response.raw, file)
-                logger.info("Downloaded HEC-RAS example projects for version %s", version_number)
-                logger.debug("Downloaded example projects zip to: %s", cls._zip_file_path)
-            except requests.exceptions.RequestException as e:
-                logger.error(
-                    "Failed to download HEC-RAS example projects version %s "
-                    "from %s to %s: %s",
-                    version_number,
-                    zip_url,
-                    cls._zip_file_path,
-                    e,
-                )
-                raise
-        else:
+        if _is_example_archive(cls._zip_file_path):
             logger.debug("HEC-RAS Example Projects zip file already exists. Skipping download.")
+            cls._load_project_data()
+            return cls.projects_dir
 
-        cls._load_project_data()
+        with _example_archive_lock(cls._zip_file_path):
+            # Recheck after waiting: the preceding writer may have filled the cache.
+            if not _is_example_archive(cls._zip_file_path):
+                logger.info(
+                    "Downloading HEC-RAS example projects for version %s (over 400 MB; may take a few minutes).",
+                    version_number,
+                )
+                logger.debug("Example projects download URL: %s", zip_url)
+                logger.debug("Saving example projects zip to: %s", cls._zip_file_path)
+                _require_requests()
+                try:
+                    _download_example_archive(zip_url, cls._zip_file_path)
+                    logger.info("Downloaded HEC-RAS example projects for version %s", version_number)
+                    logger.debug("Downloaded example projects zip to: %s", cls._zip_file_path)
+                except requests.exceptions.RequestException as e:
+                    logger.error(
+                        "Failed to download HEC-RAS example projects version %s "
+                        "from %s to %s: %s",
+                        version_number,
+                        zip_url,
+                        cls._zip_file_path,
+                        e,
+                    )
+                    raise
+            else:
+                logger.debug("HEC-RAS Example Projects zip file already exists. Skipping download.")
+
+            cls._load_project_data()
         return cls.projects_dir
 
     @classmethod
