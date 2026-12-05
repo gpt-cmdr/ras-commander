@@ -52,6 +52,17 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   keep native as the default unless an approval exists, and suggest an issue or PR, with
   the gap report, for any gap (see the root `AGENTS.md`, "Experimental Engines").
 
+## Experimental Geometry Preprocessor (`ras-preprocess` / `fast-preprocess`)
+
+- Native HEC-RAS remains the default geometry preprocessor (`engine="native"`). Qualify
+  each model with `GeomPreprocessor.validate_rust_equivalence()` before relying on
+  `ras-preprocess` (`compute_rust_experimental` or `engine="rust"|"auto"`).
+- Thread count (`threads=` / `--threads N` — supported by `compute_rust_experimental()` and
+  `validate_rust_equivalence()`, not `run_geometry_preprocessor(engine="rust"|"auto")`):
+  follow the canonical policy in the root `AGENTS.md` ("Experimental Engines") — typically
+  `threads=6` single-job on 8+ core hosts, or `threads=4` for concurrent batches, small
+  (`< 50k`-cell), or modification-heavy models (`docs/native-engine.md#preprocess-thread-scaling`).
+
 ## Critical Geometry Rules
 
 - HEC-RAS geometry files use fixed-width numeric formatting.
