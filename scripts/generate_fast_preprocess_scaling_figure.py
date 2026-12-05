@@ -1,6 +1,10 @@
 """Generate the ras-commander-fast-preprocess 0.1.0 thread-scaling, peak-memory,
 and per-stage breakdown figures (plus optional social-media PNG exports).
 
+Dependencies (not required by the Rust engine itself):
+    pip install matplotlib numpy pillow
+    # or: uv run --with matplotlib --with numpy --with pillow python <script>
+
 Renders:
 1. Main 4-panel documentation chart (< 500 KB):
    A. Wall-clock time vs threads (log scale) with native HEC-RAS 7.0.1 baselines
@@ -13,24 +17,28 @@ Renders:
 3. Social-media PNG exports (1200x627 LinkedIn, 1600x900 X, 1080x1080 square)
    outside the repository.
 
-All values are measured medians recorded on 2026-12-05 on quiet Windows 11 host
-CLB-04 (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM, B: virtio-SCSI NVMe)
-comparing published PyPI ``ras-commander-fast-preprocess 0.1.0``
-(``ras-preprocess.exe``, SHA-256 ``48f6052c...``) at ``--threads`` = 1, 2, 4, 6, 8
-against native HEC-RAS 7.0.1 full terrain-backed 2D property-table preprocessing
-launched through RAS Commander (``RasMap.recompute_property_tables``,
-``native_worker_threads=1``), plus HEC-RAS 7.0.2 1D and 2D+Pipes release-gate cases.
+All values are measured medians recorded during the 2026-12-04 EST / 2026-12-05 UTC
+quiet-host session on Windows 11 host CLB-04 (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz,
+24 GiB RAM, B: virtio-SCSI NVMe) comparing published PyPI
+``ras-commander-fast-preprocess 0.1.0`` (``ras-preprocess.exe``, SHA-256 ``48f6052c...``)
+at ``--threads`` = 1, 2, 4, 6, 8 against native HEC-RAS 7.0.1 full terrain-backed 2D
+property-table preprocessing launched through RAS Commander
+(``RasMap.recompute_property_tables``, ``native_worker_threads=1``), plus HEC-RAS 7.0.2
+1D and 2D+Pipes release-gate cases.
 
 Every plotted metric, speedup, efficiency, and annotation is computed dynamically
-from the loaded dataset (either from raw ``summary.json`` + ``records.jsonl`` or
-from the embedded verified CLB-04 dataset).
+from the loaded dataset (either from explicitly supplied ``summary.json`` +
+``records.jsonl``, or from the embedded verified CLB-04 dataset when no input path
+is passed).
 """
 from __future__ import annotations
 
 import argparse
 import io
 import json
+import os
 import statistics
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -158,11 +166,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 0.376,
             "native_stages": {"s1": 6.43, "s2": 0.95, "s3": 1.56, "s4": 6.8, "other": 2.297},
             "fp_stages": {
-                1: {"geometry_read": 0.017, "terrain_open": 0.052, "stage2": 0.201, "stage1_stage4_sweep": 2.059, "stage3": 0.337, "stage4_clamp": 0.0, "write": 0.018, "post": 0.023},
-                2: {"geometry_read": 0.017, "terrain_open": 0.057, "stage2": 0.134, "stage1_stage4_sweep": 1.103, "stage3": 0.176, "stage4_clamp": 0.001, "write": 0.018, "post": 0.036},
-                4: {"geometry_read": 0.017, "terrain_open": 0.054, "stage2": 0.1, "stage1_stage4_sweep": 0.581, "stage3": 0.096, "stage4_clamp": 0.001, "write": 0.018, "post": 0.03},
-                6: {"geometry_read": 0.016, "terrain_open": 0.052, "stage2": 0.087, "stage1_stage4_sweep": 0.407, "stage3": 0.07, "stage4_clamp": 0.001, "write": 0.018, "post": 0.07},
-                8: {"geometry_read": 0.016, "terrain_open": 0.054, "stage2": 0.082, "stage1_stage4_sweep": 0.326, "stage3": 0.055, "stage4_clamp": 0.001, "write": 0.018, "post": 0.03},
+                1: {"geometry_read": 0.017, "terrain_open": 0.052, "stage2": 0.201, "stage1_stage4_sweep": 2.059, "stage3": 0.337, "stage4_clamp": 0.0, "write": 0.018, "post": 0.028},
+                2: {"geometry_read": 0.017, "terrain_open": 0.057, "stage2": 0.134, "stage1_stage4_sweep": 1.103, "stage3": 0.176, "stage4_clamp": 0.001, "write": 0.018, "post": 0.03},
+                4: {"geometry_read": 0.017, "terrain_open": 0.054, "stage2": 0.1, "stage1_stage4_sweep": 0.581, "stage3": 0.096, "stage4_clamp": 0.001, "write": 0.018, "post": 0.028},
+                6: {"geometry_read": 0.016, "terrain_open": 0.052, "stage2": 0.087, "stage1_stage4_sweep": 0.407, "stage3": 0.07, "stage4_clamp": 0.001, "write": 0.018, "post": 0.029},
+                8: {"geometry_read": 0.016, "terrain_open": 0.054, "stage2": 0.082, "stage1_stage4_sweep": 0.326, "stage3": 0.055, "stage4_clamp": 0.001, "write": 0.018, "post": 0.029},
             },
         },
         "cummins10m": {
@@ -176,11 +184,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 3.021,
             "native_stages": {"s1": 17.28, "s2": 0.42, "s3": 13.46, "s4": 88.89, "other": 4.194},
             "fp_stages": {
-                1: {"geometry_read": 0.175, "terrain_open": 0.011, "stage2": 0.075, "stage1_stage4_sweep": 19.202, "stage3": 2.295, "stage4_clamp": 0.004, "write": 0.278, "post": 0.025},
-                2: {"geometry_read": 0.171, "terrain_open": 0.011, "stage2": 0.05, "stage1_stage4_sweep": 9.965, "stage3": 1.273, "stage4_clamp": 0.004, "write": 0.277, "post": 0.023},
-                4: {"geometry_read": 0.169, "terrain_open": 0.011, "stage2": 0.037, "stage1_stage4_sweep": 5.335, "stage3": 0.67, "stage4_clamp": 0.004, "write": 0.278, "post": 0.051},
-                6: {"geometry_read": 0.172, "terrain_open": 0.011, "stage2": 0.034, "stage1_stage4_sweep": 3.747, "stage3": 0.46, "stage4_clamp": 0.005, "write": 0.283, "post": 0.025},
-                8: {"geometry_read": 0.171, "terrain_open": 0.011, "stage2": 0.032, "stage1_stage4_sweep": 3.004, "stage3": 0.372, "stage4_clamp": 0.005, "write": 0.282, "post": 0.233},
+                1: {"geometry_read": 0.175, "terrain_open": 0.011, "stage2": 0.075, "stage1_stage4_sweep": 19.202, "stage3": 2.295, "stage4_clamp": 0.004, "write": 0.278, "post": 0.03},
+                2: {"geometry_read": 0.171, "terrain_open": 0.011, "stage2": 0.05, "stage1_stage4_sweep": 9.965, "stage3": 1.273, "stage4_clamp": 0.004, "write": 0.277, "post": 0.03},
+                4: {"geometry_read": 0.169, "terrain_open": 0.011, "stage2": 0.037, "stage1_stage4_sweep": 5.335, "stage3": 0.67, "stage4_clamp": 0.004, "write": 0.278, "post": 0.031},
+                6: {"geometry_read": 0.172, "terrain_open": 0.011, "stage2": 0.034, "stage1_stage4_sweep": 3.747, "stage3": 0.46, "stage4_clamp": 0.005, "write": 0.283, "post": 0.031},
+                8: {"geometry_read": 0.171, "terrain_open": 0.011, "stage2": 0.032, "stage1_stage4_sweep": 3.004, "stage3": 0.372, "stage4_clamp": 0.005, "write": 0.282, "post": 0.033},
             },
         },
         "upgu3": {
@@ -194,11 +202,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 11.066,
             "native_stages": {"s1": 81.01, "s2": 23.61, "s3": 36.93, "s4": 314.74, "other": 10.323},
             "fp_stages": {
-                1: {"geometry_read": 0.273, "terrain_open": 0.286, "stage2": 13.48, "stage1_stage4_sweep": 59.288, "stage3": 9.525, "stage4_clamp": 0.009, "write": 1.325, "post": 38.754},
-                2: {"geometry_read": 0.268, "terrain_open": 0.288, "stage2": 13.135, "stage1_stage4_sweep": 31.846, "stage3": 5.405, "stage4_clamp": 0.008, "write": 1.321, "post": 38.868},
-                4: {"geometry_read": 0.267, "terrain_open": 0.286, "stage2": 13.043, "stage1_stage4_sweep": 17.874, "stage3": 3.477, "stage4_clamp": 0.008, "write": 1.321, "post": 38.659},
-                6: {"geometry_read": 0.267, "terrain_open": 0.292, "stage2": 12.978, "stage1_stage4_sweep": 13.158, "stage3": 2.013, "stage4_clamp": 0.008, "write": 1.352, "post": 39.016},
-                8: {"geometry_read": 0.273, "terrain_open": 0.288, "stage2": 12.998, "stage1_stage4_sweep": 11.038, "stage3": 1.467, "stage4_clamp": 0.008, "write": 1.344, "post": 38.945},
+                1: {"geometry_read": 0.273, "terrain_open": 0.286, "stage2": 13.48, "stage1_stage4_sweep": 59.288, "stage3": 9.525, "stage4_clamp": 0.009, "write": 1.325, "post": 38.759},
+                2: {"geometry_read": 0.268, "terrain_open": 0.288, "stage2": 13.135, "stage1_stage4_sweep": 31.846, "stage3": 5.405, "stage4_clamp": 0.008, "write": 1.321, "post": 38.816},
+                4: {"geometry_read": 0.267, "terrain_open": 0.286, "stage2": 13.043, "stage1_stage4_sweep": 17.874, "stage3": 3.477, "stage4_clamp": 0.008, "write": 1.321, "post": 38.995},
+                6: {"geometry_read": 0.267, "terrain_open": 0.292, "stage2": 12.978, "stage1_stage4_sweep": 13.158, "stage3": 2.013, "stage4_clamp": 0.008, "write": 1.352, "post": 38.756},
+                8: {"geometry_read": 0.273, "terrain_open": 0.288, "stage2": 12.998, "stage1_stage4_sweep": 11.038, "stage3": 1.467, "stage4_clamp": 0.008, "write": 1.344, "post": 38.798},
             },
         },
         "dmf3_g01": {
@@ -212,11 +220,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 18.895,
             "native_stages": {"s1": 132.27, "s2": 28.9, "s3": 54.94, "s4": 496.92, "other": 6.309},
             "fp_stages": {
-                1: {"geometry_read": 0.377, "terrain_open": 0.071, "stage2": 116.181, "stage1_stage4_sweep": 86.511, "stage3": 14.249, "stage4_clamp": 0.013, "write": 2.695, "post": 0.305},
-                2: {"geometry_read": 0.38, "terrain_open": 0.072, "stage2": 66.186, "stage1_stage4_sweep": 47.107, "stage3": 7.782, "stage4_clamp": 0.012, "write": 2.604, "post": 0.275},
-                4: {"geometry_read": 0.375, "terrain_open": 0.069, "stage2": 40.559, "stage1_stage4_sweep": 26.788, "stage3": 3.885, "stage4_clamp": 0.014, "write": 2.524, "post": 0.099},
-                6: {"geometry_read": 0.377, "terrain_open": 0.07, "stage2": 33.882, "stage1_stage4_sweep": 20.224, "stage3": 2.708, "stage4_clamp": 0.012, "write": 2.556, "post": 0.465},
-                8: {"geometry_read": 0.37, "terrain_open": 0.069, "stage2": 30.863, "stage1_stage4_sweep": 18.428, "stage3": 2.169, "stage4_clamp": 0.012, "write": 2.537, "post": 1.344},
+                1: {"geometry_read": 0.377, "terrain_open": 0.071, "stage2": 116.181, "stage1_stage4_sweep": 86.511, "stage3": 14.249, "stage4_clamp": 0.013, "write": 2.695, "post": 0.277},
+                2: {"geometry_read": 0.38, "terrain_open": 0.072, "stage2": 66.186, "stage1_stage4_sweep": 47.107, "stage3": 7.782, "stage4_clamp": 0.012, "write": 2.604, "post": 0.267},
+                4: {"geometry_read": 0.375, "terrain_open": 0.069, "stage2": 40.559, "stage1_stage4_sweep": 26.788, "stage3": 3.885, "stage4_clamp": 0.014, "write": 2.524, "post": 0.257},
+                6: {"geometry_read": 0.377, "terrain_open": 0.07, "stage2": 33.882, "stage1_stage4_sweep": 20.224, "stage3": 2.708, "stage4_clamp": 0.012, "write": 2.556, "post": 0.252},
+                8: {"geometry_read": 0.37, "terrain_open": 0.069, "stage2": 30.863, "stage1_stage4_sweep": 18.428, "stage3": 2.169, "stage4_clamp": 0.012, "write": 2.537, "post": 0.26},
             },
         },
         "dmf2_g01": {
@@ -230,11 +238,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 18.328,
             "native_stages": {"s1": 286.38, "s2": 5.76, "s3": 50.98, "s4": 554.88, "other": 8.788},
             "fp_stages": {
-                1: {"geometry_read": 0.377, "terrain_open": 0.162, "stage2": 1.071, "stage1_stage4_sweep": 103.23, "stage3": 12.161, "stage4_clamp": 0.012, "write": 2.609, "post": 0.413},
-                2: {"geometry_read": 0.375, "terrain_open": 0.163, "stage2": 0.679, "stage1_stage4_sweep": 55.869, "stage3": 6.334, "stage4_clamp": 0.011, "write": 2.572, "post": 0.239},
-                4: {"geometry_read": 0.378, "terrain_open": 0.162, "stage2": 0.519, "stage1_stage4_sweep": 31.707, "stage3": 3.326, "stage4_clamp": 0.011, "write": 2.605, "post": 0.245},
-                6: {"geometry_read": 0.379, "terrain_open": 0.165, "stage2": 0.462, "stage1_stage4_sweep": 23.363, "stage3": 2.337, "stage4_clamp": 0.012, "write": 2.63, "post": 0.232},
-                8: {"geometry_read": 0.38, "terrain_open": 0.162, "stage2": 0.443, "stage1_stage4_sweep": 20.853, "stage3": 1.831, "stage4_clamp": 0.011, "write": 2.616, "post": 0.359},
+                1: {"geometry_read": 0.377, "terrain_open": 0.162, "stage2": 1.071, "stage1_stage4_sweep": 103.23, "stage3": 12.161, "stage4_clamp": 0.012, "write": 2.609, "post": 0.261},
+                2: {"geometry_read": 0.375, "terrain_open": 0.163, "stage2": 0.679, "stage1_stage4_sweep": 55.869, "stage3": 6.334, "stage4_clamp": 0.011, "write": 2.572, "post": 0.256},
+                4: {"geometry_read": 0.378, "terrain_open": 0.162, "stage2": 0.519, "stage1_stage4_sweep": 31.707, "stage3": 3.326, "stage4_clamp": 0.011, "write": 2.605, "post": 0.255},
+                6: {"geometry_read": 0.379, "terrain_open": 0.165, "stage2": 0.462, "stage1_stage4_sweep": 23.363, "stage3": 2.337, "stage4_clamp": 0.012, "write": 2.63, "post": 0.264},
+                8: {"geometry_read": 0.38, "terrain_open": 0.162, "stage2": 0.443, "stage1_stage4_sweep": 20.853, "stage3": 1.831, "stage4_clamp": 0.011, "write": 2.616, "post": 0.26},
             },
         },
         "tickfaw": {
@@ -248,11 +256,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 12.564,
             "native_stages": {"s1": 134.32, "s2": 2.1, "s3": 40.14, "s4": 475.53, "other": 8.321},
             "fp_stages": {
-                1: {"geometry_read": 0.41, "terrain_open": 0.061, "stage2": 0.597, "stage1_stage4_sweep": 96.387, "stage3": 7.507, "stage4_clamp": 0.011, "write": 1.486, "post": 0.314},
-                2: {"geometry_read": 0.379, "terrain_open": 0.062, "stage2": 0.4, "stage1_stage4_sweep": 51.84, "stage3": 4.603, "stage4_clamp": 0.012, "write": 1.517, "post": 0.081},
-                4: {"geometry_read": 0.358, "terrain_open": 0.061, "stage2": 0.285, "stage1_stage4_sweep": 28.621, "stage3": 2.103, "stage4_clamp": 0.011, "write": 1.509, "post": 0.312},
-                6: {"geometry_read": 0.356, "terrain_open": 0.061, "stage2": 0.252, "stage1_stage4_sweep": 20.377, "stage3": 1.619, "stage4_clamp": 0.011, "write": 1.496, "post": 0.108},
-                8: {"geometry_read": 0.35, "terrain_open": 0.06, "stage2": 0.233, "stage1_stage4_sweep": 16.736, "stage3": 1.169, "stage4_clamp": 0.011, "write": 1.543, "post": 0.512},
+                1: {"geometry_read": 0.41, "terrain_open": 0.061, "stage2": 0.597, "stage1_stage4_sweep": 96.387, "stage3": 7.507, "stage4_clamp": 0.011, "write": 1.486, "post": 0.07},
+                2: {"geometry_read": 0.379, "terrain_open": 0.062, "stage2": 0.4, "stage1_stage4_sweep": 51.84, "stage3": 4.603, "stage4_clamp": 0.012, "write": 1.517, "post": 0.071},
+                4: {"geometry_read": 0.358, "terrain_open": 0.061, "stage2": 0.285, "stage1_stage4_sweep": 28.621, "stage3": 2.103, "stage4_clamp": 0.011, "write": 1.509, "post": 0.073},
+                6: {"geometry_read": 0.356, "terrain_open": 0.061, "stage2": 0.252, "stage1_stage4_sweep": 20.377, "stage3": 1.619, "stage4_clamp": 0.011, "write": 1.496, "post": 0.074},
+                8: {"geometry_read": 0.35, "terrain_open": 0.06, "stage2": 0.233, "stage1_stage4_sweep": 16.736, "stage3": 1.169, "stage4_clamp": 0.011, "write": 1.543, "post": 0.075},
             },
         },
         "maurepas": {
@@ -266,11 +274,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 6.142,
             "native_stages": {"s1": 57.24, "s2": 0.01, "s3": 30.39, "s4": 268.37, "other": 8.415},
             "fp_stages": {
-                1: {"geometry_read": 0.421, "terrain_open": 0.024, "stage2": 0.007, "stage1_stage4_sweep": 58.568, "stage3": 3.538, "stage4_clamp": 0.01, "write": 0.723, "post": 0.054},
-                2: {"geometry_read": 0.364, "terrain_open": 0.024, "stage2": 0.006, "stage1_stage4_sweep": 32.328, "stage3": 1.946, "stage4_clamp": 0.01, "write": 0.73, "post": 0.06},
-                4: {"geometry_read": 0.342, "terrain_open": 0.025, "stage2": 0.006, "stage1_stage4_sweep": 16.667, "stage3": 1.019, "stage4_clamp": 0.01, "write": 0.716, "post": 0.132},
-                6: {"geometry_read": 0.336, "terrain_open": 0.025, "stage2": 0.007, "stage1_stage4_sweep": 11.651, "stage3": 0.739, "stage4_clamp": 0.01, "write": 0.718, "post": 0.072},
-                8: {"geometry_read": 0.331, "terrain_open": 0.025, "stage2": 0.007, "stage1_stage4_sweep": 9.312, "stage3": 0.604, "stage4_clamp": 0.01, "write": 0.722, "post": 0.088},
+                1: {"geometry_read": 0.421, "terrain_open": 0.024, "stage2": 0.007, "stage1_stage4_sweep": 58.568, "stage3": 3.538, "stage4_clamp": 0.01, "write": 0.723, "post": 0.062},
+                2: {"geometry_read": 0.364, "terrain_open": 0.024, "stage2": 0.006, "stage1_stage4_sweep": 32.328, "stage3": 1.946, "stage4_clamp": 0.01, "write": 0.73, "post": 0.062},
+                4: {"geometry_read": 0.342, "terrain_open": 0.025, "stage2": 0.006, "stage1_stage4_sweep": 16.667, "stage3": 1.019, "stage4_clamp": 0.01, "write": 0.716, "post": 0.061},
+                6: {"geometry_read": 0.336, "terrain_open": 0.025, "stage2": 0.007, "stage1_stage4_sweep": 11.651, "stage3": 0.739, "stage4_clamp": 0.01, "write": 0.718, "post": 0.062},
+                8: {"geometry_read": 0.331, "terrain_open": 0.025, "stage2": 0.007, "stage1_stage4_sweep": 9.312, "stage3": 0.604, "stage4_clamp": 0.01, "write": 0.722, "post": 0.063},
             },
         },
         "cummins1m": {
@@ -284,11 +292,11 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
             "wb_s": 48.978,
             "native_stages": {"s1": 500.1, "s2": 6.44, "s3": 151.05, "s4": 1804.9, "other": 15.786},
             "fp_stages": {
-                1: {"geometry_read": 2.608, "terrain_open": 0.286, "stage2": 0.642, "stage1_stage4_sweep": 347.224, "stage3": 31.727, "stage4_clamp": 0.049, "write": 6.325, "post": 0.194},
-                2: {"geometry_read": 2.178, "terrain_open": 0.292, "stage2": 0.43, "stage1_stage4_sweep": 194.266, "stage3": 16.416, "stage4_clamp": 0.046, "write": 6.226, "post": 0.163},
-                4: {"geometry_read": 2.215, "terrain_open": 0.282, "stage2": 0.329, "stage1_stage4_sweep": 112.875, "stage3": 8.808, "stage4_clamp": 0.045, "write": 6.244, "post": 0.387},
-                6: {"geometry_read": 2.172, "terrain_open": 0.282, "stage2": 0.309, "stage1_stage4_sweep": 86.51, "stage3": 6.125, "stage4_clamp": 0.04, "write": 6.196, "post": 1.136},
-                8: {"geometry_read": 2.169, "terrain_open": 0.279, "stage2": 0.301, "stage1_stage4_sweep": 81.013, "stage3": 4.904, "stage4_clamp": 0.039, "write": 6.269, "post": 0.246},
+                1: {"geometry_read": 2.608, "terrain_open": 0.286, "stage2": 0.642, "stage1_stage4_sweep": 347.224, "stage3": 31.727, "stage4_clamp": 0.049, "write": 6.325, "post": 0.307},
+                2: {"geometry_read": 2.178, "terrain_open": 0.292, "stage2": 0.43, "stage1_stage4_sweep": 194.266, "stage3": 16.416, "stage4_clamp": 0.046, "write": 6.226, "post": 0.314},
+                4: {"geometry_read": 2.215, "terrain_open": 0.282, "stage2": 0.329, "stage1_stage4_sweep": 112.875, "stage3": 8.808, "stage4_clamp": 0.045, "write": 6.244, "post": 0.31},
+                6: {"geometry_read": 2.172, "terrain_open": 0.282, "stage2": 0.309, "stage1_stage4_sweep": 86.51, "stage3": 6.125, "stage4_clamp": 0.04, "write": 6.196, "post": 0.306},
+                8: {"geometry_read": 2.169, "terrain_open": 0.279, "stage2": 0.301, "stage1_stage4_sweep": 81.013, "stage3": 4.904, "stage4_clamp": 0.039, "write": 6.269, "post": 0.306},
             },
         },
     }
@@ -296,22 +304,37 @@ EMBEDDED_CLB04_20261205: Dict[str, Any] = {
 
 def load_data(summary_path: Optional[Path], records_path: Optional[Path]) -> Dict[str, Any]:
     """Load exact medians and per-stage timings from raw JSONL + summary.json,
-    falling back to the verified embedded CLB-04 dataset."""
-    if summary_path is None or not summary_path.is_file():
+    or return the verified embedded CLB-04 dataset when no input files are given.
+
+    When ``summary_path`` (or ``records_path``) is explicitly provided, inputs are
+    validated strictly and never mixed with embedded fallback data.
+    """
+    if summary_path is None:
+        if records_path is not None:
+            raise ValueError("--records requires --summary so summary and stage records come from the same run.")
         return EMBEDDED_CLB04_20261205
 
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"Supplied summary file does not exist: {summary_path}")
+
     s = json.loads(summary_path.read_text(encoding="utf-8-sig"))
-    recs: List[Dict[str, Any]] = []
     if records_path is None:
-        cand = summary_path.with_name("records.jsonl")
-        if cand.is_file():
-            records_path = cand
-    if records_path is not None and records_path.is_file():
-        recs = [
-            json.loads(ln)
-            for ln in records_path.read_text(encoding="utf-8-sig").splitlines()
-            if ln.strip()
-        ]
+        records_path = summary_path.with_name("records.jsonl")
+    if not records_path.is_file():
+        raise FileNotFoundError(
+            f"Matching records.jsonl not found at {records_path}; pass --records explicitly so figures are never mixed across runs."
+        )
+
+    recs: List[Dict[str, Any]] = [
+        json.loads(ln)
+        for ln in records_path.read_text(encoding="utf-8-sig").splitlines()
+        if ln.strip()
+    ]
+
+    required_ids = [st["id"] for st in CASE_STYLES]
+    missing_cases = [cid for cid in required_ids if cid not in s.get("cases", {})]
+    if missing_cases:
+        raise ValueError(f"Supplied summary {summary_path} is missing required 2D benchmark cases: {missing_cases}")
 
     stage_keys = (
         "geometry_read",
@@ -323,19 +346,26 @@ def load_data(summary_path: Optional[Path], records_path: Optional[Path]) -> Dic
         "write",
     )
     cases: Dict[str, Any] = {}
-    for st_def in CASE_STYLES:
-        cid = st_def["id"]
-        if cid not in s["cases"]:
-            continue
+    for cid in required_ids:
         c = s["cases"][cid]
         hec = c["hec"]
         fp = c["fast_preprocess"]
+        missing_threads = [th for th in THREADS if str(th) not in fp]
+        if missing_threads:
+            raise ValueError(f"Case '{cid}' in {summary_path} is missing thread counts: {missing_threads}")
         fp_s = {th: float(fp[str(th)]["median_s"]) for th in THREADS}
         fp_gib = {th: float(fp[str(th)]["median_peak_gib"]) for th in THREADS}
         wb_s = float((s.get("hdf_writeback") or {}).get(cid, {}).get("median_s", 0.0))
 
-        # Native stages & Rust per-stage timings from timed records
+        # Native stages & Rust per-stage timings from timed records (strict, no embedded mixing)
         hrecs = [r for r in recs if r.get("phase") == "timed" and r.get("case") == cid and r.get("engine") == "hec701"]
+        if not hrecs:
+            raise ValueError(f"Missing timed 'hec701' records for case '{cid}' in {records_path}")
+        hec_rec_med = float(statistics.median(float(r["wall_s"]) for r in hrecs))
+        if abs(hec_rec_med - float(hec["median_s"])) > 1e-2:
+            raise ValueError(
+                f"Mismatched summary/records for '{cid}' hec701: summary={hec['median_s']:.4f}s vs records={hec_rec_med:.4f}s"
+            )
         nst: Dict[str, float] = {}
         for out_k, in_k in (
             ("s1", "stage1_face_profiles_s"),
@@ -345,7 +375,9 @@ def load_data(summary_path: Optional[Path], records_path: Optional[Path]) -> Dic
             ("other", "startup_teardown_s"),
         ):
             vs = [float(r["native_stages"][in_k]) for r in hrecs if in_k in (r.get("native_stages") or {})]
-            nst[out_k] = statistics.median(vs) if vs else EMBEDDED_CLB04_20261205["cases"][cid]["native_stages"][out_k]
+            if not vs:
+                raise ValueError(f"Missing native stage '{in_k}' for case '{cid}' in {records_path}")
+            nst[out_k] = float(statistics.median(vs))
 
         fp_stages: Dict[int, Dict[str, float]] = {}
         fp_int_s: Dict[int, float] = {}
@@ -359,18 +391,30 @@ def load_data(summary_path: Optional[Path], records_path: Optional[Path]) -> Dic
                 and r.get("threads") == th
                 and "stages" in r
             ]
-            if rrecs:
-                tot = float(statistics.median(float(r["stages"]["total_internal_s"]) for r in rrecs))
-                fp_int_s[th] = tot
-                d = {
-                    k: float(statistics.median(float(r["stages"].get(k, 0.0)) for r in rrecs))
-                    for k in stage_keys
-                }
-                d["post"] = max(0.0, tot - sum(d.values()))
-                fp_stages[th] = d
-            else:
-                fp_int_s[th] = EMBEDDED_CLB04_20261205["cases"][cid]["fp_int_s"][th]
-                fp_stages[th] = EMBEDDED_CLB04_20261205["cases"][cid]["fp_stages"][th]
+            if not rrecs:
+                raise ValueError(f"Missing timed 'fast-preprocess' stage records for case '{cid}' at {th}T in {records_path}")
+            rec_med = float(statistics.median(float(r["wall_s"]) for r in rrecs))
+            if abs(rec_med - fp_s[th]) > 1e-2:
+                raise ValueError(
+                    f"Mismatched summary/records for '{cid}' at {th}T: summary={fp_s[th]:.4f}s vs records={rec_med:.4f}s"
+                )
+            tot = float(statistics.median(float(r["stages"]["total_internal_s"]) for r in rrecs))
+            fp_int_s[th] = tot
+            d = {
+                k: float(statistics.median(float(r["stages"].get(k, 0.0)) for r in rrecs))
+                for k in stage_keys
+            }
+            # Compute per-record uninstrumented post-stage residual first, then take its median
+            post_residuals = [
+                max(
+                    0.0,
+                    float(r["stages"]["total_internal_s"])
+                    - sum(float(r["stages"].get(k, 0.0)) for k in stage_keys),
+                )
+                for r in rrecs
+            ]
+            d["post"] = float(statistics.median(post_residuals))
+            fp_stages[th] = d
 
         cases[cid] = {
             "cells_real": int(c["cells_real"]),
@@ -430,10 +474,13 @@ def render_main_4panel(data: Dict[str, Any], out_path: Path) -> int:
     ax_ram.set_xlim(0.7, 9.75)
 
     # Dynamic headline stats computed from loaded data
-    std_ids = ["be_g09", "cummins10m", "dmf2_g01", "tickfaw", "maurepas", "cummins1m"]
-    sp8_std = [cases[c]["hec_s"] / cases[c]["fp_s"][8] for c in std_ids]
-    sp6_std = [cases[c]["hec_s"] / cases[c]["fp_s"][6] for c in std_ids]
-    eff6_ebfe = [100.0 * cases[c]["fp_s"][1] / (6.0 * cases[c]["fp_s"][6]) for c in ["cummins10m", "dmf3_g01", "dmf2_g01", "tickfaw", "maurepas", "cummins1m"]]
+    all8_ids = [st["id"] for st in CASE_STYLES]
+    ebfe6_ids = ["cummins10m", "dmf3_g01", "dmf2_g01", "tickfaw", "maurepas", "cummins1m"]
+    sp6_all8 = [cases[c]["hec_s"] / cases[c]["fp_s"][6] for c in all8_ids]
+    sp8_all8 = [cases[c]["hec_s"] / cases[c]["fp_s"][8] for c in all8_ids]
+    sp6_ebfe6 = [cases[c]["hec_s"] / cases[c]["fp_s"][6] for c in ebfe6_ids]
+    sp8_ebfe6 = [cases[c]["hec_s"] / cases[c]["fp_s"][8] for c in ebfe6_ids]
+    eff6_ebfe = [100.0 * cases[c]["fp_s"][1] / (6.0 * cases[c]["fp_s"][6]) for c in ebfe6_ids]
     ram_deltas = [100.0 * (cases[c]["fp_gib"][8] - cases[c]["hec_gib"]) / cases[c]["hec_gib"] for c in cases]
     c1m = cases["cummins1m"]
 
@@ -603,13 +650,11 @@ def render_main_4panel(data: Dict[str, Any], out_path: Path) -> int:
     # Footnote summarizing full scope & parity
     fig.text(
         0.07,
-        0.022,
-        f"Source: CLB-04 quiet-host benchmark (2026-12-05, n=5 interleaved rounds; n=7 adaptive on be_g09/cummins1m; n=3 native on DMF3/DMF2, n=1 completed native on Cummins2D 1m). "
-        f"1 GiB = 1,024 MiB.\n"
-        f"fast-preprocess 0.1.0 is {min(sp6_std):.1f}–{max(sp6_std):.1f}× faster at 6T ({min(sp8_std):.1f}–{max(sp8_std):.1f}× at 8T) on standard 2D models, "
-        f"uses {abs(max(ram_deltas)):.0f}–{abs(min(ram_deltas)):.0f}% less peak RAM across all 8 models, and is 100% cross-thread byte-deterministic (1–8T). "
-        f"HDF write-back measured separately (0.4–49.0 s).",
-        fontsize=7.3,
+        0.014,
+        f"Source: CLB-04 quiet-host benchmark (2026-12-04 EST / 2026-12-05 UTC; n=5 interleaved rounds, n=7 adaptive on be_g09/cummins1m, n=3 native on DMF3/DMF2, n=1 completed native on Cummins2D 1m). 1 GiB = 1,024 MiB.\n"
+        f"fast-preprocess 0.1.0 is {min(sp6_all8):.1f}–{max(sp6_all8):.1f}× faster at 6T ({min(sp8_all8):.1f}–{max(sp8_all8):.1f}× at 8T) across all 8 2D models ({min(sp6_ebfe6):.1f}–{max(sp6_ebfe6):.1f}× at 6T on the 6 standard eBFE models),\n"
+        f"uses {abs(max(ram_deltas)):.0f}–{abs(min(ram_deltas)):.0f}% less peak RAM across all 8 models, and is 100% cross-thread byte-deterministic across tested counts 1, 2, 4, 6, 8. HDF write-back measured separately (0.4–49.0 s).",
+        fontsize=6.9,
         color=SLATE_MUTED,
         va="bottom",
     )
@@ -637,10 +682,10 @@ def render_per_stage_2panel(data: Dict[str, Any], out_path: Path) -> int:
     fig.text(
         0.5,
         0.902,
-        "Left: Native HEC-RAS spends 61–75% in Stage 4 cell tables; Rust fuses Stage 1 + Stage 4 terrain into one shared-tile sweep.   "
+        "Left: On the 6 plotted large models (293k–1.51M), native HEC-RAS spends 61–75% in Stage 4; Rust fuses S1+S4 into one tile sweep.   "
         "Right: What scales vs what stays serial.",
         ha="center",
-        fontsize=8.5,
+        fontsize=8.3,
         color=SLATE_MID,
     )
 
@@ -724,7 +769,7 @@ def render_per_stage_2panel(data: Dict[str, Any], out_path: Path) -> int:
         mpatches.Patch(color=COL_S3, label="Stage 3 Face Tables"),
         mpatches.Patch(color=COL_S2, label="Stage 2 LC/Infil."),
         mpatches.Patch(color=COL_IO, label="Read/Open/Write / Startup"),
-        mpatches.Patch(color=COL_POST, label="Rust Regions/Post (serial)"),
+        mpatches.Patch(color=COL_POST, label="Uninstrumented post-stage (serial)"),
     ]
     fig.legend(
         handles=leg_patches,
@@ -752,7 +797,7 @@ def render_per_stage_2panel(data: Dict[str, Any], out_path: Path) -> int:
         ("Stage 2 LC/Infil. (DMF3)", [dmf3_st[1]["stage2"] / dmf3_st[th]["stage2"] for th in THREADS], "#D97706", "D", 2.0),
         ("geometry_read (Cum1m)", [c1m_st[1]["geometry_read"] / c1m_st[th]["geometry_read"] for th in THREADS], "#0B93C7", "v", 1.7),
         ("write / terrain_open (Cum1m)", [c1m_st[1]["write"] / c1m_st[th]["write"] for th in THREADS], "#64748B", "x", 1.7),
-        ("Regions + S2 load (UPGU3)", [(upgu_st[1]["post"] + upgu_st[1]["stage2"]) / (upgu_st[th]["post"] + upgu_st[th]["stage2"]) for th in THREADS], "#9333EA", "P", 1.9),
+        ("Post-stage + S2 (UPGU3)", [(upgu_st[1]["post"] + upgu_st[1]["stage2"]) / (upgu_st[th]["post"] + upgu_st[th]["stage2"]) for th in THREADS], "#9333EA", "P", 1.9),
     ]
     for lbl, ys, col, mk, lw in curves:
         ax_r.plot(THREADS, ys, color=col, marker=mk, lw=lw, ms=5.4, label=lbl, zorder=5)
@@ -898,12 +943,33 @@ def main() -> int:
     args = ap.parse_args()
 
     data = load_data(args.summary, args.records)
-    sz_main = render_main_4panel(data, args.out_main)
-    sz_stages = render_per_stage_2panel(data, args.out_stages)
+
+    # Render both documentation figures into sibling temp files first and validate
+    # sizes before atomically replacing both outputs, preventing mixed-run pairs.
+    args.out_main.parent.mkdir(parents=True, exist_ok=True)
+    args.out_stages.parent.mkdir(parents=True, exist_ok=True)
+    fd_main, tmp_main_s = tempfile.mkstemp(prefix=".tmp-main-", suffix=".png", dir=args.out_main.parent)
+    fd_stages, tmp_stages_s = tempfile.mkstemp(prefix=".tmp-stages-", suffix=".png", dir=args.out_stages.parent)
+    os.close(fd_main)
+    os.close(fd_stages)
+    tmp_main = Path(tmp_main_s)
+    tmp_stages = Path(tmp_stages_s)
+    try:
+        sz_main = render_main_4panel(data, tmp_main)
+        sz_stages = render_per_stage_2panel(data, tmp_stages)
+        if sz_main >= 500 * 1024:
+            raise RuntimeError(f"Main figure {sz_main} bytes exceeds 500 KB limit")
+        if sz_stages >= 350 * 1024:
+            raise RuntimeError(f"Per-stage figure {sz_stages} bytes exceeds 350 KB limit")
+        os.replace(tmp_main, args.out_main)
+        os.replace(tmp_stages, args.out_stages)
+    finally:
+        for tmp_p in (tmp_main, tmp_stages):
+            if tmp_p.exists():
+                tmp_p.unlink()
+
     print(f"Main 4-panel figure:   {args.out_main} ({sz_main / 1024:.1f} KB)")
     print(f"Per-stage 2-panel fig: {args.out_stages} ({sz_stages / 1024:.1f} KB)")
-    assert sz_main < 500 * 1024, f"Main figure {sz_main} exceeds 500 KB!"
-    assert sz_stages < 350 * 1024, f"Per-stage figure {sz_stages} exceeds 350 KB!"
 
     if args.social_dir is not None:
         soc = render_social_pngs(data, args.social_dir)

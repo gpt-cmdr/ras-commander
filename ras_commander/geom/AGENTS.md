@@ -57,14 +57,10 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Native HEC-RAS remains the default geometry preprocessor (`engine="native"`). Qualify
   each model with `GeomPreprocessor.validate_rust_equivalence()` before relying on
   `ras-preprocess` (`compute_rust_experimental` or `engine="rust"|"auto"`).
-- Thread count (`threads=` / `--threads N`): on hosts with 8 or more cores, `threads=6`
-  (`--threads 6`) is typically the best single-job balance of speed and efficiency
-  (`61%–77%` parallel efficiency on standard `192k–1.51M`-cell 2D eBFE models, capturing
-  `82%–96%` of 8-thread speed while leaving 2 cores for OS/I/O); use `threads=4` for
-  concurrent multi-model batches, small (`< 50k`-cell) models, or terrain-modification /
-  calibration-region-heavy models (scale down on hosts with fewer cores). Treat this as
-  **typical, not universal**. Outputs are verified `100%` cross-thread byte-deterministic
-  across `1, 2, 4, 6, 8` threads on all 10 benchmarked models (`docs/native-engine.md#preprocess-thread-scaling`).
+- Thread count (`threads=` / `--threads N`): follow the canonical policy in the root
+  `AGENTS.md` ("Experimental Engines") — typically `threads=6` single-job on 8+ core
+  hosts, or `threads=4` for concurrent batches, small (`< 50k`-cell), or modification-heavy
+  models (`docs/native-engine.md#preprocess-thread-scaling`).
 
 ## Critical Geometry Rules
 

@@ -399,7 +399,7 @@ Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xe
 across `--threads` = `1, 2, 4, 6, 8` against native HEC-RAS 7.0.1 (`RasMap.recompute_property_tables`,
 `native_worker_threads=1`) on 8 public 2D models (`18k–1.51M` real cells, including Texas eBFE C
 `DMF3 g01` and D `DMF2 g01`) plus 2 HEC-RAS 7.0.2 release-gate models (`latweir_1d`, `davis_pipes`).
-All 50 `(model, thread)` runs were `100%` cross-thread byte-deterministic across `1–8` threads.
+All 50 tested `(model, thread)` runs were `100%` cross-thread byte-deterministic across the tested counts `1, 2, 4, 6, 8`.
 
 ![fast-preprocess 0.1.0 thread scaling and peak memory vs native HEC-RAS 7.0.1](../assets/fast-preprocess/fast-preprocess-thread-scaling.png)
 
@@ -422,10 +422,12 @@ All 50 `(model, thread)` runs were `100%` cross-thread byte-deterministic across
   Pass `threads=6` to `GeomPreprocessor.compute_rust_experimental()` or `validate_rust_equivalence()`
   (or `--threads 6` on the CLI) on 8+ core hosts (scale down on smaller hosts). This guidance is
   **typical, not universal**: across the six standard 2D eBFE models (`192k–1.51M`), `6` threads
-  retains `61%–77%` parallel efficiency and captures `82%–96%` of 8-thread speed while leaving 2
-  cores for OS/I/O. Use `threads=4` for concurrent multi-model batches, small (`< 50k`-cell)
-  models, or modification/region-heavy models like Upper Guadalupe 3 (`39.0 s` serial calibration
-  regions). 1D-only models (`latweir_1d`: `23 ms` internal vs `8.72 s` natively) are single-threaded.
+  retains `61%–77%` parallel efficiency and captures `82%–93%` of 8-thread speed (separately,
+  modification-heavy Upper Guadalupe 3 captures `96%`) while leaving 2 cores for OS/I/O. Use
+  `threads=4` for concurrent multi-model batches, small (`< 50k`-cell) models, or
+  modification/region-heavy models like Upper Guadalupe 3 (`38.8 s` serial uninstrumented
+  post-stage time). 1D-only models (`latweir_1d`: `23 ms` internal vs `8.72 s` natively) are
+  single-threaded.
 - **Full tables, bottlenecks & case-set notes:** See
   [Native Rust Engines — Geometry preprocessing engine](../native-engine.md#preprocess-thread-scaling)
   and the engine repository's
