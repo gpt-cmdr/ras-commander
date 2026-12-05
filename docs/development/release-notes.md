@@ -31,14 +31,17 @@ alone does not identify a development checkout.
   `GeomReferenceFeatures.get_reference_line_connectivity` and
   `complete_reference_line_connectivity` methods check or prepare a geometry
   HDF. See [2D profiles and reference locations](../user-guide/2d-profile-and-reference-workflows.md#hec-ras-701-and-702-reference-line-face-connectivity).
-- **`ras-commander-fast-mesh` 0.1.0 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`).**
+- **`ras-commander-fast-mesh` 0.1.1 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`), and `GeomMeshEngine.build_mesh` adds `threads=`.**
   `pip install "ras-commander[fast-mesh]"` (and the `full` and `all` extras) now installs
-  `ras-commander-fast-mesh>=0.1.0,<0.2` on Windows x64 and Linux x86_64
+  `ras-commander-fast-mesh>=0.1.1,<0.2` on Windows x64 and Linux x86_64
   (`manylinux_2_28_x86_64`, glibc 2.28+) wheels. macOS and non-x86_64 hosts are skipped by
   the environment marker (Linux x86_64 hosts with musl or glibc older than 2.28 still match
-  the marker; pass `--only-binary :all:` or omit `fast-mesh` there). Install hints,
+  the marker; pass `--only-binary :all:` or omit `fast-mesh` there). From `0.1.1`,
+  `fast-mesh` defaults to `min(4, logical CPUs)` when `FAST_MESH_THREADS` is unset;
+  `GeomMeshEngine.build_mesh(..., threads=N)` overrides `FAST_MESH_THREADS` for the
+  fast-mesh subprocess only without mutating `os.environ`. Install hints,
   gap-report repository metadata (`REPOSITORY_STATUS`), and the
-  [Experimental mesh engine](../native-engine.md#mesh-engine) documentation now point to the
+  [Mesh engine](../native-engine.md#mesh-engine) documentation now point to the
   public repository
   ([gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)),
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and

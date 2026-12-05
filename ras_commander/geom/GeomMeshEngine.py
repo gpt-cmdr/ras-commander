@@ -46,7 +46,7 @@ class ExperimentalEngineWarning(UserWarning):
     """An opt-in, non-HEC engine produced or will produce a result.
 
     The class keeps its original name for backward compatibility; fast-mesh is
-    released (0.1.0) and opt-in, not experimental.
+    released and opt-in, not experimental.
     """
 
 
@@ -338,6 +338,7 @@ class GeomMeshEngine:
         timeout: float = 3600,
         project: Optional[Union[str, Path, Any]] = None,
         ras_object: Optional[Any] = None,
+        threads: Optional[int] = None,
     ) -> MeshBuildResult:
         """Write a meshed copy of a project with the selected engine.
 
@@ -377,6 +378,15 @@ class GeomMeshEngine:
             timeout: Seconds allowed for the engine run.
             project: ``RasPrj``, project folder or ``.prj`` (default: ``ras_object``).
             ras_object: Optional ``RasPrj`` for the source project.
+            threads: Fast-mesh engine only: worker thread count passed to the
+                fast-mesh subprocess via ``FAST_MESH_THREADS`` (without modifying
+                ``os.environ``). Must be a positive integer when set. When
+                ``None`` (default), ``FAST_MESH_THREADS`` is inherited if set in
+                the environment; otherwise ``ras-commander-fast-mesh`` (>=0.1.1)
+                defaults to 4 threads (``min(4, logical CPUs)``; ``0.1.0``
+                defaulted to all logical CPUs, so pass ``threads=4`` if using a
+                ``0.1.0`` binary). Raises ``ValueError`` with ``engine="native"``;
+                with ``engine="auto"``, applies only when fast-mesh is selected.
 
         Returns:
             MeshBuildResult: Engine used, reason, version and output paths.
@@ -396,6 +406,14 @@ class GeomMeshEngine:
             # available as an explicit, unqualified fast-mesh run.
             raise ValueError("areas is supported only with engine='fast-mesh'; native and auto "
                              "builds mesh every 2D area of the geometry")
+        if threads is not None:
+            if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+                raise ValueError(f"threads must be a positive integer or None, got {threads!r}")
+            if engine == "native":
+                raise ValueError(
+                    "threads is supported only with the fast-mesh engine "
+                    "(engine='fast-mesh' or 'auto'), not engine='native'"
+                )
         files = resolve_project_files(project, geometry, ras_object)
         decision = GeomMeshEngine.resolve_mesh_engine(
             files["geometry_file"], engine=engine, profile=profile, repair=repair, seeds=seeds,
@@ -421,7 +439,11 @@ class GeomMeshEngine:
         if decision["engine"] == "fast-mesh":
             return _build_fast_mesh(files, dest, profile=profile, repair=repair, seeds=seeds,
                                     engine_path=engine_path, areas=areas, timeout=timeout,
-                                    requested=engine, reason=decision["reason"], info=info)
+                                    requested=engine, reason=decision["reason"], info=info,
+                                    threads=threads)
+        if threads is not None:
+            logger.debug("Ignoring threads=%s because engine=%r resolved to native",
+                         threads, engine)
         if hecras_version is None:
             hecras_version = _inherited_ras_exe(project, ras_object)
         return _build_native(files, dest, seeds=seeds, repair=repair, plan=plan,
@@ -451,20 +473,24 @@ def _inherited_ras_exe(project, ras_object) -> Optional[str]:
 
 def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair: bool,
                      seeds: str, engine_path, areas, timeout: float, requested: str,
-                     reason: str, info: Optional[Dict[str, Any]] = None) -> MeshBuildResult:
+                     reason: str, info: Optional[Dict[str, Any]] = None,
+                     threads: Optional[int] = None) -> MeshBuildResult:
     warn_experimental("GeomMeshEngine.build_mesh")
     # ``info`` is the identity already checked (for auto: against the approval);
     # the run uses that executable and re-hashes it afterwards.
     info = info if info is not None else _engine.engine_info(engine_path)
     if not info["hdf5_feature"]:
         raise FastMeshEngineError("unsupported", "this fast-mesh build cannot write HDF (no hdf5 feature)")
-    logger.info("Running fast-mesh %s (profile %s, seeds %s, repair %s)",
-                info["version"], profile, seeds, repair)
+    logger.info("Running fast-mesh %s (profile %s, seeds %s, repair %s%s)",
+                info["version"], profile, seeds, repair,
+                f", threads {threads}" if threads is not None else "")
     logger.debug("fast-mesh executable: %s", info["executable"])
     source_hdf = files["geometry_hdf"] if files["geometry_hdf"].is_file() else None
     args = _engine.mesh_command(files["geometry_file"], dest, profile=profile, seeds=seeds,
                                 repair=repair, source_hdf=source_hdf, areas=areas)
-    _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh")
+    env_overrides = {_engine.THREADS_ENV_VAR: str(threads)} if threads is not None else None
+    _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh",
+                env_overrides=env_overrides)
     if _engine.executable_digest(info["executable"]) != info["executable_sha256"]:
         raise FastMeshEngineError("verify", "the fast-mesh executable changed during the run",
                                   path=str(dest))

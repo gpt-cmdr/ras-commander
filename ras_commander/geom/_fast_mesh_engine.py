@@ -26,7 +26,7 @@ import shutil
 import subprocess
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from ..LoggingConfig import get_logger
 
@@ -36,6 +36,7 @@ ENGINE_NAME = "fast-mesh"
 DISTRIBUTION = "ras-commander-fast-mesh"
 EXECUTABLE = DISTRIBUTION + (".exe" if os.name == "nt" else "")
 ENV_VAR = "RAS_COMMANDER_FAST_MESH_EXE"
+THREADS_ENV_VAR = "FAST_MESH_THREADS"
 MANIFEST_SCHEMA = "fast-mesh-run-manifest/v1"
 CAPABILITIES_SCHEMA = "fast-mesh-capabilities/v1"
 ERROR_SCHEMA = "fast-mesh-error/v1"
@@ -138,17 +139,25 @@ def is_available(engine_path: Optional[Union[str, Path]] = None) -> bool:
 
 
 def run(args: Sequence[str], *, engine_path: Optional[Union[str, Path]] = None,
-        timeout: Optional[float] = None, what: str = "fast-mesh") -> subprocess.CompletedProcess:
+        timeout: Optional[float] = None, what: str = "fast-mesh",
+        env_overrides: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess:
     """Run the engine with ``--json-errors`` and no shell; raise typed errors.
 
     Exit 0 and 1 are returned (1 only occurs with ``--force``); exit 2 raises
     the parsed ``fast-mesh-error/v1``; anything else raises ``crash``.
+    When ``env_overrides`` is given, it is merged onto a copy of ``os.environ``
+    for the subprocess only without mutating the current process environment.
     """
     exe = find_executable(engine_path)
     command = [str(exe), "--json-errors", *[str(a) for a in args]]
+    proc_env: Optional[Dict[str, str]] = None
+    if env_overrides:
+        proc_env = os.environ.copy()
+        proc_env.update({str(k): str(v) for k, v in env_overrides.items()})
     try:
         proc = subprocess.run(command, capture_output=True, text=True, check=False,
-                              timeout=timeout, encoding="utf-8", errors="replace")
+                              timeout=timeout, encoding="utf-8", errors="replace",
+                              env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise FastMeshEngineError("timeout", f"{what} did not finish within {timeout} s",
                                   command=command) from exc
