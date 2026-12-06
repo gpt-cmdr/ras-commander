@@ -49,7 +49,8 @@ def _fake_worker(monkeypatch, response=None, *, returncode=0, stderr=""):
         request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
         if response is not None:
             Path(request["response_path"]).write_text(
-                json.dumps(response), encoding="utf-8"
+                response if isinstance(response, str) else json.dumps(response),
+                encoding="utf-8",
             )
         return SimpleNamespace(returncode=returncode, stdout="", stderr=stderr)
 
@@ -119,6 +120,73 @@ def test_request_without_response_reports_exit_code(tmp_path, monkeypatch):
         native.run_rasmapper_request(tmp_path, "set_geometry_association", {}, cwd=tmp_path)
 
 
+def test_ok_response_with_nonzero_exit_succeeds_with_warning(tmp_path, monkeypatch):
+    # The operation already wrote its files; a crash during .NET shutdown
+    # must not turn a completed edit into a reported failure.
+    _fake_worker(
+        monkeypatch,
+        {"status": "ok", "result": {"geometry_hdf_path": "model.g01.hdf"}},
+        returncode=-1073741819,
+        stderr="fatal error during runtime shutdown",
+    )
+    warnings = []
+    monkeypatch.setattr(
+        native.logger, "warning", lambda message, *args: warnings.append(message % args)
+    )
+
+    result = native.run_rasmapper_request(
+        tmp_path, "set_geometry_association", {}, cwd=tmp_path
+    )
+
+    assert result == {"geometry_hdf_path": "model.g01.hdf"}
+    assert len(warnings) == 1
+    assert "-1073741819" in warnings[0]
+    assert "'set_geometry_association'" in warnings[0]
+
+
+def test_corrupt_response_raises_runtime_error_with_stderr_tail(tmp_path, monkeypatch):
+    _fake_worker(
+        monkeypatch,
+        '{"status": "ok", "res',
+        returncode=-1073741819,
+        stderr="Unhandled exception while writing the response",
+    )
+    with pytest.raises(RuntimeError) as raised:
+        native.run_rasmapper_request(
+            tmp_path, "edit_classification_table", {}, cwd=tmp_path
+        )
+    message = str(raised.value)
+    assert "unreadable worker response (JSONDecodeError" in message
+    assert "exit code -1073741819" in message
+    assert "Unhandled exception while writing the response" in message
+
+
+@pytest.mark.parametrize("payload", [True, False])
+def test_missing_pythonnet_in_worker_raises_import_error(tmp_path, monkeypatch, payload):
+    text = (
+        "Native RASMapper requires pythonnet>=3.0.5. "
+        "Install ras-commander[mesh] in this Windows Python environment."
+    )
+    if payload:
+        _fake_worker(
+            monkeypatch,
+            {"status": "error", "error_type": "ImportError", "message": text},
+            returncode=1,
+        )
+    else:
+        # main() checks for pythonnet before a request payload exists.
+        _fake_worker(
+            monkeypatch,
+            None,
+            returncode=1,
+            stderr="Traceback (most recent call last):\n  ...\nImportError: " + text,
+        )
+    with pytest.raises(ImportError, match=r"pythonnet>=3\.0\.5"):
+        native.run_rasmapper_request(
+            tmp_path, "create_infiltration_layer", {}, cwd=tmp_path
+        )
+
+
 def test_parent_never_loads_clr_for_sidecar_edits(tmp_path, monkeypatch):
     import pandas as pd
 
@@ -175,6 +243,7 @@ def test_parent_detects_unpersisted_worker_edit(tmp_path, monkeypatch):
 _SCENARIO = textwrap.dedent(
     r'''
     import json
+    import shutil
     import sys
     from pathlib import Path
 
@@ -187,7 +256,11 @@ _SCENARIO = textwrap.dedent(
 
     project = Path(sys.argv[1])
     version = sys.argv[2]
-    landcover = project / "Land Classification" / "LandCover.hdf"
+    source_landcover = project / "Land Classification" / "LandCover.hdf"
+    # A fresh sidecar name makes the association check non-vacuous.
+    landcover = source_landcover.with_name("LandCover_isolation.hdf")
+    shutil.copy2(source_landcover, landcover)
+    shutil.copy2(source_landcover.with_suffix(".tif"), landcover.with_suffix(".tif"))
     soils = project / "Soils Data" / "Hydrologic Soil Groups.hdf"
     infiltration = project / "Land Classification" / "Infiltration_isolation.hdf"
     geometry = project / "BaldEagleDamBrk.g06.hdf"
@@ -201,7 +274,13 @@ _SCENARIO = textwrap.dedent(
             rows = hdf["Variables"][()]
         return float(next(r[column] for r in rows if r["Name"].decode().strip() == name))
 
-    report = {"h5py_hdf5": h5py.version.hdf5_version}
+    def associated(key):
+        value = GeomMesh.get_geometry_association(geometry).get(key)
+        return Path(value).name if value else None
+
+    report = {"h5py_hdf5_major": h5py.version.hdf5_version_tuple[0]}
+    report["landcover_before"] = associated("landcover_hdf_path")
+    report["infiltration_before"] = associated("infiltration_hdf_path")
     RasMap.add_infiltration_layer(
         project,
         "deficit_constant",
@@ -233,9 +312,8 @@ _SCENARIO = textwrap.dedent(
         infiltration_hdf_path=infiltration,
         hecras_version=version,
     )
-    association = GeomMesh.get_geometry_association(geometry)
-    report["associated_landcover"] = Path(association["landcover_hdf_path"]).name
-    report["associated_infiltration"] = Path(association["infiltration_hdf_path"]).name
+    report["associated_landcover"] = associated("landcover_hdf_path")
+    report["associated_infiltration"] = associated("infiltration_hdf_path")
     report["parent_loaded_clr"] = "clr" in sys.modules
     print("ISOLATION-REPORT " + json.dumps(report))
     '''
@@ -249,6 +327,13 @@ def test_sidecar_and_association_apis_after_h5py_import(tmp_path, version):
         pytest.skip("pythonnet is not installed")
     if not _installed(version):
         pytest.skip(f"HEC-RAS {version} with RasMapperLib is not installed")
+    import h5py
+
+    if h5py.version.hdf5_version_tuple[0] != 2:
+        pytest.skip(
+            "Isolation proof needs h5py built on HDF5 2.x, which HEC-RAS's "
+            f"HDF.PInvoke cannot use; this h5py bundles HDF5 {h5py.version.hdf5_version}"
+        )
     from ras_commander import RasExamples
 
     project = RasExamples.extract_project(
@@ -279,9 +364,12 @@ def test_sidecar_and_association_apis_after_h5py_import(tmp_path, version):
     )
     report = json.loads(line.removeprefix("ISOLATION-REPORT "))
 
+    assert report["h5py_hdf5_major"] == 2
+    assert report["landcover_before"] != "LandCover_isolation.hdf"
+    assert report["infiltration_before"] != "Infiltration_isolation.hdf"
     assert report["infiltration_classes"] > 0
     assert report["maximum_deficit"] == pytest.approx(2.75)
     assert report["mannings_n"] == pytest.approx(0.0875)
-    assert report["associated_landcover"] == "LandCover.hdf"
+    assert report["associated_landcover"] == "LandCover_isolation.hdf"
     assert report["associated_infiltration"] == "Infiltration_isolation.hdf"
     assert report["parent_loaded_clr"] is False

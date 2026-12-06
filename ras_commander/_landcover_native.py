@@ -1485,7 +1485,20 @@ _WORKER_PASSTHROUGH_ERRORS = {
     "ValueError": ValueError,
     "FileNotFoundError": FileNotFoundError,
     "TypeError": TypeError,
+    "ImportError": ImportError,
+    "ModuleNotFoundError": ImportError,
 }
+
+
+def _worker_import_error(stderr: str) -> str | None:
+    """Return the message of a final ImportError line in worker stderr."""
+    for line in reversed((stderr or "").strip().splitlines()):
+        for prefix in ("ImportError: ", "ModuleNotFoundError: "):
+            if line.startswith(prefix):
+                return line[len(prefix):].strip()
+        if line.strip():
+            return None
+    return None
 
 
 def _launch_rasmapper_worker(
@@ -1538,9 +1551,12 @@ def run_rasmapper_request(
 
     ``operation`` names an entry in the worker's ``_REQUEST_OPERATIONS``.
     Paths in ``arguments`` must already be absolute. A ``ValueError``,
-    ``FileNotFoundError`` or ``TypeError`` raised by the worker is raised again
-    with the same type and message. Any other failure raises ``RuntimeError``
-    naming the operation, the worker's error and the end of its stderr.
+    ``FileNotFoundError``, ``TypeError`` or ``ImportError`` (for example,
+    pythonnet missing in the worker) is raised again with the same message.
+    Any other failure, including a .NET exception or an unreadable response,
+    raises ``RuntimeError`` naming the operation, the worker's error and the
+    end of its stderr. A response that reports success is returned even when
+    the worker then exits with a nonzero code; a warning records that code.
     """
     with tempfile.TemporaryDirectory(prefix="ras-commander-rasmapper-") as temp:
         request_path = Path(temp) / "request.json"
@@ -1560,13 +1576,26 @@ def run_rasmapper_request(
             install, ["--request", str(request_path)], cwd=Path(cwd),
             description=description,
         )
-        response = (
-            json.loads(response_path.read_text(encoding="utf-8"))
-            if response_path.exists()
-            else None
-        )
+        response = None
+        response_error = None
+        if response_path.exists():
+            try:
+                response = json.loads(response_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:  # JSONDecodeError is a ValueError
+                response_error = exc
+            if response is not None and not isinstance(response, dict):
+                response = None
+                response_error = TypeError("response is not a JSON object")
     stdout, stderr = result.stdout or "", result.stderr or ""
-    if result.returncode == 0 and response and response.get("status") == "ok":
+    if response and response.get("status") == "ok":
+        if result.returncode != 0:
+            # The operation finished and reported success; a later failure,
+            # e.g. during .NET runtime shutdown, does not undo its file writes.
+            logger.warning(
+                "%s reported success but the worker exited with code %s.",
+                description,
+                result.returncode,
+            )
         if stdout.strip():
             logger.debug("%s", stdout.strip())
         return response["result"]
@@ -1575,7 +1604,15 @@ def run_rasmapper_request(
         if passthrough is not None:
             raise passthrough(response.get("message", ""))
         message = f"{response.get('error_type')}: {response.get('message')}"
+    elif response_error is not None:
+        message = (
+            f"unreadable worker response ({type(response_error).__name__}: "
+            f"{response_error}), exit code {result.returncode}"
+        )
     else:
+        import_error = _worker_import_error(stderr)
+        if import_error is not None:
+            raise ImportError(import_error)
         message = native_failure_message(stdout, stderr) or (
             f"exit code {result.returncode} without a worker response"
         )
