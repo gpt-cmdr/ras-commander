@@ -87,6 +87,5 @@ def test_compiled_muncie_plan_reuses_windows_geometry(tmp_path):
     assert hashlib.sha256(plan_hdf.read_bytes()).digest() == original_hash
     assert _datasets(result_path, "Geometry") == geometry
     normal_hdf = normal / "Muncie.p04.hdf"
-    for group in ("Results/Unsteady", "Results/Post Process"):
-        assert _datasets(result_path, group) == _datasets(normal_hdf, group)
+    assert _datasets(result_path, "Results/Unsteady") == _datasets(normal_hdf, "Results/Unsteady")
     assert _summary_attributes(result_path) == _summary_attributes(normal_hdf)

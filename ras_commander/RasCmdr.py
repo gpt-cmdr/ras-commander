@@ -7610,20 +7610,19 @@ class RasCmdr:
         and its `.b##` and `.x##` files. The solver reads the settings,
         geometry, and event conditions embedded in that bundle. Prepare a
         fresh bundle after editing the plan, geometry, or flow inputs.
-        For plans with 1D flow, the plan text controls output post-processing.
         Use a portable clear-water plan with output paths relative to the
-        project folder. A failed run leaves diagnostics in a separate staging
-        directory.
+        project folder. The result contains the unsteady solver output. Use
+        standard plan execution for detailed 1D post-processed profiles and
+        launcher-level compute records. A failed run retains its staging directory.
 
         Args:
             plan_number: Unsteady plan number in the initialized project.
-            dest_folder: New directory outside the source project. The solver
-                runs on a copy there and writes the plan results HDF and log.
+            dest_folder: New directory outside the source project. After
+                verification it receives the staged project and solver output.
             ras_object: Initialized project. Defaults to the active project.
             num_cores: Override the solver core count in the staged HDF.
                 Defaults to the counts recorded in the compiled HDF.
-            max_runtime: Optional limit in seconds for the solver and output
-                post-processing together.
+            max_runtime: Optional limit in seconds for the solver process.
             disable_omp_affinity: Disable Intel OpenMP affinity queries in the
                 solver process, for example under Wine.
 
@@ -7670,8 +7669,7 @@ class RasCmdr:
             if key.casefold().startswith("run ")
         }
         if any(flags.get(key, "0") != "0" for key in ("runsediment", "runwqnet", "runrasmapper")):
-            raise ValueError("Compiled Windows execution supports clear-water unsteady flow and output post-processing")
-        postprocess_requested = flags.get("runpostprocess") in {"1", "-1"}
+            raise ValueError("Compiled Windows execution requires clear-water flow with mapping disabled")
         root = Path(project.project_folder).resolve()
         destination = Path(dest_folder).resolve()
         if destination == root or root in destination.parents or destination.exists():
@@ -7700,11 +7698,8 @@ class RasCmdr:
             geom_name = f"{name}.g{geometry}"
             if info.attrs.get("Geometry Filename") not in (geom_name, geom_name.encode()):
                 raise ValueError(f"{compiled.name} does not identify the selected geometry")
-            parameters = hdf.get("Plan Data/Plan Parameters")
-            if parameters is None:
+            if "Plan Data/Plan Parameters" not in hdf:
                 raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
-            pure_2d = parameters.attrs.get("2D Only") in ("True", b"True", True)
-            run_postprocess = postprocess_requested and not pure_2d
         problems = check_solver_ready(compiled)
         if problems:
             raise ValueError(f"{compiled.name} is not ready for the unsteady solver: " + "; ".join(problems))
@@ -7728,29 +7723,17 @@ class RasCmdr:
                 staged, RasCmdr._effective_linux_core_count(num_cores)
             )
 
-        post_input = work_dir / f"{name}.r{number}"
-        if run_postprocess:
-            post_input.unlink(missing_ok=True)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        returncodes = {}
-        details["returncodes"] = returncodes
         stage = "unsteady_solver"
-
-        def run_stage(command, output):
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise subprocess.TimeoutExpired(command, timeout)
-            completed = subprocess.run(
-                command, cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
-                stdout=output, stderr=subprocess.STDOUT, timeout=remaining, check=False,
-            )
-            returncodes[stage] = completed.returncode
-            if completed.returncode:
-                raise RuntimeError(f"{Path(command[0]).name} exited with code {completed.returncode}")
-
         try:
             with log.open("wb") as output:
-                run_stage([str(executable), str(staged), f"x{geometry}"], output)
+                completed = subprocess.run(
+                    [str(executable), str(staged), f"x{geometry}"],
+                    cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            details["returncode"] = completed.returncode
+            if completed.returncode:
+                raise RuntimeError(f"RasUnsteady exited with code {completed.returncode}")
             success, reason = RasCmdr._validate_linux_solve(log, staged, number)
             if not success:
                 raise RuntimeError(reason)
@@ -7764,23 +7747,9 @@ class RasCmdr:
                 if window["window_complete"] is not True:
                     raise RuntimeError(window["detail"])
 
-            if run_postprocess:
-                stage = "output_postprocessor"
-                if not post_input.is_file() or not post_input.stat().st_size:
-                    raise RuntimeError(f"The solver did not create {post_input.name}")
-                with log.open("ab") as output:
-                    run_stage([str(executable.with_name("RasSteady.exe")), str(post_input)], output)
-
-            staged.replace(result_hdf)
-            if run_postprocess:
-                stage = "time_series_postprocessor"
-                with log.open("ab") as output:
-                    run_stage([str(ras_exe.with_name("RasProcess.exe")), "GeneratePostProcess", str(result_hdf)], output)
-                with h5py.File(result_hdf, "r") as hdf:
-                    if "Results/Post Process" not in hdf:
-                        raise RuntimeError("The output post-processor did not write Results/Post Process")
             stage = "result_publication"
             release_native_sessions(work_dir)
+            staged.replace(result_hdf)
             work_dir.rename(destination)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, exc)
