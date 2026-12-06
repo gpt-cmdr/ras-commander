@@ -57,6 +57,14 @@
 
 <!-- How was this tested? Which example project? -->
 
+## Engine equivalence receipt submissions
+
+<!-- For receipt PRs, list the public model source and revision, plan, engine and
+HEC-RAS versions, result, and units and rationale for any tolerances. Include the
+validated receipt and regenerated engine-equivalence-interim.md. Confirm that
+the model is publicly shareable and that the PR contains no private data, local
+paths, client names, model files, native logs, or raw engine reports. -->
+
 ## LLM Attribution
 
 **Model/Tool used**: <!-- e.g., Claude Code (Opus 4.6), Codex CLI, Aider, Cursor, manual, etc. -->
