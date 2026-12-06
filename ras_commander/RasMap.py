@@ -1736,6 +1736,114 @@ class RasMap:
 
     @staticmethod
     @log_call
+    def set_project_projection(
+        projection: Any,
+        ras_object=None,
+        rasmap_path: Optional[Union[str, Path]] = None,
+        projection_filename: Optional[str] = None,
+        subfolder: Optional[str] = "Projection",
+    ) -> Path:
+        """
+        Set the RAS Mapper projection of a project.
+
+        Writes an ESRI ``.prj`` (WKT1_ESRI) inside the project folder and points
+        the ``.rasmap`` ``RASProjectionFilename`` element at it with a relative
+        reference. An existing reference is replaced, including one that names
+        a missing or out-of-project file; a missing element is added after
+        ``Version``. Other ``.rasmap`` content is left as is. HEC-RAS needs this
+        projection for spatial inputs such as gridded precipitation.
+
+        The project's geometry is not transformed. To change the coordinates of
+        a project, use ``GeomProjection.reproject_project``.
+
+        Args:
+            projection: The CRS as a ``pyproj.CRS``, EPSG code (``2271`` or
+                ``"EPSG:2271"``), WKT text, or the path to an ESRI ``.prj``.
+            ras_object (RasPrj, optional): Project to update (default: global
+                ``ras``). Its ``rasmap_df`` and ``project_crs`` are refreshed.
+            rasmap_path: ``.rasmap`` to update. Defaults to the project's own
+                ``.rasmap``.
+            projection_filename: Name of the ``.prj`` to write. Defaults to
+                ``<project name>_Projection.prj``.
+            subfolder: Project subfolder for the ``.prj`` (default
+                ``"Projection"``); ``None`` writes it in the project folder.
+
+        Returns:
+            Path: The written ``.prj`` file.
+
+        Raises:
+            FileNotFoundError: If the ``.rasmap`` file does not exist.
+            ValueError: If the ``.rasmap`` is not valid XML, or the projection
+                cannot be interpreted as a CRS.
+
+        Example:
+            >>> init_ras_project(project_folder, "7.0")
+            >>> RasMap.set_project_projection("EPSG:26915")
+        """
+        from .geom.GeomProjection import GeomProjection
+
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        project_folder = Path(ras_obj.project_folder)
+
+        if rasmap_path is None:
+            rasmap_path = expected_rasmap_path(project_folder, ras_obj.project_name)
+        rasmap_path = Path(rasmap_path)
+        if not rasmap_path.is_file():
+            raise FileNotFoundError(f"RASMapper file not found: {rasmap_path}")
+
+        try:
+            crs = GeomProjection._crs_from_input(projection)
+        except ImportError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Cannot interpret projection {projection!r}: {exc}") from exc
+
+        try:
+            tree = ET.parse(rasmap_path)
+        except ET.ParseError as exc:
+            raise ValueError(f"Invalid .rasmap XML in {rasmap_path}: {exc}") from exc
+        root = tree.getroot()
+
+        projection_path = GeomProjection._write_destination_projection(
+            project_folder,
+            ras_obj.project_name,
+            crs,
+            projection_filename=projection_filename,
+            subfolder=subfolder,
+        )
+
+        elements = root.findall("RASProjectionFilename")
+        if elements:
+            proj_elem = elements[0]
+            previous = proj_elem.get("Filename")
+            for duplicate in elements[1:]:
+                root.remove(duplicate)
+        else:
+            previous = None
+            proj_elem = ET.Element("RASProjectionFilename")
+            version_elem = root.find("Version")
+            insert_idx = (
+                list(root).index(version_elem) + 1 if version_elem is not None else 0
+            )
+            root.insert(insert_idx, proj_elem)
+        reference = GeomProjection._format_rasmap_relative_path(
+            rasmap_path.parent, projection_path
+        )
+        proj_elem.set("Filename", reference)
+        proj_elem.text = None
+        _write_ras_xml(tree, rasmap_path, encoding="utf-8", xml_declaration=False)
+        logger.info("Set RASMapper projection to %s", projection_path.name)
+        logger.debug(
+            "RASProjectionFilename in %s: %r -> %r", rasmap_path, previous, reference
+        )
+
+        ras_obj.rasmap_df = RasMap.initialize_rasmap_df(ras_obj)
+        ras_obj.refresh_project_crs()
+        return projection_path
+
+    @staticmethod
+    @log_call
     def get_terrain_names(rasmap_path: Union[str, Path]) -> List[str]:
         """
         Extracts terrain layer names from a given .rasmap file.
