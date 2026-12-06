@@ -123,6 +123,23 @@ def test_remove_last_region_preserves_crlf_and_following_records(muncie_g04):
     assert not muncie_g04.with_suffix(".g04.bak").exists()
 
 
+def test_remove_region_keeps_non_utf8_bytes_and_blank_separators(muncie_g04):
+    data = muncie_g04.read_bytes()
+    # A cp1252 byte (0xE9, invalid UTF-8) in an unrelated record, and blank
+    # separator lines between the region polygon and the next record.
+    data = data.replace(b"Geom Title=", b"Geom Title=Caf\xe9 ", 1)
+    data = data.replace(b"\nChan Stop Cuts=", b"\n\n\nChan Stop Cuts=", 1)
+    muncie_g04.write_bytes(data)
+
+    assert GeomLandCover.remove_mannings_region(muncie_g04, NATIVE_REGION, create_backup=False)
+
+    after = muncie_g04.read_bytes()
+    assert b"Geom Title=Caf\xe9 " in after
+    assert b"\n\n\nChan Stop Cuts=" in after
+    expected = _without_block(data, b"LCMann Region Name=Flat Area", b"\n\nChan Stop Cuts=")
+    assert _mask_region_time(after) == _mask_region_time(expected)
+
+
 def test_remove_missing_region_raises_and_leaves_file_untouched(muncie_g04):
     before = muncie_g04.read_bytes()
 
