@@ -210,6 +210,37 @@ def _load_dlls(hecras_dir: Optional[str | Path] = None) -> None:
     logger.debug("RasMapperLib DLLs loaded")
 
 
+def _run_geometry_association_command(
+    hdf_path: Path,
+    command_paths: dict[str, Path],
+    hecras_dir: str | Path | None = None,
+) -> None:
+    """Run ``SetGeometryAssociationCommand`` in the isolated RASMapper worker.
+
+    ``command_paths`` maps command property names, such as
+    ``TerrainFilename``, to existing artifact paths. The worker process loads
+    HEC-RAS's own HDF5 runtime, not the HDF5 build bundled with h5py.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("GeomMesh requires Windows (RasMapperLib is Windows-only)")
+    from .._landcover_native import run_rasmapper_request
+
+    install = Path(hecras_dir) if hecras_dir is not None else _find_hecras_dir()
+    hdf_path = Path(hdf_path).absolute()
+    run_rasmapper_request(
+        install,
+        "set_geometry_association",
+        {
+            "geometry_hdf_path": str(hdf_path),
+            "properties": {
+                name: str(Path(path).absolute())
+                for name, path in command_paths.items()
+            },
+        },
+        cwd=hdf_path.parent,
+    )
+
+
 def _imports():
     """Return namespace dict with .NET types (deferred until DLLs loaded)."""
     from RasMapperLib import (  # type: ignore
@@ -5343,7 +5374,10 @@ class GeomMesh:
 
         This wraps RasMapperLib's ``SetGeometryAssociationCommand`` and writes
         attributes under ``/Geometry`` in the compiled ``.g##.hdf``. It does
-        not create or refresh a missing geometry HDF.
+        not create or refresh a missing geometry HDF. The command runs in a
+        separate Python process that loads the HDF5 runtime from the HEC-RAS
+        ``bin64`` folder, so an HDF5 library already loaded by h5py in the
+        calling process does not affect it.
 
         Args:
             geom_number: Geometry number, .g## text path, or .g##.hdf path.
@@ -5401,21 +5435,14 @@ class GeomMesh:
             resolve_paths=False,
         )
 
-        _load_dlls(hecras_dir)
-        from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
-
-        cmd = SetGeometryAssociationCommand()
-        cmd.GeometryFilename = str(hdf_path)
-        for key, resolved_path in resolved_paths.items():
-            command_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
-            setattr(cmd, command_property, str(resolved_path))
-
-        try:
-            cmd.Execute(None)
-        except Exception as exc:
-            raise RuntimeError(
-                f"SetGeometryAssociationCommand failed for {hdf_path.name}: {exc}"
-            ) from exc
+        _run_geometry_association_command(
+            hdf_path,
+            {
+                _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]: resolved_path
+                for key, resolved_path in resolved_paths.items()
+            },
+            hecras_dir,
+        )
 
         if validate:
             _validate_geometry_association(hdf_path, resolved_paths)
