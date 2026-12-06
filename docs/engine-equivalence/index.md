@@ -24,6 +24,12 @@ need an unsteady plan. Solve validation uses the native plan preprocessor for
 both solvers. Pre-compute validation requires the `fast-precompute` CLI with
 `capabilities` and `build`, and the companion HDF writer required by that CLI.
 
+Geometry validation also needs the write-back scripts from the matching
+fast-preprocess release. If the executable was installed separately or from
+a wheel, set `RAS_COMMANDER_PREPROCESS_SCRIPTS` to that release's `scripts/`
+directory. Activate the environment containing the executable or pass its
+path explicitly. [fast-preprocess releases](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/releases)
+
 All three calls accept `executable` for an explicit Rust CLI, `timeout` in
 seconds for each stage operation, and `output_folder` for a new directory
 outside the model. Omitting the output directory creates a fresh temporary

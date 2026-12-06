@@ -247,9 +247,17 @@ def test_real_public_example(tmp_path, stage, plan):
 
     executable = os.environ.get(f"RAS_COMMANDER_TEST_ENGINE_{stage.upper()}")
     try:
-        _resolve_engine(stage, executable, 15)
+        binary, _, _ = _resolve_engine(stage, executable, 15)
     except FileNotFoundError as error:
         pytest.skip(str(error))
+    if stage == "geometry":
+        from ras_commander.geom._rust_preprocess import ENGINE_SCRIPTS_ENV_VAR
+
+        configured = os.environ.get(ENGINE_SCRIPTS_ENV_VAR)
+        roots = [Path(configured)] if configured else [parent / "scripts" for parent in binary.parents]
+        if not any((root / "xs_tables" / "write_back.py").is_file() for root in roots):
+            pytest.skip(f"Set {ENGINE_SCRIPTS_ENV_VAR} to the matching engine release's scripts directory")
+
     available = next(
         (version for version in ("7.0.2", "6.6", "6.4.1") if Path(get_ras_exe(version)).is_file()),
         None,

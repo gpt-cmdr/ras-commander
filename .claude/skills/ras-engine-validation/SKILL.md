@@ -17,8 +17,9 @@ security_review: internal
 2. Initialize a separate `RasPrj` with the selected HEC-RAS version. Call
    `RasEngineValidation.validate_geometry`, `validate_precompute`, or
    `validate_unsteady` with that project and plan. Use an explicit Rust CLI
-   path if discovery cannot find the engine. Let the API run the native and
-   Rust stages and keep the run folders local.
+   path if discovery cannot find the engine. For geometry, set
+   `RAS_COMMANDER_PREPROCESS_SCRIPTS` to the matching release's scripts directory
+   when the executable ships separately. Keep the run folders local.
 3. Report the exact receipt status, runtime and engine identities, compared
    stage, and any refusal keys. Read the local Python result to diagnose paths
    and compare values against the explicitly stated tolerance. Report missing
