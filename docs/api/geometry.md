@@ -2,6 +2,29 @@
 
 Classes for parsing and modifying HEC-RAS geometry files.
 
+## Removing a Manning's n calibration region
+
+`GeomLandCover.remove_mannings_region(geom_file, region_name)` deletes one
+`LCMann Region Name=` block from a `.g##` file: the name record, its
+`LCMann Region Table=` override rows and its `LCMann Region Polygon=` block.
+Other regions, the base `LCMann Table` and all other records keep their exact
+bytes and line endings. The `LCMann Region Time=` stamp is set to the current
+time, as the other region setters do. A missing or duplicated region name raises
+`ValueError`, and `create_backup=True` (the default) writes a `.bak` copy first.
+
+```python
+from ras_commander import GeomLandCover, RasMap
+
+GeomLandCover.remove_mannings_region("study.g01", "Calibration Area")
+RasMap.recompute_property_tables("study.prj", "study.g01", hecras_version="7.0")
+```
+
+The edit changes only the text geometry. The compiled `.g##.hdf` keeps the old
+region polygon and calibration row until HEC-RAS preprocesses the geometry
+again, so rebuild it before computing. Then confirm the region is gone with
+`HdfLandCover.get_mannings_region_polygons()` and
+`HdfLandCover.get_mannings_calibration_table()`.
+
 ## Native property tables and regional mapping recovery
 
 Use `RasMap.recompute_property_tables(project, geometry, hecras_version="6.6")`
@@ -1180,6 +1203,7 @@ with the other `GeomPreprocessor` methods above.
         - get_base_mannings_n
         - get_region_mannings_n
         - override_2d_mannings_n
+        - remove_mannings_region
         - replace_base_mannings_n
         - set_base_mannings_n
         - set_mannings_region_polygons
