@@ -253,12 +253,6 @@ def _precompute(source, number, output, cli, timeout):
 
 def _unsteady(source, number, output, cli, timeout):
     native_folder, rust_folder = output / "native", output / "engine"
-    native = RasCmdr.compute_plan(
-        number, ras_object=source, dest_folder=native_folder, num_cores=1,
-        force_rerun=True, verify=True, engine="native", max_runtime=timeout,
-    )
-    if not native or not native.completion_verified:
-        raise RuntimeError("Native unsteady computation did not verify completion")
     candidate = RasCmdr.compute_plan(
         number, ras_object=source, dest_folder=rust_folder, num_cores=1,
         force_rerun=True, verify=True, engine="rust", rust_executable=cli, max_runtime=timeout,
@@ -269,6 +263,12 @@ def _unsteady(source, number, output, cli, timeout):
             report = details.get("cli_diagnostic") or details.get("capabilities") or {}
             return {}, {}, _refusal_keys(report.get("refusals"), report.get("features")), False
         raise RuntimeError("Fast-unsteady did not produce verified results")
+    native = RasCmdr.compute_plan(
+        number, ras_object=source, dest_folder=native_folder, num_cores=1,
+        force_rerun=True, verify=True, engine="native", max_runtime=timeout,
+    )
+    if not native or not native.completion_verified:
+        raise RuntimeError("Native unsteady computation did not verify completion")
     return (
         {"results_hdf": get_plan_result_artifact_paths(
             number, project_folder=native_folder, project_name=source.project_name,
@@ -342,7 +342,7 @@ def _run(stage, plan_number, output_folder, ras_object, executable, tolerances, 
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     if tolerances and any(
-        not math.isfinite(value) or value <= 0
+        isinstance(value, bool) or not math.isfinite(value) or value <= 0
         for datasets in tolerances.values() for value in datasets.values()
     ):
         raise ValueError("Absolute tolerances must be finite and positive")

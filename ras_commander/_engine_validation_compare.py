@@ -95,21 +95,22 @@ def _layout(dataset):
 
 
 def _inventory(root):
-    """Index exact paths and reject links that could hide or redirect data."""
-    objects, seen = {}, set()
-    pending = [root]
+    """Index hard-link paths and record their canonical target within the scope."""
+    objects, seen = {}, {}
+    pending = [(root.name, root, frozenset())]
     while pending:
-        obj = pending.pop()
+        path, obj, parents = pending.pop()
         address = h5py.h5o.get_info(obj.id).addr
-        if address in seen:
-            raise ValueError("HDF aliases and cycles cannot be compared")
-        seen.add(address)
-        objects[obj.name] = obj
-        if isinstance(obj, h5py.Group):
-            for name in obj:
+        if address in parents:
+            raise ValueError("HDF group cycles cannot be compared")
+        canonical = seen.setdefault(address, path)
+        objects[path] = obj, canonical
+        if path == canonical and isinstance(obj, h5py.Group):
+            for name in sorted(obj, reverse=True):
                 if not isinstance(obj.get(name, getlink=True), h5py.HardLink):
                     raise ValueError("Soft and external HDF links cannot be compared")
-                pending.append(obj[name])
+                child = f"{path.rstrip('/')}/{name}"
+                pending.append((child, obj[name], parents | {address}))
     return objects
 
 
@@ -183,25 +184,37 @@ def _compare_hdf(reference, candidate, artifact, root, tolerances):
                     raise ValueError("The HDF comparison scope contains a non-hard link")
                 parent = parent[part]
         aa, bb = _inventory(a[root]), _inventory(b[root])
-        counts = tuple(sum(isinstance(obj, h5py.Dataset) for obj in tree.values()) for tree in (aa, bb))
+        counts = tuple(
+            sum(isinstance(obj, h5py.Dataset) for obj, _ in tree.values()) for tree in (aa, bb)
+        )
         if not all(counts) or counts[0] != counts[1]:
             raise ValueError(f"{artifact} dataset counts must be equal and nonzero: {counts}")
-        if not any(isinstance(obj, h5py.Dataset) and obj.size for obj in aa.values()):
+        if not any(isinstance(obj, h5py.Dataset) and obj.size for obj, _ in aa.values()):
             raise ValueError(f"{artifact} contains no nonempty datasets")
-        if tolerances.keys() - {p for p, obj in aa.items() if isinstance(obj, h5py.Dataset)}:
-            raise ValueError("A tolerance path does not identify a reference dataset")
+        datasets = {
+            path: canonical for path, (obj, canonical) in aa.items() if isinstance(obj, h5py.Dataset)
+        }
+        limits = {}
+        for path, value in tolerances.items():
+            if path not in datasets:
+                raise ValueError("A tolerance path does not identify a reference dataset")
+            if limits.setdefault(datasets[path], value) != value:
+                raise ValueError("A dataset and its hard links require the same tolerance")
         rows = []
         for path in sorted(aa.keys() | bb.keys()):
             row = Difference(artifact, path)
-            x, y = aa.get(path), bb.get(path)
+            x, x_canonical = aa.get(path, (None, None))
+            y, y_canonical = bb.get(path, (None, None))
             if x is None or y is None:
                 row.issues.append("missing_reference" if x is None else "missing_candidate")
             elif type(x) is not type(y):
                 row.issues.append("object_type")
-            else:
+            elif x_canonical != y_canonical:
+                row.issues.append("layout")
+            elif path == x_canonical:
                 row.issues.extend(_attributes(x, y, artifact))
                 if isinstance(x, h5py.Dataset):
-                    tolerance = tolerances.get(path)
+                    tolerance = limits.get(path)
                     if tolerance is not None and x.dtype.kind != "f":
                         raise ValueError("Tolerances require floating-point datasets")
                     _dataset(x, y, row, tolerance)

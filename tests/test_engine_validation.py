@@ -85,6 +85,30 @@ def test_selected_float_tolerance_and_sidecar(tmp_path):
     assert outcome == "mismatch"
 
 
+def test_hdf_hard_link_topology(tmp_path):
+    a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    _hdf(a)
+    _hdf(b)
+    for path in (a, b):
+        with h5py.File(path, "r+") as hdf:
+            hdf[RESULTS + "/Alias"] = hdf[WSE]
+    assert _compare(a, b)[0] in {"bitwise", "L1"}
+
+    with h5py.File(b, "r+") as hdf:
+        data = hdf[WSE][:]
+        del hdf[WSE]
+        hdf.create_dataset(WSE, data=data)
+        hdf[WSE].attrs["Units"] = "Feet"
+    outcome, rows = _compare(a, b)
+    assert outcome == "mismatch"
+    assert next(row for row in rows if row.path == WSE).issues == ["layout"]
+
+    with h5py.File(a, "r+") as hdf:
+        hdf[RESULTS + "/Cycle"] = hdf[RESULTS]
+    with pytest.raises(ValueError, match="cycles"):
+        _compare(a, b)
+
+
 def test_incomplete_results_are_errors(tmp_path):
     a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
     _hdf(a)
@@ -211,8 +235,8 @@ def test_missing_precompute_cli_writes_no_run_receipt(tmp_path, submission, monk
 
 @pytest.mark.integration
 @pytest.mark.real_ras
-@pytest.mark.parametrize("stage", ["geometry", "precompute", "unsteady"])
-def test_real_public_example(tmp_path, stage):
+@pytest.mark.parametrize(("stage", "plan"), [("geometry", "01"), ("precompute", "01"), ("unsteady", "03")])
+def test_real_public_example(tmp_path, stage, plan):
     if os.environ.get("RAS_COMMANDER_TEST_ENGINE_VALIDATION") != "1":
         pytest.skip("Set RAS_COMMANDER_TEST_ENGINE_VALIDATION=1 for native and Rust execution")
     from ras_commander.RasEngineValidation import _resolve_engine
@@ -232,10 +256,10 @@ def test_real_public_example(tmp_path, stage):
     project = init_ras_project(extracted, available, ras_object=RasPrj(), hide_intro=True,
                                load_results_summary=False)
     plans = project.plan_df[project.plan_df["flow_file_prefix"] == "u"]
-    assert not plans.empty
+    assert plan in set(plans["plan_number"])
     before = {path: sha256(path.read_bytes()).digest() for path in Path(extracted).rglob("*") if path.is_file()}
     result = getattr(RasEngineValidation, f"validate_{stage}")(
-        plans.iloc[0]["plan_number"], ras_object=project, executable=executable,
+        plan, ras_object=project, executable=executable,
         output_folder=tmp_path / "evidence", timeout=180,
     )
     assert result.status in {"bitwise", "L1", "L2", "partial", "mismatch", "refused"}
