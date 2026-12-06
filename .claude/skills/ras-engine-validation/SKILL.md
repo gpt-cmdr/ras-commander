@@ -22,8 +22,10 @@ security_review: internal
    when the executable ships separately. Keep the run folders local.
 3. Report the exact receipt status, runtime and engine identities, compared
    stage, and any refusal keys. Read the local Python result to diagnose paths
-   and compare values against the explicitly stated tolerance. Report missing
-   or invalid references as execution errors.
+   and compare values against the explicitly stated tolerance. Report an
+   incomplete or timed-out native reference as `native_incomplete` with its
+   recorded reason. Report missing datasets or hard links on a verified
+   reference as `mismatch` and identify the local HDF path.
 4. For a requested submission, confirm the model and its inputs are public
    and shareable. Use `python scripts/validate_engine_receipts.py --add <receipt>`
    and then run the script with `--check`. Review the generated receipt and

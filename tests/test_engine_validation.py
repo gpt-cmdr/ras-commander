@@ -115,12 +115,18 @@ def test_incomplete_results_are_errors(tmp_path):
     with pytest.raises(ValueError, match="Missing or empty"):
         _compare(a, b)
     _hdf(b, extra=True)
-    with pytest.raises(ValueError, match="counts"):
-        _compare(a, b)
+    status, rows = _compare(b, a)
+    assert status == "mismatch"
+    missing = next(row for row in rows if row.path.endswith("/Extra"))
+    assert missing.object_kind == "dataset"
+    assert missing.issues == ["missing_candidate"]
+    status, rows = _compare(a, b)
+    assert status == "mismatch"
+    assert next(row for row in rows if row.path.endswith("/Extra")).issues == ["missing_reference"]
     for path in (a, b):
         with h5py.File(path, "w") as hdf:
             hdf.create_group(RESULTS)
-    with pytest.raises(ValueError, match="nonzero"):
+    with pytest.raises(ValueError, match="no nonempty datasets"):
         _compare(a, b)
     with pytest.raises(ValueError, match="nonempty stage contract"):
         compare_artifacts({}, {}, {})
@@ -235,6 +241,133 @@ def test_missing_precompute_cli_writes_no_run_receipt(tmp_path, submission, monk
     receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
     assert receipt["hecras"]["ras_sha256"] is None
     assert not list(source_path.iterdir())
+
+
+@pytest.mark.parametrize(("runtime_timed_out", "verified", "expected"), [
+    (True, True, "timeout"),
+    (False, False, "execution_unverified"),
+])
+def test_native_incomplete_skips_comparison(
+    tmp_path, submission, monkeypatch, runtime_timed_out, verified, expected,
+):
+    from ras_commander.ComputeResults import ComputeResult
+
+    mod, validator = submission
+    module = importlib.import_module("ras_commander.RasEngineValidation")
+    source_path = tmp_path / "source"
+    source_path.mkdir()
+    source = SimpleNamespace(project_folder=source_path, check_initialized=lambda: None)
+    evidence = _receipt()
+    monkeypatch.setattr(module, "_source_plan", lambda *_: ("01", "u"))
+    monkeypatch.setattr(module, "_project_identity", lambda *_: evidence["model"])
+    monkeypatch.setattr(module, "_resolve_engine", lambda *_: (tmp_path / "cli", "0.1.1", "1" * 64))
+    monkeypatch.setattr(module, "_runtime", lambda *_: evidence["hecras"])
+    monkeypatch.setattr(module, "_hash", lambda *_: "1" * 64)
+    monkeypatch.setattr(module, "_source_input_paths", lambda *_: [source_path / "model.u01"])
+    monkeypatch.setattr(module, "_require_local_output", lambda *_: None)
+
+    def compute_plan(*_, engine, **__):
+        if engine == "rust":
+            return ComputeResult(True, completion_verified=True)
+        return ComputeResult(verified, completion_verified=verified,
+                             execution_details={"runtime_timed_out": runtime_timed_out})
+
+    def forbidden(*_, **__):
+        pytest.fail("Native output without verified completion must not be compared")
+
+    monkeypatch.setattr(module.RasCmdr, "compute_plan", compute_plan)
+    monkeypatch.setattr(module, "compare_artifacts", forbidden)
+    result = RasEngineValidation.validate_unsteady(
+        "01", ras_object=source, output_folder=tmp_path / "validation",
+    )
+    assert result.status == "native_incomplete" and result.native_issue == expected
+    receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
+    assert receipt["files_compared"] == 0 and receipt["differences"] == []
+
+
+def test_missing_standard_dataset_alias_is_named(tmp_path, submission):
+    a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    _hdf(a)
+    _hdf(b)
+    alias = RESULTS + "/Output/Output Blocks/Computation Block/Global/Cross Section Only"
+    for path in (a, b):
+        with h5py.File(path, "r+") as hdf:
+            hdf.require_group(alias.rsplit("/", 1)[0])
+            hdf.create_dataset(RESULTS + "/Geometry Info/Cross Section Only", data=[1])
+            if path == a:
+                hdf[alias] = hdf[RESULTS + "/Geometry Info/Cross Section Only"]
+    status, rows = _compare(a, b)
+    row = next(row for row in rows if row.path == alias)
+    assert status == "mismatch"
+    assert row.issues == ["missing_candidate"]
+    assert row.object_kind == "dataset_alias" and row.dataset_name == "Cross Section Only"
+
+    mod, validator = submission
+    receipt = _receipt()
+    receipt.update(status=status, differences=[{
+        "artifact": row.artifact, "path_sha256": row.path_sha256,
+        "object_kind": row.object_kind, "dataset_name": row.dataset_name,
+        "issues": row.issues, "max_abs_diff": None, "abs_tolerance": None,
+    }])
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    data, name, _ = mod.read_receipt(path, validator)
+    assert "missing dataset alias Cross Section Only" in mod.render_tracking([(name, data)])
+
+    receipt["differences"][0]["path_sha256"] = "1" * 64
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        mod.read_receipt(path, validator)
+
+
+def test_precompute_compares_geometry_numbered_execution_sidecar(tmp_path, monkeypatch):
+    import pandas as pd
+
+    module = importlib.import_module("ras_commander.RasEngineValidation")
+    paths = {"plan_hdf": "Example.p06.tmp.hdf", "boundary_sidecar": "Example.b06",
+             "execution_sidecar": "Example.x09"}
+
+    def write_bundle(folder, project_filename, complete=True):
+        with h5py.File(folder / paths["plan_hdf"], "w") as hdf:
+            hdf.create_group("Event Conditions").attrs["Completed Successfully"] = complete
+            hdf.create_group("Plan Data/Plan Information").attrs["Project Filename"] = project_filename
+            hdf.create_dataset("Flow", data=[30.0])
+        for role in ("boundary_sidecar", "execution_sidecar"):
+            (folder / paths[role]).write_bytes(b"identical")
+
+    def copy_project(_, folder):
+        folder.mkdir()
+        return SimpleNamespace(get_plan_entries=lambda: pd.DataFrame({
+            "plan_number": ["06"], "full_path": [folder / "Example.p06"],
+        }))
+
+    def preprocess(*_, **__):
+        native = tmp_path / "native"
+        write_bundle(native, "native")
+        return SimpleNamespace(full_result_copied=False,
+                               tmp_hdf_path=native / paths["plan_hdf"],
+                               b_file_path=native / paths["boundary_sidecar"],
+                               x_file_path=native / paths["execution_sidecar"])
+
+    def engine_report(_, command, __, ___, *args):
+        if command == "build":
+            candidate = args[-1]
+            candidate.mkdir()
+            write_bundle(candidate, "engine")
+        return []
+
+    monkeypatch.setattr(module, "_copy_project", copy_project)
+    monkeypatch.setattr(module.RasPlan, "set_num_cores", lambda *_, **__: None)
+    monkeypatch.setattr(module, "remove_plan_execution_artifacts", lambda *_, **__: None)
+    monkeypatch.setattr(module.RasPreprocess, "preprocess_plan", preprocess)
+    monkeypatch.setattr(module, "_precompute_report", engine_report)
+
+    native, candidate, refusals, partial = module._precompute(None, "06", tmp_path, "cli", 2)
+    assert not (refusals or partial)
+    assert candidate["execution_sidecar"].name == "Example.x09"
+    status, rows = compare_artifacts(native, candidate, module._ARTIFACTS["precompute"])
+    assert status == "L1"
+    assert {issue for row in rows for issue in row.issues} == {"volatile"}
 
 
 @pytest.mark.integration

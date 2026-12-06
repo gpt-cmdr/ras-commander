@@ -14,9 +14,28 @@ import numpy as np
 _UNSTEADY = "/Results/Unsteady"
 _SUMMARY = f"{_UNSTEADY}/Summary"
 _CLOCK = {"Run Time Window", "Computation Time Total", "Computation Time DSS"}
+# Preserve this fixed HEC-RAS name in receipts. Other logical paths can contain
+# model-authored names and are represented by hashes in public evidence.
+_PUBLIC_DATASET_NAMES = {
+    f"{_UNSTEADY}/Output/Output Blocks/Computation Block/Global/Cross Section Only":
+        "Cross Section Only",
+}
 # Geometry preprocessing restamps this per-area attribute after a new run.
 _GEOMETRY_CLOCK = "Property Tables Last Computed"
+_PRECOMPUTE_VOLATILE = {
+    ("/Geometry", "Geometry Time"),
+    ("/Event Conditions", "Date Processed"),
+    ("/Plan Data/Plan Information", "Project Filename"),
+}
 _BLOCK_BYTES = 4 * 1024**2
+
+
+class NativeIncomplete(ValueError):
+    """The native artifact cannot serve as a comparison reference."""
+
+    def __init__(self, issue: str, message: str):
+        super().__init__(message)
+        self.issue = issue
 
 
 @dataclass
@@ -28,6 +47,8 @@ class Difference:
     issues: list[str] = field(default_factory=list)
     max_abs_diff: float | None = None
     abs_tolerance: float | None = None
+    object_kind: str | None = None
+    dataset_name: str | None = None
 
     @property
     def path_sha256(self):
@@ -60,6 +81,8 @@ def _volatile(path, name, artifact):
     ) or (
         artifact == "geometry_hdf" and path.startswith("/Geometry/2D Flow Areas/")
         and path.count("/") == 3 and name == _GEOMETRY_CLOCK
+    ) or (
+        artifact == "plan_hdf" and (path, name) in _PRECOMPUTE_VOLATILE
     )
 
 
@@ -171,63 +194,83 @@ def _dataset(a, b, row, tolerance):
         )
 
 
+def _scope(hdf, root, artifact, *, reference):
+    parent = hdf
+    for part in root.strip("/").split("/") if root != "/" else ():
+        link = parent.get(part, getlink=True) if isinstance(parent, h5py.Group) else None
+        if link is None:
+            message = f"{artifact} is missing the required HDF root"
+            if reference:
+                raise NativeIncomplete("artifact_unusable", message)
+            raise ValueError(message)
+        if not isinstance(link, h5py.HardLink):
+            raise ValueError("The HDF comparison scope contains a non-hard link")
+        parent = parent[part]
+    return hdf[root]
+
+
 def _compare_hdf(reference, candidate, artifact, root, tolerances):
-    with h5py.File(reference, "r") as a, h5py.File(candidate, "r") as b:
-        # Inspect the selected root link before dereferencing it.
-        for hdf in (a, b):
-            parent = hdf
-            for part in root.strip("/").split("/") if root != "/" else ():
-                link = parent.get(part, getlink=True) if isinstance(parent, h5py.Group) else None
-                if link is None:
-                    raise ValueError(f"{artifact} is missing the required HDF root")
-                if not isinstance(link, h5py.HardLink):
-                    raise ValueError("The HDF comparison scope contains a non-hard link")
-                parent = parent[part]
-        aa, bb = _inventory(a[root]), _inventory(b[root])
-        counts = tuple(
-            sum(isinstance(obj, h5py.Dataset) for obj, _ in tree.values()) for tree in (aa, bb)
-        )
-        if not all(counts) or counts[0] != counts[1]:
-            raise ValueError(f"{artifact} dataset counts must be equal and nonzero: {counts}")
+    try:
+        native = h5py.File(reference, "r")
+    except OSError as exc:
+        raise NativeIncomplete("artifact_unusable", f"Native {artifact} is unreadable") from exc
+    with native:
+        aa = _inventory(_scope(native, root, artifact, reference=True))
         if not any(isinstance(obj, h5py.Dataset) and obj.size for obj, _ in aa.values()):
-            raise ValueError(f"{artifact} contains no nonempty datasets")
-        datasets = {
-            path: canonical for path, (obj, canonical) in aa.items() if isinstance(obj, h5py.Dataset)
-        }
-        limits = {}
-        for path, value in tolerances.items():
-            if path not in datasets:
-                raise ValueError("A tolerance path does not identify a reference dataset")
-            if limits.setdefault(datasets[path], value) != value:
-                raise ValueError("A dataset and its hard links require the same tolerance")
-        rows = []
-        for path in sorted(aa.keys() | bb.keys()):
-            row = Difference(artifact, path)
-            x, x_canonical = aa.get(path, (None, None))
-            y, y_canonical = bb.get(path, (None, None))
-            if x is None or y is None:
-                row.issues.append("missing_reference" if x is None else "missing_candidate")
-            elif type(x) is not type(y):
-                row.issues.append("object_type")
-            elif x_canonical != y_canonical:
-                row.issues.append("layout")
-            elif path == x_canonical:
-                row.issues.extend(_attributes(x, y, artifact))
-                if isinstance(x, h5py.Dataset):
-                    tolerance = limits.get(path)
-                    if tolerance is not None and x.dtype.kind != "f":
-                        raise ValueError("Tolerances require floating-point datasets")
-                    _dataset(x, y, row, tolerance)
-                elif isinstance(x, h5py.Datatype) and not x.id.equal(y.id):
-                    row.issues.append("dtype")
-                elif isinstance(x, h5py.Group):
-                    left, right = x.id.get_create_plist(), y.id.get_create_plist()
-                    if (left.get_link_creation_order(), left.get_attr_creation_order()) != (
-                        right.get_link_creation_order(), right.get_attr_creation_order()
-                    ):
-                        row.issues.append("layout")
-            rows.append(row)
-        return rows
+            raise NativeIncomplete("artifact_unusable", f"Native {artifact} has no nonempty datasets")
+        with h5py.File(candidate, "r") as rust:
+            bb = _inventory(_scope(rust, root, artifact, reference=False))
+            return _compare_inventory(aa, bb, artifact, tolerances)
+
+
+def _compare_inventory(aa, bb, artifact, tolerances):
+    datasets = {
+        path: canonical for path, (obj, canonical) in aa.items() if isinstance(obj, h5py.Dataset)
+    }
+    limits = {}
+    for path, value in tolerances.items():
+        if path not in datasets:
+            raise ValueError("A tolerance path does not identify a reference dataset")
+        if limits.setdefault(datasets[path], value) != value:
+            raise ValueError("A dataset and its hard links require the same tolerance")
+    rows = []
+    for path in sorted(aa.keys() | bb.keys()):
+        row = Difference(artifact, path)
+        x, x_canonical = aa.get(path, (None, None))
+        y, y_canonical = bb.get(path, (None, None))
+        present = x if x is not None else y
+        if isinstance(present, h5py.Dataset):
+            canonical = x_canonical if x is not None else y_canonical
+            row.object_kind = "dataset" if path == canonical else "dataset_alias"
+        elif isinstance(present, h5py.Group):
+            row.object_kind = "group"
+        else:
+            row.object_kind = "datatype"
+        if x is None or y is None:
+            row.issues.append("missing_reference" if x is None else "missing_candidate")
+            if isinstance(present, h5py.Dataset):
+                row.dataset_name = _PUBLIC_DATASET_NAMES.get(path)
+        elif type(x) is not type(y):
+            row.issues.append("object_type")
+        elif x_canonical != y_canonical:
+            row.issues.append("layout")
+        elif path == x_canonical:
+            row.issues.extend(_attributes(x, y, artifact))
+            if isinstance(x, h5py.Dataset):
+                tolerance = limits.get(path)
+                if tolerance is not None and x.dtype.kind != "f":
+                    raise ValueError("Tolerances require floating-point datasets")
+                _dataset(x, y, row, tolerance)
+            elif isinstance(x, h5py.Datatype) and not x.id.equal(y.id):
+                row.issues.append("dtype")
+            elif isinstance(x, h5py.Group):
+                left, right = x.id.get_create_plist(), y.id.get_create_plist()
+                if (left.get_link_creation_order(), left.get_attr_creation_order()) != (
+                    right.get_link_creation_order(), right.get_attr_creation_order()
+                ):
+                    row.issues.append("layout")
+        rows.append(row)
+    return rows
 
 
 def _same_bytes(a: Path, b: Path):
@@ -244,18 +287,20 @@ def compare_artifacts(reference, candidate, expected, *, tolerances=None):
     tolerances = tolerances or {}
     if tolerances.keys() - {role for role, root in expected.items() if root}:
         raise ValueError("Tolerance artifact is outside the stage contract")
+    for role, path in reference.items():
+        if not path.is_file() or not path.stat().st_size:
+            raise NativeIncomplete("artifact_unusable", f"Missing or empty native {role} artifact")
     rows, bytes_equal = [], True
     for role, root in expected.items():
         left, right = reference[role], candidate[role]
-        for path in (left, right):
-            if not path.is_file() or not path.stat().st_size:
-                raise ValueError(f"Missing or empty {role} artifact")
-        exact = _same_bytes(left, right)
-        bytes_equal &= exact
+        if not right.is_file() or not right.stat().st_size:
+            raise ValueError(f"Missing or empty candidate {role} artifact")
         if root:
             rows.extend(_compare_hdf(left, right, role, root, tolerances.get(role, {})))
-        else:
-            rows.append(Difference(role, "/", [] if exact else ["values"]))
+        exact = _same_bytes(left, right)
+        bytes_equal &= exact
+        if root is None:
+            rows.append(Difference(role, "/", [] if exact else ["values"], object_kind="sidecar"))
     issues = {issue for row in rows for issue in row.issues}
     if issues - {"volatile", "within_tolerance"}:
         status = "mismatch"

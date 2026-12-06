@@ -25,6 +25,7 @@ STATUS = {
     "L1": "✅ L1",
     "L2": "🟢 L2",
     "partial": "🟡 partial",
+    "native_incomplete": "🟡 native incomplete",
     "refused": "⛔ refused",
     "mismatch": "❌ mismatch",
     "in_progress": "⏳ in progress",
@@ -84,6 +85,9 @@ def _validate_evidence(data):
     if bool(data["refusal_keys"]) != (status == "refused"):
         raise ValueError("Refusal keys and status are inconsistent")
 
+    if ("native_issue" in data) != (status == "native_incomplete"):
+        raise ValueError("Native completion status and issue code are inconsistent")
+
     rows = data["differences"]
     keys = {(row["artifact"], row["path_sha256"]) for row in rows}
     roles = {role for role, _ in keys}
@@ -91,7 +95,7 @@ def _validate_evidence(data):
         raise ValueError("Duplicate artifact/path in comparison evidence")
     if data["files_compared"] != len(roles):
         raise ValueError("File count and evidence disagree")
-    noncomparison = unevaluated or status == "refused"
+    noncomparison = unevaluated or status in {"refused", "native_incomplete"}
     if roles != (set() if noncomparison else expected):
         raise ValueError("Comparison evidence does not cover the expected artifacts")
 
@@ -104,6 +108,8 @@ def _validate_evidence(data):
             or row["path_sha256"] != sha256(b"/").hexdigest()
         ):
             raise ValueError("Sidecar evidence must describe an exact byte comparison")
+        if "dataset_name" in row and not {"missing_reference", "missing_candidate"} & set(row["issues"]):
+            raise ValueError("Standard dataset names identify missing paths")
         if "within_tolerance" in row["issues"] and (delta is None or limit is None or delta > limit):
             raise ValueError("L2 evidence needs a measured difference within its tolerance")
     issues = {issue for row in rows for issue in row["issues"]}
@@ -128,6 +134,10 @@ def _cell(evidence):
     links = []
     for filename, data in evidence:
         label = " ".join(filter(None, (STATUS[data["status"]], data["engine"]["version"])))
+        for row in data["differences"]:
+            if "dataset_name" in row and "missing_candidate" in row["issues"]:
+                kind = "dataset alias" if row["object_kind"] == "dataset_alias" else "dataset"
+                label += f" · missing {kind} {row['dataset_name']}"
         links.append(f"[{label}](docs/engine-equivalence/submissions/{filename})")
     return f"{title} · {', '.join(links)}"
 

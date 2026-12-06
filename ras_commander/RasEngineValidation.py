@@ -20,7 +20,8 @@ import h5py
 import numpy as np
 
 from . import __version__
-from ._engine_validation_compare import Difference, compare_artifacts
+from ._engine_validation_compare import Difference, NativeIncomplete, compare_artifacts
+from ._preprocess_validation import _event_condition_errors
 from .Decorators import log_call
 from .ExecutionArtifacts import get_plan_result_artifact_paths, remove_plan_execution_artifacts
 from .LoggingConfig import get_logger
@@ -34,7 +35,7 @@ from .RasUtils import RasUtils
 logger = get_logger(__name__)
 
 Stage = Literal["geometry", "precompute", "unsteady"]
-Status = Literal["bitwise", "L1", "L2", "partial", "refused", "mismatch", "not_run"]
+Status = Literal["bitwise", "L1", "L2", "partial", "refused", "mismatch", "native_incomplete", "not_run"]
 Tolerances = Mapping[str, Mapping[str, float]]
 
 _ENGINE = {
@@ -66,6 +67,7 @@ class EngineValidationResult:
     receipt_path: Path
     differences: list[Difference] = field(default_factory=list)
     refusal_keys: list[str] = field(default_factory=list)
+    native_issue: str | None = None
 
 
 def _hash(path):
@@ -203,12 +205,9 @@ def _precompute_report(cli, command, plan, timeout, *args):
     return []
 
 
-def _bundle(folder, project, number):
-    return {
-        "plan_hdf": folder / f"{project}.p{number}.tmp.hdf",
-        "boundary_sidecar": folder / f"{project}.b{number}",
-        "execution_sidecar": folder / f"{project}.x{number}",
-    }
+def _pre_solve_hdf(path):
+    with h5py.File(path, "r") as hdf:
+        return "Results" not in hdf and not _event_condition_errors(hdf)
 
 
 def _precompute(source, number, output, cli, timeout):
@@ -225,29 +224,45 @@ def _precompute(source, number, output, cli, timeout):
     remove_plan_execution_artifacts(
         number, result_format="both", include_message_sidecars=True, ras_object=native,
     )
-    result = RasPreprocess.preprocess_plan(
-        number, ras_object=native, max_wait=math.ceil(timeout), fix_line_endings=False,
-        require_linux_solver_ready=False,
-    )
+    try:
+        result = RasPreprocess.preprocess_plan(
+            number, ras_object=native, max_wait=math.ceil(timeout), fix_line_endings=False,
+            require_linux_solver_ready=False,
+        )
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise NativeIncomplete("timeout", "Native plan pre-compute timed out") from exc
     if not result or result.full_result_copied:
-        raise RuntimeError("Native plan pre-compute did not retain a verified pre-solve bundle")
-    candidate = output / "engine"
-    refusals = _precompute_report(cli, "build", plan, timeout, "--out", candidate)
-    if refusals:
-        return {}, {}, refusals, False
+        raise NativeIncomplete(
+            "precompute_unverified", "Native plan pre-compute did not retain a verified pre-solve bundle",
+        )
     native_files = {
         "plan_hdf": result.tmp_hdf_path,
         "boundary_sidecar": result.b_file_path,
         "execution_sidecar": result.x_file_path,
     }
     if any(path is None or not _contains(output / "native", Path(path)) for path in native_files.values()):
-        raise ValueError("Native plan pre-compute returned an incomplete or misplaced artifact inventory")
+        raise NativeIncomplete(
+            "artifact_unusable", "Native plan pre-compute returned an incomplete or misplaced bundle",
+        )
     reference = {role: Path(path) for role, path in native_files.items()}
-    built = _bundle(candidate, candidate_inputs.project_name, number)
+    try:
+        handoff_ready = _pre_solve_hdf(reference["plan_hdf"])
+    except OSError as exc:
+        raise NativeIncomplete("artifact_unusable", "Native pre-solve HDF is unreadable") from exc
+    if not handoff_ready:
+        raise NativeIncomplete("precompute_unverified", "Native HDF is not a completed pre-solve handoff")
+    candidate = output / "engine"
+    refusals = _precompute_report(cli, "build", plan, timeout, "--out", candidate)
+    if refusals:
+        return {}, {}, refusals, False
+    # Native .xGG is keyed by geometry, whereas .bNN and the HDF use the plan.
+    built = {role: candidate / path.name for role, path in reference.items()}
     actual = {p.name for p in candidate.iterdir()
               if re.search(r"\.(?:p\d\d\.tmp\.hdf|[bx]\d\d)$", p.name, re.IGNORECASE)}
     if actual != {p.name for p in built.values()}:
         raise ValueError("The fast-precompute output inventory does not match the three required artifacts")
+    if not _pre_solve_hdf(built["plan_hdf"]):
+        raise ValueError("Rust HDF is not a completed pre-solve handoff")
     return reference, built, [], False
 
 
@@ -258,17 +273,28 @@ def _unsteady(source, number, output, cli, timeout):
         force_rerun=True, verify=True, engine="rust", rust_executable=cli, max_runtime=timeout,
     )
     if not candidate or not candidate.completion_verified:
-        details = candidate.execution_details
+        details = candidate.execution_details or {}
         if details.get("status") == "refused":
             report = details.get("cli_diagnostic") or details.get("capabilities") or {}
             return {}, {}, _refusal_keys(report.get("refusals"), report.get("features")), False
+        if details.get("failure_stage") == "preprocessing":
+            raise NativeIncomplete(
+                "precompute_unverified", "Native preparation of the fast-unsteady bundle did not complete",
+            )
         raise RuntimeError("Fast-unsteady did not produce verified results")
-    native = RasCmdr.compute_plan(
-        number, ras_object=source, dest_folder=native_folder, num_cores=1,
-        force_rerun=True, verify=True, engine="native", max_runtime=timeout,
-    )
-    if not native or not native.completion_verified:
-        raise RuntimeError("Native unsteady computation did not verify completion")
+    try:
+        native = RasCmdr.compute_plan(
+            number, ras_object=source, dest_folder=native_folder, num_cores=1,
+            force_rerun=True, verify=True, engine="native", max_runtime=timeout,
+        )
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise NativeIncomplete("timeout", "Native unsteady computation timed out") from exc
+    if (native.execution_details or {}).get("runtime_timed_out") is True:
+        raise NativeIncomplete("timeout", "Native unsteady computation timed out")
+    if not native or native.completion_verified is not True:
+        raise NativeIncomplete(
+            "execution_unverified", "Native unsteady computation did not verify completion",
+        )
     return (
         {"results_hdf": get_plan_result_artifact_paths(
             number, project_folder=native_folder, project_name=source.project_name,
@@ -292,8 +318,10 @@ def _geometry(source, number, output, cli, timeout, version):
     )
     if report.verdict == "refused":
         return {}, {}, _refusal_keys(report.refused_components, report.refused), False
-    if len(report.native_geometry_hdfs) != 1 or report.rust_geometry_hdf is None:
-        raise ValueError("The geometry preprocessor did not retain both geometry artifacts")
+    if len(report.native_geometry_hdfs) != 1:
+        raise NativeIncomplete("artifact_unusable", "Native geometry did not retain one reference HDF")
+    if report.rust_geometry_hdf is None:
+        raise ValueError("The geometry preprocessor did not retain the Rust geometry artifact")
     if not any(row.category == "product" and row.status != "not_compared"
                for row in report.comparisons):
         raise ValueError("The geometry engine did not compare any regenerated products")
@@ -377,23 +405,27 @@ def _run(stage, plan_number, output_folder, ras_object, executable, tolerances, 
     else:
         runtime = _runtime(source, stage)
         _require_local_output(_source_input_paths(source, number)[-1])
-        if stage == "geometry":
-            reference, candidate, keys, partial = _geometry(
-                source, number, output, cli, timeout, runtime["version"],
-            )
-        else:
-            run = _precompute if stage == "precompute" else _unsteady
-            reference, candidate, keys, partial = run(source, number, output, cli, timeout)
-        if keys:
-            result.status, result.refusal_keys = "refused", keys
-        else:
-            result.status, result.differences = compare_artifacts(
-                reference, candidate, _ARTIFACTS[stage], tolerances=tolerances,
-            )
-            if partial:
-                result.differences[0].issues.append("coverage")
-                if result.status != "mismatch":
-                    result.status = "partial"
+        try:
+            if stage == "geometry":
+                reference, candidate, keys, partial = _geometry(
+                    source, number, output, cli, timeout, runtime["version"],
+                )
+            else:
+                run = _precompute if stage == "precompute" else _unsteady
+                reference, candidate, keys, partial = run(source, number, output, cli, timeout)
+            if keys:
+                result.status, result.refusal_keys = "refused", keys
+            else:
+                result.status, result.differences = compare_artifacts(
+                    reference, candidate, _ARTIFACTS[stage], tolerances=tolerances,
+                )
+                if partial:
+                    result.differences[0].issues.append("coverage")
+                    if result.status != "mismatch":
+                        result.status = "partial"
+        except NativeIncomplete as exc:
+            result.status, result.native_issue = "native_incomplete", exc.issue
+            logger.warning("%s", exc)
         if _hash(cli) != engine["sha256"] or _runtime(source, stage) != runtime:
             raise RuntimeError("An engine binary changed during validation")
     if _project_identity(source, number, flow_prefix) != model:
@@ -423,12 +455,16 @@ def _run(stage, plan_number, output_folder, ras_object, executable, tolerances, 
         "files_compared": len({row.artifact for row in result.differences}),
         "differences": [
             {"artifact": row.artifact, "path_sha256": row.path_sha256,
+             "object_kind": row.object_kind,
              "issues": row.issues, "max_abs_diff": row.max_abs_diff,
-             "abs_tolerance": row.abs_tolerance}
+             "abs_tolerance": row.abs_tolerance,
+             **({"dataset_name": row.dataset_name} if row.dataset_name is not None else {})}
             for row in result.differences
         ],
         "refusal_keys": result.refusal_keys,
     }
+    if result.native_issue is not None:
+        data["native_issue"] = result.native_issue
     with result.receipt_path.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
     logger.info("Engine validation for %s returned %s.", stage, result.status)
@@ -488,8 +524,9 @@ class RasEngineValidation:
     ) -> EngineValidationResult:
         """Compare the complete Results/Unsteady tree from verified solver runs.
 
-        Both solvers use the native plan preprocessor. The arguments and errors
-        follow validate_geometry. Set executable to the fast-unsteady CLI to
-        override discovery.
+        Both solvers use the native plan preprocessor. A failed or timed-out
+        native run returns a native_incomplete receipt with no comparisons.
+        The arguments follow validate_geometry. Set executable to the
+        fast-unsteady CLI to override discovery.
         """
         return _run("unsteady", plan_number, output_folder, ras_object, executable, tolerances, timeout)

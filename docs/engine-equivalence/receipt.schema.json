@@ -37,6 +37,7 @@
         "refused",
         "mismatch",
         "not_run",
+        "native_incomplete",
         "in_progress",
         "out_of_scope"
       ]
@@ -329,8 +330,50 @@
                 "type": "null"
               }
             ]
+          },
+          "object_kind": {
+            "enum": [
+              "dataset",
+              "dataset_alias",
+              "group",
+              "datatype",
+              "sidecar"
+            ]
+          },
+          "dataset_name": {
+            "enum": [
+              "Cross Section Only"
+            ]
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "dataset_name"
+              ]
+            },
+            "then": {
+              "required": [
+                "object_kind"
+              ],
+              "properties": {
+                "artifact": {
+                  "const": "results_hdf"
+                },
+                "path_sha256": {
+                  "const": "b45f69293c3fe5a536e92b2329b66a8681129e30a32dbdbd588e00d7138e3de0"
+                },
+                "object_kind": {
+                  "enum": [
+                    "dataset",
+                    "dataset_alias"
+                  ]
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "refusal_keys": {
@@ -341,6 +384,14 @@
         "pattern": "^[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*$",
         "maxLength": 80
       }
+    },
+    "native_issue": {
+      "enum": [
+        "timeout",
+        "execution_unverified",
+        "precompute_unverified",
+        "artifact_unusable"
+      ]
     }
   },
   "$defs": {

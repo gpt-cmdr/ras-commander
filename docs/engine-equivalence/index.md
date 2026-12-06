@@ -48,15 +48,23 @@ Mapper before interpreting results.
 | `L2` | Complete typed coverage with float differences within the stated per-dataset absolute tolerances. |
 | `partial` | Geometry evidence includes products carried from the input by the engine. |
 | `refused` | The engine returned structured refusal keys. |
-| `mismatch` | The comparison found a difference outside the accepted rules. |
+| `mismatch` | The comparison found a difference outside the accepted rules, including a missing dataset or hard link. |
+| `native_incomplete` | The native run failed, timed out, or lacked verified reference artifacts. The receipt records the reason and zero comparisons. |
 | `not_run` | Engine discovery found no executable. |
 
 The exact profile excludes `Property Tables Last Computed` on individual 2D
 geometry areas and the run-clock attributes `Run Time Window`,
 `Computation Time Total`, and `Computation Time DSS` under the unsteady summary.
-Sidecars use exact bytes. Missing or empty required files, invalid HDF,
-unequal dataset counts, and execution failures raise an exception. Inspect
-the retained local run folders for diagnostics.
+Pre-compute excludes `Geometry Time` on `/Geometry`,
+`Date Processed` on `/Event Conditions`, and `Project Filename` on
+`/Plan Data/Plan Information`. The API checks both pre-solve HDF handoffs for
+completed event conditions. Sidecars use exact bytes. A verified reference can produce a `mismatch`
+even when the file inventories differ. A `missing_candidate` row identifies
+the absent dataset, group, or hard link by its path hash. The Python result
+contains its readable HDF path. The fixed HEC-RAS label
+`Cross Section Only` is also retained for a missing computation-block dataset
+or alias. Missing or invalid Rust artifacts raise an exception. Inspect the
+retained local run folders for execution diagnostics.
 
 To set L2 bounds, supply a mapping from artifact role to an absolute HDF path
 and a positive tolerance in that dataset's units. For example,
