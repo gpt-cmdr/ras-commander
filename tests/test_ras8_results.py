@@ -1,0 +1,200 @@
+"""Tests for Ras8Results.
+
+Offline tests write a small result file in the layout Ras8 0.1.0.5048
+writes (group and dataset names, Face Data columns, .NET-tick start time,
+time in days). The live test computes HEC's Tulsa sample and needs
+``RAS_COMMANDER_RUN_RAS8_LIVE=1`` with a Ras8 install.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pandas as pd
+import pytest
+
+from ras_commander.ras8 import (
+    Ras8Cmdr,
+    Ras8Examples,
+    Ras8Install,
+    Ras8NotFoundError,
+    Ras8ResultLayoutError,
+    Ras8Results,
+    SUPPORTED_BUILD,
+    init_ras8_project,
+)
+from ras_commander.schemas import DATAFRAME_SCHEMAS
+
+START_TICKS = 630822816000000000  # 2000-01-01 00:00 in .NET ticks
+CELL_MIN = np.array([10.0, 11.0, 12.0], dtype="float32")
+DEPTH = np.array([[0.0, 0.5, 1.0], [2.0, 0.0, 1.5], [1.0, 0.25, 3.0]], dtype="float32")
+VELOCITY = np.array([[0.1, -0.2], [-1.5, 0.4], [0.3, 0.9]], dtype="float32")
+CULVERT_FLOW = np.array([[1.0, 2.0], [5.0, 4.0], [3.0, 6.0]], dtype="float32")
+
+
+def _write_result(path: Path, layout: str = "5048") -> Path:
+    with h5py.File(path, "w") as f:
+        f.attrs["Project Projection"] = np.bytes_(b"")
+        plan = f.create_group("Plan Data")
+        plan.attrs["Name"] = np.bytes_(b"Run")
+        plan.attrs["ShortID"] = np.bytes_(b"R")
+        plan.attrs["Compute Start Time"] = np.int64(START_TICKS)
+        plan.attrs["Software Version"] = np.bytes_(b"0.1.0.5048-dev" if layout == "5048" else b"0.1.0.1230-dev")
+        mesh = f.create_group("Geometry/2D Flow Areas/Mesh")
+        table = np.array([(b"Mesh", 3, 0)], dtype=[("Name", "S4"), ("Cell Count", "<i4"), ("Property Tables Pinned", "u1")])
+        f["Geometry/2D Flow Areas"].create_dataset("Attributes", data=table)
+        mesh["Cell Coordinates"] = np.array([[0.5, 0.5], [1.5, 0.5], [2.5, 0.5]])
+        mesh["Node Coordinates"] = np.array([[1.0, 0.0], [1.0, 1.0], [2.0, 0.0], [2.0, 1.0]])
+        mesh["Face Data"] = np.array([[0, 1, 0, 1], [1, 2, 2, 3]], dtype="int32")
+        internal = mesh.create_dataset("Face Internal Points", data=np.array([[1.1, 0.5]]))
+        internal.attrs["Start"] = np.array([0, 1], dtype="int32")
+        internal.attrs["Count"] = np.array([1, 0], dtype="int32")
+        mesh["Property Tables/Cell Minimum Elevation"] = CELL_MIN
+        mesh["Property Tables/Face Minimum Elevation"] = np.array([10.5, 11.5], dtype="float32")
+        barrels = np.array([(b"Left", b"Box", 9.0, b"Up", 8.5, b"Down"), (b"Right", b"Box", 9.1, b"Up", 8.4, b"Down")],
+                           dtype=[("Name", "S5"), ("Barrel Properties", "S3"), ("Upstream Invert", "<f8"),
+                                  ("Upstream Opening", "S2"), ("Downstream Invert", "<f8"), ("Downstream Opening", "S4")])
+        f.create_dataset("Geometry/Culverts/Barrels/Attributes", data=barrels)
+        results = f.create_group("Results")
+        results.attrs["Units"] = np.bytes_(b"USCustomary")
+        summary = results.create_group("Compute Summary")
+        summary.attrs["Success"] = np.uint8(1)
+        summary.attrs["Software Version"] = np.bytes_(b"0.1.0.5048-dev")
+        summary.attrs["Solver"] = np.bytes_(b"CPU_Explicit")
+        summary.attrs["Total Duration"] = np.int64(559285131)
+        summary.attrs["Compute Log"] = np.bytes_(b"Computing (CPU)...\r\nDone.\r\n")
+        block = results.create_group("Output Blocks/Base Output")
+        block["Time"] = np.array([0.0, 1 / 24, 2 / 24])
+        area = block.create_group("2D Flow Areas/Mesh")
+        if layout == "5048":
+            area["Cell Depth"] = DEPTH
+            stats = block.create_dataset("Summary/Cell Statistics", data=DEPTH.max(axis=0, keepdims=True).astype("float64"))
+            stats.attrs["Row Value"] = np.array([b"Cell Max Depth"])
+        else:
+            area["Water Surface"] = DEPTH + CELL_MIN
+        area["Face Velocity"] = VELOCITY
+        block["Culverts/Face Flow"] = CULVERT_FLOW
+    return path
+
+
+@pytest.fixture
+def result_file(tmp_path: Path) -> Path:
+    return _write_result(tmp_path / "Run.h5")
+
+
+def _schema(name):
+    return [(c["name"], c["dtype"]) for c in DATAFRAME_SCHEMAS[name]["columns"]]
+
+
+def test_summary_and_times(result_file):
+    summary = Ras8Results.get_result_summary(result_file)
+    assert summary["success"] is True
+    assert summary["start_time"] == pd.Timestamp("2000-01-01")
+    assert summary["end_time"] == pd.Timestamp("2000-01-01 02:00")
+    assert summary["total_duration"] == pd.Timedelta(microseconds=55928513)
+    assert summary["output_blocks"] == {"Base Output": 3}
+    assert summary["compute_log"] == "Computing (CPU)...\nDone."
+    assert summary["flow_areas"] == ["Mesh"]
+    times = Ras8Results.get_output_times(result_file)
+    assert list(times) == list(pd.date_range("2000-01-01", periods=3, freq="h"))
+    assert str(times.dtype) == "datetime64[ns]"
+
+
+def test_mesh_geometry(result_file):
+    cells = Ras8Results.get_mesh_cells(result_file, include_geometry=False)
+    assert [(c, str(d)) for c, d in cells.dtypes.items()] == _schema("ras8_mesh_cells")
+    assert list(cells["min_elevation"]) == [10.0, 11.0, 12.0]
+    faces = Ras8Results.get_mesh_faces(result_file, "mesh", include_geometry=False)
+    assert [(c, str(d)) for c, d in faces.dtypes.items()] == _schema("ras8_mesh_faces")
+    assert list(faces["cell_b"]) == [1, 2]
+
+    pytest.importorskip("geopandas")
+    lines = Ras8Results.get_mesh_faces(result_file)
+    assert list(lines.geometry.iloc[0].coords) == [(1.0, 0.0), (1.1, 0.5), (1.0, 1.0)]
+    assert list(lines.geometry.iloc[1].coords) == [(2.0, 0.0), (2.0, 1.0)]
+    points = Ras8Results.get_mesh_cells(result_file)
+    assert (points.geometry.iloc[2].x, points.geometry.iloc[2].y) == (2.5, 0.5)
+
+
+def test_timeseries_and_derived_water_surface(result_file):
+    depth = Ras8Results.get_mesh_timeseries(result_file, "depth")
+    assert depth.shape == (3, 3) and depth.columns.name == "cell_id"
+    np.testing.assert_allclose(depth.values, DEPTH)
+    wse = Ras8Results.get_mesh_timeseries(result_file, "water_surface", element_ids=[2, 0, 2])
+    assert list(wse.columns) == [2, 0, 2]
+    np.testing.assert_allclose(wse.values, (DEPTH + CELL_MIN)[:, [2, 0, 2]])
+    velocity = Ras8Results.get_mesh_timeseries(result_file, "velocity")
+    assert velocity.columns.name == "face_id"
+    with pytest.raises(ValueError, match="variable must be one of"):
+        Ras8Results.get_mesh_timeseries(result_file, "froude")
+    with pytest.raises(IndexError):
+        Ras8Results.get_mesh_timeseries(result_file, "depth", element_ids=[3])
+
+
+def test_max_and_statistics(result_file):
+    peak = Ras8Results.get_mesh_max(result_file, "depth", include_geometry=False)
+    assert [(c, str(d)) for c, d in peak.dtypes.items()] == _schema("ras8_mesh_max")
+    assert list(peak["max_value"]) == [2.0, 0.5, 3.0]
+    assert list(peak["max_time"]) == [pd.Timestamp("2000-01-01 01:00"), pd.Timestamp("2000-01-01"),
+                                      pd.Timestamp("2000-01-01 02:00")]
+    speed = Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=False)
+    np.testing.assert_allclose(speed["max_value"], [1.5, 0.9])  # magnitude
+    stats = Ras8Results.get_cell_statistics(result_file)
+    np.testing.assert_allclose(stats["Cell Max Depth"], peak["max_value"])
+
+
+def test_culverts(result_file):
+    barrels = Ras8Results.get_culvert_barrels(result_file)
+    assert [(c, str(d)) for c, d in barrels.dtypes.items()] == _schema("ras8_culvert_barrels")
+    flow = Ras8Results.get_culvert_timeseries(result_file)
+    assert list(flow.columns) == ["Left", "Right"]
+    np.testing.assert_allclose(flow.values, CULVERT_FLOW)
+
+
+def test_older_layout_fails_clearly(tmp_path: Path):
+    old = _write_result(tmp_path / "Old.h5", layout="1230")
+    with pytest.raises(Ras8ResultLayoutError, match="Cell Depth.*0.1.0.1230-dev"):
+        Ras8Results.get_mesh_max(old, include_geometry=False)
+    with pytest.raises(FileNotFoundError):
+        Ras8Results.get_output_times(tmp_path / "missing.h5")
+
+
+def _live_install():
+    try:
+        return Ras8Install.resolve()
+    except Ras8NotFoundError:
+        return None
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.environ.get("RAS_COMMANDER_RUN_RAS8_LIVE") != "1" or _live_install() is None,
+    reason="Set RAS_COMMANDER_RUN_RAS8_LIVE=1 with a Ras8 install to run",
+)
+def test_live_tulsa_results(tmp_path: Path):
+    source = Ras8Examples.extract_project("Culverts Example - Tulsa", output_path=tmp_path)
+    ras8 = init_ras8_project(source)
+    run = Ras8Cmdr.compute_plan(ras8.plan_df.loc[0, "plan_name"], dest_folder=tmp_path / "run", ras_object=ras8)
+    assert run.success, run.error
+
+    summary = Ras8Results.get_result_summary(run)
+    assert summary["software_version"].startswith(SUPPORTED_BUILD)
+    assert summary["end_time"] == pd.Timestamp(run.result_info["EndTime"])
+    assert summary["output_blocks"]["Base Output"] == run.result_info["ProfileCount"]
+
+    peak = Ras8Results.get_mesh_max(run, "depth")
+    stats = Ras8Results.get_cell_statistics(run)
+    np.testing.assert_allclose(stats["Cell Max Depth"], peak["max_value"])  # agrees with Ras8's own summary
+    assert peak["max_value"].max() > 0
+    assert peak.crs is not None
+
+    wse = Ras8Results.get_mesh_timeseries(run, "water_surface", element_ids=[int(peak["max_value"].idxmax())])
+    cells = Ras8Results.get_mesh_cells(run, include_geometry=False)
+    assert (wse.iloc[:, 0] >= cells.loc[wse.columns[0], "min_elevation"] - 1e-3).all()
+
+    barrels = Ras8Results.get_culvert_barrels(run)
+    flow = Ras8Results.get_culvert_timeseries(run)
+    assert len(barrels) == flow.shape[1] > 0

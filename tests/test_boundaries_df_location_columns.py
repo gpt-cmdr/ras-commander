@@ -148,6 +148,6 @@ def test_schema_declares_location_columns_in_parser_order():
 
     declared = [c["name"] for c in DATAFRAME_SCHEMAS["boundaries_df"]["columns"]]
     assert declared[2 : 2 + len(LOCATION_COLUMNS)] == LOCATION_COLUMNS
-    assert SCHEMA_VERSION == "1.38"
+    assert SCHEMA_VERSION == "1.40"
     parsed = RasPrj._parse_boundary_location_fields(",,,,,,,")
     assert list(parsed) == LOCATION_COLUMNS
