@@ -1,0 +1,420 @@
+"""Read Ras8 result files without HEC software.
+
+EXPERIMENTAL: the Ras8 API is subject to change without notice or backwards
+compatibility and always tracks the latest Ras8 beta (see
+``Ras8Install.SUPPORTED_BUILD``). Older builds are not supported.
+
+A Ras8 result ``.h5`` is self-contained: it carries a copy of the plan
+(``Plan Data``), geometry (``Geometry``), and boundary conditions beside
+``Results``. HEC does not document this layout; these readers follow what
+the supported build writes and raise :class:`Ras8ResultLayoutError` on
+anything else. The layout read on 0.1.0.5048:
+
+- ``Results/Compute Summary`` attributes: success, durations, compute log.
+- ``Results/Output Blocks/<block>/Time``: days from the plan's
+  ``Compute Start Time`` (.NET ticks in ``Plan Data``).
+- ``Results/Output Blocks/<block>/2D Flow Areas/<area>/Cell Depth`` and
+  ``Face Velocity``: (time, cell) and (time, face) arrays.
+- ``Results/Output Blocks/<block>/Summary/Cell Statistics``: per-cell
+  statistics named by its ``Row Value`` attribute (``Cell Max Depth``).
+- ``Results/Output Blocks/<block>/Culverts/Face Flow`` and ``Face Velocity``:
+  one column per row of ``Geometry/Culverts/Barrels/Attributes``.
+- ``Geometry/2D Flow Areas/<area>``: ``Cell Coordinates``, ``Face Data``
+  ``[CellA, CellB, FpA, FpB]`` (``CellB = -1`` outside the perimeter),
+  ``Node Coordinates`` (facepoints), ``Face Internal Points`` (endpoints
+  excluded), and ``Property Tables/Cell|Face Minimum Elevation``.
+
+Water surface is not stored; :meth:`Ras8Results.get_mesh_timeseries`
+derives it as cell depth plus cell minimum elevation, so a dry cell reports
+its minimum elevation.
+
+Geometry columns need the optional ``geopandas`` and ``shapely`` packages;
+pass ``include_geometry=False`` to get plain DataFrames.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Union
+
+import h5py
+import numpy as np
+import pandas as pd
+
+from ..Decorators import log_call
+from ..LoggingConfig import get_logger
+
+logger = get_logger(__name__)
+
+ResultInput = Union[str, Path, object]
+
+BASE_BLOCK = "Base Output"
+_DOTNET_EPOCH = pd.Timestamp("0001-01-01")
+
+#: Public variable name -> (stored dataset, element kind). ``water_surface`` is derived.
+MESH_VARIABLES = {
+    "depth": ("Cell Depth", "cell"),
+    "water_surface": ("Cell Depth", "cell"),
+    "velocity": ("Face Velocity", "face"),
+}
+CULVERT_VARIABLES = {"flow": "Face Flow", "velocity": "Face Velocity"}
+
+CELL_COLUMNS = ["flow_area", "cell_id", "x", "y", "min_elevation"]
+FACE_COLUMNS = ["flow_area", "face_id", "cell_a", "cell_b", "min_elevation"]
+MAX_COLUMNS = ["flow_area", "element_id", "max_value", "max_time"]
+
+
+class Ras8ResultLayoutError(ValueError):
+    """The result file does not have the layout the supported build writes."""
+
+
+def _text(value) -> str:
+    if isinstance(value, (bytes, np.bytes_)):
+        return value.decode("utf-8", errors="replace").strip()
+    return str(value).strip()
+
+
+def _ticks(value) -> pd.Timestamp:
+    """Convert .NET ticks (100 ns since 0001-01-01) to a Timestamp."""
+    return _DOTNET_EPOCH + pd.Timedelta(microseconds=int(value) // 10)
+
+
+class Ras8Results:
+    """Static readers for Ras8 result ``.h5`` files.
+
+    Every method takes ``result``: a result file path or a
+    ``Ras8ComputeResult`` (its ``result_file`` is used).
+
+    Example:
+        >>> run = Ras8Cmdr.compute_plan("Pl1", dest_folder="run", ras_object=ras8)
+        >>> Ras8Results.get_mesh_max(run, "depth").nlargest(5, "max_value")
+    """
+
+    # ----------------------------------------------------------- helpers
+
+    @staticmethod
+    def _path(result: ResultInput) -> Path:
+        path = getattr(result, "result_file", result)
+        if path is None:
+            raise FileNotFoundError("The compute result has no result file.")
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Ras8 result file not found: {path}")
+        return path
+
+    @staticmethod
+    def _require(handle: Union[h5py.File, h5py.Group], name: str):
+        if name not in handle:
+            root = handle.file
+            version = _text(root["Plan Data"].attrs.get("Software Version", "unknown")) if "Plan Data" in root else "unknown"
+            where = f"{handle.name.rstrip('/')}/{name}".lstrip("/")
+            raise Ras8ResultLayoutError(
+                f"{Path(root.filename).name} has no '{where}' (written by Ras8 {version}). "
+                "Only results from the supported build are readable; recompute with Ras8Cmdr."
+            )
+        return handle[name]
+
+    @staticmethod
+    def _area(handle: h5py.File, flow_area: Optional[str]) -> str:
+        areas = Ras8Results._area_names(handle)
+        if flow_area is None:
+            if len(areas) != 1:
+                raise ValueError(f"Specify flow_area; the result has {areas}.")
+            return areas[0]
+        for area in areas:
+            if area.lower() == flow_area.lower():
+                return area
+        raise ValueError(f"Flow area {flow_area!r} not found. Available: {areas}")
+
+    @staticmethod
+    def _area_names(handle: h5py.File) -> List[str]:
+        table = Ras8Results._require(handle, "Geometry/2D Flow Areas/Attributes")
+        return [_text(name) for name in table["Name"]]
+
+    @staticmethod
+    def _block(handle: h5py.File, block: str) -> h5py.Group:
+        return Ras8Results._require(handle, f"Results/Output Blocks/{block}")
+
+    @staticmethod
+    def _times(handle: h5py.File, block: str) -> pd.DatetimeIndex:
+        days = Ras8Results._require(Ras8Results._block(handle, block), "Time")[:]
+        start = Ras8Results._require(handle, "Plan Data").attrs.get("Compute Start Time")
+        if start is None:
+            raise Ras8ResultLayoutError("Plan Data has no 'Compute Start Time'.")
+        index = _ticks(start) + pd.to_timedelta(np.round(days * 86400.0, 3), unit="s")
+        return pd.DatetimeIndex(index, name="time").astype("datetime64[ns]")
+
+    @staticmethod
+    def _crs(handle: h5py.File):
+        wkt = _text(handle.attrs.get("Project Projection", ""))
+        return wkt or None
+
+    @staticmethod
+    def _geo(frame: pd.DataFrame, geometry, crs) -> pd.DataFrame:
+        import geopandas as gpd
+
+        return gpd.GeoDataFrame(frame, geometry=geometry, crs=crs)
+
+    # ----------------------------------------------------------- metadata
+
+    @staticmethod
+    @log_call
+    def get_result_summary(result: ResultInput) -> Dict[str, object]:
+        """Return run metadata: plan, software, success, timing, compute log, and layout.
+
+        Keys: ``plan_name``, ``short_id``, ``software_version``, ``solver``,
+        ``success``, ``start_time``, ``end_time`` (last ``Base Output`` time),
+        ``compute_start`` (wall clock),
+        ``total_duration``, ``solve_retry_count``, ``units``, ``compute_log``,
+        ``output_blocks`` (name -> profile count), ``flow_areas``.
+        """
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            plan = Ras8Results._require(handle, "Plan Data").attrs
+            summary = Ras8Results._require(handle, "Results/Compute Summary").attrs
+            blocks = {name: int(group["Time"].shape[0]) for name, group in handle["Results/Output Blocks"].items()}
+            start = _ticks(plan["Compute Start Time"])
+            # Plans may take their window from the boundary conditions, so the
+            # last output time, not Plan Data "Compute Duration", ends the run.
+            end = Ras8Results._times(handle, BASE_BLOCK)[-1] if BASE_BLOCK in blocks else None
+            return {
+                "plan_name": _text(plan.get("Name", "")),
+                "short_id": _text(plan.get("ShortID", "")),
+                "software_version": _text(summary.get("Software Version", "")),
+                "solver": _text(summary.get("Solver", "")),
+                "success": bool(summary.get("Success", 0)),
+                "start_time": start,
+                "end_time": end,
+                "compute_start": _ticks(summary["Start Time"]) if "Start Time" in summary else None,
+                "total_duration": pd.Timedelta(microseconds=int(summary.get("Total Duration", 0)) // 10),
+                "solve_retry_count": int(summary.get("Global SolveStep Retry Count", 0)),
+                "units": _text(handle["Results"].attrs.get("Units", "")),
+                "compute_log": _text(summary.get("Compute Log", "")).replace("\r\n", "\n"),
+                "output_blocks": blocks,
+                "flow_areas": Ras8Results._area_names(handle),
+            }
+
+    @staticmethod
+    @log_call
+    def get_flow_areas(result: ResultInput) -> List[str]:
+        """Return the 2D flow area names."""
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            return Ras8Results._area_names(handle)
+
+    @staticmethod
+    @log_call
+    def get_output_times(result: ResultInput, block: str = BASE_BLOCK) -> pd.DatetimeIndex:
+        """Return the output times of an output block (default ``Base Output``)."""
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            return Ras8Results._times(handle, block)
+
+    # ----------------------------------------------------------- geometry
+
+    @staticmethod
+    @log_call
+    def get_mesh_cells(result: ResultInput, flow_area: Optional[str] = None, include_geometry: bool = True) -> pd.DataFrame:
+        """Return one row per mesh cell: ``flow_area``, ``cell_id``, ``x``, ``y``,
+        ``min_elevation``, plus point ``geometry`` when ``include_geometry``."""
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            area = Ras8Results._area(handle, flow_area)
+            mesh = handle[f"Geometry/2D Flow Areas/{area}"]
+            xy = Ras8Results._require(mesh, "Cell Coordinates")[:]
+            elevation = Ras8Results._require(mesh, "Property Tables/Cell Minimum Elevation")[:]
+            crs = Ras8Results._crs(handle)
+        frame = pd.DataFrame({
+            "flow_area": pd.Series([area] * len(xy), dtype=object),
+            "cell_id": np.arange(len(xy), dtype="int64"),
+            "x": xy[:, 0],
+            "y": xy[:, 1],
+            "min_elevation": elevation.astype("float64"),
+        })
+        if not include_geometry:
+            return frame
+        import geopandas as gpd
+
+        return Ras8Results._geo(frame, gpd.points_from_xy(frame["x"], frame["y"]), crs)
+
+    @staticmethod
+    @log_call
+    def get_mesh_faces(result: ResultInput, flow_area: Optional[str] = None, include_geometry: bool = True) -> pd.DataFrame:
+        """Return one row per mesh face: ``flow_area``, ``face_id``, ``cell_a``,
+        ``cell_b`` (-1 outside the perimeter), ``min_elevation``, plus line
+        ``geometry`` when ``include_geometry``. Positive face velocity flows
+        from ``cell_a`` to ``cell_b``."""
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            area = Ras8Results._area(handle, flow_area)
+            mesh = handle[f"Geometry/2D Flow Areas/{area}"]
+            faces = Ras8Results._require(mesh, "Face Data")[:]
+            elevation = Ras8Results._require(mesh, "Property Tables/Face Minimum Elevation")[:]
+            nodes = mesh["Node Coordinates"][:] if include_geometry else None
+            internal = mesh["Face Internal Points"] if include_geometry else None
+            points = internal[:] if include_geometry else None
+            starts = internal.attrs["Start"] if include_geometry else None
+            counts = internal.attrs["Count"] if include_geometry else None
+            crs = Ras8Results._crs(handle)
+        frame = pd.DataFrame({
+            "flow_area": pd.Series([area] * len(faces), dtype=object),
+            "face_id": np.arange(len(faces), dtype="int64"),
+            "cell_a": faces[:, 0].astype("int64"),
+            "cell_b": faces[:, 1].astype("int64"),
+            "min_elevation": elevation.astype("float64"),
+        })
+        if not include_geometry:
+            return frame
+        from shapely.geometry import LineString
+
+        lines = [
+            LineString(np.vstack([nodes[a], points[s:s + c], nodes[b]]))
+            for a, b, s, c in zip(faces[:, 2], faces[:, 3], starts, counts)
+        ]
+        return Ras8Results._geo(frame, lines, crs)
+
+    # ----------------------------------------------------------- results
+
+    @staticmethod
+    def _variable(variable: str):
+        key = variable.lower().replace(" ", "_")
+        if key not in MESH_VARIABLES:
+            raise ValueError(f"variable must be one of {list(MESH_VARIABLES)}, got {variable!r}")
+        return key, *MESH_VARIABLES[key]
+
+    @staticmethod
+    def _read_mesh(handle, area, block, key, dataset, element_ids):
+        group = Ras8Results._require(Ras8Results._block(handle, block), f"2D Flow Areas/{area}")
+        stored = Ras8Results._require(group, dataset)
+        if element_ids is None:
+            values = stored[:]
+            ids = np.arange(stored.shape[1])
+        else:
+            ids = np.asarray(element_ids, dtype="int64").ravel()
+            if ids.size and (ids.min() < 0 or ids.max() >= stored.shape[1]):
+                raise IndexError(f"element_ids must be in 0..{stored.shape[1] - 1}")
+            unique, inverse = np.unique(ids, return_inverse=True)  # h5py needs sorted, unique indices
+            values = stored[:, unique][:, inverse]
+        values = values.astype("float64")
+        if key == "water_surface":
+            minimum = handle[f"Geometry/2D Flow Areas/{area}/Property Tables/Cell Minimum Elevation"][:]
+            values = values + minimum[ids].astype("float64")
+        return values, ids
+
+    @staticmethod
+    @log_call
+    def get_mesh_timeseries(
+        result: ResultInput,
+        variable: str,
+        flow_area: Optional[str] = None,
+        element_ids: Optional[Sequence[int]] = None,
+        block: str = BASE_BLOCK,
+    ) -> pd.DataFrame:
+        """Return a time series frame: index ``time``, one column per cell or face id.
+
+        Args:
+            variable: ``depth`` or ``water_surface`` (cells), ``velocity`` (faces;
+                positive from ``cell_a`` to ``cell_b``).
+            flow_area: 2D flow area; optional when the result has one.
+            element_ids: Cell or face ids to read; None reads all.
+            block: Output block (default ``Base Output``).
+        """
+        key, dataset, kind = Ras8Results._variable(variable)
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            area = Ras8Results._area(handle, flow_area)
+            values, ids = Ras8Results._read_mesh(handle, area, block, key, dataset, element_ids)
+            times = Ras8Results._times(handle, block)
+        frame = pd.DataFrame(values, index=times, columns=pd.Index(ids, name=f"{kind}_id"))
+        frame.attrs.update({"variable": key, "flow_area": area, "block": block})
+        return frame
+
+    @staticmethod
+    @log_call
+    def get_mesh_max(
+        result: ResultInput,
+        variable: str = "depth",
+        flow_area: Optional[str] = None,
+        block: str = BASE_BLOCK,
+        include_geometry: bool = True,
+    ) -> pd.DataFrame:
+        """Return the maximum over output times for every cell or face.
+
+        Columns: ``flow_area``, ``element_id``, ``max_value``, ``max_time``,
+        plus ``geometry`` when ``include_geometry``. For ``velocity`` the
+        maximum is of the magnitude (absolute value).
+        """
+        key, dataset, kind = Ras8Results._variable(variable)
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            area = Ras8Results._area(handle, flow_area)
+            values, ids = Ras8Results._read_mesh(handle, area, block, key, dataset, None)
+            times = Ras8Results._times(handle, block)
+        if kind == "face":
+            values = np.abs(values)
+        peak = np.argmax(values, axis=0)
+        frame = pd.DataFrame({
+            "flow_area": pd.Series([area] * len(ids), dtype=object),
+            "element_id": ids.astype("int64"),
+            "max_value": values[peak, np.arange(len(ids))],
+            "max_time": times[peak].values,
+        })
+        frame.attrs.update({"variable": key, "element": kind, "flow_area": area, "block": block})
+        if not include_geometry:
+            return frame
+        source = Ras8Results.get_mesh_cells if kind == "cell" else Ras8Results.get_mesh_faces
+        shapes = source(result, area, include_geometry=True)
+        return Ras8Results._geo(frame, shapes.geometry.values, shapes.crs)
+
+    @staticmethod
+    @log_call
+    def get_cell_statistics(result: ResultInput, flow_area: Optional[str] = None, block: str = BASE_BLOCK) -> pd.DataFrame:
+        """Return Ras8's own per-cell summary table, one column per statistic
+        (``Cell Max Depth`` on the supported build), indexed by ``cell_id``."""
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            Ras8Results._area(handle, flow_area)
+            stats = Ras8Results._require(Ras8Results._block(handle, block), "Summary/Cell Statistics")
+            names = [_text(name) for name in stats.attrs.get("Row Value", [])]
+            values = stats[:]
+        if len(names) != values.shape[0]:
+            raise Ras8ResultLayoutError("Cell Statistics 'Row Value' does not match its rows.")
+        return pd.DataFrame(values.T, columns=names, index=pd.Index(np.arange(values.shape[1]), name="cell_id"))
+
+    @staticmethod
+    @log_call
+    def get_culvert_barrels(result: ResultInput) -> pd.DataFrame:
+        """Return one row per culvert barrel: ``barrel_id``, ``name``,
+        ``barrel_properties``, ``upstream_invert``, ``upstream_opening``,
+        ``downstream_invert``, ``downstream_opening``. Empty when the
+        geometry has no culverts."""
+        columns = ["barrel_id", "name", "barrel_properties", "upstream_invert", "upstream_opening",
+                   "downstream_invert", "downstream_opening"]
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            if "Geometry/Culverts/Barrels/Attributes" not in handle:
+                return pd.DataFrame(columns=columns)
+            table = handle["Geometry/Culverts/Barrels/Attributes"][:]
+        return pd.DataFrame({
+            "barrel_id": np.arange(len(table), dtype="int64"),
+            "name": pd.Series([_text(v) for v in table["Name"]], dtype=object),
+            "barrel_properties": pd.Series([_text(v) for v in table["Barrel Properties"]], dtype=object),
+            "upstream_invert": table["Upstream Invert"].astype("float64"),
+            "upstream_opening": pd.Series([_text(v) for v in table["Upstream Opening"]], dtype=object),
+            "downstream_invert": table["Downstream Invert"].astype("float64"),
+            "downstream_opening": pd.Series([_text(v) for v in table["Downstream Opening"]], dtype=object),
+        })[columns]
+
+    @staticmethod
+    @log_call
+    def get_culvert_timeseries(result: ResultInput, variable: str = "flow", block: str = BASE_BLOCK) -> pd.DataFrame:
+        """Return culvert barrel ``flow`` or ``velocity``: index ``time``, one
+        column per barrel name (row order of :meth:`get_culvert_barrels`)."""
+        key = variable.lower()
+        if key not in CULVERT_VARIABLES:
+            raise ValueError(f"variable must be one of {list(CULVERT_VARIABLES)}, got {variable!r}")
+        barrels = Ras8Results.get_culvert_barrels(result)
+        with h5py.File(Ras8Results._path(result), "r") as handle:
+            if barrels.empty:
+                raise ValueError(f"{Path(handle.filename).name} has no culverts.")
+            values = Ras8Results._require(Ras8Results._block(handle, block), f"Culverts/{CULVERT_VARIABLES[key]}")[:]
+            times = Ras8Results._times(handle, block)
+        if values.shape[1] != len(barrels):
+            raise Ras8ResultLayoutError(f"Culvert {key} has {values.shape[1]} columns for {len(barrels)} barrels.")
+        names = list(barrels["name"])
+        if len(set(names)) != len(names):
+            names = [f"{i}: {name}" for i, name in enumerate(names)]
+        frame = pd.DataFrame(values.astype("float64"), index=times, columns=pd.Index(names, name="barrel"))
+        frame.attrs.update({"variable": key, "block": block})
+        return frame

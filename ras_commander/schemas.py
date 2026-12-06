@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.39"
+SCHEMA_VERSION = "1.40"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -1351,6 +1351,79 @@ DATAFRAME_SCHEMAS = {
             {"name": "terrain_name", "dtype": "object", "description": "Associated terrain, else the project default terrain, or None."},
             {"name": "n_value_layer_name", "dtype": "object", "description": "Associated Manning's n layer, or None."},
         ],
+    },
+    "ras8_mesh_cells": {
+        "description": "Experimental. One row per Ras8 2D mesh cell read from a result file.",
+        "accessor": "Ras8Results.get_mesh_cells(result, flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_cells()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "cell_id", "dtype": "int64", "description": "Zero-based cell index."},
+            {"name": "x", "dtype": "float64", "description": "Cell center x in the project projection."},
+            {"name": "y", "dtype": "float64", "description": "Cell center y in the project projection."},
+            {"name": "min_elevation", "dtype": "float64", "description": "Cell minimum elevation from the property tables."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a point 'geometry' column.",
+    },
+    "ras8_mesh_faces": {
+        "description": "Experimental. One row per Ras8 2D mesh face read from a result file.",
+        "accessor": "Ras8Results.get_mesh_faces(result, flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_faces()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "face_id", "dtype": "int64", "description": "Zero-based face index."},
+            {"name": "cell_a", "dtype": "int64", "description": "Cell on the A side; positive velocity flows A to B."},
+            {"name": "cell_b", "dtype": "int64", "description": "Cell on the B side, or -1 outside the perimeter."},
+            {"name": "min_elevation", "dtype": "float64", "description": "Face minimum elevation from the property tables."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a line 'geometry' column.",
+    },
+    "ras8_mesh_max": {
+        "description": "Experimental. Per-cell or per-face maximum over a Ras8 output block.",
+        "accessor": "Ras8Results.get_mesh_max(result, variable='depth', flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_max()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "element_id", "dtype": "int64", "description": "Cell id (depth, water_surface) or face id (velocity)."},
+            {"name": "max_value", "dtype": "float64", "description": "Maximum over output times; velocity uses magnitude."},
+            {"name": "max_time", "dtype": "datetime64[ns]", "description": "First output time at which the maximum occurs."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a 'geometry' column.",
+    },
+    "ras8_culvert_barrels": {
+        "description": "Experimental. One row per Ras8 culvert barrel in a result file's geometry.",
+        "accessor": "Ras8Results.get_culvert_barrels(result)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_culvert_barrels()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "barrel_id", "dtype": "int64", "description": "Zero-based barrel index; column order of culvert results."},
+            {"name": "name", "dtype": "object", "description": "Barrel name."},
+            {"name": "barrel_properties", "dtype": "object", "description": "Barrel properties name."},
+            {"name": "upstream_invert", "dtype": "float64", "description": "Upstream invert elevation."},
+            {"name": "upstream_opening", "dtype": "object", "description": "Upstream opening name."},
+            {"name": "downstream_invert", "dtype": "float64", "description": "Downstream invert elevation."},
+            {"name": "downstream_opening", "dtype": "object", "description": "Downstream opening name."},
+        ],
+    },
+    "ras8_result_timeseries": {
+        "description": "Experimental. Ras8 time series frames: mesh cells or faces, culvert barrels, and Ras8's cell statistics.",
+        "accessor": "Ras8Results.get_mesh_timeseries(...), get_culvert_timeseries(...), get_cell_statistics(...)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [],
+        "note": (
+            "Time series frames are indexed by 'time' with one column per cell_id, face_id, or barrel name. "
+            "get_cell_statistics is indexed by cell_id with one column per statistic named by Ras8 "
+            "('Cell Max Depth' on the supported build)."
+        ),
     },
     "plan_df": {
         "description": "One row per HEC-RAS plan in the project, with its linked geometry and flow files.",

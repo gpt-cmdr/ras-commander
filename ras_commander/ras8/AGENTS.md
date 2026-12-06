@@ -64,6 +64,14 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   `compute_project()` wraps `project solve` and reports one result per plan.
   Solver failures return `success=False` with `error`, `failed_steps`, and
   the raw `commands`; argument errors, a missing install, and timeouts raise.
+- `Ras8Results` - reads result `.h5` files without HEC software:
+  `get_result_summary`, `get_output_times`, `get_flow_areas`,
+  `get_mesh_cells` / `get_mesh_faces` (optional geometry),
+  `get_mesh_timeseries` and `get_mesh_max` for `depth`, `water_surface`,
+  and `velocity`, `get_cell_statistics` (Ras8's own summary table), and
+  `get_culvert_barrels` / `get_culvert_timeseries`. Methods accept a path or
+  a `Ras8ComputeResult`. The module docstring records the layout read; any
+  other layout raises `Ras8ResultLayoutError`.
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
   `init_ras_project()`. Read the `.ras` XML and inventory `.h5` layers into
   `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute names
@@ -100,6 +108,24 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   boundary-condition association and the geometries have no terrain or
   Manning's n association, so `plan solve` fails at "Prepare Geometry"
   until those are set. Steady flow files are not migrated.
+- Result files are self-contained: `Plan Data`, `Geometry`, and
+  `Boundary Conditions` copies sit beside `Results`. Output `Time` is in
+  days from `Plan Data` "Compute Start Time" (.NET ticks). Cells store
+  `Cell Depth`, not water surface; `Ras8Results` derives water surface as
+  depth plus cell minimum elevation. `Summary/Cell Statistics` "Cell Max
+  Depth" equalled the maximum over output times on all six samples that
+  solve. `result postprocess` only writes transposed copies of depth and
+  velocity to `<result>/PostProcess.h5`; the readers do not need it.
+- Plans whose time window comes from the boundary conditions keep an
+  unrelated `Compute Duration` in `Plan Data`; the run ends at the last
+  output time.
+- Face velocity on a few perimeter faces with near-zero flow area reaches
+  thousands of ft/s (Tulsa: 2 faces, 0.005% of values). This is Ras8
+  output; `Ras8Results` returns it unchanged.
+- The result files HEC ships with its samples come from other builds
+  (0.1.0.995 to 0.1.0.1235, which store `Water Surface` and no
+  `Compute Summary`, and 0.1.0.5299 for Tulsa). `Ras8Results` reads only
+  the supported layout; recompute with `Ras8Cmdr` to read a sample's results.
 - Command-line runs showed no Terms and Conditions prompt. The GUI
   (`ras ui`) is outside this layer.
 
@@ -141,10 +167,11 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
 
 ## Roadmap
 
-1. Result readers for WSE, depth, and velocity, mirroring `HdfResultsMesh`
-   (Ras8's `result postprocess` output is a candidate source).
-2. Execution integration: progress callbacks and run evidence for
+1. Execution integration: progress callbacks and run evidence for
    `Ras8Cmdr` (output is currently captured, not streamed).
+2. Result readers for remaining outputs: culvert outside depth (its
+   column order is unverified), boundary-condition lines, and cell
+   polygons.
 3. Migration qualification: migrate RasExamples 6.x projects and compare
    results with HEC-RAS 6.x/7.x.
 4. Plan, geometry, and boundary-condition authoring (`plan modify`,
