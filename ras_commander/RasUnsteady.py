@@ -2841,19 +2841,26 @@ class RasUnsteady:
         """
         from shutil import copyfileobj
 
+        from .RasUtils import RasUtils
+
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
         flow = RasUnsteady._resolve_unsteady_file_path(unsteady_file, ras_obj)
 
         source = Path(restart_file)
-        if source.suffix.lower() != ".rst" or any(ord(c) < 32 for c in source.name):
+        name = source.name
+        if (
+            source.suffix.lower() != ".rst"
+            or name != name.strip()
+            or any(ord(char) < 32 for char in name)
+        ):
             raise ValueError("Expected a .rst file with a valid restart filename")
         if not source.is_file():
             raise FileNotFoundError(f"Restart file not found: {source}")
         if source.stat().st_size == 0:
             raise ValueError(f"Restart file is empty: {source}")
 
-        destination = flow.resolve().with_name(source.name)
+        destination = RasUtils.safe_resolve(flow).with_name(name)
         if not destination.exists():
             temporary = None
             try:
