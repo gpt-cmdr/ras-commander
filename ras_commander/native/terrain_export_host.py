@@ -451,8 +451,12 @@ def validate_helper_request(request: dict[str, Any]) -> None:
         raise ValueError(f"Helper request is missing fields: {', '.join(missing)}")
     if request["schema_version"] != SCHEMA_VERSION:
         raise ValueError("Unsupported terrain helper request schema")
-    if request["operation"] not in {"inspect", "export"}:
-        raise ValueError("Helper request operation must be inspect or export")
+    if request["operation"] not in {"inspect", "export", "prepare_levee", "prepare_encroachment"}:
+        raise ValueError("Unknown terrain helper operation")
+    if request["operation"] in {"prepare_levee", "prepare_encroachment"}:
+        for field in ("terrain_hdf_path", "layer_name"):
+            if not isinstance(request.get(field), str) or not request[field]:
+                raise ValueError(f"Prepare TIN request requires {field}")
     if request["operation"] == "export":
         export_required = {
             "output_path",
@@ -570,6 +574,11 @@ def validate_helper_response(
     _validate_source_inventory(response["sources"])
     if operation == "inspect":
         _validate_response_extent(response.get("terrain_extent"), "terrain_extent")
+    if operation in {"prepare_levee", "prepare_encroachment"}:
+        tin = response.get("prepared_tin")
+        if (not isinstance(tin, dict) or not isinstance(tin.get("points"), list)
+                or not isinstance(tin.get("triangles"), list)):
+            raise RuntimeError("Native terrain helper returned no prepared TIN")
     if operation == "export":
         if response.get("resample_method") != "near":
             raise RuntimeError("Native terrain helper did not use nearest-neighbor")
@@ -1607,6 +1616,36 @@ def _cleanup_stage(stage: Path) -> None:
         os.rmdir(gdal_view)
     release_native_sessions(stage)
     shutil.rmtree(stage, ignore_errors=False)
+
+
+def prepare_modification_tin(
+    rasmap_path: Path, terrain_hdf: Path, layer_name: str, release: str,
+    operation: str, stage: Path, timeout: float,
+) -> dict[str, Any]:
+    """Build the release-specific development TIN for a qualified modification layer."""
+    started = time.monotonic()
+    from ..RasMap import RasMap
+
+    _, hecras_source, wine_config = _resolve_hecras_source(release, None)
+    terrains = RasMap.list_terrain_layers(rasmap_path)
+    selected = [
+        row for _, row in terrains.iterrows()
+        if row.get("resolved_path") and Path(row["resolved_path"]).resolve() == terrain_hdf
+    ]
+    if len(selected) != 1:
+        raise ValueError("Preparing a terrain modification requires one matching registered terrain")
+    stage.mkdir()
+    helper, hecras_dir, run_config = _stage_runtime(
+        stage, hecras_source, wine_config, timeout - (time.monotonic() - started)
+    )
+    response = _run_helper(
+        helper, hecras_dir, run_config,
+        {"schema_version": SCHEMA_VERSION, "operation": operation,
+         "rasmap_path": _helper_path(rasmap_path), "terrain_hdf_path": _helper_path(terrain_hdf),
+         "terrain_name": str(selected[0]["name"]), "layer_name": layer_name},
+        stage, timeout - (time.monotonic() - started),
+    )
+    return response["prepared_tin"]
 
 
 def export_rasmapper_terrain(

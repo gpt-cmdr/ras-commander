@@ -24,6 +24,7 @@ $frameworkReferences = @(
     "System.dll",
     "System.Core.dll",
     "System.Xml.dll",
+    "System.Windows.Forms.dll",
     "System.Web.Extensions.dll"
 ) | ForEach-Object { Join-Path $frameworkDirectory $_ }
 
