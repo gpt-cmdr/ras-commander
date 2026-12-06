@@ -104,7 +104,7 @@ def _is_example_archive(path: Path) -> bool:
     try:
         with zipfile.ZipFile(path):
             return True
-    except (OSError, zipfile.BadZipFile):
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
         return False
 
 
@@ -370,12 +370,13 @@ class RasExamples:
         logger.debug(f"Extracting projects: {project_names}")
         
         # Initialize if needed
-        if cls._folder_df is None:
-            cls._find_zip_file()
-            if not cls._zip_file_path:
-                logger.debug("No example projects zip file found. Downloading...")
-                cls.get_example_projects()
-            cls._load_project_data()
+        with _example_projects_lock:
+            if cls._folder_df is None:
+                cls._find_zip_file()
+                if not cls._zip_file_path:
+                    logger.debug("No example projects zip file found. Downloading...")
+                    cls.get_example_projects()
+                cls._load_project_data()
         
         if isinstance(project_names, str):
             project_names = [project_names]

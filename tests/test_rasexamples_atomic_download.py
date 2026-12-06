@@ -229,6 +229,70 @@ def test_extract_project_repairs_incomplete_discovered_cache(cache, monkeypatch)
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("entry_point", ["download", "extract"])
+def test_unreadable_cached_filenames_are_replaced(cache, monkeypatch, entry_point):
+    cache.write_bytes(archive_bytes("Café").replace("é".encode("utf-8"), b"\xff\xff"))
+    # The fixture has an intact ZIP end record but an undecodable UTF-8 name.
+    assert zipfile.is_zipfile(cache)
+    with pytest.raises(UnicodeDecodeError):
+        zipfile.ZipFile(cache)
+    monkeypatch.setattr(RasExamples, "_legacy_dir", cache.parent / "no-legacy-cache")
+    with serve_archive(archive_bytes()) as (url, requests, _, __):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        if entry_point == "download":
+            RasExamples.get_example_projects()
+        else:
+            project = RasExamples.extract_project("Project", output_path=cache.parent / "extracted")
+            assert (project / "example.prj").read_text() == "synthetic cache fixture"
+    assert len(requests) == 1
+    assert cache.read_bytes() == archive_bytes()
+
+
+def test_extraction_initialization_waits_for_active_download(cache, monkeypatch):
+    module = importlib.import_module("ras_commander.RasExamples")
+    lock = module._example_archive_lock
+    find = RasExamples._find_zip_file
+    acquired = threading.Event()
+    release = threading.Event()
+    discovered = threading.Event()
+
+    @contextmanager
+    def paused_lock(path):
+        with lock(path):
+            acquired.set()
+            assert release.wait(5), "Download was not released by the test"
+            yield
+
+    def observe_discovery(cls):
+        find()
+        discovered.set()
+
+    monkeypatch.setattr(module, "_example_archive_lock", paused_lock)
+    monkeypatch.setattr(RasExamples, "_find_zip_file", classmethod(observe_discovery))
+    monkeypatch.setattr(RasExamples, "_legacy_dir", cache.parent / "no-legacy-cache")
+    with serve_archive(archive_bytes()) as (url, requests, _, __):
+        monkeypatch.setattr(RasExamples, "base_url", url)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            getter = pool.submit(RasExamples.get_example_projects)
+            try:
+                assert acquired.wait(5)
+                extractor = pool.submit(
+                    RasExamples.extract_project, "Project", output_path=cache.parent / "extracted"
+                )
+                # Discovery must not reset the selected path while the getter
+                # is paused between lock acquisition and temporary-file creation.
+                premature_discovery = discovered.wait(0.5)
+            finally:
+                release.set()
+            getter.result(timeout=10)
+            project = extractor.result(timeout=10)
+    assert not premature_discovery
+    assert (project / "example.prj").read_text() == "synthetic cache fixture"
+    assert RasExamples._zip_file_path == cache
+    assert RasExamples.list_projects("Category") == ["Project"]
+    assert len(requests) == 1
+
+
 _WORKER = """
 from pathlib import Path
 import os, sys
