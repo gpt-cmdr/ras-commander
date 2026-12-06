@@ -161,8 +161,12 @@ def _receipt():
 def test_receipt_and_generated_cells(tmp_path, submission):
     mod, validator = submission
     path = tmp_path / "receipt.json"
-    path.write_text(json.dumps(_receipt()), encoding="utf-8")
-    receipt, name, _ = mod.read_receipt(path, validator)
+    formatted = json.dumps(_receipt(), indent=2).encode("utf-8")
+    path.write_bytes(formatted)
+    receipt, name, canonical = mod.read_receipt(path, validator)
+    path.write_bytes(formatted.replace(b"\n", b"\r\n"))
+    assert mod.read_receipt(path, validator) == (receipt, name, canonical)
+    assert b"\r\n" not in canonical
     assert name.endswith(".json")
     row = mod.render_tracking([(name, receipt)])
     assert "| ⬜ not run | ⬜ not run | 🟢 L2" in row

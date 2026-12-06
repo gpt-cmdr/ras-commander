@@ -46,13 +46,14 @@ def _invalid_constant(_):
 
 
 def read_receipt(path, validator):
-    raw = path.read_bytes()
-    data = json.loads(raw, object_pairs_hook=_strict_object, parse_constant=_invalid_constant)
+    data = json.loads(path.read_bytes(), object_pairs_hook=_strict_object, parse_constant=_invalid_constant)
     error = next(validator.iter_errors(data), None)
     if error:
         # Avoid printing unexpected user-provided strings.
         raise ValueError(f"Receipt violates schema keyword {error.validator}")
     _validate_evidence(data)
+    # Use canonical bytes so Windows Git line-ending conversion preserves receipt identity.
+    raw = (json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     filename = (
         f"{data['model']['sha256'][:16]}-{data['stage']}-{sha256(raw).hexdigest()[:12]}.json"
     )
