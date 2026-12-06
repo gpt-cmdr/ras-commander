@@ -181,6 +181,7 @@ def test_worker_imports_only_stdlib_and_native_interop():
         "ctypes",
         "importlib",
         "json",
+        "traceback",
         "os",
         "sys",
         "pathlib",

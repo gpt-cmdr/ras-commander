@@ -846,6 +846,18 @@ def _install_fake_rasmapper_scripting(monkeypatch):
     monkeypatch.setitem(sys.modules, "RasMapperLib", fake_rasmapper)
     monkeypatch.setitem(sys.modules, "RasMapperLib.Scripting", fake_scripting)
 
+    def run_in_fake_worker(hdf_path, command_paths, hecras_dir=None):
+        # Stand-in for the isolated worker; the real command runs out of process.
+        command = FakeSetGeometryAssociationCommand()
+        command.GeometryFilename = str(hdf_path)
+        for name, path in command_paths.items():
+            setattr(command, name, str(path))
+        command.Execute(None)
+
+    monkeypatch.setattr(
+        geom_mesh_module, "_run_geometry_association_command", run_in_fake_worker
+    )
+
 
 class TestRemoveShortPerimeterSegments:
     """Test greedy forward pass perimeter simplification."""

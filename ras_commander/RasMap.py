@@ -1141,6 +1141,11 @@ class RasMap:
     ) -> Path:
         """
         Create and register an infiltration classification layer.
+
+        RasMapperLib creates the sidecar and writes its starter parameters in
+        a separate Python process that loads the HEC-RAS ``bin64`` HDF5
+        runtime. An HDF5 library already loaded by h5py in the calling
+        process therefore does not affect these calls.
         """
         ras_project_path = Path(ras_project_path)
         landcover_hdf_path = (
@@ -1179,7 +1184,9 @@ class RasMap:
 
         This workflow delegates association writes to the selected HEC-RAS
         RasMapperLib generation. It does not hand-write ``/Geometry``
-        attributes.
+        attributes. For HEC-RAS 6.x and later, the native command runs in a
+        separate Python process that loads the HEC-RAS ``bin64`` HDF5
+        runtime.
 
         ``soil_layer_path`` is a deprecated compatibility parameter through
         v1.1.x. Hydrologic soils are not a geometry association: pass them to
