@@ -153,6 +153,10 @@ This file is the canonical shared instruction contract for repository-local codi
   `docs/user-guide/fast-mesh-validation.md`,
   `docs/user-guide/experimental-rust-geometry-preprocessing.md`, `ras_commander/geom/AGENTS.md`.
 
+- Use the [engine validation skill](.claude/skills/ras-engine-validation/SKILL.md)
+  to compare geometry preprocessing, plan pre-compute, or unsteady solving on a
+  user's model. Submit only reviewed receipts from publicly shareable models.
+
 ## TauDEM Delineation (taudem-fast By Default)
 
 - `RasTauDem` runs TauDEM's D8 tools on taudem-fast (gpt-cmdr/TauDEM-fast, a Rust

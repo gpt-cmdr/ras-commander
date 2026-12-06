@@ -141,6 +141,8 @@ _LAZY_EXPORTS = {
     'RasPreprocess': ('.RasPreprocess', 'RasPreprocess'),
     'RasFastUnsteady': ('.RasFastUnsteady', 'RasFastUnsteady'),
     'RasValidate': ('.RasValidate', 'RasValidate'),
+    'RasEngineValidation': ('.RasEngineValidation', 'RasEngineValidation'),
+    'EngineValidationResult': ('.RasEngineValidation', 'EngineValidationResult'),
     'EngineComparisonResult': ('.RasValidate', 'EngineComparisonResult'),
     **{
         name: ('.ExecutionEvidence', name)
@@ -503,6 +505,8 @@ __all__ = [
     'RasPreprocess',
     'RasFastUnsteady',
     'RasValidate',
+    'RasEngineValidation',
+    'EngineValidationResult',
     'EngineComparisonResult',
     'RasExamples', 'RasEbfeModels', 'AlabamaBleModels', 'M3Model', 'RasCmdr', 'RasCurrency', 'RasControl', 'RasTcu', 'TcuStatus', 'RasMap', 'RasEncroachments', 'RasProcess', 'ProjectionInfo', 'StoredMapProductsIncompleteError', 'GeoTiffWriteOptions', 'RasterOperationProfileResult', 'StoreMapPerformanceOptions', 'StoreMapProfileResult', 'StoreMapResourceEstimate', 'StoreMapResourceSample', 'TerrainResourceEstimate', 'RasGuiAutomation', 'RasScreenshot', 'HdfFluvialPluvial',
     'RasBenefits', 'BenefitAreaConfig', 'BenefitAreaResult', 'BenefitCategory',

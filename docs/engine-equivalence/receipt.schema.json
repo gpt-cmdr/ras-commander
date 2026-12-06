@@ -1,0 +1,413 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RAS Commander engine validation receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "stage",
+    "status",
+    "engine",
+    "hecras",
+    "tools",
+    "os",
+    "cores",
+    "model",
+    "files_compared",
+    "differences",
+    "refusal_keys"
+  ],
+  "properties": {
+    "schema": {
+      "const": "ras-engine-validation/v1"
+    },
+    "stage": {
+      "enum": [
+        "geometry",
+        "precompute",
+        "unsteady"
+      ]
+    },
+    "status": {
+      "enum": [
+        "bitwise",
+        "L1",
+        "L2",
+        "partial",
+        "refused",
+        "mismatch",
+        "not_run",
+        "native_incomplete",
+        "in_progress",
+        "out_of_scope"
+      ]
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "enum": [
+            "ras-commander-fast-preprocess",
+            "ras-commander-fast-precompute",
+            "ras-commander-fast-unsteady"
+          ]
+        },
+        "version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/version"
+            },
+            {
+              "const": "unreported"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "hecras": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "ras_sha256"
+      ],
+      "properties": {
+        "version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/version"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ras_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "process_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "geometry_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "solver_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "mapper_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "mapper_library_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ras_commander",
+        "python",
+        "h5py",
+        "numpy"
+      ],
+      "properties": {
+        "ras_commander": {
+          "$ref": "#/$defs/version"
+        },
+        "python": {
+          "$ref": "#/$defs/version"
+        },
+        "h5py": {
+          "$ref": "#/$defs/version"
+        },
+        "numpy": {
+          "$ref": "#/$defs/version"
+        }
+      }
+    },
+    "os": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "system",
+        "release",
+        "machine"
+      ],
+      "properties": {
+        "system": {
+          "enum": [
+            "Windows",
+            "Linux",
+            "Darwin",
+            "other"
+          ]
+        },
+        "release": {
+          "type": "string",
+          "pattern": "^(?:[0-9]+(?:\\.[0-9]+){0,3}|unknown)$",
+          "maxLength": 30
+        },
+        "machine": {
+          "enum": [
+            "amd64",
+            "x86_64",
+            "arm64",
+            "aarch64",
+            "x86",
+            "other"
+          ]
+        }
+      }
+    },
+    "cores": {
+      "const": 1
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "input_sha256",
+        "features"
+      ],
+      "properties": {
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "input_sha256": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "project",
+            "plan",
+            "geometry_text",
+            "flow"
+          ],
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/sha256"
+            },
+            "plan": {
+              "$ref": "#/$defs/sha256"
+            },
+            "geometry_text": {
+              "$ref": "#/$defs/sha256"
+            },
+            "geometry_hdf": {
+              "$ref": "#/$defs/sha256"
+            },
+            "flow": {
+              "$ref": "#/$defs/sha256"
+            },
+            "flow_hdf": {
+              "$ref": "#/$defs/sha256"
+            },
+            "rasmap": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "flow",
+            "geometry_type"
+          ],
+          "properties": {
+            "flow": {
+              "enum": [
+                "unsteady",
+                "steady",
+                "other"
+              ]
+            },
+            "geometry_type": {
+              "enum": [
+                "1d",
+                "2d",
+                "mixed",
+                "unknown"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "files_compared": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "differences": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifact",
+          "path_sha256",
+          "issues",
+          "max_abs_diff",
+          "abs_tolerance"
+        ],
+        "properties": {
+          "artifact": {
+            "enum": [
+              "geometry_hdf",
+              "plan_hdf",
+              "boundary_sidecar",
+              "execution_sidecar",
+              "results_hdf"
+            ]
+          },
+          "path_sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "issues": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "volatile",
+                "attributes",
+                "dtype",
+                "shape",
+                "layout",
+                "values",
+                "within_tolerance",
+                "missing_reference",
+                "missing_candidate",
+                "object_type",
+                "coverage"
+              ]
+            }
+          },
+          "max_abs_diff": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/nonnegative"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "abs_tolerance": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "object_kind": {
+            "enum": [
+              "dataset",
+              "dataset_alias",
+              "group",
+              "datatype",
+              "sidecar"
+            ]
+          },
+          "dataset_name": {
+            "enum": [
+              "Cross Section Only"
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "dataset_name"
+              ]
+            },
+            "then": {
+              "required": [
+                "object_kind"
+              ],
+              "properties": {
+                "artifact": {
+                  "const": "results_hdf"
+                },
+                "path_sha256": {
+                  "const": "b45f69293c3fe5a536e92b2329b66a8681129e30a32dbdbd588e00d7138e3de0"
+                },
+                "object_kind": {
+                  "enum": [
+                    "dataset",
+                    "dataset_alias"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "refusal_keys": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*$",
+        "maxLength": 80
+      }
+    },
+    "native_issue": {
+      "enum": [
+        "timeout",
+        "execution_unverified",
+        "precompute_unverified",
+        "artifact_unusable"
+      ]
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 64
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?(?![\\s\\S])",
+      "maxLength": 50
+    },
+    "nonnegative": {
+      "type": "number",
+      "minimum": 0
+    }
+  }
+}

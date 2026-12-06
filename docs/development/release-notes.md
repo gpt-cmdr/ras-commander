@@ -9,6 +9,14 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Validate a Rust engine stage on your own plan.** Use
+  `RasEngineValidation.validate_geometry()`, `validate_precompute()`, or
+  `validate_unsteady()` to compare isolated runs with native HEC-RAS and write a
+  JSON receipt. The [engine validation guide](../engine-equivalence/index.md)
+  explains the result levels and the contribution path for public models. Missing HDF paths on
+  verified runs are recorded as mismatches. Failed or timed-out native runs
+  return `native_incomplete` receipts with zero comparisons.
+
 - **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
   computation imports new or changed 2D reference lines, including 6.x
   reference-line tables upgraded during the run, HEC-RAS can write
