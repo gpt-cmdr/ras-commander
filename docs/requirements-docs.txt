@@ -47,3 +47,6 @@ psutil>=5.6.6
 # widgets do NOT survive the static build); branca provides the colormap legend.
 folium>=0.15
 branca>=0.7
+
+# Engine validation receipt schema
+jsonschema>=4.18
