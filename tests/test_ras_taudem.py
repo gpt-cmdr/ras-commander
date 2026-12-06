@@ -335,3 +335,16 @@ def test_cell_size_resamples(tmp_path):
     assert result.cell_size == pytest.approx(50.0)
     with rasterio.open(result.raster_paths["dem"]) as src:
         assert src.shape == (60, 60)
+
+
+def test_fast_stage_timings_on_real_terrain(tmp_path):
+    dem = os.environ.get("TAUDEM_TIMING_DEM")
+    if not dem or not _taudem_available("taudem-fast"):
+        pytest.skip("Set TAUDEM_TIMING_DEM to a real projected DEM and install taudem-fast")
+    result = RasTauDem.delineate(dem, tmp_path / "timed", engine="taudem-fast")
+    assert list(result.stage_seconds) == [
+        "PitRemove", "D8FlowDir", "AreaD8", "Threshold", "StreamNet",
+        "Polygonize catchments",
+    ]
+    assert all(seconds > 0 for seconds in result.stage_seconds.values())
+    assert result.to_dict()["stage_seconds"] == result.stage_seconds
