@@ -1,6 +1,6 @@
 # Reproduce an HEC-RAS unsteady solve
 
-Pin the HEC-RAS release, operating system, frozen solver inputs, reproducibility mode, and effective core counts when building a numerical reference. Four HEC-RAS 7.0.2 example cases repeated bitwise at fixed settings. A pair of eight-core Linux repeats differed on the BaldEagleCrkMulti2D bridges-only plan. Changing the core count or operating system produced differences on some plans, with the largest water surface elevation differences in the Chippewa SWE-ELM case.
+Pin the HEC-RAS release, operating system, frozen solver inputs, reproducibility mode, and effective core counts when building a numerical reference. Four HEC-RAS 7.0.2 example cases repeated bitwise at fixed settings. In the BaldEagleCrkMulti2D bridges-only case, all three eight-core Linux repeat pairs differed. Changing the core count or operating system produced differences on some plans, with the largest water surface elevation differences in the Chippewa SWE-ELM case.
 
 The solver receives a compiled mesh. Verify the geometry used by each run before attributing differences to the solver. [Reproduce a 2D mesh across runs](mesh-reproducibility.md)
 
@@ -14,13 +14,13 @@ In the HEC-RAS Unsteady Flow Analysis editor, open **Options → Computation Opt
 | 1 | More Reproducible | Runs global statistics calculations and the PARDISO matrix solve serially where applicable. |
 | 2 | Most Reproducible | Serializes additional calculations and enables Intel oneMKL Conditional Numerical Reproducibility. |
 
-Modes 1 and 2 produced the same result bits as mode 0 at fixed platform and effective cores in the four cases with complete comparison tables. The bridges-only Linux case showed variation even with mode held fixed, which limits what a single pair can show about the effect of changing modes. The Linux 7.0.2 engine reported single-threaded PARDISO for modes 1 and 2 where that solve was used and reported enabling Conditional Numerical Reproducibility in mode 2. The records still showed the requested routing core counts. Record both the mode and effective cores when reproducing a run.
+Modes 1 and 2 produced the same result bits as mode 0 at fixed platform and effective cores for Muncie, BaldEagleCrkMulti2D p17 and p19, and Chippewa. The bridges-only case showed eight-core Linux variation even with mode held fixed. The Linux 7.0.2 engine reported single-threaded PARDISO for modes 1 and 2 where that solve was used and reported enabling Conditional Numerical Reproducibility in mode 2. The records still showed the requested routing core counts. Record both the mode and effective cores when reproducing a run.
 
 ## Observed spread in HEC example projects
 
 The study used the public HEC example projects cataloged by `RasExamples`. The descriptions identify the selected plans and their study variants. Each case used frozen geometry and matching output times. We compared the Windows and vendor Linux builds of HEC-RAS 7.0.2 at the same version and held the host fixed within each platform and case. [HEC-RAS example projects download](https://www.hec.usace.army.mil/software/hec-ras/download.aspx)
 
-Each completed case has 20 solves and 32 pairs. All 12 mode-0 repeat pairs and eight pairs contrasting mode 0 with mode 1 or 2 meet the bitwise L1 check. The remaining 12 pairs vary core count or operating system, with one comparison per mode in each row below. These verdicts describe agreement between the two native runs in each pair.
+Each case has 20 solves and 32 pairs. The pairs include 12 mode-0 repeats, eight contrasts between mode 0 and mode 1 or 2 at fixed core count, and 12 contrasts across core counts or operating systems. All repeat and fixed-core mode pairs met L1 in Muncie, p17, p19, and Chippewa. The bridges-only results are reported separately below. These verdicts describe agreement between the two native runs in each pair.
 
 WSE is the maximum absolute water surface elevation difference across the compared time series. Relative discharge is the largest value of peak absolute difference divided by peak absolute baseline discharge, calculated separately for each discharge dataset. The baseline is one core for core-count comparisons and Windows for platform comparisons. Cumulative volume is reported separately from discharge. The table maxima can occur at different locations or times.
 
@@ -82,23 +82,32 @@ This study variant derives from **Single 2D area with Bridges FEQ**. It retains 
 
 | Mode-0 repeat setup | Pairs | Differing datasets per pair | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Windows, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
-| Windows, eight cores | 0 | — | — | — | Pending (r2 void: disk full) |
+| Windows, one core | 3 | 0/216 | 0 | 0% | Meets L1 |
+| Windows, eight cores | 3 | 0/216 | 0 | 0% | Meets L1 |
 | Linux, one core | 3 | 0/216 | 0 | 0% | Meets L1 |
 | Linux, eight cores | 3 | 81–83/216 | 0.00018311 | 0.00000812% | Fails L1, meets L2 |
 
-On Linux, all three one-core repeat pairs matched bitwise. At eight cores, all three repeat pairs differed at identical settings and met the L2 limits of 0.01 ft WSE and 0.1% relative discharge.
+Windows repeated bitwise at both core counts. On Linux, all three one-core repeat pairs matched bitwise. At eight cores, all three Linux repeat pairs differed at identical settings and met the L2 limits of 0.01 ft WSE and 0.1% relative discharge.
 
-| Linux mode contrast | Pairs | Differing datasets | Max WSE (ft) | Max relative discharge | Result |
+| Mode contrast at fixed cores | Pairs | Differing datasets per pair | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Mode 0 vs. 1, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
-| Mode 0 vs. 2, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
-| Mode 0 vs. 1, eight cores | 1 | 83/216 | 0.00067139 | 0.00001320% | Fails L1, meets L2 |
-| Mode 0 vs. 2, eight cores | 1 | 81/216 | 0.00006104 | 0.00000812% | Fails L1, meets L2 |
+| Windows, mode 0 vs. 1 or 2, one core | 2 | 0/216 | 0 | 0% | Meets L1 |
+| Windows, mode 0 vs. 1 or 2, eight cores | 2 | 0/216 | 0 | 0% | Meets L1 |
+| Linux, mode 0 vs. 1, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
+| Linux, mode 0 vs. 2, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
+| Linux, mode 0 vs. 1, eight cores | 1 | 83/216 | 0.00067139 | 0.00001320% | Fails L1, meets L2 |
+| Linux, mode 0 vs. 2, eight cores | 1 | 81/216 | 0.00006104 | 0.00000812% | Fails L1, meets L2 |
 
-Wet/dry extent matched in all four mode pairs. The eight-core mode-0 repeats already varied, so these pairs cannot attribute the differences to changes in mode.
+The eight-core Linux mode-0 repeats already varied, so the mode pairs cannot isolate a mode effect.
 
-**Pending.** The full core-count and platform comparison is in progress.
+| Core-count or platform contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
+| --- | ---: | ---: | ---: | --- |
+| Windows, one vs. eight cores | 3 | 0.00006104 | 0.00000812% | Meets L2 |
+| Linux, one vs. eight cores | 3 | 0.00073242 | 0.00001523% | Meets L2 |
+| Windows vs. Linux, one core | 3 | 0.00073242 | 0.00001320% | Meets L2 |
+| Windows vs. Linux, eight cores | 3 | 0.00073242 | 0.00000914% | Meets L2 |
+
+Across all 32 pairs, the observed envelope is 0.00073242 ft for WSE and 0.00001523% for relative discharge. Geometry and wet/dry extent matched in every pair. All pairs meet L2, and 15 also meet L1.
 
 ## Proposed equivalence tiers
 
