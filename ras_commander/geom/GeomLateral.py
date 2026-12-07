@@ -1330,6 +1330,74 @@ class GeomLateral:
 
     @staticmethod
     @log_call
+    def delete_lateral_structures(
+        geom_file: Union[str, Path],
+        river: str,
+        reach: str,
+        stations: Sequence[str],
+    ) -> Path:
+        """Remove Type 6 lateral weir blocks from one river reach.
+
+        Update affected plan and unsteady flow references before preprocessing.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            river: Exact river name.
+            reach: Exact reach name.
+            stations: Unique river station identifiers as strings.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: A station is missing, ambiguous, or lacks a lateral weir block.
+        """
+        if isinstance(stations, str) or not stations or any(
+            not isinstance(station, str) or not station.strip() for station in stations
+        ):
+            raise ValueError("Supply nonempty lateral station identifiers as a sequence of strings")
+        requested = set(stations)
+        if len(requested) != len(stations):
+            raise ValueError("Supply unique lateral station identifiers")
+
+        path = Path(geom_file)
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        station_key = "Type RM Length L Ch R"
+        station_prefix = f"{station_key} ="
+        reach_terminators = (*GeomLateral.CONNECTION_BLOCK_TERMINATORS,
+                             "Reach=", "BreakLine Name=", "Stream Node=")
+        block_terminators = (*reach_terminators, "Reach XS=", station_prefix)
+        found = {}
+        within_reach = False
+        for index, line in enumerate(lines):
+            location = GeomParser.extract_river_reach(line)
+            if location is not None:
+                within_reach = location == (river, reach)
+            elif line.startswith(reach_terminators):
+                within_reach = False
+            elif within_reach and line.startswith(station_prefix):
+                fields = GeomParser.extract_comma_list(line, station_key)
+                if len(fields) < 2 or fields[1] not in requested:
+                    continue
+                station = fields[1]
+                if fields[0] != "6" or station in found:
+                    raise ValueError(f"Expected one Type 6 lateral at station {station}")
+                end = next(
+                    (i for i in range(index + 1, len(lines)) if lines[i].startswith(block_terminators)),
+                    len(lines),
+                )
+                if not any(record.startswith("Lateral Weir ") for record in lines[index + 1:end]):
+                    raise ValueError(f"Missing lateral weir records at station {station}")
+                found[station] = index, end
+        if missing := requested.difference(found):
+            raise ValueError(f"Lateral station(s) absent in {river}/{reach}: {sorted(missing)}")
+
+        for start, end in sorted(found.values(), reverse=True):
+            del lines[start:end]
+        return GeomParser.safe_write_geometry(path, lines)
+
+    @staticmethod
+    @log_call
     def get_weir_profile(geom_file: Union[str, Path],
                         lateral_name: str) -> pd.DataFrame:
         """

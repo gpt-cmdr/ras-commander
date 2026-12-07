@@ -6,8 +6,11 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from ras_commander.geom.GeomLateral import GeomLateral
+from ras_commander import GeomBridge, GeomCrossSection, GeomLateral, GeomStorage
 from ras_commander.RasExamples import RasExamples
+
+
+BALD_EAGLE_LATERALS = ("35300", "23100", "21200", "14800", "11950", "5999", "2700")
 
 
 @pytest.fixture(scope="module")
@@ -23,6 +26,59 @@ def bald_eagle_project(example_output_dir):
 @pytest.fixture(scope="module")
 def muncie_project(example_output_dir):
     return RasExamples.extract_project("Muncie", output_path=example_output_dir)
+
+
+def test_delete_reach_lateral_structures(bald_eagle_project, tmp_path):
+    source = bald_eagle_project / "BaldEagleDamBrk.g10"
+    geom_file = tmp_path / source.name
+    shutil.copy2(source, geom_file)
+    original = source.read_bytes()
+    before = GeomCrossSection.get_cross_sections(geom_file)
+
+    with pytest.raises(ValueError, match="absent"):
+        GeomLateral.delete_lateral_structures(
+            geom_file, "Bald Eagle Cr.", "Lock Haven", ["35300", "absent"]
+        )
+    assert geom_file.read_bytes() == original
+
+    backup = GeomLateral.delete_lateral_structures(
+        geom_file, "Bald Eagle Cr.", "Lock Haven", BALD_EAGLE_LATERALS
+    )
+    assert backup.read_bytes() == original
+    assert set(before.loc[before.Type == 6, "RS"]) == set(BALD_EAGLE_LATERALS)
+    pd.testing.assert_frame_equal(
+        GeomCrossSection.get_cross_sections(geom_file),
+        before.loc[before.Type != 6].reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        GeomBridge.get_bridges(geom_file), GeomBridge.get_bridges(source)
+    )
+
+
+def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
+    source = bald_eagle_project / "BaldEagleDamBrk.g10"
+    geom_file = tmp_path / source.name
+    shutil.copy2(source, geom_file)
+    original = geom_file.read_bytes()
+
+    with pytest.raises(ValueError, match="still referenced"):
+        GeomStorage.delete_storage_areas(geom_file, ["193"])
+    with pytest.raises(ValueError, match="non-2D"):
+        GeomStorage.delete_storage_areas(geom_file, ["Upstream2D"])
+    assert geom_file.read_bytes() == original
+
+    GeomLateral.delete_lateral_structures(
+        geom_file, "Bald Eagle Cr.", "Lock Haven", BALD_EAGLE_LATERALS
+    )
+    without_laterals = geom_file.read_bytes()
+    backup = GeomStorage.delete_storage_areas(geom_file, ["193", "LockHaven"])
+    assert backup.read_bytes() == without_laterals
+    areas = GeomStorage.get_storage_areas(geom_file, exclude_2d=False)
+    assert areas.Name.tolist() == ["Upstream2D"]
+    assert areas.Is2D.tolist() == [True]
+    assert b"Reach Upstream Storage Area=Upstream2D" in geom_file.read_bytes()
+    assert b"BC Line Name=USFlow" in geom_file.read_bytes()
+    assert source.read_bytes() == original
 
 
 def _write_geom_file(tmp_path: Path, lines: list[str]) -> Path:
