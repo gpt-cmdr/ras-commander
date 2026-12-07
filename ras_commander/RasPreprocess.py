@@ -450,9 +450,15 @@ class RasPreprocess:
         # Get geometry number from plan_df (DataFrame-first), fallback to file parsing
         geometry_number = None
         flow_path = None
+        # A missing (None) or empty plan_df is a normal state for partially
+        # initialized ras objects; fall back to parsing the plan file instead.
+        plan_df = getattr(ras_obj, 'plan_df', None)
         try:
-            plan_rows = ras_obj.plan_df[ras_obj.plan_df['plan_number'] == plan_num]
-            if not plan_rows.empty:
+            if plan_df is None or plan_df.empty:
+                plan_rows = None
+            else:
+                plan_rows = plan_df[plan_df['plan_number'] == plan_num]
+            if plan_rows is not None and not plan_rows.empty:
                 plan_row = plan_rows.iloc[0]
                 geom_ref = str(plan_row.get('Geom File'))
                 m = re.search(r'(\d+)', geom_ref)
