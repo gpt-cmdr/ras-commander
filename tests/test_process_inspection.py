@@ -207,7 +207,14 @@ def _plan_inventory(*records, complete=True):
     )
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Same-file alias matching uses Windows os.path.samefile")
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason=(
+        "Windows-only by design: _same_windows_path resolves hard-link aliases "
+        "with os.path.samefile only when os.name == 'nt', on case-folded "
+        "backslash tokens that exist only on a Windows filesystem."
+    ),
+)
 def test_plan_match_accepts_windows_same_file_aliases(tmp_path):
     project = tmp_path / "Fox.prj"
     plan = tmp_path / "Fox.p01"
@@ -373,15 +380,30 @@ def test_plan_matcher_ignores_unrelated_unmatchable_engine():
     assert result.query_errors == ()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Uses Windows drive-letter Path literals")
-def test_plan_matcher_fails_closed_for_unmatchable_engine_with_plan_marker():
+def test_plan_matcher_fails_closed_for_unmatchable_engine_with_plan_marker(
+    tmp_path,
+):
+    # Native paths keep the cwd/project-folder comparison portable: a
+    # drive-letter ``Path`` literal has parent ``.`` on POSIX hosts.
     process = _record(
         10,
         "RasUnsteadySediment.exe",
         ["RasUnsteadySediment.exe", "b01"],
+        cwd=str(tmp_path),
+    )
+    inventory = RasProcessInventory(
+        observed_at=1.0,
+        complete=True,
+        processes=(process,),
     )
 
-    result = _plan_inventory(process)
+    result = match_plan_processes(
+        inventory,
+        plan_number="01",
+        project_path=tmp_path / "Fox.prj",
+        plan_path=tmp_path / "Fox.p01",
+        tmp_hdf_path=tmp_path / "Fox.p01.tmp.hdf",
+    )
 
     assert result.matched == ()
     assert result.complete is False

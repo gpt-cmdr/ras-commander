@@ -106,3 +106,21 @@ def test_bridge_coefficients_absent_returns_empty(tmp_path):
         hdf.create_group("Geometry/Structures").create_dataset("Attributes", data=np.array(
             [(b"Bridge",)], dtype=[("Type", "S16")]))
     assert HdfStruc.get_bridge_coefficients(path).empty
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_bridge_coefficient_sets_match_declared_schema(tmp_path):
+    from ras_commander.schemas import DATAFRAME_SCHEMAS
+
+    schema = DATAFRAME_SCHEMAS["bridge_coefficient_sets"]
+    declared = [column["name"] for column in schema["columns"]]
+    path = _write_geometry(
+        tmp_path / "schema.g01.hdf", [0, 0, 2],
+        types=(b"Multiple Opening", b"Bridge", b"Bridge"),
+    )
+    sets = HdfStruc.get_bridge_coefficients(path)
+    assert list(sets.columns[: len(declared)]) == declared
+    assert schema["extra_columns"] is True
+    for column in schema["columns"]:
+        if column["dtype"] == "int64":
+            assert str(sets[column["name"]].dtype) == "int64"
