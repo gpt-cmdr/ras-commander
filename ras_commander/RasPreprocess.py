@@ -187,6 +187,7 @@ class RasPreprocess:
         precipitation_repair_timeout: Optional[int] = None,
         dialog_watchdog: bool = True,
         acknowledge_bridge_reprocess: bool = False,
+        require_pre_solve: bool = False,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -197,6 +198,17 @@ class RasPreprocess:
         Computations" signal), or when an owned ``RasUnsteady.exe`` descendant has
         started and all three prerequisite files are non-empty. The process-tree
         fallback supports releases that create an empty ``.bco`` file.
+
+        Before launch, check the selected plan's geometry and flow text files,
+        enabled boundary DSS files, enabled initial-condition sources, and
+        enabled gridded precipitation sources. A missing required path fails
+        with its setting name before preprocessing modifies the project.
+        Missing observed-data DSS files produce warnings.
+
+        Small models can finish the simulation before the monitor captures
+        the pre-solve handoff. By default a fresh final HDF can substitute
+        for the temporary HDF. Set ``require_pre_solve=True`` to require a
+        readiness signal and capture of the native temporary HDF.
 
         Set require_linux_solver_ready=False for native Windows computation:
         that mode stops after the observed event writer exits, checks file
@@ -245,6 +257,10 @@ class RasPreprocess:
                 error, because large models can legitimately preprocess
                 for hours. A positive number keeps the previous bounded
                 behavior; zero and negative values are rejected.
+            require_pre_solve: Require a readiness signal and fresh temporary
+                HDF, boundary, and geometry preprocessing files from this
+                launch. If HEC-RAS finishes first, return failure without
+                copying the final HDF to the temporary path (default False).
             clear_existing: Delete stale preprocessing files before running (default True).
             fix_line_endings: Convert .x file CRLF to LF for Linux (default True).
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
@@ -290,8 +306,11 @@ class RasPreprocess:
                 and ``signal_source`` is ``"completepreprocess_repair"`` when
                 a repair completed the temporary HDF.
 
+        Raises:
+            ValueError: A preprocessing option has an invalid value.
+
         Note:
-            Errors are captured in PreprocessResult.error.
+            Operational errors are captured in PreprocessResult.error.
 
         Example:
             >>> result = RasPreprocess.preprocess_plan("01")
@@ -304,6 +323,8 @@ class RasPreprocess:
         # every exit, including exceptions, so the launch lifecycle runs inside
         # one owned try/finally. Result paths release it through make_result;
         # this finally covers only exits that never built a result.
+        if not isinstance(require_pre_solve, bool):
+            raise ValueError("require_pre_solve must be a bool")
         if not isinstance(dialog_watchdog, bool):
             raise ValueError("dialog_watchdog must be a bool")
         if not isinstance(acknowledge_bridge_reprocess, bool):
@@ -345,6 +366,7 @@ class RasPreprocess:
                 accept_tcu=accept_tcu,
                 precipitation_repair_attempts=precipitation_repair_attempts,
                 precipitation_repair_timeout=precipitation_repair_timeout,
+                require_pre_solve=require_pre_solve,
                 lifecycle=lifecycle,
                 watchdog=watchdog,
             )
@@ -384,6 +406,7 @@ class RasPreprocess:
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
+        require_pre_solve: bool = False,
         lifecycle: SinglePlanLaunchLifecycle,
         watchdog=None,
     ) -> PreprocessResult:
@@ -437,14 +460,19 @@ class RasPreprocess:
 
         # Get geometry number from plan_df (DataFrame-first), fallback to file parsing
         geometry_number = None
+        flow_path = None
         try:
-            plan_row = ras_obj.plan_df[ras_obj.plan_df['plan_number'] == plan_num]
-            if not plan_row.empty and 'Geom File' in plan_row.columns:
-                geom_ref = str(plan_row['Geom File'].iloc[0])
+            plan_rows = ras_obj.plan_df[ras_obj.plan_df['plan_number'] == plan_num]
+            if not plan_rows.empty:
+                plan_row = plan_rows.iloc[0]
+                geom_ref = str(plan_row.get('Geom File'))
                 m = re.search(r'(\d+)', geom_ref)
                 if m:
                     geometry_number = m.group(1)
-        except Exception:
+                flow_ref = plan_row.get('Flow Path')
+                if isinstance(flow_ref, (str, Path)) and flow_ref:
+                    flow_path = Path(flow_ref)
+        except (AttributeError, KeyError):
             pass
 
         if geometry_number is None:
@@ -467,19 +495,6 @@ class RasPreprocess:
         x_file = project_folder / f"{project_name}.x{geometry_number}"
         plan_file = project_folder / f"{project_name}.p{plan_num}"
         prj_file = project_folder / f"{project_name}.prj"
-        precipitation_mode = (
-            RasPreprocess._plan_precipitation_mode(
-                plan_file,
-                project_folder,
-                project_name,
-            )
-        )
-        requires_gridded_precipitation = precipitation_mode == "gridded"
-
-        hdf_state_before = None
-        if hdf_file.is_file():
-            hdf_stat = hdf_file.stat()
-            hdf_state_before = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
 
         # Validate plan file exists
         if not plan_file.exists():
@@ -498,6 +513,41 @@ class RasPreprocess:
                 error=f"Project file not found: {prj_file}",
                 elapsed_seconds=time.time() - start_time,
             )
+
+        from ._preprocess_inputs import _missing_preprocess_inputs
+
+        try:
+            missing_inputs = _missing_preprocess_inputs(
+                prj_file, plan_file,
+                project_folder / f"{project_name}.g{geometry_number}",
+                flow_path,
+            )
+        except OSError as exc:
+            return make_result(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                error=f"Could not check preprocessing input files. {exc}",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if missing_inputs:
+            return make_result(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                error="Missing preprocessing input files. Restore " + ", ".join(missing_inputs),
+                elapsed_seconds=time.time() - start_time,
+            )
+
+        precipitation_mode = (
+            RasPreprocess._plan_precipitation_mode(
+                plan_file,
+                project_folder,
+                project_name,
+            )
+        )
+        requires_gridded_precipitation = precipitation_mode == "gridded"
+
+        hdf_state_before = None
+        if hdf_file.is_file():
+            hdf_stat = hdf_file.stat()
+            hdf_state_before = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
 
         # Get HEC-RAS executable
         ras_exe = ras_obj.ras_exe_path
@@ -972,12 +1022,37 @@ class RasPreprocess:
         if hdf_file.is_file():
             hdf_stat = hdf_file.stat()
             hdf_state_after = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
-        if (
-            not tmp_hdf.exists()
-            and hdf_state_after is not None
+        fresh_final_hdf = (
+            hdf_state_after is not None
             and hdf_state_after[0] > 0
             and hdf_state_after != hdf_state_before
+        )
+        use_full_result = not tmp_hdf.exists() and fresh_final_hdf
+        if require_pre_solve and (use_full_result or not signal_detected):
+            exit_detail = (
+                "HEC-RAS completed before the pre-solve signal could be used"
+                if fresh_final_hdf else "HEC-RAS exited before a pre-solve signal"
+            )
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                signal_source=signal_source,
+                error=f"{exit_detail}, so no strict pre-solve bundle was captured.",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if require_pre_solve and not RasPreprocess._preprocessing_artifacts_ready(
+            tmp_hdf, b_file, x_file, artifact_baseline=artifact_baseline,
         ):
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                signal_source=signal_source,
+                error="The readiness signal arrived without fresh pre-solve artifacts.",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if use_full_result:
             logger.warning(
                 "Full simulation completed before early termination; copying %s to %s",
                 hdf_file.name,

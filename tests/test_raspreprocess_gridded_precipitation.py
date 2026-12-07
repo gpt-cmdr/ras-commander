@@ -45,6 +45,7 @@ def _seed_project(tmp_path: Path, *, gridded: bool = True) -> _FakeRas:
         "Proj Title=fixture\n",
         encoding="utf-8",
     )
+    (tmp_path / "fixture.g03").write_text("Geom Title=fixture\n", encoding="utf-8")
     (tmp_path / "fixture.p01").write_text(
         "Plan Title=fixture\nGeom File=g03\nFlow File=u02\n",
         encoding="utf-8",
