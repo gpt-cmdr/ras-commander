@@ -864,6 +864,10 @@ class DialogWatchdog:
         self._dismissed: List[DismissedDialog] = []
         self._lock = threading.Lock()
         self._seen_hwnds: Set[int] = set()
+        # Owned dialogs seen in consecutive scans: hwnd -> (scan count, pid,
+        # title, body). Counted per scan, never timed, so a dialog that keeps
+        # surviving dismissal is reported without a wall-clock limit.
+        self._persistent_dialogs: Dict[int, tuple] = {}
         self._psutil_unavailable_logged = False
         self._psutil_failure_logged = False
 
@@ -1147,6 +1151,7 @@ class DialogWatchdog:
 
         win32gui.EnumWindows(_enum_cb, None)
 
+        present: Set[int] = set()
         for hwnd, pid in dialogs:
             if hwnd in self._seen_hwnds:
                 continue
@@ -1157,8 +1162,48 @@ class DialogWatchdog:
                     pid,
                 )
                 continue
+            present.add(hwnd)
+            self._note_dialog_present(hwnd, pid)
             self._seen_hwnds.add(hwnd)
             self._dismiss(hwnd, pid)
+        self._forget_closed_dialogs(present)
+
+    def _note_dialog_present(self, hwnd: int, pid: int) -> None:
+        previous = self._persistent_dialogs.get(hwnd)
+        if previous is not None and previous[1] == pid:
+            count, _, title, body = previous
+        else:
+            count = 0
+            try:
+                title = win32gui.GetWindowText(hwnd)
+                body = self._read_body(hwnd)
+            except Exception:
+                title, body = "", ""
+        with self._lock:
+            self._persistent_dialogs[hwnd] = (count + 1, pid, title, body)
+
+    def _forget_closed_dialogs(self, present: Set[int]) -> None:
+        with self._lock:
+            for hwnd in list(self._persistent_dialogs):
+                if hwnd not in present:
+                    del self._persistent_dialogs[hwnd]
+
+    def blocking_dialogs(self, min_scans: int = 3) -> Tuple[Tuple[int, str, str], ...]:
+        """Owned dialogs still open after ``min_scans`` consecutive scans.
+
+        Each scan tries to dismiss every owned dialog, so a dialog that is
+        still present after several scans is blocking the owned process.
+        Returns ``(pid, title, body)`` tuples; empty when none persist.
+        The count is per scan and never uses a wall clock.
+        """
+        if isinstance(min_scans, bool) or not isinstance(min_scans, int) or min_scans < 1:
+            raise ValueError("min_scans must be a positive integer")
+        with self._lock:
+            return tuple(
+                (pid, title, body)
+                for count, pid, title, body in self._persistent_dialogs.values()
+                if count >= min_scans
+            )
 
     def _read_body(self, hwnd) -> str:
         texts: List[str] = []

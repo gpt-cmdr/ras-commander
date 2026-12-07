@@ -3362,10 +3362,15 @@ def validate_rust_equivalence(
     from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
     from .GeomPreprocessor import GeomPreprocessor
 
+    from .._time_budget import validate_time_limit
+
+    # Validate before any staging. Only ``timeout=None`` (the default) means
+    # no time limit; zero, negative and non-numeric values are rejected.
+    timeout = validate_time_limit(timeout, "timeout")
     _warn_experimental("validate_rust_equivalence()")
-    # Native geometry computes share the engine's time budget; None (the
-    # default) sets no time limit on either.
-    native_wait = int(timeout) if timeout else None
+    # Native geometry computes and pipe rebuilds share the engine's time
+    # budget; None sets no time limit on any of them.
+    native_wait = timeout
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     if native_repeats < 1:
         raise ValueError("native_repeats must be >= 1")
@@ -3592,7 +3597,8 @@ def validate_rust_equivalence(
             # Match the pipe qualification protocol and force native to replace the mesh.
             networks = {path.split("/")[2] for path in component_datasets["pipes"]
                         if path.startswith("Geometry/Pipe Networks/")}
-            _native_pipe_rebuild(native_live, networks, k, nras, hecras_version)
+            _native_pipe_rebuild(native_live, networks, k, nras, hecras_version,
+                                 timeout=native_wait)
             native_stale_pumps = _stale_pump_cells(native_live, native_seeded_pumps)
             if native_stale_pumps:
                 raise RustPreprocessError(
@@ -3841,12 +3847,14 @@ def validate_rust_equivalence(
 
 
 def _native_pipe_rebuild(native_live: Path, networks: Sequence[str], run: int, nras,
-                         hecras_version: Optional[str]) -> None:
+                         hecras_version: Optional[str], *,
+                         timeout: Optional[float] = None) -> None:
     """Force native HEC-RAS to rebuild the pipe networks of ``native_live``.
 
     The networks' ``Version`` is set back to ``1.0.18`` so native replaces the
     mesh. A run that reports failure is never used as the reference, even if
-    it already wrote ``1.0.19`` and the compared arrays.
+    it already wrote ``1.0.19`` and the compared arrays. ``timeout`` is the
+    caller's explicit qualification limit; ``None`` sets no time limit.
     """
     import h5py
 
@@ -3855,7 +3863,8 @@ def _native_pipe_rebuild(native_live: Path, networks: Sequence[str], run: int, n
     with h5py.File(native_live, "r+") as f:
         for name in networks:
             f[f"Geometry/Pipe Networks/{name}"].attrs["Version"] = np.bytes_("1.0.18")
-    outcome = RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version)
+    outcome = RasProcess.compute_geometry(native_live, ras_object=nras, ras_version=hecras_version,
+                                          timeout=timeout)
     # compute_geometry() returns a dict whose ``success`` key is the verdict.
     if not isinstance(outcome, Mapping) or outcome.get("success") is not True:
         if not isinstance(outcome, Mapping):

@@ -85,6 +85,7 @@ from .ExecutionArtifacts import (
 from .LoggingConfig import get_logger
 from ._optional_deps import require_module
 from .RasBco import BcoMonitor
+from ._time_budget import validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import (
     RasPrj,
@@ -2882,6 +2883,11 @@ class RasCmdr:
                 "not be confirmed"
             ) from exc
 
+    # Consecutive RasUnsteady process-inspection failures tolerated while a
+    # partial .tmp.hdf remains. A retry bound on supervision errors only; a
+    # positively identified running solver is waited on without a time limit.
+    _ASYNC_SOLVER_INSPECTION_FAILURE_LIMIT = 12
+
     @staticmethod
     def _wait_for_async_plan_completion(
         plan_number: Union[str, Number],
@@ -2916,6 +2922,14 @@ class RasCmdr:
         None
             No async solve evidence was present; callers should keep their
             normal success/failure behavior.
+
+        Raises
+        ------
+        RuntimeError
+            Process inspection failed ``_ASYNC_SOLVER_INSPECTION_FAILURE_LIMIT``
+            consecutive times while the partial ``.tmp.hdf`` remained, so the
+            solver state could not be supervised. This does not assert that
+            the solver stopped.
         """
         plan_num = RasUtils.normalize_ras_number(plan_number)
         caller_deadline = deadline_monotonic is not None
@@ -2987,11 +3001,32 @@ class RasCmdr:
             plan_num,
         )
         observed_async = True
+        # The wait has no time limit while a running solver is positively
+        # identified. Unknown process state (an incomplete inventory) cannot
+        # prove the solver is alive, so a bounded count of consecutive
+        # supervision failures ends the wait. This bounds retries of a failing
+        # inspection, not the length of the run.
+        inspection_failures = 0
 
         while time.monotonic() < deadline:
             verified = verify_completion()
             active = RasCmdr._rasunsteady_process_running_for_tmp_hdf(tmp_hdf_path)
             partial_exists = tmp_hdf_path.exists()
+            if active is None and partial_exists:
+                inspection_failures += 1
+                if (
+                    inspection_failures
+                    >= RasCmdr._ASYNC_SOLVER_INSPECTION_FAILURE_LIMIT
+                ):
+                    raise RuntimeError(
+                        "ASYNC_SOLVER_SUPERVISION_FAILED: could not inspect "
+                        f"RasUnsteady process state for plan {plan_num} in "
+                        f"{inspection_failures} consecutive attempts while "
+                        f"{tmp_hdf_path.name} remains. The solver state is "
+                        "unknown; it was not confirmed to have stopped."
+                    )
+            else:
+                inspection_failures = 0
             if verified and active is False and not partial_exists:
                 if caller_deadline:
                     RasCmdr._remaining_runtime(
@@ -4686,6 +4721,17 @@ class RasCmdr:
                     )
                 else:
                     logger.debug(f"Plan {plan_number} needs execution: {reason}")
+
+            # A plan that requests legacy energy-bridge conversion makes
+            # HEC-RAS 7 show a modal notice that nobody can answer in a
+            # non-interactive session; refuse before any mutation or launch.
+            from ._legacy_bridge_preflight import legacy_bridge_conversion_blocker
+            _bridge_blocker = legacy_bridge_conversion_blocker(
+                compute_plan_path,
+                ras_exe=getattr(compute_ras, "ras_exe_path", None),
+            )
+            if _bridge_blocker:
+                raise RuntimeError(_bridge_blocker)
 
             # Plan-file execution settings are mutations. Apply them only
             # after every skip path has committed to an actual run.
@@ -7720,6 +7766,8 @@ class RasCmdr:
             ...     "01", ras_exe_dir="/opt/hecras/6.7-beta5"
             ... )
         """
+        # Reject an invalid explicit limit before any process or file work.
+        timeout_sec = validate_time_limit(timeout_sec, "timeout_sec")
         ras_obj = ras_object if ras_object is not None else ras
         ras_obj.check_initialized()
 
@@ -8445,6 +8493,8 @@ class RasCmdr:
             FileNotFoundError: If the ``RasGeomPreprocess`` binary or the
                 ``.tmp.hdf``/``.x##`` prerequisites are missing.
         """
+        # Reject an invalid explicit limit before the in-place .tmp.hdf run.
+        timeout_sec = validate_time_limit(timeout_sec, "timeout_sec")
         ras_obj = ras_object if ras_object is not None else ras
         ras_obj.check_initialized()
 

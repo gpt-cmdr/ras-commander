@@ -1518,23 +1518,39 @@ def _launch_rasmapper_worker(
     configure_rasmapper_gdal_bridge(install)
     worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
     command = [sys.executable, "-I", str(worker), str(install), *arguments]
+    # The wait has no time limit, so it must end exactly when the worker
+    # process ends. Output goes to files, not pipes: a pipe read waits for
+    # every inherited handle to close, so a native descendant of a crashed
+    # worker could otherwise keep the call blocked after the worker died.
+    # The worker also disables Windows crash dialogs, so a native crash ends
+    # the process (nonzero exit) instead of parking it on a modal.
+    io_dir = Path(tempfile.mkdtemp(prefix="ras-commander-worker-io-"))
+    stdout_path = io_dir / "stdout.txt"
+    stderr_path = io_dir / "stderr.txt"
     try:
-        return subprocess.run(
-            command,
-            cwd=str(Path(cwd).absolute()),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS,
-            check=False,
-            # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
-            env=rasmapper_host_environment(1),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"{description} exceeded {exc.timeout} seconds."
-        ) from exc
+        with open(stdout_path, "wb") as stdout_file, open(stderr_path, "wb") as stderr_file:
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=str(Path(cwd).absolute()),
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS,
+                    check=False,
+                    # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
+                    env=rasmapper_host_environment(1),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"{description} exceeded {exc.timeout} seconds."
+                ) from exc
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+    finally:
+        # A surviving descendant may still hold the files open on Windows.
+        shutil.rmtree(io_dir, ignore_errors=True)
+    return subprocess.CompletedProcess(command, completed.returncode, stdout, stderr)
 
 
 def _output_tail(text: str, max_lines: int = 40, max_chars: int = 4000) -> str:

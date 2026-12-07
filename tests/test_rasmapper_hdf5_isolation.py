@@ -52,7 +52,9 @@ def _fake_worker(monkeypatch, response=None, *, returncode=0, stderr=""):
                 response if isinstance(response, str) else json.dumps(response),
                 encoding="utf-8",
             )
-        return SimpleNamespace(returncode=returncode, stdout="", stderr=stderr)
+        # The launcher redirects worker output to files, not pipes.
+        kwargs["stderr"].write(stderr.encode("utf-8"))
+        return SimpleNamespace(returncode=returncode)
 
     monkeypatch.setattr(native.subprocess, "run", run)
     return calls
