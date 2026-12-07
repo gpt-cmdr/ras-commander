@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from numbers import Number
 from pathlib import Path
@@ -41,6 +42,7 @@ from .ComputeResults import GeometryPreprocessResult, PreprocessResult
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
+from .RasDialogWatchdog import _start_launch_dialog_watchdog
 from ._time_budget import deadline_after, describe_limit, validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import ras
@@ -186,6 +188,7 @@ class RasPreprocess:
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
         dialog_watchdog: bool = True,
+        require_dialog_watchdog: bool = False,
         acknowledge_bridge_reprocess: bool = False,
         require_pre_solve: bool = False,
     ) -> PreprocessResult:
@@ -293,11 +296,13 @@ class RasPreprocess:
                 preprocessing until ``max_wait`` expires. It watches only the
                 processes this call launches and their descendants, never
                 other HEC-RAS sessions on the host. It never accepts
-                the TCU wizard; see ``accept_tcu``. Requires pywin32; without
-                it a warning is logged and preprocessing proceeds unwatched.
+                the TCU wizard. The watchdog requires pywin32. A launch in
+                Windows session 0 without an active watchdog logs a warning.
                 psutil is a separate requirement of every preprocessing run,
                 whatever this setting: without it ``preprocess_plan`` returns
                 a failed result before launching HEC-RAS.
+            require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
+                if the dialog watchdog cannot run (default False).
 
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.
@@ -336,47 +341,28 @@ class RasPreprocess:
                 "dialog watchdog"
             )
         lifecycle = SinglePlanLaunchLifecycle()
-        # Created here and started just before the launch, so every exit path
-        # below stops it after owned processes have been stopped.
-        watchdog = None
-        if dialog_watchdog:
-            from .RasDialogWatchdog import DialogWatchdog
-
-            # One watchdog for the whole launch. Only this launch and its
-            # repair processes: never answer a dialog raised by another
-            # HEC-RAS session on the host. With acknowledge_bridge_reprocess
-            # the same watchdog also answers the exact bridge-reprocess
-            # notice with OK and records the acknowledgement.
-            if acknowledge_bridge_reprocess:
-                watchdog = DialogWatchdog(
-                    owned_only=True,
-                    allowed_dialog=_BRIDGE_REPROCESS_DIALOG,
-                    dismiss_others=True,
-                )
-            else:
-                watchdog = DialogWatchdog(owned_only=True)
-        try:
-            return RasPreprocess._preprocess_plan_lifecycle(
-                plan_number,
-                ras_object,
-                max_wait,
-                clear_existing,
-                fix_line_endings,
-                require_linux_solver_ready,
-                accept_tcu=accept_tcu,
-                precipitation_repair_attempts=precipitation_repair_attempts,
-                precipitation_repair_timeout=precipitation_repair_timeout,
-                require_pre_solve=require_pre_solve,
-                lifecycle=lifecycle,
-                watchdog=watchdog,
-            )
-        finally:
+        with ExitStack() as cleanup:
             try:
+                return RasPreprocess._preprocess_plan_lifecycle(
+                    plan_number,
+                    ras_object,
+                    max_wait,
+                    clear_existing,
+                    fix_line_endings,
+                    require_linux_solver_ready,
+                    accept_tcu=accept_tcu,
+                    precipitation_repair_attempts=precipitation_repair_attempts,
+                    precipitation_repair_timeout=precipitation_repair_timeout,
+                    require_pre_solve=require_pre_solve,
+                    lifecycle=lifecycle,
+                    cleanup=cleanup,
+                    dialog_watchdog=dialog_watchdog,
+                    require_dialog_watchdog=require_dialog_watchdog,
+                    acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
+                )
+            finally:
                 if lifecycle.pending:
                     lifecycle.finish()
-            finally:
-                if watchdog is not None:
-                    watchdog.stop()
 
     @staticmethod
     def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
@@ -408,7 +394,10 @@ class RasPreprocess:
         precipitation_repair_timeout: Optional[int] = None,
         require_pre_solve: bool = False,
         lifecycle: SinglePlanLaunchLifecycle,
-        watchdog=None,
+        cleanup: ExitStack,
+        dialog_watchdog: bool,
+        require_dialog_watchdog: bool,
+        acknowledge_bridge_reprocess: bool,
     ) -> PreprocessResult:
         """Run one owned preprocessing launch; see :meth:`preprocess_plan`."""
         if not isinstance(require_linux_solver_ready, bool):
@@ -599,6 +588,20 @@ class RasPreprocess:
                 elapsed_seconds=time.time() - start_time,
             )
 
+        # The same owned watchdog handles the launch and any repair processes.
+        watchdog_options = {}
+        if acknowledge_bridge_reprocess:
+            watchdog_options = dict(allowed_dialog=_BRIDGE_REPROCESS_DIALOG, dismiss_others=True)
+        watchdog = _start_launch_dialog_watchdog(
+            enabled=dialog_watchdog,
+            required=require_dialog_watchdog,
+            operation="preprocessing",
+            plan_number=plan_num,
+            **watchdog_options,
+        )
+        if watchdog is not None:
+            cleanup.callback(watchdog.stop)
+
         # HEC-RAS 7.0.2 computes the project's listed plans in order and
         # ignores the plan argument and Current Plan. Expose only the
         # requested plan for this owned launch; make_result and the enclosing
@@ -673,11 +676,6 @@ class RasPreprocess:
         logger.info("Starting HEC-RAS preprocessing for plan %s", plan_num)
         logger.debug(f"Command: {cmd}")
 
-        # Launch HEC-RAS. The watchdog runs from here until preprocess_plan
-        # returns, so modal dialogs from Ras.exe, its RasProcess.exe children
-        # and any CompletePreProcess repair cannot block until max_wait.
-        if watchdog is not None:
-            watchdog.start()
         try:
             process = subprocess.Popen(
                 cmd,
