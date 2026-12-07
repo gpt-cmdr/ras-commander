@@ -39,10 +39,16 @@ alone does not identify a development checkout.
     `RasPreprocess` BCO handoff wait fails when the launcher exited and no
     launch-owned `Ras.exe`, `CompletePreProcess` writer, or solver remains
     for the writer quiescence window, or after 50 consecutive process
-    inventory failures. An orphaned solver keeps the wait alive until it
-    exits. The `RasCmdr` asynchronous `RasUnsteady.exe` wait raises
+    inventory failures. Either failure ends exactly the launch-owned
+    HEC-RAS processes; when their shutdown cannot be proved, the error says
+    `PREPROCESS_SHUTDOWN_UNCONFIRMED` and the new
+    `PreprocessResult.shutdown_confirmed` field is `False`. An orphaned
+    solver keeps the wait alive until it exits. The `RasCmdr` asynchronous `RasUnsteady.exe` wait raises
     `ASYNC_SOLVER_SUPERVISION_FAILED` after 12 consecutive inspection
-    failures while the `.tmp.hdf` remains. `GeomPreprocessor` stops waiting
+    failures while the `.tmp.hdf` remains. When a run cannot confirm that
+    its solver stopped, `compute_test_mode` and `compute_parallel` keep
+    that folder, mark it `worker_folder_unsafe`, publish nothing from it,
+    and run no further plans in it (`worker_reuse_blocked`). `GeomPreprocessor` stops waiting
     when a preprocessing child fails and ends the remaining owned children.
     The RASMapper property-table worker sends output to files rather than
     pipes and suppresses Windows crash dialogs, so a crashed worker exits

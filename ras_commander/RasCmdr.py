@@ -2889,6 +2889,31 @@ class RasCmdr:
     _ASYNC_SOLVER_INSPECTION_FAILURE_LIMIT = 12
 
     @staticmethod
+    def _execution_left_folder_unsafe(details: Dict[str, Any]) -> bool:
+        """Return True when a plan run may have left a solver in its folder.
+
+        A folder is unsafe to delete or reuse when solver shutdown was not
+        confirmed: quiescence was reported False, an exact-plan cancellation
+        did not confirm quiescence, or a runtime limit expired without a
+        confirmed cancellation.
+        """
+        cancellation = details.get("cancellation_details")
+        return bool(
+            details.get("solver_quiescence_confirmed") is False
+            or (
+                isinstance(cancellation, dict)
+                and cancellation.get("quiescence_confirmed") is not True
+            )
+            or (
+                details.get("runtime_timed_out") is True
+                and not (
+                    isinstance(cancellation, dict)
+                    and cancellation.get("quiescence_confirmed") is True
+                )
+            )
+        )
+
+    @staticmethod
     def _wait_for_async_plan_completion(
         plan_number: Union[str, Number],
         ras_object: 'RasPrj',
@@ -6478,15 +6503,7 @@ class RasCmdr:
                         details = getattr(computed, "execution_details", None)
                         details = dict(details) if isinstance(details, dict) else {}
                         outcomes[plan_num] = (bool(computed), details)
-                        cancellation = details.get("cancellation_details")
-                        blocked = (
-                            details.get("solver_quiescence_confirmed") is False
-                            or (isinstance(cancellation, dict)
-                                and cancellation.get("quiescence_confirmed") is not True)
-                            or (details.get("runtime_timed_out") is True
-                                and not (isinstance(cancellation, dict)
-                                         and cancellation.get("quiescence_confirmed") is True))
-                        )
+                        blocked = RasCmdr._execution_left_folder_unsafe(details)
                     except Exception as exc:
                         # An unexpected escape cannot establish whether this
                         # folder is safe to reuse; leave subsequent plans alone.
@@ -6648,6 +6665,7 @@ class RasCmdr:
                             execution_results[plan_num] = False
                             details = execution_details_by_plan.setdefault(plan_num, {})
                             details["retained_worker_folder"] = retained_worker_folder
+                            details["worker_folder_unsafe"] = True
                             details.setdefault("failure_stage", "worker_not_quiescent")
                         logger.warning("Retained non-quiescent worker folder: %s", worker_folder)
                         continue
@@ -7281,9 +7299,23 @@ class RasCmdr:
 
             execution_results = {}
             execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
+            # Set when a plan run cannot prove its solver stopped. The test
+            # folder is then never reused, published from, or deleted.
+            test_folder_unsafe_plan: Optional[str] = None
             logger.info("Running selected plans sequentially...")
             for _, plan in ras_compute_plan_entries.iterrows():
                 current_plan_number = plan["plan_number"]
+                if test_folder_unsafe_plan is not None:
+                    execution_results[current_plan_number] = False
+                    execution_details_by_plan[current_plan_number] = {
+                        "calculation_attempted": False,
+                        "failure_stage": "worker_reuse_blocked",
+                        "failure_detail": (
+                            f"Plan {test_folder_unsafe_plan} did not confirm "
+                            "solver shutdown in the shared test folder"
+                        ),
+                    }
+                    continue
                 artifact_paths = get_plan_result_artifact_paths(
                     current_plan_number,
                     ras_object=compute_ras,
@@ -7327,13 +7359,24 @@ class RasCmdr:
                     execution_details_by_plan[current_plan_number] = (
                         dict(details) if isinstance(details, dict) else {}
                     )
+                    if RasCmdr._execution_left_folder_unsafe(
+                        execution_details_by_plan[current_plan_number]
+                    ):
+                        test_folder_unsafe_plan = current_plan_number
                     if compute_result:
                         logger.debug(f"Successfully computed plan {current_plan_number}")
                     else:
                         logger.error(f"Failed to compute plan {current_plan_number}")
                 except Exception as e:
+                    # An unexpected escape cannot establish whether the
+                    # folder is safe to reuse.
                     execution_results[current_plan_number] = False
-                    execution_details_by_plan[current_plan_number] = {}
+                    execution_details_by_plan[current_plan_number] = {
+                        "failure_stage": "worker_execution_exception",
+                        "failure_type": type(e).__name__,
+                        "failure_detail": str(e),
+                    }
+                    test_folder_unsafe_plan = current_plan_number
                     logger.error(f"Error computing plan {current_plan_number}: {str(e)}")
                 finally:
                     end_time = time.time()
@@ -7355,6 +7398,25 @@ class RasCmdr:
                 project_folder,
             )
             artifact_files_copied = 0
+            retained_test_folder = str(
+                compute_folder.resolve(strict=False)
+            )
+            if test_folder_unsafe_plan is not None:
+                for current_plan_number in execution_results:
+                    execution_results[current_plan_number] = False
+                    details = execution_details_by_plan.setdefault(
+                        current_plan_number, {}
+                    )
+                    details["retained_test_folder"] = retained_test_folder
+                    details["worker_folder_unsafe"] = True
+                    details.setdefault("failure_stage", "worker_not_quiescent")
+                logger.critical(
+                    "Retained unsafe test folder because plan %s did not "
+                    "confirm solver shutdown; no results were published and "
+                    "no further plans ran there: %s",
+                    test_folder_unsafe_plan,
+                    compute_folder,
+                )
             promotion_candidates = sorted(
                 plan_number
                 for plan_number, succeeded in execution_results.items()
@@ -7399,10 +7461,9 @@ class RasCmdr:
                     promotion_gate_evidence["promotion_lock"] = (
                         promotion_lock_evidence
                     )
-            retained_test_folder = str(
-                compute_folder.resolve(strict=False)
+            retain_test_folder = (
+                not promotion_allowed or test_folder_unsafe_plan is not None
             )
-            retain_test_folder = not promotion_allowed
             if not promotion_allowed:
                 promotion_candidate_set = set(promotion_candidates)
                 for current_plan_number in execution_results:

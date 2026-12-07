@@ -810,6 +810,43 @@ class RasPreprocess:
                     ),
                 )
             )
+            def stop_exact_launch(error: str) -> Tuple[Optional[bool], str]:
+                # A failed handoff must not leave a detached exact-plan
+                # writer holding model files. Stop only processes proven to
+                # belong to this launch, and report when that cannot be
+                # proved (for example, when process inventory keeps failing).
+                if process.poll() is None:
+                    RasPreprocess._terminate_process_tree(process)
+                stopped, surviving = (
+                    RasPreprocess._terminate_exact_preprocess_residue(
+                        project_file=prj_file,
+                        plan_file=plan_file,
+                        tmp_hdf=tmp_hdf,
+                        started_at=start_time,
+                    )
+                )
+                if stopped:
+                    logger.warning(
+                        "Stopped exact-plan preprocessing residue for plan "
+                        "%s after a failed handoff: %s",
+                        plan_num,
+                        ", ".join(str(pid) for pid in stopped),
+                    )
+                if surviving or process.poll() is None:
+                    detail = (
+                        "process inventory failed"
+                        if -1 in surviving
+                        else "surviving PIDs: "
+                        + ", ".join(str(pid) for pid in surviving)
+                    ) if surviving else "the launcher did not exit"
+                    error = (
+                        f"{error}. PREPROCESS_SHUTDOWN_UNCONFIRMED: shutdown "
+                        "of exact launch-owned HEC-RAS processes could not "
+                        f"be proved ({detail})."
+                    )
+                    return False, error
+                return True, error
+
             if handoff_ready:
                 signal_source = "bco_completepreprocess_writer_quiescent"
                 logger.info(
@@ -817,32 +854,32 @@ class RasPreprocess:
                     "before post-cleanup artifact quiescence"
                 )
             elif handoff_failure is not None:
-                if process.poll() is None:
-                    RasPreprocess._terminate_process_tree(process)
+                shutdown_confirmed, error = stop_exact_launch(handoff_failure)
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     signal_source="launch_exited_without_handoff",
-                    error=handoff_failure,
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
                     elapsed_seconds=time.time() - start_time,
                 )
 
             if signal_source == "bco":
-                if process.poll() is None:
-                    RasPreprocess._terminate_process_tree(process)
+                shutdown_confirmed, error = stop_exact_launch(
+                    "HEC-RAS reported the BCO computation-start marker, but an "
+                    "exact launch-owned CompletePreProcess writer was not "
+                    "observed to exit with quiescent artifacts before the "
+                    f"preprocessing timeout ({describe_limit(max_wait)})."
+                )
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     signal_source="timeout",
                     timed_out=True,
-                    error=(
-                        "HEC-RAS reported the BCO computation-start marker, but an "
-                        "exact launch-owned CompletePreProcess writer was not "
-                        "observed to exit with quiescent artifacts before the "
-                        f"preprocessing timeout ({describe_limit(max_wait)})."
-                    ),
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
                     elapsed_seconds=time.time() - start_time,
                 )
 
