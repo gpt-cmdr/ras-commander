@@ -26,13 +26,13 @@ For HEC's descriptions of computation points, triangulation, and the minimum fac
 ## Build and pin the reference mesh
 
 1. Start with a disposable project copy and the target HEC-RAS release. Keep the geometry text, terrain, land cover, and associated files with it.
-2. To regenerate, use RAS Mapper to build and save the mesh. To retain an explicit set of authored computation points in a RAS Commander workflow, use `GeomMesh.write_computation_points` with the complete set in the project's native coordinates. This writes to the geometry text and refreshes the mesh timestamp. Run `RasPreprocess.preprocess_plan` from the copy initialized with HEC-RAS 7.0.2. Verify the resulting geometry and pre-solve bundle. If you already have a verified native mesh from the target release, use it as the reference.
+2. To regenerate, use RAS Mapper to build and save the mesh. To retain an explicit set of authored computation points in a RAS Commander workflow, use `GeomMesh.write_computation_points` with the complete set in the project's native coordinates. This writes to the geometry text and refreshes the mesh timestamp. Run `RasPreprocess.preprocess_plan` from the copy initialized with the target HEC-RAS release. Verify the resulting geometry and pre-solve bundle. If you already have a verified native mesh from the target release, use it as the reference.
 3. Archive the verified `*.g##.hdf` and its SHA-256. Record the geometry and supporting input identities, HEC-RAS build, and how the reference was generated. Treat this archived HDF as read-only. Use a byte-for-byte copy in each working project and verify its checksum before preprocessing.
-4. After preprocessing, check the ordered arrays in the geometry used by the run. When the comparison fails, resolve the mesh difference before comparing indexed results. Use one frozen geometry for an equivalence claim. To study mesher repeatability itself, compare separately generated meshes as a distinct experiment.
+4. After preprocessing, check the ordered arrays in the bundle that the run consumed. Use a retained execution bundle or a run receipt that identifies the consumed bundle by SHA-256. When the comparison fails, resolve the mesh difference before comparing indexed results. Use one frozen geometry for an equivalence claim. To study mesher repeatability itself, compare separately generated meshes as a distinct experiment.
 
 ### Compare ordered topology arrays
 
-The example uses the BaldEagleCrkMulti2D file names. Substitute the reference HDF and the pre-solve `*.p##.tmp.hdf` that RAS Commander produced for your run. `HdfMesh.get_mesh_geometry_inventory` reads the selected datasets in order and returns their native dtype, shape, and SHA-256. Coordinate values retain the source project CRS and units.
+The example uses the BaldEagleCrkMulti2D file names. Substitute the reference HDF and the pre-solve `*.p##.tmp.hdf` you want to verify. The check compares these two files. For a run equivalence claim, use the prepared bundle retained by that execution or verify that its SHA-256 matches the bundle the run consumed. `HdfMesh.get_mesh_geometry_inventory` reads the selected datasets in order and returns their native dtype, shape, and SHA-256. Coordinate values retain the source project CRS and units.
 
 ```python
 import hashlib
@@ -50,7 +50,10 @@ print("Reference HDF SHA-256", digest.hexdigest())
 
 base = "Geometry/2D Flow Areas"
 areas = sorted(HdfMesh.get_mesh_area_names(reference))
-if areas != sorted(HdfMesh.get_mesh_area_names(prepared)):
+prepared_areas = sorted(HdfMesh.get_mesh_area_names(prepared))
+if not areas or not prepared_areas:
+    raise ValueError("Both files must contain a readable 2D flow area inventory")
+if areas != prepared_areas:
     raise ValueError("2D flow area names differ")
 
 area_arrays = (
@@ -83,7 +86,7 @@ if changed.any():
     raise ValueError(f"2D mesh arrays differ: {expected.loc[changed, 'dataset_path'].tolist()}")
 ```
 
-A missing requested dataset fails the check. If an HEC-RAS release uses a different layout, resolve the corresponding array paths and record the scope of the comparison. Compare terrain-derived quantities such as `Cells Minimum Elevation` after confirming that the cells and faces correspond. The HDF checksum identifies the frozen file. The array check verifies the geometry used in a run even if serialization changes unrelated bytes.
+A missing requested dataset fails the check. If an HEC-RAS release uses a different layout, resolve the corresponding array paths and record the scope of the comparison. Compare terrain-derived quantities such as `Cells Minimum Elevation` after confirming that the cells and faces correspond. The HDF checksum identifies the frozen file. The array check verifies the ordered datasets in the selected bundle even if serialization changes unrelated bytes.
 
 ### Compare the internal land-cover records by value
 
