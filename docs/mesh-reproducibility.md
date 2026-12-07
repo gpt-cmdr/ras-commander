@@ -14,12 +14,12 @@ The dated reuse check requires a readable named 2D flow area in the geometry HDF
 
 | HEC-RAS release | Date comparison |
 | --- | --- |
-| 7.0.1 | String equality in the current culture, ignoring case |
-| 7.0.2 | Exact equality of the stored and supplied date-time values after both pass through the HEC-DSS date parser |
+| 7.0.1 | String equality with `StringComparison.CurrentCultureIgnoreCase` |
+| 7.0.2 | Exact `DateTime.Equals` comparison after both date strings pass through `DSS.ConvertFromDSSDateTime` |
 
 In 7.0.2, the parser removes spaces and colons. An omitted zero seconds field, an explicit `.000`, and DSS `24:00:00` for midnight at the start of the next day can compare equal to other forms of the same time. An unrecognized three-letter month can resolve to January. Date and number parsing still use the current culture.
 
-If the group and version checks pass, an absent `Data Date` and an empty caller date can both parse to the same invalid-date value and count as a cache hit in 7.0.2. Their strings differ under the 7.0.1 check. Verify the compiled topology when dates are missing or invalid.
+If the group and version checks pass, an absent `Data Date` uses the fallback string `No Date`. That fallback and an empty caller date both parse to `DateTime.MinValue` and count as a cache hit in 7.0.2. Their strings differ under the 7.0.1 check. Verify the compiled topology when dates are missing or invalid.
 
 The equality check has zero time tolerance and uses the date values without time-zone conversion or a filesystem modification time check. `RasPreprocess.preprocess_plan(clear_existing=True)` clears stale plan preprocessing files. Refreshing those files can preserve the geometry mesh cache.
 
