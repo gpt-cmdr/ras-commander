@@ -1302,13 +1302,21 @@ class TestDomainContainmentAudit:
     def test_boundary_connection_option_does_not_shift_positional_arguments(self):
         import inspect
 
-        names = list(inspect.signature(GeomMesh.audit_domain_containment).parameters)
-        assert names[-1] == "allow_boundary_connections"
-        # generate()/generate_all() append max_midpoint_attempts after the
-        # boundary-connection option so existing positional callers are unaffected.
-        for fn in (GeomMesh.generate, GeomMesh.generate_all):
+        # New options are appended in order, so existing positional calls keep
+        # their meaning: allow_boundary_connections, then max_midpoint_attempts
+        # (#852), then premesh_policy.
+        tails = {
+            GeomMesh.audit_domain_containment: ["allow_boundary_connections"],
+            GeomMesh.generate: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+            ],
+            GeomMesh.generate_all: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+            ],
+        }
+        for fn, tail in tails.items():
             names = list(inspect.signature(fn).parameters)
-            assert names[-2:] == ["allow_boundary_connections", "max_midpoint_attempts"], fn.__name__
+            assert names[-len(tail):] == tail, fn.__name__
 
     def test_boundary_condition_lines_do_not_fail_mesh_feature_gate(self, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(
