@@ -39,19 +39,27 @@ For HEC's descriptions of computation points, triangulation, and the minimum fac
    import h5py
    from ras_commander import GeomParser, HdfMesh
 
-   text_file = Path("BaldEagleDamBrk.g01")
-   pinned_hdf = Path("BaldEagleDamBrk.g01.hdf")
+   text_file = Path("BaldEagleDamBrk.g03")
+   pinned_hdf = Path("BaldEagleDamBrk.g03.hdf")
    key = "Storage Area 2D PointsPerimeterTime"
    text_dates = {}
    area = None
-   for line in text_file.read_text(encoding="utf-8-sig").splitlines():
+   raw_text = text_file.read_bytes()
+   try:
+       text = raw_text.decode("utf-8-sig")
+   except UnicodeDecodeError:
+       text = raw_text.decode("cp1252")
+   for line in text.splitlines():
        if line.startswith("Storage Area="):
            area = GeomParser.extract_keyword_value(line, "Storage Area").split(",", 1)[0].strip()
        elif area and line.startswith(f"{key}="):
            text_dates[area] = GeomParser.extract_keyword_value(line, key)
 
+   areas = HdfMesh.get_mesh_area_names(pinned_hdf)
+   if not areas:
+       raise ValueError(f"No readable 2D flow areas in {pinned_hdf}")
    with h5py.File(pinned_hdf, "r") as hdf:
-       for area in HdfMesh.get_mesh_area_names(pinned_hdf):
+       for area in areas:
            cached = hdf[f"Geometry/2D Flow Areas/{area}"].attrs.get("Data Date")
            if isinstance(cached, bytes):
                cached = cached.decode("ascii")
