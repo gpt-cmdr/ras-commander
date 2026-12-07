@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasUtils.relocate_project_reference` rewrites one delivered plan path.**
+  On a caller-owned project copy, it changes exactly one `Plan File=` record
+  (for example `Plan File=.\delivered\Model.p01`) to the canonical
+  `Plan File=p01` once the plan sits beside the project. The target plan must
+  match an explicit SHA-256. Every other project byte, the encoding, and each
+  record terminator are preserved; the plan file is unchanged. The function
+  writes a byte-exact backup, publishes atomically, and returns a hash receipt.
+  It does not require an initialized project or a HEC-RAS installation.
+
 - **Native preprocessing and solver waits have no time limit by default.**
   Example models can take one to two hours to preprocess, so wall-clock
   defaults stopped valid runs. Each default below is now `None`, which means
