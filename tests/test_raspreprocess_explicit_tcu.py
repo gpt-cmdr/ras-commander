@@ -74,6 +74,23 @@ def test_ambiguous_ras_descendants_refuse_assent(probe, monkeypatch):
     assert "exactly one witnessed" in reason
 
 
+def test_explicit_tcu_can_use_the_direct_debug_launch_root(probe, monkeypatch):
+    root = psutil.Process(1234)
+    root.name = lambda: "Ras.exe"
+    root.exe = lambda: str(probe["ras_exe"])
+    root.children = lambda recursive: []
+    calls = []
+
+    def accept(pid, **kwargs):
+        calls.append((pid, kwargs["expected_create_time"]))
+        return {"dialog_closed": True}
+
+    monkeypatch.setattr(RasTcu, "accept_running_terms", accept)
+    assert RasPreprocess._preprocessing_tcu_probe(**probe, direct_ras_launch=True) is None
+    assert calls == [(root.pid, root.create_time())]
+    assert probe["receipts"][0]["success"] is True
+
+
 def test_changed_descendant_ancestry_refuses_assent(probe, monkeypatch):
     psutil.Process(5678).parents = lambda: []
     monkeypatch.setattr(RasTcu, "accept_running_terms", lambda *_a, **_k: pytest.fail("Lost ancestry"))
