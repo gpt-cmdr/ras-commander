@@ -26,7 +26,7 @@ WSE is the maximum absolute water surface elevation difference across the compar
 
 ### Muncie, p03 breach-disabled Diffusion Wave
 
-This Diffusion Wave variant uses the HEC **Unsteady Run with 2D 50ft Grid** plan with its levee breach disabled and detailed output enabled. The source core setting resolved to eight 1D cores and four cores per 2D flow area.
+This Diffusion Wave study variant derives from the HEC **Unsteady Run with 2D 50ft Grid** plan. The study disabled the levee breach and enabled detailed computation logging (`Write Detailed`). The source core setting resolved to eight 1D cores and four cores per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -39,7 +39,7 @@ All 172 compared result datasets matched bitwise. The core-count contrasts chang
 
 ### BaldEagleCrkMulti2D, p19
 
-The HEC plan is **SA to 2D Dam Break Run**. The study kept the stock active dam breach and enabled detailed output. The source core setting resolved to eight 1D cores and eight per 2D flow area.
+This study variant derives from the HEC **SA to 2D Dam Break Run** plan. The study enabled detailed computation logging (`Write Detailed`) for the active dam breach case. The source core setting resolved to eight 1D cores and eight per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -50,7 +50,7 @@ The HEC plan is **SA to 2D Dam Break Run**. The study kept the stock active dam 
 
 ### BaldEagleCrkMulti2D, p17
 
-The study used the stock HEC **2D to 1D No Dam** coupled flow plan with its geometry frozen after preparation. The source core setting resolved to eight 1D cores and eight per 2D flow area.
+This study variant derives from the HEC **2D to 1D No Dam** coupled-flow plan. Preparation upgraded its geometry HDF to 7.0.2 and froze it for the study. The study enabled detailed computation logging (`Write Detailed`). The source core setting resolved to eight 1D cores and eight per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
