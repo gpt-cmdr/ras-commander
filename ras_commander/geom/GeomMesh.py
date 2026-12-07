@@ -210,6 +210,37 @@ def _load_dlls(hecras_dir: Optional[str | Path] = None) -> None:
     logger.debug("RasMapperLib DLLs loaded")
 
 
+def _run_geometry_association_command(
+    hdf_path: Path,
+    command_paths: dict[str, Path],
+    hecras_dir: str | Path | None = None,
+) -> None:
+    """Run ``SetGeometryAssociationCommand`` in the isolated RASMapper worker.
+
+    ``command_paths`` maps command property names, such as
+    ``TerrainFilename``, to existing artifact paths. The worker process loads
+    HEC-RAS's own HDF5 runtime, not the HDF5 build bundled with h5py.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("GeomMesh requires Windows (RasMapperLib is Windows-only)")
+    from .._landcover_native import run_rasmapper_request
+
+    install = Path(hecras_dir) if hecras_dir is not None else _find_hecras_dir()
+    hdf_path = Path(hdf_path).absolute()
+    run_rasmapper_request(
+        install,
+        "set_geometry_association",
+        {
+            "geometry_hdf_path": str(hdf_path),
+            "properties": {
+                name: str(Path(path).absolute())
+                for name, path in command_paths.items()
+            },
+        },
+        cwd=hdf_path.parent,
+    )
+
+
 def _imports():
     """Return namespace dict with .NET types (deferred until DLLs loaded)."""
     from RasMapperLib import (  # type: ignore
@@ -1842,10 +1873,18 @@ def _decode_hdf_text(value: Any) -> str:
 def _read_mesh_metadata_from_text(
     geom_text_path: Path,
 ) -> dict[str, dict[str, float | int | None]]:
-    """Read per-2D-area mesh seed count and spacing from geometry text."""
+    """Read per-2D-area mesh seed count and spacing from geometry text.
+
+    Only 2D flow areas are returned. A 1D storage area (``Storage Area
+    Is2D=0``) can keep point-generation data and computation points from an
+    earlier 2D definition; HEC-RAS never compiles it into
+    ``Geometry/2D Flow Areas``, so it is excluded. Blocks without an ``Is2D``
+    record keep the previous behavior.
+    """
     text = geom_text_path.read_text(encoding="utf-8", errors="replace")
     metadata: dict[str, dict[str, float | int | None]] = {}
     current_area: str | None = None
+    not_2d: set[str] = set()
 
     for line in text.splitlines():
         if line.startswith("Storage Area="):
@@ -1861,6 +1900,17 @@ def _read_mesh_metadata_from_text(
             continue
 
         if current_area is None:
+            continue
+
+        if line.startswith("Storage Area Is2D="):
+            try:
+                is_2d = int(line.split("=", 1)[1].strip()) == -1
+            except ValueError:
+                is_2d = False
+            if is_2d:
+                not_2d.discard(current_area)
+            else:
+                not_2d.add(current_area)
             continue
 
         if line.startswith("Storage Area Point Generation Data="):
@@ -1879,7 +1929,7 @@ def _read_mesh_metadata_from_text(
             except (IndexError, ValueError):
                 metadata[current_area]["seed_count"] = None
 
-    return metadata
+    return {name: area for name, area in metadata.items() if name not in not_2d}
 
 
 def _read_mesh_metadata_from_hdf(
@@ -5409,7 +5459,10 @@ class GeomMesh:
 
         This wraps RasMapperLib's ``SetGeometryAssociationCommand`` and writes
         attributes under ``/Geometry`` in the compiled ``.g##.hdf``. It does
-        not create or refresh a missing geometry HDF.
+        not create or refresh a missing geometry HDF. The command runs in a
+        separate Python process that loads the HDF5 runtime from the HEC-RAS
+        ``bin64`` folder, so an HDF5 library already loaded by h5py in the
+        calling process does not affect it.
 
         Args:
             geom_number: Geometry number, .g## text path, or .g##.hdf path.
@@ -5467,21 +5520,14 @@ class GeomMesh:
             resolve_paths=False,
         )
 
-        _load_dlls(hecras_dir)
-        from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
-
-        cmd = SetGeometryAssociationCommand()
-        cmd.GeometryFilename = str(hdf_path)
-        for key, resolved_path in resolved_paths.items():
-            command_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
-            setattr(cmd, command_property, str(resolved_path))
-
-        try:
-            cmd.Execute(None)
-        except Exception as exc:
-            raise RuntimeError(
-                f"SetGeometryAssociationCommand failed for {hdf_path.name}: {exc}"
-            ) from exc
+        _run_geometry_association_command(
+            hdf_path,
+            {
+                _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]: resolved_path
+                for key, resolved_path in resolved_paths.items()
+            },
+            hecras_dir,
+        )
 
         if validate:
             _validate_geometry_association(hdf_path, resolved_paths)
@@ -5737,6 +5783,7 @@ class GeomMesh:
         max_parent_seed_loss_fraction: float = 0.001,
         max_area_loss_fraction: float = 0.001,
         allow_extended_connection_support: bool = False,
+        seed_only: bool = False,
     ) -> ComputationPointRepairPlan:
         """Preview bounded native repair of supplied seeds without changing text.
 
@@ -5764,6 +5811,15 @@ class GeomMesh:
                 repair, between zero and one; default 0.001 (0.1 percent).
             allow_extended_connection_support: Audit verified extended connection
                 footprints as supported by GeomLateral.classify_connections.
+            seed_only: Edit seeds only and validate at the area's own face-length
+                ratio. The perimeter is never changed. MaxFaces repairs add midpoint
+                seeds as in the default mode. A FacePerimeterConnectionError removes
+                the supplied seeds that native ``BadIndexes`` names, within
+                ``max_parent_seed_loss_fraction``. The repair fails when native
+                reports none. The ratio is the area's ``2D Face Min Length Ratio``,
+                or 0.05, the HEC-RAS default, when the text sets none.
+                ``evidence["ratio_source"]`` records the source. Default False: the
+                three-ratio ladder and perimeter repairs are unchanged.
 
         Returns:
             Identity-bound plan with original/final seeds, removed vertices,
@@ -5782,6 +5838,7 @@ class GeomMesh:
         return _plan(
             geom_number, computation_points, mesh_name, mesh_index, hecras_dir, ras_object,
             max_parent_seed_loss_fraction, max_area_loss_fraction, allow_extended_connection_support,
+            seed_only=seed_only,
         )
 
     @staticmethod
@@ -6012,6 +6069,7 @@ class GeomMesh:
         require_complete_products: bool = False,
         grid_anchor: Optional[Union[GridAnchor, Tuple[float, float]]] = None,
         allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
     ) -> MeshResult:
         """
@@ -6064,6 +6122,10 @@ class GeomMesh:
                 ratio is written to geometry text and the Mapper workspace.
                 Native geometry preprocessing remains the validation step.
             max_iterations: Maximum fix-and-retry attempts.
+            max_midpoint_attempts: Nonnegative integer limit on successful
+                midpoint insertion rounds across the repair loop (default 5).
+                Zero skips midpoint repair. No-point rounds can escalate the
+                ratio immediately. The overall max_iterations limit still applies.
             hecras_dir: HEC-RAS installation whose RasMapperLib to load
                 (6.0 or later). Defaults to the newest installed release
                 found, regardless of the project's version.
@@ -6132,8 +6194,11 @@ class GeomMesh:
 
         Raises:
             ValueError: The face-length ratio is not positive and finite, or
-                ``premesh_policy`` is not ``"strict"`` or ``"warn"``.
-            TypeError: ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
+            ValueError: The face-length ratio is not positive and finite,
+                max_midpoint_attempts is negative, or ``premesh_policy``
+                is not ``"strict"`` or ``"warn"``.
+            TypeError: max_midpoint_attempts is not an integer (booleans excluded),
+                or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
                 returns ``status="exception"`` with the reason.)
             RuntimeError: A perimeter repair handoff or subsequent mesh retry
@@ -6141,12 +6206,18 @@ class GeomMesh:
                 share the existing ``max_iterations`` bound.
         """
         _check_premesh_policy(premesh_policy)
+        if isinstance(max_midpoint_attempts, bool) or not isinstance(max_midpoint_attempts, int):
+            raise TypeError("max_midpoint_attempts must be a nonnegative integer")
+        if max_midpoint_attempts < 0:
+            raise ValueError("max_midpoint_attempts must be nonnegative")
+
         geom_path = _resolve_geom_text_path(geom_number, ras_object)
 
         result = MeshResult(
             mesh_name=mesh_name or f"<index {mesh_index}>",
             status="error",
             geom_text_path=str(geom_path),
+            max_midpoint_attempts=max_midpoint_attempts,
             premesh_policy=premesh_policy,
         )
 
@@ -6492,7 +6563,6 @@ class GeomMesh:
             ratio_idx = 0
             tier4_count = 0
             midpoint_attempts = 0
-            MAX_MIDPOINT_ATTEMPTS = 5
             duplicate_tolerances = [
                 max(cell_size * 1e-8, 1e-6),
                 max(cell_size * 1e-6, 1e-4),
@@ -6712,7 +6782,7 @@ class GeomMesh:
                 # MaxFaces → add midpoint seeds at current ratio
                 if (
                     state_val == max_faces_val
-                    and midpoint_attempts < MAX_MIDPOINT_ATTEMPTS
+                    and midpoint_attempts < max_midpoint_attempts
                 ):
                     seeds_list = [
                         current_seeds_pm[i]
@@ -6841,6 +6911,7 @@ class GeomMesh:
         robustness_screening: bool = False,
         require_complete_products: bool = False,
         allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
@@ -6877,6 +6948,8 @@ class GeomMesh:
                 by generate(): ``"strict"`` (default) or ``"warn"``.
             robustness_screening: Forward the opt-in screening described by
                 generate(). Currently requires a single 2D flow area.
+            max_midpoint_attempts: Forward the midpoint repair budget
+                described by generate() to every 2D flow area (default 5).
 
         Returns:
             List of MeshResult, one per 2D flow area.
@@ -6915,6 +6988,7 @@ class GeomMesh:
                 refinement_region_constraints=refinement_region_constraints,
                 strict_refinement_containment=strict_refinement_containment,
                 allow_boundary_connections=allow_boundary_connections,
+                max_midpoint_attempts=max_midpoint_attempts,
                 premesh_policy=premesh_policy,
                 robustness_screening=robustness_screening,
                 _require_current_hdf=False,

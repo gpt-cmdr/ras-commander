@@ -89,7 +89,7 @@ def test_monitor_timeout_warning_has_signal_and_debug_path(tmp_path, caplog):
         project_name="TestProject",
         signal_string="Starting Unsteady Flow Computations",
         check_interval=0,
-        max_wait_seconds=0,
+        max_wait_seconds=0.001,
     )
 
     with caplog.at_level(logging.DEBUG, logger="ras_commander.RasBco"):
@@ -99,7 +99,7 @@ def test_monitor_timeout_warning_has_signal_and_debug_path(tmp_path, caplog):
     debug_text = "\n".join(_messages(caplog, logging.DEBUG))
 
     assert warning_messages == [
-        "Monitoring TestProject.bco07 timed out after 0s waiting for "
+        "Monitoring TestProject.bco07 timed out after 0.001s waiting for "
         "'Starting Unsteady Flow Computations'"
     ]
     assert str(tmp_path / "TestProject.bco07") in debug_text

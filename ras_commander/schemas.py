@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.34"
+SCHEMA_VERSION = "1.38"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -135,6 +135,34 @@ DATAFRAME_SCHEMAS = {
                 "description": "Authored seed point; not a compiled mesh cell. All declarations are retained in attrs.declared_counts."
             }
         ]
+    },
+    "rust_preprocess_equivalence": {
+        "description": (
+            "EXPERIMENTAL. One row per 2D flow-area dataset compared between a native HEC-RAS "
+            "geometry HDF and the Rust preprocessor's geometry HDF, from the equivalence harness. "
+            "Values keep the datasets' own units; tolerances are absolute in those units."
+        ),
+        "accessor": "GeomPreprocessor.validate_rust_equivalence(project, geom, work_dir=...).to_dataframe()",
+        "source": "ras_commander.geom._rust_preprocess.RustEquivalenceReport.to_dataframe()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "area", "dtype": "str", "description": "2D flow area name, or the component group of a non-2D row: '1d', 'connectivity', 'pipes' or 'pumps'."},
+            {"name": "dataset", "dtype": "str", "description": "Dataset path below the area group for 2D rows (e.g. 'Faces Area Elevation Values' or 'Infiltration/Curve Number'); for component rows the full HDF path, or a group path ending in ' (attributes)' for a group-attribute comparison."},
+            {"name": "category", "dtype": "str", "description": "'product' (a preprocessing output), 'input' (topology and other datasets neither side should change) or 'carried' (a Stage 2 family dataset the engine does not compute; listed as not compared and outside the verdict)."},
+            {"name": "status", "dtype": "str", "description": "'bitwise', 'within_tolerance', 'matches_other_native_run', 'expected_difference' (explained by a known HEC-RAS defect the engine follows the fix of, such as V-1 against native 7.0.1), 'not_compared' (a carried dataset the engine does not write; coverage evidence outside the verdict), 'different', 'missing_native' or 'missing_rust'."},
+            {"name": "passed", "dtype": "bool", "description": "Whether the dataset counts as equivalent."},
+            {"name": "dtype", "dtype": "str", "description": "Stored dtype of the Rust dataset."},
+            {"name": "values", "dtype": "int64", "description": "Number of values compared."},
+            {"name": "n_different", "dtype": "int64", "description": "Values that are not bitwise equal."},
+            {"name": "max_abs_diff", "dtype": "float64", "description": "Largest absolute difference, in dataset units; inf for shape or row-count mismatches."},
+            {"name": "max_ulp", "dtype": "int64", "description": "Largest float32 units-in-the-last-place distance (0 for non-float32 datasets)."},
+            {"name": "id_kind", "dtype": "str", "description": "'cell', 'face', 'facepoint' or 'row': what ids_different indexes."},
+            {"name": "n_ids_different", "dtype": "int64", "description": "Cells, faces or face points with any difference (Info/Values tables are compared per owner)."},
+            {"name": "ids_different", "dtype": "list[int]", "description": "First differing IDs, up to max_ids."},
+            {"name": "tolerance", "dtype": "float64 | None", "description": "Absolute tolerance applied; None means bitwise."},
+            {"name": "labels", "dtype": "list[str]", "description": "Known native behaviours bearing on the dataset (D-4, D-5, L-1, N-1/N-2) and alternate-native-run matches."},
+        ],
     },
     "taudem_streams": {
         "description": "TauDEM StreamNet stream links, one row per link, in the DEM CRS.",
@@ -323,6 +351,26 @@ DATAFRAME_SCHEMAS = {
             {"name": "storage_area", "dtype": "str", "description": "Associated storage-area name with surrounding whitespace removed."},
             {"name": "coordinates", "dtype": "list[tuple[float, float]]", "description": "Ordered (x, y) vertices in source coordinates and units, without CRS inference or rounding."},
             {"name": "coordinate_count", "dtype": "int", "description": "Declared vertex count, validated against the coordinate payload."},
+        ],
+    },
+    "geometry_junctions": {
+        "description": "1D junction blocks (Junct Name=) from plain-text geometry, in file order.",
+        "accessor": "GeomNetwork.get_junctions(geom_file)",
+        "source": "ras_commander.geom.GeomNetwork.GeomNetwork.get_junctions()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "name", "dtype": "str", "description": "Junction name with surrounding whitespace removed."},
+            {"name": "description", "dtype": "str", "description": "Junct Desc text before the trailing integer flags."},
+            {"name": "junction_flags", "dtype": "list[int]", "description": "Up to four trailing Junct Desc integer tokens, in file order, as read (not restricted to 0 and -1); empty when the block has no Junct Desc= record. The writer accepts 0 or -1. In a complete four-flag record the first is -1 for momentum and the last is -1 for unsteady junction hydraulics."},
+            {"name": "x", "dtype": "float", "description": "Junction X in source coordinates."},
+            {"name": "y", "dtype": "float", "description": "Junction Y in source coordinates."},
+            {"name": "text_x", "dtype": "float", "description": "Label X in source coordinates."},
+            {"name": "text_y", "dtype": "float", "description": "Label Y in source coordinates."},
+            {"name": "upstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing into the junction."},
+            {"name": "downstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing out of the junction."},
+            {"name": "lengths", "dtype": "list[float]", "description": "Junc L&A lengths across the junction, in file order."},
+            {"name": "angles", "dtype": "list[float | None]", "description": "Junc L&A angles in degrees; None when blank."},
         ],
     },
     "mesh_geometry_inventory": {
@@ -1349,12 +1397,16 @@ DATAFRAME_SCHEMAS = {
         "columns": [
             {"name": "unsteady_number", "dtype": "str", "description": "Unsteady-flow file number the BC belongs to."},
             {"name": "boundary_condition_number", "dtype": "int", "description": "1-based index of the BC within its unsteady file."},
-            {"name": "river_reach_name", "dtype": "str", "description": "River/reach the BC is attached to (1D), if any."},
-            {"name": "river_station", "dtype": "str", "description": "River station of the BC (1D), if any."},
-            {"name": "storage_area_name", "dtype": "str", "description": "Storage area the BC is attached to, if any."},
-            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to, if any."},
-            {"name": "area_2d", "dtype": "str", "description": "2D flow area the BC is attached to, if any."},
-            {"name": "bc_line_name", "dtype": "str", "description": "Named BC line (2D external boundary), if any."},
+            {"name": "river_reach_name", "dtype": "str", "description": "Compatibility alias of `river` (Boundary Location field 1). Prefer `river` and `reach`."},
+            {"name": "river", "dtype": "str", "description": "River name of a 1D BC (Boundary Location field 1); empty otherwise."},
+            {"name": "reach", "dtype": "str", "description": "Reach name of a 1D BC (Boundary Location field 2); empty otherwise."},
+            {"name": "river_station", "dtype": "str", "description": "River station of a 1D BC (Boundary Location field 3); empty otherwise. Through 0.124.0 this column held the reach name."},
+            {"name": "downstream_river_station", "dtype": "str", "description": "Downstream river station for uniform lateral inflow and groundwater interflow BCs (Boundary Location field 4); empty otherwise."},
+            {"name": "structure_name", "dtype": "str", "description": "Structure or SA/2D connection name for gate and rule BCs (Boundary Location field 5); empty otherwise."},
+            {"name": "storage_area_name", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); the unsteady file uses one field for both. Through 0.124.0 this column held the 1D river station."},
+            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to (Boundary Location field 7); empty otherwise. Through 0.124.0 this column held field 4."},
+            {"name": "area_2d", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); same value as `storage_area_name`."},
+            {"name": "bc_line_name", "dtype": "str", "description": "Named 2D BC line (Boundary Location field 8), if any."},
             {"name": "bc_type", "dtype": "str", "description": "Boundary type, e.g. 'Flow Hydrograph', 'Stage Hydrograph', 'Rating Curve', 'Normal Depth', 'Lateral Inflow', 'Uniform Lateral Inflow', 'Gate Opening', 'T.S. Gate Openings', 'Unknown'."},
         ],
     },
@@ -2211,4 +2263,75 @@ DATAFRAME_SCHEMAS["dss_grid_zonal_statistics"] = {
         )
     ],
     "note": "The column set is fixed: zonal_statistics always returns all eight statistics, whatever grid_to_point's statistics argument would select. A statistic with no valid cell is NaN unless raw=True, which keeps the stored missing marker. The str columns are object dtype on pandas 2. The frame is the engine's result, returned unchanged; attrs are empty.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_mesh_qualification"] = {
+    "description": "One row per 2D area and mesh table: exact comparison of a candidate engine's mesh with the native HEC-RAS mesh.",
+    "accessor": "RasEngineQualification.validate_mesh(project, geometry).tables / RasEngineQualification.compare_mesh_tables(reference_hdf, candidate_hdf)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.compare_mesh_tables()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("area", "str", "2D flow area name from Geometry/2D Flow Areas/Attributes (reference areas first)."),
+            ("table", "str", "One of the 15 per-area mesh datasets (all HEC-RAS 7.0.1 mesh tables except Perimeter)."),
+            ("status", "str", "identical, value_mismatch, shape_mismatch, dtype_mismatch, missing_reference or missing_candidate."),
+            ("reference_shape", "str | None", "Reference dataset shape, as a tuple string."),
+            ("candidate_shape", "str | None", "Candidate dataset shape, as a tuple string."),
+            ("reference_dtype", "str | None", "Reference dataset dtype."),
+            ("candidate_dtype", "str | None", "Candidate dataset dtype."),
+            ("differing_elements", "int | None", "Elements whose bytes differ; None when shapes or dtypes differ."),
+            ("differing_rows", "int | None", "Rows with at least one differing element."),
+            ("first_differing_row", "int | None", "Zero-based index of the first differing row."),
+            ("max_abs_difference", "float | None", "Largest finite absolute numeric difference; None when not computable."),
+        )
+    ],
+    "note": "Byte equality: -0.0 and 0.0, or NaN payloads, differ. Values and coordinates are never copied into the frame. The report's checks, fingerprints and engine identity are on EngineQualificationReport and in qualification_report.json.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_approvals"] = {
+    "description": "One row per saved engine approval in <project>/.ras-commander/engine_approvals.json, with current validity.",
+    "accessor": "RasEngineQualification.list_approvals(project)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.list_approvals()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Approved engine, for example fast-mesh."),
+            ("family", "str", "Engine family: mesh, hdf, map, dss, preprocess or unsteady."),
+            ("scope", "str", "Approved scope; for fast-mesh the geometry, for example g02."),
+            ("config", "str", "Sorted JSON of the approved configuration (fast-mesh: profile, repair, seeds)."),
+            ("engine_version", "str", "Engine version recorded at approval."),
+            ("hecras_version", "str | None", "HEC-RAS version of the native reference."),
+            ("approved_utc", "str", "ISO 8601 UTC approval time."),
+            ("approved_by", "str", "Recorded approver."),
+            ("valid", "bool", "True only while every input fingerprint and the installed engine version and commit still match."),
+            ("reasons", "str", "Semicolon-separated reasons the approval is invalid; empty when valid."),
+        )
+    ],
+    "note": "Invalid approvals are kept until revoked; engine='auto' ignores them and runs the native engine.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_registry"] = {
+    "description": "Engines registered for qualification and default resolution.",
+    "accessor": "RasEngineQualification.registered_engines()",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.registered_engines()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Engine name."),
+            ("family", "str", "Engine family."),
+            ("platform_default", "bool", "True when the engine already runs by default; approvals are not consulted."),
+            ("status", "str", "experimental, default, optional or planned."),
+            ("has_equivalence_check", "bool", "Whether a per-project equivalence check is registered."),
+            ("description", "str", "One-line description."),
+        )
+    ],
 }

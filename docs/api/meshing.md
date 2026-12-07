@@ -729,3 +729,37 @@ for warning in result.premesh_warnings:
 ::: ras_commander.geom.GeomMeshDataclasses.BCFixResult
     options:
       heading_level: 3
+
+## Mesh engine selection and qualification (fast-mesh, opt-in)
+
+HEC-RAS is the default mesh engine. `GeomMeshEngine.build_mesh` writes a meshed
+project copy with `engine="native"` (default), `"fast-mesh"` (explicit
+opt-in; released, not HEC software) or `"auto"`. `"auto"` uses fast-mesh only with a valid
+approval from `RasEngineQualification`. Run `RasEngineQualification.validate_mesh` on
+your project before relying on fast-mesh, and report any gap with
+`write_gap_report`. See the [Mesh Engine guide](../native-engine.md#mesh-engine) and
+the [validation how-to](../user-guide/fast-mesh-validation.md).
+
+::: ras_commander.geom.GeomMeshEngine.GeomMeshEngine
+    options:
+      heading_level: 3
+
+::: ras_commander.geom.GeomMeshEngine.MeshBuildResult
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.RasEngineQualification
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineQualificationReport
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineSpec
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineApprovalStatus
+    options:
+      heading_level: 3
