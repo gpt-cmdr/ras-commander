@@ -99,6 +99,9 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 
 ## Initialization Guidance
 
+- Pass the intended `.prj` path to `init_ras_project()` when a folder holds
+  multiple project files. Folder initialization warns and reports how it
+  selected a project.
 - Keep the friendly citation and sharing reminder in the user-facing
   `init_ras_project()` intro banner, at INFO level and inside the existing
   `hide_intro` control.
