@@ -37,6 +37,7 @@ def _seed_project(tmp_path: Path, geometry_attrs=None, version="6.2") -> _FakeRa
     exe.write_bytes(b"fixture executable")
     project = _FakeRas(project_folder, exe)
     (project_folder / "fixture.prj").write_text("Proj Title=fixture\n", encoding="utf-8")
+    (project_folder / "fixture.g03").write_text("Geom Title=fixture\n", encoding="utf-8")
     (project_folder / "fixture.p01").write_text(
         "Plan Title=fixture\nGeom File=g03\n", encoding="utf-8"
     )

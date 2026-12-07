@@ -26,6 +26,140 @@ acceptability. Check the selected result family, model diagnostics, and study
 criteria separately. Completion can verify even when later artifact handling
 fails and the overall result reports failure.
 
+## Compare a plan with the Rust unsteady engine
+
+The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
+bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
+installation and a compatible `fast-unsteady` CLI with the `capabilities` and
+`solve` commands. The CLI routes each plan by its content: 1D
+finite-difference, 1D finite-volume (including bridges and culverts), 2D
+diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
+diffusion-wave area through lateral structures. The CLI reports supported
+features and refusals for the specific bundle; see
+[Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
+project when comparing independent copies. For the plan stages fast-unsteady
+replaces and the features it supports next to the other native engines, see
+[Native engine compatibility](../engine-compatibility.md).
+
+```python
+from pathlib import Path
+
+from ras_commander import RasCmdr, RasValidate, init_ras_project
+
+project = init_ras_project(Path("models/JunctionHydraulics"), "7.0.2")
+cli = Path("tools/fast-unsteady.exe")
+
+run = RasCmdr.compute_plan(
+    "04",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="junction-rust",
+    verify=True,
+)
+print(run.execution_details)
+```
+
+The default `engine="native"` selects HEC-RAS. Rust runs always compute fresh
+results. With no `dest_folder`, the Rust run preprocesses a disposable project
+copy and publishes the computed plan HDF back to the original project. An
+explicit destination retains the copied project and preprocessing bundle. Use
+`RasFastUnsteady.check_bundle(tmp_hdf, executable=cli)` to inspect an existing
+bundle without starting either solver. Keep the matching `.b##` and `.x##` files
+beside the HDF.
+
+`max_runtime` bounds the Rust solve process. Native preprocessing has its own
+deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
+by default. With `dialog_watchdog=False`, native preprocessing runs with no
+watchdog, so that notice, or any other dialog, blocks preprocessing until
+someone dismisses it or the preprocessing deadline expires. `max_runtime`
+cannot shorten that wait. If the native solver completes before early termination, the
+preprocessor can supply its fresh HDF as bundle input. The Rust solver computes
+its own initial conditions and replaces the bundle's results. The run records
+this fallback as `preprocess_signal="full_result_copy"`.
+
+To measure parity, supply the matching fast-unsteady checkout's
+`harness/compare.py` and a fresh output folder. The API retains the two project
+copies, the comparator's original evidence, and a Markdown report with timings
+and the worst difference for each comparable dataset.
+
+```python
+comparison = RasValidate.compare_engines(
+    "04",
+    ras_object=project,
+    rust_executable=cli,
+    compare_script=Path("tools/fast-unsteady/harness/compare.py"),
+    output_folder=Path("runs/junction-parity"),
+    num_cores=1,
+)
+print(comparison.parity_level, comparison.report_path)
+```
+
+| Level | Criterion |
+|---|---|
+| L1 | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
+| L2 | Max absolute water surface elevation difference ≤ 0.01 ft. For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| L3 | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+
+For Intel libm parity mode, pass `intel_libm=Path(...)` pointing at the native
+installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commander
+passes the setting to the Rust process and checks that the CLI reports loading
+the DLL. The report gives both wall times and the Rust solve process and
+engine times, with the native unsteady computation time when the HDF records it.
+
+### Deploy the CLI for finite-volume and 2D plans
+
+Finite-volume and 2D plans have these deployment requirements. 1D
+finite-difference plans run in either CLI build.
+
+- **Use a build with a linked solver backend.** Release builds carry both
+  oneMKL and faer (`cargo build --release -p fast-unsteady-cli --features
+  faer,mkl-link`); an `mkl-link`-only build also works. The default build
+  refuses finite-volume and 2D plans with `route.backend_unavailable`.
+- **Solver selection.** A CLI that carries both backends selects the linear
+  solver with `--solver mkl|faer`; `mkl` is the default, and `faer` is
+  opt-in. Earlier builds use `--backend faer|mkl` (alias `--fv-backend`).
+  `engine_report.solver` records the solver that ran. RAS Commander does not
+  pass `--solver`, so `compute_plan(engine="rust")` and
+  `RasValidate.compare_engines()` run the CLI default, oneMKL.
+- **Keep one thread.** fast-unsteady 0.1.1-exp adds `--threads N` for the SWE-ELM face loops;
+  other routes run one worker. RAS Commander does not pass it. In the
+  [thread-scaling benchmark](../native-engine.md#unsteady-thread-scaling), every value above 1 was
+  slower on the qualified SWE-ELM plans (with bitwise-identical results), so one thread, the
+  default, is the recommended setting.
+- **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
+  The CLI links it dynamically and cannot start without it, even for
+  `capabilities`. RAS Commander passes its environment to the CLI unchanged.
+- **MKL thread variables are not needed.** The CLI sets the solver thread
+  count itself, so `MKL_NUM_THREADS`, `OMP_NUM_THREADS` and `MKL_DYNAMIC` can
+  stay unset.
+- **Allow for 2D runtimes.** A 2D solve can take minutes; set `max_runtime`
+  to fit the mesh.
+- **Validate 2D at one core.** The Rust 2D engines run on one core, and 2D
+  results are reproducible bit for bit only at a fixed core count. Keep
+  `num_cores=1` in `RasValidate.compare_engines()` for 2D plans.
+
+A refused plan fails before the Rust solve, and RAS Commander reports the CLI's
+refusal payload unchanged. Besides the existing feature keys, the routed CLI
+reports keys such as these. A supported plan names its route with an
+`engine.*` feature (`engine.fv1d`, `engine.2d_diffusion_wave`,
+`engine.2d_swe_elm` or `engine.1d_2d_coupled_diffusion_wave`); 1D
+finite-difference plans carry none.
+
+| Key | Meaning |
+|---|---|
+| `route.backend_unavailable` | The CLI build has no finite-volume or 2D solver backend. |
+| `route.unqualified_feature` | The routed engine is not qualified for a feature the bundle uses; the detail names it. |
+| `route.model_rejected` | The 2D model rejected the plan; the detail gives the reason. |
+| `route.solve_rejected` | `solve` only: the routed engine returned an error before writing anything. |
+| `plan.2d_with_fv1d` | Finite-volume 1D reaches with 2D areas. |
+| `plan.2d_equation_set` | A 2D equation set other than diffusion wave or uncoupled SWE-ELM. |
+| `plan.2d_matrix_solver` | A 2D matrix solver other than PARDISO. |
+| `plan.2d_adaptive_time_step` | A Courant-controlled computation interval. |
+| `geometry.2d_multiple_areas` | More than one 2D flow area. |
+| `ic.2d_startup_mode` | A restart or other non-computed 2D start. |
+
+
 ## HEC-RAS 7.0.2 single-plan execution
 
 Use an installed, registered 7.0.2 runtime and initialize the project with its
@@ -173,9 +307,8 @@ and exact-plan quiescence confirmation; each phase does not receive a fresh
 timeout.
 
 `max_runtime=None` is the compatibility default. It does not add a deadline to
-the direct `Ras.exe` launcher wait. The existing 7,200-second bound for an
-asynchronous `RasUnsteady.exe` solver that outlives its launcher remains in
-place.
+the direct `Ras.exe` launcher wait or to an asynchronous `RasUnsteady.exe`
+solver that outlives its launcher; both are waited for until they exit.
 
 When an explicit deadline expires, ras-commander records the timeout and calls
 only `RasCmdr.cancel_plan_exact()` for that initialized project and plan. It
@@ -209,13 +342,92 @@ running for manual review.
   report the exact removed and already-missing target paths before and after
   execution; and
 - `result_artifacts_finalized` plus `artifact_finalization_failure`, which keep
-  a cleanup defect separate from an earlier timeout or execution failure.
+  a cleanup defect separate from an earlier timeout or execution failure; and
+- `completion_evidence`, the plan-HDF completion check described below.
 
 Within either cleanup record, `result_format` is the result family targeted for
 deletion—the opposing family—not the run's selected output format. On a
 successful cleanup, `removed_paths` and `missing_paths` are disjoint and their
 union is the complete plan-scoped target set. Both cleanup fields are `None`
 when calculation is skipped before cleanup.
+
+### Completion Evidence After a Zero Exit Code
+
+A zero launcher exit code does not prove that HEC-RAS finished. The solver can
+stop early while `Ras.exe` still exits normally and leaves a truncated plan HDF.
+After every modern (HDF) run, with or without `verify=True`, `compute_plan()`
+inspects the plan HDF and returns `success=False` when:
+
+| `failure_reason` | Evidence |
+|---|---|
+| `result_hdf_unreadable` | The plan HDF cannot be opened, for example a truncated file |
+| `plan_information_missing` | `Plan Data/Plan Information` is missing or is not an HDF group |
+| `complete_process_missing` | Compute messages exist but have no `Complete Process` record |
+| `simulation_window_incomplete` | The stored output clock ends before the simulation end by more than one output interval |
+| `result_hdf_not_updated` | A plan HDF that existed before the launch is unchanged, so its evidence belongs to an earlier run |
+
+The one-interval allowance accepts a completed run whose end time falls between
+output times. The interval is the plan's `Base Output Interval` when the HDF
+records it; otherwise it is inferred from the distinct stored output times. When
+neither gives an interval, for example a run shorter than one output interval
+that stored only its first row, the window is recorded but not judged. A nonzero
+launcher exit with an incomplete plan HDF is also reported at this stage. The evidence is recorded in
+`execution_details["completion_evidence"]`. A failed run has `failure_stage`
+`result_completion`, and `ComputeResult.failure_reason` gives a readable cause:
+
+```python
+result = RasCmdr.compute_plan("01", force_rerun=True)
+if not result:
+    print(result.failure_reason)
+    # None when the run stopped before HEC-RAS was launched, for example at
+    # the Terms and Conditions preflight.
+    evidence = result.execution_details.get("completion_evidence")
+    if evidence is not None:
+        print(evidence["failure_reason"], evidence["simulation_window"])
+```
+
+Without `verify=True`, a run whose compute messages or output clock cannot be
+read is recorded but not failed, as before. A zero exit that writes no plan HDF
+fails as a missing result; see [Data errors and missing results](#data-errors-and-missing-results).
+`verify=True` still requires a current plan HDF with a `Complete Process`
+record and no compute-message errors, and it also applies the output-window
+check. Legacy `.O##` runs are not inspected by this check.
+
+### Data errors and missing results
+
+When HEC-RAS rejects plan input, it writes `<project>.p##.data_errors.txt`,
+exits 0, and computes nothing. `compute_plan()` checks for that report after the
+solver stops. A non-empty report that this run wrote fails the run, with or
+without `verify`, even when its text matches an earlier report:
+
+- `success` is `False`, `failure_stage` is `"hec_ras_data_errors"`, and
+  `failure_type` is `"HecRasDataError"`;
+- `execution_details["data_errors"]` lists the entries, each prefixed with its
+  location, and `failure_detail` summarizes them; and
+- the entries are logged at ERROR level.
+
+A report left by an earlier run keeps the identity (mtime, size, SHA-256)
+recorded before launch and is ignored. After a nonzero launcher exit, the
+entries are still logged and recorded. HEC-RAS writes no plan HDF for a
+rejected run, so data errors are checked before the plan HDF completion
+evidence above; a run is reported once, by its first failing check.
+
+With `verify=False`, a zero exit that leaves no result file (`.p##.hdf`, or
+`.O##` for legacy engines) also fails, with `failure_stage="result_missing"` and
+`failure_type="PlanResultMissingError"`. With `verify=True`, result verification
+already requires a complete, current result.
+
+Both failures call `on_exec_complete(plan_number, False, duration)` on a
+`stream_callback`, because HEC-RAS computed nothing. With `verify=True`, a
+data-errors failure also calls `on_verify_result(plan_number, False)`.
+
+```python
+result = RasCmdr.compute_plan("04", dest_folder="run_fv", force_rerun=True)
+details = result.execution_details
+if not result.success and details["failure_stage"] == "hec_ras_data_errors":
+    for entry in details["data_errors"]:
+        print(entry)
+```
 
 `completion_verified` is independent of overall `ComputeResult.success`. For
 example, a complete HDF may verify and then result-family finalization may fail;
@@ -821,6 +1033,21 @@ for line in msgs.split('\n'):
     elif 'error' in line.lower():
         print(f"⚠ {line}")  # Errors
 ```
+
+## Interactive Session Requirement
+
+On Windows, run `compute_plan()` from an interactive desktop session. Services,
+SSH sessions, and scheduled tasks that run without an interactive logon use
+session 0. There, HEC-RAS 7.0.2 stopped at a modal dialog ("The option to
+convert energy method bridges to cross sections with lids at runtime has been
+discontinued…") that no user could see and the dialog watchdog did not
+dismiss. Ras.exe never computed, and the call waited.
+
+`compute_plan()` logs a warning when it starts a plan from session 0. It still
+launches the plan. Set `max_runtime` so such a run fails instead of waiting
+indefinitely. For unattended runs, use a scheduled task that runs as the
+signed-in user with an interactive logon, or a remote worker that launches into
+the user's desktop session (for example, PsExec with `session_id`).
 
 ## Error Handling
 

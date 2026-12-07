@@ -182,16 +182,127 @@ def _profile_block(dataset, time_index, start, stop, remaining, cache, chunk_byt
     return values[time_index - first]
 
 
+STAGED_CELLS_METHOD = "ras-commander-staged-cells/1"
+#: Request features the engine refuses together with ``staged_cells_files``.
+STAGED_CELLS_EXCLUDES = (
+    "velocity", "shear_stress", "storage_areas", "terrain_scope", "stored_grid",
+    "reduce_max", "derived_products", "export_physical_ownership",
+)
+
+
+def staged_cells_supported(capabilities, method="depth_groups"):
+    """True when the engine's ``method`` capability (``sloping`` or ``depth_groups``)
+    accepts ``staged_cells_files`` (``ras-commander-staged-cells/1``).
+
+    ``capabilities`` is the engine method record (``RasFim.get_engine_info()["method"]``).
+    Engines without it reject the field (unknown request fields are refused), so
+    callers stage complete meshes instead. ``sloping_native_grid`` never accepts it,
+    and neither does any request using a feature in :data:`STAGED_CELLS_EXCLUDES`.
+    """
+    if method not in ("sloping", "depth_groups"):
+        return False
+    record = (capabilities or {}).get(method) or {}
+    return record.get("staged_cells") == STAGED_CELLS_METHOD
+
+
+def _mesh_array(header_path, header, key, columns):
+    descriptor = header["arrays"][key]
+    rows = int(descriptor["rows"])
+    path = Path(header_path).parent / descriptor["path"]
+    if rows == 0:
+        return np.empty((0, columns), dtype="<i4")
+    return np.memmap(path, dtype="<i4", mode="r", shape=(rows, columns))
+
+
+def _gather_incidence(info, values, rows):
+    """Concatenate CSR rows ``rows`` of ``values`` (first column) in row order."""
+    starts = np.asarray(info[rows, 0], dtype=np.int64)
+    counts = np.asarray(info[rows, 1], dtype=np.int64)
+    if (counts < 0).any() or (starts < 0).any() or (starts + counts > len(values)).any():
+        raise ValueError("Invalid sloping incidence rows")
+    total = int(counts.sum())
+    if total == 0:
+        return np.empty(0, dtype=np.int64)
+    offsets = np.repeat(starts - np.cumsum(counts) + counts, counts)
+    return np.asarray(values[offsets + np.arange(total), 0], dtype=np.int64)
+
+
+def staged_cell_subsets(mesh_files, owner_cells):
+    """Per mesh, the ascending global cells whose WSE can reach an owner pixel.
+
+    Fast-Map's ``ras-commander-staged-cells/1`` closure: the endpoints of every
+    owner-cell face, every face incident to those vertices, and both cells of
+    each such face (ghost cells included). Fast-Map verifies the closure and
+    refuses a subset that misses a cell. A mesh without owner cells stages
+    cell 0 only, which rendering never reads. ``owner_cells`` holds
+    ``[mesh_index, cell_id]`` pairs as in the sloping request.
+    """
+    owners = np.asarray(owner_cells, dtype=np.int64).reshape(-1, 2)
+    subsets = []
+    for index, header_path in enumerate(mesh_files):
+        header = json.loads(Path(header_path).read_text(encoding="utf-8"))
+        if header.get("schema") != "ras-commander-sloping-mesh/1":
+            raise ValueError("Unsupported sloping mesh schema")
+        cells = np.unique(owners[owners[:, 0] == index, 1])
+        if cells.size == 0:
+            subsets.append(np.zeros(1, dtype="<u4"))
+            continue
+        cell_info = _mesh_array(header_path, header, "cell_info", 2)
+        if cells[0] < 0 or cells[-1] >= len(cell_info):
+            raise ValueError("Owner cell outside sloping mesh")
+        faces = _gather_incidence(cell_info, _mesh_array(header_path, header, "cell_faces", 2), cells)
+        face_vertices = _mesh_array(header_path, header, "face_vertices", 2)
+        vertices = np.unique(np.asarray(face_vertices[faces], dtype=np.int64))
+        ring = _gather_incidence(
+            _mesh_array(header_path, header, "vertex_info", 2),
+            _mesh_array(header_path, header, "vertex_faces", 2),
+            vertices,
+        )
+        face_cells = _mesh_array(header_path, header, "face_cells", 2)
+        closure = np.unique(np.concatenate([
+            cells, np.asarray(face_cells[np.unique(np.concatenate([faces, ring]))], dtype=np.int64).ravel(),
+        ]))
+        if closure[0] < 0 or closure[-1] >= len(cell_info) or closure[-1] >= 2**32:
+            raise ValueError("Sloping face cell outside mesh")
+        subsets.append(closure.astype("<u4"))
+        del cell_info, face_vertices, face_cells
+    return subsets
+
+
+def write_staged_cells(root, subsets):
+    """Write one ``<u4`` staged-cell file per mesh; returns their paths."""
+    paths = []
+    for index, cells in enumerate(subsets):
+        path = Path(root) / f"staged-cells-{index}.bin"
+        np.ascontiguousarray(cells, dtype="<u4").tofile(path)
+        paths.append(str(path))
+    return paths
+
+
 def _stage_profiles(
     hdf, root, meshes, max_values, selected, *, deduplicate=False, max_staged_bytes=None,
-    chunk_bytes=8 * 1024 * 1024,
+    chunk_bytes=8 * 1024 * 1024, cell_subsets=None,
 ):
+    """Stage float32 cell WSE per profile and mesh.
+
+    With ``cell_subsets`` (ascending global cells per mesh, as from
+    :func:`staged_cell_subsets`) each file holds only those cells' values in
+    that order. Every complete source row is still read and checked finite.
+    """
     from .. import HdfResultsMesh
     from ..fast_hdf import backend_scope
     from .RasFim import _file_identity
     import h5py
     if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes < 4:
         raise ValueError("chunk_bytes must be an integer >= 4")
+    if cell_subsets is not None:
+        cell_subsets = [np.asarray(c, dtype=np.int64) for c in cell_subsets]
+        if len(cell_subsets) != len(meshes) or any(
+            c.ndim != 1 or c.size == 0 or c[0] < 0 or c[-1] >= m["cell_count"]
+            or (c.size > 1 and (np.diff(c) <= 0).any())
+            for c, m in zip(cell_subsets, meshes)
+        ):
+            raise ValueError("cell_subsets must be ascending in-range cells, one array per mesh")
     before = _file_identity(hdf)
 
     staged_bytes = 0
@@ -207,7 +318,9 @@ def _stage_profiles(
         values_files = []
         for i, mesh in enumerate(meshes):
             size = mesh["cell_count"]
-            if max_staged_bytes is not None and staged_bytes + size * 4 > max_staged_bytes:
+            subset = None if cell_subsets is None else cell_subsets[i]
+            stored = size if subset is None else len(subset)
+            if max_staged_bytes is not None and staged_bytes + stored * 4 > max_staged_bytes:
                 raise FimUnsupportedError("Prepared sloping inputs exceed max_prepared_mib")
             filename = f"values-{profile_index}-{i}.bin"
             destination = root / filename
@@ -250,6 +363,9 @@ def _stage_profiles(
                         array = np.asarray(values, dtype="<f4").reshape(-1)
                         if len(array) != stop - start or not np.isfinite(array).all():
                             raise ValueError(f"Invalid complete cell profile {name!r} for {mesh['mesh_name']!r}")
+                        if subset is not None:
+                            lo, hi = np.searchsorted(subset, [start, stop])
+                            array = array[subset[lo:hi] - start]
                         stream.write(memoryview(np.ascontiguousarray(array)).cast("B"))
                         del values, array
                 if _file_identity(hdf) != before:
@@ -259,7 +375,7 @@ def _stage_profiles(
                 partial.unlink(missing_ok=True)
                 raise
             values_files.append(filename)
-            staged_bytes += size * 4
+            staged_bytes += stored * 4
         cached[selector] = values_files
         units.append(dict(id=name, values_files=values_files))
     return units, len(profile_views), staged_bytes
@@ -302,6 +418,7 @@ def map_profiles(
     _reduce_max=False,
     shear_stress=False,
     shear_depth="rendered",
+    final_format=None,
 ):
     from .. import HdfMesh
     from ..fast_hdf import backend_scope
@@ -330,6 +447,16 @@ def map_profiles(
         )
     if native_products and (write_floodplain or template_raster is not None or velocity):
         raise FimUnsupportedError("Native products do not support templates, floodplain or velocity")
+    from . import _final_format
+
+    final_options = _final_format.normalize(final_format)
+    if final_options is not None and (not native_products or _reduce_max):
+        # Floodplain, template and velocity deliveries need arrays in Python and
+        # are already refused for native products above.
+        raise FimUnsupportedError(
+            "final_format requires product_writer='native' Depth/WSE delivery; "
+            "it has no Rasterio fallback"
+        )
     selected_options = _validate_options(
         render_mode, reduce_shallow_to_horizontal, use_depth_weighted_faces
     )
@@ -493,6 +620,8 @@ def map_profiles(
     )
     if native_products and not method.get("native_geotiff_outputs"):
         raise FimUnsupportedError("Native products require native_geotiff_outputs capability")
+    if final_options is not None:
+        _final_format.require_engine(method, final_options, row_stream_rows)
     if row_stream_rows:
         capability = method.get("native_row_streaming")
         if (
@@ -546,6 +675,14 @@ def map_profiles(
             watched.update(corner_sources)
     if _prepared is not None:
         watched.update(_prepared._watched)
+        crs_hdf = getattr(_prepared, "_terrain_crs_hdf", None)
+    else:
+        # An untagged source's CRS comes from its terrain HDF: watch it too.
+        crs_hdf = (_engine.untagged_source_hdf(
+            terrain, scope_info["terrain_hdf"] if scope_info is not None else None)
+            if _engine.crs_any(method) else None)
+        if crs_hdf is not None:
+            watched.setdefault("terrain_crs_hdf", crs_hdf)
     if template_raster is not None:
         template_raster = Path(template_raster).resolve(strict=True)
         watched["template_raster"] = template_raster
@@ -588,6 +725,7 @@ def map_profiles(
     plan = _horizontal.plan_grid(
         cells, terrain, constraint, budget, native=True,
         storage_areas=storage.polygons if storage is not None else None,
+        terrain_hdf=crs_hdf,
     )
     if plan.mask_geometry and method.get("aoi_mask") != "global-terrain-lattice/1":
         raise FimEngineError("Polygon masking requires Fast-Map global-terrain-lattice/1 (0.10.1+)")
@@ -605,8 +743,12 @@ def map_profiles(
     preparation["grid_plan_seconds"] = time.perf_counter() - phase
     phase = time.perf_counter()
     if _prepared is None:
-        _horizontal.prepare_grid(cells, terrain, plan, False)
-        preparation["cell_validation_reused"] = False
+        from . import _cell_validation
+
+        # Reuse is keyed by the validated polygon content, never by file identity.
+        preparation["cell_validation_reused"] = _cell_validation.validate(
+            cells, terrain, plan, threads=threads
+        )
     else:
         preparation["cell_validation_reused"] = _prepared._validate_grid(plan)
     preparation["cell_validation_seconds"] = time.perf_counter() - phase
@@ -633,6 +775,7 @@ def map_profiles(
             "writer_threads": writer_threads,
             "product_writer": product_writer,
             "row_stream_rows": row_stream_rows,
+            "final_format": final_options,
             "max_inflight_profiles": max_inflight_profiles,
             "max_working_mib": budget,
             "write_floodplain": bool(write_floodplain),
@@ -722,6 +865,8 @@ def map_profiles(
             frame.attrs["max_derived"] = details["max_derived"]
         if "shear_stress" in details:
             frame.attrs["shear_stress"] = details["shear_stress"]
+        if "final_format" in details:
+            frame.attrs["final_format"] = details["final_format"]
         frame.attrs["invalid_cells"] = details["invalid_cells"]
         return frame
 
@@ -735,7 +880,8 @@ def map_profiles(
         else:
             tick = time.perf_counter()
             identity = (
-                _engine.terrain_identity(engine, terrain, cells.crs, terrain_crs_fnv1a64)
+                _engine.source_identity(engine, terrain, cells.crs, terrain_crs_fnv1a64,
+                                        crs_any=_engine.crs_any(method), terrain_hdf=crs_hdf)
                 if _prepared is None
                 else _prepared._terrain_identity
             )
@@ -819,6 +965,12 @@ def map_profiles(
                         full_transform = list(src.transform.to_gdal())
                 else:
                     full_transform = _prepared._terrain_transform
+                final = None
+                if final_options is not None:
+                    with rasterio.open(terrain) as src:
+                        final = _final_format.resolve(final_options, plan, src.width, src.height)
+                    details["final_format"] = _final_format.describe(final_options, *final)
+                    details["final_format"]["products"] = {}
                 request = dict(
                     schema="ras-commander-sloping-request/1",
                     **(
@@ -828,7 +980,7 @@ def map_profiles(
                         else {}
                     ),
                     terrain=str(terrain),
-                    epsg=identity["epsg"],
+                    **_engine.request_crs(identity),
                     crs_identity=identity["crs_identity"],
                     terrain_transform=full_transform,
                     window=[int(v) for v in plan.window.flatten()],
@@ -841,6 +993,7 @@ def map_profiles(
                     stream_outputs=not _reduce_max,
                     **({"geotiff_outputs": True} if native_products else {}),
                     **({"row_stream_rows": row_stream_rows} if row_stream_rows else {}),
+                    **({"compression": "DEFLATE", "final_format": final[0]} if final else {}),
                     **fields,
                 )
                 if velocity_depth != "rendered":
@@ -971,7 +1124,11 @@ def map_profiles(
                             if native_products:
                                 from ._native_products import deliver
                                 write_tick = time.perf_counter() - unit["write_seconds"]
-                                products = deliver(root / "out" / name, folder, name, unit, plan)
+                                products = deliver(root / "out" / name, folder, name, unit, plan, final)
+                                if final is not None:
+                                    details["final_format"]["products"][name] = (
+                                        _final_format.check_header(unit, final[0])
+                                    )
                             else:
                                 depth = _read_stream_f32(
                                     process.stdout, plan.shape, expired, timeout, "depth"
@@ -1195,6 +1352,9 @@ def map_profiles(
                             process, errors, details, expired=expired,
                             wait_for_exit=isinstance(failure, _StreamProtocolError),
                         )
+                        if final is not None:
+                            # The temporary engine folder is gone once this unwinds.
+                            details["engine_report_error"] = _final_format.report_error(root / "out")
                         if isinstance(failure, FimEngineError) and expired.is_set():
                             raise FimEngineError(
                                 f"Sloping engine timed out after {timeout} seconds"
@@ -1243,6 +1403,15 @@ def map_profiles(
         details["status"] = "complete"
     except BaseException as exc:
         details["status"] = "aborted"
+        surfaced = exc
+        if (
+            final_options is not None
+            and isinstance(exc, FimEngineError)
+            and _final_format.NODATA_REFUSAL
+            in f"{exc} {details.get('engine_stderr', '')} {details.get('engine_report_error', '')}"
+        ):
+            # Never drop or alter a valid pixel to fit the nodata marker.
+            surfaced = _final_format.nodata_collision_error(final_options["nodata"])
         for name in selected:
             for product in _products.product_paths(folder, name):
                 product.unlink(missing_ok=True)
@@ -1255,8 +1424,10 @@ def map_profiles(
             if shear_stress:
                 _shear_inputs.shear_path(folder, name).unlink(missing_ok=True)
             rows[name] = _empty_row(
-                name, "failed", error=f"{type(exc).__name__}: {exc}"
+                name, "failed", error=f"{type(surfaced).__name__}: {surfaced}"
             )
+        if surfaced is not exc:
+            raise surfaced from exc
         raise
     finally:
         details.setdefault("performance", {})["total_seconds"] = (

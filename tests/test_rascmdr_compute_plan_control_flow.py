@@ -15,6 +15,8 @@ import h5py
 import pandas as pd
 import pytest
 
+from _plan_hdf_doubles import write_minimal_plan_hdf
+
 from ras_commander.ComputeResults import ComputeResult
 from ras_commander.ExecutionArtifacts import (
     PlanExecutionCleanup,
@@ -25,6 +27,19 @@ from ras_commander.RasTcu import RasTcu, TcuStatus
 
 
 rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+
+
+class _AnyMonotonic:
+    """Equals any float: monotonic clock stamps differ on every run."""
+
+    def __eq__(self, other):
+        return isinstance(other, float)
+
+    def __repr__(self):
+        return "<any monotonic float>"
+
+
+_ANY_MONOTONIC = _AnyMonotonic()
 
 
 @pytest.fixture(autouse=True)
@@ -142,6 +157,30 @@ def _cancellation_outcome(quiescence_confirmed=True):
     )
 
 
+def _write_synthetic_plan_result(ras_obj, plan_number):
+    """Write a stand-in result where the selected engine writes its result.
+
+    ``compute_plan()`` rejects a zero-exit run that leaves no result file, so
+    launcher doubles that model a successful run must leave one behind. A plan
+    HDF must also pass the completion check, so it is a minimal finished HDF.
+    """
+    from ras_commander.ExecutionArtifacts import (
+        get_plan_result_artifact_paths,
+        infer_execution_result_format,
+    )
+
+    paths = get_plan_result_artifact_paths(plan_number, ras_object=ras_obj)
+    target = (
+        paths.hdf
+        if infer_execution_result_format(ras_obj) == "hdf"
+        else paths.legacy_output
+    )
+    if target == paths.hdf:
+        return write_minimal_plan_hdf(target)
+    target.write_bytes(b"synthetic plan result")
+    return target
+
+
 def _patch_compute_launcher(
     monkeypatch,
     tmp_path,
@@ -149,8 +188,12 @@ def _patch_compute_launcher(
     *,
     returncode=0,
     on_wait=None,
+    result_plan=None,
 ):
-    """Install an exact-path, immediate fake for compute_plan launch tests."""
+    """Install an exact-path, immediate fake for compute_plan launch tests.
+
+    With ``result_plan``, a zero-exit wait writes that plan's result file.
+    """
     executable = tmp_path / "Ras.exe"
     executable.write_bytes(b"synthetic ras executable")
     ras_obj.ras_exe_path = executable
@@ -168,6 +211,8 @@ def _patch_compute_launcher(
             del timeout
             if on_wait is not None:
                 on_wait()
+            if result_plan is not None and self.returncode == 0:
+                _write_synthetic_plan_result(ras_obj, result_plan)
             return self.returncode
 
         def poll(self):
@@ -365,7 +410,7 @@ def test_compute_plan_sets_current_plan_for_legacy_project_only_launch(
     selected_plans = []
     ras_obj.set_current_plan = selected_plans.append
     commands = []
-    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj, result_plan="03")
     launcher = rascmdr_module.subprocess.Popen
 
     monkeypatch.setattr(
@@ -782,7 +827,7 @@ def test_compute_plan_uses_cached_plan_entries_when_prj_refresh_fails(
             return self.results_df
 
     def complete_run():
-        hdf_path.write_text("computed\n", encoding="utf-8")
+        write_minimal_plan_hdf(hdf_path)
 
     monkeypatch.setattr(
         rascmdr_module.RasPlan,
@@ -862,7 +907,9 @@ def test_compute_plan_same_dest_folder_does_not_remove_active_project(
     assert plan_path.exists()
 
 
-def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
+def _make_skip_scenario(
+    monkeypatch, tmp_path, rebuild_error=None, rebuild_result=None
+):
     """Build a project whose results are current, so the smart skip would fire.
 
     Returns (ras_obj, calls) where calls records whether HEC-RAS was launched, whether
@@ -877,7 +924,10 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
     plan_path = tmp_path / "TestProject.p01"
     geom_hdf_path = tmp_path / "TestProject.g01.hdf"
     prj_path.write_text("Proj Title=TestProject\n", encoding="utf-8")
-    plan_path.write_text("Plan Title=Plan 01\n", encoding="utf-8")
+    plan_path.write_bytes(
+        b"Plan Title=Plan 01\r\nGeom File=g01\r\nRun HTab=0\r\n"
+        b"UNET Use Existing IB Tables=-1\r\n"
+    )
     geom_hdf_path.write_bytes(b"fake hdf")
 
     ras_obj = _DummyRas()
@@ -894,12 +944,16 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
 
     def complete_run():
         calls["ran"] = True
+        calls["plan_at_launch"] = plan_path.read_bytes()
 
     def fake_rebuild(geom_hdf, **kwargs):
         calls["rebuilt"] = True
+        calls["rebuilt_path"] = geom_hdf
         if rebuild_error is not None:
             raise rebuild_error
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if rebuild_result is not None:
+            return rebuild_result
+        return {"success": True, "error": None}
 
     monkeypatch.setattr(
         rascmdr_module.RasPlan,
@@ -913,11 +967,6 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
         staticmethod(
             lambda plan_number, ras_object, **kwargs: (True, "already current")
         ),
-    )
-    monkeypatch.setattr(
-        RasCurrency,
-        "get_geom_hdf_path",
-        staticmethod(lambda plan_number, ras_object: geom_hdf_path),
     )
     def fake_clear_geompre_files(plan_files=None, ras_object=None):
         calls["cleared_geompre"] = True
@@ -947,6 +996,7 @@ def _make_skip_scenario(monkeypatch, tmp_path, rebuild_error=None):
         tmp_path,
         ras_obj,
         on_wait=complete_run,
+        result_plan="01",
     )
 
     return ras_obj, calls
@@ -974,6 +1024,8 @@ def test_compute_plan_smart_skip_fires_when_results_are_current(monkeypatch, tmp
         "launcher_create_time": None,
         "launcher_returncode": None,
         "max_runtime_seconds": None,
+        "execution_started_monotonic": None,
+        "execution_ended_monotonic": None,
         "launch_details": None,
         "runtime_timed_out": False,
         "failure_stage": None,
@@ -983,6 +1035,7 @@ def test_compute_plan_smart_skip_fires_when_results_are_current(monkeypatch, tmp
         "artifact_finalization_failure": None,
         "artifact_preparation_cleanup": None,
         "artifact_finalization_cleanup": None,
+        "completion_evidence": None,
     }
 
 
@@ -1006,6 +1059,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
 
         def wait(self, timeout=None):
             wait_timeouts.append(timeout)
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1057,6 +1111,7 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
     assert monitor_calls == ([7654] if with_callback else [])
     assert ras_obj.process_inspection_calls == [("01", ras_obj)]
     assert result.success is True
+    hdf_size_bytes = (tmp_path / "TestProject.p01.hdf").stat().st_size
     assert result.execution_details == {
         "execution_api": "ras_cmdr",
         "engine_kind": "executable",
@@ -1073,6 +1128,8 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
         "launcher_create_time": 456.75,
         "launcher_returncode": 0,
         "max_runtime_seconds": None,
+        "execution_started_monotonic": _ANY_MONOTONIC,
+        "execution_ended_monotonic": _ANY_MONOTONIC,
         "launch_details": {
             "plan_number": "01",
             "command": expected_command,
@@ -1105,7 +1162,103 @@ def test_compute_plan_uses_one_exact_popen_path_and_reports_provenance(
             ras_object=ras_obj,
             include_message_sidecars=False,
         ).to_dict(),
+        # The launcher double writes a minimal finished plan HDF, so the
+        # completion check passes; it has no output clock to judge.
+        "completion_evidence": {
+            "result_hdf": "TestProject.p01.hdf",
+            "hdf_exists": True,
+            "hdf_size_bytes": hdf_size_bytes,
+            "hdf_readable": True,
+            "hdf_open_error": None,
+            "plan_information_present": True,
+            "compute_messages_present": True,
+            "compute_messages_error": None,
+            "complete_process_record": True,
+            "simulation_window": {
+                "status": "unsupported",
+                "reason": "unknown_result_layout",
+                "declared_end": None,
+                "observed_end": None,
+                "row_count": 0,
+                "output_interval_seconds": None,
+                "output_interval_source": None,
+                "shortfall_seconds": None,
+                "window_complete": None,
+                "detail": "output clock not judged (unknown_result_layout)",
+            },
+            "complete": True,
+            "failure_reason": None,
+            "failure_detail": None,
+            "note": None,
+            "hdf_updated_by_run": True,
+        },
     }
+
+
+def test_execution_end_stamp_precedes_terminal_checks_and_cleanup(
+    monkeypatch,
+    tmp_path,
+):
+    """The max_runtime window closes at solver quiescence, before terminal work.
+
+    A reference-line relaunch charges only this window against the caller's
+    budget, so data-error checks, verification and artifact finalization must
+    fall after ``execution_ended_monotonic``.
+    """
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+
+    class QuickPopen:
+        pid = 7654
+
+        def __init__(self, argv, **kwargs):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            _write_synthetic_plan_result(ras_obj, "01")
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "Popen", QuickPopen)
+    monkeypatch.setattr(
+        RasCmdr, "_launcher_create_time", staticmethod(lambda pid: 456.75)
+    )
+    terminal_starts = {}
+    real_data_errors = RasCmdr._raise_for_new_data_errors
+    real_finalize = rascmdr_module.finalize_plan_execution_artifacts
+
+    def slow_data_errors(*args, **kwargs):
+        terminal_starts.setdefault("data_errors", time.monotonic())
+        time.sleep(0.2)
+        return real_data_errors(*args, **kwargs)
+
+    def slow_finalize(*args, **kwargs):
+        terminal_starts.setdefault("finalize", time.monotonic())
+        time.sleep(0.2)
+        return real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        RasCmdr, "_raise_for_new_data_errors", staticmethod(slow_data_errors)
+    )
+    monkeypatch.setattr(
+        rascmdr_module, "finalize_plan_execution_artifacts", slow_finalize
+    )
+
+    result = RasCmdr.compute_plan(
+        "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+    )
+
+    assert result.success is True
+    details = result.execution_details
+    started = details["execution_started_monotonic"]
+    ended = details["execution_ended_monotonic"]
+    assert started <= ended
+    assert set(terminal_starts) == {"data_errors", "finalize"}
+    assert ended <= terminal_starts["data_errors"]
+    assert ended <= terminal_starts["finalize"]
+    # The 0.4 s of simulated terminal work is not in the execution window.
+    assert ended - started < 0.4
 
 
 def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
@@ -1137,6 +1290,7 @@ def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
 
         def wait(self, timeout=None):
             del timeout
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1301,6 +1455,7 @@ def test_compute_plan_emits_detached_post_launch_identity_payload(
 
         def wait(self, timeout=None):
             events.append(("wait", timeout))
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1399,6 +1554,7 @@ def test_compute_plan_uses_one_deadline_across_monitor_and_launcher_wait(
         def wait(self, timeout=None):
             waits.append(timeout)
             clock["now"] += 2.0
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -1445,6 +1601,7 @@ def test_compute_plan_starts_runtime_deadline_after_prelaunch_preparation(
 
         def wait(self, timeout=None):
             waits.append(timeout)
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -2170,6 +2327,12 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
     from ras_commander.RasCurrency import RasCurrency
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    geometry = tmp_path / "TestProject.g02.hdf"
+    geometry.write_bytes(b"authored associations and existing curves")
+    original = plan.read_bytes().replace(b"Geom File=g01", b"Geom File=g02")
+    plan.write_bytes(original)
+    original_mtime = plan.stat().st_mtime_ns
 
     deleted_whole_hdf = {"called": False}
     monkeypatch.setattr(
@@ -2189,10 +2352,56 @@ def test_compute_plan_force_geompre_preserves_hdf_then_requests_native_rebuild(
 
     assert result.success is True
     assert calls["cleared_geompre"] is True
-    assert calls["rebuilt"] is True, "RasProcess.exe rebuild was not invoked"
+    assert calls["rebuilt_path"] == geometry
+    assert b"UNET Use Existing IB Tables= 0 " in calls["plan_at_launch"]
+    assert b"Run HTab= -1 " in calls["plan_at_launch"]
+    assert plan.read_bytes() == original
+    assert plan.stat().st_mtime_ns == original_mtime
+    assert geometry.read_bytes() == b"authored associations and existing curves"
     assert deleted_whole_hdf["called"] is False, (
         "force_geompre deleted the whole geometry HDF, destroying the land cover association"
     )
+
+
+def test_compute_plan_force_geompre_keeps_flags_when_launch_not_quiesced(
+    monkeypatch, tmp_path
+):
+    """Forced flags stay in place while owned execution may still be active.
+
+    A surviving launcher could otherwise read restored reuse-enabled flags
+    before the forced run ends. The original plan bytes go to a recovery
+    file whose path is reported.
+    """
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan = tmp_path / "TestProject.p01"
+    original = plan.read_bytes()
+    monkeypatch.setattr(
+        RasCmdr,
+        "_confirm_plan_solver_quiescence",
+        staticmethod(lambda plan_number, ras_object: False),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(
+            lambda plan_number, ras_object: _cancellation_outcome(
+                quiescence_confirmed=False
+            )
+        ),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_geompre=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    assert calls["ran"] is True
+    assert b"UNET Use Existing IB Tables= 0 " in plan.read_bytes()
+    recovery = Path(result.execution_details["force_geometry_plan_recovery_path"])
+    assert recovery.read_bytes() == original
 
 
 def test_compute_plan_force_geompre_survives_missing_rasprocess(monkeypatch, tmp_path):
@@ -2218,6 +2427,62 @@ def test_compute_plan_force_geompre_survives_missing_rasprocess(monkeypatch, tmp
     assert calls["rebuilt"] is True
     assert calls["cleared_geompre"] is True
     assert calls["ran"] is True, "HEC-RAS must still run after native preprocessing fails"
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_force_geompre_rebuild_failure_warning_matches_verify(
+    monkeypatch, tmp_path, caplog, verify
+):
+    """A failed rebuild warning promises compute-message checks only with verify.
+
+    With verify=False the plan run does not check compute messages, so the
+    warning must not say that verification decides the run.
+    """
+    ras_obj, calls = _make_skip_scenario(
+        monkeypatch,
+        tmp_path,
+        rebuild_result={"success": False, "error": "Geometry Writer Failed"},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasCmdr"):
+        RasCmdr.compute_plan(
+            "01",
+            force_geompre=True,
+            verify=verify,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert calls["rebuilt"] is True
+    rebuild_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "geometry rebuild failed" in record.getMessage()
+    ]
+    assert len(rebuild_warnings) == 1
+    assert "Geometry Writer Failed" in rebuild_warnings[0]
+    assert ("compute-message verification decide" in rebuild_warnings[0]) is verify
+
+
+def test_compute_plan_force_geompre_successful_rebuild_is_quiet(
+    monkeypatch, tmp_path, caplog
+):
+    """The default fake rebuild is a success result, not an unavailable rebuild."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+
+    with caplog.at_level(logging.DEBUG, logger="ras_commander.RasCmdr"):
+        result = RasCmdr.compute_plan(
+            "01",
+            force_geompre=True,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert result.success is True
+    assert calls["rebuilt"] is True
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("geometry rebuild failed" in message for message in messages)
+    assert not any("geometry rebuild unavailable" in message for message in messages)
 
 
 def test_windows_path_to_wsl_decodes_utf8(monkeypatch):
@@ -2292,7 +2557,7 @@ def test_compute_plan_success_logging_is_concise(monkeypatch, tmp_path, caplog):
         "enable_detailed_logging",
         staticmethod(lambda plan_path: None),
     )
-    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj, result_plan="01")
     # This is a logging test around a synthetic launcher, so process discovery
     # must not depend on another user's live RasUnsteady.exe session.
     monkeypatch.setattr(
@@ -2340,7 +2605,7 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
     hdf_path = tmp_path / "TestProject.p01.hdf"
     prj_path.write_text("Proj Title=TestProject\n", encoding="utf-8")
     plan_path.write_text("Plan Title=Plan 01\n", encoding="utf-8")
-    hdf_path.write_text("computed\n", encoding="utf-8")
+    write_minimal_plan_hdf(hdf_path)
 
     ras_obj = _DummyRas()
     ras_obj.project_folder = tmp_path
@@ -2387,6 +2652,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
 
     def fake_async_wait(*args, **kwargs):
         async_wait_calls.append((args, kwargs))
+        # The delegated solver rewrites the plan HDF before it verifies.
+        write_minimal_plan_hdf(hdf_path, marker="this run")
         return True
 
     monkeypatch.setattr(
@@ -2449,7 +2716,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
     ]
     assert result.results_df_row["plan_number"] == "01"
     assert len(async_wait_calls) == 1
-    assert async_wait_calls[0][1]["timeout_seconds"] == 7200.0
+    # No time limit when max_runtime is omitted.
+    assert async_wait_calls[0][1]["timeout_seconds"] is None
     assert async_wait_calls[0][1]["deadline_monotonic"] is None
     assert async_wait_calls[0][1]["max_runtime_seconds"] is None
     assert result.execution_details["launcher_returncode"] == 1
@@ -2470,7 +2738,7 @@ def test_compute_plan_treats_verified_hdf_after_normal_return_as_success(
     hdf_path = tmp_path / "TestProject.p01.hdf"
     prj_path.write_text("Proj Title=TestProject\n", encoding="utf-8")
     plan_path.write_text("Plan Title=Plan 01\n", encoding="utf-8")
-    hdf_path.write_text("computed\n", encoding="utf-8")
+    write_minimal_plan_hdf(hdf_path)
 
     ras_obj = _DummyRas()
     ras_obj.project_folder = tmp_path
@@ -2507,10 +2775,16 @@ def test_compute_plan_treats_verified_hdf_after_normal_return_as_success(
         staticmethod(lambda plan_path: None),
     )
     _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+
+    def fake_async_wait(*args, **kwargs):
+        # The delegated solver rewrites the plan HDF before it verifies.
+        write_minimal_plan_hdf(hdf_path, marker="this run")
+        return True
+
     monkeypatch.setattr(
         RasCmdr,
         "_wait_for_async_plan_completion",
-        staticmethod(lambda *args, **kwargs: True),
+        staticmethod(fake_async_wait),
     )
 
     result = RasCmdr.compute_plan(
@@ -4035,6 +4309,7 @@ def test_compute_plan_openmp_override_reaches_only_engine_environment(monkeypatc
             launches.append(kwargs)
 
         def wait(self, timeout=None):
+            _write_synthetic_plan_result(ras_obj, "01")
             return self.returncode
 
         def poll(self):
@@ -4050,3 +4325,808 @@ def test_compute_plan_openmp_override_reaches_only_engine_environment(monkeypatc
     assert shim_environment['KMP_AFFINITY'] == 'compact'
     assert rascmdr_module.os.environ['KMP_AFFINITY'] == 'scatter'
     assert result.execution_details['openmp_environment_overrides'] == {'KMP_AFFINITY': 'disabled'}
+
+
+# --- Incomplete-run detection after a zero launcher exit -------------------
+#
+# A HEC-RAS 7.0.1 run once exited 0 after its solver stopped 2.4 h into a
+# 48 h window, leaving a truncated plan HDF, and compute_plan reported
+# success. These offline tests pin the wiring; the real-HEC-RAS regressions
+# live in tests/test_compute_plan_incomplete_result.py.
+
+_RUN_START = pd.Timestamp("2000-01-01 00:00:00").to_pydatetime()
+
+
+def _write_plan_hdf_with_clock(
+    path,
+    *,
+    declared_hours=48.0,
+    output_hours=48.0,
+    output_minutes=60,
+    complete_process=True,
+    base_output_interval=None,
+    output_offsets_minutes=None,
+):
+    """Write a plan HDF whose output clock covers ``output_hours``.
+
+    ``output_offsets_minutes`` replaces the regular clock with explicit
+    output times, in minutes after the simulation start; repeated values
+    model a seconds-only clock that repeats a timestamp.
+    """
+    from datetime import timedelta
+
+    import numpy as np
+
+    end = _RUN_START + timedelta(hours=declared_hours)
+    if output_offsets_minutes is None:
+        steps = int(round(output_hours * 60 / output_minutes))
+        output_offsets_minutes = [
+            output_minutes * index for index in range(steps + 1)
+        ]
+    stamps = [
+        _RUN_START + timedelta(minutes=offset)
+        for offset in output_offsets_minutes
+    ]
+    with h5py.File(path, "w") as hdf:
+        info = hdf.create_group("Plan Data/Plan Information")
+        info.attrs["Simulation Start Time"] = _RUN_START.strftime(
+            "%d%b%Y %H:%M:%S"
+        )
+        info.attrs["Simulation End Time"] = end.strftime("%d%b%Y %H:%M:%S")
+        if base_output_interval is not None:
+            info.attrs["Base Output Interval"] = base_output_interval
+        clock = hdf.create_group(
+            "Results/Unsteady/Output/Output Blocks/Base Output/"
+            "Unsteady Time Series"
+        )
+        # Strictly increasing numeric time, even where the seconds-only
+        # stamps repeat.
+        clock["Time"] = np.asarray(
+            [
+                (stamp - _RUN_START).total_seconds() / 86400.0
+                + index * 1e-9
+                for index, stamp in enumerate(stamps)
+            ]
+        )
+        clock["Time Date Stamp"] = np.asarray(
+            [stamp.strftime("%d%b%Y %H:%M:%S") for stamp in stamps],
+            dtype="S19",
+        )
+        messages = b"Starting Unsteady Flow Computations\r\n"
+        if complete_process:
+            messages += (
+                b"Finished Unsteady Flow Simulation\r\nComplete Process\t1\r\n"
+            )
+        hdf.require_group("Results/Summary").create_dataset(
+            "Compute Messages (text)", data=np.array([messages])
+        )
+    return path
+
+
+def _truncate(path, fraction=0.5):
+    size = path.stat().st_size
+    with open(path, "r+b") as stream:
+        stream.truncate(int(size * fraction))
+    return path
+
+
+def _run_scenario(monkeypatch, tmp_path, write_result, *, verify=False):
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    hdf_path = tmp_path / "TestProject.p01.hdf"
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=lambda: write_result(hdf_path),
+    )
+    cancellations = []
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(
+            lambda *args, **kwargs: cancellations.append(args)
+            or _cancellation_outcome()
+        ),
+    )
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=verify,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+    return result, cancellations
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_fails_zero_exit_with_truncated_plan_hdf(
+    monkeypatch, tmp_path, verify
+):
+    """Before the fix, verify=False returned success for this run."""
+    result, _ = _run_scenario(
+        monkeypatch,
+        tmp_path,
+        lambda path: _truncate(_write_plan_hdf_with_clock(path)),
+        verify=verify,
+    )
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["launcher_returncode"] == 0
+    assert details["failure_stage"] == "result_completion"
+    assert details["failure_type"] == "IncompletePlanResultError"
+    evidence = details["completion_evidence"]
+    assert evidence["complete"] is False
+    assert evidence["failure_reason"] == "result_hdf_unreadable"
+    assert evidence["hdf_readable"] is False
+    assert "truncated" in evidence["hdf_open_error"]
+    assert "result_hdf_unreadable" in result.failure_reason
+    assert result.completion_verified is (False if verify else None)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_fails_zero_exit_with_short_simulation_window(
+    monkeypatch, tmp_path
+):
+    """A readable HDF that stops 2.4 h into a 48 h window is not a success."""
+    result, _ = _run_scenario(
+        monkeypatch,
+        tmp_path,
+        lambda path: _write_plan_hdf_with_clock(
+            path, output_hours=2.4, output_minutes=12
+        ),
+    )
+
+    assert result.success is False
+    evidence = result.execution_details["completion_evidence"]
+    assert evidence["failure_reason"] == "simulation_window_incomplete"
+    window = evidence["simulation_window"]
+    assert window["window_complete"] is False
+    assert window["observed_end"] == "2000-01-01T02:24:00"
+    assert window["declared_end"] == "2000-01-03T00:00:00"
+    assert "2.40 h of the 48.00 h" in result.failure_reason
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_fails_zero_exit_without_complete_process(
+    monkeypatch, tmp_path
+):
+    result, _ = _run_scenario(
+        monkeypatch,
+        tmp_path,
+        lambda path: _write_plan_hdf_with_clock(path, complete_process=False),
+    )
+
+    assert result.success is False
+    evidence = result.execution_details["completion_evidence"]
+    assert evidence["failure_reason"] == "complete_process_missing"
+    assert "Starting Unsteady Flow Computations" in evidence["failure_detail"]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_accepts_complete_plan_hdf_after_zero_exit(
+    monkeypatch, tmp_path
+):
+    result, cancellations = _run_scenario(
+        monkeypatch, tmp_path, _write_plan_hdf_with_clock
+    )
+
+    assert result.success is True
+    assert result.failure_reason is None
+    assert cancellations == []
+    evidence = result.execution_details["completion_evidence"]
+    assert evidence["complete"] is True
+    assert evidence["complete_process_record"] is True
+    assert evidence["simulation_window"]["window_complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_simulation_window_allows_an_end_between_output_times(tmp_path):
+    """HEC-RAS completes a 17-minute run whose 5-minute output stops at 15."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "offcadence.p01.hdf",
+        declared_hours=17 / 60,
+        output_hours=15 / 60,
+        output_minutes=5,
+    )
+
+    window = RasCmdr._inspect_simulation_window(path)
+
+    assert window["status"] == "not_covered"
+    assert window["window_complete"] is True
+    assert window["shortfall_seconds"] == 120.0
+    assert window["output_interval_seconds"] == 300.0
+    assert RasCmdr._inspect_hdf_completion_evidence(path)["complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_verify_completion_rejects_short_simulation_window(tmp_path):
+    """skip_existing and verify=True must not credit a run that stopped early."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "short.p01.hdf", output_hours=2.4, output_minutes=12
+    )
+
+    assert RasCmdr._verify_completion(path) is False
+    assert RasCmdr._verify_completion(
+        _write_plan_hdf_with_clock(tmp_path / "full.p01.hdf")
+    ) is True
+
+
+# --- Review follow-ups (PR #903) -------------------------------------------
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("base_output_interval", "expected"),
+    [(None, None), ("5MIN", True), ("1MIN", False)],
+)
+def test_single_row_clock_uses_configured_interval_or_is_not_judged(
+    tmp_path, base_output_interval, expected
+):
+    """A 2-minute run with 5-minute output stores only its first row."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "short_run.p01.hdf",
+        declared_hours=2 / 60,
+        output_offsets_minutes=[0],
+        base_output_interval=base_output_interval,
+    )
+
+    window = RasCmdr._inspect_simulation_window(path)
+
+    assert window["row_count"] == 1
+    assert window["shortfall_seconds"] == 120.0
+    assert window["window_complete"] is expected
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["complete"] is (expected is not False)
+    if base_output_interval is None:
+        assert window["output_interval_seconds"] is None
+        assert "interval is unknown" in window["detail"]
+    else:
+        assert window["output_interval_source"] == "Base Output Interval"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_repeated_seconds_only_stamps_do_not_shrink_the_interval(tmp_path):
+    """Distinct output times, not rows, set the inferred cadence."""
+    path = _write_plan_hdf_with_clock(
+        tmp_path / "repeats.p01.hdf",
+        declared_hours=19 / 60,
+        output_offsets_minutes=[0, 0, 0, 0, 5, 10, 15],
+    )
+
+    window = RasCmdr._inspect_simulation_window(path)
+
+    # Seven rows would give 150 s; four distinct times give 300 s.
+    assert window["output_interval_seconds"] == 300.0
+    assert window["output_interval_source"] == "stored output times"
+    assert window["shortfall_seconds"] == 240.0
+    assert window["window_complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_late_starting_clock_is_still_checked_for_an_early_end(tmp_path):
+    late_short = _write_plan_hdf_with_clock(
+        tmp_path / "late_short.p01.hdf",
+        output_offsets_minutes=[60, 120],
+        base_output_interval="1HOUR",
+    )
+    late_full = _write_plan_hdf_with_clock(
+        tmp_path / "late_full.p01.hdf",
+        output_offsets_minutes=[60, 48 * 60],
+        base_output_interval="1HOUR",
+    )
+
+    short = RasCmdr._inspect_simulation_window(late_short)
+    full = RasCmdr._inspect_simulation_window(late_full)
+
+    assert short["reason"] == "start_not_observed"
+    assert short["window_complete"] is False
+    assert short["shortfall_seconds"] == 46 * 3600.0
+    evidence = RasCmdr._inspect_hdf_completion_evidence(late_short)
+    assert evidence["failure_reason"] == "simulation_window_incomplete"
+    assert full["reason"] == "start_not_observed"
+    assert full["window_complete"] is None
+    assert RasCmdr._inspect_hdf_completion_evidence(late_full)["complete"] is True
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_plan_information_must_be_a_group(tmp_path):
+    path = tmp_path / "malformed.p01.hdf"
+    with h5py.File(path, "w") as hdf:
+        hdf.create_group("Plan Data").create_dataset(
+            "Plan Information", data=[1]
+        )
+        hdf.require_group("Results/Summary").create_dataset(
+            "Compute Messages (text)",
+            data=[b"Complete Process\t1\r\n"],
+        )
+
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+
+    assert evidence["plan_information_present"] is False
+    assert evidence["complete"] is False
+    assert evidence["failure_reason"] == "plan_information_missing"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unreadable_hdf_evidence_keeps_only_the_file_name(tmp_path):
+    folder = tmp_path / "private project folder"
+    folder.mkdir()
+    path = _truncate(_write_plan_hdf_with_clock(folder / "Model.p01.hdf"))
+
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+
+    assert evidence["failure_reason"] == "result_hdf_unreadable"
+    assert "truncated" in evidence["hdf_open_error"]
+    assert "Model.p01.hdf" in evidence["failure_detail"]
+    for text in (evidence["hdf_open_error"], evidence["failure_detail"]):
+        assert "private project folder" not in text
+        assert str(tmp_path) not in text
+    # Some h5py builds embed the file name in the open error.
+    for message in (
+        f"Unable to open file (name = '{path}', errno = 2)",
+        f"cannot open {path} or {path.as_posix()} in {folder}",
+    ):
+        redacted = RasCmdr._redact_result_path(message, path)
+        assert "Model.p01.hdf" in redacted
+        assert "private project folder" not in redacted
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_message_read_errors(monkeypatch, tmp_path):
+    """Expected read errors are recorded; unexpected ones propagate."""
+    path = _write_plan_hdf_with_clock(tmp_path / "messages.p01.hdf")
+    hdf_results_plan = importlib.import_module(
+        "ras_commander.hdf.HdfResultsPlan"
+    ).HdfResultsPlan
+
+    def raise_os_error(_path):
+        raise OSError(f"cannot read {path}")
+
+    monkeypatch.setattr(
+        hdf_results_plan,
+        "get_compute_messages_hdf_only",
+        staticmethod(raise_os_error),
+    )
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["compute_messages_present"] is False
+    assert evidence["compute_messages_error"].startswith("OSError")
+    assert str(tmp_path) not in evidence["compute_messages_error"]
+
+    def raise_unexpected(_path):
+        raise RuntimeError("unexpected reader failure")
+
+    monkeypatch.setattr(
+        hdf_results_plan,
+        "get_compute_messages_hdf_only",
+        staticmethod(raise_unexpected),
+    )
+    with pytest.raises(RuntimeError, match="unexpected reader failure"):
+        RasCmdr._inspect_hdf_completion_evidence(path)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_fails_zero_exit_that_leaves_prior_hdf_unchanged(
+    monkeypatch, tmp_path
+):
+    """A complete HDF from an earlier run cannot pass for this run."""
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    hdf_path = _write_plan_hdf_with_clock(tmp_path / "TestProject.p01.hdf")
+    _patch_compute_launcher(monkeypatch, tmp_path, ras_obj)
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *args, **kwargs: _cancellation_outcome()),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert hdf_path.is_file()
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "result_completion"
+    evidence = details["completion_evidence"]
+    assert evidence["hdf_updated_by_run"] is False
+    assert evidence["failure_reason"] == "result_hdf_not_updated"
+    assert "result_hdf_not_updated" in result.failure_reason
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_compute_plan_reports_incomplete_hdf_after_nonzero_exit(
+    monkeypatch, tmp_path
+):
+    """The incomplete HDF, not only the launcher code, is the failure."""
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    hdf_path = tmp_path / "TestProject.p01.hdf"
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        returncode=1,
+        on_wait=lambda: _truncate(_write_plan_hdf_with_clock(hdf_path)),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "_wait_for_async_plan_completion",
+        staticmethod(lambda *args, **kwargs: None),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *args, **kwargs: _cancellation_outcome()),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["launcher_returncode"] == 1
+    assert details["failure_stage"] == "result_completion"
+    assert details["failure_type"] == "IncompletePlanResultError"
+    evidence = details["completion_evidence"]
+    assert evidence["failure_reason"] == "result_hdf_unreadable"
+    assert "result_hdf_unreadable" in result.failure_reason
+
+
+# HEC-RAS 7.0.2 text for a finite-volume plan whose upstream flow hydrograph
+# has no energy slope (JunctionHydraulics example, plan 04).
+_FV_DATA_ERRORS_TEXT = (
+    "Boundary at River: Split  Reach: Upper  RS: 101\n"
+    "      Upstream flow hydrographs require an energy slope when computing "
+    "with the finite volume methodology. This slope can be set on the flow "
+    "hydrograph boundary editor.\n"
+)
+
+
+def _data_errors_scenario(monkeypatch, tmp_path, *, returncode=0, write_result=False):
+    """Launch plan 01 with a launcher that writes data errors and exits."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    data_errors = tmp_path / "TestProject.p01.data_errors.txt"
+
+    def write_data_errors():
+        calls["ran"] = True
+        data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        returncode=returncode,
+        on_wait=write_data_errors,
+        result_plan="01" if write_result else None,
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+    return ras_obj, calls
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_fails_when_hec_ras_writes_data_errors(
+    monkeypatch,
+    tmp_path,
+    caplog,
+    verify,
+):
+    """A zero exit with a new data-errors file and no HDF is a failed run."""
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.RasCmdr"):
+        result = RasCmdr.compute_plan(
+            "01",
+            force_rerun=True,
+            verify=verify,
+            ras_object=ras_obj,
+            dialog_watchdog=False,
+        )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert "Boundary at River: Split" in details["failure_detail"]
+    assert details["data_errors"] == [
+        "Boundary at River: Split Reach: Upper RS: 101: Upstream flow "
+        "hydrographs require an energy slope when computing with the finite "
+        "volume methodology. This slope can be set on the flow hydrograph "
+        "boundary editor."
+    ]
+    assert "require an energy slope" in caplog.text
+
+
+def test_compute_plan_ignores_unchanged_data_errors_from_an_earlier_run(
+    monkeypatch,
+    tmp_path,
+):
+    """A data-errors file left by an earlier run does not fail a good run."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    stale = tmp_path / "TestProject.p01.data_errors.txt"
+    stale.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is True
+    assert "data_errors" not in result.execution_details
+    assert result.execution_details["failure_stage"] is None
+
+
+def test_compute_plan_fails_when_run_rewrites_identical_data_errors(
+    monkeypatch,
+    tmp_path,
+):
+    """A rerun that rewrites the same error text fails despite an older HDF."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _write_synthetic_plan_result(ras_obj, "01")
+    data_errors = tmp_path / "TestProject.p01.data_errors.txt"
+    data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+    prior = data_errors.stat()
+
+    def rewrite_identical_errors():
+        calls["ran"] = True
+        data_errors.write_text(_FV_DATA_ERRORS_TEXT, encoding="utf-8")
+        bumped = prior.st_mtime_ns + 2_000_000_000
+        os.utime(data_errors, ns=(bumped, bumped))
+
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=rewrite_identical_errors,
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=False,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert "require an energy slope" in details["data_errors"][0]
+
+
+def test_compute_plan_fails_when_zero_exit_writes_no_result(
+    monkeypatch,
+    tmp_path,
+):
+    """Without verify, a zero exit that writes no plan HDF is not success."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=lambda: calls.__setitem__("ran", True),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "result_missing"
+    assert result.execution_details["failure_type"] == "PlanResultMissingError"
+    assert "TestProject.p01.hdf was not written" in (
+        result.execution_details["failure_detail"]
+    )
+    # The completion check ran first and recorded the missing HDF without
+    # failing; the missing-result check is the one failure reported.
+    evidence = result.execution_details["completion_evidence"]
+    assert evidence["hdf_exists"] is False
+    assert evidence["complete"] is None
+    assert evidence["failure_reason"] is None
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_reports_data_errors_not_a_stale_plan_hdf(
+    monkeypatch,
+    tmp_path,
+    verify,
+):
+    """Data errors are the one failure when a prior plan HDF is left unchanged.
+
+    HEC-RAS does not touch the plan HDF of a rejected run. The completion
+    check alone would call that HDF ``result_hdf_not_updated``; the data-errors
+    check runs first and names the real cause.
+    """
+    write_minimal_plan_hdf(tmp_path / "TestProject.p01.hdf", marker="earlier")
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=verify,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "hec_ras_data_errors"
+    assert details["failure_type"] == "HecRasDataError"
+    assert "require an energy slope" in details["data_errors"][0]
+    assert details["completion_evidence"] is None
+    assert "Boundary at River: Split" in result.failure_reason
+
+
+def test_compute_plan_records_data_errors_on_nonzero_launcher_exit(
+    monkeypatch,
+    tmp_path,
+):
+    """A nonzero exit still fails, and the data errors are recorded."""
+    ras_obj, _calls = _data_errors_scenario(monkeypatch, tmp_path, returncode=1)
+    monkeypatch.setattr(
+        RasCmdr,
+        "_wait_for_async_plan_completion",
+        staticmethod(lambda *_args, **_kwargs: None),
+    )
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+    )
+
+    assert result.success is False
+    details = result.execution_details
+    assert details["failure_stage"] == "launcher_exit"
+    assert "require an energy slope" in details["data_errors"][0]
+
+
+class _RecordingCallback:
+    """Record terminal callbacks in call order."""
+
+    def __init__(self):
+        self.events = []
+
+    def on_exec_complete(self, plan_number, success, duration):
+        self.events.append(("on_exec_complete", plan_number, success))
+
+    def on_verify_result(self, plan_number, verified):
+        self.events.append(("on_verify_result", plan_number, verified))
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_compute_plan_data_errors_deliver_failed_terminal_callbacks(
+    monkeypatch,
+    tmp_path,
+    verify,
+):
+    """A zero exit rejected for data errors reports failure to callbacks once."""
+    ras_obj, calls = _data_errors_scenario(monkeypatch, tmp_path)
+    callback = _RecordingCallback()
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        verify=verify,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+        stream_callback=callback,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "hec_ras_data_errors"
+    expected = [("on_exec_complete", "01", False)]
+    if verify:
+        expected.append(("on_verify_result", "01", False))
+    assert callback.events == expected
+
+
+def test_compute_plan_missing_result_delivers_failed_exec_complete(
+    monkeypatch,
+    tmp_path,
+):
+    """A zero exit that writes no result reports failure to on_exec_complete."""
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    _patch_compute_launcher(
+        monkeypatch,
+        tmp_path,
+        ras_obj,
+        on_wait=lambda: calls.__setitem__("ran", True),
+    )
+    monkeypatch.setattr(
+        RasCmdr,
+        "cancel_plan_exact",
+        staticmethod(lambda *_args, **_kwargs: _cancellation_outcome(True)),
+    )
+    callback = _RecordingCallback()
+
+    result = RasCmdr.compute_plan(
+        "01",
+        force_rerun=True,
+        ras_object=ras_obj,
+        dialog_watchdog=False,
+        stream_callback=callback,
+    )
+
+    assert calls["ran"] is True
+    assert result.success is False
+    assert result.execution_details["failure_stage"] == "result_missing"
+    assert callback.events == [("on_exec_complete", "01", False)]
+
+
+def test_compute_plan_refuses_legacy_bridge_conversion_in_noninteractive_session(
+    monkeypatch, tmp_path, caplog
+):
+    """Ras.exe would wait forever on the HEC-RAS 7 bridge-conversion modal."""
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    before = plan_path.read_bytes()
+    monkeypatch.setattr(
+        bridge,
+        "noninteractive_session_reason",
+        lambda: "the process runs in Windows session 0",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = RasCmdr.compute_plan(
+            "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+        )
+
+    assert result.success is False
+    assert calls["ran"] is False
+    assert plan_path.read_bytes() == before
+    assert bridge.LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE in caplog.text
+
+
+def test_compute_plan_runs_bridge_conversion_plan_in_interactive_session(
+    monkeypatch, tmp_path
+):
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    monkeypatch.setattr(bridge, "noninteractive_session_reason", lambda: None)
+
+    result = RasCmdr.compute_plan(
+        "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+    )
+
+    assert result.success is True
+    assert calls["ran"] is True

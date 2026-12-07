@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,13 +18,28 @@ from . import _native_grid
 from ._source_crs import source_crs, describe_crs
 from ._one_d import (digest, write_json, _profile_selection, canonical_arrays,
                      _plan_delivery_aoi, METHOD_ID as XS_METHOD_ID,
-                     REQUEST_SCHEMA as XS_SCHEMA)
+                     REQUEST_SCHEMA as XS_SCHEMA, STORAGE_METHOD_ID, STORAGE_SCHEMA,
+                     COMPOSITION_METHOD_ID as STORAGE_COMPOSITION_METHOD_ID,
+                     COMPOSITION_SCHEMA as STORAGE_COMPOSITION_SCHEMA)
+
+logger = logging.getLogger(__name__)
 
 METHOD_ID = "one-d-two-d-coverage-first-diagnostic/1"
 REQUEST_SCHEMA = "fast-map-coupled-diagnostic/1"
 TWO_D_METHOD = "rasmapper-plain-sloping/1"
 TWO_D_SCHEMA = "ras-commander-sloping-request/1"
 _PREPARATION_SEAL = object()
+# Fast-Map release whose coupled schema /2 contract composes prepared storage
+# products with physical 2D coverage; earlier engines are refused.
+STORAGE_ENGINE_MINIMUM = (0, 18, 0)
+# Storage/2D overlap policies. "refuse" keeps the historical guard. The opt-in
+# "two_d_precedence" applies RAS Mapper's pixel ownership order: 2D cells are
+# assigned first and storage areas take only pixels that are still unassigned
+# (RASGeometryMapPoints ComputeForRaster/ComputeForPoints, source-verified in
+# HEC-RAS 6.6, 7.0 and 7.0.1). It is a stated rule, not native pixel parity.
+STORAGE_OVERLAP_POLICIES = ("refuse", "two_d_precedence")
+STORAGE_PRECEDENCE_METHOD_ID = "one-d-two-d-storage-two-d-precedence-diagnostic/1"
+STORAGE_PRECEDENCE_ENGINE_KEY = "coupled_storage_two_d_precedence_diagnostic"
 
 
 def _contracts(grid_contract=None):
@@ -89,9 +106,145 @@ def _require_mixed(hdf):
     scope = RasFim.inspect_model_scope(hdf)
     if scope.dimension != "mixed_1d_2d" or not scope.mesh_names or not scope.cross_section_count:
         raise FimUnsupportedError("coupled mapping requires actual mixed_1d_2d geometry")
-    if scope.storage_area_names:
-        raise FimUnsupportedError("mixed models with storage areas are unsupported")
     return scope
+
+
+def _storage_names(scope):
+    return tuple(getattr(scope, "storage_area_names", ()) or ())
+
+
+def _storage_contract(overlap_policy="refuse"):
+    method = (STORAGE_PRECEDENCE_METHOD_ID if overlap_policy == "two_d_precedence"
+              else STORAGE_COMPOSITION_METHOD_ID)
+    return {"storage": {"method_id": STORAGE_METHOD_ID, "request_schema": STORAGE_SCHEMA},
+            "composition": {"method_id": method,
+                            "request_schema": STORAGE_COMPOSITION_SCHEMA}}
+
+
+def _overlap_policy(value):
+    if value not in STORAGE_OVERLAP_POLICIES:
+        raise ValueError(f"storage_overlap must be one of {STORAGE_OVERLAP_POLICIES}, got {value!r}")
+    return value
+
+
+def _require_precedence_engine(capabilities):
+    """Require the engine's opt-in 2D-precedence storage composition contract."""
+    support = (getattr(capabilities, "methods", {}) or {}).get(STORAGE_PRECEDENCE_ENGINE_KEY)
+    if (support is None or support.method_id != STORAGE_PRECEDENCE_METHOD_ID
+            or STORAGE_COMPOSITION_SCHEMA not in support.request_schemas):
+        raise FimUnsupportedError(
+            "storage_overlap='two_d_precedence' requires engine contract "
+            f"{STORAGE_PRECEDENCE_ENGINE_KEY} ({STORAGE_PRECEDENCE_METHOD_ID}, "
+            f"{STORAGE_COMPOSITION_SCHEMA}); this ras-commander-fast-map does not advertise it")
+    return support
+
+
+def _engine_version(capabilities):
+    """Release triple reported by the engine, or None when it is not parseable."""
+    raw = getattr(capabilities, "engine_version", None)
+    if raw is None:
+        record = getattr(capabilities, "raw_record", None) or {}
+        raw = (record.get("engine") or {}).get("version") if isinstance(record, Mapping) else None
+    match = re.match(r"^\s*v?(\d+)\.(\d+)\.(\d+)", str(raw)) if raw is not None else None
+    return (tuple(int(part) for part in match.groups()) if match else None), raw
+
+
+def _require_storage_engine(capabilities, grid_contract=None):
+    """Require Fast-Map 0.18.0+ storage transport and coupled storage schema /2."""
+    if grid_contract is not None:
+        raise FimUnsupportedError(
+            "mixed models with storage areas are unsupported with grid_contract; the native "
+            "stored-grid coupled schema /3 excludes storage (use grid_contract=None)")
+    version, raw = _engine_version(capabilities)
+    minimum = ".".join(map(str, STORAGE_ENGINE_MINIMUM))
+    if version is None or version < STORAGE_ENGINE_MINIMUM:
+        raise FimUnsupportedError(
+            f"mixed models with storage areas require ras-commander-fast-map >= {minimum}; "
+            f"the engine reports version {raw!r}")
+    methods = getattr(capabilities, "methods", {}) or {}
+    for key, method, schema in (("storage", STORAGE_METHOD_ID, STORAGE_SCHEMA),
+                                ("coupled_storage_diagnostic", STORAGE_COMPOSITION_METHOD_ID,
+                                 STORAGE_COMPOSITION_SCHEMA)):
+        support = methods.get(key)
+        if (support is None or support.method_id != method
+                or schema not in support.request_schemas):
+            raise FimUnsupportedError(
+                f"mixed models with storage areas require engine contract {key} "
+                f"({method}, {schema}); install ras-commander-fast-map >= {minimum}")
+    return methods["storage"], methods["coupled_storage_diagnostic"]
+
+
+def _storage_overlap(hdf, storage, grid, budget, policy="refuse"):
+    """Inventory storage pixels that would also be physical 2D coverage.
+
+    Fast-Map's default coupled storage schema /2 rejects any pixel owned by
+    both a storage area and a 2D cell. This check applies the same
+    pixel-centre rule to each storage polygon's intersection with the 2D flow
+    area perimeters on the full terrain lattice. With ``policy="refuse"`` the
+    first overlap raises before any staging and names the areas. With
+    ``policy="two_d_precedence"`` every overlap is returned (storage name,
+    2D area, intersection area and pixel-centre count) for the receipt; the
+    engine then assigns those pixels to the 2D cells. Shared edges have no
+    area and are admitted.
+    """
+    inventory = []
+    import shapely
+    from affine import Affine
+    from rasterio import features
+    from .. import HdfMesh
+    perimeters = HdfMesh.get_mesh_areas(hdf)
+    if perimeters is None or perimeters.empty:
+        # _require_mixed admitted 2D areas, so an empty frame means the
+        # perimeters could not be read; the overlap stays unproven.
+        raise FimUnsupportedError(
+            "storage/2D overlap cannot be checked: 2D flow area perimeters are unreadable")
+    gt = grid["geo_transform"]
+    names = perimeters["mesh_name"] if "mesh_name" in perimeters else perimeters.index
+    for name, polygon in zip(storage.names, storage.polygons):
+        polygon = shapely.make_valid(polygon)
+        for mesh_name, perimeter in zip(names, perimeters.geometry):
+            overlap = polygon.intersection(shapely.make_valid(perimeter))
+            if overlap.is_empty or overlap.area <= 0:
+                continue
+            minx, miny, maxx, maxy = overlap.bounds
+            col0 = max(int(math.floor((minx - gt[0]) / gt[1])), 0)
+            col1 = min(int(math.ceil((maxx - gt[0]) / gt[1])), grid["width"])
+            row0 = max(int(math.floor((maxy - gt[3]) / gt[5])), 0)
+            row1 = min(int(math.ceil((miny - gt[3]) / gt[5])), grid["height"])
+            if col1 <= col0 or row1 <= row0:
+                continue
+            if (col1 - col0) * (row1 - row0) > max(budget // 8, 1):
+                raise FimUnsupportedError(
+                    f"storage area {name!r} overlap check against 2D area {mesh_name!r} exceeds max_working_mib")
+            # GDAL's default rasterization selects pixel centres, as the
+            # storage and physical 2D burns do.
+            inside = features.rasterize(
+                [overlap], out_shape=(row1 - row0, col1 - col0),
+                transform=Affine.from_gdal(gt[0] + col0 * gt[1], gt[1], 0.0,
+                                           gt[3] + row0 * gt[5], 0.0, gt[5]),
+                fill=0, default_value=1, dtype="uint8")
+            if inside.any():
+                if policy != "two_d_precedence":
+                    raise FimUnsupportedError(
+                        f"storage area {name!r} physically overlaps 2D flow area {mesh_name!r}; "
+                        "physical storage/2D overlap is refused by the coupled storage composition "
+                        "until qualified (storage_overlap='two_d_precedence' applies the RAS "
+                        "Mapper 2D-first ownership order instead)")
+                inventory.append({"storage_area": str(name), "two_d_area": str(mesh_name),
+                                  "intersection_area": float(overlap.area),
+                                  "pixel_centres": int(np.count_nonzero(inside)),
+                                  "bounds": [float(v) for v in overlap.bounds]})
+    return inventory
+def _coupled_crs_any(engine_path) -> bool:
+    """Whether the engine's coupled, 1D and 2D sloping methods all advertise
+    ``crs_any`` (a CRS without an EPSG code, carried as GeoKeys)."""
+    from . import _engine
+    try:
+        record = _engine.engine_method(Path(engine_path))
+    except Exception:
+        return False
+    return all(_engine.crs_any(record.get(key)) for key in
+               ("coupled_diagnostic", "coupled_storage_diagnostic", "one_d_clipped_diagnostic", "sloping"))
 
 
 def _require_engine(engine_path, grid_contract=None):
@@ -168,11 +321,73 @@ def _alignment(hdf, profiles):
         for selector in profiles:
             if selector != "Max" and (not isinstance(selector, int) or selector >= len(axis)):
                 raise FimUnsupportedError("mixed profile must select Max or a stored timestamp index")
-        return {"axis_path": axis_path, "timestamps": axis, "components": components,
-                "selected": ["Max" if p == "Max" else axis[p] for p in profiles]}
+        result = {"axis_path": axis_path, "timestamps": axis, "components": components,
+                  "selected": ["Max" if p == "Max" else axis[p] for p in profiles]}
+        attributes = source.get("Geometry/Storage Areas/Attributes")
+        if isinstance(attributes, h5py.Dataset) and attributes.shape and attributes.shape[0]:
+            # Storage areas are a separate component keyed outside the mesh
+            # names; models without storage keep their earlier alignment.
+            series = source.get(prefix + "Storage Areas/Water Surface")
+            if (not isinstance(series, h5py.Dataset) or series.ndim != 2
+                    or series.shape != (len(axis), attributes.shape[0])):
+                raise FimUnsupportedError("storage-area output does not bind the shared Base Output timestamp axis")
+            storage = {"dataset": series.name, "shape": list(series.shape)}
+            if "Max" in profiles:
+                summary = source.get(summary_prefix + "Storage Areas/Maximum Water Surface")
+                if (not isinstance(summary, h5py.Dataset) or summary.ndim != 2
+                        or summary.shape[1] != attributes.shape[0]):
+                    raise FimUnsupportedError("storage-area Max requires a stored summary for every storage area")
+                storage["maximum"] = {"dataset": summary.name, "shape": list(summary.shape)}
+            result["storage"] = storage
+        return result
 
 
-def _stage_mesh(hdf, folder, selected, budget, threads):
+# Coupled ownership needs exactly one polygon per physical cell, so only the
+# invalid-cell policies that keep that shape are offered. None keeps the
+# historical strict refusal.
+COUPLED_INVALID_CELL_POLICIES = ("repair", "hull")
+
+
+def _coupled_invalid_cells(value):
+    if value is not None and value not in COUPLED_INVALID_CELL_POLICIES:
+        raise ValueError(f"invalid_cells must be None or one of {COUPLED_INVALID_CELL_POLICIES}, got {value!r}")
+    return value
+
+
+def _coupled_cells(hdf, threads, invalid_cells):
+    """Strict native cell polygons, or the shared invalid-cell policy when strict assembly refuses.
+
+    Valid meshes always keep the strict polygons. With a policy, only cells that
+    strict assembly refuses are rebuilt (``_invalid_cells.load_cells``) and every
+    rebuilt or consumed cell is recorded. Results that would split a cell into
+    several ownership pieces or leave a cell without area are refused: the
+    coupled ownership transport carries one polygon per physical cell.
+    """
+    from .. import HdfMesh
+    from ..fast_hdf import backend_scope
+
+    def strict():
+        with backend_scope("rust"):
+            return HdfMesh.get_mesh_cell_polygons(hdf, strict=True, engine="native", threads=threads)
+    if invalid_cells is None:
+        return strict(), None
+    from . import _invalid_cells
+    cells, records = _invalid_cells.load_plan_cells(hdf, policy=invalid_cells, threads=threads,
+                                                    strict_loader=strict)
+    _invalid_cells.require_cells(cells, records, invalid_cells, method="coupled mapping")
+    if not records:
+        return cells, {"policy": invalid_cells, "cells": []}
+    if any(r.get("pieces", 1) != 1 or not r.get("fallback_area") for r in records):
+        listed = ", ".join(f"{r['mesh']} cell {r['cell_id']} ({r['action']}, {r.get('pieces')} pieces)"
+                           for r in records[:10])
+        raise FimUnsupportedError(
+            f"invalid_cells={invalid_cells!r} would split or empty physical cells ({listed}); "
+            "coupled ownership requires one polygon per physical cell")
+    description = _invalid_cells.describe(records, invalid_cells, None)
+    return cells, json.loads(json.dumps(description, default=float))
+
+
+def _stage_mesh(hdf, folder, selected, budget, threads, invalid_cells=None):
     from ._sloping_inputs import _write_binary_mesh_payloads
     from ._sloping import _stage_profiles
     from ._horizontal_engine import _write_geometry
@@ -199,8 +414,7 @@ def _stage_mesh(hdf, folder, selected, budget, threads):
         include_max="Max" in selected.values(), max_staged_bytes=budget//3)
     units, _, _ = _stage_profiles(hdf, folder, meshes, maxima, selected,
                                   max_staged_bytes=budget//4)
-    with backend_scope("rust"):
-        cells = HdfMesh.get_mesh_cell_polygons(hdf, strict=True, engine="native", threads=threads)
+    cells, invalid_record = _coupled_cells(hdf, threads, invalid_cells)
     if cells.empty or not cells.geometry.is_valid.all() or cells.geometry.is_empty.any():
         raise FimUnsupportedError("coupled physical ownership requires complete valid polygons")
     lookup = {mesh["mesh_name"]: i for i, mesh in enumerate(meshes)}
@@ -211,9 +425,12 @@ def _stage_mesh(hdf, folder, selected, budget, threads):
     if len(set(map(tuple, addresses))) != len(addresses):
         raise FimUnsupportedError("duplicate physical cell identities")
     _write_geometry(folder / "cells.wkb", cells.geometry.to_numpy())
-    return {"mesh_files": files, "meshes": meshes, "profiles": units,
-            "geometry_file": "cells.wkb", "owner_cells": addresses,
-            "physical_cell_count": len(addresses)}
+    staged = {"mesh_files": files, "meshes": meshes, "profiles": units,
+              "geometry_file": "cells.wkb", "owner_cells": addresses,
+              "physical_cell_count": len(addresses)}
+    if invalid_record is not None:
+        staged["invalid_cells"] = invalid_record
+    return staged
 
 
 def _validate_coupled_receipt(prepared, receipt):
@@ -222,6 +439,9 @@ def _validate_coupled_receipt(prepared, receipt):
         scope = _require_mixed(receipt["source_hdf"])
         if scope.to_dict() != receipt["scope_evidence"]:
             raise ValueError("model scope evidence changed")
+        storage_names = sorted((receipt.get("storage") or {}).get("names", []))
+        if sorted(_storage_names(scope)) != storage_names:
+            raise ValueError("storage areas differ from the model scope")
         geometry_path = getattr(scope, "geometry_path", None)
         if geometry_path is not None and str(geometry_path) not in receipt["sha256"]:
             raise ValueError("missing source geometry hash coverage")
@@ -229,6 +449,9 @@ def _validate_coupled_receipt(prepared, receipt):
             raise ValueError("timestamp alignment changed")
         if receipt["engine_sha256"] != digest(receipt["engine_path"]):
             raise ValueError("prepared engine changed")
+        policy = (mesh.get("invalid_cells") or {}).get("policy")
+        if "invalid_cells" in mesh and policy not in COUPLED_INVALID_CELL_POLICIES:
+            raise ValueError("invalid-cell policy record")
         if mesh["physical_cell_count"] != len(mesh["owner_cells"]) or not mesh["owner_cells"]:
             raise ValueError("physical ownership cardinality")
         for address in mesh["owner_cells"]:
@@ -326,8 +549,24 @@ class FimPreparedCoupledModel:
             if not isinstance(files, dict) or set(files) != set(sizes) or not isinstance(hashes, dict):
                 raise ValueError("required payloads")
             required = [receipt["source_hdf"], receipt["terrain"], receipt["point_m_evidence"], *files.values(), *levels]
-            if receipt.get("storage") is not None:
-                raise ValueError("mixed storage is unsupported")
+            storage = receipt.get("storage")
+            if storage is not None:
+                count = storage["count"]
+                if (receipt.get("grid_contract") is not None
+                        or isinstance(count, bool) or not isinstance(count, int) or count <= 0
+                        or not isinstance(storage["names"], list) or len(storage["names"]) != count
+                        or len(set(storage["names"])) != count
+                        or not isinstance(storage["levels"], list) or len(storage["levels"]) != len(levels)
+                        or storage["method_id"] != STORAGE_METHOD_ID
+                        or storage["request_schema"] != STORAGE_SCHEMA
+                        or storage.get("overlap_policy", "refuse") not in STORAGE_OVERLAP_POLICIES
+                        or (storage.get("overlap_policy", "refuse") == "refuse") != ("two_d_overlaps" not in storage)
+                        or storage.get("composition")
+                        != _storage_contract(storage.get("overlap_policy", "refuse"))["composition"]):
+                    raise ValueError("storage receipt identity/cardinality")
+                required.extend([storage["polygons"], *storage["levels"]])
+                if any(Path(path).stat().st_size != count*4 for path in storage["levels"]):
+                    raise ValueError("storage profile byte count")
             if any(not isinstance(path, str) or path not in hashes for path in required):
                 raise ValueError("missing source/payload hash coverage")
             for name, size in sizes.items():
@@ -351,8 +590,9 @@ class FimPreparedCoupledModel:
                     or any(isinstance(grid[k], bool) or not isinstance(grid[k], int) or grid[k] <= 0 for k in ("width", "height"))):
                 raise ValueError("invalid source grid")
             declared_crs = source_crs(grid["crs"])
-            if declared_crs.to_epsg() is None:
-                raise FimUnsupportedError("coupled terrain CRS must have an EPSG code; no CRS relabelling is performed")
+            if declared_crs.to_epsg() is None and not _coupled_crs_any(receipt["engine_path"]):
+                raise FimUnsupportedError("coupled terrain CRS must have an EPSG code (or an engine that "
+                                          "advertises crs_any); no CRS relabelling is performed")
             with rasterio.open(receipt["terrain"]) as terrain:
                 _terrain_validity(terrain)
                 if (grid["width"] != terrain.width or grid["height"] != terrain.height
@@ -399,7 +639,8 @@ class FimPreparedCoupledModel:
 
 def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=None,
                         allow_unqualified=False, max_working_mib=1024, engine_path=None, threads=1,
-                        grid_contract=None):
+                        grid_contract=None, storage_overlap="refuse", invalid_cells=None):
+    invalid_cells = _coupled_invalid_cells(invalid_cells)
     import rasterio
     from pyproj.exceptions import CRSError
     from ..hdf.HdfBase import HdfBase
@@ -425,6 +666,8 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
     created_paths = []
     try:
         scope = _require_mixed(hdf)
+        if _storage_names(scope):
+            _require_storage_engine(capabilities, grid_contract)
         geometry_path = getattr(scope, "geometry_path", None)
         if geometry_path is not None:
             metadata_sources[str(geometry_path)] = _source_identity(geometry_path)
@@ -435,8 +678,9 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
             raise FimUnsupportedError("model has no valid projected CRS") from exc
         if not crs.is_projected or any(abs(a.unit_conversion_factor-1200/3937) > 1e-12 for a in crs.axis_info[:2]):
             raise FimUnsupportedError("coupled preparation requires a projected CRS in US survey feet; explicit conversion required")
-        if crs.to_epsg() is None:
-            raise FimUnsupportedError("coupled terrain CRS must have an EPSG code; no CRS relabelling is performed")
+        if crs.to_epsg() is None and not _coupled_crs_any(engine):
+            raise FimUnsupportedError("coupled terrain CRS must have an EPSG code (or an engine that "
+                                      "advertises crs_any); no CRS relabelling is performed")
         with rasterio.open(terrain) as src:
             _terrain_validity(src)
             if source_crs(src.crs) != crs:
@@ -476,6 +720,17 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
         for k, xs_receipt in enumerate(xs_receipts):
             xs_receipt["profile_wse"] = [float(row[k]) for row in checked_levels]
             xs_receipt["profile_wse_f32_bits"] = [int(row[k:k+1].view("<u4")[0]) for row in checked_levels]
+        storage = storage_values = None
+        if _storage_names(scope):
+            from . import _storage_areas
+            storage = _storage_areas.read(hdf, max_bytes=budget//4,
+                                         geometry_policy=_storage_areas.NATIVE_EVEN_ODD)
+            if storage is None or sorted(storage.names) != sorted(_storage_names(scope)):
+                raise FimUnsupportedError("storage-area geometry does not match the model scope")
+            overlaps = _storage_overlap(hdf, storage, grid, budget, _overlap_policy(storage_overlap))
+            storage_values = _storage_areas.profile_values(
+                hdf, storage, dict(zip(profile_ids, profiles)), max_bytes=budget//4)
+            logger.debug("Coupled preparation stages %d storage areas", len(storage))
         folder = _prepare_output_folder(output_folder)
         files = {}
         for name, array in arrays.items():
@@ -493,6 +748,24 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
             values.tofile(path)
             levels.append(str(path))
         storage_receipt = None
+        if storage is not None:
+            from . import _storage_areas
+            storage_file = folder / "storage_areas.wkb"
+            created_paths.append(storage_file)
+            _storage_areas.stage_polygons(storage, folder)
+            pool_levels = []
+            for i, name in enumerate(profile_ids):
+                path = folder / f"storage-profile-{i:04d}.f32"
+                created_paths.append(path)
+                storage_values[name].tofile(path)
+                pool_levels.append(str(path))
+            storage_receipt = {"names": list(storage.names), "count": len(storage),
+                               "polygons": str(storage_file), "levels": pool_levels,
+                               **_storage_contract()["storage"],
+                               "composition": _storage_contract(storage_overlap)["composition"],
+                               "geometry": _storage_areas.geometry_metadata(storage)}
+            if storage_overlap == "two_d_precedence":
+                storage_receipt.update(overlap_policy=storage_overlap, two_d_overlaps=overlaps)
         # Per-point raw/normalized evidence preserves Float64 bits including unchanged points.
         evidence = np.column_stack((arrays["points"][:, 3], arrays["normalized_m"]))
         evidence_path = folder / "point-m-evidence.f64"
@@ -502,7 +775,9 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
                    "method_id": contracts["method"], "request_schema": contracts["schema"],
                    "component_contracts": _component_contracts(contracts),
                    "semantics_reference": "7.0.1 preparation; 6.6 normalization/endpoint selection source-verified; full-corpus parity unqualified",
-                   "scope": "global stored XS TIN and physical 2D plain corner-sloping coverage",
+                   "scope": ("global stored XS TIN, physical 2D plain corner-sloping coverage "
+                             "and disjoint storage level pools" if storage is not None else
+                             "global stored XS TIN and physical 2D plain corner-sloping coverage"),
                    "storage": storage_receipt, "result_kind": data["result_kind"],
                    "stored_profile_names": data["stored_profile_names"],
                    "source_hdf": str(hdf), "terrain": str(terrain), "grid": grid,
@@ -527,7 +802,8 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
         mesh_folder = folder / "two_d"
         mesh_folder.mkdir()
         created_paths.append(mesh_folder)
-        mesh = _stage_mesh(hdf, mesh_folder, dict(zip(profile_ids, profiles)), budget, threads)
+        mesh = _stage_mesh(hdf, mesh_folder, dict(zip(profile_ids, profiles)), budget, threads,
+                           **({"invalid_cells": invalid_cells} if invalid_cells is not None else {}))
         for key in ("geometry_file",):
             mesh[key] = "two_d/" + mesh[key]
         mesh["mesh_files"] = ["two_d/" + f for f in mesh["mesh_files"]]
@@ -660,7 +936,7 @@ def _validate_two_d_report(report, request, gt, out):
     owners = report.get("physical_ownership", {})
     expected = {"kind": "physical_2d", "dtype": "<u4", "count": count, "path": "owners.bin",
                 "bytes": count*4, "width": window[2], "height": window[3], "window": window,
-                "geo_transform": gt, "epsg": request["epsg"], "crs_identity": request["crs_identity"],
+                "geo_transform": gt, "epsg": request.get("epsg"), "crs_identity": request["crs_identity"],
                 "owner_cell_count": len(request["owner_cells"])}
     descriptor = request.get("grid_contract")
     contracts = _contracts(descriptor["id"] if descriptor is not None else None)
@@ -687,6 +963,32 @@ def _validate_two_d_report(report, request, gt, out):
     del labels
     if owners.get("owned_pixels") != owned:
         raise FimEngineError("physical ownership coverage count differs")
+
+
+def _validate_storage_report(report, request, out, area_count):
+    """Bind the storage transport report and labels to the requested window."""
+    count = request["width"] * request["height"]
+    owned = report.get("storage_owned_pixels")
+    valid = report.get("valid_pixels")
+    if (report.get("schema") != STORAGE_SCHEMA or report.get("status") != "complete"
+            or report.get("method", {}).get("method_id") != STORAGE_METHOD_ID
+            or report.get("width") != request["width"] or report.get("height") != request["height"]
+            or report.get("geo_transform") != request["geo_transform"]
+            or report.get("owners_file") != "owners.bin"
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in (owned, valid))
+            or not 0 <= valid <= owned <= count
+            or (out / "owners.bin").stat().st_size != count*4):
+        raise FimEngineError("mismatched storage component report")
+    labels = np.memmap(out / "owners.bin", dtype="<u4", mode="r")
+    labelled = 0
+    for start in range(0, count, 65536):
+        block = labels[start:start+65536]
+        if (block > area_count).any():
+            raise FimEngineError("storage owner labels exceed the storage-area count")
+        labelled += int(np.count_nonzero(block))
+    del labels
+    if labelled != owned:
+        raise FimEngineError("storage ownership coverage count differs")
 
 
 def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None,
@@ -777,10 +1079,25 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
         if receipt["engine_path"] != str(engine) or receipt["engine_sha256"] != engine_hash:
             raise FimUnsupportedError("mapping engine differs from the prepared engine")
         identity = _engine.terrain_identity(engine, Path(receipt["terrain"]), receipt["grid"]["crs"],
-                                            timeout=timeout, source_crs_identity=True)
+                                            timeout=timeout, source_crs_identity=True,
+                                            **({"crs_any": True}
+                                               if source_crs(receipt["grid"]["crs"]).to_epsg() is None
+                                               and _coupled_crs_any(engine) else {}))
         final_support = support
         final_method_id, final_schema = contracts["method"], contracts["schema"]
         component_contracts = _component_contracts(contracts)
+        storage = receipt.get("storage")
+        precedence = False
+        if storage:
+            # Storage composes through coupled schema /2 on Fast-Map 0.18.0+;
+            # results stay unqualified exactly as the schema /1 route.
+            _, final_support = _require_storage_engine(capabilities, selected_grid_contract)
+            final_method_id, final_schema = STORAGE_COMPOSITION_METHOD_ID, STORAGE_COMPOSITION_SCHEMA
+            precedence = storage.get("overlap_policy") == "two_d_precedence"
+            if precedence:
+                final_support = _require_precedence_engine(capabilities)
+                final_method_id = STORAGE_PRECEDENCE_METHOD_ID
+            component_contracts["storage"] = _storage_contract()["storage"]
         grid = receipt["grid"]
         descriptor = receipt.get("grid_contract")
         if descriptor is not None:
@@ -794,7 +1111,10 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
         staged_bytes = sum(Path(path).stat().st_size for path in receipt["sha256"]
                            if prepared.folder in Path(path).parents)
         component_overhead = staged_bytes*3 + 16*1024**2
-        if (pixels * 192 + aoi_scratch + component_overhead +
+        if storage:
+            component_overhead += (Path(storage["polygons"]).stat().st_size * 32
+                                   + storage["count"] * 4096 + 1024**2)
+        if (pixels * (192 + (140 if storage else 0)) + aoi_scratch + component_overhead +
                 (pixels if mask_geometry is not None else 0) +
                 receipt["point_count"] * 128 + receipt["triangle_count"] * 256 > budget):
             raise FimUnsupportedError("planned coupled delivery/component geometry exceeds max_working_mib")
@@ -818,7 +1138,8 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                 aoi_description["projected_geometry_wkb_hex"] = mask_geometry.wkb_hex
                 aoi_description["projected_crs_wkt"] = grid["crs"]
         details = {
-            "threads_by_component": {"xs": 1, "two_d": threads, "composition": 1},
+            "threads_by_component": {"xs": 1, "two_d": threads, "composition": 1,
+                                     **({"storage": min(threads, 4)} if storage else {})},
             "aoi": aoi_description,
             "aoi_mask": (_aoi_lattice.METHOD if mask is not None else
                          "pixel-center-bounds/1") if constraint else None,
@@ -904,7 +1225,7 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                 mesh = receipt["mesh"]
                 unit = mesh["profiles"][positions[i]]
                 two_request = {"schema": contracts["two_schema"], "terrain": receipt["terrain"],
-                    "epsg": identity["epsg"], "crs_identity": identity["crs_identity"],
+                    **_engine.request_crs(identity), "crs_identity": identity["crs_identity"],
                     "terrain_transform": grid["geo_transform"],
                     "window": [int(window.col_off), int(window.row_off), int(window.width), int(window.height)],
                     "geometry_file": str(prepared.folder / mesh["geometry_file"]),
@@ -934,7 +1255,28 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                 if _verify_products(out, pixels) != report["valid_pixels"]:
                     raise FimEngineError("XS product validity count differs from report")
                 _verify_products(two_out / profile, pixels)
-                composition = {"schema": contracts["schema"],
+                pool_out = pool_report = None
+                if storage:
+                    pool_request = {"schema": STORAGE_SCHEMA, "storage_areas_file": storage["polygons"],
+                                    "storage_area_count": storage["count"],
+                                    "levels_file": storage["levels"][positions[i]],
+                                    "terrain_file": str(terrain_file), "width": int(window.width),
+                                    "height": int(window.height), "geo_transform": gt,
+                                    "max_working_bytes": budget-component_overhead-pixels*24-aoi_scratch,
+                                    "threads": min(threads, 4)}
+                    pool_file = scratch / f"storage-request-{i}.json"
+                    write_json(pool_file, pool_request)
+                    pool_out = scratch / f"storage-{i}"
+                    pool_report = _run(engine, "storage", pool_file, pool_out, timeout,
+                                       reports=reports, component="storage", profile_id=profile)
+                    _validate_storage_report(pool_report, pool_request, pool_out, storage["count"])
+                    if _verify_products(pool_out, pixels) != pool_report["valid_pixels"]:
+                        raise FimEngineError("storage product validity count differs from report")
+                    reports.append(pool_report)
+                    raw_hashes[pool_file] = digest(pool_file)
+                    reports.append({"component": "storage", "request_sha256": raw_hashes[pool_file],
+                                    "report_sha256": digest(pool_out / "report.json")})
+                composition = {"schema": final_schema,
                     "xs": component(out / "depth.bin", out / "wse.bin"),
                     "two_d": component(two_out / profile / "depth.bin", two_out / profile / "wse.bin"),
                     "two_d_owners_file": str(two_out / "owners.bin"),
@@ -943,6 +1285,12 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                     composition.update(grid_contract=descriptor, window=two_request["window"])
                 component_paths = [out / "depth.bin", out / "wse.bin", two_out / profile / "depth.bin",
                                    two_out / profile / "wse.bin", two_out / "owners.bin"]
+                if storage:
+                    composition["storage"] = {
+                        "component": component(pool_out / "depth.bin", pool_out / "wse.bin"),
+                        "owners_file": str(pool_out / "owners.bin"), "area_count": storage["count"],
+                        **({"two_d_precedence": True} if precedence else {})}
+                    component_paths += [pool_out / "depth.bin", pool_out / "wse.bin", pool_out / "owners.bin"]
                 raw_hashes.update({path: digest(path) for path in component_paths})
                 verify_inputs()
                 composition_file = scratch / f"composition-{i}.json"
@@ -950,7 +1298,7 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                 composed = scratch / f"composed-{i}"
                 composition_report = _run(engine, "coupled-diagnostic", composition_file, composed, timeout,
                                           reports=reports, component="composition", profile_id=profile)
-                expected = {"schema": contracts["schema"], "status": "complete", "profile_id": profile,
+                expected = {"schema": final_schema, "status": "complete", "profile_id": profile,
                             "crs": grid["crs"], "width": int(window.width), "height": int(window.height),
                             "geo_transform": gt}
                 if descriptor is not None:
@@ -967,8 +1315,7 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                                 "report_sha256": digest(composed / "report.json")})
                 reports.append({"profile_id": profile, "input_products": {
                     str(path): {"sha256": digest(path), "bytes": path.stat().st_size}
-                    for path in [out / "depth.bin", out / "wse.bin", two_out / profile / "depth.bin",
-                                 two_out / profile / "wse.bin", two_out / "owners.bin"]}})
+                    for path in component_paths}})
                 out = composed
                 valid_count = _verify_products(out, pixels)
                 counts = composition_report.get("counts", {})
@@ -978,6 +1325,26 @@ def map_coupled_profiles(hdf_path, terrain_path, output_folder, *, profiles=None
                         not isinstance(counts.get("dry_two_d_suppressed_wet_xs"), int) or
                         not 0 <= counts["dry_two_d_suppressed_wet_xs"] <= counts["two_d_owned_pixels"]):
                     raise FimEngineError("coupled composition coverage counts differ")
+                ceded = counts.get("storage_ceded_to_two_d_pixels", 0) if storage and precedence else 0
+                if storage and precedence and (
+                        isinstance(ceded, bool) or not isinstance(ceded, int) or ceded < 0):
+                    raise FimEngineError("coupled storage composition ceded-pixel count is invalid")
+                if storage and not precedence and "storage_ceded_to_two_d_pixels" in counts:
+                    raise FimEngineError("coupled storage composition reported an unrequested precedence")
+                if storage and precedence:
+                    # Independently recount the ceded pixels: every pixel labelled by both the 2D
+                    # and the storage component, wet or dry, belongs to 2D.
+                    both = np.count_nonzero((np.fromfile(two_out / "owners.bin", dtype="<u4") != 0)
+                                            & (np.fromfile(pool_out / "owners.bin", dtype="<u4") != 0))
+                    if ceded != both:
+                        raise FimEngineError("coupled storage composition ceded-pixel count differs "
+                                             "from the component ownership intersection")
+                if storage and (
+                        counts.get("storage_owned_pixels", 0) + ceded != pool_report["storage_owned_pixels"] or
+                        isinstance(counts.get("dry_storage_suppressed_wet_xs"), bool) or
+                        not isinstance(counts.get("dry_storage_suppressed_wet_xs"), int) or
+                        not 0 <= counts["dry_storage_suppressed_wet_xs"] <= counts["storage_owned_pixels"]):
+                    raise FimEngineError("coupled storage composition coverage counts differ")
                 raw_hashes.update({out / (product + ".bin"): digest(out / (product + ".bin"))
                                    for product in ("depth", "wse")})
                 row = rows[i]

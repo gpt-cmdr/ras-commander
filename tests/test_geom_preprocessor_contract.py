@@ -376,7 +376,7 @@ def test_coherent_translation_is_not_current_authored_mesh(tmp_path, dataset):
 
 
 @pytest.mark.synthetic_hdf_layout
-def test_centers_require_exact_native_precision_but_ghosts_are_not_seeds(tmp_path):
+def test_centers_require_native_precision_but_ghosts_are_not_seeds(tmp_path):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
         obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
@@ -385,6 +385,11 @@ def test_centers_require_exact_native_precision_but_ghosts_are_not_seeds(tmp_pat
     with h5py.File(path, "r+") as hdf:
         obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
         obj[0, 0] = np.nextafter(obj[0, 0], np.inf)
+    # One ULP is native HEC-RAS rounding (see the Weise_2D regression below).
+    assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
+    with h5py.File(path, "r+") as hdf:
+        obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
+        obj[0, 0] = obj[0, 0] + 3 * np.spacing(1.0)
     assert any(
         "interior centers" in v
         for v in validate(text, path, expected, time.time() - 1)[1]
@@ -617,6 +622,36 @@ def test_local_binding_preserves_world_ulp_limit(tmp_path, offset, ulps, target)
 
 
 @pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("scale", [16.45, 2_060_000.0])
+@pytest.mark.parametrize("ulps,ok", [(1, True), (2, True), (3, False)])
+def test_interior_centers_allow_native_one_ulp_rounding(tmp_path, scale, ulps, ok):
+    """HEC-RAS writes centers within 1 ULP (at area magnitude) of Cell Points.
+
+    Regression: the public Weise_2D example (SI flume, x up to 16.45 m) has
+    1,977 centers 1 ULP of 16.45 away from their seeds in its HEC-RAS 6.6 file
+    and in a HEC-RAS 7.0.1 regeneration; exact equality rejected valid output.
+    """
+    from ras_commander.geom._preprocess_contract import _mesh_binding_issues
+
+    _, path, expected = fixture(tmp_path)
+    ring = np.array([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]) * scale
+    seeds = expected["seed_points"]["Synthetic"] * scale
+    step = np.spacing(max(1.0, float(np.max(np.abs(seeds)))))
+    with h5py.File(path, "r+") as hdf:
+        area = hdf[f"{AREA}/Synthetic"]
+        centers = area["Cells Center Coordinate"][()] * scale
+        centers[: len(seeds)] = seeds
+        centers[0] = seeds[0] + [ulps * step, -ulps * step]
+        area["Cells Center Coordinate"][...] = centers
+        area["FacePoints Coordinate"][...] = area["FacePoints Coordinate"][()] * scale
+        if "Faces Perimeter Values" in area and area["Faces Perimeter Values"].size:
+            area["Faces Perimeter Values"][...] = area["Faces Perimeter Values"][()] * scale
+        issues = _mesh_binding_issues(area, seeds, ring)
+    centre_issue = any("interior centers differ" in issue for issue in issues)
+    assert centre_issue is (not ok), issues
+
+
+@pytest.mark.synthetic_hdf_layout
 def test_exterior_native_intermediate_vertex_fails_complete_contract(tmp_path):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
@@ -628,6 +663,37 @@ def test_exterior_native_intermediate_vertex_fails_complete_contract(tmp_path):
     assert not changed and any(
         "Faces Perimeter Values: points outside" in issue for issue in missing
     )
+    assert not evidence["products_complete"]
+
+
+def replace_face_perimeter_values(path, shape, counts=(0, 0)):
+    with h5py.File(path, "r+") as hdf:
+        area = hdf[f"{AREA}/Synthetic"]
+        del area["Faces Perimeter Values"]
+        area.create_dataset("Faces Perimeter Values", data=np.empty(shape))
+        area["Faces Perimeter Info"][...] = [[0, counts[0]], [counts[0], counts[1]]]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_native_7x_empty_face_perimeter_values_without_intermediates(tmp_path):
+    # HEC-RAS 7.0.1 writes (0, 0) when no face has intermediate points.
+    text, path, expected = fixture(tmp_path)
+    replace_face_perimeter_values(path, (0, 0))
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    assert (changed, missing) == ([], [])
+    assert evidence["products_complete"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "shape,counts",
+    [((0, 0), (0, 1)), ((0, 2), (1, 0)), ((0,), (0, 0)), ((0, 3), (0, 0)), ((1, 0), (0, 0))],
+)
+def test_malformed_face_perimeter_values_still_fail(tmp_path, shape, counts):
+    text, path, expected = fixture(tmp_path)
+    replace_face_perimeter_values(path, shape, counts)
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    assert not changed and any("Faces Perimeter" in issue for issue in missing)
     assert not evidence["products_complete"]
 
 
@@ -1056,3 +1122,40 @@ def test_7x_results_file_is_not_invalidated(tmp_path, group):
     with pytest.raises(ValueError, match="GEOMETRY_CACHE_SCHEMA_UNSUPPORTED"):
         invalidate_products(path)
     assert path.read_bytes() == before
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("section_type", "marker", "needs_family_curves"),
+    [
+        (2, "Bridge Culvert-", True),
+        (3, "Bridge Culvert-", True),
+        (4, "Bridge Culvert-", True),
+        (4, "", True),
+        (5, "IW Pilot Flow=0", False),
+        # Native lateral structures are type 6 sections with no marker line.
+        (6, "", False),
+        # The authored section type decides, whatever marker accompanies it.
+        (2, "IW Pilot Flow=0", True),
+        (3, "Lat Struct=", True),
+        # A bridge or culvert marker still requires curves when its section
+        # type is not 2-4.
+        (5, "Bridge Culvert-", True),
+    ],
+)
+def test_1d_structure_family_curve_requirement(
+    tmp_path, section_type, marker, needs_family_curves
+):
+    text = tmp_path / "Example.g01"
+    text.write_text(f"Type RM Length L Ch R = {section_type},100,0,0,0\n{marker}\n")
+    path = text.with_suffix(".g01.hdf")
+    expected = snapshot(text, path)
+    with h5py.File(path, "w") as hdf:
+        hdf.create_dataset("Geometry/GeomPreprocess/Node Info/Node Attributes", data=[0])
+        hdf.create_dataset("Geometry/Structures/Attributes", data=[0])
+        hdf.create_group("Geometry/Structures/Property Tables")
+
+    changed, missing, evidence = validate(text, path, expected, time.time())
+    assert changed == []
+    assert missing == (["Geometry/Structures/Property Tables"] if needs_family_curves else [])
+    assert evidence["products_complete"] is not needs_family_curves

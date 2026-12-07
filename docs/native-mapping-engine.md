@@ -693,6 +693,69 @@ changing the window budget from 64 requires `multi_window_cache`. Native cache b
 are admitted inside `max_working_mib`; validation retention is reserved inside
 `max_prepared_mib`, capped at one eighth of that budget.
 
+Stateless `RasFim.map_sloping_profiles()` calls reuse a passed cell validation
+when the planned cell polygons are unchanged. The key is a SHA-256 of the
+ordered polygon coordinates and ring structure with the Shapely and GEOS
+versions, not a file name, size or timestamp, so a changed geometry, AOI cell
+subset or library version validates again. Only passes are recorded, as small
+JSON files under the user data directory (`fim-cell-validation`); a missing,
+damaged or mismatching record runs the full validation.
+`RAS_COMMANDER_FIM_VALIDATION_CACHE` names another directory, and `0` or `off`
+keeps reuse inside the process. `preparation.cell_validation_reused` reports
+the outcome. The overlap check uses up to `threads` workers; accepted and
+refused cell sets are unchanged.
+
+A positive-area overlap is accepted only as coordinate-roundoff residue: its
+area fits an eight-ULP boundary-error envelope at the coordinates' scale and
+no output pixel centre of the planned window lies inside it (checked in both
+the cropped and the global terrain-lattice arithmetic). Each accepted residue
+raises a `RuntimeWarning`; ownership polygons and hydraulic topology are
+unchanged. Because that judgement depends on the grid plan, a validation that
+accepted any residue is never recorded for reuse, by the stateless store or by
+a prepared model's `validation_cache_mib` cache, and is repeated on every call.
+
+### Engine-written final delivery format
+
+`final_format` on `RasFim.map_sloping_profiles()`, a prepared model's
+`map_profiles()` and `RasFim.map_catalog()` asks an engine advertising
+`native_final_format` to write Depth and WSE once in their delivery form: a
+tiled DEFLATE (predictor 1) float32 GeoTIFF with a numeric nodata value. It
+requires `product_writer="native"`. No array is streamed to Python and Rasterio
+writes nothing, so there is no fallback: an engine without the capability is
+refused before inputs are staged.
+
+```python
+RasFim.map_sloping_profiles(
+    plan_hdf, terrain_tif, output_folder, profiles={"Max": "Max"},
+    product_writer="native",
+    final_format={"nodata": -9999.0, "overviews": [2, 4], "grid": "terrain"},
+)
+```
+
+| Key | Default | Contract |
+|---|---|---|
+| `nodata` | required | Finite and exactly representable as float32; written for every invalid pixel |
+| `block_size` | 256 | Square tile edge, a multiple of 16 from 16 through 4096 |
+| `zlevel` | 6 | zlib level 1 through 9 |
+| `overviews` | `[]` | Consecutive powers of two such as `[2, 4]`; GDAL average arithmetic |
+| `grid` | `"window"` | `"window"` (the mapped window), `"terrain"` (the whole terrain grid) or `[col, row, width, height]` terrain pixels that contain the mapped window |
+
+Product names (`09_<profile>_depth_nudge.tif`, `10_<profile>_wsel_nudge.tif`)
+are unchanged. Manifest rows describe the delivered grid (`col_off`, `row_off`,
+`width`, `height`, `transform`), and the manifest `final_format` block records
+the request, the window's position on that grid and, for full-array rendering,
+the engine's per-file counts. Commander verifies the completion record and each
+file (grid, CRS, float32, nodata, DEFLATE, tiling, overview factors and the
+`rio_overview` resampling item) before moving it into the output folder.
+
+Window pixels keep the product's float32 bits; only the invalid marker,
+placement, tiling, compression and overviews differ from the Rasterio route. A
+valid value that is infinite, or that GDAL's nodata mask would read as the
+nodata value, is refused with `FimUnsupportedError` rather than masked; choose
+a nodata value outside the product range. Floodplain polygons, template
+delivery, velocity and derived products need arrays in Python and stay on the
+Rasterio writer.
+
 Each request resolves its bbox or polygon, plans the output window, validates
 selected cell overlaps, builds ownership and raster arrays, and writes its
 products. Complete global mesh topology and prepared results remain available
@@ -840,6 +903,56 @@ manifest.attrs["terrain_scope"]   # method, source, priority basis, mask dataset
   after the source pixels re-hash to the same value. For sloping, you can
   instead map the source TIFF directly with `terrain_crs_fnv1a64` (below).
 
+**CRSs without an EPSG code.** <a id="crss-without-an-epsg-code"></a> Engines that
+advertise `crs_any` on a method record (Fast-Map 0.20+: `effective_terrain`,
+`sloping`, `horizontal`, and `native_final_format` of the 1D methods) accept a
+terrain and results CRS that PROJ identifies by no EPSG code, such as
+`ESRI:102630`. The request then carries the CRS as `crs_geokeys`, the GeoKey
+tags of a GeoTIFF in that CRS. The engine writes them verbatim into its
+GeoTIFFs, so GDAL reads the output CRS as the source's (US survey feet and
+datum included):
+
+- **Mapping** (`map_sloping_profiles`, `prepare_sloping_model`, horizontal):
+  the terrain's own GeoKey tags, with `crs_identity` `{"kind": "geokeys"}`.
+  The engine checks that they are the terrain's. rasterio/PROJ decide whether
+  the CRS has an EPSG code; the engine's own identification is never used
+  instead (it can name a code GDAL does not). The results CRS must still
+  equal the terrain CRS.
+- **`build_effective_terrain`**: a source TIFF with tags is handled as above.
+  RAS Mapper writes terrain sources in such a CRS with **no CRS tags at all**.
+  For those, the CRS is the terrain HDF's `Projection`. GDAL encodes it in a
+  one-pixel GeoTIFF, which must read back as the same CRS, and the engine
+  checks that every source carries no CRS (`{"kind": "untagged"}`). For the
+  Helena terrain (ESRI:102630) these tags are byte-identical to the ones in
+  RAS Mapper's own export. The receipt's `crs` records the basis
+  (`terrain_hdf_projection` or `source_tiff_geokeys`).
+- **1D `final_format`**: GDAL's tags for the model CRS, checked the same way.
+
+- **Boundaries** (legacy and native): the request carries GDAL's WKT of the
+  terrain CRS (`crs_wkt`). The engine writes it verbatim as the GeoJSON's
+  legacy `crs` member, which geopandas/GDAL read back exactly
+  (`is_exact_same`). Native boundaries also accept RAS Mapper sources that
+  carry no CRS: the terrain HDF `Projection` must equal the model CRS, and
+  the sources are sent as `untagged`. Boundary staging stages that
+  `Projection` as `crs_wkt` and resolves the AOI in it. Empty `(0, 0)` stitch
+  TIN arrays (single-source terrains) are staged as no stitch TIN.
+- **Untagged sources on the mapping routes**: sloping, prepared sloping and
+  horizontal mapping also accept a source TIFF with no CRS tags. Its CRS is
+  the `Projection` of the one sibling `HEC Terrain` HDF whose `Terrain/*`
+  `File` names it; none or more than one such HDF leaves the source without
+  a CRS (refused as before). The Python horizontal path still needs a tagged
+  terrain.
+- **Step05 `map_profiles`**: a terrain without an EPSG code is sent by its
+  GeoKeys. An `output_crs` without one is sent as `nudge.dst_wkt`, and the
+  products are labelled with `output_crs` by rasterio.
+- **Whole-simulation products and coupled mapping**: the horizontal, 2D and
+  XS requests carry `crs_geokeys`. Coupled mapping also needs `crs_any` on
+  every component method.
+
+Each path needs its method's `crs_any`; otherwise the earlier EPSG refusal
+applies. EPSG terrains produce the same requests as before, and the capability
+is asked of the engine only for a CRS without an EPSG code.
+
 **Terrain CRS the engine cannot identify (sloping).** HEC-RAS 7.0.1 can write
 terrain GeoTIFFs whose WKT the engine reads as `PROJCS["unknown", ...]` with no
 EPSG code, although rasterio identifies the EPSG code. Davis 7.0.1 is an
@@ -883,6 +996,168 @@ an export (7.3 s against 4.9 to 6.8 s end to end, six threads); the saving is
 the export, which took 242.6 s through `RasTerrain.export_rasmapper_terrain`.
 Bridges whole-simulation and horizontal requests are refused on the source
 TIFF because 28 mapped 2D pixels lie outside its footprint.
+
+## Build the effective terrain, with modifications
+
+`RasFim.build_effective_terrain` writes the grid that
+`RasTerrain.export_rasmapper_terrain(downsample_factor=1)` produces, in Rust
+and without HEC-RAS. For a terrain with `/Modifications` it needs an engine
+that advertises `rasmapper-effective-terrain/2` with a `modifications` record;
+an engine that advertises only `/1` refuses every modified terrain.
+
+```python
+receipt = RasFim.build_effective_terrain(
+    "Terrain/Terrain.hdf", "effective.tif",
+    rasmap_path="Project.rasmap", hecras_version="6.6",
+)
+receipt["method_id"], receipt["hecras_version"], receipt["modification_layers"]
+```
+
+- Every HDF layer RAS Mapper applies is staged: ground lines (`Type=Levee`,
+  any elevation type including `Add`, named systems, control points, NaN
+  templates), polygons (constant, or boundary elevations from perimeter
+  control points or a stored profile) and ellipses (any rotation).
+- `hecras_version` names the HEC-RAS release whose export to reproduce. Each
+  qualified release maps to an engine rule: 7.0, 7.0.1 and 7.0.2 to `7.0.1`;
+  6.6 to `6.6`; the 6.7 betas to `6.7` with an engine that advertises it in
+  `effective_terrain.hecras_versions`, else to `6.6` (Fast-Map 0.18.0). The
+  receipt's `hecras_version` is the rule. Any other release (6.5 and earlier,
+  or later than 7.0.2) raises `FimUnsupportedError` with `reason`
+  `unqualified_hecras_version` before the engine runs: those releases'
+  exports match no rule (per-release qualification, 2026-11-12). Without the
+  argument, the version comes from `ras_object`, else from the newest
+  `Program Version` of the project's plan and geometry files; when neither
+  names a version, the 7.0.1 rule is used.
+- With `rasmap_path`, RAS Mapper applies the HDF modifications only when the
+  terrain layer has an `ElevationModificationGroup` named exactly
+  `Modifications`; without one, or with the group under another name (for
+  example `Hydroconnectors`), the terrain is treated as unmodified. The
+  receipt's `rasmap_warnings` records why (`modification_group_misnamed` or
+  `modification_group_missing`); rename the group to `Modifications` to apply
+  the layers.
+- A source CRS without an EPSG code, such as `ESRI:102630` (NAD83 / Alabama
+  West, US survey feet), needs an engine whose `effective_terrain` record
+  advertises `crs_any` (Fast-Map 0.20+). See
+  [CRSs without an EPSG code](#crss-without-an-epsg-code). With older engines
+  it raises `FimUnsupportedError`, because their requests carry the CRS as an
+  EPSG code and they label the output from it alone; use the RAS Mapper
+  export there. `terrain_crs_fnv1a64` only covers a CRS that rasterio
+  identifies by EPSG but the engine does not; it cannot replace the code.
+- Forms the engine does not reproduce raise `FimUnsupportedError`: boundary
+  elevations sampled from the terrain, shape-Z polygons, polygons with more
+  than one ring, named ground lines with control points or a NaN template,
+  named ground lines under 6.6 or 6.7, and other RAS layer types. A polygon
+  takes its boundary elevations from a control point only when the point lies
+  outside the ring within Elev Pt Tolerance; points inside the ring are
+  interior mass points, so a boundary polygon whose control points all lie
+  inside needs a stored profile (and is refused under 6.6). Use the RAS Mapper
+  export for those terrains.
+- A polygon feature with more than one ring (a hole in either winding, or
+  separate or overlapping parts) is refused while the layers are read, before
+  the engine runs. RAS Mapper joins and triangulates such rings in a way that
+  cannot be reproduced as a rule. The error's `reason` is
+  `multi_ring_polygon`, and the message carries `[reason: multi_ring_polygon]`,
+  so callers can route the terrain to the RAS Mapper export without calling
+  the engine. Single-ring polygons are unaffected.
+
+<a id="stored-map-basis"></a>
+
+### Stored-map basis: the terrain RAS Mapper's stored maps read
+
+RAS Mapper's terrain export and its stored maps do not read the same terrain.
+The export samples render blocks between source cell centres, so the last
+cell row and column of each source stay nodata, and it rounds every value to
+1/32. RAS Mapper writes stored maps per terrain source, on the source's own
+grid, from the source's own cells, with the modifications unrounded. Mapping
+on the export therefore misses wet pixels on the source's last row and column
+and differs by up to 1/64 ft on modified pixels.
+
+`basis="stored_map"` (engines whose `effective_terrain` record lists it in
+`bases`; check with `RasFim.supports_effective_terrain_basis("stored_map")`)
+builds that terrain instead, rule `rasmapper-stored-map-terrain/1`:
+
+```python
+receipt = RasFim.build_effective_terrain(
+    "Terrain/Terrain.hdf", "stored_map_terrain.tif",
+    rasmap_path="Project.rasmap", basis="stored_map",
+)
+receipt["basis"], receipt["basis_rule_id"]
+```
+
+- The output is the single source's cells on its own GeoTIFF grid, then the
+  modifications rasterized as for the export, without rounding. Unmodified,
+  it is the source TIFF bit for bit.
+- Multi-source terrains need an engine whose `effective_terrain.stored_map`
+  record has `multi_source` (`rasmapper-stored-map-composition/1`, or `/2`
+  from Fast-Map 0.23.0; `/2` clamps the neighbourhood at the outer bounds of
+  the union grid for the 7.0.1 rule family, and the receipt's
+  `composition_rule_id` names the rule applied). It
+  composes sources that share one lattice (same cell size, origins whole cells
+  apart) as RAS Mapper's stored maps do: priority order, a lower source hidden
+  under a higher source's 8-connected interior and on its edge ring unless
+  interior itself. Results can still differ from RAS Mapper's stored maps on
+  source seams, where RAS Mapper composes per-source depth maps that one
+  terrain cannot hold. Tested on Helena split into 2 and 3 aligned sources
+  (HEC-RAS 7.0.1 composed stored maps): Depth equals float32(WSE - terrain) on
+  all but 27 and 68 of 6,865,021 wet pixels, all on seams, and on all 832
+  modified pixels. Sources on different lattices are refused by the engine;
+  older engines are refused (`FimUnsupportedError`) before the engine runs.
+  Use the default `basis="export"` there.
+- The default request is unchanged: Commander sends no `basis` field unless
+  asked, and the receipt records `basis`.
+- Qualified on Helena (one source, Middle Cahaba p01 Max, sloping, two
+  channel ground lines): against HEC-RAS 7.0.1 and 6.6 stored maps, Depth
+  equals float32(WSE - terrain) on all 7,506,407 wet pixels. On the export
+  basis 2,341 of them are nodata (the source's last row and column) and 1,460
+  modified depths differ by up to 1/64 ft.
+
+<a id="read-the-modification-layers"></a>
+
+### Read the modification layers
+
+`RasFim.read_terrain_modifications` returns the `modification_layers` that
+`build_effective_terrain` would send to the engine, without running it. Use it
+to route a modified terrain before any terrain work: `status == "staged"` means
+every layer is a form the reader stages, `"refused"` means the terrain needs the
+RAS Mapper export, and `refusal` says why. `status` describes the layers the HDF
+stores, not whether RAS Mapper applies them: check
+`top_priority_terrain_source()["modified"]` before treating the layers as
+applied, or pass `rasmap_path` and read `warnings`. RAS Mapper applies nothing
+when no group is named `Modifications` (`modification_group_missing`, or only
+misnamed groups); a misnamed group beside a correct one is only ignored.
+
+```python
+record = RasFim.read_terrain_modifications(
+    "Terrain/Terrain.hdf", rasmap_path="Project.rasmap", hecras_version="6.6",
+)
+record["status"], record["refusal"]          # "staged" | "none" | "refused"
+record["hecras_version"], record["length_units"]
+[(layer["kind"], layer["name"], layer["priority"]) for layer in record["layers"]]
+```
+
+The record (`ras-commander-terrain-modifications/1`) carries `terrain_hdf`,
+`method_id` (`rasmapper-effective-terrain/2`), `status`, `refusal`,
+`refusal_reason` (the `reason` code of the reader's `FimUnsupportedError`, for
+example `multi_ring_polygon` for a polygon with more than one ring, or `None`),
+`hecras_version` and `length_units` with their `*_basis` (`"default"` when no
+project file states the value and the 7.0.1 rules or feet are assumed),
+`warnings` and `layers`. Layers
+are `ground_line`, `polygon` or `ellipse` records in the engine request form;
+the field list, units and refusal reasons are in the
+[`RasFim` reference](api/core.md#mapping). The HEC-RAS version and unit system
+are resolved as `build_effective_terrain` resolves them, from the HDF's own
+project folder after links are resolved; an explicit `length_units` applies to
+the reader only. Project files that state different units refuse a terrain
+with layers to stage and leave an unmodified one `"none"`. With `rasmap_path`,
+`warnings` lists registration problems: a misnamed or missing `Modifications`
+group (RAS Mapper then applies nothing), layers the group lists that the HDF
+does not store (`rasmap_layer_not_in_hdf`; `build_effective_terrain` refuses
+the terrain) and a rasmap that does not register the terrain. `strict=True` raises
+`FimUnsupportedError` instead of returning a refusal. A staged terrain can
+still be refused by an older engine; compare the layers with the engine's
+`modifications` capability record. The reader does not apply the rasmap
+`ElevationModificationGroup` gate; `top_priority_terrain_source()["modified"]`
+reports it.
 
 ## Sloping velocity
 
@@ -1835,8 +2110,31 @@ tiles plus a sample halo; only final contour polygons are clipped.
 Nonempty or linked `/Modifications` objects in the terrain HDF are refused
 before numeric reads. The API cannot infer externally registered modifications
 from a TIFF/HDF pair: supply a terrain with no external modifications. An empty
-modification group is permitted and recorded. A replacement effective TIFF also
-needs matching regenerated terrain metadata and separate qualification.
+modification group is permitted and recorded.
+
+**Modified single-source terrains** map on their stored-map effective terrain:
+pass the TIFF that `RasFim.build_effective_terrain(..., basis="stored_map")`
+wrote (its `.json` receipt beside it) as the terrain, with the original
+terrain HDF. Both methods (deterministic and `native_serial`) then contour that
+ground. Tile masks stay the HDF's; the staged tile perimeters (each tile's next
+row and column) take the effective values where a modification changed them.
+The effective terrain must keep its source's grid, 256-pixel tiles and valid
+cells exactly, and each HDF perimeter sample must equal the source TIFF;
+otherwise the request is refused. The receipt must name this terrain HDF, one
+source and the `stored_map` basis, and neither the HDF nor the source may have
+changed after the build. An export-basis effective terrain is refused (its last
+cell row and column are nodata). `boundary_manifest.json` records
+`modifications.state` `applied` and `perimeter_samples_replaced`.
+
+Checked on Middle Cahaba / Helena (ESRI:102630, HEC-RAS 7.0.1 results, Max)
+against RAS Mapper 7.0.1 inundation boundaries on the same modified terrain:
+with two constant polygons that cross the wet edge on tile lines (92 perimeter
+samples replaced), the deterministic horizontal and sloping and the
+native-serial sloping boundaries have 0 ft² symmetric difference from RAS
+Mapper's horizontal and sloping boundaries; without the perimeter replacement
+the horizontal boundary differs by 221 ft². With the project's two channel
+ground lines (under water) the boundaries equal the unmodified ones, as RAS
+Mapper's do.
 
 For deterministic boundary mapping of a model with multiple terrain sources,
 first preprocess a dedicated single mapping terrain. Preserve source priority,
@@ -2059,18 +2357,59 @@ This diagnostic path uses `one-d-xs-surface-diagnostic/5` and its existing
 refuses execution. The preparation receipt identifies the version-specific
 normalization and endpoint-selection rules. Full-corpus and broader raster
 qualification remain gates. Transport availability
-does not establish numerical qualification. The XS pass executes sequentially;
-storage rendering uses up to four workers within the requested thread budget.
-Manifests record requested and effective counts.
+does not establish numerical qualification. With engines that advertise
+`render_workers`, the XS pass renders source-terrain tile rows on up to
+`threads` workers, reduced to fit `max_working_mib`. Admission counts the
+engine's per-worker scratch: tile claims, triangle candidates, terrain-TIFF
+decode buffers when the engine reads the terrain itself, and `final_format`
+writer buffers. When one worker does not fit, mapping is refused before any
+engine call. With engines that advertise
+`multi_profile`, each engine call covers up to the advertised `multi_profile.max`
+selected profiles, so inputs and the prepared surface are read and built once per
+call. Neither option changes output bits.
+Older engines run one sequential XS request per profile. A separate storage
+request uses up to four workers within the requested thread budget; with
+`inline_storage`, composition runs in the XS request on its admitted worker
+count. Manifests record the
+requested and effective counts, `xs_render_workers` and `xs_profiles_per_request`.
+`threads_effective` counts only the requests issued: on the inline route it is
+the XS worker count, never the four-thread separate storage call.
+
+With engines that advertise `terrain_tiff`, the engine reads the source terrain
+GeoTIFF itself and applies only its Float32 nodata value. A terrain with a
+per-dataset or alpha mask keeps the staged Rasterio read, which turns masked
+pixels into NaN, so the direct read never exposes masked pixels as terrain.
+
+With engines that advertise `inline_storage`, storage level pools and their
+composition run inside the batched XS request: physical storage labels are
+rasterized once and no separate storage or composition process runs. Products
+are bit-identical to the separate calls; manifests record `storage_inline`.
+
+`final_format` has the `map_sloping_profiles()` contract (`nodata`, `block_size`,
+`zlevel`, `overviews`, `grid`). With an engine advertising `native_final_format`
+on the 1D (or storage-composition) method, the engine applies the AOI pixel
+mask, counts finite and flooded Depth pixels and writes each Depth/WSE GeoTIFF
+once; Commander verifies the header and file and moves it into place. Valid
+pixel bits and the nodata mask equal the Rasterio-written products. Manifest
+rows record the delivered grid (`col_off`, `row_off`, `width`, `height` and
+`transform` on the terrain), as sloping rows do; `final_format.window_on_grid`
+locates the mapped window. A valid value that is infinite or reads as `nodata`
+is refused (`FimUnsupportedError`, wrapped in `FimMappingError`); no product is
+delivered. The model CRS needs an EPSG code, unless the engine's
+`native_final_format` advertises `crs_any` (see
+[CRSs without an EPSG code](#crss-without-an-epsg-code)). There is no Rasterio
+fallback.
 
 The diagnostic scope includes stored unsteady or explicit steady XS profiles,
 including junction ordering, levees, endpoint obstruction blocks and disjoint
 storage level pools. Mixed 2D/pipe geometry, blocked polygons, actual
 encroachment datasets and degenerate triangles refuse. No triangle is dropped.
 Storage polygons take precedence over XS coverage even when their pools are
-dry; overlapping pools and storage/2D overlap remain refused. Rust renders
-pools through `fast-map-storage/1`, using `storage-area-level-pool/1`, then
-composes products through existing coupled schema `/2` with zero 2D cells.
+dry; overlapping pools and storage/2D overlap remain refused. Without
+`inline_storage`, Rust renders pools through a separate `fast-map-storage/1`
+call, using `storage-area-level-pool/1`, then composes products through a
+separate coupled schema `/2` call with zero 2D cells. With `inline_storage`,
+the same pool and composition methods run inside the XS request.
 These transports require advertised capabilities and retain `qualified=False`.
 Final composed products identify the coupled-storage method and request schema,
 with separate XS and storage component contracts in the manifest.
@@ -2156,9 +2495,38 @@ assert products.attrs["qualified"] is False
 
 `RasFim.map_coupled_profiles()` provides the source-path convenience route.
 Preparation and mapping refuse by default before engine lookup or output writes.
-Only plain corner-sloping Depth/WSE is admitted. Mixed steady results, storage
-areas, pipes, blocked polygons, encroachments and degenerate geometry remain
-unsupported. Existing 1D-only and strict 2D admission are unchanged.
+Only plain corner-sloping Depth/WSE is admitted. Mixed steady results, pipes,
+blocked polygons, encroachments and degenerate geometry remain unsupported.
+Existing 1D-only and strict 2D admission are unchanged.
+
+### Mixed models with storage areas
+
+With `ras-commander-fast-map` 0.18.0 or later, mixed models that contain
+storage areas are prepared and mapped through the same calls. Preparation
+stages the storage-area polygons and one Float32 water surface per area and
+profile (`Maximum Water Surface` for `"Max"`, otherwise the stored output row),
+and proves that the storage-area series uses the shared Base Output timestamp
+axis. For each profile the mapper runs the XS and 2D components, then the
+storage-only transport (`fast-map-storage/1`, `storage-area-level-pool/1`), and
+composes all three with coupled schema `/2`
+(`one-d-two-d-storage-coverage-first-diagnostic/1`). Physical storage coverage
+suppresses the XS surface before visibility, as 2D coverage does, including
+where the storage area is dry. The receipt's `storage` record binds the names,
+polygons and levels; the manifest identifies the schema `/2` method and the
+storage component contract, with `qualified=False`.
+
+Refused with `FimUnsupportedError` before any write:
+
+- a storage area whose interior overlaps a 2D flow area perimeter at a terrain
+  pixel centre (the engine rejects physical storage/2D overlap until it is
+  qualified; a shared edge is admitted);
+- storage areas with `grid_contract="rasmapper-stored-tile-grid/1"`, because
+  the stored-grid coupled schema `/3` excludes storage;
+- engines older than Fast-Map 0.18.0, or engines that lack the `storage` and
+  `coupled_storage_diagnostic` contracts.
+
+Storage support does not change qualification: the route still requires
+`allow_unqualified=True`.
 
 The engine must advertise `export_physical_ownership`. The sloping pass exports
 UInt32 labels from the same physical polygon burn used by its products, including

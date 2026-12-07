@@ -612,6 +612,24 @@ class ComputeResult:
     def __bool__(self) -> bool:
         return self.success
 
+    @property
+    def failure_reason(self) -> Optional[str]:
+        """Why the run failed, or None when it succeeded.
+
+        Reads ``execution_details["failure_detail"]``. For a run whose plan
+        HDF shows it did not finish, the text comes from
+        ``execution_details["completion_evidence"]``.
+        """
+        if self.success:
+            return None
+        detail = self.execution_details.get("failure_detail")
+        if detail:
+            return str(detail)
+        evidence = self.execution_details.get("completion_evidence")
+        if isinstance(evidence, Mapping) and evidence.get("failure_detail"):
+            return str(evidence["failure_detail"])
+        return None
+
     def __repr__(self) -> str:
         status = 'SUCCESS' if self.success else 'FAILED'
         has_row = self.results_df_row is not None
@@ -811,6 +829,11 @@ class PreprocessResult:
             after the attempt; empty when complete), ``timed_out`` and
             ``error`` (launch, legal-dialog or cleanup failure). Empty when
             no repair was attempted.
+        shutdown_confirmed: Set on failure paths that clean up exact
+            launch-owned processes. ``True`` when no exact-plan HEC-RAS
+            preprocessing process remains, ``False`` when one survived or
+            the process inventory failed so shutdown could not be proved,
+            and ``None`` when that cleanup did not run.
 
     Examples:
         # Simple usage (bool-compatible):
@@ -838,6 +861,7 @@ class PreprocessResult:
     error: Optional[str] = None
     tcu_acceptance_receipts: List[Dict[str, Any]] = field(default_factory=list)
     precipitation_repair_attempts: List[Dict[str, Any]] = field(default_factory=list)
+    shutdown_confirmed: Optional[bool] = None
 
     def __bool__(self) -> bool:
         return self.success
@@ -884,10 +908,21 @@ class GeometryPreprocessResult:
     warning_count: int = 0
     first_error_line: Optional[str] = None
     error: Optional[str] = None
+    # Records HEC-RAS labels ``WARNING:``, each with its detail lines joined by
+    # " | ". They do not fail the operation.
+    warnings: List[str] = field(default_factory=list)
 
     missing_geometry_inventory: list[str] = field(default_factory=list)
     missing_geometry_products: list[str] = field(default_factory=list)
     completion_contract: dict = field(default_factory=dict)
+    # Entries of ``<project>.p##.data_errors.txt``, which HEC-RAS writes when
+    # it rejects the model data, each prefixed with its location header.
+    data_errors: list[str] = field(default_factory=list)
+    data_errors_path: Optional[Path] = None
+    # Engine selection record (``GeomPreprocessor.run_geometry_preprocessor(engine=...)``):
+    # requested and used engine, fallback reason, refused components and the
+    # Rust engine provenance. Empty for results not produced by that method.
+    preprocess_engine: dict = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return self.success
@@ -1082,6 +1117,29 @@ class TerrainExportResult:
     ``bool(result)`` is true only when the native output passed semantic
     validation and both the GeoTIFF and machine-readable receipt were
     promoted to their requested paths.
+
+    ``failure_kind`` classifies a failed export so callers can choose a
+    response without parsing ``error`` text:
+
+    - ``"out_of_memory"``: the native helper raised .NET
+      ``System.OutOfMemoryException``. A retry with more memory may succeed.
+    - ``"empty_extent"``: RAS Mapper could not compute statistics for the
+      export window, and a host-side scan confirmed that no registered
+      source has a valid cell in it.
+    - ``"empty_extent_unconfirmed"``: RAS Mapper reported the same
+      statistics error, but the source coverage scan could not be completed.
+    - ``"no_response"`` / ``"invalid_response"``: the helper wrote no
+      response file, or a response that failed schema validation.
+    - ``"native_error"``: any other exception reported by the helper.
+    - ``"timeout"``: the bounded runtime expired.
+    - ``"error"``: a host-side failure, such as GeoTIFF validation.
+
+    ``helper_invocations`` records each helper call: its request, exit code,
+    parsed response, retained stderr, and status. A ``status`` of
+    ``"success_nonzero_exit"`` means the helper reported success but its
+    process exited non-zero; the output was kept and validated as usual.
+    ``empty_extent`` is true when ``empty_extent="nodata"`` was requested and
+    an all-nodata GeoTIFF was written for a confirmed empty window.
     """
 
     success: bool
@@ -1101,6 +1159,10 @@ class TerrainExportResult:
     elapsed_seconds: float = 0.0
     timed_out: bool = False
     error: Optional[str] = None
+    failure_kind: Optional[str] = None
+    empty_extent: bool = False
+    empty_extent_check: Dict[str, Any] = field(default_factory=dict)
+    helper_invocations: List[Dict[str, Any]] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return self.success

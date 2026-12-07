@@ -45,6 +45,7 @@ def _seed_project(tmp_path: Path, *, gridded: bool = True) -> _FakeRas:
         "Proj Title=fixture\n",
         encoding="utf-8",
     )
+    (tmp_path / "fixture.g03").write_text("Geom Title=fixture\n", encoding="utf-8")
     (tmp_path / "fixture.p01").write_text(
         "Plan Title=fixture\nGeom File=g03\nFlow File=u02\n",
         encoding="utf-8",
@@ -904,3 +905,102 @@ def test_transient_inventory_failure_preserves_observed_writer_but_blocks_handof
     assert not RasPreprocess._completepreprocess_handoff_ready(*args, started_at=1000, defer_stat_quiescence=True)
     assert state["completepreprocess_seen"] is True
     assert RasPreprocess._completepreprocess_handoff_ready(*args, started_at=1000, defer_stat_quiescence=True)
+
+
+def _run_failed_handoff(tmp_path, monkeypatch, residue, *, launcher_running=True):
+    """Drive preprocess_plan to a BCO handoff that fails on liveness."""
+    ras = _seed_project(tmp_path, gridded=True)
+    process = _RunningProcess()
+    terminated, cleanup_calls = [], []
+
+    class Monitor:
+        blocked_reason = None
+        signal_source = "bco"
+        enable_detailed_logging = staticmethod(lambda _plan: True)
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def monitor_until_signal(self, _process):
+            _write_artifacts(tmp_path, materialized=True)
+            return True
+
+    def failed_handoff(launched, _deadline, _ready, _alive, **_kwargs):
+        if not launcher_running:
+            launched.returncode = 0
+        return False, (
+            "HEC-RAS process inventory failed in 50 consecutive attempts"
+        )
+
+    def residue_cleanup(**kwargs):
+        cleanup_calls.append(kwargs)
+        return residue
+
+    _patch_launch(monkeypatch, Monitor, process, terminated)
+    monkeypatch.setattr(
+        RasPreprocess,
+        "_wait_for_bco_writer_handoff",
+        staticmethod(failed_handoff),
+    )
+    monkeypatch.setattr(
+        RasPreprocess,
+        "_terminate_exact_preprocess_residue",
+        staticmethod(residue_cleanup),
+    )
+    result = RasPreprocess.preprocess_plan(
+        "01", ras_object=ras, max_wait=None, clear_existing=False,
+        fix_line_endings=False,
+    )
+    return result, terminated, cleanup_calls
+
+
+def test_failed_handoff_stops_exact_owned_residue(tmp_path, monkeypatch):
+    result, terminated, cleanup_calls = _run_failed_handoff(
+        tmp_path, monkeypatch, ((30220,), ()),
+    )
+
+    assert result.success is False
+    assert result.signal_source == "launch_exited_without_handoff"
+    assert result.shutdown_confirmed is True
+    assert "50 consecutive attempts" in result.error
+    assert "PREPROCESS_SHUTDOWN_UNCONFIRMED" not in result.error
+    assert len(terminated) == 1
+    # Cleanup is scoped to this exact launch.
+    assert len(cleanup_calls) == 1
+    assert cleanup_calls[0]["project_file"] == tmp_path / "fixture.prj"
+    assert cleanup_calls[0]["plan_file"] == tmp_path / "fixture.p01"
+    assert cleanup_calls[0]["tmp_hdf"] == tmp_path / "fixture.p01.tmp.hdf"
+
+
+def test_failed_handoff_after_launcher_exit_still_cleans_residue(
+    tmp_path, monkeypatch,
+):
+    result, terminated, cleanup_calls = _run_failed_handoff(
+        tmp_path, monkeypatch, ((), ()), launcher_running=False,
+    )
+
+    assert result.success is False
+    assert result.shutdown_confirmed is True
+    assert terminated == []
+    assert len(cleanup_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("residue", "detail"),
+    [
+        (((), (-1,)), "process inventory failed"),
+        (((), (30221,)), "surviving PIDs: 30221"),
+    ],
+)
+def test_failed_handoff_reports_unproved_shutdown(
+    tmp_path, monkeypatch, residue, detail,
+):
+    result, _terminated, cleanup_calls = _run_failed_handoff(
+        tmp_path, monkeypatch, residue,
+    )
+
+    assert result.success is False
+    assert result.shutdown_confirmed is False
+    assert "PREPROCESS_SHUTDOWN_UNCONFIRMED" in result.error
+    assert detail in result.error
+    assert len(cleanup_calls) == 1
