@@ -771,6 +771,10 @@ native Single. That rounded value is written consistently to the text and
 existing HDF sidecar. Overflow and underflow to zero fail before either write.
 Omit `ratio` to preserve existing ratio records. Rates may use `in/hr` or
 `mm/hr`; native preprocessing and readback remain separate checks.
+Like the gridded setters, it completes absent or blank
+`Met BC=Evapotranspiration|Mode`, `Met BC=Air Density|Mode`, and
+`Met BC=Air Pressure|Mode` records with the HEC-RAS defaults. Without them,
+HEC-RAS 7.0 reports `Error processing event conditions` and writes no results.
 
 `disable_meteorology(..., remove_source_references=True)` prepares an owned
 boundary-only child without inherited gridded or point meteorological sources.
@@ -1366,3 +1370,60 @@ results = RasProcess.store_maps(
     used instead, with an absolute `OutputBaseFilename` that bypasses the
     ShortID prefix via C#'s `Path.Combine()` behavior. Relative paths are
     resolved against the project folder.
+
+
+## Mapping
+
+::: ras_commander.fim.RasFim.RasFim
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._capabilities.FimCapabilities
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._capabilities.FimMethodSupport
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._scope.FimModelScope
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._aoi.FimAoi
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._prepare.FimPreparedProfile
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim.FimPreparedSlopingModel
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._one_d.FimPreparedOneDModel
+    options:
+      show_root_heading: true
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._coupled.FimPreparedCoupledModel
+    options:
+      show_root_heading: true
+      heading_level: 3
+      show_source: false

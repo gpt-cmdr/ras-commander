@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from numbers import Number
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -40,6 +41,7 @@ from .ComputeResults import GeometryPreprocessResult, PreprocessResult
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
+from ._time_budget import deadline_after, describe_limit, validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import ras
 from ._single_plan_project import (
@@ -50,6 +52,13 @@ from ._single_plan_project import (
 )
 
 logger = get_logger(__name__)
+
+_BRIDGE_REPROCESS_DIALOG = (
+    "RAS",
+    "The option to convert energy method bridges to cross sections with lids "
+    "at runtime has been discontinued (The geometry preprocessor will be "
+    "rerun in order to create the internal bridge curves).",
+)
 
 
 class RasPreprocess:
@@ -71,6 +80,48 @@ class RasPreprocess:
         >>> if result:
         ...     print(f"Ready for Linux in {result.elapsed_seconds:.1f}s")
     """
+
+    @staticmethod
+    @log_call
+    def write_event_conditions(
+        plan_hdf: Union[str, Path], geom_hdf: Union[str, Path],
+        flow_file: Union[str, Path], *, start_time: datetime, end_time: datetime,
+        units: str, target_ras_version: str,
+    ) -> Path:
+        """Write experimental 7.0.1 2D boundary forcing from flow text.
+
+        Args:
+            plan_hdf: Existing staged HDF without boundary forcing, containing
+                the same area order, mesh and boundary tables as geom_hdf.
+            geom_hdf: Compiled geometry with External Faces and BC Length.
+                When boundaries were repaired, both HDFs must retain matching,
+                current repair provenance. Flow-file types must agree with every
+                flow/normal-depth tie decision recorded by the repair.
+            flow_file: Unsteady text containing flow hydrographs or normal depth.
+            start_time: Naive local datetime defining hydrograph day zero.
+            end_time: Naive local simulation end datetime.
+            units: ``Metric`` or ``English``; must match both HDF unit labels.
+                Hydrograph ordinates retain the caller-declared flow-file units.
+            target_ras_version: Must be ``7.0.1``.
+
+        Returns:
+            Path: Updated plan HDF. A sibling .events.bak retains the original.
+
+        Raises:
+            ValueError: Unsupported forcing, associations, units, or time basis.
+            FileExistsError: Backup already exists.
+            OSError: File access or atomic replacement failed.
+
+        Prevalidates all forcing, writes a temporary sibling, then backs up and
+        atomically replaces the destination. Unrelated content is preserved.
+        Both HDF files must declare 7.0.1. Does not mark preprocessing complete
+        or write initial conditions, mesh,
+        plan data, .x or .b files. Native solver equivalence remains unqualified.
+        Call only while no other process is modifying these files.
+        """
+        from ._event_conditions import _write_events
+        return _write_events(plan_hdf, geom_hdf, flow_file, start_time,
+                             end_time, units, target_ras_version)
 
     _TCU_DIALOG_TITLE = TCU_DIALOG_TITLE
     _TCU_BLOCKING_ERROR = TCU_BLOCKING_ERROR
@@ -97,6 +148,10 @@ class RasPreprocess:
         "Face Weights",
     )
     _GRIDDED_PRECIPITATION_STABLE_SECONDS = 2.0
+    # Consecutive failed process inventories tolerated after the launcher has
+    # exited during the BCO writer handoff wait. A retry bound on supervision
+    # errors only; live preprocessing is waited on without a time limit.
+    _HANDOFF_INSPECTION_FAILURE_LIMIT = 50
 
     @staticmethod
     def _ras_compute_command_line(
@@ -122,7 +177,7 @@ class RasPreprocess:
     def preprocess_plan(
         plan_number: Union[str, Number],
         ras_object=None,
-        max_wait: int = 300,
+        max_wait: Optional[float] = None,
         clear_existing: bool = True,
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
@@ -130,6 +185,9 @@ class RasPreprocess:
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
+        dialog_watchdog: bool = True,
+        acknowledge_bridge_reprocess: bool = False,
+        require_pre_solve: bool = False,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -140,6 +198,17 @@ class RasPreprocess:
         Computations" signal), or when an owned ``RasUnsteady.exe`` descendant has
         started and all three prerequisite files are non-empty. The process-tree
         fallback supports releases that create an empty ``.bco`` file.
+
+        Before launch, check the selected plan's geometry and flow text files,
+        enabled boundary DSS files, enabled initial-condition sources, and
+        enabled gridded precipitation sources. A missing required path fails
+        with its setting name before preprocessing modifies the project.
+        Missing observed-data DSS files produce warnings.
+
+        Small models can finish the simulation before the monitor captures
+        the pre-solve handoff. By default a fresh final HDF can substitute
+        for the temporary HDF. Set ``require_pre_solve=True`` to require a
+        readiness signal and capture of the native temporary HDF.
 
         Set require_linux_solver_ready=False for native Windows computation:
         that mode stops after the observed event writer exits, checks file
@@ -182,19 +251,53 @@ class RasPreprocess:
         Args:
             plan_number: Plan number to preprocess (e.g., "01", 1).
             ras_object (RasPrj, optional): Optional RasPrj instance. If None, uses global ras.
-            max_wait: Maximum seconds to wait for preprocessing (default 300).
+            max_wait: Optional maximum seconds to wait for preprocessing.
+                ``None`` (default) sets no time limit: the call waits until
+                HEC-RAS signals readiness, exits, or reports a blocking
+                error, because large models can legitimately preprocess
+                for hours. A positive number keeps the previous bounded
+                behavior; zero and negative values are rejected.
+            require_pre_solve: Require a readiness signal and fresh temporary
+                HDF, boundary, and geometry preprocessing files from this
+                launch. If HEC-RAS finishes first, return failure without
+                copying the final HDF to the temporary path (default False).
             clear_existing: Delete stale preprocessing files before running (default True).
             fix_line_endings: Convert .x file CRLF to LF for Linux (default True).
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
                 during this launch. False by default; acceptance failures block
                 preprocessing and receipts are retained in the result.
+            acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
+                7.0.2 notice that the geometry preprocessor will be rerun to
+                create the internal bridge curves (default False). The same
+                owned-only watchdog that ``dialog_watchdog`` starts answers
+                that exact dialog with its OK button and records it with
+                ``acknowledged=True``; no second watchdog is started. Without
+                this flag the watchdog still dismisses the notice like any
+                other owned dialog, but does not record it as acknowledged.
+                Requires ``dialog_watchdog=True``; combining it with
+                ``dialog_watchdog=False`` raises ``ValueError``.
             precipitation_repair_attempts: Maximum ``CompletePreProcess``
                 re-runs used to complete point precipitation (default 6; 0
                 disables the repair). Repairs stop early on a timeout, a
                 legal-dialog block, a launch failure, or surviving processes.
             precipitation_repair_timeout: Seconds allowed for each repair
-                attempt. Defaults to ``max_wait``, which already bounds the
-                full preprocessing run that includes this step.
+                attempt. Defaults to ``max_wait``; when both are ``None`` a
+                repair attempt has no time limit.
+            dialog_watchdog: Run a :class:`DialogWatchdog` from just before
+                the HEC-RAS launch until preprocessing returns, as
+                ``RasCmdr.compute_plan`` does (default True). It logs and
+                dismisses modal Windows dialogs (``#32770``) raised by
+                HEC-RAS processes, such as the HEC-RAS 7.0.2 notice that
+                runtime conversion of energy-method bridges to lidded cross
+                sections has been discontinued, which otherwise blocks
+                preprocessing until ``max_wait`` expires. It watches only the
+                processes this call launches and their descendants, never
+                other HEC-RAS sessions on the host. It never accepts
+                the TCU wizard; see ``accept_tcu``. Requires pywin32; without
+                it a warning is logged and preprocessing proceeds unwatched.
+                psutil is a separate requirement of every preprocessing run,
+                whatever this setting: without it ``preprocess_plan`` returns
+                a failed result before launching HEC-RAS.
 
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.
@@ -203,8 +306,11 @@ class RasPreprocess:
                 and ``signal_source`` is ``"completepreprocess_repair"`` when
                 a repair completed the temporary HDF.
 
+        Raises:
+            ValueError: A preprocessing option has an invalid value.
+
         Note:
-            Errors are captured in PreprocessResult.error.
+            Operational errors are captured in PreprocessResult.error.
 
         Example:
             >>> result = RasPreprocess.preprocess_plan("01")
@@ -217,7 +323,38 @@ class RasPreprocess:
         # every exit, including exceptions, so the launch lifecycle runs inside
         # one owned try/finally. Result paths release it through make_result;
         # this finally covers only exits that never built a result.
+        if not isinstance(require_pre_solve, bool):
+            raise ValueError("require_pre_solve must be a bool")
+        if not isinstance(dialog_watchdog, bool):
+            raise ValueError("dialog_watchdog must be a bool")
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        if acknowledge_bridge_reprocess and not dialog_watchdog:
+            raise ValueError(
+                "acknowledge_bridge_reprocess=True requires dialog_watchdog=True: "
+                "the bridge-reprocess notice is answered by the preprocessing "
+                "dialog watchdog"
+            )
         lifecycle = SinglePlanLaunchLifecycle()
+        # Created here and started just before the launch, so every exit path
+        # below stops it after owned processes have been stopped.
+        watchdog = None
+        if dialog_watchdog:
+            from .RasDialogWatchdog import DialogWatchdog
+
+            # One watchdog for the whole launch. Only this launch and its
+            # repair processes: never answer a dialog raised by another
+            # HEC-RAS session on the host. With acknowledge_bridge_reprocess
+            # the same watchdog also answers the exact bridge-reprocess
+            # notice with OK and records the acknowledgement.
+            if acknowledge_bridge_reprocess:
+                watchdog = DialogWatchdog(
+                    owned_only=True,
+                    allowed_dialog=_BRIDGE_REPROCESS_DIALOG,
+                    dismiss_others=True,
+                )
+            else:
+                watchdog = DialogWatchdog(owned_only=True)
         try:
             return RasPreprocess._preprocess_plan_lifecycle(
                 plan_number,
@@ -229,17 +366,39 @@ class RasPreprocess:
                 accept_tcu=accept_tcu,
                 precipitation_repair_attempts=precipitation_repair_attempts,
                 precipitation_repair_timeout=precipitation_repair_timeout,
+                require_pre_solve=require_pre_solve,
                 lifecycle=lifecycle,
+                watchdog=watchdog,
             )
         finally:
-            if lifecycle.pending:
-                lifecycle.finish()
+            try:
+                if lifecycle.pending:
+                    lifecycle.finish()
+            finally:
+                if watchdog is not None:
+                    watchdog.stop()
+
+    @staticmethod
+    def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
+        """Report an owned dialog that survived repeated dismissal scans."""
+        if watchdog is None or not hasattr(watchdog, "blocking_dialogs"):
+            return None
+        try:
+            dialogs = watchdog.blocking_dialogs()
+        except Exception as exc:
+            logger.debug("Could not read owned blocking dialogs: %s", exc)
+            return None
+        if not dialogs:
+            return None
+        from ._legacy_bridge_preflight import blocking_dialog_message
+
+        return blocking_dialog_message(tuple(dialogs))
 
     @staticmethod
     def _preprocess_plan_lifecycle(
         plan_number: Union[str, Number],
         ras_object=None,
-        max_wait: int = 300,
+        max_wait: Optional[float] = None,
         clear_existing: bool = True,
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
@@ -247,13 +406,16 @@ class RasPreprocess:
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
+        require_pre_solve: bool = False,
         lifecycle: SinglePlanLaunchLifecycle,
+        watchdog=None,
     ) -> PreprocessResult:
         """Run one owned preprocessing launch; see :meth:`preprocess_plan`."""
         if not isinstance(require_linux_solver_ready, bool):
             raise ValueError("require_linux_solver_ready must be a bool")
         if not isinstance(accept_tcu, bool):
             raise ValueError("accept_tcu must be a bool")
+        max_wait = validate_time_limit(max_wait, "max_wait")
         start_time = time.time()
         started_monotonic = time.monotonic() if accept_tcu else 0.0
         tcu_receipts = []
@@ -298,14 +460,19 @@ class RasPreprocess:
 
         # Get geometry number from plan_df (DataFrame-first), fallback to file parsing
         geometry_number = None
+        flow_path = None
         try:
-            plan_row = ras_obj.plan_df[ras_obj.plan_df['plan_number'] == plan_num]
-            if not plan_row.empty and 'Geom File' in plan_row.columns:
-                geom_ref = str(plan_row['Geom File'].iloc[0])
+            plan_rows = ras_obj.plan_df[ras_obj.plan_df['plan_number'] == plan_num]
+            if not plan_rows.empty:
+                plan_row = plan_rows.iloc[0]
+                geom_ref = str(plan_row.get('Geom File'))
                 m = re.search(r'(\d+)', geom_ref)
                 if m:
                     geometry_number = m.group(1)
-        except Exception:
+                flow_ref = plan_row.get('Flow Path')
+                if isinstance(flow_ref, (str, Path)) and flow_ref:
+                    flow_path = Path(flow_ref)
+        except (AttributeError, KeyError):
             pass
 
         if geometry_number is None:
@@ -328,19 +495,6 @@ class RasPreprocess:
         x_file = project_folder / f"{project_name}.x{geometry_number}"
         plan_file = project_folder / f"{project_name}.p{plan_num}"
         prj_file = project_folder / f"{project_name}.prj"
-        precipitation_mode = (
-            RasPreprocess._plan_precipitation_mode(
-                plan_file,
-                project_folder,
-                project_name,
-            )
-        )
-        requires_gridded_precipitation = precipitation_mode == "gridded"
-
-        hdf_state_before = None
-        if hdf_file.is_file():
-            hdf_stat = hdf_file.stat()
-            hdf_state_before = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
 
         # Validate plan file exists
         if not plan_file.exists():
@@ -359,6 +513,41 @@ class RasPreprocess:
                 error=f"Project file not found: {prj_file}",
                 elapsed_seconds=time.time() - start_time,
             )
+
+        from ._preprocess_inputs import _missing_preprocess_inputs
+
+        try:
+            missing_inputs = _missing_preprocess_inputs(
+                prj_file, plan_file,
+                project_folder / f"{project_name}.g{geometry_number}",
+                flow_path,
+            )
+        except OSError as exc:
+            return make_result(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                error=f"Could not check preprocessing input files. {exc}",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if missing_inputs:
+            return make_result(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                error="Missing preprocessing input files. Restore " + ", ".join(missing_inputs),
+                elapsed_seconds=time.time() - start_time,
+            )
+
+        precipitation_mode = (
+            RasPreprocess._plan_precipitation_mode(
+                plan_file,
+                project_folder,
+                project_name,
+            )
+        )
+        requires_gridded_precipitation = precipitation_mode == "gridded"
+
+        hdf_state_before = None
+        if hdf_file.is_file():
+            hdf_stat = hdf_file.stat()
+            hdf_state_before = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
 
         # Get HEC-RAS executable
         ras_exe = ras_obj.ras_exe_path
@@ -389,6 +578,16 @@ class RasPreprocess:
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
+
+        from ._legacy_bridge_preflight import legacy_bridge_conversion_blocker
+        bridge_blocker = legacy_bridge_conversion_blocker(plan_file, ras_exe=ras_exe)
+        if bridge_blocker:
+            return make_result(
+                success=False, plan_number=plan_num,
+                geometry_number=geometry_number,
+                error=bridge_blocker,
+                elapsed_seconds=time.time() - start_time,
+            )
 
         supervision_error = RasPreprocess._tcu_supervision_availability_error()
         if supervision_error:
@@ -474,7 +673,11 @@ class RasPreprocess:
         logger.info("Starting HEC-RAS preprocessing for plan %s", plan_num)
         logger.debug(f"Command: {cmd}")
 
-        # Launch HEC-RAS
+        # Launch HEC-RAS. The watchdog runs from here until preprocess_plan
+        # returns, so modal dialogs from Ras.exe, its RasProcess.exe children
+        # and any CompletePreProcess repair cannot block until max_wait.
+        if watchdog is not None:
+            watchdog.start()
         try:
             process = subprocess.Popen(
                 cmd,
@@ -506,6 +709,8 @@ class RasPreprocess:
             return process.poll() is not None and not surviving
 
         lifecycle.prove_quiescent = _owned_launch_quiescent
+        if watchdog is not None:
+            watchdog.add_pid(process.pid)
 
         launch_create_time = None
         if accept_tcu:
@@ -570,14 +775,22 @@ class RasPreprocess:
                 RasPreprocess._preprocessing_tcu_probe(
                     process, accept_tcu=accept_tcu,
                     launch_create_time=launch_create_time, ras_exe=ras_exe,
-                    deadline=started_monotonic + float(max_wait),
+                    deadline=deadline_after(started_monotonic, max_wait),
                     receipts=tcu_receipts, acceptance_state=tcu_acceptance_state,
+                )
+                # A TCU acceptance in progress owns its own window; report
+                # persistent owned dialogs only when no acceptance runs.
+                or (
+                    None if accept_tcu
+                    else RasPreprocess._owned_dialog_blocking_reason(watchdog)
                 )
             ),
             alternate_signal_condition=alternate_signal_condition,
             alternate_signal_description=alternate_signal_description,
         )
 
+        # The bridge-reprocess acknowledgement, when requested, is handled
+        # by the single launch watchdog started above.
         signal_detected = monitor.monitor_until_signal(process)
         blocked_reason = getattr(monitor, "blocked_reason", None)
         monitor_source = getattr(monitor, "signal_source", None)
@@ -618,45 +831,105 @@ class RasPreprocess:
             and requires_gridded_precipitation
             and process.poll() is None
         ):
-            readiness_deadline = start_time + float(max_wait)
+            readiness_deadline = deadline_after(start_time, max_wait)
             # A fast launcher can exit during the required writer/stat quiet
             # period. Keep checking the observed writer's quiescence after
             # that exit; launcher lifetime is not the readiness criterion.
-            while time.time() < readiness_deadline:
-                if RasPreprocess._completepreprocess_handoff_ready(
-                    tmp_hdf,
-                    b_file,
-                    x_file,
-                    gridded_stability_state,
-                    started_at=start_time,
-                    artifact_baseline=artifact_baseline,
-                    solver_started=solver_started,
-                    allow_completed_hdf=process.poll() is not None,
-                    defer_stat_quiescence=True,
-                ):
-                    signal_source = "bco_completepreprocess_writer_quiescent"
-                    logger.info(
-                        "Observed CompletePreProcess writer exited; stopping "
-                        "before post-cleanup artifact quiescence"
-                    )
-                    break
-                time.sleep(0.1)
-
-            if signal_source == "bco":
+            handoff_ready, handoff_failure = (
+                RasPreprocess._wait_for_bco_writer_handoff(
+                    process,
+                    readiness_deadline,
+                    lambda launcher_exited: (
+                        RasPreprocess._completepreprocess_handoff_ready(
+                            tmp_hdf,
+                            b_file,
+                            x_file,
+                            gridded_stability_state,
+                            started_at=start_time,
+                            artifact_baseline=artifact_baseline,
+                            solver_started=solver_started,
+                            allow_completed_hdf=launcher_exited,
+                            defer_stat_quiescence=True,
+                        )
+                    ),
+                    lambda: RasPreprocess._exact_launch_processes_alive(
+                        project_file=prj_file,
+                        plan_file=plan_file,
+                        tmp_hdf=tmp_hdf,
+                        started_at=start_time,
+                    ),
+                )
+            )
+            def stop_exact_launch(error: str) -> Tuple[Optional[bool], str]:
+                # A failed handoff must not leave a detached exact-plan
+                # writer holding model files. Stop only processes proven to
+                # belong to this launch, and report when that cannot be
+                # proved (for example, when process inventory keeps failing).
                 if process.poll() is None:
                     RasPreprocess._terminate_process_tree(process)
+                stopped, surviving = (
+                    RasPreprocess._terminate_exact_preprocess_residue(
+                        project_file=prj_file,
+                        plan_file=plan_file,
+                        tmp_hdf=tmp_hdf,
+                        started_at=start_time,
+                    )
+                )
+                if stopped:
+                    logger.warning(
+                        "Stopped exact-plan preprocessing residue for plan "
+                        "%s after a failed handoff: %s",
+                        plan_num,
+                        ", ".join(str(pid) for pid in stopped),
+                    )
+                if surviving or process.poll() is None:
+                    detail = (
+                        "process inventory failed"
+                        if -1 in surviving
+                        else "surviving PIDs: "
+                        + ", ".join(str(pid) for pid in surviving)
+                    ) if surviving else "the launcher did not exit"
+                    error = (
+                        f"{error}. PREPROCESS_SHUTDOWN_UNCONFIRMED: shutdown "
+                        "of exact launch-owned HEC-RAS processes could not "
+                        f"be proved ({detail})."
+                    )
+                    return False, error
+                return True, error
+
+            if handoff_ready:
+                signal_source = "bco_completepreprocess_writer_quiescent"
+                logger.info(
+                    "Observed CompletePreProcess writer exited; stopping "
+                    "before post-cleanup artifact quiescence"
+                )
+            elif handoff_failure is not None:
+                shutdown_confirmed, error = stop_exact_launch(handoff_failure)
+                return make_result(
+                    success=False,
+                    plan_number=plan_num,
+                    geometry_number=geometry_number,
+                    signal_source="launch_exited_without_handoff",
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
+                    elapsed_seconds=time.time() - start_time,
+                )
+
+            if signal_source == "bco":
+                shutdown_confirmed, error = stop_exact_launch(
+                    "HEC-RAS reported the BCO computation-start marker, but an "
+                    "exact launch-owned CompletePreProcess writer was not "
+                    "observed to exit with quiescent artifacts before the "
+                    f"preprocessing timeout ({describe_limit(max_wait)})."
+                )
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     signal_source="timeout",
                     timed_out=True,
-                    error=(
-                        "HEC-RAS reported the BCO computation-start marker, but an "
-                        "exact launch-owned CompletePreProcess writer was not "
-                        "observed to exit with quiescent artifacts before the "
-                        f"preprocessing timeout ({int(max_wait)} seconds)."
-                    ),
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
                     elapsed_seconds=time.time() - start_time,
                 )
 
@@ -673,7 +946,7 @@ class RasPreprocess:
                     timed_out=True,
                     error=(
                         "Preprocessing timed out after "
-                        f"{int(max_wait)} seconds before a readiness signal"
+                        f"{describe_limit(max_wait)} before a readiness signal"
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
@@ -749,12 +1022,37 @@ class RasPreprocess:
         if hdf_file.is_file():
             hdf_stat = hdf_file.stat()
             hdf_state_after = (hdf_stat.st_size, hdf_stat.st_mtime_ns)
-        if (
-            not tmp_hdf.exists()
-            and hdf_state_after is not None
+        fresh_final_hdf = (
+            hdf_state_after is not None
             and hdf_state_after[0] > 0
             and hdf_state_after != hdf_state_before
+        )
+        use_full_result = not tmp_hdf.exists() and fresh_final_hdf
+        if require_pre_solve and (use_full_result or not signal_detected):
+            exit_detail = (
+                "HEC-RAS completed before the pre-solve signal could be used"
+                if fresh_final_hdf else "HEC-RAS exited before a pre-solve signal"
+            )
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                signal_source=signal_source,
+                error=f"{exit_detail}, so no strict pre-solve bundle was captured.",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if require_pre_solve and not RasPreprocess._preprocessing_artifacts_ready(
+            tmp_hdf, b_file, x_file, artifact_baseline=artifact_baseline,
         ):
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                signal_source=signal_source,
+                error="The readiness signal arrived without fresh pre-solve artifacts.",
+                elapsed_seconds=time.time() - start_time,
+            )
+        if use_full_result:
             logger.warning(
                 "Full simulation completed before early termination; copying %s to %s",
                 hdf_file.name,
@@ -879,6 +1177,7 @@ class RasPreprocess:
                     tmp_hdf=tmp_hdf,
                     precipitation_mode=precipitation_mode,
                     max_attempts=int(precipitation_repair_attempts),
+                    watchdog=watchdog,
                     timeout_seconds=(
                         max_wait
                         if precipitation_repair_timeout is None
@@ -988,7 +1287,8 @@ class RasPreprocess:
         tmp_hdf: Path,
         precipitation_mode: str,
         max_attempts: int,
-        timeout_seconds: float,
+        timeout_seconds: Optional[float],
+        watchdog=None,
     ) -> Tuple[bool, List[Dict[str, Any]], List[str], Optional[str]]:
         """Re-run ``RasProcess.exe CompletePreProcess`` until Event Conditions validate.
 
@@ -1028,6 +1328,7 @@ class RasPreprocess:
                 tmp_hdf,
                 working_dir=Path(project_folder),
                 timeout_seconds=timeout_seconds,
+                watchdog=watchdog,
             )
             stop_reason = run["error"]
             _stopped, surviving = RasPreprocess._terminate_exact_preprocess_residue(
@@ -1072,7 +1373,8 @@ class RasPreprocess:
         tmp_hdf: Path,
         *,
         working_dir: Path,
-        timeout_seconds: float,
+        timeout_seconds: Optional[float],
+        watchdog=None,
     ) -> Dict[str, Any]:
         """Run one owned ``RasProcess.exe CompletePreProcess`` to completion.
 
@@ -1105,8 +1407,14 @@ class RasPreprocess:
             except OSError as exc:
                 result["error"] = f"could not launch {Path(rasprocess).name}: {exc}"
                 return result
+            if watchdog is not None:
+                watchdog.add_pid(process.pid)
 
-            deadline = time.monotonic() + max(float(timeout_seconds), 1.0)
+            # None (no time limit) waits for the process exit or a blocking dialog.
+            deadline = deadline_after(
+                time.monotonic(),
+                None if timeout_seconds is None else max(float(timeout_seconds), 1.0),
+            )
             while process.poll() is None:
                 blocked = RasPreprocess._detect_first_run_tcu_dialog(process.pid)
                 if blocked and process.poll() is None:
@@ -1118,7 +1426,7 @@ class RasPreprocess:
                     result["timed_out"] = True
                     result["error"] = (
                         "CompletePreProcess timed out after "
-                        f"{int(timeout_seconds)} seconds"
+                        f"{describe_limit(timeout_seconds)}"
                     )
                     break
                 time.sleep(0.5)
@@ -1161,14 +1469,14 @@ class RasPreprocess:
         input_hdf_path: Optional[Union[str, Path]] = None,
         x_file_path: Optional[Union[str, Path]] = None,
         executable_path: Optional[Union[str, Path]] = None,
-        timeout_sec: int = 300,
+        timeout_sec: Optional[int] = None,
         require_hdf_change: bool = False,
     ) -> GeometryPreprocessResult:
         """Run vendor ``RasGeomPreprocess.exe`` for one staged plan.
 
         :meth:`preprocess_plan` creates the plan ``*.tmp.hdf`` and geometry
         ``.x##`` inputs. This method executes the matching standalone geometry
-        preprocessor using an argument vector, enforces a bounded timeout, and
+        preprocessor using an argument vector, applies any requested timeout, and
         records executable and before/after HDF fingerprints. It is intended for
         Windows Python, including Windows Python hosted by Wine.
 
@@ -1179,7 +1487,8 @@ class RasPreprocess:
             x_file_path: Optional explicit project ``.x##`` file.
             executable_path: Optional explicit ``RasGeomPreprocess.exe`` path.
                 The default is the ``x64`` directory beside ``Ras.exe``.
-            timeout_sec: Maximum execution time in seconds.
+            timeout_sec: Optional maximum execution time in seconds. ``None``
+                (default) waits until the preprocessor exits.
             require_hdf_change: Require the input HDF fingerprint to change.
                 Leave False for idempotent reruns; qualification of a fresh input
                 should set this to True.
@@ -1305,7 +1614,9 @@ class RasPreprocess:
                 errors="replace",
             )
             try:
-                stdout, stderr = process.communicate(timeout=int(timeout_sec))
+                stdout, stderr = process.communicate(
+                    timeout=None if timeout_sec is None else int(timeout_sec)
+                )
             except subprocess.TimeoutExpired:
                 timed_out = True
                 RasPreprocess._terminate_process_tree(process)
@@ -1344,7 +1655,7 @@ class RasPreprocess:
             errors.append(f"Could not launch RasGeomPreprocess: {launch_error}")
         if timed_out:
             errors.append(
-                f"RasGeomPreprocess timed out after {int(timeout_sec)} seconds"
+                f"RasGeomPreprocess timed out after {describe_limit(timeout_sec)}"
             )
         if return_code is None:
             errors.append("RasGeomPreprocess did not report a final return code")
@@ -1743,6 +2054,16 @@ class RasPreprocess:
             raise RuntimeError("Expected exactly one witnessed exact-runtime RAS descendant")
         return matches[0]
 
+    # The TCU wizard action keeps its own bound when preprocessing has none.
+    _TCU_ACCEPTANCE_DEFAULT_SECONDS = 30.0
+
+    @staticmethod
+    def _tcu_acceptance_budget(deadline: float) -> float:
+        """Seconds available for one owned TCU acceptance action."""
+        if deadline == float("inf"):
+            return RasPreprocess._TCU_ACCEPTANCE_DEFAULT_SECONDS
+        return float(deadline) - time.monotonic()
+
     @staticmethod
     def _preprocessing_tcu_probe(
         process,
@@ -1769,7 +2090,7 @@ class RasPreprocess:
         try:
             if launch_create_time is None or not 0 < launch_create_time < float("inf"):
                 raise RuntimeError("Exact preprocessing launcher creation time is unavailable")
-            remaining = float(deadline) - time.monotonic()
+            remaining = RasPreprocess._tcu_acceptance_budget(deadline)
             if not 0 < remaining < float("inf"):
                 raise TimeoutError("No bounded preprocessing time remains for TCU acceptance")
             from .RasTcu import RasTcu
@@ -1779,7 +2100,7 @@ class RasPreprocess:
             )
             # Scope inspection consumes time too; never extend the caller's
             # preprocessing limit to make room for a legal-dialog action.
-            remaining = float(deadline) - time.monotonic()
+            remaining = RasPreprocess._tcu_acceptance_budget(deadline)
             if not 0 < remaining < float("inf"):
                 raise TimeoutError("Preprocessing time expired during TCU ownership inspection")
             audit.update(ras_pid=ras_pid, ras_create_time=ras_created)
@@ -2103,6 +2424,132 @@ class RasPreprocess:
                 return True
             time.sleep(0.1)
         return False
+
+    @staticmethod
+    def _wait_for_bco_writer_handoff(
+        process: subprocess.Popen,
+        readiness_deadline: float,
+        handoff_ready: Callable[[bool], bool],
+        launch_alive: Callable[[], Optional[bool]],
+        poll_interval: float = 0.1,
+    ) -> Tuple[bool, Optional[str]]:
+        """Wait after the BCO marker for the gridded-precipitation handoff.
+
+        Returns ``(True, None)`` when ``handoff_ready`` reports the handoff,
+        ``(False, None)`` when an explicit ``readiness_deadline`` passes, and
+        ``(False, reason)`` when the handoff can no longer be reached.
+
+        There is no time limit while preprocessing is alive. The launcher's
+        exit alone is not terminal, because a detached writer or solver can
+        outlive it. After the launcher exits, ``launch_alive`` reports whether
+        an exact launch-owned ``Ras.exe``, ``CompletePreProcess`` writer or
+        solver remains (``None`` when the process inventory failed). The wait
+        fails when nothing remains and the handoff is still not ready for the
+        whole writer/stat quiescence window, or after
+        ``_HANDOFF_INSPECTION_FAILURE_LIMIT`` consecutive inventory failures.
+        """
+        quiet_window = RasPreprocess._GRIDDED_PRECIPITATION_STABLE_SECONDS
+        none_alive_since: Optional[float] = None
+        inventory_failures = 0
+        while time.time() < readiness_deadline:
+            launcher_exited = process.poll() is not None
+            if handoff_ready(launcher_exited):
+                return True, None
+            if launcher_exited:
+                alive = launch_alive()
+                if alive is None:
+                    none_alive_since = None
+                    inventory_failures += 1
+                    if (
+                        inventory_failures
+                        >= RasPreprocess._HANDOFF_INSPECTION_FAILURE_LIMIT
+                    ):
+                        return False, (
+                            "HEC-RAS reported the BCO computation-start marker "
+                            "and the launcher exited, but launch-owned "
+                            "preprocessing processes could not be inspected in "
+                            f"{inventory_failures} consecutive attempts. The "
+                            "CompletePreProcess handoff was not verified."
+                        )
+                elif alive:
+                    none_alive_since = None
+                    inventory_failures = 0
+                else:
+                    inventory_failures = 0
+                    now = time.monotonic()
+                    if none_alive_since is None:
+                        none_alive_since = now
+                    elif now - none_alive_since >= quiet_window:
+                        return False, (
+                            "HEC-RAS reported the BCO computation-start marker, "
+                            "but the launch exited and no launch-owned Ras.exe, "
+                            "CompletePreProcess writer or solver remains, and "
+                            "the writer handoff never became ready (no exited "
+                            "writer with complete preprocessing artifacts and "
+                            "no owned solver start was observed)."
+                        )
+            time.sleep(poll_interval)
+        return False, None
+
+    @staticmethod
+    def _exact_launch_processes_alive(
+        project_file: Path,
+        plan_file: Path,
+        tmp_hdf: Path,
+        started_at: float,
+    ) -> Optional[bool]:
+        """Return whether any exact process of one preprocess launch is alive.
+
+        Matches the same exact-plan ``Ras.exe`` and ``CompletePreProcess``
+        identities as :meth:`_terminate_exact_preprocess_residue`, plus a
+        ``RasUnsteady`` solver for the exact temporary HDF. ``None`` means the
+        process inventory failed, which is not evidence of absence.
+        """
+        processes = RasPreprocess._preprocess_process_inventory()
+        if processes is None:
+            return None
+        for _candidate, info in processes:
+            if RasPreprocess._is_exact_preprocess_root(
+                info, project_file, plan_file, tmp_hdf, started_at,
+            ):
+                return True
+        from .RasCmdr import RasCmdr
+
+        solver = RasCmdr._rasunsteady_process_running_for_tmp_hdf(Path(tmp_hdf))
+        if solver is None:
+            return None
+        return bool(solver)
+
+    @staticmethod
+    def _is_exact_preprocess_root(
+        info: Dict[str, object],
+        project_file: Path,
+        plan_file: Path,
+        tmp_hdf: Path,
+        started_at: float,
+    ) -> bool:
+        """Match an exact-plan ``Ras.exe`` or event writer from one launch."""
+        try:
+            if float(info["create_time"]) < float(started_at) - 2.0:
+                return False
+            name = str(info["name"]).casefold()
+            normalized_arguments = {
+                RasPreprocess._normalized_preprocess_path(argument)
+                for argument in info["cmdline"]
+            }
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (
+            name == "ras.exe"
+            and RasPreprocess._normalized_preprocess_path(project_file)
+            in normalized_arguments
+            and RasPreprocess._normalized_preprocess_path(plan_file)
+            in normalized_arguments
+        ):
+            return True
+        return RasPreprocess._is_exact_complete_preprocess_process(
+            info, tmp_hdf, started_at,
+        )
 
     @staticmethod
     def _completepreprocess_handoff_ready(
@@ -2527,8 +2974,6 @@ class RasPreprocess:
             )
             return (), (-1,)
 
-        exact_project = RasPreprocess._normalized_preprocess_path(project_file)
-        exact_plan = RasPreprocess._normalized_preprocess_path(plan_file)
         earliest_create_time = float(started_at) - 2.0
         roots = []
 
@@ -2536,25 +2981,9 @@ class RasPreprocess:
         if processes is None:
             return (), (-1,)
         for candidate, info in processes:
-            name = str(info["name"]).casefold()
-            if float(info["create_time"]) < earliest_create_time:
-                continue
-            normalized_arguments = {
-                RasPreprocess._normalized_preprocess_path(argument)
-                for argument in info["cmdline"]
-            }
-
-            ras_launcher = (
-                name == "ras.exe"
-                and exact_project in normalized_arguments
-                and exact_plan in normalized_arguments
-            )
-            complete_preprocess = RasPreprocess._is_exact_complete_preprocess_process(
-                info,
-                tmp_hdf,
-                started_at,
-            )
-            if ras_launcher or complete_preprocess:
+            if RasPreprocess._is_exact_preprocess_root(
+                info, project_file, plan_file, tmp_hdf, started_at,
+            ):
                 roots.append(candidate)
 
         targets = {}

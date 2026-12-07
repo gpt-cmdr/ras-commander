@@ -1740,61 +1740,46 @@ def _create_infiltration_shell(
     soil_layer_path: Optional[Path],
     scs_reset_time_hours: Optional[float],
     hecras_version: str,
-) -> Any:
-    from .dotnet.clr_bootstrap import find_hecras_install, load_clr
+) -> dict[str, list]:
+    """Create the native infiltration sidecar in the isolated RASMapper worker.
 
-    install = find_hecras_install(hecras_version)
-    load_clr(install)
-    from RasMapperLib import LandCoverLayer as landcover_layer_cls  # type: ignore
-    from System.Collections.Generic import Dictionary  # type: ignore
+    Returns the new layer's class ``ids`` and ``names``.
+    """
+    from ._landcover_native import run_rasmapper_request
+    from .dotnet.clr_bootstrap import find_hecras_install
 
-    from System import Single  # type: ignore
-
-    properties = Dictionary[str, Single]()
+    input_paths = [
+        str(Path(path).absolute())
+        for path in (landcover_hdf_path, soil_layer_path)
+        if path is not None
+    ]
+    if not input_paths:
+        raise ValueError(
+            "At least one of landcover_hdf_path or soil_layer_path is required to create an infiltration layer"
+        )
+    properties = {}
     if infiltration_method == "scs_curve_number":
-        reset_time = (
+        properties["SCS Initial Loss Reset Time"] = (
             float(scs_reset_time_hours)
             if scs_reset_time_hours is not None
             else _DEFAULT_SCS_RESET_TIME_HOURS
         )
-        properties["SCS Initial Loss Reset Time"] = Single(reset_time)
-
     type_lookup = {
-        "scs_curve_number": landcover_layer_cls.LandCoverType.InfiltrationSCSCurveNumber,
-        "deficit_constant": landcover_layer_cls.LandCoverType.InfiltrationDeficitConstantLoss,
-        "green_ampt": landcover_layer_cls.LandCoverType.InfiltrationGreenAmpt,
+        "scs_curve_number": "InfiltrationSCSCurveNumber",
+        "deficit_constant": "InfiltrationDeficitConstantLoss",
+        "green_ampt": "InfiltrationGreenAmpt",
     }
-    infiltration_type = type_lookup[infiltration_method]
-
-    if landcover_hdf_path is not None and soil_layer_path is not None:
-        input_a = landcover_layer_cls(str(landcover_hdf_path))
-        input_b = landcover_layer_cls(str(soil_layer_path))
-        return landcover_layer_cls.CreateMerged(
-            input_a,
-            input_b,
-            str(output_hdf_path),
-            infiltration_type,
-            properties,
-        )
-    if landcover_hdf_path is not None:
-        input_a = landcover_layer_cls(str(landcover_hdf_path))
-        return landcover_layer_cls.CreateCopy(
-            input_a,
-            str(output_hdf_path),
-            infiltration_type,
-            properties,
-        )
-    if soil_layer_path is not None:
-        input_a = landcover_layer_cls(str(soil_layer_path))
-        return landcover_layer_cls.CreateCopy(
-            input_a,
-            str(output_hdf_path),
-            infiltration_type,
-            properties,
-        )
-
-    raise ValueError(
-        "At least one of landcover_hdf_path or soil_layer_path is required to create an infiltration layer"
+    output_hdf_path = Path(output_hdf_path).absolute()
+    return run_rasmapper_request(
+        find_hecras_install(hecras_version),
+        "create_infiltration_layer",
+        {
+            "layer_type": type_lookup[infiltration_method],
+            "input_paths": input_paths,
+            "output_hdf_path": str(output_hdf_path),
+            "properties": properties,
+        },
+        cwd=output_hdf_path.parent,
     )
 
 
@@ -1803,16 +1788,10 @@ def _populate_scs_infiltration_defaults(
     landcover_hdf_path: Optional[Path],
     soil_layer_path: Optional[Path],
     hecras_version: str,
+    shell_classes: dict[str, list],
 ) -> pd.DataFrame:
-    from .dotnet.clr_bootstrap import find_hecras_install, load_clr
-
-    install = find_hecras_install(hecras_version)
-    load_clr(install)
-    from RasMapperLib import LandCoverLayer as landcover_layer_cls  # type: ignore
-
-    shell_layer = landcover_layer_cls(str(infiltration_hdf_path))
-    ids = [int(value) for value in shell_layer.GetIDs()]
-    names = [str(value) for value in shell_layer.GetNames()]
+    ids = [int(value) for value in shell_classes["ids"]]
+    names = [str(value) for value in shell_classes["names"]]
 
     landcover_lookup = (
         _read_landcover_variable_lookup(landcover_hdf_path)
@@ -2139,7 +2118,7 @@ def add_infiltration_layer(
     output_hdf_path.parent.mkdir(parents=True, exist_ok=True)
     _remove_output_artifacts(output_hdf_path)
 
-    _create_infiltration_shell(
+    shell_classes = _create_infiltration_shell(
         infiltration_method=infiltration_method,
         output_hdf_path=output_hdf_path,
         landcover_hdf_path=resolved_landcover_path,
@@ -2154,6 +2133,7 @@ def add_infiltration_layer(
             resolved_landcover_path,
             resolved_soil_path,
             hecras_version,
+            shell_classes,
         )
     elif infiltration_method == "deficit_constant":
         _populate_deficit_constant_defaults(

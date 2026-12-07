@@ -784,7 +784,9 @@ class HdfLandCover:
 
         Direct h5py edits of ``Variables``/``ManningsN`` are intentionally not
         supported: HEC-RAS owns the sidecar schema and may maintain additional
-        state when the classification table is saved.
+        state when the classification table is saved. The edit runs in a
+        separate Python process that loads the HEC-RAS ``bin64`` HDF5 runtime,
+        so an HDF5 library already loaded by h5py does not affect it.
 
         HEC-RAS 5.x does not expose a native sidecar table writer.  For 5.x,
         use :meth:`GeomLandCover.set_base_mannings_n` or rebuild the native

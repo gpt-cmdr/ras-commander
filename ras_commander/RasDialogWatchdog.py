@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 try:
     import win32gui
@@ -74,6 +74,35 @@ _STRICT_ACTION_TIMEOUT_MS = 500
 _STRICT_STOP_TIMEOUT_SECONDS = 5.0
 _SMTO_BLOCK = 0x0001
 _SMTO_ABORTIFHUNG = 0x0002
+
+
+def _same_process_start(observed: Optional[float], expected: Optional[float]) -> bool:
+    """Return True when two creation times identify the same process start.
+
+    A PID alone is not an identity: Windows reuses the PID of an exited
+    process, so a PID is only trusted together with its creation time.
+    """
+    if observed is None or expected is None:
+        return False
+    try:
+        observed = float(observed)
+        expected = float(expected)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(observed) and math.isfinite(expected)):
+        return False
+    return math.isclose(observed, expected, rel_tol=0.0, abs_tol=1e-6)
+
+
+def _process_create_time(pid: int) -> Optional[float]:
+    """Return a live process's creation time, or None when unavailable."""
+    if not _PSUTIL:
+        return None
+    try:
+        create_time = float(psutil.Process(pid).create_time())
+    except Exception:
+        return None
+    return create_time if math.isfinite(create_time) and create_time > 0 else None
 
 
 def _safe_wall_time() -> float:
@@ -359,12 +388,7 @@ class _ExactDialogObserver:
             return "identity_unverified", None
         if not math.isfinite(observed_create_time):
             return "identity_unverified", None
-        if not math.isclose(
-            observed_create_time,
-            self._identity.create_time,
-            rel_tol=0.0,
-            abs_tol=1e-6,
-        ):
+        if not _same_process_start(observed_create_time, self._identity.create_time):
             return "pid_reused", None
 
         try:
@@ -735,18 +759,35 @@ class _ExactDialogObserver:
         }
 
 
+def _is_ok_label(text: Optional[str]) -> bool:
+    return bool(text) and text.replace("&", "").strip().casefold() == "ok"
+
+
 class DismissedDialog:
     """Record of a single dismissed dialog."""
 
-    __slots__ = ("pid", "process_name", "title", "body", "button", "timestamp")
+    __slots__ = (
+        "pid", "process_name", "title", "body", "button", "timestamp", "acknowledged",
+    )
 
-    def __init__(self, pid: int, process_name: str, title: str, body: str, button: str):
+    def __init__(
+        self,
+        pid: int,
+        process_name: str,
+        title: str,
+        body: str,
+        button: str,
+        acknowledged: bool = False,
+    ):
         self.pid = pid
         self.process_name = process_name
         self.title = title
         self.body = body
         self.button = button
         self.timestamp = time.time()
+        # True when the dialog matched ``allowed_dialog`` exactly and was
+        # answered with its OK button.
+        self.acknowledged = acknowledged
 
     def __repr__(self) -> str:
         return (
@@ -761,12 +802,34 @@ class DialogWatchdog:
     Parameters
     ----------
     pids : set[int], optional
-        Explicit PIDs to monitor. If empty, auto-discovers all running
-        RAS-related processes via psutil.
+        Explicit PIDs to monitor. Unless ``owned_only`` is set, every running
+        RAS-related process found via psutil is monitored as well.
     poll_interval : float
         Seconds between window scans (default 1.5).
     process_names : set[str], optional
         Lowercase executable names to treat as RAS processes.
+    owned_only : bool
+        Monitor only the registered PIDs and their RAS-related descendants,
+        never other RAS processes on the host (for example runs started by
+        another session or agent). Each owned PID is stored with its process
+        creation time; a registered PID whose creation time cannot be read
+        (because it has already exited, for example) is never trusted.
+        Ownership extends only to processes observed as children of an owned
+        process while that process was alive. Each descendant is kept with
+        its own creation time and its children are discovered from it even
+        after its parent exits, so a launcher that exits between scans does
+        not hide the dialogs of the solver it started. A PID Windows reuses
+        for another process is never treated as owned. Default ``False``
+        (host-wide discovery).
+    allowed_dialog : tuple[str, str], optional
+        Acknowledge only a dialog whose (title, body) matches exactly and that
+        has an OK button, and record it with ``acknowledged=True``. Unless
+        ``dismiss_others`` is set, every other dialog is left untouched.
+        Default ``None`` (dismiss any dialog of a watched process).
+    dismiss_others : bool
+        With ``allowed_dialog``, keep dismissing every other dialog of a
+        watched process as usual, so one watchdog both acknowledges the
+        exact dialog and dismisses the rest. Default ``False``.
     """
 
     def __init__(
@@ -774,8 +837,25 @@ class DialogWatchdog:
         pids: Optional[Set[int]] = None,
         poll_interval: float = 1.5,
         process_names: Optional[Set[str]] = None,
+        owned_only: bool = False,
+        *,
+        allowed_dialog: Optional[Tuple[str, str]] = None,
+        dismiss_others: bool = False,
     ):
+        self._owned_only = bool(owned_only)
+        self._allowed_dialog = allowed_dialog
+        self._dismiss_others = bool(dismiss_others)
         self._pids: Set[int] = set(pids) if pids else set()
+        # Owned-only identities. Roots: PID -> creation time read when the
+        # PID was registered; a PID whose creation time could not be read is
+        # not recorded, because nothing proves which process it named.
+        # Descendants: PID -> (creation time, is a RAS-named process), for
+        # every process observed as a child of a live owned process.
+        self._root_identities: Dict[int, float] = {}
+        self._descendants: Dict[int, tuple] = {}
+        if self._owned_only:
+            for pid in self._pids:
+                self._register_owned_root(pid, _process_create_time(pid))
         self._poll_interval = poll_interval
         self._process_names = process_names or _RAS_PROCESS_NAMES
         self._stop = threading.Event()
@@ -784,6 +864,10 @@ class DialogWatchdog:
         self._dismissed: List[DismissedDialog] = []
         self._lock = threading.Lock()
         self._seen_hwnds: Set[int] = set()
+        # Owned dialogs seen in consecutive scans: hwnd -> (scan count, pid,
+        # title, body). Counted per scan, never timed, so a dialog that keeps
+        # surviving dismissal is reported without a wall-clock limit.
+        self._persistent_dialogs: Dict[int, tuple] = {}
         self._psutil_unavailable_logged = False
         self._psutil_failure_logged = False
 
@@ -846,12 +930,21 @@ class DialogWatchdog:
             logger.debug("DialogWatchdog stopped — no dialogs encountered")
 
     def add_pid(self, pid: int) -> None:
+        create_time = _process_create_time(pid) if self._owned_only else None
         with self._lock:
             self._pids.add(pid)
+            if self._owned_only:
+                self._register_owned_root(pid, create_time)
 
     def remove_pid(self, pid: int) -> None:
         with self._lock:
             self._pids.discard(pid)
+            self._root_identities.pop(pid, None)
+
+    @property
+    def owned_only(self) -> bool:
+        """True when only registered processes and their descendants are watched."""
+        return self._owned_only
 
     @property
     def dismissed(self) -> List[DismissedDialog]:
@@ -873,6 +966,9 @@ class DialogWatchdog:
     # -- internals ---------------------------------------------------------
 
     def _collect_ras_pids(self) -> Set[int]:
+        if self._owned_only:
+            return self._collect_owned_pids()
+
         pids: Set[int] = set()
         with self._lock:
             pids.update(self._pids)
@@ -898,6 +994,132 @@ class DialogWatchdog:
                 logger.debug("DialogWatchdog process discovery failed: %s", exc)
                 self._psutil_failure_logged = True
         return pids
+
+    def _register_owned_root(self, pid: int, create_time: Optional[float]) -> None:
+        """Record an owned root, failing closed when its identity is unknown.
+
+        Callers hold ``self._lock`` or run before the watchdog starts.
+        """
+        if create_time is None:
+            # The process has exited, or its creation time is unreadable.
+            # Re-reading later could capture a different process that
+            # received the reused PID, so the PID never authorises dismissal.
+            self._root_identities.pop(pid, None)
+            logger.debug(
+                "DialogWatchdog: creation time of PID %d is unavailable; it "
+                "will not be treated as owned",
+                pid,
+            )
+            return
+        self._root_identities[pid] = create_time
+
+    def _collect_owned_pids(self) -> Set[int]:
+        """Return the registered processes and their RAS descendants.
+
+        Ownership is proved through the parent chain: a process is owned only
+        if it was observed as a child of an owned process while that parent
+        was alive, and it was not created before that parent. Every owned
+        process is stored with its creation time and revalidated at each
+        scan; the walk continues from every live owned process, so children
+        are found even after their parent or the root has exited. Entries
+        whose process has exited or whose PID now names another process are
+        dropped.
+        """
+        with self._lock:
+            roots = dict(self._root_identities)
+            known = dict(self._descendants)
+        if not _PSUTIL:
+            if not self._psutil_unavailable_logged:
+                logger.warning(
+                    "DialogWatchdog(owned_only=True) needs psutil to verify "
+                    "process identities; no dialogs will be dismissed"
+                )
+                self._psutil_unavailable_logged = True
+            return set()
+
+        live_roots: Set[int] = set()
+        descendants: Dict[int, tuple] = {}
+        # (process, its creation time) for every live, verified owned process.
+        frontier: List[tuple] = []
+
+        def _note_failure(exc: Exception) -> None:
+            if not self._psutil_failure_logged:
+                logger.debug("DialogWatchdog descendant discovery failed: %s", exc)
+                self._psutil_failure_logged = True
+
+        def _verified(pid: int, expected: float):
+            try:
+                process = psutil.Process(pid)
+                if _same_process_start(process.create_time(), expected):
+                    return process
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+            except Exception as exc:
+                _note_failure(exc)
+            return None
+
+        for root, expected in roots.items():
+            process = _verified(root, expected)
+            if process is not None:
+                live_roots.add(root)
+                frontier.append((process, expected))
+        for pid, (expected, is_ras) in known.items():
+            if pid in roots:
+                continue
+            process = _verified(pid, expected)
+            if process is not None:
+                descendants[pid] = (expected, is_ras)
+                frontier.append((process, expected))
+
+        visited: Set[int] = set(live_roots) | set(descendants)
+        while frontier:
+            parent, parent_created = frontier.pop()
+            try:
+                children = list(parent.children())
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except Exception as exc:
+                _note_failure(exc)
+                continue
+            for child in children:
+                try:
+                    if child.pid in visited:
+                        continue
+                    create_time = float(child.create_time())
+                    # A process created before its reported parent is not its
+                    # child: the parent PID it reports was reused.
+                    if not (
+                        math.isfinite(create_time)
+                        and create_time > 0
+                        and create_time >= parent_created
+                    ):
+                        continue
+                    is_ras = child.name().lower() in self._process_names
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+                except Exception as exc:
+                    _note_failure(exc)
+                    continue
+                visited.add(child.pid)
+                descendants[child.pid] = (create_time, is_ras)
+                frontier.append((child, create_time))
+
+        with self._lock:
+            self._descendants = descendants
+        return live_roots | {pid for pid, (_, is_ras) in descendants.items() if is_ras}
+
+    def _owned_identity_current(self, pid: int) -> bool:
+        """Revalidate an owned PID immediately before acting on its window."""
+        if not _PSUTIL:
+            return False
+        with self._lock:
+            if pid in self._root_identities:
+                expected = self._root_identities[pid]
+            elif pid in self._descendants:
+                expected = self._descendants[pid][0]
+            else:
+                return False
+        return _same_process_start(_process_create_time(pid), expected)
 
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
@@ -929,11 +1151,59 @@ class DialogWatchdog:
 
         win32gui.EnumWindows(_enum_cb, None)
 
+        present: Set[int] = set()
         for hwnd, pid in dialogs:
             if hwnd in self._seen_hwnds:
                 continue
+            if self._owned_only and not self._owned_identity_current(pid):
+                logger.debug(
+                    "DialogWatchdog: PID %d no longer identifies an owned "
+                    "process; leaving its dialog alone",
+                    pid,
+                )
+                continue
+            present.add(hwnd)
+            self._note_dialog_present(hwnd, pid)
             self._seen_hwnds.add(hwnd)
             self._dismiss(hwnd, pid)
+        self._forget_closed_dialogs(present)
+
+    def _note_dialog_present(self, hwnd: int, pid: int) -> None:
+        previous = self._persistent_dialogs.get(hwnd)
+        if previous is not None and previous[1] == pid:
+            count, _, title, body = previous
+        else:
+            count = 0
+            try:
+                title = win32gui.GetWindowText(hwnd)
+                body = self._read_body(hwnd)
+            except Exception:
+                title, body = "", ""
+        with self._lock:
+            self._persistent_dialogs[hwnd] = (count + 1, pid, title, body)
+
+    def _forget_closed_dialogs(self, present: Set[int]) -> None:
+        with self._lock:
+            for hwnd in list(self._persistent_dialogs):
+                if hwnd not in present:
+                    del self._persistent_dialogs[hwnd]
+
+    def blocking_dialogs(self, min_scans: int = 3) -> Tuple[Tuple[int, str, str], ...]:
+        """Owned dialogs still open after ``min_scans`` consecutive scans.
+
+        Each scan tries to dismiss every owned dialog, so a dialog that is
+        still present after several scans is blocking the owned process.
+        Returns ``(pid, title, body)`` tuples; empty when none persist.
+        The count is per scan and never uses a wall clock.
+        """
+        if isinstance(min_scans, bool) or not isinstance(min_scans, int) or min_scans < 1:
+            raise ValueError("min_scans must be a positive integer")
+        with self._lock:
+            return tuple(
+                (pid, title, body)
+                for count, pid, title, body in self._persistent_dialogs.values()
+                if count >= min_scans
+            )
 
     def _read_body(self, hwnd) -> str:
         texts: List[str] = []
@@ -991,24 +1261,63 @@ class DialogWatchdog:
                 pass
         return f"PID:{pid}"
 
+    @staticmethod
+    def _dialog_closed(hwnd: int, timeout: float = 2.0) -> bool:
+        """Whether the dialog window is gone or hidden within ``timeout``."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                    return True
+            except Exception:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
     def _dismiss(self, hwnd: int, pid: int) -> None:
         try:
             title = win32gui.GetWindowText(hwnd)
             body = self._read_body(hwnd)
+            matched = (
+                self._allowed_dialog is not None
+                and (title, body) == self._allowed_dialog
+            )
+            if (
+                self._allowed_dialog is not None
+                and not matched
+                and not self._dismiss_others
+            ):
+                # Leave it untouched, but let later scans inspect this handle
+                # again: Windows can reuse it for the expected dialog.
+                self._seen_hwnds.discard(hwnd)
+                return
             pname = self._process_name(pid)
-            dialog_text = f"{title}\n{body}".casefold()
-            preferred_labels = (
-                _DECLINE_LABELS
-                if any(
-                    pattern in dialog_text
-                    for pattern in _OPTIONAL_INSTALL_PATTERNS
+            btn_hwnd = btn_text = None
+            acknowledged = False
+            if matched:
+                # The exact dialog is answered only with OK, before any
+                # generic policy can choose another of its buttons.
+                ok_hwnd, ok_text = self._find_button(hwnd, preferred_labels=("OK",))
+                if ok_hwnd and _is_ok_label(ok_text):
+                    btn_hwnd, btn_text, acknowledged = ok_hwnd, ok_text, True
+            if not acknowledged:
+                if self._allowed_dialog is not None and not self._dismiss_others:
+                    self._seen_hwnds.discard(hwnd)
+                    return
+                dialog_text = f"{title}\n{body}".casefold()
+                preferred_labels = (
+                    _DECLINE_LABELS
+                    if any(
+                        pattern in dialog_text
+                        for pattern in _OPTIONAL_INSTALL_PATTERNS
+                    )
+                    else None
                 )
-                else None
-            )
-            btn_hwnd, btn_text = self._find_button(
-                hwnd,
-                preferred_labels=preferred_labels,
-            )
+                btn_hwnd, btn_text = self._find_button(
+                    hwnd,
+                    preferred_labels=preferred_labels,
+                )
 
             if btn_hwnd:
                 logger.info(
@@ -1018,7 +1327,19 @@ class DialogWatchdog:
                 )
                 # BM_CLICK = 0x00F5
                 win32gui.SendMessage(btn_hwnd, 0x00F5, 0, 0)
-                record = DismissedDialog(pid, pname, title, body, btn_text)
+                if acknowledged and not self._dialog_closed(hwnd):
+                    # BM_CLICK reports no result: record the acknowledgement
+                    # only once the dialog is gone, and retry it otherwise.
+                    logger.warning(
+                        "DialogWatchdog: acknowledged dialog is still open; "
+                        "retrying - PID=%d title=%r",
+                        pid, title,
+                    )
+                    self._seen_hwnds.discard(hwnd)
+                    return
+                record = DismissedDialog(
+                    pid, pname, title, body, btn_text, acknowledged=acknowledged
+                )
             else:
                 logger.warning(
                     "DialogWatchdog: closing dialog (no button found) — "
