@@ -61,6 +61,7 @@ jobs:
           tests/test_subdomain_split_lines.py
           tests/test_subdomain_breakouts.py
           tests/test_mesh_cell_subset_native.py
+          tests/test_fast_hdf_packed_fallback.py
           tests/test_geom_preprocessor_contract.py
           tests/test_geom_mesh_1d_storage_area_metadata.py
           tests/test_hdf_struc_bridge_coefficients.py
