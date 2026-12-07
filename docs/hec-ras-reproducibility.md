@@ -1,6 +1,6 @@
 # Reproduce an HEC-RAS unsteady solve
 
-Pin the HEC-RAS release, operating system, frozen solver inputs, reproducibility mode, and effective core counts when building a numerical reference. In our completed HEC-RAS 7.0.2 example cases, repeats at fixed settings matched bitwise. Changing the core count or operating system produced different results on some plans, with the largest water surface elevation differences in the Chippewa SWE-ELM case.
+Pin the HEC-RAS release, operating system, frozen solver inputs, reproducibility mode, and effective core counts when building a numerical reference. Four HEC-RAS 7.0.2 example cases repeated bitwise at fixed settings. A pair of eight-core Linux repeats differed on the BaldEagleCrkMulti2D bridges-only plan. Changing the core count or operating system produced differences on some plans, with the largest water surface elevation differences in the Chippewa SWE-ELM case.
 
 The solver receives a compiled mesh. Verify the geometry used by each run before attributing differences to the solver. [Reproduce a 2D mesh across runs](mesh-reproducibility.md)
 
@@ -14,7 +14,7 @@ In the HEC-RAS Unsteady Flow Analysis editor, open **Options → Computation Opt
 | 1 | More Reproducible | Runs global statistics calculations and the PARDISO matrix solve serially where applicable. |
 | 2 | Most Reproducible | Serializes additional calculations and enables Intel oneMKL Conditional Numerical Reproducibility. |
 
-Modes 1 and 2 produced the same result bits as mode 0 at fixed platform and effective cores in all four completed cases below. The Linux 7.0.2 engine reported single-threaded PARDISO for modes 1 and 2 where that solve was used and reported enabling Conditional Numerical Reproducibility in mode 2. The records still showed the requested routing core counts. Record both the mode and effective cores when reproducing a run.
+Modes 1 and 2 produced the same result bits as mode 0 at fixed platform and effective cores in the four cases with complete comparison tables. The bridges-only Linux case showed variation even with mode held fixed, which limits what a single pair can show about the effect of changing modes. The Linux 7.0.2 engine reported single-threaded PARDISO for modes 1 and 2 where that solve was used and reported enabling Conditional Numerical Reproducibility in mode 2. The records still showed the requested routing core counts. Record both the mode and effective cores when reproducing a run.
 
 ## Observed spread in HEC example projects
 
@@ -30,8 +30,8 @@ This Diffusion Wave variant uses the HEC **Unsteady Run with 2D 50ft Grid** plan
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
-| Windows, one core vs. source cores | 3 | 0 | 0% | Meets L2 |
-| Linux, one core vs. source cores | 3 | 0 | 0% | Meets L2 |
+| Windows, one core vs. source cores | 3 | 0 | 0% | Meets L2 (results bitwise; core-count attribute differs) |
+| Linux, one core vs. source cores | 3 | 0 | 0% | Meets L2 (results bitwise; core-count attribute differs) |
 | Windows vs. Linux, one core | 3 | 0 | 0% | Meets L1 |
 | Windows vs. Linux, source cores | 3 | 0 | 0% | Meets L1 |
 
@@ -80,7 +80,9 @@ All 12 core-count and platform pairs also had wet/dry differences at some cell-t
 
 This study variant derives from **Single 2D area with Bridges FEQ**. It retains seven bridge openings and uses Diffusion Wave.
 
-**Pending.** The controlled C7 comparison matrix is in progress. Its core-count and platform spread will be added after the final pairs are verified.
+The first one-core mode-0 repeat pair matched bitwise on each platform, across all 216 result datasets. At eight cores, one Linux mode-0 repeat pair differed in 82 of 216 datasets. It fails L1 and meets L2, with maximum WSE difference of 0.00018311 ft against 0.01 ft and relative discharge difference of 0.00000812% against 0.1%. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Variation in the mode-0 repeats prevents attributing the second difference to mode alone. Wet/dry extent matched in both pairs.
+
+**Pending.** The full core-count and platform comparison is in progress.
 
 ## Proposed equivalence tiers
 
@@ -92,11 +94,13 @@ Use the most stringent tier reached and identify the reference build, inputs, mo
 | L2 | Maximum WSE difference within 0.01 ft and relative discharge within 0.1%, with existing volume-accounting and wet/dry checks applied. |
 | Envelope | For the named case, the measured difference from the pinned native is within the native HEC-RAS spread observed across the tested cores, platforms, and modes. Report each comparable metric, its measured limit, and the number of native pairs. |
 
-For example, the maximum observed WSE differences across the 32 native pairs per case were 0.162720 ft for Chippewa SWE-ELM and 0.012573 ft for BaldEagleCrkMulti2D p17. Their corresponding maximum relative discharge differences were 0.013385% and 0.316829%. Each envelope applies to its own case and tested settings. Retain L1 or L2 for comparisons that meet those criteria.
+The observed envelope is a lower bound on HEC-RAS variation, measured with two platforms, two core settings, three modes, and one host per platform. Additional configurations can only expand the measured envelope, which applies only to its own case and metric. An envelope claim requires signed differences free of systematic bias, such as persistent one-sided error or growth over time.
+
+For example, the maximum observed WSE differences across the 32 native pairs per case were 0.162720 ft for Chippewa SWE-ELM and 0.012573 ft for BaldEagleCrkMulti2D p17. Their corresponding maximum relative discharge differences were 0.013385% and 0.316829%. Retain L1 or L2 for comparisons that meet those criteria.
 
 ## Compare your own models
 
 1. Freeze the plan, geometry, forcing and output schedule. Save a copy of the compiled input used by the solver.
 2. Pin the release, operating system, mode, and effective 1D and per-area 2D cores. Record CPU affinity when it affects the effective counts. [HEC-RAS 7.0 User's Manual: Parallelization CPU Affinity](https://www.hec.usace.army.mil/confluence/rasdocs/rasum/7.0/working-with-hec-ras/parallelization-cpu-affinity)
-3. Repeat the run at fixed settings to establish the reference. Compare aligned output times, WSE, discharge, wet/dry extent, and volume accounting.
+3. Repeat the run at fixed settings to establish the reference. Some HEC-RAS 7.0.2 cases fail bitwise repeatability with multiple cores. Compare aligned output times, WSE, discharge, wet/dry extent, and volume accounting.
 4. If comparing a different platform or core setting, measure HEC-RAS variation for the same case. Record the exact settings and number of pairs behind each metric and name the equivalence tier reached.
