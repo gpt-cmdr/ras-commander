@@ -80,7 +80,7 @@ All 12 core-count and platform pairs also had wet/dry differences at some cell-t
 
 This study variant derives from **Single 2D area with Bridges FEQ**. It retains seven bridge openings and uses Diffusion Wave.
 
-The first one-core mode-0 repeat pair matched bitwise on each platform, across all 216 result datasets. At eight cores, one Linux mode-0 repeat pair differed in 82 of 216 datasets. It fails L1 and meets L2, with maximum WSE difference of 0.00018311 ft against 0.01 ft and relative discharge difference of 0.00000812% against 0.1%. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Variation in the mode-0 repeats prevents attributing the second difference to mode alone. Wet/dry extent matched in both pairs.
+The first one-core mode-0 repeat pair matched bitwise on each platform, across all 216 result datasets. Two Linux runs with identical settings at eight cores and mode 0 differed in 82 of 216 datasets. The pair fails L1 and meets L2, with maximum WSE difference of 0.00018311 ft against 0.01 ft and relative discharge difference of 0.00000812% against 0.1%. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Because the fixed-mode repeats already varied, this comparison cannot attribute the difference to the change in mode. Wet/dry extent matched in both eight-core pairs.
 
 **Pending.** The full core-count and platform comparison is in progress.
 
@@ -92,7 +92,7 @@ Use the most stringent tier reached and identify the reference build, inputs, mo
 | --- | --- |
 | L1 exact | Bitwise agreement against a pinned Windows HEC-RAS 7.0.2 native result using the same frozen inputs, reproducibility mode, and effective core counts. |
 | L2 | Maximum WSE difference within 0.01 ft and relative discharge within 0.1%, with existing volume-accounting and wet/dry checks applied. |
-| Envelope | For the named case, the measured difference from the pinned native is within the native HEC-RAS spread observed across the tested cores, platforms, and modes. Report each comparable metric, its measured limit, and the number of native pairs. |
+| Envelope | For the named case, the measured difference from the pinned native is within the HEC-RAS spread observed across the tested cores, platforms, and modes, including any spread among repeats at fixed settings. Report each comparable metric, its measured limit, and the number of native pairs. |
 
 The observed envelope is a lower bound on HEC-RAS variation, measured with two platforms, two core settings, three modes, and one host per platform. Additional configurations can only expand the measured envelope, which applies only to its own case and metric. An envelope claim requires signed differences free of systematic bias, such as persistent one-sided error or growth over time.
 
