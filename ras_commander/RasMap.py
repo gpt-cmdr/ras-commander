@@ -1237,9 +1237,16 @@ class RasMap:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers directly on a geometry HDF.
+
+        ``percent_impervious_hdf_path`` sets RAS Mapper's separate
+        % Impervious association. Pass a land-cover HDF whose
+        ``Percent Impervious`` variable holds the class values; it may be the
+        same file as ``landcover_hdf_path``. See
+        :meth:`GeomMesh.set_geometry_association` for the full contract.
         """
         from .geom.GeomMesh import GeomMesh
 
@@ -1252,6 +1259,7 @@ class RasMap:
             hecras_dir=hecras_dir,
             ras_object=ras_object,
             validate=validate,
+            percent_impervious_hdf_path=percent_impervious_hdf_path,
         )
 
     @staticmethod
@@ -1333,9 +1341,10 @@ class RasMap:
                 byte restoration fails (the error identifies the backup).
 
         Notes:
-            Mutates only infiltration filename, layer name and date attributes.
-            Terrain, roughness, CRS and units are unchanged. Rebuild native
-            property tables afterward; existing infiltration tables are stale.
+            Removes infiltration filename, layer name and date attributes from
+            the geometry, each 2D flow area and its compiled infiltration group.
+            Rebuild native property tables afterward. Existing infiltration
+            tables are stale.
             A byte-exact sibling backup is flushed before editing in place.
             Deletion or validation failures restore and flush the original
             bytes into the same file object. ACLs, owner, mode, hard links and
@@ -1352,6 +1361,49 @@ class RasMap:
         from ._geometry_association import clear_geometry_infiltration
 
         return clear_geometry_infiltration(geometry_hdf)
+
+    @staticmethod
+    @log_call
+    def clear_geometry_percent_impervious(geometry_hdf: str | Path) -> dict:
+        """Clear the RAS Mapper percent-impervious association on a cloned geometry.
+
+        Removes the filename, layer name and date attributes from the geometry,
+        each 2D flow area and its compiled percent-impervious group. The edit
+        preserves the land-cover association and Manning's n data. It operates
+        on the geometry HDF with h5py. Rebuild native property tables before
+        using the edited geometry.
+
+        The file must be an independent copy under exclusive access. A flushed
+        sibling backup supports byte-for-byte rollback in the original file if
+        editing or verification fails. A process interruption can leave a
+        sibling named ``.<stem>-percent-impervious-backup-*.hdf.bak`` for recovery.
+
+        Args:
+            geometry_hdf: Path to a cloned ``.gNN.hdf`` file, as str or Path.
+
+        Returns:
+            dict: ``geometry_hdf`` is the resolved Path. ``before`` and ``after``
+                map the affected HDF group paths to attribute names and decoded
+                values. Both mappings are empty if there is nothing to clear.
+                In that case the file stays byte-identical.
+
+        Raises:
+            FileNotFoundError: The geometry HDF is missing.
+            ValueError: The path is redirected, the filename or HDF layout is
+                invalid, or a file requiring an edit has other hard links.
+            KeyError: The HDF has no ``/Geometry`` group.
+            OSError: The HDF or its backup could not be read or written.
+            RuntimeError: Association metadata remains after editing or byte
+                restoration fails. A restoration error identifies the backup.
+
+        Example:
+            >>> report = RasMap.clear_geometry_percent_impervious("Child.g09.hdf")
+            >>> report["after"]
+            {}
+        """
+        from ._geometry_association import clear_geometry_percent_impervious
+
+        return clear_geometry_percent_impervious(geometry_hdf)
 
     @staticmethod
     @log_call
