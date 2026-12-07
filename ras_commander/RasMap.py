@@ -1665,8 +1665,8 @@ class RasMap:
         final Manning values after the native command.
 
         Modern native computation runs in an isolated process using the
-        selected HEC-RAS installation's bundled HDF5 DLLs, with a 1,800-second
-        timeout. That process runs RasMapperLib with the .NET Framework 4.7.2
+        selected HEC-RAS installation's bundled HDF5 DLLs, with no time limit
+        (large models can take hours). That process runs RasMapperLib with the .NET Framework 4.7.2
         target semantics of HEC-RAS's own hosts, so sorting ties in face
         profiles resolve as in HEC-RAS plan compute.
         Mutates the supplied geometry HDF in its existing CRS/units;

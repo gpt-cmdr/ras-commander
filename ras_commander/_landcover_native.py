@@ -1479,7 +1479,9 @@ def recompute_property_tables(
     return geometry_hdf_path
 
 
-_RASMAPPER_WORKER_TIMEOUT_SECONDS = 1800
+# None: no time limit. Native property-table and land-cover work on large
+# models can legitimately run for hours; the worker ends on exit or error.
+_RASMAPPER_WORKER_TIMEOUT_SECONDS = None
 # Validation errors raised in the worker keep their type in the caller.
 _WORKER_PASSTHROUGH_ERRORS = {
     "ValueError": ValueError,
@@ -1531,7 +1533,7 @@ def _launch_rasmapper_worker(
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"{description} exceeded {_RASMAPPER_WORKER_TIMEOUT_SECONDS} seconds."
+            f"{description} exceeded {exc.timeout} seconds."
         ) from exc
 
 

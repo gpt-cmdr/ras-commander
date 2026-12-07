@@ -2888,7 +2888,7 @@ class RasCmdr:
         ras_object: 'RasPrj',
         check_errors: bool = True,
         poll_interval: float = 5.0,
-        timeout_seconds: float = 7200.0,
+        timeout_seconds: Optional[float] = None,
         modified_after: Optional[float] = None,
         prior_artifact_snapshot: Optional[
             tuple[tuple[int, ...], str]
@@ -2922,7 +2922,11 @@ class RasCmdr:
         deadline = (
             float(deadline_monotonic)
             if caller_deadline
-            else time.monotonic() + timeout_seconds
+            else (
+                float("inf")
+                if timeout_seconds is None
+                else time.monotonic() + float(timeout_seconds)
+            )
         )
         if caller_deadline:
             RasCmdr._remaining_runtime(
@@ -4255,7 +4259,7 @@ class RasCmdr:
             )
             left = _budget_left()
             completion_timeout = (
-                1800 if left is None else max(1, min(1800, int(left)))
+                None if left is None else max(1, int(left))
             )
             completion = _rlc.complete_reference_line_connectivity(
                 geom_hdf, ras_object=compute_ras, timeout=completion_timeout
@@ -5195,9 +5199,13 @@ class RasCmdr:
                             max_runtime_seconds=max_runtime_seconds,
                         )
                         if remaining is not None:
-                            bco_monitor.max_wait_seconds = min(
-                                float(bco_monitor.max_wait_seconds),
-                                remaining,
+                            bco_monitor.max_wait_seconds = (
+                                remaining
+                                if bco_monitor.max_wait_seconds is None
+                                else min(
+                                    float(bco_monitor.max_wait_seconds),
+                                    remaining,
+                                )
                             )
                         bco_monitor.monitor_until_signal(process)
                         RasCmdr._remaining_runtime(
@@ -5252,11 +5260,11 @@ class RasCmdr:
                             _prior_result_artifact_snapshot
                         ),
                         require_artifact_change=True,
-                        # Preserve the existing 7,200-second asynchronous-
-                        # solver bound when max_runtime is omitted.  An
-                        # explicit max_runtime supplies the caller deadline;
-                        # the helper then consumes only its remaining budget.
-                        timeout_seconds=7200.0,
+                        # No time limit when max_runtime is omitted: wait
+                        # until the solver exits.  An explicit max_runtime
+                        # supplies the caller deadline; the helper then
+                        # consumes only its remaining budget.
+                        timeout_seconds=None,
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
@@ -5471,11 +5479,11 @@ class RasCmdr:
                             _prior_result_artifact_snapshot
                         ),
                         require_artifact_change=True,
-                        # Preserve the existing 7,200-second asynchronous-
-                        # solver bound when max_runtime is omitted.  An
-                        # explicit max_runtime supplies the caller deadline;
-                        # the helper then consumes only its remaining budget.
-                        timeout_seconds=7200.0,
+                        # No time limit when max_runtime is omitted: wait
+                        # until the solver exits.  An explicit max_runtime
+                        # supplies the caller deadline; the helper then
+                        # consumes only its remaining budget.
+                        timeout_seconds=None,
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
@@ -7599,7 +7607,7 @@ class RasCmdr:
         plan_number: Union[str, Number],
         ras_exe_dir: Union[str, Path],
         ras_object=None,
-        timeout_sec: int = 14400,
+        timeout_sec: Optional[int] = None,
         dos2unix: bool = True,
         num_cores: int = None,
         retry: bool = True,
@@ -7686,7 +7694,8 @@ class RasCmdr:
                 in its parent, or two levels up for HEC's 6.1 distribution); for the
                 5.0.7 layout it holds ``bin_ras/rasUnsteady64`` + its libraries.
             ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ras.
-            timeout_sec (int): Maximum execution time in seconds (default 14400 = 4 hours).
+            timeout_sec (int, optional): Maximum execution time in seconds.
+                ``None`` (default) sets no time limit; a positive value bounds the run.
             dos2unix (bool): Convert CRLF→LF in text files before execution (default True).
             num_cores (int, optional): Number of cores. If specified, updates the
                 plan file, sets OMP/MKL threads and, for 6.3.1+ (``tmphdf``) releases,
@@ -8399,7 +8408,7 @@ class RasCmdr:
         plan_number: Union[str, Number],
         ras_exe_dir: Union[str, Path],
         ras_object=None,
-        timeout_sec: int = 7200,
+        timeout_sec: Optional[int] = None,
         dos2unix: bool = True,
     ) -> 'ComputeResult':
         """Run the native Linux ``RasGeomPreprocess`` geometry preprocessor (CLB-885).
@@ -8424,7 +8433,8 @@ class RasCmdr:
             ras_exe_dir: Directory containing the ``RasGeomPreprocess`` binary and
                 sibling ``libs/`` directory (e.g. ``/opt/hecras/6.6``).
             ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
-            timeout_sec: Maximum preprocessing time in seconds (default 7200).
+            timeout_sec: Optional maximum preprocessing time in seconds. ``None``
+                (default) sets no time limit; a positive value bounds the run.
             dos2unix: Convert CRLF->LF in text files first (default True).
 
         Returns:
@@ -9104,7 +9114,7 @@ printf '__RAS_COMMANDER_WSL_RECOVERY__ status=%s term=%s kill=%s pid=%s start=%s
         project_dir: Path,
         project_name: str,
         tmp_hdf: Path,
-        timeout_sec: int,
+        timeout_sec: Optional[int],
         dos2unix: bool,
         retry: bool,
         retry_delay_sec: int,

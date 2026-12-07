@@ -9,6 +9,30 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Native preprocessing and solver waits have no time limit by default.**
+  Example models can take one to two hours to preprocess, so wall-clock
+  defaults stopped valid runs. Each default below is now `None`, which means
+  no time limit: the call waits until HEC-RAS signals readiness, exits, or
+  reports a blocking error. An explicit positive value bounds the call exactly
+  as before. Zero, negative, and non-numeric values are still rejected.
+  - `GeomPreprocessor.run_geometry_preprocessor(max_wait=...)` (was 600 s);
+    `compute_rust_experimental(timeout=...)` and
+    `validate_rust_equivalence(timeout=...)` (were 3,600 s).
+  - `RasPreprocess.preprocess_plan(max_wait=...)` (was 300 s) and
+    `run_ras_geom_preprocess(timeout_sec=...)` (was 300 s).
+  - `BcoMonitor.max_wait_seconds` (was 300 s).
+  - `RasCmdr` asynchronous `RasUnsteady.exe` completion wait when
+    `max_runtime` is omitted (was 7,200 s), reference-line native geometry
+    completion (was 1,800 s), `compute_plan_linux(timeout_sec=...)` (was
+    14,400 s), and `preprocess_geometry_linux(timeout_sec=...)` (was 7,200 s).
+  - `RasProcess.compute_geometry(timeout=...)` (was 1,800 s) and the native
+    RASMapper property-table worker behind `RasMap.recompute_property_tables`
+    (was 1,800 s).
+  - `GeomMeshEngine.build_mesh(timeout=...)` and
+    `RasEngineQualification.validate_mesh(timeout=...)` (were 3,600 s), and
+    `RasBreakout2D.prepare_cloned_geometry(timeout=...)` preprocessing (was
+    600 s).
+
 - **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
   computation imports new or changed 2D reference lines, including 6.x
   reference-line tables upgraded during the run, HEC-RAS can write

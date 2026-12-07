@@ -131,11 +131,27 @@ def test_missing_launch_identity_never_accepts(probe, monkeypatch, created):
     assert probe["receipts"][0]["success"] is False
 
 
-@pytest.mark.parametrize("deadline", [10.0, 5.0, float("inf")])
-def test_no_unbounded_or_expired_acceptance_timeout(probe, monkeypatch, deadline):
+@pytest.mark.parametrize("deadline", [10.0, 5.0])
+def test_no_expired_acceptance_timeout(probe, monkeypatch, deadline):
     probe["deadline"] = deadline
     monkeypatch.setattr(RasTcu, "accept_running_terms", lambda *_a, **_k: pytest.fail("Invalid remaining time"))
     assert RasPreprocess._preprocessing_tcu_probe(**probe).startswith(RasPreprocess._TCU_BLOCKING_ERROR)
+
+
+def test_unlimited_preprocessing_bounds_acceptance_action(probe, monkeypatch):
+    # Preprocessing without a time limit still gives the wizard action its
+    # own finite bound, never an infinite one.
+    probe["deadline"] = float("inf")
+    timeouts = []
+
+    def accept(_pid, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return {"dialog_closed": True, "actions": [{"action": "agree"}]}
+
+    monkeypatch.setattr(RasTcu, "accept_running_terms", accept)
+    monkeypatch.setattr(RasPreprocess, "_terminate_process_tree", lambda *_a: pytest.fail("Acceptance must not stop compute"))
+    assert RasPreprocess._preprocessing_tcu_probe(**probe) is None
+    assert timeouts == [RasPreprocess._TCU_ACCEPTANCE_DEFAULT_SECONDS]
 
 
 def test_supervision_failure_is_not_an_assent_trigger(probe, monkeypatch):

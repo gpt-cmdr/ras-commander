@@ -2716,7 +2716,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
     ]
     assert result.results_df_row["plan_number"] == "01"
     assert len(async_wait_calls) == 1
-    assert async_wait_calls[0][1]["timeout_seconds"] == 7200.0
+    # No time limit when max_runtime is omitted.
+    assert async_wait_calls[0][1]["timeout_seconds"] is None
     assert async_wait_calls[0][1]["deadline_monotonic"] is None
     assert async_wait_calls[0][1]["max_runtime_seconds"] is None
     assert result.execution_details["launcher_returncode"] == 1

@@ -41,6 +41,7 @@ from .ComputeResults import GeometryPreprocessResult, PreprocessResult
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
+from ._time_budget import deadline_after, describe_limit, validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import ras
 from ._single_plan_project import (
@@ -172,7 +173,7 @@ class RasPreprocess:
     def preprocess_plan(
         plan_number: Union[str, Number],
         ras_object=None,
-        max_wait: int = 300,
+        max_wait: Optional[float] = None,
         clear_existing: bool = True,
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
@@ -234,7 +235,12 @@ class RasPreprocess:
         Args:
             plan_number: Plan number to preprocess (e.g., "01", 1).
             ras_object (RasPrj, optional): Optional RasPrj instance. If None, uses global ras.
-            max_wait: Maximum seconds to wait for preprocessing (default 300).
+            max_wait: Optional maximum seconds to wait for preprocessing.
+                ``None`` (default) sets no time limit: the call waits until
+                HEC-RAS signals readiness, exits, or reports a blocking
+                error, because large models can legitimately preprocess
+                for hours. A positive number keeps the previous bounded
+                behavior; zero and negative values are rejected.
             clear_existing: Delete stale preprocessing files before running (default True).
             fix_line_endings: Convert .x file CRLF to LF for Linux (default True).
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
@@ -255,8 +261,8 @@ class RasPreprocess:
                 disables the repair). Repairs stop early on a timeout, a
                 legal-dialog block, a launch failure, or surviving processes.
             precipitation_repair_timeout: Seconds allowed for each repair
-                attempt. Defaults to ``max_wait``, which already bounds the
-                full preprocessing run that includes this step.
+                attempt. Defaults to ``max_wait``; when both are ``None`` a
+                repair attempt has no time limit.
             dialog_watchdog: Run a :class:`DialogWatchdog` from just before
                 the HEC-RAS launch until preprocessing returns, as
                 ``RasCmdr.compute_plan`` does (default True). It logs and
@@ -350,7 +356,7 @@ class RasPreprocess:
     def _preprocess_plan_lifecycle(
         plan_number: Union[str, Number],
         ras_object=None,
-        max_wait: int = 300,
+        max_wait: Optional[float] = None,
         clear_existing: bool = True,
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
@@ -366,6 +372,7 @@ class RasPreprocess:
             raise ValueError("require_linux_solver_ready must be a bool")
         if not isinstance(accept_tcu, bool):
             raise ValueError("accept_tcu must be a bool")
+        max_wait = validate_time_limit(max_wait, "max_wait")
         start_time = time.time()
         started_monotonic = time.monotonic() if accept_tcu else 0.0
         tcu_receipts = []
@@ -688,7 +695,7 @@ class RasPreprocess:
                 RasPreprocess._preprocessing_tcu_probe(
                     process, accept_tcu=accept_tcu,
                     launch_create_time=launch_create_time, ras_exe=ras_exe,
-                    deadline=started_monotonic + float(max_wait),
+                    deadline=deadline_after(started_monotonic, max_wait),
                     receipts=tcu_receipts, acceptance_state=tcu_acceptance_state,
                 )
             ),
@@ -738,7 +745,7 @@ class RasPreprocess:
             and requires_gridded_precipitation
             and process.poll() is None
         ):
-            readiness_deadline = start_time + float(max_wait)
+            readiness_deadline = deadline_after(start_time, max_wait)
             # A fast launcher can exit during the required writer/stat quiet
             # period. Keep checking the observed writer's quiescence after
             # that exit; launcher lifetime is not the readiness criterion.
@@ -775,7 +782,7 @@ class RasPreprocess:
                         "HEC-RAS reported the BCO computation-start marker, but an "
                         "exact launch-owned CompletePreProcess writer was not "
                         "observed to exit with quiescent artifacts before the "
-                        f"preprocessing timeout ({int(max_wait)} seconds)."
+                        f"preprocessing timeout ({describe_limit(max_wait)})."
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
@@ -793,7 +800,7 @@ class RasPreprocess:
                     timed_out=True,
                     error=(
                         "Preprocessing timed out after "
-                        f"{int(max_wait)} seconds before a readiness signal"
+                        f"{describe_limit(max_wait)} before a readiness signal"
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
@@ -1109,7 +1116,7 @@ class RasPreprocess:
         tmp_hdf: Path,
         precipitation_mode: str,
         max_attempts: int,
-        timeout_seconds: float,
+        timeout_seconds: Optional[float],
         watchdog=None,
     ) -> Tuple[bool, List[Dict[str, Any]], List[str], Optional[str]]:
         """Re-run ``RasProcess.exe CompletePreProcess`` until Event Conditions validate.
@@ -1195,7 +1202,7 @@ class RasPreprocess:
         tmp_hdf: Path,
         *,
         working_dir: Path,
-        timeout_seconds: float,
+        timeout_seconds: Optional[float],
         watchdog=None,
     ) -> Dict[str, Any]:
         """Run one owned ``RasProcess.exe CompletePreProcess`` to completion.
@@ -1232,7 +1239,11 @@ class RasPreprocess:
             if watchdog is not None:
                 watchdog.add_pid(process.pid)
 
-            deadline = time.monotonic() + max(float(timeout_seconds), 1.0)
+            # None (no time limit) waits for the process exit or a blocking dialog.
+            deadline = deadline_after(
+                time.monotonic(),
+                None if timeout_seconds is None else max(float(timeout_seconds), 1.0),
+            )
             while process.poll() is None:
                 blocked = RasPreprocess._detect_first_run_tcu_dialog(process.pid)
                 if blocked and process.poll() is None:
@@ -1244,7 +1255,7 @@ class RasPreprocess:
                     result["timed_out"] = True
                     result["error"] = (
                         "CompletePreProcess timed out after "
-                        f"{int(timeout_seconds)} seconds"
+                        f"{describe_limit(timeout_seconds)}"
                     )
                     break
                 time.sleep(0.5)
@@ -1287,14 +1298,14 @@ class RasPreprocess:
         input_hdf_path: Optional[Union[str, Path]] = None,
         x_file_path: Optional[Union[str, Path]] = None,
         executable_path: Optional[Union[str, Path]] = None,
-        timeout_sec: int = 300,
+        timeout_sec: Optional[int] = None,
         require_hdf_change: bool = False,
     ) -> GeometryPreprocessResult:
         """Run vendor ``RasGeomPreprocess.exe`` for one staged plan.
 
         :meth:`preprocess_plan` creates the plan ``*.tmp.hdf`` and geometry
         ``.x##`` inputs. This method executes the matching standalone geometry
-        preprocessor using an argument vector, enforces a bounded timeout, and
+        preprocessor using an argument vector, applies any requested timeout, and
         records executable and before/after HDF fingerprints. It is intended for
         Windows Python, including Windows Python hosted by Wine.
 
@@ -1305,7 +1316,8 @@ class RasPreprocess:
             x_file_path: Optional explicit project ``.x##`` file.
             executable_path: Optional explicit ``RasGeomPreprocess.exe`` path.
                 The default is the ``x64`` directory beside ``Ras.exe``.
-            timeout_sec: Maximum execution time in seconds.
+            timeout_sec: Optional maximum execution time in seconds. ``None``
+                (default) waits until the preprocessor exits.
             require_hdf_change: Require the input HDF fingerprint to change.
                 Leave False for idempotent reruns; qualification of a fresh input
                 should set this to True.
@@ -1431,7 +1443,9 @@ class RasPreprocess:
                 errors="replace",
             )
             try:
-                stdout, stderr = process.communicate(timeout=int(timeout_sec))
+                stdout, stderr = process.communicate(
+                    timeout=None if timeout_sec is None else int(timeout_sec)
+                )
             except subprocess.TimeoutExpired:
                 timed_out = True
                 RasPreprocess._terminate_process_tree(process)
@@ -1470,7 +1484,7 @@ class RasPreprocess:
             errors.append(f"Could not launch RasGeomPreprocess: {launch_error}")
         if timed_out:
             errors.append(
-                f"RasGeomPreprocess timed out after {int(timeout_sec)} seconds"
+                f"RasGeomPreprocess timed out after {describe_limit(timeout_sec)}"
             )
         if return_code is None:
             errors.append("RasGeomPreprocess did not report a final return code")
@@ -1869,6 +1883,16 @@ class RasPreprocess:
             raise RuntimeError("Expected exactly one witnessed exact-runtime RAS descendant")
         return matches[0]
 
+    # The TCU wizard action keeps its own bound when preprocessing has none.
+    _TCU_ACCEPTANCE_DEFAULT_SECONDS = 30.0
+
+    @staticmethod
+    def _tcu_acceptance_budget(deadline: float) -> float:
+        """Seconds available for one owned TCU acceptance action."""
+        if deadline == float("inf"):
+            return RasPreprocess._TCU_ACCEPTANCE_DEFAULT_SECONDS
+        return float(deadline) - time.monotonic()
+
     @staticmethod
     def _preprocessing_tcu_probe(
         process,
@@ -1895,7 +1919,7 @@ class RasPreprocess:
         try:
             if launch_create_time is None or not 0 < launch_create_time < float("inf"):
                 raise RuntimeError("Exact preprocessing launcher creation time is unavailable")
-            remaining = float(deadline) - time.monotonic()
+            remaining = RasPreprocess._tcu_acceptance_budget(deadline)
             if not 0 < remaining < float("inf"):
                 raise TimeoutError("No bounded preprocessing time remains for TCU acceptance")
             from .RasTcu import RasTcu
@@ -1905,7 +1929,7 @@ class RasPreprocess:
             )
             # Scope inspection consumes time too; never extend the caller's
             # preprocessing limit to make room for a legal-dialog action.
-            remaining = float(deadline) - time.monotonic()
+            remaining = RasPreprocess._tcu_acceptance_budget(deadline)
             if not 0 < remaining < float("inf"):
                 raise TimeoutError("Preprocessing time expired during TCU ownership inspection")
             audit.update(ras_pid=ras_pid, ras_create_time=ras_created)

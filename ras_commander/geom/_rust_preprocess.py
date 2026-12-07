@@ -176,7 +176,8 @@ MAX_HECRAS_WORKERS = 1024
 # correction (the ``;``-separated correction ids), as the engine's own
 # write-back marks it. Absent on native-equivalent output.
 CORRECTIONS_ATTR = "ras-commander Corrections"
-DEFAULT_ENGINE_TIMEOUT = 3600.0
+# No wall-clock limit by default: large geometries can legitimately run for hours.
+DEFAULT_ENGINE_TIMEOUT = None
 _STDERR_TAIL = 4000
 AREAS = "Geometry/2D Flow Areas"
 
@@ -3362,9 +3363,9 @@ def validate_rust_equivalence(
     from .GeomPreprocessor import GeomPreprocessor
 
     _warn_experimental("validate_rust_equivalence()")
-    # Native geometry computes share the engine's time budget (a large 1D model's
-    # HTAB generation outlasts run_geometry_preprocessor's 600 s default).
-    native_wait = int(timeout) if timeout else int(DEFAULT_ENGINE_TIMEOUT)
+    # Native geometry computes share the engine's time budget; None (the
+    # default) sets no time limit on either.
+    native_wait = int(timeout) if timeout else None
     strict = resolve_version_policy(require_supported_version, allow_file_version_mismatch, stacklevel=4)
     if native_repeats < 1:
         raise ValueError("native_repeats must be >= 1")

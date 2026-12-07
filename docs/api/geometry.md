@@ -37,7 +37,7 @@ share reference-count changes with that exact DLL; version and thread-safety
 checks also run before computation. Installation, geometry, and recovery-source
 paths become absolute in the caller before the worker changes directories;
 mapped drive letters are preserved.
-The call raises on a native process failure or a 1,800-second timeout, then
+The call raises on a native process failure (it has no time limit), then
 checks the existing complete-geometry and nonempty table-pair postconditions.
 It preserves the geometry's source CRS and units and does not establish
 hydraulic acceptance. The HEC-RAS 5.x route is unchanged.

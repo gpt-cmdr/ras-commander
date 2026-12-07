@@ -1322,7 +1322,7 @@ Step 5: Configure (optional — auto-detection usually works)
     def _run_rasprocess(
         rasprocess_path: Path,
         args: List[str],
-        timeout: int = 600,
+        timeout: Optional[int] = 600,
         working_dir: Path = None,
     ) -> subprocess.CompletedProcess:
         """
@@ -1554,7 +1554,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasprocess_path: Path,
         args: List[str],
         geom_hdf_path: Path,
-        timeout: int,
+        timeout: Optional[int],
         working_dir: Path,
         semantic_stable_seconds: float,
     ) -> Tuple[subprocess.CompletedProcess, str, Dict[str, Any]]:
@@ -1600,7 +1600,9 @@ Step 5: Configure (optional — auto-detection usually works)
                 stderr=stderr_file,
                 text=True,
             )
-            deadline = time.monotonic() + timeout
+            deadline = (
+                float("inf") if timeout is None else time.monotonic() + timeout
+            )
             ready_since = None
             ready_signature = None
             completion_mode = "process_exit"
@@ -1818,7 +1820,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """
@@ -1877,7 +1879,9 @@ Step 5: Configure (optional — auto-detection usually works)
             HEC-RAS release, executable path, or installation directory for the
             RasProcess.exe lookup. An explicit path keeps completion on that runtime.
         timeout : int, optional
-            Command timeout in seconds (default 1800).
+            Optional command timeout in seconds. ``None`` (default) sets no
+            time limit: the call waits for RasProcess to exit (or, under Wine,
+            for witnessed semantic completion). A positive value bounds it.
         semantic_stable_seconds : float, optional
             Under Wine, terminate only the owned ``RasProcess.exe`` tree after
             this invocation reports ``Completed Writing Geometry``, changes the
@@ -2029,7 +2033,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """Deprecated alias for :meth:`compute_geometry`. Use ``compute_geometry``."""
