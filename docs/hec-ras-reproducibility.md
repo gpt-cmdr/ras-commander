@@ -85,9 +85,18 @@ This study variant derives from **Single 2D area with Bridges FEQ**. It retains 
 | Windows, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
 | Windows, eight cores | 0 | — | — | — | Pending (r2 void: disk full) |
 | Linux, one core | 3 | 0/216 | 0 | 0% | Meets L1 |
-| Linux, eight cores | 1 | 82/216 | 0.00018311 | 0.00000812% | Fails L1, meets L2 |
+| Linux, eight cores | 3 | 81–83/216 | 0.00018311 | 0.00000812% | Fails L1, meets L2 |
 
-On Linux, all three one-core pairs matched bitwise. At eight cores, the first pair differed at identical settings and met the L2 limits of 0.01 ft WSE and 0.1% relative discharge. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Because the fixed-mode repeats already varied, this comparison cannot attribute the difference to the change in mode. Wet/dry extent matched in both eight-core pairs.
+On Linux, all three one-core repeat pairs matched bitwise. At eight cores, all three repeat pairs differed at identical settings and met the L2 limits of 0.01 ft WSE and 0.1% relative discharge.
+
+| Linux mode contrast | Pairs | Differing datasets | Max WSE (ft) | Max relative discharge | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Mode 0 vs. 1, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
+| Mode 0 vs. 2, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
+| Mode 0 vs. 1, eight cores | 1 | 83/216 | 0.00067139 | 0.00001320% | Fails L1, meets L2 |
+| Mode 0 vs. 2, eight cores | 1 | 81/216 | 0.00006104 | 0.00000812% | Fails L1, meets L2 |
+
+Wet/dry extent matched in all four mode pairs. The eight-core mode-0 repeats already varied, so these pairs cannot attribute the differences to changes in mode.
 
 **Pending.** The full core-count and platform comparison is in progress.
 
