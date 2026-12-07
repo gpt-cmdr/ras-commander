@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`fast_hdf.packed_meshes` works without the native extension.** The h5py
+  path packs the reference polygonizer's rings and is used with
+  `backend="h5py"`, when the extension is absent, and in `auto` mode after a
+  native failure. It returns the same buffers, byte for byte, as the native
+  engine on the BaldEagleCrkMulti2D and Muncie example geometries.
+  `export_pmtiles` and `export_mesh_pmtiles` still need the extension. Without
+  it they now fail before packing any mesh, and the `FastHdfError` message
+  names both supported routes (install the extension, or GeoParquet plus
+  `ras2cng pmtiles`).
 - **Native preprocessing and solver waits have no time limit by default.**
   Example models can take one to two hours to preprocess, so wall-clock
   defaults stopped valid runs. Each default below is now `None`, which means

@@ -1084,6 +1084,29 @@ objects. Each feature retains `mesh_name` and `cell_id`; IDs are not renumbered
 when a source cell has no polygon. Tile feature identifiers are independently
 unique across meshes.
 
+`fast_hdf.packed_meshes` has an h5py path. With `backend="h5py"`, without the
+extension, or (in `auto` mode) after any native failure, it packs the exterior
+rings of the reference polygonizer (`HdfMesh.get_mesh_cell_polygons` with
+`engine="h5py"`). Both paths return float64 `coordinates`, int64 ring
+`offsets` and int64 `cell_ids`; each ring is closed, clockwise and starts at
+the cell's first listed face. On the BaldEagleCrkMulti2D and Muncie example
+geometries (13 files, about 210,000 cells) the two paths are byte-identical.
+The h5py path was 4 to 40 times slower on those files. Cells with fewer than three
+faces are omitted on both paths. A cell the native strict policy refuses (no
+polygon, more than one polygon, an invalid face span or reference, missing
+topology) raises `FastHdfError` on both paths.
+
+PMTiles export (`export_pmtiles`, `export_mesh_pmtiles`) has no h5py path:
+the tiler is part of the extension. Without it, both functions raise
+`FastHdfError` before any mesh is packed, and the message names the two
+supported routes: install the extension (`pip install ras-commander` on the
+wheel platforms, `pip install "ras-commander[fast]"` elsewhere), or write the
+cells to GeoParquet with `HdfMesh.get_mesh_cell_polygons(...).to_parquet(...)`
+and tile that file with `ras2cng pmtiles` (tippecanoe or the
+`ras2cng[freestiler]` extra). ras-commander does not import ras2cng, because
+ras2cng depends on ras-commander and its HDF mesh route calls
+`export_mesh_pmtiles` itself.
+
 `HdfMesh.get_mesh_cell_polygons(strict=True)` retains its diagnostic behavior.
 Automatic mode returns the native result only when its diagnostic records,
 warnings and strict-mode outcome are provably the Python polygonizer's: native
