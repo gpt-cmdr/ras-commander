@@ -485,6 +485,14 @@ class GeomStorage:
         if geometry is not None:
             geom_type = getattr(geometry, "geom_type", None)
             if geom_type == "Polygon":
+                hole_count = len(geometry.interiors)
+                if hole_count:
+                    logger.warning(
+                        "2D flow area perimeter uses the polygon exterior only; "
+                        "%d interior ring(s) (hole(s)) are ignored and not "
+                        "written as excluded areas.",
+                        hole_count,
+                    )
                 raw_coords = list(geometry.exterior.coords)
             elif geom_type == "LinearRing":
                 raw_coords = list(geometry.coords)
@@ -1260,6 +1268,9 @@ class GeomStorage:
 
         Parses the ``Storage Area Surface Line= N`` block to build a Shapely
         Polygon from the N 16-char fixed-width XY pairs that follow it.
+        The ring is returned as written. If it is a keyhole ring that encodes
+        interior holes (excluded areas), a warning names the area and the
+        hole count; the holes are not returned as interior rings.
 
         Parameters:
             geom_file: Path to .g## geometry file
@@ -1311,6 +1322,42 @@ class GeomStorage:
                         continue  # skip malformed line
                 vertices.append((x, y))
             return vertices
+
+        def _warn_if_ring_encodes_holes(sa_name, polygon):
+            """Warn when a single-ring perimeter encodes excluded areas.
+
+            HEC-RAS can store a perimeter with holes as one keyhole ring
+            whose connecting cut edges appear twice. This reader returns that
+            ring as-is (an invalid Polygon without interior rings), so the
+            holes would otherwise be dropped without notice. Diagnostic only:
+            the returned geometry is never changed.
+            """
+            if polygon.is_valid:
+                return
+            try:
+                import shapely
+
+                domain = shapely.build_area(
+                    shapely.node(shapely.LineString(polygon.exterior.coords))
+                )
+                parts = getattr(domain, "geoms", [domain])
+                hole_count = sum(
+                    len(part.interiors)
+                    for part in parts
+                    if part.geom_type == "Polygon"
+                )
+            except Exception as err:  # diagnostic must never break the read
+                logger.debug(
+                    f"Could not check '{sa_name}' perimeter for holes: {err}"
+                )
+                return
+            if hole_count:
+                logger.warning(
+                    f"Storage area '{sa_name}' perimeter ring encodes "
+                    f"{hole_count} interior hole(s) (excluded areas); "
+                    f"get_storage_area_polygons() returns the raw ring and "
+                    f"the hole(s) are dropped (not returned as interior rings)."
+                )
 
         try:
             with open(geom_file, 'r', encoding='utf-8', errors='replace') as f:
@@ -1375,6 +1422,8 @@ class GeomStorage:
                                 logger.warning(
                                     f"Could not create polygon for '{sa_name}': {poly_err}"
                                 )
+                            if polygon is not None:
+                                _warn_if_ring_encodes_holes(sa_name, polygon)
 
                     records.append({
                         'Name': sa_name,
@@ -1640,6 +1689,24 @@ class GeomStorage:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         GeomStorage._validate_flow_area_name(flow_area_name)
+
+        hole_count = (
+            len(geometry.interiors)
+            if getattr(geometry, "geom_type", None) == "Polygon"
+            else 0
+        )
+        if hole_count:
+            from shapely.geometry import Polygon as ShapelyPolygon
+
+            logger.warning(
+                "2D flow area '%s' perimeter uses the polygon exterior only; "
+                "%d interior ring(s) (hole(s)) are ignored and not written as "
+                "excluded areas.",
+                flow_area_name,
+                hole_count,
+            )
+            # Same exterior ring; avoids repeating the unnamed warning below.
+            geometry = ShapelyPolygon(geometry.exterior.coords)
 
         plan = GeomStorage.plan_2d_flow_area_perimeter(
             coordinates=coordinates,
