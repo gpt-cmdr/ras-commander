@@ -16,6 +16,13 @@ import ras_commander._landcover_native as native
 from ras_commander._native_worker_environment import rasmapper_host_environment
 
 
+def _completed(kwargs, returncode=0, stdout="", stderr=""):
+    """Write a fake worker's output where the launcher redirects it."""
+    kwargs["stdout"].write(stdout.encode("utf-8"))
+    kwargs["stderr"].write(stderr.encode("utf-8"))
+    return SimpleNamespace(returncode=returncode)
+
+
 def test_missing_pythonnet_has_actionable_error_before_native_loading(monkeypatch):
     worker = Path(native.__file__).with_name("_property_tables_worker.py")
     namespace = runpy.run_path(str(worker))
@@ -31,7 +38,7 @@ def test_worker_boundary_preserves_mapped_drive_path(monkeypatch):
 
     def run(command, **kwargs):
         commands.append(command)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return _completed(kwargs)
 
     monkeypatch.setattr(native.subprocess, "run", run)
     native._run_property_tables_worker(Path("C:/HEC-RAS/6.6"), geometry)
@@ -80,7 +87,7 @@ def test_worker_command_uses_direct_file_and_geometry_working_directory(
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        return SimpleNamespace(returncode=0, stdout="computed", stderr="")
+        return _completed(kwargs, stdout="computed")
 
     monkeypatch.setattr(native.subprocess, "run", run)
     native._run_property_tables_worker(tmp_path, geometry)
@@ -92,7 +99,12 @@ def test_worker_command_uses_direct_file_and_geometry_working_directory(
     assert options["cwd"] == str(tmp_path)
     # Native property-table computation has no default time limit.
     assert options["timeout"] is None
-    assert options["capture_output"]
+    # Output goes to files, never pipes: the wait ends when the worker
+    # exits even if a native descendant inherited its output handles.
+    assert "capture_output" not in options
+    assert options["stdout"] not in (None, subprocess.PIPE)
+    assert options["stderr"] not in (None, subprocess.PIPE)
+    assert options["stdin"] is subprocess.DEVNULL
     # The pythonnet host must run with HEC-RAS's .NET 4.5+ sort semantics.
     assert options["env"]["COMPlus_TargetFrameworkMoniker"] == (
         ".NETFramework,Version=v4.7.2"
@@ -111,12 +123,11 @@ def test_worker_failure_propagates_before_success_validation(
         if failure == "timeout":
             raise subprocess.TimeoutExpired(args[0], 1800)
         if failure == "diagnostic":
-            return SimpleNamespace(
-                returncode=0,
+            return _completed(
+                kwargs,
                 stdout="Computing Property Tables for Area\nProperty Tables error: native failure detail",
-                stderr="",
             )
-        return SimpleNamespace(returncode=1, stdout="", stderr="native failure detail")
+        return _completed(kwargs, returncode=1, stderr="native failure detail")
 
     monkeypatch.setattr(native.subprocess, "run", run)
     with pytest.raises(

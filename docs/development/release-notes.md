@@ -14,7 +14,10 @@ alone does not identify a development checkout.
   defaults stopped valid runs. Each default below is now `None`, which means
   no time limit: the call waits until HEC-RAS signals readiness, exits, or
   reports a blocking error. An explicit positive value bounds the call exactly
-  as before. Zero, negative, and non-numeric values are still rejected.
+  as before. `run_geometry_preprocessor`, `preprocess_plan`,
+  `validate_rust_equivalence`, `BcoMonitor`, `compute_plan_linux`, and
+  `preprocess_geometry_linux` reject zero, negative, and non-numeric limits
+  before any work starts.
   - `GeomPreprocessor.run_geometry_preprocessor(max_wait=...)` (was 600 s);
     `compute_rust_experimental(timeout=...)` and
     `validate_rust_equivalence(timeout=...)` (were 3,600 s).
@@ -32,6 +35,37 @@ alone does not identify a development checkout.
     `RasEngineQualification.validate_mesh(timeout=...)` (were 3,600 s), and
     `RasBreakout2D.prepare_cloned_geometry(timeout=...)` preprocessing (was
     600 s).
+  - Waits without a time limit end on evidence instead of a clock. The
+    `RasPreprocess` BCO handoff wait fails when the launcher exited and no
+    launch-owned `Ras.exe`, `CompletePreProcess` writer, or solver remains
+    for the writer quiescence window, or after 50 consecutive process
+    inventory failures. Either failure ends exactly the launch-owned
+    HEC-RAS processes; when their shutdown cannot be proved, the error says
+    `PREPROCESS_SHUTDOWN_UNCONFIRMED` and the new
+    `PreprocessResult.shutdown_confirmed` field is `False`. An orphaned
+    solver keeps the wait alive until it exits. The `RasCmdr` asynchronous `RasUnsteady.exe` wait raises
+    `ASYNC_SOLVER_SUPERVISION_FAILED` after 12 consecutive inspection
+    failures while the `.tmp.hdf` remains. When a run cannot confirm that
+    its solver stopped, `compute_test_mode` and `compute_parallel` keep
+    that folder, mark it `worker_folder_unsafe`, publish nothing from it,
+    and run no further plans in it (`worker_reuse_blocked`). `GeomPreprocessor` stops waiting
+    when a preprocessing child fails and ends the remaining owned children.
+    The RASMapper property-table worker sends output to files rather than
+    pipes and suppresses Windows crash dialogs, so a crashed worker exits
+    and fails the call.
+  - `validate_rust_equivalence(timeout=...)` now also bounds the native pipe
+    network rebuild.
+- **Plans that request legacy bridge conversion are refused in
+  non-interactive sessions.** HEC-RAS 7 shows a modal notice for
+  `UNET Convert EG Bridges= 1` (runtime conversion of energy-method bridges,
+  which HEC-RAS 7 discontinued). In Windows session 0 or a window station
+  without an interactive desktop, nobody can answer it and `Ras.exe` waits
+  indefinitely. `RasCmdr.compute_plan` and `RasPreprocess.preprocess_plan`
+  now fail before launch with `LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE` for
+  HEC-RAS 7 or an unresolved version. The plan is never edited; setting the
+  flag to 0 in a copy is a modeling decision. `preprocess_plan` also fails
+  with `OWNED_MODAL_DIALOG_BLOCKING` when an owned dialog survives three
+  consecutive watchdog dismissal scans (`DialogWatchdog.blocking_dialogs()`).
 
 - **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
   computation imports new or changed 2D reference lines, including 6.x

@@ -411,8 +411,30 @@ def _run_request(install: Path, request_path: Path) -> None:
     )
 
 
+def _suppress_crash_dialogs() -> None:
+    """Let a native crash end this process instead of showing a modal.
+
+    The parent waits without a time limit for this process to exit. Windows
+    Error Reporting and critical-error dialogs would keep a crashed worker
+    alive indefinitely, especially in a non-interactive session.
+    """
+    if os.name != "nt":
+        return
+    sem_failcriticalerrors = 0x0001
+    sem_nogpfaulterrorbox = 0x0002
+    sem_noopenfileerrorbox = 0x8000
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.SetErrorMode(
+            sem_failcriticalerrors | sem_nogpfaulterrorbox | sem_noopenfileerrorbox
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> None:
     """Run the native operation selected by the command-line arguments."""
+    _suppress_crash_dialogs()
     if importlib.util.find_spec("clr") is None:
         raise ImportError(
             "Native RASMapper requires pythonnet>=3.0.5. "

@@ -1665,6 +1665,10 @@ class GeomPreprocessor:
                         errors.append(f"preprocessing child {identity[0]} exit status {code!r}")
                 if not active:
                     break
+                if errors:
+                    # A failed child makes the run a failure. Stop waiting on
+                    # the remaining owned children; they are terminated below.
+                    break
                 if time.monotonic() >= deadline:
                     timed_out = True
                     break

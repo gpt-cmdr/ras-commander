@@ -829,6 +829,11 @@ class PreprocessResult:
             after the attempt; empty when complete), ``timed_out`` and
             ``error`` (launch, legal-dialog or cleanup failure). Empty when
             no repair was attempted.
+        shutdown_confirmed: Set on failure paths that clean up exact
+            launch-owned processes. ``True`` when no exact-plan HEC-RAS
+            preprocessing process remains, ``False`` when one survived or
+            the process inventory failed so shutdown could not be proved,
+            and ``None`` when that cleanup did not run.
 
     Examples:
         # Simple usage (bool-compatible):
@@ -856,6 +861,7 @@ class PreprocessResult:
     error: Optional[str] = None
     tcu_acceptance_receipts: List[Dict[str, Any]] = field(default_factory=list)
     precipitation_repair_attempts: List[Dict[str, Any]] = field(default_factory=list)
+    shutdown_confirmed: Optional[bool] = None
 
     def __bool__(self) -> bool:
         return self.success

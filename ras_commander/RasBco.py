@@ -17,6 +17,7 @@ import subprocess
 import time
 import re
 from .LoggingConfig import get_logger
+from ._time_budget import validate_time_limit
 from ._ras_text import _write_ras_text
 
 logger = get_logger(__name__)
@@ -91,6 +92,11 @@ class BcoMonitor:
 
     def __post_init__(self):
         """Initialize paths and validate configuration."""
+        # None means no time limit; reject invalid explicit limits up front
+        # rather than reporting an immediate (or never-ending) timeout later.
+        self.max_wait_seconds = validate_time_limit(
+            self.max_wait_seconds, "max_wait_seconds"
+        )
         self.bco_file = self.project_path / f"{self.project_name}.bco{self.plan_number}"
         logger.debug(f"BcoMonitor initialized for {self.bco_file.name}")
 

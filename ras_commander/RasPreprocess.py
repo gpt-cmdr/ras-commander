@@ -148,6 +148,10 @@ class RasPreprocess:
         "Face Weights",
     )
     _GRIDDED_PRECIPITATION_STABLE_SECONDS = 2.0
+    # Consecutive failed process inventories tolerated after the launcher has
+    # exited during the BCO writer handoff wait. A retry bound on supervision
+    # errors only; live preprocessing is waited on without a time limit.
+    _HANDOFF_INSPECTION_FAILURE_LIMIT = 50
 
     @staticmethod
     def _ras_compute_command_line(
@@ -353,6 +357,22 @@ class RasPreprocess:
                     watchdog.stop()
 
     @staticmethod
+    def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
+        """Report an owned dialog that survived repeated dismissal scans."""
+        if watchdog is None or not hasattr(watchdog, "blocking_dialogs"):
+            return None
+        try:
+            dialogs = watchdog.blocking_dialogs()
+        except Exception as exc:
+            logger.debug("Could not read owned blocking dialogs: %s", exc)
+            return None
+        if not dialogs:
+            return None
+        from ._legacy_bridge_preflight import blocking_dialog_message
+
+        return blocking_dialog_message(tuple(dialogs))
+
+    @staticmethod
     def _preprocess_plan_lifecycle(
         plan_number: Union[str, Number],
         ras_object=None,
@@ -508,6 +528,16 @@ class RasPreprocess:
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
+
+        from ._legacy_bridge_preflight import legacy_bridge_conversion_blocker
+        bridge_blocker = legacy_bridge_conversion_blocker(plan_file, ras_exe=ras_exe)
+        if bridge_blocker:
+            return make_result(
+                success=False, plan_number=plan_num,
+                geometry_number=geometry_number,
+                error=bridge_blocker,
+                elapsed_seconds=time.time() - start_time,
+            )
 
         supervision_error = RasPreprocess._tcu_supervision_availability_error()
         if supervision_error:
@@ -698,6 +728,12 @@ class RasPreprocess:
                     deadline=deadline_after(started_monotonic, max_wait),
                     receipts=tcu_receipts, acceptance_state=tcu_acceptance_state,
                 )
+                # A TCU acceptance in progress owns its own window; report
+                # persistent owned dialogs only when no acceptance runs.
+                or (
+                    None if accept_tcu
+                    else RasPreprocess._owned_dialog_blocking_reason(watchdog)
+                )
             ),
             alternate_signal_condition=alternate_signal_condition,
             alternate_signal_description=alternate_signal_description,
@@ -749,41 +785,101 @@ class RasPreprocess:
             # A fast launcher can exit during the required writer/stat quiet
             # period. Keep checking the observed writer's quiescence after
             # that exit; launcher lifetime is not the readiness criterion.
-            while time.time() < readiness_deadline:
-                if RasPreprocess._completepreprocess_handoff_ready(
-                    tmp_hdf,
-                    b_file,
-                    x_file,
-                    gridded_stability_state,
-                    started_at=start_time,
-                    artifact_baseline=artifact_baseline,
-                    solver_started=solver_started,
-                    allow_completed_hdf=process.poll() is not None,
-                    defer_stat_quiescence=True,
-                ):
-                    signal_source = "bco_completepreprocess_writer_quiescent"
-                    logger.info(
-                        "Observed CompletePreProcess writer exited; stopping "
-                        "before post-cleanup artifact quiescence"
-                    )
-                    break
-                time.sleep(0.1)
-
-            if signal_source == "bco":
+            handoff_ready, handoff_failure = (
+                RasPreprocess._wait_for_bco_writer_handoff(
+                    process,
+                    readiness_deadline,
+                    lambda launcher_exited: (
+                        RasPreprocess._completepreprocess_handoff_ready(
+                            tmp_hdf,
+                            b_file,
+                            x_file,
+                            gridded_stability_state,
+                            started_at=start_time,
+                            artifact_baseline=artifact_baseline,
+                            solver_started=solver_started,
+                            allow_completed_hdf=launcher_exited,
+                            defer_stat_quiescence=True,
+                        )
+                    ),
+                    lambda: RasPreprocess._exact_launch_processes_alive(
+                        project_file=prj_file,
+                        plan_file=plan_file,
+                        tmp_hdf=tmp_hdf,
+                        started_at=start_time,
+                    ),
+                )
+            )
+            def stop_exact_launch(error: str) -> Tuple[Optional[bool], str]:
+                # A failed handoff must not leave a detached exact-plan
+                # writer holding model files. Stop only processes proven to
+                # belong to this launch, and report when that cannot be
+                # proved (for example, when process inventory keeps failing).
                 if process.poll() is None:
                     RasPreprocess._terminate_process_tree(process)
+                stopped, surviving = (
+                    RasPreprocess._terminate_exact_preprocess_residue(
+                        project_file=prj_file,
+                        plan_file=plan_file,
+                        tmp_hdf=tmp_hdf,
+                        started_at=start_time,
+                    )
+                )
+                if stopped:
+                    logger.warning(
+                        "Stopped exact-plan preprocessing residue for plan "
+                        "%s after a failed handoff: %s",
+                        plan_num,
+                        ", ".join(str(pid) for pid in stopped),
+                    )
+                if surviving or process.poll() is None:
+                    detail = (
+                        "process inventory failed"
+                        if -1 in surviving
+                        else "surviving PIDs: "
+                        + ", ".join(str(pid) for pid in surviving)
+                    ) if surviving else "the launcher did not exit"
+                    error = (
+                        f"{error}. PREPROCESS_SHUTDOWN_UNCONFIRMED: shutdown "
+                        "of exact launch-owned HEC-RAS processes could not "
+                        f"be proved ({detail})."
+                    )
+                    return False, error
+                return True, error
+
+            if handoff_ready:
+                signal_source = "bco_completepreprocess_writer_quiescent"
+                logger.info(
+                    "Observed CompletePreProcess writer exited; stopping "
+                    "before post-cleanup artifact quiescence"
+                )
+            elif handoff_failure is not None:
+                shutdown_confirmed, error = stop_exact_launch(handoff_failure)
+                return make_result(
+                    success=False,
+                    plan_number=plan_num,
+                    geometry_number=geometry_number,
+                    signal_source="launch_exited_without_handoff",
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
+                    elapsed_seconds=time.time() - start_time,
+                )
+
+            if signal_source == "bco":
+                shutdown_confirmed, error = stop_exact_launch(
+                    "HEC-RAS reported the BCO computation-start marker, but an "
+                    "exact launch-owned CompletePreProcess writer was not "
+                    "observed to exit with quiescent artifacts before the "
+                    f"preprocessing timeout ({describe_limit(max_wait)})."
+                )
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     signal_source="timeout",
                     timed_out=True,
-                    error=(
-                        "HEC-RAS reported the BCO computation-start marker, but an "
-                        "exact launch-owned CompletePreProcess writer was not "
-                        "observed to exit with quiescent artifacts before the "
-                        f"preprocessing timeout ({describe_limit(max_wait)})."
-                    ),
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
                     elapsed_seconds=time.time() - start_time,
                 )
 
@@ -2255,6 +2351,132 @@ class RasPreprocess:
         return False
 
     @staticmethod
+    def _wait_for_bco_writer_handoff(
+        process: subprocess.Popen,
+        readiness_deadline: float,
+        handoff_ready: Callable[[bool], bool],
+        launch_alive: Callable[[], Optional[bool]],
+        poll_interval: float = 0.1,
+    ) -> Tuple[bool, Optional[str]]:
+        """Wait after the BCO marker for the gridded-precipitation handoff.
+
+        Returns ``(True, None)`` when ``handoff_ready`` reports the handoff,
+        ``(False, None)`` when an explicit ``readiness_deadline`` passes, and
+        ``(False, reason)`` when the handoff can no longer be reached.
+
+        There is no time limit while preprocessing is alive. The launcher's
+        exit alone is not terminal, because a detached writer or solver can
+        outlive it. After the launcher exits, ``launch_alive`` reports whether
+        an exact launch-owned ``Ras.exe``, ``CompletePreProcess`` writer or
+        solver remains (``None`` when the process inventory failed). The wait
+        fails when nothing remains and the handoff is still not ready for the
+        whole writer/stat quiescence window, or after
+        ``_HANDOFF_INSPECTION_FAILURE_LIMIT`` consecutive inventory failures.
+        """
+        quiet_window = RasPreprocess._GRIDDED_PRECIPITATION_STABLE_SECONDS
+        none_alive_since: Optional[float] = None
+        inventory_failures = 0
+        while time.time() < readiness_deadline:
+            launcher_exited = process.poll() is not None
+            if handoff_ready(launcher_exited):
+                return True, None
+            if launcher_exited:
+                alive = launch_alive()
+                if alive is None:
+                    none_alive_since = None
+                    inventory_failures += 1
+                    if (
+                        inventory_failures
+                        >= RasPreprocess._HANDOFF_INSPECTION_FAILURE_LIMIT
+                    ):
+                        return False, (
+                            "HEC-RAS reported the BCO computation-start marker "
+                            "and the launcher exited, but launch-owned "
+                            "preprocessing processes could not be inspected in "
+                            f"{inventory_failures} consecutive attempts. The "
+                            "CompletePreProcess handoff was not verified."
+                        )
+                elif alive:
+                    none_alive_since = None
+                    inventory_failures = 0
+                else:
+                    inventory_failures = 0
+                    now = time.monotonic()
+                    if none_alive_since is None:
+                        none_alive_since = now
+                    elif now - none_alive_since >= quiet_window:
+                        return False, (
+                            "HEC-RAS reported the BCO computation-start marker, "
+                            "but the launch exited and no launch-owned Ras.exe, "
+                            "CompletePreProcess writer or solver remains, and "
+                            "the writer handoff never became ready (no exited "
+                            "writer with complete preprocessing artifacts and "
+                            "no owned solver start was observed)."
+                        )
+            time.sleep(poll_interval)
+        return False, None
+
+    @staticmethod
+    def _exact_launch_processes_alive(
+        project_file: Path,
+        plan_file: Path,
+        tmp_hdf: Path,
+        started_at: float,
+    ) -> Optional[bool]:
+        """Return whether any exact process of one preprocess launch is alive.
+
+        Matches the same exact-plan ``Ras.exe`` and ``CompletePreProcess``
+        identities as :meth:`_terminate_exact_preprocess_residue`, plus a
+        ``RasUnsteady`` solver for the exact temporary HDF. ``None`` means the
+        process inventory failed, which is not evidence of absence.
+        """
+        processes = RasPreprocess._preprocess_process_inventory()
+        if processes is None:
+            return None
+        for _candidate, info in processes:
+            if RasPreprocess._is_exact_preprocess_root(
+                info, project_file, plan_file, tmp_hdf, started_at,
+            ):
+                return True
+        from .RasCmdr import RasCmdr
+
+        solver = RasCmdr._rasunsteady_process_running_for_tmp_hdf(Path(tmp_hdf))
+        if solver is None:
+            return None
+        return bool(solver)
+
+    @staticmethod
+    def _is_exact_preprocess_root(
+        info: Dict[str, object],
+        project_file: Path,
+        plan_file: Path,
+        tmp_hdf: Path,
+        started_at: float,
+    ) -> bool:
+        """Match an exact-plan ``Ras.exe`` or event writer from one launch."""
+        try:
+            if float(info["create_time"]) < float(started_at) - 2.0:
+                return False
+            name = str(info["name"]).casefold()
+            normalized_arguments = {
+                RasPreprocess._normalized_preprocess_path(argument)
+                for argument in info["cmdline"]
+            }
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (
+            name == "ras.exe"
+            and RasPreprocess._normalized_preprocess_path(project_file)
+            in normalized_arguments
+            and RasPreprocess._normalized_preprocess_path(plan_file)
+            in normalized_arguments
+        ):
+            return True
+        return RasPreprocess._is_exact_complete_preprocess_process(
+            info, tmp_hdf, started_at,
+        )
+
+    @staticmethod
     def _completepreprocess_handoff_ready(
         tmp_hdf: Path,
         b_file: Path,
@@ -2677,8 +2899,6 @@ class RasPreprocess:
             )
             return (), (-1,)
 
-        exact_project = RasPreprocess._normalized_preprocess_path(project_file)
-        exact_plan = RasPreprocess._normalized_preprocess_path(plan_file)
         earliest_create_time = float(started_at) - 2.0
         roots = []
 
@@ -2686,25 +2906,9 @@ class RasPreprocess:
         if processes is None:
             return (), (-1,)
         for candidate, info in processes:
-            name = str(info["name"]).casefold()
-            if float(info["create_time"]) < earliest_create_time:
-                continue
-            normalized_arguments = {
-                RasPreprocess._normalized_preprocess_path(argument)
-                for argument in info["cmdline"]
-            }
-
-            ras_launcher = (
-                name == "ras.exe"
-                and exact_project in normalized_arguments
-                and exact_plan in normalized_arguments
-            )
-            complete_preprocess = RasPreprocess._is_exact_complete_preprocess_process(
-                info,
-                tmp_hdf,
-                started_at,
-            )
-            if ras_launcher or complete_preprocess:
+            if RasPreprocess._is_exact_preprocess_root(
+                info, project_file, plan_file, tmp_hdf, started_at,
+            ):
                 roots.append(candidate)
 
         targets = {}
