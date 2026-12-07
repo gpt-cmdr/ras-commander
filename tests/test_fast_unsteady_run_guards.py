@@ -15,7 +15,7 @@ import importlib
 
 fu = importlib.import_module("ras_commander.RasFastUnsteady")
 from ras_commander import RasCmdr, RasExamples, init_ras_project
-from ras_commander.RasDialogWatchdog import DialogWatchdog
+from ras_commander.RasDialogWatchdog import DialogWatchdog, _DialogWatchdogRequiredError
 from ras_commander.RasPreprocess import RasPreprocess
 from ras_commander.RasUtils import RasUtils
 
@@ -115,6 +115,25 @@ def test_overwrite_refuses_a_destination_owned_by_another_run(source, tmp_path):
     assert "lock already exists" in result.execution_details["failure_detail"]
     assert keep.read_text(encoding="utf-8") == "in use"
     assert other_lock.read_text(encoding="utf-8") == "owned by another run"
+
+
+def test_rust_compute_propagates_watchdog_refusal_from_native_preprocessing(
+    source, monkeypatch
+):
+    _fake_pipeline(monkeypatch, during_solve=lambda: pytest.fail("launched the solver"))
+
+    def refuse_preprocessing(*args, dialog_watchdog, require_dialog_watchdog, **kwargs):
+        assert not dialog_watchdog
+        assert require_dialog_watchdog
+        raise _DialogWatchdogRequiredError("Watchdog required before HEC-RAS launch")
+
+    monkeypatch.setattr(RasPreprocess, "preprocess_plan", staticmethod(refuse_preprocessing))
+
+    with pytest.raises(RuntimeError, match="Watchdog required before HEC-RAS launch"):
+        RasCmdr.compute_plan(
+            PLAN, ras_object=source, engine="rust", dialog_watchdog=False,
+            require_dialog_watchdog=True,
+        )
 
 
 def test_destination_is_locked_before_clearing_and_released(
@@ -328,6 +347,9 @@ def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monk
         def start(self):
             pass
 
+        def _is_running(self):
+            return True
+
         def add_pid(self, pid):
             self.pids.add(pid)
 
@@ -352,6 +374,7 @@ def test_bridge_acknowledgement_watches_only_the_launched_process(tmp_path, monk
     )
     monkeypatch.setattr(pre.subprocess, "Popen", lambda *_a, **_k: process)
     monkeypatch.setattr(RasPreprocess, "_terminate_process_tree", lambda _p: None)
+    monkeypatch.setattr(watchdog_module, "_WIN32", True)
     monkeypatch.setattr(watchdog_module, "DialogWatchdog", Recorder)
 
     class Monitor:
