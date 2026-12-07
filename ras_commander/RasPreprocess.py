@@ -199,9 +199,9 @@ class RasPreprocess:
         started and all three prerequisite files are non-empty. The process-tree
         fallback supports releases that create an empty ``.bco`` file.
 
-        Before launch, check the geometry and flow text files and other
-        declared file inputs. A missing input fails with its path before
-        preprocessing modifies the project.
+        Before launch, check the selected plan's geometry and flow text files
+        and enabled boundary DSS files. A missing required file fails with
+        its path before preprocessing modifies the project.
 
         Small models can finish the simulation before the monitor captures
         the pre-solve handoff. By default a fresh final HDF can substitute

@@ -2,12 +2,14 @@
 
 import importlib
 import shutil
+import sys
 from unittest.mock import Mock
 
 import pytest
 
 from ras_commander import RasExamples, init_ras_project
 from ras_commander.RasPreprocess import RasPreprocess
+from ras_commander._preprocess_inputs import _missing_preprocess_inputs
 
 preprocess_module = importlib.import_module("ras_commander.RasPreprocess")
 
@@ -40,6 +42,39 @@ def example_project(tmp_path, monkeypatch):
 
 
 @pytest.mark.network
+@pytest.mark.skipif(sys.platform != "win32", reason="Exercises Windows filename resolution")
+def test_inline_flow_case_variant_passes_preflight(example_project):
+    project = example_project("Inline Structure with Gated Spillways", "Inline_3Gates")
+    folder = project.project_folder
+    plan = folder / "Inline_3Gates.p01"
+
+    assert "Flow File=u01" in plan.read_text()
+    assert "Inline_3gates.u01" in {path.name for path in folder.iterdir()}
+    assert _missing_preprocess_inputs(
+        project.prj_file, plan, folder / "Inline_3Gates.g01", folder / "Inline_3Gates.u01",
+    ) == []
+
+
+@pytest.mark.network
+def test_preflight_ignores_unselected_components_and_warns_on_legacy_path(
+    example_project, caplog,
+):
+    project = example_project("Example 17 - Unsteady Flow Application", "Diamond")
+    folder = project.project_folder
+    plan = folder / "Diamond.p01"
+    flow = folder / "Diamond.u01"
+    with project.prj_file.open("a") as stream:
+        stream.write("\nPlan File=p99\nGeom File=g99\nUnsteady File=u99\n")
+    with flow.open("a") as stream:
+        stream.write("\nUse Restart=0\nPrior WS Filename=stale.ws\nRestart Filename=inactive.rst\n")
+
+    assert _missing_preprocess_inputs(project.prj_file, plan, folder / "Diamond.g01", flow) == []
+    assert "prior ws filename" in caplog.text
+    assert "stale.ws" in caplog.text
+    assert "inactive.rst" not in caplog.text
+
+
+@pytest.mark.network
 def test_missing_flow_text_with_hdf_sidecar_fails_before_launch(example_project, monkeypatch):
     project = example_project("Inline Structure with Gated Spillways", "Inline_3Gates")
     folder = project.project_folder
@@ -61,7 +96,7 @@ def test_missing_flow_text_with_hdf_sidecar_fails_before_launch(example_project,
 @pytest.mark.network
 def test_preflight_reports_all_missing_paths(example_project, monkeypatch):
     project = example_project("Dam Breaching", "BaldEagleDamBrk")
-    missing = ("BaldEagleDamBrk.g02", "BaldEagleDamBrk.f01", "Bald_Eagle_Creek.dss")
+    missing = ("BaldEagleDamBrk.g02", "Bald_Eagle_Creek.dss")
     for name in missing:
         (project.project_folder / name).unlink()
     launch = Mock(side_effect=AssertionError("HEC-RAS must not launch with missing inputs"))
