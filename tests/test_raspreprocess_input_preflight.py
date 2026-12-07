@@ -1,6 +1,7 @@
 """Preprocessing launch and capture regressions using HEC-RAS examples."""
 
 import importlib
+import re
 import shutil
 import sys
 from unittest.mock import Mock
@@ -74,6 +75,93 @@ def test_preflight_ignores_unselected_components_and_warns_on_legacy_path(
     assert "inactive.rst" not in caplog.text
 
 
+def _set_flow_setting(flow, key, value):
+    """Replace a setting in the extracted flow file without recoding other lines."""
+    entry = f"{key}={value}".encode("ascii")
+    pattern = rb"(?m)^" + re.escape(key.encode("ascii")) + rb"=[^\r\n]*"
+    content, replaced = re.subn(pattern, lambda _: entry, flow.read_bytes())
+    if not replaced:
+        content += b"\r\n" + entry + b"\r\n"
+    flow.write_bytes(content)
+
+
+@pytest.mark.network
+@pytest.mark.parametrize(
+    "flag, key, filename",
+    [
+        pytest.param("Use Prior WS", "Prior WS Filename", "prior.p99.hdf", id="prior-water-surface"),
+        pytest.param("Use Restart", "Restart Filename", "prior.rst", id="restart"),
+    ],
+)
+def test_preflight_requires_initial_condition_source_only_when_enabled(
+    example_project, monkeypatch, flag, key, filename,
+):
+    project = example_project("Example 17 - Unsteady Flow Application", "Diamond")
+    folder = project.project_folder
+    plan, flow = folder / "Diamond.p01", folder / "Diamond.u01"
+    geometry = folder / "Diamond.g01"
+    source = folder / filename
+    # This preflight checks path presence. Reuse a shipped HEC file for the
+    # staged reference because the test never runs an initial-condition reader.
+    shutil.copyfile(folder / "Diamond.g01.hdf", source)
+    _set_flow_setting(flow, "Use Prior WS", "0")
+    _set_flow_setting(flow, "Use Restart", "0")
+    _set_flow_setting(flow, flag, "-1")
+    _set_flow_setting(flow, key, source.name)
+    assert _missing_preprocess_inputs(project.prj_file, plan, geometry, flow) == []
+
+    source.unlink()
+    launch = Mock(side_effect=AssertionError("HEC-RAS must not launch with missing inputs"))
+    monkeypatch.setattr(preprocess_module.subprocess, "Popen", launch)
+    result = RasPreprocess.preprocess_plan("01", ras_object=project, dialog_watchdog=False)
+    launch.assert_not_called()
+    assert not result.success
+    assert f"{key}={source.resolve()}" in result.error
+
+    _set_flow_setting(flow, flag, "0")
+    assert _missing_preprocess_inputs(project.prj_file, plan, geometry, flow) == []
+
+
+@pytest.mark.network
+def test_preflight_requires_gridded_dss_only_when_precipitation_enabled(example_project, monkeypatch):
+    project = example_project("BaldEagleCrkMulti2D", "BaldEagleDamBrk")
+    folder = project.project_folder
+    plan, flow = folder / "BaldEagleDamBrk.p06", folder / "BaldEagleDamBrk.u03"
+    geometry = folder / "BaldEagleDamBrk.g09"
+    source = folder / "Precipitation" / "precip.2018.09.dss"
+    assert _missing_preprocess_inputs(project.prj_file, plan, geometry, flow) == []
+
+    source.unlink()
+    launch = Mock(side_effect=AssertionError("HEC-RAS must not launch with missing inputs"))
+    monkeypatch.setattr(preprocess_module.subprocess, "Popen", launch)
+    result = RasPreprocess.preprocess_plan("06", ras_object=project, dialog_watchdog=False)
+    launch.assert_not_called()
+    assert not result.success
+    assert f"Gridded DSS Filename={source.resolve()}" in result.error
+
+    _set_flow_setting(flow, "Precipitation Mode", "Disable")
+    assert _missing_preprocess_inputs(project.prj_file, plan, geometry, flow) == []
+
+
+@pytest.mark.network
+def test_preflight_warns_for_missing_observed_dss(example_project, caplog):
+    project = example_project("Example 17 - Unsteady Flow Application", "Diamond")
+    folder = project.project_folder
+    plan, flow = folder / "Diamond.p01", folder / "Diamond.u01"
+    observed = folder / "observed-stage.dss"
+    shutil.copyfile(folder / "Diamond.dss", observed)
+    _set_flow_setting(flow, "Observed DSS Filename", observed.name)
+    observed.unlink()
+
+    assert _missing_preprocess_inputs(project.prj_file, plan, folder / "Diamond.g01", flow) == []
+    assert any(
+        record.levelname == "WARNING"
+        and "observed dss filename" in record.getMessage()
+        and str(observed.resolve()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
 @pytest.mark.network
 def test_missing_flow_text_with_hdf_sidecar_fails_before_launch(example_project, monkeypatch):
     project = example_project("Inline Structure with Gated Spillways", "Inline_3Gates")
@@ -89,7 +177,7 @@ def test_missing_flow_text_with_hdf_sidecar_fails_before_launch(example_project,
 
     launch.assert_not_called()
     assert not result
-    assert "Inline_3Gates.u01" in result.error
+    assert f"Flow File={folder / 'Inline_3Gates.u01'}" in result.error
     assert plan.read_bytes() == original_plan
 
 
@@ -106,8 +194,8 @@ def test_preflight_reports_all_missing_paths(example_project, monkeypatch):
 
     launch.assert_not_called()
     assert not result
-    for name in missing:
-        assert name in result.error
+    assert f"Geom File={project.project_folder / missing[0]}" in result.error
+    assert f"DSS File={project.project_folder / missing[1]}" in result.error
 
 
 @pytest.mark.network

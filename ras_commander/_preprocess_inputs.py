@@ -12,10 +12,10 @@ logger = get_logger(__name__)
 _COMPONENT = re.compile(r"[a-z]\d{1,3}", re.IGNORECASE)
 _UNSTEADY = re.compile(r"\.u\d{1,3}", re.IGNORECASE)
 _ENABLED = {"true", "1", "-1", "yes"}
-_ADVISORY_INPUTS = (
-    "ic file", "initial conditions file", "prior ws filename",
+_ADVISORY_INPUTS = {
+    "ic file", "initial conditions file",
     "dss import file", "dss import filename", "dss input file", "dss input filename",
-)
+}
 
 
 def _input_lines(path: Path) -> list[str]:
@@ -41,30 +41,45 @@ def _file_records(lines):
                 yield label.strip().casefold(), value.strip().strip('"').strip()
 
 
-def _warn_if_missing(owner: Path, label: str, value: str, *, directory: bool = False) -> None:
+def _warn_if_missing(owner: Path, label: str, value: str) -> None:
     if not value:
         return
+    path = None
     try:
         path = _resolve_reference(owner, value)
-        exists = path is not None and (path.is_dir() if directory else path.is_file())
+        if path is not None and path.is_file():
+            return
     except (OSError, ValueError, RuntimeError):
-        # A stale or inaccessible optional path must never refuse launch.
-        exists = False
-    if not exists:
-        logger.warning("Could not locate preprocessing reference %s in %s: %s", label, owner.name, value)
+        pass
+    logger.warning(
+        "Could not locate preprocessing reference %s in %s: %s", label, owner.name, path or value,
+    )
 
 
 def _warn_optional_inputs(owner: Path, records: list[tuple[str, str]]) -> None:
     settings = dict(records)
-    for label in _ADVISORY_INPUTS:
-        _warn_if_missing(owner, label, settings.get(label, ""))
-    if settings.get("use restart", "").casefold() in _ENABLED:
-        _warn_if_missing(owner, "restart filename", settings.get("restart filename", ""))
-    if settings.get("sediment hotstart type", "0") != "0":
-        _warn_if_missing(owner, "sediment hotstart file", settings.get("sediment hotstart file", ""))
+    advisory = set()
+    for label, value in records:
+        if label in _ADVISORY_INPUTS or (
+            label.startswith("observed ") and label.endswith((" dss file", " dss filename"))
+        ):
+            advisory.add((label, value))
 
+    # Older flow files can carry a prior water surface filename without an enable flag.
+    if "use prior ws" not in settings:
+        advisory.add(("prior ws filename", settings.get("prior ws filename", "")))
+    if settings.get("sediment hotstart type", "0") != "0":
+        advisory.add(("sediment hotstart file", settings.get("sediment hotstart file", "")))
+    for label, value in sorted(advisory):
+        _warn_if_missing(owner, label, value)
+
+
+def _gridded_precipitation_inputs(records: list[tuple[str, str]]):
+    """Yield the file or directory references for enabled gridded precipitation."""
+    settings = dict(records)
     if settings.get("precipitation mode", "").casefold() != "enable":
         return
+
     prefix = "precipitation|"
     met = dict(_file_records(
         value[len(prefix):]
@@ -73,12 +88,17 @@ def _warn_optional_inputs(owner: Path, records: list[tuple[str, str]]) -> None:
     ))
     if met.get("mode", "").casefold() != "gridded":
         return
+
     source = met.get("gridded source", "").casefold()
     if source == "dss":
-        _warn_if_missing(owner, "gridded dss filename", met.get("gridded dss filename", ""))
+        yield "Gridded DSS Filename", met.get("gridded dss filename", ""), False
     elif source == "gdal raster file(s)":
-        _warn_if_missing(owner, "gridded gdal filename", met.get("gridded gdal filename", ""))
-        _warn_if_missing(owner, "gridded gdal folder", met.get("gridded gdal folder", ""), directory=True)
+        filename = met.get("gridded gdal filename", "")
+        folder = met.get("gridded gdal folder", "")
+        if filename or not folder:
+            yield "Gridded GDAL Filename", filename, False
+        if folder:
+            yield "Gridded GDAL Folder", folder, True
 
 
 def _missing_preprocess_inputs(
@@ -87,50 +107,83 @@ def _missing_preprocess_inputs(
     geometry_path: Path,
     flow_path: Path | None,
 ) -> list[str]:
-    """Find missing geometry, flow and enabled boundary DSS files for this plan."""
+    """Find missing required file and directory references for the selected plan."""
     missing: dict[str, None] = {}
 
-    def add_reference(owner: Path, label: str, value: str, *, component: bool = False) -> Path | None:
+    def check_path(label: str, candidate: Path, *, directory: bool = False) -> bool:
+        candidate = candidate.absolute()
+        try:
+            exists = candidate.is_dir() if directory else candidate.is_file()
+            if exists:
+                return True
+        except OSError as exc:
+            missing[f"{label}={candidate} ({exc.strerror or type(exc).__name__})"] = None
+            return False
+        missing[f"{label}={candidate}"] = None
+        return False
+
+    def add_reference(
+        owner: Path, label: str, value: str, *, component: bool = False, directory: bool = False,
+    ) -> Path | None:
+        if not value:
+            missing[f"{label} is unset in {owner.absolute()}"] = None
+            return None
         if component and _COMPONENT.fullmatch(value):
             candidate = project_file.with_suffix("." + value.lower())
         else:
-            candidate = _resolve_reference(owner, value)
+            try:
+                candidate = _resolve_reference(owner, value)
+            except (OSError, ValueError, RuntimeError):
+                attempted = owner.parent / value.replace("\\", "/")
+                missing[f"{label}={attempted.absolute()} (could not resolve path)"] = None
+                return None
         if candidate is None:
-            missing[f"{owner.name} ({label}={value})"] = None
-        elif not candidate.is_file():
-            missing[str(candidate)] = None
-        return candidate
+            missing[f"{label}={value} (could not resolve from {owner.absolute()})"] = None
+        elif check_path(label, candidate, directory=directory):
+            return candidate
+        return None
 
-    # The project catalog lists components for all plans. Only the selected
-    # plan's links identify the geometry and flow files used for this launch.
+    # The project catalog lists components for all plans. These checks follow
+    # the selected plan's geometry, active flow file and enabled flow settings.
     plan_records = list(_file_records(_input_lines(plan_file)))
     plan = dict(plan_records)
     geometry_ref = plan.get("geom file")
     if geometry_ref:
-        add_reference(plan_file, "geom file", geometry_ref, component=True)
-    elif not geometry_path.is_file():
-        missing[str(geometry_path)] = None
+        add_reference(plan_file, "Geom File", geometry_ref, component=True)
+    else:
+        check_path("Geom File", geometry_path)
 
-    flow_ref = plan.get("flow file") or plan.get("unsteady file")
-    if flow_ref:
-        flow_path = add_reference(plan_file, "flow file", flow_ref, component=True)
-    elif flow_path is not None and not flow_path.is_file():
-        missing[str(flow_path)] = None
+    if plan.get("flow file"):
+        flow_path = add_reference(plan_file, "Flow File", plan["flow file"], component=True)
+    elif plan.get("unsteady file"):
+        flow_path = add_reference(plan_file, "Unsteady File", plan["unsteady file"], component=True)
+    elif flow_path is not None and not check_path("Flow File", flow_path):
+        flow_path = None
     _warn_optional_inputs(plan_file, plan_records)
 
-    if flow_path is None or not _UNSTEADY.fullmatch(flow_path.suffix) or not flow_path.is_file():
+    if flow_path is None or not _UNSTEADY.fullmatch(flow_path.suffix):
         return list(missing)
 
     lines = _input_lines(flow_path)
+    records = list(_file_records(lines))
+    settings = dict(records)
+    if settings.get("use prior ws", "").casefold() in _ENABLED:
+        add_reference(flow_path, "Prior WS Filename", settings.get("prior ws filename", ""))
+    if settings.get("use restart", "").casefold() in _ENABLED:
+        add_reference(flow_path, "Restart Filename", settings.get("restart filename", ""))
+
+    for label, value, directory in _gridded_precipitation_inputs(records):
+        add_reference(flow_path, label, value, directory=directory)
+
     for block in RasUnsteady._find_boundary_blocks(lines):
         fields = dict(_file_records(lines[block["start_idx"]:block["end_idx"]]))
-        for prefix in ("", "gate "):
-            label = prefix + "dss file"
-            value = fields.get(label, "")
-            if value and fields.get(prefix + "use dss", "").casefold() in _ENABLED:
-                if value.casefold() == "dss" and not (flow_path.parent / value).is_file():
-                    value = project_file.with_suffix(".dss").name
+        for prefix in ("", "Gate "):
+            if fields.get((prefix + "Use DSS").casefold(), "").casefold() in _ENABLED:
+                label = prefix + "DSS File"
+                value = fields.get(label.casefold(), "")
+                if not value or (value.casefold() == "dss" and not (flow_path.parent / value).is_file()):
+                    value = str(project_file.with_suffix(".dss").absolute())
                 add_reference(flow_path, label, value)
 
-    _warn_optional_inputs(flow_path, list(_file_records(lines)))
+    _warn_optional_inputs(flow_path, records)
     return list(missing)
