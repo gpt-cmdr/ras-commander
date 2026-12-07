@@ -62,6 +62,13 @@ class ResultsParser:
         "hec_ras_pipe_solution_unstable": (
             r"^Pipe Flow Solution went unstable in system:\s*\S.*$"
         ),
+        # HEC-RAS 7.0.2 contains these two literals. The intervening text
+        # has not been observed in a native compute record.
+        "hec_ras_unsteady_warmup_termination": (
+            r"^Simulation went unstable at: "
+            r"[^\r\n]*"
+            r"\(Simulation ended in warmup period\)$"
+        ),
     }
 
     # Configurable keyword sets for error/warning detection
