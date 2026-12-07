@@ -24,9 +24,9 @@ Each completed case has 20 solves and 32 pairs. All 12 mode-0 repeat pairs and e
 
 WSE is the maximum absolute water surface elevation difference across the compared time series. Relative discharge is the largest value of peak absolute difference divided by peak absolute baseline discharge, calculated separately for each discharge dataset. The baseline is one core for core-count comparisons and Windows for platform comparisons. Cumulative volume is reported separately from discharge. The table maxima can occur at different locations or times.
 
-### Muncie, p03
+### Muncie, p03 breach-disabled Diffusion Wave
 
-The HEC plan is **Unsteady Run with 2D 50ft Grid**. The source core setting resolved to eight 1D cores and four cores per 2D flow area.
+This Diffusion Wave variant uses the HEC **Unsteady Run with 2D 50ft Grid** plan with its levee breach disabled and detailed output enabled. The source core setting resolved to eight 1D cores and four cores per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -39,7 +39,7 @@ All 172 compared result datasets matched bitwise. The core-count contrasts chang
 
 ### BaldEagleCrkMulti2D, p19
 
-The HEC plan is **SA to 2D Dam Break Run**. The study kept the stock active dam breach. The source core setting resolved to eight 1D cores and eight per 2D flow area.
+The HEC plan is **SA to 2D Dam Break Run**. The study kept the stock active dam breach and enabled detailed output. The source core setting resolved to eight 1D cores and eight per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -50,7 +50,7 @@ The HEC plan is **SA to 2D Dam Break Run**. The study kept the stock active dam 
 
 ### BaldEagleCrkMulti2D, p17
 
-The HEC plan is **2D to 1D No Dam**, a coupled flow case. The source core setting resolved to eight 1D cores and eight per 2D flow area.
+The study used the stock HEC **2D to 1D No Dam** coupled flow plan with its geometry frozen after preparation. The source core setting resolved to eight 1D cores and eight per 2D flow area.
 
 | Contrast | Pairs | Max WSE (ft) | Max relative discharge | Result |
 | --- | ---: | ---: | ---: | --- |
