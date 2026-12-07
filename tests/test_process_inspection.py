@@ -207,6 +207,7 @@ def _plan_inventory(*records, complete=True):
     )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Same-file alias matching uses Windows os.path.samefile")
 def test_plan_match_accepts_windows_same_file_aliases(tmp_path):
     project = tmp_path / "Fox.prj"
     plan = tmp_path / "Fox.p01"
@@ -372,6 +373,7 @@ def test_plan_matcher_ignores_unrelated_unmatchable_engine():
     assert result.query_errors == ()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows drive-letter Path literals")
 def test_plan_matcher_fails_closed_for_unmatchable_engine_with_plan_marker():
     process = _record(
         10,
@@ -1366,6 +1368,31 @@ def test_cancel_exact_terminates_tree_and_leaves_unrelated_process(
     assert unrelated.terminated is False
     assert unrelated.killed is False
     assert RasCmdr.cancel_plan("01", ras_object=ras_obj) is False
+
+
+@pytest.mark.parametrize('wrong_mapper', [False, True])
+def test_cancel_exact_mapper_preprocessor_requires_both_paths(monkeypatch, tmp_path, wrong_mapper):
+    ras_obj = FakeRas(tmp_path)
+    launcher = FakeProcess(10, 'Ras.exe',
+        ['Ras.exe', str(ras_obj.prj_file), str(ras_obj.plan_path)], cwd=str(tmp_path))
+    mapper = tmp_path / ('Other.rasmap' if wrong_mapper else 'Fox.rasmap')
+    engine = FakeProcess(11, 'RasProcess.exe',
+        [r'C:\HEC\RasProcess.exe', 'CompletePreProcess', str(mapper),
+         str(tmp_path / 'Fox.p01.tmp.hdf'), 'Units=US Customary'], cwd=str(tmp_path))
+    unrelated = FakeProcess(20, 'RasProcess.exe',
+        [r'C:\HEC\RasProcess.exe', 'CompletePreProcess', str(tmp_path/'Other.rasmap'),
+         str(tmp_path/'Other.p01.tmp.hdf'), 'Units=US Customary'], cwd=str(tmp_path))
+    launcher._children = [engine]
+    _patch_psutil(monkeypatch, FakePsutil([launcher, engine, unrelated]))
+    result = RasCmdr.cancel_plan_exact('01', ras_object=ras_obj)
+    if wrong_mapper:
+        assert result.cancellation_attempted is False
+        assert result.quiescence_confirmed is None
+        assert not launcher.terminated and not engine.terminated
+    else:
+        assert result.quiescence_confirmed is True
+        assert {p.pid for p in result.stopped} == {10, 11}
+    assert not unrelated.terminated and not unrelated.killed
 
 
 def test_cancel_exact_never_signals_shared_cwd_marker_without_project_identity(
