@@ -1,31 +1,25 @@
 # Reproduce a 2D mesh across runs
 
-For an HEC-RAS equivalence test, generate or verify a current native geometry HDF once. Save that file as a reference, record its SHA-256, and copy it into each working project. Compare the prepared geometry in each run with that reference before comparing cell-indexed or face-indexed results.
+Identical geometry inputs can yield two meshes if HEC-RAS reuses a stored mesh in one run and rebuilds it in another. Forced HEC-RAS 7.0.2 rebuilds on different machines matched bit for bit in our tests. For equivalence testing, pin a verified native geometry HDF by SHA-256 and reuse a copy in every working project.
 
 ## Why an unchanged project can produce a different mesh
-
-HEC-RAS can reuse the computational mesh stored in `*.g##.hdf` or generate one from the geometry inputs. A comparison can show different connectivity if one run retains an older mesh and another builds a new mesh, even with identical computation points, perimeter, and breakline coordinates.
 
 In a controlled 7.0.2 test based on HEC's BaldEagleCrkMulti2D example, changing `Storage Area 2D PointsPerimeterTime` by one second switched preprocessing from retaining a 54,636-face legacy mesh to building a 54,655-face mesh. The staged file modification time and numerical inputs stayed fixed. All forced rebuilds on the two test hosts had identical ordered topology and breakline arrays. The rebuild added 19 faces while the physical cell count stayed fixed. The cache decision reproduced the mesh difference. The precise staging trigger in an earlier run remains unknown.
 
 ### How HEC-RAS checks the cached mesh
 
-The dated reuse check requires a readable named 2D flow area in the geometry HDF with a mesh-group `Version` string that matches `1.0` exactly. This group version identifies the mesh schema. The HDF root can record a different HEC-RAS release. With the required group present, HEC-RAS compares its `Data Date` with the date supplied by the caller.
+Our tests and analysis found that HEC-RAS checks the named 2D flow area and its mesh version before comparing the stored `Data Date` with the date supplied by the caller.
 
-| HEC-RAS release | Date comparison |
+| HEC-RAS release | Observed date comparison |
 | --- | --- |
-| 7.0.1 | String equality with `StringComparison.CurrentCultureIgnoreCase` |
-| 7.0.2 | Exact `DateTime.Equals` comparison after both date strings pass through `DSS.ConvertFromDSSDateTime` |
+| 7.0.1 | Compares the stored and supplied dates as text, ignoring case. |
+| 7.0.2 | Interprets both values as dates and requires an exact match. Equivalent spellings can match, such as an omitted `:00` seconds field or `24:00` for midnight at the start of the next day. |
 
-In 7.0.2, the parser removes spaces and colons. An omitted zero seconds field, an explicit `.000`, and DSS `24:00:00` for midnight at the start of the next day can compare equal to other forms of the same time. An unrecognized three-letter month can resolve to January. Date and number parsing still use the current culture.
+With the area and version present, a missing stored date and an empty supplied date count as matching in 7.0.2. Verify the compiled topology when dates are missing or invalid. The observed comparison uses the date values with zero time tolerance and no time-zone or filesystem modification time adjustment. `RasPreprocess.preprocess_plan(clear_existing=True)` clears stale plan preprocessing files. Refreshing those files can preserve the geometry mesh cache.
 
-If the group and version checks pass, an absent `Data Date` uses the fallback string `No Date`. That fallback and an empty caller date both parse to `DateTime.MinValue` and count as a cache hit in 7.0.2. Their strings differ under the 7.0.1 check. Verify the compiled topology when dates are missing or invalid.
+### Record the build path
 
-The equality check has zero time tolerance and uses the date values without time-zone conversion or a filesystem modification time check. `RasPreprocess.preprocess_plan(clear_existing=True)` clears stale plan preprocessing files. Refreshing those files can preserve the geometry mesh cache.
-
-### Process architecture can also affect mesh generation
-
-The 7.0.1 mesh reproduction found arithmetic differences between execution paths near triangulation thresholds. The 32-bit `Ras.exe` in-process path uses x87 extended precision for 2D flow areas of up to 5,500 cells. The 64-bit RAS Mapper path uses binary64 arithmetic. A 32-bit caller can forward larger areas to the 64-bit `PipeServer.exe`. The 7.0.2 controlled rebuilds above used the same headless path and produced the same mesh on both hosts. Record the executable, bitness, and HEC-RAS build when qualifying a reference. The HEC-RAS 7.0.2 unsteady solver applies `Computation Reproducibility Mode` after it receives the compiled geometry. Verify the mesh separately when comparing solver modes.
+The fast-mesh reproduction of HEC-RAS 7.0.1 found that mesh results can depend on which HEC-RAS process builds the mesh. Record whether the reference came from the GUI or a headless workflow, along with the HEC-RAS build. HEC-RAS 7.0.2 applies `Computation Reproducibility Mode` in the unsteady solver after it receives the compiled geometry. Verify the mesh separately when comparing solver modes.
 
 For HEC's descriptions of computation points, triangulation, and the minimum face-length ratio, see [Development of the 2D Computational Mesh](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/development-of-a-2d-or-combined-1d-2d-model/development-of-the-2d-computational-mesh) and [2D Flow Areas](https://www.hec.usace.army.mil/confluence/rasdocs/rmum/7.0/geometry-data/2d-flow-areas).
 
