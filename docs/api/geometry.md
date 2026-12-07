@@ -871,8 +871,11 @@ Lateral structure parsing and modification.
 - `delete_lateral_structures(geom_file, river, reach, stations)` - Remove Type 6
   lateral weir blocks at the exact station identifiers in one reach. Pass a
   sequence of station strings. The method validates every station before it
-  replaces the geometry file and returns the backup path. Update any affected
-  plan and unsteady flow references before preprocessing.
+  replaces the geometry file and returns the backup path. It raises when a
+  removed block contains a record outside lateral-structure grammar, or when an
+  unsteady flow file used with this geometry has a boundary condition at a
+  removed lateral. After the geometry write, it removes plan breach blocks at
+  the removed stations and leaves a unique `.bak` backup of each edited plan.
 
 ## GeomStorage
 

@@ -85,6 +85,108 @@ def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
     assert source.read_bytes() == source_bytes
 
 
+def _project_bytes(project: Path) -> dict:
+    return {path: path.read_bytes() for path in project.iterdir() if path.is_file()}
+
+
+def test_delete_lateral_rejects_unrecognized_record_in_block(tmp_path):
+    project = Path(RasExamples.extract_project("Muncie", output_path=tmp_path))
+    geom_file = project / "Muncie.g04"
+    marker = b"Lateral Weir Distance=175"
+    original = geom_file.read_bytes().replace(marker, marker + b"\r\nUnknown Record=1", 1)
+    geom_file.write_bytes(original)
+    before = _project_bytes(project)
+
+    with pytest.raises(ValueError, match="unrecognized record 'Unknown Record=1'"):
+        GeomLateral.delete_lateral_structures(geom_file, "White", "Muncie", ["7300"])
+    assert _project_bytes(project) == before
+
+
+EOF_SETTINGS = (
+    "Use User Specified Reach Order=0\n"
+    "GIS Ratio Cuts To Invert=-1\n"
+    "GIS Limit At Bridges=0\n"
+    "Composite Channel Slope=5\n"
+)
+EOF_FIXTURE = (
+    "Geom Title=Lateral at end of file\n"
+    "Program Version=5.00\n"
+    "River Reach=Test River      ,Test Reach      \n"
+    "Type RM Length L Ch R = 1 ,200     ,100,100,100\n"
+    "#Sta/Elev= 2 \n"
+    "       0     100      10     100\n"
+    "\n"
+    "Type RM Length L Ch R = 6 ,150     ,,,\n"
+    "Node Last Edited Time=Dec/26/2019 14:44:23\n"
+    "Lateral Weir Pos= 0 \n"
+    "Lateral Weir End=                ,                ,        ,Pond            \n"
+    "Lateral Weir Distance=0\n"
+    "Lateral Weir SE= 2 \n"
+    "       0     105      10     105\n"
+    "LW Div RC= 0 ,False,\n"
+    "\n"
+)
+
+
+def test_delete_last_lateral_preserves_end_of_file_settings(tmp_path):
+    # Older geometries end the last reach without LCMann Time= or Chan Stop Cuts=.
+    geom_file = tmp_path / "eof.g01"
+    geom_file.write_text(EOF_FIXTURE + EOF_SETTINGS, encoding="utf-8")
+
+    GeomLateral.delete_lateral_structures(geom_file, "Test River", "Test Reach", ["150"])
+
+    after = geom_file.read_text(encoding="utf-8")
+    assert after == EOF_FIXTURE.split("Type RM Length L Ch R = 6")[0] + EOF_SETTINGS
+
+    # An unknown trailing record is not deleted as part of the lateral.
+    geom_file.write_text(EOF_FIXTURE + "Future Setting=1\n", encoding="utf-8")
+    before = geom_file.read_bytes()
+    with pytest.raises(ValueError, match="unrecognized record 'Future Setting=1'"):
+        GeomLateral.delete_lateral_structures(geom_file, "Test River", "Test Reach", ["150"])
+    assert geom_file.read_bytes() == before
+
+
+def test_delete_lateral_refuses_unsteady_boundary_reference(tmp_path):
+    project = Path(RasExamples.extract_project("Lateral Strcuture with Gates", output_path=tmp_path))
+    geom_file = project / "TwoGateGrps.g01"
+    before = _project_bytes(project)
+
+    with pytest.raises(ValueError, match=r"Unsteady boundary conditions .*TwoGateGrps\.u01 line"):
+        GeomLateral.delete_lateral_structures(geom_file, "Beaver Creek", "Kentwood", ["5.4"])
+    assert _project_bytes(project) == before
+
+
+def test_delete_lateral_removes_plan_breach_blocks(tmp_path):
+    project = Path(RasExamples.extract_project("Muncie", output_path=tmp_path))
+    geom_file = project / "Muncie.g01"
+    p01 = project / "Muncie.p01"
+    # A non-UTF-8 byte outside the breach block must survive the plan edit.
+    p01_original = p01.read_bytes().replace(b"Plan Title=", b"Plan Title=caf\xe9 ", 1)
+    p01.write_bytes(p01_original)
+    existing_backup = project / "Muncie.p01.bak"
+    existing_backup.write_bytes(b"older backup")
+    others = {path: path.read_bytes() for path in project.glob("Muncie.p0[2-9]")}
+
+    lines = p01_original.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines)
+                 if line.startswith(b"Breach Loc=") and b",7300    ," in line)
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith(b"Breach Loc="))
+
+    backup = GeomLateral.delete_lateral_structures(geom_file, "White", "Muncie", ["7300"])
+
+    assert b"Type RM Length L Ch R = 6 ,7300" in backup.read_bytes()
+    assert b"Type RM Length L Ch R = 6 ,7300" not in geom_file.read_bytes()
+    assert p01.read_bytes() == b"".join(lines[:start] + lines[end:])
+    assert existing_backup.read_bytes() == b"older backup"
+    assert (project / "Muncie.p01.bak1").read_bytes() == p01_original
+    assert {path: path.read_bytes() for path in project.glob("Muncie.p0[2-9]")} == others
+
+    from ras_commander.RasBreach import RasBreach
+
+    stations = [block.location.station for block in RasBreach._read_breach_blocks_internal(p01)]
+    assert "7300" not in stations and {"13214", "12300"} <= set(stations)
+
+
 def _write_geom_file(tmp_path: Path, lines: list[str]) -> Path:
     geom_file = tmp_path / "connections.g01"
     geom_file.write_text("".join(lines), encoding="utf-8")
