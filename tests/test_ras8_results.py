@@ -158,6 +158,15 @@ def test_summary_and_times(result_file):
     assert str(times.dtype) == "datetime64[ns]"
 
 
+def test_dotnet_ticks_convert_without_overflow():
+    # Converted relative to 1970, so pandas 2 nanosecond Timestamps do not overflow.
+    from ras_commander.ras8.Ras8Results import _ticks
+
+    assert _ticks(START_TICKS) == pd.Timestamp("2000-01-01")
+    assert _ticks(639321404770715888) == pd.Timestamp("2026-12-06 07:54:37.0715888")
+    assert _ticks(START_TICKS).unit == "ns"
+
+
 def test_mesh_geometry(result_file):
     cells = Ras8Results.get_mesh_cells(result_file, include_geometry=False)
     assert [(c, str(d)) for c, d in cells.dtypes.items()] == _schema("ras8_mesh_cells")

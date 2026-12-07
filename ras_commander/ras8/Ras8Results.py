@@ -59,7 +59,9 @@ logger = get_logger(__name__)
 ResultInput = Union[str, Path, object]
 
 BASE_BLOCK = "Base Output"
-_DOTNET_EPOCH = pd.Timestamp("0001-01-01")
+# .NET ticks (100 ns since 0001-01-01) at the Unix epoch. Converting relative to
+# 1970 keeps the arithmetic inside pandas 2 nanosecond Timestamps.
+_UNIX_EPOCH_TICKS = 621355968000000000
 
 #: Public variable name -> (stored dataset, element kind). ``water_surface`` is derived.
 MESH_VARIABLES = {
@@ -114,8 +116,8 @@ class _Magnitude:
 
 
 def _ticks(value) -> pd.Timestamp:
-    """Convert .NET ticks (100 ns since 0001-01-01) to a Timestamp."""
-    return _DOTNET_EPOCH + pd.Timedelta(microseconds=int(value) // 10)
+    """Convert .NET ticks (100 ns since 0001-01-01) to a nanosecond Timestamp."""
+    return pd.Timestamp((int(value) - _UNIX_EPOCH_TICKS) * 100, unit="ns")
 
 
 class Ras8Results:
