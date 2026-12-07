@@ -771,7 +771,9 @@ def _resolve_hecras_source(
     return version_label, directory, wine_config
 
 
-def _clone_wine_prefix(source: Path, destination: Path, timeout: float) -> None:
+def _clone_wine_prefix(
+    source: Path, destination: Path, timeout: Optional[float]
+) -> None:
     """Create isolated copy-on-write Wine state; never share a writable prefix."""
     if not (source / "drive_c").is_dir():
         raise FileNotFoundError(f"Configured Wine prefix is incomplete: {source}")
@@ -790,10 +792,10 @@ def _clone_wine_prefix(source: Path, destination: Path, timeout: float) -> None:
 
 
 def _stage_runtime(
-    stage: Path, hecras_source: Path, wine_config: Any, timeout: float
+    stage: Path, hecras_source: Path, wine_config: Any, timeout: Optional[float]
 ) -> tuple[Path, Path, Any]:
     """Stage the packaged helper, GDAL view, native HDF libraries, and Wine state."""
-    if timeout <= 0:
+    if timeout is not None and timeout <= 0:
         raise subprocess.TimeoutExpired(["terrain-runtime-stage"], timeout)
     hecras_dir = hecras_source
     run_config = wine_config
@@ -951,12 +953,12 @@ class _WindowsJob:
 
 def run_owned_process(
     command: Sequence[str],
-    timeout: float,
+    timeout: Optional[float],
     cwd: Path,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess[str]:
     """Run a process with bounded ownership and terminate only its descendants."""
-    if timeout <= 0:
+    if timeout is not None and timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
     is_windows = platform.system() == "Windows"
     creationflags = 0
@@ -1014,7 +1016,7 @@ def _run_helper(
     wine_config: Any,
     request: dict[str, Any],
     stage: Path,
-    timeout: float,
+    timeout: Optional[float],
     invocations: Optional[list[dict[str, Any]]] = None,
     expected_output: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -1618,11 +1620,28 @@ def _cleanup_stage(stage: Path) -> None:
     shutil.rmtree(stage, ignore_errors=False)
 
 
+def _remaining_timeout(timeout: Optional[float], started: float) -> Optional[float]:
+    if timeout is None:
+        return None
+    return timeout - (time.monotonic() - started)
+
+
 def prepare_modification_tin(
-    rasmap_path: Path, terrain_hdf: Path, layer_name: str, release: str,
-    operation: str, stage: Path, timeout: float,
+    rasmap_path: Path,
+    terrain_hdf: Path,
+    layer_name: str,
+    release: str,
+    operation: str,
+    stage: Path,
+    timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     """Build the release-specific development TIN for a qualified modification layer."""
+    if timeout is not None:
+        if isinstance(timeout, bool):
+            raise ValueError("timeout must be finite and positive")
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
     started = time.monotonic()
     from ..RasMap import RasMap
 
@@ -1636,14 +1655,14 @@ def prepare_modification_tin(
         raise ValueError("Preparing a terrain modification requires one matching registered terrain")
     stage.mkdir()
     helper, hecras_dir, run_config = _stage_runtime(
-        stage, hecras_source, wine_config, timeout - (time.monotonic() - started)
+        stage, hecras_source, wine_config, _remaining_timeout(timeout, started)
     )
     response = _run_helper(
         helper, hecras_dir, run_config,
         {"schema_version": SCHEMA_VERSION, "operation": operation,
          "rasmap_path": _helper_path(rasmap_path), "terrain_hdf_path": _helper_path(terrain_hdf),
          "terrain_name": str(selected[0]["name"]), "layer_name": layer_name},
-        stage, timeout - (time.monotonic() - started),
+        stage, _remaining_timeout(timeout, started),
     )
     return response["prepared_tin"]
 
