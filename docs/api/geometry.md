@@ -41,6 +41,9 @@ cleared = RasMap.clear_geometry_percent_impervious(geometry)
 print(cleared["before"])
 ```
 
+`RasMap.set_geometry_association(..., percent_impervious_hdf_path=...)` sets
+the same association; after the clear, `get_geometry_association()` reports no
+`percent_impervious_hdf_path`.
 The return value lists the removed attributes by HDF group in `before`.
 An empty `after` confirms that the percent-impervious association was cleared.
 The existing property tables still contain values from the previous associations.

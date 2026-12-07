@@ -1,11 +1,16 @@
 """Percent-impervious association clearing on a public HEC-RAS example."""
 
+from pathlib import Path
+
 import h5py
 import numpy as np
 import pytest
 
 from ras_commander import RasExamples, RasMap
-from ras_commander.dotnet.clr_bootstrap import find_hecras_install
+from ras_commander._geometry_association import (
+    GEOMETRY_ASSOCIATION_FIELDS,
+    read_geometry_association,
+)
 
 _AREA = "/Geometry/2D Flow Areas/BaldEagleCr"
 _LINK_SUFFIXES = ("Filename", "Layername", "File Date", "Date Last Modified")
@@ -43,11 +48,14 @@ def _roughness_data(handle):
 
 
 def test_clear_bald_eagle_percent_impervious_preserves_roughness(tmp_path):
+    # The clear is a pure h5py edit, so only the public example archive is
+    # required; HEC-RAS and RasMapperLib are not.
     try:
-        find_hecras_install()
-    except FileNotFoundError:
-        pytest.skip("HEC-RAS with RasMapperLib is unavailable")
-    project = RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path)
+        project = Path(
+            RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path)
+        )
+    except Exception as exc:
+        pytest.skip(f"Official example archive unavailable: {exc}")
     geometry = project / "BaldEagleDamBrk.g09.hdf"
     landcover = project / "Land Classification" / "LandCover.hdf"
     rasmap = project / "BaldEagleDamBrk.rasmap"
@@ -128,3 +136,35 @@ def test_clear_percent_impervious_restores_a_nested_only_link_on_failure(
         f"{_AREA}/Percent Impervious": {attr: "land-cover.hdf"}
     }
     assert result["after"] == {}
+
+
+def test_clear_uses_the_setter_association_key(tmp_path):
+    """Set and clear share one GEOMETRY_ASSOCIATION_FIELDS entry."""
+    field = GEOMETRY_ASSOCIATION_FIELDS["percent_impervious_hdf_path"]
+    geometry = tmp_path / "model.g01.hdf"
+    landcover = tmp_path / "LandCover.hdf"
+    landcover.write_bytes(b"sidecar")
+    with h5py.File(geometry, "w") as handle:
+        root = handle.create_group("Geometry")
+        root.attrs["Land Cover Filename"] = "LandCover.hdf"
+        root.attrs[field["filename_attr"]] = "LandCover.hdf"
+        root.attrs[field["layer_attr"]] = "LandCover"
+        root.attrs[field["date_attr"]] = "01Jan2026 00:00:00"
+        for name in field["extra_date_attrs"]:
+            root.attrs[name] = "01Jan2026 00:00:00"
+        handle.create_group(f"{_AREA}/Percent Impervious")
+    assert read_geometry_association(geometry)["percent_impervious_hdf_path"]
+
+    result = RasMap.clear_geometry_percent_impervious(geometry)
+
+    assert set(result["before"]["/Geometry"]) == {
+        field["filename_attr"],
+        field["layer_attr"],
+        field["date_attr"],
+        *field["extra_date_attrs"],
+    }
+    assert result["after"] == {}
+    association = read_geometry_association(geometry)
+    assert not association["percent_impervious_hdf_path"]
+    assert association["landcover_hdf_path"]
+    assert landcover.read_bytes() == b"sidecar"

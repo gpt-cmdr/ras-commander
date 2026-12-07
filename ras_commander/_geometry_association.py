@@ -833,23 +833,35 @@ def _protect_windows_backup_acl(source: Path, backup: Path) -> None:
 
 def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
     """Remove infiltration association metadata from a cloned geometry HDF."""
-    record = _clear_geometry_layer_association(
-        hdf_path, "Infiltration", association_key="infiltration_hdf_path"
-    )
+    record = _clear_geometry_layer_association(hdf_path, "infiltration_hdf_path")
     return record["geometry_hdf"]
 
 
 def clear_geometry_percent_impervious(hdf_path: PathLike) -> dict:
     """Remove percent-impervious association metadata from a cloned geometry HDF."""
-    return _clear_geometry_layer_association(hdf_path, "Percent Impervious")
+    return _clear_geometry_layer_association(hdf_path, "percent_impervious_hdf_path")
 
 
-def _clear_geometry_layer_association(
-    hdf_path: PathLike, family: str, *, association_key: str | None = None
-) -> dict:
-    """Clear one layer's attributes with an in-place backup and byte rollback."""
+def _clear_association_attr_names(association_key: str) -> tuple[str, str]:
+    """Return the HDF attribute family and names cleared for one association.
+
+    The names come from ``GEOMETRY_ASSOCIATION_FIELDS``, the same table the
+    setters and readers use, plus the ``<family> Date Last Modified`` copy
+    that RAS Mapper writes on compiled 2D-area groups for every family.
+    """
+    field = GEOMETRY_ASSOCIATION_FIELDS[association_key]
+    family = field["filename_attr"].removesuffix(" Filename")
+    names = [field["filename_attr"], field["layer_attr"], field["date_attr"]]
+    names.extend(field.get("extra_date_attrs", ()))
+    names.append(f"{family} Date Last Modified")
+    return family, tuple(dict.fromkeys(names))
+
+
+def _clear_geometry_layer_association(hdf_path: PathLike, association_key: str) -> dict:
+    """Clear one association's attributes with an in-place backup and byte rollback."""
     import h5py
 
+    family, attr_names = _clear_association_attr_names(association_key)
     label = family.lower()
     backup_label = label.replace(" ", "-")
     if not re.search(r"\.g\d{2}\.hdf$", Path(hdf_path).name, re.IGNORECASE):
@@ -870,11 +882,6 @@ def _clear_geometry_layer_association(
         if geometry.file.id != handle.id:
             raise ValueError("/Geometry must be a directly linked, file-owned HDF group")
         return geometry
-
-    attr_names = tuple(
-        f"{family} {suffix}"
-        for suffix in ("Filename", "Layername", "File Date", "Date Last Modified")
-    )
 
     def owned_member(group, name):
         # Inspect each link before dereferencing it: a soft or external link
@@ -994,9 +1001,7 @@ def _clear_geometry_layer_association(
                                 del group.attrs[name]
                 with h5py.File(path, "r") as handle:
                     record["after"] = snapshot(handle)
-                if record["after"] or (
-                    association_key and read_geometry_association(path).get(association_key)
-                ):
+                if record["after"] or read_geometry_association(path).get(association_key):
                     raise RuntimeError(f"{label} association remained after clearing")
                 flush_original()
             backup_path.unlink()

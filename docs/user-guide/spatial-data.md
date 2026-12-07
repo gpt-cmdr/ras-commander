@@ -274,6 +274,12 @@ time geometry preprocessing or `RasMap.recompute_property_tables()` runs.
 `RasProcess.validate_geometry_association_cli()` cannot check this slot
 because RasProcess.exe has no argument for it.
 
+To remove the association again, call
+`RasMap.clear_geometry_percent_impervious()` on an independent copy of the
+geometry HDF. It clears the same `percent_impervious_hdf_path` entry and keeps
+the Manning's n association. See
+[Clearing a percent-impervious association](../api/geometry.md#clearing-a-percent-impervious-association).
+
 ```python
 from pathlib import Path
 from ras_commander import RasMap

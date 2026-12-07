@@ -161,6 +161,17 @@ DSS backend. Read the `boundaries_df` column correction before upgrading.
   dates. With HEC-RAS 6.6 on the Muncie example, geometry preprocessing then
   wrote the per-cell `Percent Impervious` dataset with each cell's class
   value.
+- **Geometry associations can clear % Impervious.**
+  `RasMap.clear_geometry_percent_impervious()` removes the % Impervious
+  association from an independent copy of a compiled geometry HDF and returns
+  the removed attributes by HDF group in `before`. It uses the same
+  `percent_impervious_hdf_path` association entry as the setter, so
+  `get_geometry_association()` reports no % Impervious path afterward. The
+  Manning's n association, the shared land-cover file and its `.rasmap`
+  registration are unchanged. `RasMap.clear_geometry_infiltration()` shares the
+  same backup, byte rollback and verification, and now also removes the
+  association attributes stored on the compiled `Infiltration` group of each
+  2D flow area. Rebuild the native property tables after either clear.
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux

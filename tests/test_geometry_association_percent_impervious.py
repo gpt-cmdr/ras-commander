@@ -444,3 +444,17 @@ def test_native_percent_impervious_reaches_2d_cells(tmp_path):
     expected = np.array([expected_by_id[int(code)] for code in classes])
     np.testing.assert_allclose(values, expected)
     assert values.max() > 0.0
+
+    # The clear removes exactly what the native setter and preprocessor wrote,
+    # through the same association key, and keeps the Manning's n link.
+    cleared = RasMap.clear_geometry_percent_impervious(geometry_hdf)
+    assert "/Geometry" in cleared["before"]
+    assert f"/{area}/Percent Impervious" in cleared["before"]
+    assert cleared["after"] == {}
+    association = RasMap.get_hdf_geometry_association(geometry_hdf)
+    assert not association["percent_impervious_hdf_path"]
+    assert Path(association["landcover_hdf_path"]) == landcover.resolve()
+    with h5py.File(geometry_hdf, "r") as hdf:
+        np.testing.assert_array_equal(
+            hdf[f"{area}/Percent Impervious/Percent Impervious"][()], values
+        )
