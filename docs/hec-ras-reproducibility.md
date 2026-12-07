@@ -80,7 +80,14 @@ All 12 core-count and platform pairs also had wet/dry differences at some cell-t
 
 This study variant derives from **Single 2D area with Bridges FEQ**. It retains seven bridge openings and uses Diffusion Wave.
 
-The first one-core mode-0 repeat pair matched bitwise on each platform, across all 216 result datasets. Two Linux runs with identical settings at eight cores and mode 0 differed in 82 of 216 datasets. The pair fails L1 and meets L2, with maximum WSE difference of 0.00018311 ft against 0.01 ft and relative discharge difference of 0.00000812% against 0.1%. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Because the fixed-mode repeats already varied, this comparison cannot attribute the difference to the change in mode. Wet/dry extent matched in both eight-core pairs.
+| Mode-0 repeat setup | Pairs | Differing datasets per pair | Max WSE (ft) | Max relative discharge | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Windows, one core | 1 | 0/216 | 0 | 0% | Meets L1 |
+| Windows, eight cores | 0 | — | — | — | Pending (r2 void: disk full) |
+| Linux, one core | 3 | 0/216 | 0 | 0% | Meets L1 |
+| Linux, eight cores | 1 | 82/216 | 0.00018311 | 0.00000812% | Fails L1, meets L2 |
+
+On Linux, all three one-core pairs matched bitwise. At eight cores, the first pair differed at identical settings and met the L2 limits of 0.01 ft WSE and 0.1% relative discharge. One Linux mode-0 versus mode-1 pair at eight cores also meets L2, with 0.00067139 ft WSE difference and 0.00001320% relative discharge difference. Because the fixed-mode repeats already varied, this comparison cannot attribute the difference to the change in mode. Wet/dry extent matched in both eight-core pairs.
 
 **Pending.** The full core-count and platform comparison is in progress.
 
