@@ -44,6 +44,13 @@ class ResultsParser:
         "hec_ras_write_attribute_precheck_missing_geometry_layer": (
             r"^WRITE ATTR ERROR: ERROR: Geometry/[A-Za-z ]+ not found in WriteAttributePreCheck$"
         ),
+        # HEC-RAS reports a time-step coupling residual with its river, reach,
+        # and station even when the simulation continues to completion.
+        "hec_ras_1d_2d_coupling_flow_residual": (
+            r"^\d{2}[A-Z]{3}\d{4}\s+\d{2}:\d{2}:\d{2}\s+1D/2D Flow error\s+"
+            r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?\s+"
+            r"[^:\r\n]+\s+\d+(?:\.\d+)?\*?$"
+        ),
     }
 
     # Observed fatal records take precedence over generic metric exclusions.
