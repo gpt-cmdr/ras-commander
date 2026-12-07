@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import h5py
+import pytest
 
 from ras_commander.RasCmdr import RasCmdr
 from ras_commander.results.ResultsParser import ResultsParser
@@ -162,17 +163,24 @@ def test_completed_hdf_with_coupling_flow_diagnostic_passes_verification(tmp_pat
     assert RasCmdr._verify_completion(hdf_path, check_errors=True) is True
 
 
-def test_coupling_flow_diagnostic_does_not_hide_solver_termination(tmp_path):
-    hdf_path = tmp_path / "coupled-terminated.p01.hdf"
-    _write_plan_hdf(
-        hdf_path,
-        COUPLING_FLOW_DIAGNOSTIC + "\nUnsteady Flow Simulation Terminated.\nComplete Process\t1:00\n",
-    )
+@pytest.mark.parametrize(
+    "failure_record",
+    [
+        "Unsteady Flow Simulation Terminated.",
+        "Pipe Flow Solution went unstable in system: Example Network",
+        "Unsteady solver aborted.",
+        "Unsteady solver terminated abnormally.",
+        "Fatal error in unsteady solver.",
+        "Error: unable to read coupling data.",
+    ],
+)
+def test_coupling_flow_diagnostic_does_not_hide_solver_failure(tmp_path, failure_record):
+    messages = f"{COUPLING_FLOW_DIAGNOSTIC}\n{failure_record}\nComplete Process\t1:00\n"
+    hdf_path = tmp_path / "coupled-failure.p01.hdf"
+    _write_plan_hdf(hdf_path, messages)
 
-    parsed = ResultsParser.parse_compute_messages(
-        COUPLING_FLOW_DIAGNOSTIC + "\nError: unable to read coupling data.\n"
-    )
+    parsed = ResultsParser.parse_compute_messages(messages)
 
-    assert parsed["error_count"] == 1
+    assert parsed["error_count"] >= 1
     assert parsed["warning_count"] == 1
     assert RasCmdr._verify_completion(hdf_path, check_errors=True) is False
