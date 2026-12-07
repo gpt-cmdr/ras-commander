@@ -295,6 +295,7 @@ class GeomStorage:
 
         Remove geometry references first. Update affected plan and unsteady flow
         references, including initial storage elevations, before preprocessing.
+        Reinitialize any loaded project to refresh its geometry metadata.
 
         Args:
             geom_file: Plain-text geometry file to update in place.
@@ -318,7 +319,8 @@ class GeomStorage:
             raise ValueError("Supply unique storage area names")
 
         path = Path(geom_file)
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
         selected = {}
         for start, end, block in GeomStorage._iter_storage_area_blocks(lines):
             name = GeomStorage._extract_storage_area_name(block[0])
@@ -363,7 +365,7 @@ class GeomStorage:
 
         for start, end in sorted(selected.values(), reverse=True):
             del lines[start:end]
-        return GeomParser.safe_write_geometry(path, lines)
+        return GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
 
     @staticmethod
     def _find_section_end(block_lines: List[str], keyword_idx: int) -> int:

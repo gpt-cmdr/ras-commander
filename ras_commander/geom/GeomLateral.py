@@ -1339,6 +1339,7 @@ class GeomLateral:
         """Remove Type 6 lateral weir blocks from one river reach.
 
         Update affected plan and unsteady flow references before preprocessing.
+        Reinitialize any loaded project to refresh its geometry metadata.
 
         Args:
             geom_file: Plain-text geometry file to update in place.
@@ -1361,7 +1362,8 @@ class GeomLateral:
             raise ValueError("Supply unique lateral station identifiers")
 
         path = Path(geom_file)
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
         station_key = "Type RM Length L Ch R"
         station_prefix = f"{station_key} ="
         reach_terminators = (*GeomLateral.CONNECTION_BLOCK_TERMINATORS,
@@ -1394,7 +1396,7 @@ class GeomLateral:
 
         for start, end in sorted(found.values(), reverse=True):
             del lines[start:end]
-        return GeomParser.safe_write_geometry(path, lines)
+        return GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
 
     @staticmethod
     @log_call

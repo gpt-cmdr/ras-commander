@@ -58,8 +58,10 @@ def test_delete_reach_lateral_structures(bald_eagle_project, tmp_path):
 def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
     source = bald_eagle_project / "BaldEagleDamBrk.g10"
     geom_file = tmp_path / source.name
-    shutil.copy2(source, geom_file)
-    original = geom_file.read_bytes()
+    source_bytes = source.read_bytes()
+    description = b"Geom Desc=Example geometry with a Windows-encoded caf\xe9\r\n"
+    original = source_bytes.replace(b"Viewing Rectangle=", description + b"Viewing Rectangle=", 1)
+    geom_file.write_bytes(original)
 
     with pytest.raises(ValueError, match="still referenced"):
         GeomStorage.delete_storage_areas(geom_file, ["193"])
@@ -71,6 +73,7 @@ def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
         geom_file, "Bald Eagle Cr.", "Lock Haven", BALD_EAGLE_LATERALS
     )
     without_laterals = geom_file.read_bytes()
+    assert description in without_laterals
     backup = GeomStorage.delete_storage_areas(geom_file, ["193", "LockHaven"])
     assert backup.read_bytes() == without_laterals
     areas = GeomStorage.get_storage_areas(geom_file, exclude_2d=False)
@@ -78,7 +81,8 @@ def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
     assert areas.Is2D.tolist() == [True]
     assert b"Reach Upstream Storage Area=Upstream2D" in geom_file.read_bytes()
     assert b"BC Line Name=USFlow" in geom_file.read_bytes()
-    assert source.read_bytes() == original
+    assert description in geom_file.read_bytes()
+    assert source.read_bytes() == source_bytes
 
 
 def _write_geom_file(tmp_path: Path, lines: list[str]) -> Path:
