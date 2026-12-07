@@ -57,6 +57,9 @@ def _seed_project(tmp_path: Path) -> _FakeRasProject:
         "Proj Title=PreprocessProject\n",
         encoding="utf-8",
     )
+    (project.project_folder / "PreprocessProject.g03").write_text(
+        "Geom Title=Preprocess Test\n", encoding="utf-8",
+    )
     (project.project_folder / "PreprocessProject.p01").write_text(
         "Plan Title=Preprocess Test\nGeom File=g03\n",
         encoding="utf-8",

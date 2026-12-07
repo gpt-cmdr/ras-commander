@@ -846,6 +846,18 @@ def _install_fake_rasmapper_scripting(monkeypatch):
     monkeypatch.setitem(sys.modules, "RasMapperLib", fake_rasmapper)
     monkeypatch.setitem(sys.modules, "RasMapperLib.Scripting", fake_scripting)
 
+    def run_in_fake_worker(hdf_path, command_paths, hecras_dir=None):
+        # Stand-in for the isolated worker; the real command runs out of process.
+        command = FakeSetGeometryAssociationCommand()
+        command.GeometryFilename = str(hdf_path)
+        for name, path in command_paths.items():
+            setattr(command, name, str(path))
+        command.Execute(None)
+
+    monkeypatch.setattr(
+        geom_mesh_module, "_run_geometry_association_command", run_in_fake_worker
+    )
+
 
 class TestRemoveShortPerimeterSegments:
     """Test greedy forward pass perimeter simplification."""
@@ -1246,6 +1258,57 @@ class TestDomainContainmentAudit:
         assert evidence["violation_count"] == 4
         assert evidence["ok"] is False
         assert all(not hasattr(value, "geom_type") for value in evidence.values())
+
+    def test_breaklines_of_other_areas_are_not_audited(self, tmp_path):
+        # Breaklines are geometry-wide; one disjoint from this perimeter belongs
+        # to another 2D area (multi-area HEC example geometries).
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[
+                ("inside", [(200.0, 200.0), (800.0, 800.0)]),
+                ("other-area", [(2000.0, 2000.0), (2500.0, 2600.0)]),
+            ],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert result.ok, result.violations
+        assert result.checked_counts["breakline"] == 1
+
+    def test_boundary_connections_are_opt_in(self, tmp_path):
+        structures = [
+            ("perimeter-connection", [(0.0, 200.0), (0.0, 800.0)], "Connection", "MainArea", ""),
+            ("far-connection", [(1500.0, 200.0), (1500.0, 800.0)], "Connection", "MainArea", ""),
+            ("perimeter-lateral", [(1000.0, 200.0), (1000.0, 800.0)], "Lateral", "MainArea", ""),
+        ]
+        geom_text, _hdf_path = _write_containment_fixture(tmp_path, structures=structures)
+
+        default = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+        assert {v.feature_name for v in default.violations} == {
+            "perimeter-connection",
+            "far-connection",
+            "perimeter-lateral",
+        }
+
+        allowed = GeomMesh.audit_domain_containment(
+            geom_text, mesh_name="MainArea", allow_boundary_connections=True
+        )
+        reasons = {v.feature_name: v.reason for v in allowed.violations}
+        assert reasons == {
+            "far-connection": "outside_one_cell_boundary_band",
+            "perimeter-lateral": "outside_one_cell_inward_buffer",
+        }
+
+    def test_boundary_connection_option_does_not_shift_positional_arguments(self):
+        import inspect
+
+        names = list(inspect.signature(GeomMesh.audit_domain_containment).parameters)
+        assert names[-1] == "allow_boundary_connections"
+        # generate()/generate_all() append max_midpoint_attempts after the
+        # boundary-connection option so existing positional callers are unaffected.
+        for fn in (GeomMesh.generate, GeomMesh.generate_all):
+            names = list(inspect.signature(fn).parameters)
+            assert names[-2:] == ["allow_boundary_connections", "max_midpoint_attempts"], fn.__name__
 
     def test_boundary_condition_lines_do_not_fail_mesh_feature_gate(self, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(
@@ -3349,3 +3412,20 @@ def test_generate_midpoint_budget_respects_overall_limit(monkeypatch, breakline_
     assert result.iterations == 2
     assert result.max_midpoint_attempts == 10
     assert ratios == ([.05, .05] if adds_points else [.05, .1])
+
+
+@pytest.mark.parametrize("budget", [None, 0, 3])
+def test_generate_all_forwards_midpoint_budget(monkeypatch, breakline_geom_text, budget):
+    from ras_commander.geom.GeomMeshDataclasses import MeshResult
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=False)
+    captured = []
+
+    def generate(**kwargs):
+        captured.append(kwargs)
+        return MeshResult(mesh_name=kwargs["mesh_name"], status="complete")
+
+    monkeypatch.setattr(GeomMesh, "generate", generate)
+    kwargs = {} if budget is None else {"max_midpoint_attempts": budget}
+    results = GeomMesh.generate_all(breakline_geom_text, **kwargs)
+    assert len(results) == 1
+    assert captured[0]["max_midpoint_attempts"] == (5 if budget is None else budget)

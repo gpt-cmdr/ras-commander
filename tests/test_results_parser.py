@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import h5py
+import pytest
 
 from ras_commander.RasCmdr import RasCmdr
 from ras_commander.results.ResultsParser import ResultsParser
@@ -10,6 +11,9 @@ EDGE_LINE_WARNING = (
     "The generated edge lines have self intersections, the interpolation "
     "surface may not generate correctly because of this. See the points "
     "in the error layer."
+)
+COUPLING_FLOW_DIAGNOSTIC = (
+    "03JAN2000 12:15:00    1D/2D Flow error        35.    Example River   Main Reach   1000"
 )
 
 
@@ -136,4 +140,47 @@ def test_rascmdr_verification_rejects_completed_hdf_with_true_error(tmp_path):
         "Finished Steady Flow Simulation\nComplete Process\t8\n",
     )
 
+    assert RasCmdr._verify_completion(hdf_path, check_errors=True) is False
+
+
+def test_completed_hdf_with_coupling_flow_diagnostic_passes_verification(tmp_path):
+    messages = COUPLING_FLOW_DIAGNOSTIC + "\nComplete Process\t1:00\n"
+    hdf_path = tmp_path / "coupled.p01.hdf"
+    _write_plan_hdf(hdf_path, messages)
+
+    parsed = ResultsParser.parse_compute_messages(messages)
+
+    assert parsed["completed"] is True
+    assert parsed["has_errors"] is False
+    assert parsed["warning_count"] == 1
+    assert parsed["diagnostics"] == [
+        {
+            "reason_code": "hec_ras_1d_2d_coupling_flow_residual",
+            "severity": "warning",
+            "message": COUPLING_FLOW_DIAGNOSTIC,
+        }
+    ]
+    assert RasCmdr._verify_completion(hdf_path, check_errors=True) is True
+
+
+@pytest.mark.parametrize(
+    "failure_record",
+    [
+        "Unsteady Flow Simulation Terminated.",
+        "Pipe Flow Solution went unstable in system: Example Network",
+        "Unsteady solver aborted.",
+        "Unsteady solver terminated abnormally.",
+        "Fatal error in unsteady solver.",
+        "Error: unable to read coupling data.",
+    ],
+)
+def test_coupling_flow_diagnostic_does_not_hide_solver_failure(tmp_path, failure_record):
+    messages = f"{COUPLING_FLOW_DIAGNOSTIC}\n{failure_record}\nComplete Process\t1:00\n"
+    hdf_path = tmp_path / "coupled-failure.p01.hdf"
+    _write_plan_hdf(hdf_path, messages)
+
+    parsed = ResultsParser.parse_compute_messages(messages)
+
+    assert parsed["error_count"] >= 1
+    assert parsed["warning_count"] == 1
     assert RasCmdr._verify_completion(hdf_path, check_errors=True) is False

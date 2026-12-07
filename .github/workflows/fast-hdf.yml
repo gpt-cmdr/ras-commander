@@ -5,14 +5,19 @@ name: Native HDF extension
 # published wheel from PyPI and runs ras-commander's binding and fallback tests.
 # ras-commander-fast-hdf 0.5.0 is the first published API 12 build, so no engine
 # is built from source here.
-# macOS is GitHub-hosted, slow and expensive: it runs only when requested with
-# include_macos, never on pull requests. Linux and Windows run on CLB's
-# self-hosted Slurm runners; pull requests from forks use GitHub-hosted runners.
+# Linux and Windows run on CLB's self-hosted Slurm runners (clb-ci-linux,
+# clb-ci-windows) with no GitHub-hosted fallback; pull requests from forks skip
+# the job. The runner labels are literal include rows (`self_hosted`), so the
+# runner for every job is statically verifiable.
+# macOS arm64 (macos-15) is GitHub-hosted, slow and expensive, so it lives in a
+# separate dispatch-only workflow, fast-hdf-macos.yml (input include_macos, off by
+# default; run it only after the maintainer approves that run). The job steps are
+# mirrored there: keep the two files in sync.
 on:
   workflow_dispatch:
     inputs:
-      include_macos:
-        description: "Also run on macOS"
+      qualify_codeql:
+        description: "Run all five CodeQL languages on bounded CLB Linux jobs"
         type: boolean
         default: false
   pull_request:
@@ -40,18 +45,59 @@ permissions:
   contents: read
 
 jobs:
-  native:
+  bounded-codeql:
+    # Qualification of the complete source scope, without changing the runner
+    # service or the existing default-setup configuration. The latter can see
+    # host RAM instead of its Slurm budget. Explicit job limits avoid that OOM.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_codeql }}
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.include_macos && '["windows-latest", "ubuntu-latest", "macos-15"]' || '["windows-latest", "ubuntu-latest"]') }}
+        language: [actions, c-cpp, csharp, python, rust]
+    env:
+      CODEQL_RAM: '4096'
+      CODEQL_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize the default query suite
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - name: Analyze every declared language
+        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          # Keep normal default setup intact. These complete SARIF proofs are
+          # artifacts, not competing code-scanning uploads or replacement checks.
+          upload: never
+          output: codeql-results
+          category: /bounded-qualification/${{ matrix.language }}
+      - name: Retain the complete analysis evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bounded-codeql-${{ matrix.language }}
+          path: codeql-results
+          if-no-files-found: warn
+          retention-days: 7
+  native:
+    name: native (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
         include:
-          - os: ubuntu-latest
-            self_hosted: '["self-hosted", "Linux", "X64", "clb-ci-linux"]'
-          - os: windows-latest
-            self_hosted: '["self-hosted", "Windows", "X64", "clb-ci-windows"]'
-    # Fork pull requests -> GitHub-hosted matrix.os; otherwise the self-hosted labels (macOS stays hosted).
-    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && format('["{0}"]', matrix.os) || matrix.self_hosted || format('["{0}"]', matrix.os)) }}
+          - os: windows
+            self_hosted: '["self-hosted","Windows","X64","clb-ci-windows"]'
+          - os: linux
+            self_hosted: '["self-hosted","Linux","X64","clb-ci-linux"]'
+    runs-on: ${{ fromJSON(matrix.self_hosted) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
