@@ -373,7 +373,7 @@ def test_plan_matcher_ignores_unrelated_unmatchable_engine():
     assert result.query_errors == ()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows plan paths; PosixPath does not split C:\ paths")
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows drive-letter Path literals")
 def test_plan_matcher_fails_closed_for_unmatchable_engine_with_plan_marker():
     process = _record(
         10,
