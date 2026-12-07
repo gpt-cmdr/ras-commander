@@ -41,6 +41,7 @@ jobs:
           tests/test_area_association_sync.py
           tests/test_property_tables_worker.py
           tests/test_mesh_quality_coverage.py
+          tests/test_geom_mesh_fix_bc_conflicts_global.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py
