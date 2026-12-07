@@ -186,7 +186,7 @@ def test_preprocess_captures_launch_identity_once_only_for_opt_in(tmp_path, monk
         plan_df=pd.DataFrame([{"plan_number": "01", "Geom File": "g03"}]),
         check_initialized=lambda: None,
     )
-    for filename in ["fixture.prj", "fixture.p01", "Ras.exe"]:
+    for filename in ["fixture.prj", "fixture.p01", "fixture.g03", "Ras.exe"]:
         (tmp_path / filename).write_text("fixture")
     monkeypatch.setattr(RasPreprocess, "_plan_precipitation_mode", lambda *_a: "none")
     monkeypatch.setattr(RasPreprocess, "_missing_land_classification_files", lambda *_a: [])

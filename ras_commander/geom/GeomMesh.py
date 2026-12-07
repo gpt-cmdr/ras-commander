@@ -1874,10 +1874,18 @@ def _decode_hdf_text(value: Any) -> str:
 def _read_mesh_metadata_from_text(
     geom_text_path: Path,
 ) -> dict[str, dict[str, float | int | None]]:
-    """Read per-2D-area mesh seed count and spacing from geometry text."""
+    """Read per-2D-area mesh seed count and spacing from geometry text.
+
+    Only 2D flow areas are returned. A 1D storage area (``Storage Area
+    Is2D=0``) can keep point-generation data and computation points from an
+    earlier 2D definition; HEC-RAS never compiles it into
+    ``Geometry/2D Flow Areas``, so it is excluded. Blocks without an ``Is2D``
+    record keep the previous behavior.
+    """
     text = geom_text_path.read_text(encoding="utf-8", errors="replace")
     metadata: dict[str, dict[str, float | int | None]] = {}
     current_area: str | None = None
+    not_2d: set[str] = set()
 
     for line in text.splitlines():
         if line.startswith("Storage Area="):
@@ -1893,6 +1901,17 @@ def _read_mesh_metadata_from_text(
             continue
 
         if current_area is None:
+            continue
+
+        if line.startswith("Storage Area Is2D="):
+            try:
+                is_2d = int(line.split("=", 1)[1].strip()) == -1
+            except ValueError:
+                is_2d = False
+            if is_2d:
+                not_2d.discard(current_area)
+            else:
+                not_2d.add(current_area)
             continue
 
         if line.startswith("Storage Area Point Generation Data="):
@@ -1911,7 +1930,7 @@ def _read_mesh_metadata_from_text(
             except (IndexError, ValueError):
                 metadata[current_area]["seed_count"] = None
 
-    return metadata
+    return {name: area for name, area in metadata.items() if name not in not_2d}
 
 
 def _read_mesh_metadata_from_hdf(
@@ -2913,6 +2932,7 @@ def _audit_domain_containment_hdf(
     mesh_name: str,
     base_cell_spacing: float,
     strict_refinement_containment: bool = False,
+    allow_boundary_connections: bool = False,
 ) -> DomainContainmentResult:
     """Audit mesh-owned features against a one-cell inward domain buffer."""
     import h5py
@@ -2925,6 +2945,7 @@ def _audit_domain_containment_hdf(
     if perimeter.is_empty or not perimeter.is_valid or perimeter.area <= 0:
         raise RuntimeError(f"2D flow area {mesh_name!r} has an invalid HDF perimeter")
     admissible = perimeter.buffer(-spacing)
+    boundary_band = perimeter.buffer(spacing)
     if admissible.is_empty or not admissible.is_valid or admissible.area <= 0:
         raise RuntimeError(
             f"Inward buffer of {spacing:g} project units empties or invalidates "
@@ -2933,12 +2954,19 @@ def _audit_domain_containment_hdf(
 
     collections: list[tuple[str, list[dict[str, Any]]]] = []
     with h5py.File(str(hdf_path), "r") as hdf:
-        collections.append(
-            (
-                "breakline",
-                _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines"),
-            )
-        )
+        # Breaklines form one geometry-wide collection with no area column.
+        # A breakline disjoint from this perimeter belongs to another 2D area
+        # and is not a feature of this mesh; unreadable rows still fail closed.
+        breaklines = [
+            feature
+            for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")
+            if feature["geometry"] is None
+            or feature["parse_error"]
+            or feature["geometry"].is_empty
+            or not feature["geometry"].is_valid
+            or feature["geometry"].intersects(perimeter)
+        ]
+        collections.append(("breakline", breaklines))
         collections.append(
             (
                 "refinement_region",
@@ -2973,6 +3001,15 @@ def _audit_domain_containment_hdf(
             if geometry is not None and not reason:
                 if geometry.is_empty or not geometry.is_valid:
                     reason = "invalid_or_empty_geometry"
+                elif (
+                    allow_boundary_connections
+                    and feature_type == "structure"
+                    and "connection" in str(feature["structure_type"]).lower()
+                ):
+                    # SA/2D connections are authored on the perimeter. When
+                    # allowed, they need only lie within one cell of the area.
+                    if not boundary_band.covers(geometry):
+                        reason = "outside_one_cell_boundary_band"
                 elif (
                     (feature_type != "refinement_region" or strict_refinement_containment)
                     and not admissible.covers(geometry)
@@ -3972,6 +4009,7 @@ class GeomMesh:
         recompile_via_rasexe: bool = False,
         strict_refinement_containment: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
     ) -> DomainContainmentResult:
         """Audit mesh features before point generation.
 
@@ -3989,6 +4027,12 @@ class GeomMesh:
         ``generate()`` removes native points outside the 2D area. Set
         ``strict_refinement_containment=True`` to apply the earlier one-cell
         inward margin to regions as well.
+
+        Breaklines are a geometry-wide collection; only those that intersect
+        the selected perimeter are audited, so another 2D area's breaklines do
+        not fail this area. ``allow_boundary_connections=True`` admits SA/2D
+        connection centerlines authored on the perimeter: they must then lie
+        within one base cell of the 2D area instead of one cell inside it.
 
         This read-only check is cross-platform and does not load RasMapperLib.
         A missing, stale, malformed, or ambiguous geometry HDF fails closed.
@@ -4046,6 +4090,7 @@ class GeomMesh:
             mesh_name,
             cell_size,
             strict_refinement_containment=strict_refinement_containment,
+            allow_boundary_connections=allow_boundary_connections,
         )
 
     @staticmethod
@@ -6056,6 +6101,8 @@ class GeomMesh:
         robustness_screening: bool = False,
         require_complete_products: bool = False,
         grid_anchor: Optional[Union[GridAnchor, Tuple[float, float]]] = None,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
     ) -> MeshResult:
         """
         Generate or regenerate a 2D mesh headlessly via text-first workflow.
@@ -6107,6 +6154,10 @@ class GeomMesh:
                 ratio is written to geometry text and the Mapper workspace.
                 Native geometry preprocessing remains the validation step.
             max_iterations: Maximum fix-and-retry attempts.
+            max_midpoint_attempts: Nonnegative integer limit on successful
+                midpoint insertion rounds across the repair loop (default 5).
+                Zero skips midpoint repair. No-point rounds can escalate the
+                ratio immediately. The overall max_iterations limit still applies.
             hecras_dir: HEC-RAS installation whose RasMapperLib to load
                 (6.0 or later). Defaults to the newest installed release
                 found, regardless of the project's version.
@@ -6131,6 +6182,10 @@ class GeomMesh:
             strict_refinement_containment: If True, retain the earlier one-cell
                 inward margin for regions. False permits valid region extents
                 across or outside the perimeter, as RAS Mapper does.
+            allow_boundary_connections: If True, SA/2D connection centerlines
+                authored on the perimeter pass the containment gate when they
+                lie within one base cell of the 2D area (default False keeps
+                the one-cell inward margin).
             robustness_screening: Opt-in ras-commander optimization (default False).
                 Screen requested/accepted ratios, 0.05 and 0.1 with saved-point,
                 region-edge and unconstrained variants. Retain region seeds and
@@ -6162,20 +6217,28 @@ class GeomMesh:
             supply an initialized project with a referencing plan.
 
         Raises:
-            ValueError: The face-length ratio is not positive and finite.
-            TypeError: ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
+            ValueError: The face-length ratio is not positive and finite, or
+                max_midpoint_attempts is negative.
+            TypeError: max_midpoint_attempts is not an integer (booleans excluded),
+                or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
                 returns ``status="exception"`` with the reason.)
             RuntimeError: A perimeter repair handoff or subsequent mesh retry
                 fails, chained to the original mesh repair reason. Retries
                 share the existing ``max_iterations`` bound.
         """
+        if isinstance(max_midpoint_attempts, bool) or not isinstance(max_midpoint_attempts, int):
+            raise TypeError("max_midpoint_attempts must be a nonnegative integer")
+        if max_midpoint_attempts < 0:
+            raise ValueError("max_midpoint_attempts must be nonnegative")
+
         geom_path = _resolve_geom_text_path(geom_number, ras_object)
 
         result = MeshResult(
             mesh_name=mesh_name or f"<index {mesh_index}>",
             status="error",
             geom_text_path=str(geom_path),
+            max_midpoint_attempts=max_midpoint_attempts,
         )
 
         min_face_length_ratio = _normalize_positive_value(
@@ -6272,6 +6335,7 @@ class GeomMesh:
                 or list(_read_mesh_metadata_from_hdf(hdf_path))[mesh_index],
                 float(cell_size),
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
             )
             result.domain_containment = domain_containment
             result.mesh_name = domain_containment.mesh_name
@@ -6455,6 +6519,7 @@ class GeomMesh:
                 containment = _audit_domain_containment_hdf(
                     hdf_path, mesh_name, float(cell_size),
                     strict_refinement_containment=strict_refinement_containment,
+                    allow_boundary_connections=allow_boundary_connections,
                 )
                 result.domain_containment = containment
                 if not containment:
@@ -6514,7 +6579,6 @@ class GeomMesh:
             ratio_idx = 0
             tier4_count = 0
             midpoint_attempts = 0
-            MAX_MIDPOINT_ATTEMPTS = 5
             duplicate_tolerances = [
                 max(cell_size * 1e-8, 1e-6),
                 max(cell_size * 1e-6, 1e-4),
@@ -6734,7 +6798,7 @@ class GeomMesh:
                 # MaxFaces → add midpoint seeds at current ratio
                 if (
                     state_val == max_faces_val
-                    and midpoint_attempts < MAX_MIDPOINT_ATTEMPTS
+                    and midpoint_attempts < max_midpoint_attempts
                 ):
                     seeds_list = [
                         current_seeds_pm[i]
@@ -6862,6 +6926,8 @@ class GeomMesh:
         strict_refinement_containment: bool = False,
         robustness_screening: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
 
@@ -6891,8 +6957,12 @@ class GeomMesh:
                 constraints (RAS Mapper compatibility); defaults to False.
             strict_refinement_containment: Apply the old inward region margin;
                 defaults to False.
+            allow_boundary_connections: Forward the boundary-connection
+                allowance described by generate(); defaults to False.
             robustness_screening: Forward the opt-in screening described by
                 generate(). Currently requires a single 2D flow area.
+            max_midpoint_attempts: Forward the midpoint repair budget
+                described by generate() to every 2D flow area (default 5).
 
         Returns:
             List of MeshResult, one per 2D flow area.
@@ -6930,6 +7000,8 @@ class GeomMesh:
                 recompile_via_rasexe=recompile_via_rasexe,
                 refinement_region_constraints=refinement_region_constraints,
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
+                max_midpoint_attempts=max_midpoint_attempts,
                 robustness_screening=robustness_screening,
                 _require_current_hdf=False,
                 require_complete_products=require_complete_products,

@@ -419,6 +419,7 @@ def test_preprocess_plan_refuses_bridge_conversion_without_launch(tmp_path, monk
     exe.parent.mkdir(parents=True)
     exe.write_bytes(b"fixture executable")
     (project / "fixture.prj").write_text("Proj Title=fixture\n", encoding="utf-8")
+    (project / "fixture.g01").write_text("Geom Title=fixture\n", encoding="utf-8")
     plan = project / "fixture.p01"
     plan.write_bytes(b"Plan Title=fixture\r\nGeom File=g01\r\nUNET Convert EG Bridges= 1\r\n")
     before = plan.read_bytes()
