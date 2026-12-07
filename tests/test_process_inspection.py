@@ -207,6 +207,7 @@ def _plan_inventory(*records, complete=True):
     )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Same-file alias matching uses Windows os.path.samefile")
 def test_plan_match_accepts_windows_same_file_aliases(tmp_path):
     project = tmp_path / "Fox.prj"
     plan = tmp_path / "Fox.p01"
@@ -372,6 +373,7 @@ def test_plan_matcher_ignores_unrelated_unmatchable_engine():
     assert result.query_errors == ()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows plan paths; PosixPath does not split C:\ paths")
 def test_plan_matcher_fails_closed_for_unmatchable_engine_with_plan_marker():
     process = _record(
         10,
