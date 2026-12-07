@@ -28,6 +28,36 @@ For HEC's descriptions of computation points, triangulation, and the minimum fac
 1. Start with a disposable project copy and the target HEC-RAS release. Keep the geometry text, terrain, land cover, and associated files with it.
 2. To regenerate, use RAS Mapper to build and save the mesh. To retain an explicit set of authored computation points in a RAS Commander workflow, use `GeomMesh.write_computation_points` with the complete set in the project's native coordinates. This writes to the geometry text and refreshes the mesh timestamp. Run `RasPreprocess.preprocess_plan` from the copy initialized with the target HEC-RAS release. Verify the resulting geometry and pre-solve bundle. If you already have a verified native mesh from the target release, use it as the reference.
 3. Archive the verified `*.g##.hdf` and its SHA-256. Record the geometry and supporting input identities, HEC-RAS build, and how the reference was generated. Treat this archived HDF as read-only. Use a byte-for-byte copy in each working project and verify its checksum before preprocessing.
+
+   For every 2D flow area, the geometry text's `Storage Area 2D PointsPerimeterTime` must match the date and time in the pinned HDF's `Data Date`. A different date makes HEC-RAS 7.0.2 update or rebuild the mesh the next time it checks the cache during preprocessing. Look for the mesh update in the HEC-RAS preprocessing log.
+
+   Read both dates before preprocessing. This example uses BaldEagleCrkMulti2D and prints the text date followed by the cached date for each area in the pinned HDF.
+
+   ```python
+   from pathlib import Path
+
+   import h5py
+   from ras_commander import GeomParser, HdfMesh
+
+   text_file = Path("BaldEagleDamBrk.g01")
+   pinned_hdf = Path("BaldEagleDamBrk.g01.hdf")
+   key = "Storage Area 2D PointsPerimeterTime"
+   text_dates = {}
+   area = None
+   for line in text_file.read_text(encoding="utf-8-sig").splitlines():
+       if line.startswith("Storage Area="):
+           area = GeomParser.extract_keyword_value(line, "Storage Area").split(",", 1)[0].strip()
+       elif area and line.startswith(f"{key}="):
+           text_dates[area] = GeomParser.extract_keyword_value(line, key)
+
+   with h5py.File(pinned_hdf, "r") as hdf:
+       for area in HdfMesh.get_mesh_area_names(pinned_hdf):
+           cached = hdf[f"Geometry/2D Flow Areas/{area}"].attrs.get("Data Date")
+           if isinstance(cached, bytes):
+               cached = cached.decode("ascii")
+           print(area, text_dates.get(area), cached)
+   ```
+
 4. After preprocessing, check the ordered arrays in the bundle that the run consumed. Use a retained execution bundle or a run receipt that identifies the consumed bundle by SHA-256. When the comparison fails, resolve the mesh difference before comparing indexed results. Use one frozen geometry for an equivalence claim. To study mesher repeatability itself, compare separately generated meshes as a distinct experiment.
 
 ### Compare ordered topology arrays
