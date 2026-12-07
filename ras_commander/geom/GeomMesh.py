@@ -6953,7 +6953,14 @@ class GeomMesh:
 
         Returns:
             List of MeshResult, one per 2D flow area.
+
+        Raises:
+            ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``.
+                Checked before native libraries load or the compiled
+                geometry HDF is refreshed, and even when the geometry has
+                no 2D flow areas.
         """
+        _check_premesh_policy(premesh_policy)
         text_path = _resolve_geom_text_path(geom_number, ras_object=ras_object)
         _load_dlls(hecras_dir)
         ns = _imports()

@@ -1,6 +1,7 @@
 """GeomMesh.generate(premesh_policy=...): opt-in warn-only pre-mesh containment."""
 
 import logging
+from importlib import import_module
 import os
 import platform
 from pathlib import Path
@@ -16,6 +17,8 @@ from ras_commander.geom.GeomMeshDataclasses import (
     MeshResult,
 )
 
+geom_mesh_module = import_module("ras_commander.geom.GeomMesh")
+
 HECRAS_INTEGRATION_ENV = "RAS_COMMANDER_RUN_HECRAS_INTEGRATION"
 
 
@@ -30,6 +33,47 @@ def test_invalid_policy_is_rejected(tmp_path):
     _project, ras = _bald_eagle(tmp_path)
     with pytest.raises(ValueError, match="premesh_policy"):
         GeomMesh.generate("02", ras_object=ras, premesh_policy="off")
+
+
+def _snapshot(folder):
+    return {
+        str(path.relative_to(folder)): (path.stat().st_mtime_ns, path.read_bytes())
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("entry", ["generate", "generate_all"])
+def test_invalid_policy_fails_fast_without_side_effects(tmp_path, monkeypatch, entry):
+    """An invalid policy is rejected before native load, HDF refresh or any write.
+
+    generate_all() used to defer the check to generate(), so the compiled
+    geometry HDF could be refreshed first, and a geometry without 2D areas
+    never validated the policy at all.
+    """
+    geom_text = tmp_path / "Model.g01"
+    geom_text.write_text(
+        "Geom Title=No 2D areas\nProgram Version=6.60\n", encoding="utf-8"
+    )
+    (tmp_path / "Model.g01.hdf").write_bytes(b"not a real hdf")
+    before = _snapshot(tmp_path)
+
+    calls = []
+
+    def _forbidden(name):
+        def _record(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} ran before premesh_policy validation")
+        return _record
+
+    for name in ("_resolve_geom_text_path", "_load_dlls", "_ensure_hdf", "_imports"):
+        monkeypatch.setattr(geom_mesh_module, name, _forbidden(name))
+
+    with pytest.raises(ValueError, match="premesh_policy"):
+        getattr(GeomMesh, entry)(geom_text, premesh_policy="lenient")
+
+    assert calls == []
+    assert _snapshot(tmp_path) == before
 
 
 def test_strict_default_still_refuses_real_near_perimeter_breakline(tmp_path):
