@@ -307,9 +307,8 @@ and exact-plan quiescence confirmation; each phase does not receive a fresh
 timeout.
 
 `max_runtime=None` is the compatibility default. It does not add a deadline to
-the direct `Ras.exe` launcher wait. The existing 7,200-second bound for an
-asynchronous `RasUnsteady.exe` solver that outlives its launcher remains in
-place.
+the direct `Ras.exe` launcher wait or to an asynchronous `RasUnsteady.exe`
+solver that outlives its launcher; both are waited for until they exit.
 
 When an explicit deadline expires, ras-commander records the timeout and calls
 only `RasCmdr.cancel_plan_exact()` for that initialized project and plan. It

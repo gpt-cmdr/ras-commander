@@ -42,7 +42,9 @@ class BcoMonitor:
         project_name: Project name (without extension)
         signal_string: String to detect in .bco for early termination
         check_interval: Seconds between .bco file polls (default: 0.5)
-        max_wait_seconds: Maximum wait time before timeout (default: 300)
+        max_wait_seconds: Optional maximum wait time in seconds. ``None``
+            (default) sets no time limit; monitoring ends when the signal
+            appears, the process exits, or a blocking condition is found.
         message_callback: Optional callback for new messages
         blocking_condition: Optional callback returning a diagnostic when a
             known modal condition prevents progress
@@ -67,7 +69,7 @@ class BcoMonitor:
     project_name: str
     signal_string: str = "Starting Unsteady Flow Computations"
     check_interval: float = 0.5
-    max_wait_seconds: float = 300.0
+    max_wait_seconds: Optional[float] = None
 
     # Optional callback for streaming messages
     message_callback: Optional[Callable[[str], None]] = None
@@ -163,7 +165,11 @@ class BcoMonitor:
             - File is read incrementally to minimize I/O overhead
         """
         self.execution_start_time = time.time()
-        deadline = time.monotonic() + float(self.max_wait_seconds)
+        deadline = (
+            float("inf")
+            if self.max_wait_seconds is None
+            else time.monotonic() + float(self.max_wait_seconds)
+        )
 
         logger.info(f"Monitoring {self.bco_file.name} for '{self.signal_string}' signal...")
 

@@ -90,7 +90,8 @@ def test_worker_command_uses_direct_file_and_geometry_working_directory(
     assert "-m" not in command
     assert command[3:] == [str(tmp_path), str(geometry)]
     assert options["cwd"] == str(tmp_path)
-    assert options["timeout"] == 1800
+    # Native property-table computation has no default time limit.
+    assert options["timeout"] is None
     assert options["capture_output"]
     # The pythonnet host must run with HEC-RAS's .NET 4.5+ sort semantics.
     assert options["env"]["COMPlus_TargetFrameworkMoniker"] == (

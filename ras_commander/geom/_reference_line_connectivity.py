@@ -119,7 +119,7 @@ def complete_reference_line_connectivity(
     geom_hdf: Union[str, Path],
     ras_object=None,
     ras_version: Optional[str] = None,
-    timeout: int = 1800,
+    timeout: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Request native geometry completion when face connectivity is missing.
 
