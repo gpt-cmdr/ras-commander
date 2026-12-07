@@ -30,6 +30,15 @@ its minimum elevation.
 
 Geometry columns need the optional ``geopandas`` and ``shapely`` packages;
 pass ``include_geometry=False`` to get plain DataFrames.
+
+Reads go through ras-commander's native HDF engine (``ras_commander.fast_hdf``)
+with h5py as the reference, the same policy as the ``Hdf*`` classes:
+``RAS_COMMANDER_FAST_HDF`` selects ``auto`` (native, falling back to h5py on any
+refusal), ``h5py``, or ``native`` (refusals raise ``FastHdfError``). Maxima use
+the shared bounded reduction (``ras_commander.fast_results``): values reduce
+as ``float32``, NaN and infinity are missing samples (maximum NaN, time NaT),
+and ties keep the first output time. On engine 0.5.1 every read is native
+except the culvert barrel table (mixed text and numbers), which uses h5py.
 """
 
 from __future__ import annotations
@@ -41,6 +50,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from .. import fast_hdf, fast_results
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 
@@ -72,6 +82,35 @@ def _text(value) -> str:
     if isinstance(value, (bytes, np.bytes_)):
         return value.decode("utf-8", errors="replace").strip()
     return str(value).strip()
+
+
+def _read(dataset: h5py.Dataset, selection=None) -> np.ndarray:
+    """Read a numeric dataset exactly as h5py would, through the native engine."""
+    return fast_hdf.read_dataset(dataset, selection)
+
+
+def _table(dataset: h5py.Dataset) -> np.ndarray:
+    """Read a compound table exactly as h5py would, through the typed engine route."""
+    return fast_hdf.read_typed(dataset)
+
+
+def _attrs(obj) -> dict:
+    return fast_hdf.read_attrs(obj)
+
+
+class _Magnitude:
+    """``abs()`` view of a (time, face) dataset for the shared bounded reduction.
+
+    ``fast_results`` reduces any object with ``shape``, ``dtype``, ``ndim``, and
+    slice indexing; each block is a native read.
+    """
+
+    def __init__(self, dataset: h5py.Dataset):
+        self._dataset = dataset
+        self.shape, self.dtype, self.ndim, self.name = dataset.shape, dataset.dtype, dataset.ndim, dataset.name
+
+    def __getitem__(self, key):
+        return np.abs(_read(self._dataset, key))
 
 
 def _ticks(value) -> pd.Timestamp:
@@ -128,7 +167,7 @@ class Ras8Results:
 
     @staticmethod
     def _area_names(handle: h5py.File) -> List[str]:
-        table = Ras8Results._require(handle, "Geometry/2D Flow Areas/Attributes")
+        table = _table(Ras8Results._require(handle, "Geometry/2D Flow Areas/Attributes"))
         return [_text(name) for name in table["Name"]]
 
     @staticmethod
@@ -137,8 +176,8 @@ class Ras8Results:
 
     @staticmethod
     def _times(handle: h5py.File, block: str) -> pd.DatetimeIndex:
-        days = Ras8Results._require(Ras8Results._block(handle, block), "Time")[:]
-        start = Ras8Results._require(handle, "Plan Data").attrs.get("Compute Start Time")
+        days = _read(Ras8Results._require(Ras8Results._block(handle, block), "Time"))
+        start = _attrs(Ras8Results._require(handle, "Plan Data")).get("Compute Start Time")
         if start is None:
             raise Ras8ResultLayoutError("Plan Data has no 'Compute Start Time'.")
         index = _ticks(start) + pd.to_timedelta(np.round(days * 86400.0, 3), unit="s")
@@ -146,7 +185,7 @@ class Ras8Results:
 
     @staticmethod
     def _crs(handle: h5py.File):
-        wkt = _text(handle.attrs.get("Project Projection", ""))
+        wkt = _text(_attrs(handle).get("Project Projection", ""))
         return wkt or None
 
     @staticmethod
@@ -169,8 +208,8 @@ class Ras8Results:
         ``output_blocks`` (name -> profile count), ``flow_areas``.
         """
         with h5py.File(Ras8Results._path(result), "r") as handle:
-            plan = Ras8Results._require(handle, "Plan Data").attrs
-            summary = Ras8Results._require(handle, "Results/Compute Summary").attrs
+            plan = _attrs(Ras8Results._require(handle, "Plan Data"))
+            summary = _attrs(Ras8Results._require(handle, "Results/Compute Summary"))
             blocks = {name: int(group["Time"].shape[0]) for name, group in handle["Results/Output Blocks"].items()}
             start = _ticks(plan["Compute Start Time"])
             # Plans may take their window from the boundary conditions, so the
@@ -187,7 +226,7 @@ class Ras8Results:
                 "compute_start": _ticks(summary["Start Time"]) if "Start Time" in summary else None,
                 "total_duration": pd.Timedelta(microseconds=int(summary.get("Total Duration", 0)) // 10),
                 "solve_retry_count": int(summary.get("Global SolveStep Retry Count", 0)),
-                "units": _text(handle["Results"].attrs.get("Units", "")),
+                "units": _text(_attrs(handle["Results"]).get("Units", "")),
                 "compute_log": _text(summary.get("Compute Log", "")).replace("\r\n", "\n"),
                 "output_blocks": blocks,
                 "flow_areas": Ras8Results._area_names(handle),
@@ -217,8 +256,8 @@ class Ras8Results:
         with h5py.File(Ras8Results._path(result), "r") as handle:
             area = Ras8Results._area(handle, flow_area)
             mesh = handle[f"Geometry/2D Flow Areas/{area}"]
-            xy = Ras8Results._require(mesh, "Cell Coordinates")[:]
-            elevation = Ras8Results._require(mesh, "Property Tables/Cell Minimum Elevation")[:]
+            xy = _read(Ras8Results._require(mesh, "Cell Coordinates"))
+            elevation = _read(Ras8Results._require(mesh, "Property Tables/Cell Minimum Elevation"))
             crs = Ras8Results._crs(handle)
         frame = pd.DataFrame({
             "flow_area": pd.Series([area] * len(xy), dtype=object),
@@ -243,13 +282,14 @@ class Ras8Results:
         with h5py.File(Ras8Results._path(result), "r") as handle:
             area = Ras8Results._area(handle, flow_area)
             mesh = handle[f"Geometry/2D Flow Areas/{area}"]
-            faces = Ras8Results._require(mesh, "Face Data")[:]
-            elevation = Ras8Results._require(mesh, "Property Tables/Face Minimum Elevation")[:]
-            nodes = mesh["Node Coordinates"][:] if include_geometry else None
-            internal = mesh["Face Internal Points"] if include_geometry else None
-            points = internal[:] if include_geometry else None
-            starts = internal.attrs["Start"] if include_geometry else None
-            counts = internal.attrs["Count"] if include_geometry else None
+            faces = _read(Ras8Results._require(mesh, "Face Data"))
+            elevation = _read(Ras8Results._require(mesh, "Property Tables/Face Minimum Elevation"))
+            if include_geometry:
+                nodes = _read(Ras8Results._require(mesh, "Node Coordinates"))
+                internal = Ras8Results._require(mesh, "Face Internal Points")
+                points = _read(internal)
+                spans = _attrs(internal)
+                starts, counts = spans["Start"], spans["Count"]
             crs = Ras8Results._crs(handle)
         frame = pd.DataFrame({
             "flow_area": pd.Series([area] * len(faces), dtype=object),
@@ -282,19 +322,27 @@ class Ras8Results:
         group = Ras8Results._require(Ras8Results._block(handle, block), f"2D Flow Areas/{area}")
         stored = Ras8Results._require(group, dataset)
         if element_ids is None:
-            values = stored[:]
+            values = _read(stored)
             ids = np.arange(stored.shape[1])
         else:
             ids = np.asarray(element_ids, dtype="int64").ravel()
             if ids.size and (ids.min() < 0 or ids.max() >= stored.shape[1]):
                 raise IndexError(f"element_ids must be in 0..{stored.shape[1] - 1}")
-            unique, inverse = np.unique(ids, return_inverse=True)  # h5py needs sorted, unique indices
-            values = stored[:, unique][:, inverse]
+            if ids.size:
+                # One contiguous column range keeps the read native; then pick columns.
+                low, high = int(ids.min()), int(ids.max()) + 1
+                values = _read(stored, np.s_[:, low:high])[:, ids - low]
+            else:
+                values = np.empty((stored.shape[0], 0), dtype=stored.dtype)
         values = values.astype("float64")
         if key == "water_surface":
-            minimum = handle[f"Geometry/2D Flow Areas/{area}/Property Tables/Cell Minimum Elevation"][:]
-            values = values + minimum[ids].astype("float64")
+            values = values + Ras8Results._cell_minimum(handle, area)[ids]
         return values, ids
+
+    @staticmethod
+    def _cell_minimum(handle, area) -> np.ndarray:
+        name = f"Geometry/2D Flow Areas/{area}/Property Tables/Cell Minimum Elevation"
+        return _read(Ras8Results._require(handle, name)).astype("float64")
 
     @staticmethod
     @log_call
@@ -336,21 +384,33 @@ class Ras8Results:
 
         Columns: ``flow_area``, ``element_id``, ``max_value``, ``max_time``,
         plus ``geometry`` when ``include_geometry``. For ``velocity`` the
-        maximum is of the magnitude (absolute value).
+        maximum is of the magnitude (absolute value). Values reduce as
+        ``float32`` in bounded blocks; an element with no finite sample has
+        ``max_value`` NaN and ``max_time`` NaT, and ties keep the first time.
         """
         key, dataset, kind = Ras8Results._variable(variable)
         with h5py.File(Ras8Results._path(result), "r") as handle:
             area = Ras8Results._area(handle, flow_area)
-            values, ids = Ras8Results._read_mesh(handle, area, block, key, dataset, None)
+            group = Ras8Results._require(Ras8Results._block(handle, block), f"2D Flow Areas/{area}")
+            stored = Ras8Results._require(group, dataset)
+            if kind == "face":
+                reduced = fast_results.temporal_reduce(_Magnitude(stored), backend="h5py")
+            else:
+                reduced = fast_results.temporal_reduce(stored)
+            maximum = reduced.maximum.astype("float64")
+            if key == "water_surface":
+                # The bottom elevation is constant per cell, so the peak row is
+                # the depth peak and the maximum shifts by that elevation.
+                maximum = maximum + Ras8Results._cell_minimum(handle, area)
             times = Ras8Results._times(handle, block)
-        if kind == "face":
-            values = np.abs(values)
-        peak = np.argmax(values, axis=0)
+        peak = reduced.peak_index
+        max_time = np.full(len(peak), np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+        max_time[peak >= 0] = times.values[peak[peak >= 0]]
         frame = pd.DataFrame({
-            "flow_area": pd.Series([area] * len(ids), dtype=object),
-            "element_id": ids.astype("int64"),
-            "max_value": values[peak, np.arange(len(ids))],
-            "max_time": times[peak].values,
+            "flow_area": pd.Series([area] * len(peak), dtype=object),
+            "element_id": np.arange(len(peak), dtype="int64"),
+            "max_value": maximum,
+            "max_time": max_time,
         })
         frame.attrs.update({"variable": key, "element": kind, "flow_area": area, "block": block})
         if not include_geometry:
@@ -367,8 +427,8 @@ class Ras8Results:
         with h5py.File(Ras8Results._path(result), "r") as handle:
             Ras8Results._area(handle, flow_area)
             stats = Ras8Results._require(Ras8Results._block(handle, block), "Summary/Cell Statistics")
-            names = [_text(name) for name in stats.attrs.get("Row Value", [])]
-            values = stats[:]
+            names = [_text(name) for name in _attrs(stats).get("Row Value", [])]
+            values = _read(stats)
         if len(names) != values.shape[0]:
             raise Ras8ResultLayoutError("Cell Statistics 'Row Value' does not match its rows.")
         return pd.DataFrame(values.T, columns=names, index=pd.Index(np.arange(values.shape[1]), name="cell_id"))
@@ -385,7 +445,7 @@ class Ras8Results:
         with h5py.File(Ras8Results._path(result), "r") as handle:
             if "Geometry/Culverts/Barrels/Attributes" not in handle:
                 return pd.DataFrame(columns=columns)
-            table = handle["Geometry/Culverts/Barrels/Attributes"][:]
+            table = _table(handle["Geometry/Culverts/Barrels/Attributes"])
         return pd.DataFrame({
             "barrel_id": np.arange(len(table), dtype="int64"),
             "name": pd.Series([_text(v) for v in table["Name"]], dtype=object),
@@ -408,7 +468,7 @@ class Ras8Results:
         with h5py.File(Ras8Results._path(result), "r") as handle:
             if barrels.empty:
                 raise ValueError(f"{Path(handle.filename).name} has no culverts.")
-            values = Ras8Results._require(Ras8Results._block(handle, block), f"Culverts/{CULVERT_VARIABLES[key]}")[:]
+            values = _read(Ras8Results._require(Ras8Results._block(handle, block), f"Culverts/{CULVERT_VARIABLES[key]}"))
             times = Ras8Results._times(handle, block)
         if values.shape[1] != len(barrels):
             raise Ras8ResultLayoutError(f"Culvert {key} has {values.shape[1]} columns for {len(barrels)} barrels.")

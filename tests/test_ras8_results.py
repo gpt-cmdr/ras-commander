@@ -4,6 +4,10 @@ Offline tests write a small result file in the layout Ras8 0.1.0.5048
 writes (group and dataset names, Face Data columns, .NET-tick start time,
 time in days). The live test computes HEC's Tulsa sample and needs
 ``RAS_COMMANDER_RUN_RAS8_LIVE=1`` with a Ras8 install.
+
+Every reader is compared across the h5py reference, ``auto``, and ``native``
+backends of the fast-hdf engine; ``NATIVE_GAPS`` lists the readers the engine
+still refuses in native mode.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ras_commander import fast_hdf
 from ras_commander.ras8 import (
     Ras8Cmdr,
     Ras8Examples,
@@ -33,6 +38,56 @@ CELL_MIN = np.array([10.0, 11.0, 12.0], dtype="float32")
 DEPTH = np.array([[0.0, 0.5, 1.0], [2.0, 0.0, 1.5], [1.0, 0.25, 3.0]], dtype="float32")
 VELOCITY = np.array([[0.1, -0.2], [-1.5, 0.4], [0.3, 0.9]], dtype="float32")
 CULVERT_FLOW = np.array([[1.0, 2.0], [5.0, 4.0], [3.0, 6.0]], dtype="float32")
+
+
+# Readers whose native-only run is refused by ras-commander-fast-hdf 0.5.1: the
+# culvert barrel table mixes text and numbers and has no typed engine route.
+NATIVE_GAPS = {"barrels", "culvert_flow"}
+
+
+def _readers(path):
+    return {
+        "summary": lambda: Ras8Results.get_result_summary(path),
+        "times": lambda: Ras8Results.get_output_times(path),
+        "areas": lambda: Ras8Results.get_flow_areas(path),
+        "cells": lambda: Ras8Results.get_mesh_cells(path, include_geometry=False),
+        "faces": lambda: Ras8Results.get_mesh_faces(path, include_geometry=False),
+        "face_lines": lambda: [g.wkb for g in Ras8Results.get_mesh_faces(path).geometry],
+        "depth": lambda: Ras8Results.get_mesh_timeseries(path, "depth"),
+        "wse_ids": lambda: Ras8Results.get_mesh_timeseries(path, "water_surface", element_ids=[2, 0, 2]),
+        "velocity": lambda: Ras8Results.get_mesh_timeseries(path, "velocity"),
+        "depth_max": lambda: Ras8Results.get_mesh_max(path, "depth", include_geometry=False),
+        "wse_max": lambda: Ras8Results.get_mesh_max(path, "water_surface", include_geometry=False),
+        "velocity_max": lambda: Ras8Results.get_mesh_max(path, "velocity", include_geometry=False),
+        "stats": lambda: Ras8Results.get_cell_statistics(path),
+        "barrels": lambda: Ras8Results.get_culvert_barrels(path),
+        "culvert_flow": lambda: Ras8Results.get_culvert_timeseries(path, "flow"),
+    }
+
+
+def _assert_same(expected, actual, name):
+    if isinstance(expected, pd.DataFrame):
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True, obj=name)
+    elif isinstance(expected, pd.Index):
+        pd.testing.assert_index_equal(actual, expected, exact=True, obj=name)
+    else:
+        assert actual == expected, name
+
+
+def _assert_backends_agree(path, skip=()):
+    """Every reader returns exactly the h5py result under auto and native."""
+    with fast_hdf.backend_scope("h5py"):
+        reference = {name: read() for name, read in _readers(path).items() if name not in skip}
+    for mode in ("auto", "native"):
+        for name, read in _readers(path).items():
+            if name in skip:
+                continue
+            with fast_hdf.backend_scope(mode):
+                if mode == "native" and name in NATIVE_GAPS:
+                    with pytest.raises(fast_hdf.FastHdfError):
+                        read()
+                    continue
+                _assert_same(reference[name], read(), f"{name} ({mode})")
 
 
 def _write_result(path: Path, layout: str = "5048") -> Path:
@@ -154,6 +209,40 @@ def test_culverts(result_file):
     np.testing.assert_allclose(flow.values, CULVERT_FLOW)
 
 
+def test_backends_agree(result_file):
+    pytest.importorskip("shapely")
+    if not fast_hdf.available():
+        pytest.skip("ras-commander-fast-hdf is not installed")
+    _assert_backends_agree(result_file)
+
+
+def test_native_reductions_run_natively(result_file):
+    if not fast_hdf.available():
+        pytest.skip("ras-commander-fast-hdf is not installed")
+    with fast_hdf.backend_scope("native"), fast_hdf.trace_reads() as trace:
+        Ras8Results.get_mesh_max(result_file, "water_surface", include_geometry=False)
+    routes = {(r["path"], r["backend"], r["route"]) for r in trace}
+    depth = "/Results/Output Blocks/Base Output/2D Flow Areas/Mesh/Cell Depth"
+    assert (depth, "native-typed", "temporal_reduce") in routes
+    assert all(r["backend"].startswith("native") for r in trace)
+
+
+def test_missing_samples_follow_reduction_rules(tmp_path: Path):
+    path = _write_result(tmp_path / "Nan.h5")
+    with h5py.File(path, "r+") as f:
+        depth = f["Results/Output Blocks/Base Output/2D Flow Areas/Mesh/Cell Depth"]
+        values = depth[()]
+        values[:, 1] = np.nan
+        values[1, 0] = np.inf
+        depth[...] = values
+    for mode in ("h5py", "native") if fast_hdf.available() else ("h5py",):
+        with fast_hdf.backend_scope(mode):
+            peak = Ras8Results.get_mesh_max(path, "depth", include_geometry=False)
+        assert np.isnan(peak.loc[1, "max_value"]) and pd.isna(peak.loc[1, "max_time"])
+        assert peak.loc[0, "max_value"] == 1.0  # infinity is a missing sample
+        assert peak.loc[0, "max_time"] == pd.Timestamp("2000-01-01 02:00")
+
+
 def test_older_layout_fails_clearly(tmp_path: Path):
     old = _write_result(tmp_path / "Old.h5", layout="1230")
     with pytest.raises(Ras8ResultLayoutError, match="Cell Depth.*0.1.0.1230-dev"):
@@ -198,3 +287,6 @@ def test_live_tulsa_results(tmp_path: Path):
     barrels = Ras8Results.get_culvert_barrels(run)
     flow = Ras8Results.get_culvert_timeseries(run)
     assert len(barrels) == flow.shape[1] > 0
+
+    if fast_hdf.available():
+        _assert_backends_agree(run.result_file, skip={"wse_ids"})
