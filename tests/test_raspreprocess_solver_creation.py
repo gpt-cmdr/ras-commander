@@ -50,7 +50,8 @@ if mode != "no-child":
 def test_solver_creation_pauses_before_child_can_write(tmp_path, monkeypatch, mode):
     project_file = _write_project(tmp_path)
     plan_file = tmp_path / "Demo.p03"
-    plan_before = plan_file.read_bytes()
+    plan_before = plan_file.read_bytes() + b"Write Detailed= 0\r\n"
+    plan_file.write_bytes(plan_before)
     base_python = Path(sys._base_executable).resolve()
     solver = tmp_path / "RasUnsteady.exe"
     shutil.copy2(base_python, solver)
@@ -85,7 +86,7 @@ def test_solver_creation_pauses_before_child_can_write(tmp_path, monkeypatch, mo
     assert result.shutdown_confirmed is True, result.error
     assert not marker.exists()
     assert not result.full_result_copied
-    assert plan_file.read_bytes() == plan_before
+    assert plan_file.read_bytes() == plan_before.replace(b"Write Detailed= 0", b"Write Detailed= 1")
     _assert_pristine(project_file)
     if mode == "no-child":
         assert not result.success
@@ -116,6 +117,38 @@ def test_solver_creation_is_refused_before_preprocessing_on_non_windows(monkeypa
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
     with pytest.raises(ValueError, match="Windows only"):
         RasPreprocess.preprocess_plan("03", pre_solve_stop="solver_create")
+
+
+def test_stop_modes_launch_with_identical_plan_bytes(tmp_path, monkeypatch):
+    from ras_commander._solver_creation_debug import _SolverCreationRun
+
+    module = importlib.import_module("ras_commander.RasPreprocess")
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
+    monkeypatch.setattr(RasPreprocess, "_tcu_supervision_availability_error", lambda: None)
+    project_file = _write_project(tmp_path)
+    project = _PreprocessRas(tmp_path, _make_executable(tmp_path, RELEASE_702), "7.0.2")
+    plan_file = tmp_path / "Demo.p03"
+    stock_plan = plan_file.read_bytes() + b"Write Detailed= 0\r\n"
+    launch_inputs = {}
+
+    def record_launch(mode):
+        launch_inputs[mode] = plan_file.read_bytes()
+        raise OSError("Fixture intercepted native launch")
+
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *_a, **_k: record_launch("poll"))
+    monkeypatch.setattr(_SolverCreationRun, "run", lambda *_a: record_launch("solver_create"))
+
+    for mode in ("poll", "solver_create"):
+        plan_file.write_bytes(stock_plan)
+        result = RasPreprocess.preprocess_plan(
+            "03", ras_object=project, pre_solve_stop=mode, dialog_watchdog=False,
+        )
+        assert not result.success
+        assert "Fixture intercepted native launch" in result.error
+        _assert_pristine(project_file)
+
+    assert launch_inputs["poll"] == launch_inputs["solver_create"]
+    assert launch_inputs["poll"] == stock_plan.replace(b"Write Detailed= 0", b"Write Detailed= 1")
 
 
 @pytest.mark.synthetic_hdf_layout

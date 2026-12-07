@@ -200,6 +200,11 @@ class RasPreprocess:
         started and all three prerequisite files are non-empty. The process-tree
         fallback supports releases that create an empty ``.bco`` file.
 
+        Before either stop mode launches, RAS Commander applies
+        ``Write Detailed= 1`` to the plan file. Pre-solve references come
+        from the staged plan with detailed logging enabled. Use a project
+        copy to preserve the stock plan text.
+
         The experimental Windows-only ``solver_create`` mode uses the Windows
         debug API to pause at creation of an owned RasUnsteady descendant,
         before it executes. Success requires fresh, quiescent artifacts at
@@ -321,9 +326,6 @@ class RasPreprocess:
         Raises:
             ValueError: Invalid options or ``pre_solve_stop="solver_create"``
                 outside Windows.
-
-        Raises:
-            ValueError: A preprocessing option has an invalid value.
 
         Note:
             Operational errors are captured in PreprocessResult.error.
@@ -662,8 +664,7 @@ class RasPreprocess:
             for path in (tmp_hdf, b_file, x_file, hdf_file)
         }
 
-        if not stop_at_creation:
-            BcoMonitor.enable_detailed_logging(plan_file)
+        BcoMonitor.enable_detailed_logging(plan_file)
 
         # Keep a Python launcher alive while the GUI-subsystem Ras.exe runs.
         # This provides a stable job-owned ancestry under native Windows and
