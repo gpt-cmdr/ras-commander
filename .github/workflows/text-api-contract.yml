@@ -104,7 +104,6 @@ jobs:
           tests/test_results_parser_fatal_records.py
           tests/test_hdf_xsec_legacy_schema.py
           tests/test_geom_text_footprint.py
-          tests/test_geom_text_footprint.py
           tests/test_create_project_from_template.py
           tests/terrain_export_host_test.py
           tests/test_hdf_stored_data_readers.py -q
