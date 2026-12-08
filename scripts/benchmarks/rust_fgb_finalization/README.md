@@ -11,17 +11,17 @@ Workers load that pinned baseline or the newly built candidate in fresh processe
 the extension moved there from `rust/fast-hdf`.
 
 ```powershell
-uv run maturin develop --release --locked --features extension-module,exports-all --manifest-path $env:RAS_FAST_HDF_SOURCE/python/Cargo.toml
+uv run --project $PWD --directory $env:RAS_FAST_HDF_SOURCE/python maturin develop --release --locked --features extension-module,exports-all
 uv run python scripts/benchmarks/rust_fgb_finalization/benchmark.py --prepared working/prepared/cells7 --output working/fgb-finalization/measurements/cells7 --samples 3
 # Repeat with cells6 and cells5. Do not overwrite previous measurement folders.
 uv run python -m pytest tests/rust_fgb_finalization -q
-cargo test --release --locked --manifest-path $env:RAS_FAST_HDF_SOURCE/python/src/exports/Cargo.toml --features flatgeobuf
+cargo test --release --locked --manifest-path $env:RAS_FAST_HDF_SOURCE/Cargo.toml --lib --features exports-flatgeobuf exports::
 cargo test --release --locked --manifest-path tests/rust_fgb_finalization/Cargo.toml
 uv run python scripts/benchmarks/rust_fgb_finalization/policy_probe.py --output working/fgb-finalization/strict-policy.json
 ```
 
 The prepared whole-model files are unchanged: 4425 cells in stored7.0,18066 in
-6.6 and340246valid cells in5.0.7, after the two explicitly diagnosed omissions.
+6.6 and 1872746 cells in 5.0.7 (the public FEMA eBFE `AustinOyster.p03` plan).
 Two builds x three samples per complete case, alternating which runs first.
 Every output independently reopens all geometry, composite IDs, properties and
 CRS through GDAL/pyogrio. A spatial-index bbox query is checked against the source

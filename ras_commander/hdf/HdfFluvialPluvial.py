@@ -36,7 +36,7 @@ from ..Decorators import standardize_input, log_call
 from .HdfResultsMesh import HdfResultsMesh
 from ..LoggingConfig import get_logger
 from ..fast_hdf import reraise_required
-from ..fast_hdf import backend_scope
+from ..fast_hdf import backend_scope, read_typed
 from pathlib import Path
 
 logger = get_logger(__name__)
@@ -112,14 +112,76 @@ def _hours_to_ms(value, name):
     return int(ms)
 
 
-def _native_snapshot(hdf_path, retain_faces):
+def _reference_omitted_cells(hdf_path, analysis, invalid):
+    """Which cells with invalid native rings the Python reference leaves out of its analysis.
+
+    The reference analyses the cells ``HdfMesh.get_mesh_cell_polygons``
+    returns. Its polygonizer (``HdfMesh._reference_mesh_cell_polygons``)
+    omits a cell whose face span is out of range, that references a face
+    absent from ``get_mesh_cell_faces``, that has fewer than three faces, or
+    whose face lines ``shapely.ops.polygonize`` turns into no polygon (for
+    example a self-intersecting ring); it keeps any other cell, even an
+    invalid or multi-polygon one. That rule is applied here, to the same face
+    lines, for each cell whose native ring is invalid. A cell with a valid
+    native ring uses every face of its cell once and is kept by the reference,
+    as the native path already relies on. Returns ``{(mesh_index, cell_id)}``
+    in ``analysis.sources`` identities.
+    """
+    from shapely.ops import polygonize
+    suspects = defaultdict(list)
+    for index, _ in invalid:
+        mesh_index, cell = analysis.sources[index]
+        suspects[mesh_index].append(int(cell))
+    faces = HdfMesh.get_mesh_cell_faces(hdf_path)
+    if faces.empty:
+        raise FluvialNativeUnsupportedError("no face geometry to apply the reference polygonizer")
+    omitted = set()
+    with h5py.File(hdf_path, "r") as hdf_file:
+        for mesh_index, cells in sorted(suspects.items()):
+            mesh_name = analysis.meshes[mesh_index]
+            base = f"Geometry/2D Flow Areas/{mesh_name}"
+            info = read_typed(hdf_file[f"{base}/Cells Face and Orientation Info"])
+            values = read_typed(hdf_file[f"{base}/Cells Face and Orientation Values"])[:, 0]
+            lines = faces[faces["mesh_name"] == mesh_name].set_index("face_id").geometry
+            if not lines.index.is_unique:
+                raise FluvialNativeUnsupportedError(
+                    f"mesh {mesh_name!r}: duplicate face IDs; the reference keeps the last one")
+            for cell in cells:
+                start, length = (int(value) for value in info[cell, :2])
+                if (start < 0 or length < 0 or start > len(values)
+                        or start + length > len(values)):
+                    omitted.add((mesh_index, cell))
+                    continue
+                face_ids = values[start:start + length]
+                if any(face_id not in lines.index for face_id in face_ids) or length < 3:
+                    omitted.add((mesh_index, cell))
+                    continue
+                if not list(polygonize([lines.loc[face_id] for face_id in face_ids])):
+                    omitted.add((mesh_index, cell))
+    return omitted
+
+
+def _native_snapshot(hdf_path, retain_faces, *, reference_omissions=False, reference_cells=False):
     """Immutable native snapshot built from Python-compatible inputs, or unsupported.
 
     Several meshes are analysed in isolation under (mesh_name, cell_id)
     identities, as the Python reference keys them; the face graph never
     connects cells of different meshes.
+
+    With ``reference_omissions`` it returns ``(analysis, omitted)``: when some
+    cells have invalid source geometry, ``omitted`` is the set of
+    ``(mesh_index, cell_id)`` the reference leaves out of its analysis (see
+    :func:`_reference_omitted_cells`), else empty. Without it, invalid source
+    geometry is unsupported.
+
+    With ``reference_cells`` it returns ``(analysis, omitted, invalid)`` for
+    region classification: when the reference omits cells, the analysis is
+    rebuilt on the induced subgraph of the cells it keeps (the reference takes
+    adjacency only among those cells), and ``invalid`` lists the kept cells
+    whose native ring is invalid. Their geometry is then dissolved by the
+    reference, never by native ring assembly.
     """
-    # Same availability and API-version gate (fast_hdf.API 11) as every other native read.
+    # Same availability and API-version gate (bridge API 11 or 12) as every other native read.
     from .. import fast_hdf
     module, failure, _ = fast_hdf._load_native()
     if module is None:
@@ -162,14 +224,32 @@ def _native_snapshot(hdf_path, retain_faces):
                                  retain_faces=retain_faces)
     from .HdfFluvialNative import _native
     invalid = _native("validate_geometry", list(analysis.points), list(analysis.rings))
+    if reference_cells:
+        if not invalid:
+            return analysis, set(), []
+        omitted = _reference_omitted_cells(hdf_path, analysis, invalid)
+        if omitted:
+            keep = [(analysis.meshes[m], int(c)) for m, c in analysis.sources if (m, int(c)) not in omitted]
+            if not keep:
+                raise FluvialNativeUnsupportedError("the reference omits every physical cell")
+            analysis = Analysis.from_hdf(hdf_path, wet_policy="all", peak_round_to="100ms",
+                                         retain_faces=retain_faces, selection=keep)
+            invalid = _native("validate_geometry", list(analysis.points), list(analysis.rings))
+        kept_invalid = sorted((analysis.meshes[analysis.sources[i][0]], int(analysis.sources[i][1]))
+                              for i, _ in invalid)
+        return analysis, omitted, kept_invalid
+    if invalid and reference_omissions:
+        # The boundary uses no cell geometry, only which cells the reference
+        # analyses: decide that for these cells with the reference's own rule.
+        return analysis, _reference_omitted_cells(hdf_path, analysis, invalid)
     if invalid:
-        # Python dissolves invalid cell polygons with GEOS (and, without stored
-        # topology, drops them from adjacency); native polygon assembly cannot
-        # reproduce either without guessing.
+        # The reference omits cells whose faces do not polygonize and dissolves
+        # the rest with GEOS; native region growth and polygon assembly over
+        # the physical cells cannot reproduce that without guessing.
         raise FluvialNativeUnsupportedError(
             f"{len(invalid)} cell(s) have invalid source geometry, which the native engine "
             f"does not reproduce; e.g. vertices {[index for index, _ in invalid[:5]]}")
-    return analysis
+    return (analysis, set()) if reference_omissions else analysis
 
 
 _PYTHON_POLICY_REASON = "RAS_COMMANDER_FAST_HDF selects the Python backend"
@@ -322,7 +402,7 @@ class HdfFluvialPluvial:
                 raise ValueError("No cell polygons found in HDF file")
 
             logger.debug("Getting maximum water surface data from HDF file...")
-            max_ws_df = HdfResultsMesh.get_mesh_max_ws(hdf_path)
+            max_ws_df = HdfResultsMesh.get_mesh_max_ws(hdf_path, include_geometry=False)
             if max_ws_df.empty:
                 raise ValueError("No maximum water surface data found in HDF file")
 
@@ -446,9 +526,10 @@ class HdfFluvialPluvial:
                           native or an error (FluvialNativeUnsupportedError or data
                           errors), never a different result. Native output holds the same
                           rows, attributes and CRS as the reference with topologically
-                          equal polygons; with ``min_polygon_area_acres`` native classes go
-                          through the reference dissolve and swap, so the frame is
-                          identical to the reference's.
+                          equal polygons; with ``min_polygon_area_acres``, or on a mesh
+                          with invalid source cells (classified on the cells the
+                          reference keeps), native classes go through the reference
+                          dissolve and swap, so the frame is identical to the reference's.
                           ``engine="auto"`` follows ``RAS_COMMANDER_FAST_HDF`` like every
                           other reader: ``h5py`` runs the reference without trying native;
                           unset/``auto`` tries native and falls back; ``native`` runs native
@@ -504,7 +585,7 @@ class HdfFluvialPluvial:
             # --- 1. Data Loading and Preparation ---
             logger.debug("Loading mesh and results data...")
             cell_polygons_gdf = HdfMesh.get_mesh_cell_polygons(hdf_path)
-            max_ws_df = HdfResultsMesh.get_mesh_max_ws(hdf_path)
+            max_ws_df = HdfResultsMesh.get_mesh_max_ws(hdf_path, include_geometry=False)
             max_ws_df['maximum_water_surface_time'] = max_ws_df['maximum_water_surface_time'].apply(
                 lambda x: HdfUtils.parse_ras_datetime(x) if isinstance(x, str) else x
             )
@@ -745,7 +826,7 @@ class HdfFluvialPluvial:
                 "native kernel seeds ambiguous")
         timings = {}
         begin = time.perf_counter()
-        analysis = _native_snapshot(hdf_path, retain_faces=False)
+        analysis, omitted, invalid = _native_snapshot(hdf_path, retain_faces=False, reference_cells=True)
         timings["snapshot_seconds"] = time.perf_counter() - begin
         # No seed overrides: conflicting seeds stay ambiguous, as in the reference.
         labels, diagnostics, timings["classify_kernel_seconds"] = analysis.classify(delta_ms, tolerance_ms)
@@ -754,10 +835,17 @@ class HdfFluvialPluvial:
         # Python's finalization: remaining unclassified (incl. missing time) -> ambiguous.
         final = [3 if label in (0, 6) else label for label in labels]
         names = {1: "fluvial", 2: "pluvial", 3: "ambiguous"}
-        if min_polygon_area_acres is not None:
+        if min_polygon_area_acres is not None or omitted or invalid:
+            # Invalid source cells: native ring assembly cannot reproduce the
+            # reference's GEOS dissolve, so the reference dissolves the native classes.
+            reason = ("min_polygon_area_acres swap keeps GEOS part-order 'first' attributes"
+                      if min_polygon_area_acres is not None else
+                      "cells with invalid source geometry are dissolved by the reference")
             return HdfFluvialPluvial._native_swapped_polygons(
                 hdf_path, analysis, final, names, diagnostics, timings,
-                delta_t, temporal_tolerance_hours, min_polygon_area_acres)
+                delta_t, temporal_tolerance_hours, min_polygon_area_acres, reason=reason,
+                invalid_cells=({"reference_omitted": sorted((analysis.meshes[m], int(c)) for m, c in omitted),
+                                "invalid_kept": invalid} if omitted or invalid else None))
         begin = time.perf_counter()
         regions, geometry = analysis.polygons(final)
         timings["polygon_kernel_and_shapely_seconds"] = time.perf_counter() - begin
@@ -789,7 +877,9 @@ class HdfFluvialPluvial:
 
     @staticmethod
     def _native_swapped_polygons(hdf_path, analysis, final, names, diagnostics, timings,
-                                 delta_t, temporal_tolerance_hours, min_polygon_area_acres):
+                                 delta_t, temporal_tolerance_hours, min_polygon_area_acres, *,
+                                 reason="min_polygon_area_acres swap keeps GEOS part-order 'first' attributes",
+                                 invalid_cells=None):
         """Native classes, then the reference dissolve and minimum-area swap.
 
         The cell polygons are read exactly as the reference reads them (h5py
@@ -810,8 +900,10 @@ class HdfFluvialPluvial:
         if len(native) != len(final) or set(cell_index) != set(native):
             raise FluvialNativeUnsupportedError(
                 "the native cells differ from the cell polygons the Python reference dissolves")
-        classifications = pd.Series([native[key] for key in cell_index], index=cell_index,
-                                    name='classification', dtype=object)
+        # Built as the reference builds it, so the column dtype follows the
+        # installed pandas default (object in 2.x, str in 3.x) on both engines.
+        classifications = pd.Series('unclassified', index=cell_index, name='classification')
+        classifications[:] = [native[key] for key in cell_index]
         final_regions_gdf = HdfFluvialPluvial._dissolve_classified_cells(
             cell_polygons_gdf, classifications)
         timings["reference_dissolve_seconds"] = time.perf_counter() - begin
@@ -823,8 +915,8 @@ class HdfFluvialPluvial:
             final_regions_gdf, delta_t, temporal_tolerance_hours, diagnostics["waves"])
         final_regions_gdf.attrs["fluvial_native"] = {
             "classification": dict(diagnostics),
-            "geometry": {"assembly": "reference_dissolve",
-                         "reason": "min_polygon_area_acres swap keeps GEOS part-order 'first' attributes"},
+            "geometry": {"assembly": "reference_dissolve", "reason": reason,
+                         **({"invalid_cells": invalid_cells} if invalid_cells else {})},
             "timings": timings,
             "snapshot_setup": {k: v for k, v in analysis.setup.items() if k != "topology_diagnostics"},
         }
@@ -839,12 +931,17 @@ class HdfFluvialPluvial:
         cells share (unrounded stored coordinates, line-merged by the same
         ``_merge_shared_pieces`` helper, so a MultiLineString when the shared
         faces are not contiguous).
+
+        A cell the reference omits from its polygons (see
+        ``_reference_omitted_cells``) is in no reference adjacency, so no pair
+        with it is output. The predicate is per pair, so dropping those pairs
+        leaves exactly the reference's.
         """
         import time
         delta_ms = _hours_to_ms(delta_t, "delta_t")
         timings = {}
         begin = time.perf_counter()
-        analysis = _native_snapshot(hdf_path, retain_faces=True)
+        analysis, omitted = _native_snapshot(hdf_path, retain_faces=True, reference_omissions=True)
         timings["snapshot_seconds"] = time.perf_counter() - begin
         begin = time.perf_counter()
         edges = analysis.qualifying_edges(delta_ms)
@@ -854,6 +951,8 @@ class HdfFluvialPluvial:
             (mesh, a), (other, b) = analysis.sources[i], analysis.sources[j]
             if mesh != other:
                 raise ValueError(f"native face graph links meshes {mesh} and {other}")
+            if (mesh, a) in omitted or (mesh, b) in omitted:
+                continue
             pairs.append((str(analysis.meshes[mesh]), min(a, b), max(a, b), mesh))
         pairs.sort()
         lines, merged = [], 0
@@ -864,8 +963,9 @@ class HdfFluvialPluvial:
         if min_line_length is not None:
             lines = [line for line in lines if line.length >= min_line_length]
         boundary_gdf = gpd.GeoDataFrame(geometry=lines, crs=analysis.crs)
-        boundary_gdf.attrs["fluvial_native"] = {"timings": timings, "multi_face_pairs": merged,
-                                                "qualifying_edges": len(edges)}
+        boundary_gdf.attrs["fluvial_native"] = {
+            "timings": timings, "multi_face_pairs": merged, "qualifying_edges": len(edges),
+            "reference_omitted_cells": sorted((analysis.meshes[m], c) for m, c in omitted)}
         logger.info(f"Fluvial/pluvial boundary (native): {len(boundary_gdf)} line(s), delta_t={delta_t} hr.")
         return boundary_gdf
 

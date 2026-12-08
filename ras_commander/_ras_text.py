@@ -1,6 +1,8 @@
 """Internal serialization for line-oriented HEC-RAS model files."""
 
 import re
+import shutil
+import tempfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
@@ -44,6 +46,21 @@ def _write_ras_text(
     """
     with Path(path).open("w", encoding=encoding, errors=errors, newline="") as stream:
         stream.write(_normalize_ras_newlines(text))
+
+
+def _replace_ras_bytes(path: Path, data: bytes) -> None:
+    """Replace an existing model file atomically with an exact byte payload."""
+    path = path.resolve(strict=True)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    ) as stream:
+        staged = Path(stream.name)
+    try:
+        staged.write_bytes(data)
+        shutil.copymode(path, staged)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _write_ras_xml(

@@ -256,12 +256,29 @@ Common returned keys include:
 | `infiltration_hdf_path` | `Infiltration Filename` |
 | `infiltration_layer_name` | `Infiltration Layername` |
 | `sediment_soils_hdf_path` | `SedimentSoilsFilename` |
+| `percent_impervious_hdf_path` | `Percent Impervious Filename` |
+| `percent_impervious_layer_name` | `Percent Impervious Layername` |
 
 ### Writing Geometry Associations
 
 Use `RasMap.set_geometry_association()` when the exact association paths are
 known. Omitted layer arguments preserve their existing associations and that
 preservation is verified after the native HEC-RAS call.
+
+`percent_impervious_hdf_path` sets RAS Mapper's separate % Impervious
+association. Pass a land-cover HDF whose
+`Percent Impervious` variable holds the class values; the same file can also be
+the Manning's n association. HEC-RAS writes per-cell values to
+`/Geometry/2D Flow Areas/<area>/Percent Impervious/Percent Impervious` the next
+time geometry preprocessing or `RasMap.recompute_property_tables()` runs.
+`RasProcess.validate_geometry_association_cli()` cannot check this slot
+because RasProcess.exe has no argument for it.
+
+To remove the association again, call
+`RasMap.clear_geometry_percent_impervious()` on an independent copy of the
+geometry HDF. It clears the same `percent_impervious_hdf_path` entry and keeps
+the Manning's n association. See
+[Clearing a percent-impervious association](../api/geometry.md#clearing-a-percent-impervious-association).
 
 ```python
 from pathlib import Path
@@ -725,6 +742,71 @@ for map_type, files in results.items():
         print(f"  - {f}")
 ```
 
+Native pipe-network rasterization can fail intermittently on multiple CPUs
+([issue #678](https://github.com/gpt-cmdr/ras-commander/issues/678)). A helper
+process count of one does not restrict native rasterization threads. To opt
+into a CPU-affinity restriction for each helper:
+
+```python
+from ras_commander import StoreMapPerformanceOptions
+
+results = RasProcess.store_maps(
+    "02", depth=True, wse=True, velocity=False,
+    performance=StoreMapPerformanceOptions(max_workers=1, native_cpu_limit=1),
+)
+```
+
+On native Windows, Commander creates each opted-in helper suspended, selects
+CPUs from its inherited allowed mask, verifies the child mask, and resumes the
+primary thread before CLR startup. The helper verifies the mask again before
+loading Mapper libraries and reports its CLR thread-pool minimum. Python's CPU
+mask stays unchanged, including while independent helpers launch concurrently.
+`None` preserves the default launch behavior. The existing Wine launch policy
+is unchanged; this Windows change does not qualify Wine.
+
+This is a scoped mitigation, not a repair of vendor code or a guarantee for
+every model/runtime. A one-CPU mask does not serialize native rendering:
+multiple threads can still interleave on that CPU. Parallel helpers select the
+same lowest allowed CPU when `native_cpu_limit=1`, which can reduce throughput.
+On native Windows, a limit exceeding the inherited CPU count raises
+`ValueError` before helper code runs. Affinity setup, readback, or ambiguous
+primary-thread state fails explicitly and terminates the owned child. Hosts
+with security software that injects startup threads or ambiguous affinity
+masks may therefore refuse the opt-in launch. The qualification did not cover
+32-bit Python or hosts with more than 64 logical CPUs.
+
+The retained public Davis 7.0.1 qualification used an eight-CPU Windows host
+and the packaged helper. Unrestricted aggregate controls failed in four of
+six exports. The pre-CLR one-CPU launch completed 24/24 aggregate and 24/24
+independent Depth/WSE exports, with two helper processes on the independent
+route. All 100 bands from the 50 successful matrix calls had 20,560 valid
+pixels and matched the reference's values, masks, grid, and EPSG:2871 CRS.
+All 54 matrix calls preserved the in-project result HDF bytes and permissions,
+`.rasmap`, retained source HDF, and caller affinity, including failed controls.
+No helper processes or staging files remained after each call.
+
+A matched mechanism check with the same rebuilt helper recorded a CLR
+thread-pool minimum of eight for the earlier in-child mask and one for the
+pre-CLR mask. Both one-CPU mechanisms had zero failures in that comparison;
+the results do not establish a lower failure rate for the new launcher.
+The demonstrated change is earlier runtime sizing. These observations cover
+this fixture and installed HEC-RAS 7.0.1 runtime; the native vendor race remains
+separate from the supported opt-in mitigation.
+
+The same retained Davis fixture was tested with the official HEC-RAS 7.0.2
+Windows runtime. Unrestricted controls failed in two of six aggregate exports;
+`native_cpu_limit=1` completed 24/24 aggregate and 24/24 independent exports.
+The first successful 7.0.2 depth/WSE reference matched the retained 7.0.1
+reference exactly. All 54 calls restored the result HDF, `.rasmap`, and caller
+affinity, with no surviving helpers or staging files. The intermittent failure
+remains observable on 7.0.2; this bounded result supports the opt-in mitigation for
+this fixture, rather than a guarantee for every model.
+
+`scripts/qualification/qualify_native_pipe_maps.py` creates a disposable copy
+of a complete computed project and repeats both routes while recording runtime
+identity and restoration. It does not run a solver. Stage every dependency
+before using the harness; retain failed exports as failures.
+
 #### Available Map Types
 
 | Parameter | Description | Default |
@@ -736,6 +818,13 @@ for map_type, files in results.items():
 | `shear_stress` | Bed Shear Stress | False |
 | `depth_x_velocity` | D×V Hazard Index | False |
 | `depth_x_velocity_sq` | D×V² Impact Index | False |
+| `inundation_boundary` | Native zero-depth Inundation Boundary stored polygon | False |
+
+For a boundary-only export, set `wse=False`, `depth=False`, `velocity=False`,
+and `inundation_boundary=True`. Returned `inundation_boundary` paths point to
+SHP files; their companion files move with them when `output_path` is supplied.
+See the [native inundation boundary contract](../api/stored-maps.md#native-inundation-boundary)
+for native layer parameters, missing-product behavior, and qualification limits.
 
 #### Profile Selection
 
@@ -1249,10 +1338,18 @@ first configured infiltration sidecar from an initialized project:
 ```python
 raster_map = HdfInfiltration.get_infiltration_map(ras_object=ras)
 parameters = HdfInfiltration.get_infiltration_parameters(
-    mukey="100",
+    mukey="Mixed Forest : B",  # a Variables Name of the layer
     ras_object=ras,
 )
+# e.g. {'Curve Number': 60.0, 'Abstraction Ratio': 0.2,
+#       'Minimum Infiltration Rate': 0.12} for an SCS layer
 ```
+
+The parameters are the layer's `Variables` row for that class, keyed by the
+HEC-RAS names of the layer's method. Layers built from a soils layer only key
+classes by soil class (for example a mukey); layers built from land cover and
+soils key them as `"<land cover> : <soil>"`, and a bare soil class raises
+`ValueError` there.
 
 The implicit lookup checks `rasmap_status` and `rasmap_field_errors`. It raises
 `ValueError` with map/path context when the map is absent or failed, the target

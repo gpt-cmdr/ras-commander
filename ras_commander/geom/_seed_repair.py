@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from shapely import contains_xy
-from shapely.geometry import LineString, Point, Polygon
+
+# shapely is imported inside the functions that need it: GeomMesh imports this
+# module, and ras_commander.geom must import on a core install without shapely.
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,24 @@ def _preview(ring, points, ratio, ns, gm, constraints=None):
     return gm._compute_mesh(perimeter, seeds, constraints, ratio, ns), perimeter, seeds
 
 
+# Face-length ratios every default-mode preview must pass (the Salt Draw recipe).
+DEFAULT_PREVIEW_RATIOS = (0.0025, 0.05, 0.1)
+# HEC-RAS uses this ratio when the geometry text sets no 2D Face Min Length Ratio.
+HEC_RAS_DEFAULT_FACE_LENGTH_RATIO = 0.05
+
+
+def _area_face_length_ratio(path, name):
+    """Return the area's own face-length ratio and where it came from."""
+    from .GeomStorage import GeomStorage
+
+    settings = GeomStorage.get_2d_flow_area_settings(path)
+    selected = settings.loc[settings["name"] == name, "min_face_length_ratio"]
+    value = float(selected.iloc[0]) if len(selected) else float("nan")
+    if np.isfinite(value) and value > 0:
+        return value, "geometry text (2D Face Min Length Ratio)"
+    return HEC_RAS_DEFAULT_FACE_LENGTH_RATIO, "HEC-RAS default (not set in geometry text)"
+
+
 class _RepairLossError(RuntimeError):
     def __init__(self, evidence):
         self.repair_evidence = evidence
@@ -76,8 +95,21 @@ def _repair(
     constraints=None,
     max_parent_seed_loss_fraction=0.001,
     max_area_loss_fraction=0.001,
+    ratios=None,
+    seed_only=False,
 ):
-    """Bound midpoint/perimeter repairs, including MaxFaces after every cut."""
+    """Bound midpoint/perimeter repairs, including MaxFaces after every cut.
+
+    ``ratios`` are the face-length ratios every preview must pass (default: the
+    three-ratio ladder). With ``seed_only`` the perimeter is never edited: a
+    FacePerimeterConnectionError removes the supplied seeds that native RasMapper
+    reports in ``BadIndexes``, within the same seed-loss bound, and fails when it
+    reports none.
+    """
+    ratios = tuple(DEFAULT_PREVIEW_RATIOS if ratios is None else ratios)
+    from shapely import contains_xy
+    from shapely.geometry import Polygon
+
     for value in (max_parent_seed_loss_fraction, max_area_loss_fraction):
         if isinstance(value, bool) or not np.isfinite(value) or not 0 <= value <= 1:
             raise ValueError(
@@ -119,7 +151,7 @@ def _repair(
         nonlocal repairs_used
         while True:
             counts, midpoints = {}, []
-            for ratio in (0.0025, 0.05, 0.1):
+            for ratio in ratios:
                 mesh, perimeter, seeds = _preview(
                     ring, points, ratio, ns, gm, constraints
                 )
@@ -160,8 +192,9 @@ def _repair(
             repairs_used += 1
 
     repair_maxfaces("initial")
+    connection_ratio = ratios[0] if seed_only else 0.05
     for attempt in range(6):
-        mesh, _, _ = _preview(ring, points, 0.05, ns, gm, constraints)
+        mesh, _, _ = _preview(ring, points, connection_ratio, ns, gm, constraints)
         record = {
             "round": attempt,
             "state": str(mesh.MeshCompletionState),
@@ -172,6 +205,21 @@ def _repair(
             ns["MeshStatus"].FacePerimeterConnectionError
         ):
             break
+        if seed_only:
+            bad = sorted(gm._bad_seed_indexes(mesh, len(points)))
+            if not bad:
+                raise RuntimeError(
+                    "Seed-only repair cannot resolve a FacePerimeterConnectionError: "
+                    "native BadIndexes name no supplied seed and perimeter edits are disabled"
+                )
+            record["removed_seeds"] = [list(points[i]) for i in bad]
+            removed = set(bad)
+            points = [p for i, p in enumerate(points) if i not in removed]
+            if not points:
+                raise RuntimeError("Seed-only repair removed every seed")
+            record["loss"] = loss_evidence()
+            repair_maxfaces(f"after_seed_removal_{attempt}")
+            continue
         locations = gm._find_error_locations(mesh, cell_size, 0.05)
         indexes = sorted(
             {
@@ -200,7 +248,7 @@ def _repair(
     gm._validated_computation_points(points, polygon)
     loss = loss_evidence()
     final = []
-    for ratio in (0.0025, 0.05, 0.1):
+    for ratio in ratios:
         mesh, _, _ = _preview(ring, points, ratio, ns, gm, constraints)
         count = sum(mesh.CellFacesCount(i) > 8 for i in range(mesh.NonVirtualCellCount))
         final.append(
@@ -227,6 +275,8 @@ def _repair(
             "maxfaces_rounds": maxfaces,
             "perimeter_rounds": perimeter_rounds,
             "final_previews": final,
+            "mode": "seed_only" if seed_only else "default",
+            "validation_ratios": [float(r) for r in ratios],
         },
     )
 
@@ -292,6 +342,8 @@ def _native_constraints(coordinates, ns):
 
 
 def _audit_text_features(path, name, polygon, allow_extended_connection_support=False):
+    from shapely.geometry import LineString, Point
+
     from .GeomBcLines import GeomBcLines
     from .GeomLateral import GeomLateral
 
@@ -356,7 +408,10 @@ def _plan(
     max_parent_seed_loss_fraction,
     max_area_loss_fraction,
     allow_extended_connection_support,
+    seed_only=False,
 ):
+    from shapely.geometry import Polygon
+
     from .GeomStorage import GeomStorage
 
     gm = importlib.import_module("ras_commander.geom.GeomMesh")
@@ -404,6 +459,11 @@ def _plan(
             )
         _, constraint_coordinates = _text_constraints(staged, name)
         constraints = _native_constraints(constraint_coordinates, ns)
+        if seed_only:
+            ratio, ratio_source = _area_face_length_ratio(staged, name)
+            ratios = (ratio,)
+        else:
+            ratios, ratio_source = DEFAULT_PREVIEW_RATIOS, "default preview ladder"
         ring, points, evidence = _repair(
             list(area.geometry.exterior.coords),
             points,
@@ -413,10 +473,17 @@ def _plan(
             constraints,
             max_parent_seed_loss_fraction,
             max_area_loss_fraction,
+            ratios=ratios,
+            seed_only=seed_only,
         )
-        GeomStorage.set_2d_flow_area_perimeter(
-            staged, name, geometry=Polygon(ring), create_backup=False
-        )
+        evidence["ratio_source"] = ratio_source
+        if seed_only:
+            if not np.array_equal(np.asarray(ring), np.asarray(evidence["perimeter_before"])):
+                raise RuntimeError("Seed-only repair changed the perimeter")
+        else:
+            GeomStorage.set_2d_flow_area_perimeter(
+                staged, name, geometry=Polygon(ring), create_backup=False
+            )
         # Reparse the native text ring; never preview one precision then apply another.
         actual = GeomStorage.get_storage_area_polygons(staged, exclude_2d=False)
         polygon = actual[actual["Name"].eq(name)].geometry.iloc[0]
@@ -426,9 +493,18 @@ def _plan(
         evidence["native_constraint_count"] = len(constraint_coordinates)
         if evidence["area_lost_fraction"] > max_area_loss_fraction:
             raise _RepairLossError(evidence)
-        evidence["feature_audit"] = _audit_text_features(
-            staged, name, polygon, allow_extended_connection_support
-        )
+        if seed_only:
+            # The perimeter is unchanged (asserted above), so containment is the
+            # authored model's own state. A breakline that already crosses the
+            # authored perimeter must not block a seed-only repair.
+            evidence["feature_audit"] = {
+                "ok": True,
+                "skipped": "perimeter unchanged in seed-only mode",
+            }
+        else:
+            evidence["feature_audit"] = _audit_text_features(
+                staged, name, polygon, allow_extended_connection_support
+            )
         constraints = _native_constraints(_text_constraints(staged, name)[1], ns)
         native_points = np.asarray(
             [
@@ -437,7 +513,7 @@ def _plan(
             ]
         )
         gm._validated_computation_points(native_points, polygon)
-        for ratio in (0.0025, 0.05, 0.1):
+        for ratio in ratios:
             mesh, _, _ = _preview(
                 list(polygon.exterior.coords), native_points, ratio, ns, gm, constraints
             )

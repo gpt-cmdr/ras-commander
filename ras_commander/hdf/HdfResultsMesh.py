@@ -127,6 +127,9 @@ from .HdfBase import HdfBase
 from .HdfMesh import HdfMesh
 from .HdfResultView import HdfResultView, Selection
 from .HdfUtils import HdfUtils
+from ._raster_interpolation import (
+    _build_interpolator, _nearest_grid_indices, _write_interpolated_raster,
+)
 
 gpd = optional_module("geopandas", "Returning GeoDataFrame results from HdfResultsMesh")
 xr = optional_module("xarray", "Returning xarray results from HdfResultsMesh")
@@ -140,7 +143,7 @@ HdfInput = Union[int, str, Path, h5py.File]
 
 
 # Stable-core schema for Base Output/Unsteady Time Series/2D Flow Areas only.
-# Observed without Location in HEC-RAS 5.0.7 (JUL2020_D100RAS.p04.hdf);
+# Observed without Location in HEC-RAS 5.0.7 (e.g. FEMA eBFE AustinOyster.p03.hdf);
 # shared names remain compatible with supported 6.x/7.x output and API fixtures.
 # Minimal excerpts may omit File Version. These exact rules still apply; future
 # version-specific names require separate qualification, not convenience lists.
@@ -358,7 +361,9 @@ class HdfResultsMesh:
         var: str,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> gpd.GeoDataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """Get spatial summary output for a mesh variable.
 
         Args:
@@ -370,10 +375,17 @@ class HdfResultsMesh:
                 outside the mesh perimeter (default False). Ghost values are
                 placeholders, not solution results. Cell results always carry
                 an ``is_ghost_cell`` column.
+            include_geometry: Keyword-only. Default True is the convenient
+                output: a GeoDataFrame with cell/face geometry. False is the
+                fast output: the typed table of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id``/``face_id``.
 
         Returns:
             GeoDataFrame with mesh name, cell or face identifier, summary
-            values, optional summary times, and cell/face geometry.
+            values, optional summary times, and cell/face geometry; or the
+            typed DataFrame when ``include_geometry=False``.
 
         Raises:
             ValueError: If the summary or geometry cannot be read.
@@ -381,7 +393,8 @@ class HdfResultsMesh:
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 return HdfResultsMesh.get_mesh_summary_output(
-                    hdf_file, var, round_to, include_ghost_cells
+                    hdf_file, var, round_to, include_ghost_cells,
+                    include_geometry=include_geometry,
                 )
         except OptionalDependencyError:
             raise
@@ -921,7 +934,14 @@ class HdfResultsMesh:
                         record["status"] = "native_refused"
                         record["reason"] = str(exc)
                     records.append(record)
-        return pd.DataFrame.from_records(records, columns=columns)
+        report = pd.DataFrame.from_records(records, columns=columns)
+        # pandas 3 infers a str dtype for these text columns and turns None into
+        # NaN; keep object dtype with None, as pandas 2 returns.
+        for column in ("id_dim", "reason"):
+            report[column] = pd.Series(
+                [record[column] for record in records], index=report.index, dtype=object
+            )
+        return report
 
     @staticmethod
     def _truncate_profile_line_flow_dataframe(
@@ -2074,7 +2094,12 @@ class HdfResultsMesh:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
-    def get_mesh_last_iter(hdf_file: Path, include_ghost_cells: bool = False) -> pd.DataFrame:
+    def get_mesh_last_iter(
+        hdf_file: Path,
+        include_ghost_cells: bool = False,
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get last iteration count for each mesh cell.
 
@@ -2083,12 +2108,20 @@ class HdfResultsMesh:
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False). Rows always
                 carry an ``is_ghost_cell`` column.
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with cell-center points.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             pd.DataFrame: DataFrame containing last iteration counts.
         """
         return HdfResultsMesh.get_mesh_summary_output(
-            hdf_file, "Cell Last Iteration", include_ghost_cells=include_ghost_cells
+            hdf_file, "Cell Last Iteration", include_ghost_cells=include_ghost_cells,
+            include_geometry=include_geometry,
         )
 
 
@@ -2099,7 +2132,9 @@ class HdfResultsMesh:
         hdf_path: Path,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> gpd.GeoDataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get maximum water surface elevation for each mesh cell.
 
@@ -2109,6 +2144,13 @@ class HdfResultsMesh:
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False). Rows always
                 carry an ``is_ghost_cell`` column.
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with cell-center points.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             gpd.GeoDataFrame: GeoDataFrame containing maximum water surface elevations with geometry.
@@ -2116,7 +2158,8 @@ class HdfResultsMesh:
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 return HdfResultsMesh.get_mesh_summary_output(
-                    hdf_file, "Maximum Water Surface", round_to, include_ghost_cells
+                    hdf_file, "Maximum Water Surface", round_to, include_ghost_cells,
+                    include_geometry=include_geometry,
                 )
         except OptionalDependencyError:
             raise
@@ -2136,7 +2179,9 @@ class HdfResultsMesh:
         hdf_path: Path,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> gpd.GeoDataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get minimum water surface elevation for each mesh cell.
 
@@ -2146,6 +2191,13 @@ class HdfResultsMesh:
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False). Rows always
                 carry an ``is_ghost_cell`` column.
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with cell-center points.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             gpd.GeoDataFrame: GeoDataFrame containing minimum water surface elevations with geometry.
@@ -2153,7 +2205,8 @@ class HdfResultsMesh:
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 return HdfResultsMesh.get_mesh_summary_output(
-                    hdf_file, "Minimum Water Surface", round_to, include_ghost_cells
+                    hdf_file, "Minimum Water Surface", round_to, include_ghost_cells,
+                    include_geometry=include_geometry,
                 )
         except OptionalDependencyError:
             raise
@@ -2165,20 +2218,35 @@ class HdfResultsMesh:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
-    def get_mesh_max_face_v(hdf_path: Path, round_to: str = "100ms") -> pd.DataFrame:
+    def get_mesh_max_face_v(
+        hdf_path: Path,
+        round_to: str = "100ms",
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get maximum face velocity for each mesh face.
 
         Args:
             hdf_path (Path): Path to the HDF file.
             round_to (str): Time rounding specification (default "100ms").
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with face lines.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``face_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             pd.DataFrame: DataFrame containing maximum face velocities.
         """
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
-                return HdfResultsMesh.get_mesh_summary_output(hdf_file, "Maximum Face Velocity", round_to)
+                return HdfResultsMesh.get_mesh_summary_output(
+                    hdf_file, "Maximum Face Velocity", round_to,
+                    include_geometry=include_geometry,
+                )
         except OptionalDependencyError:
             raise
         except Exception as e:
@@ -2189,13 +2257,25 @@ class HdfResultsMesh:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
-    def get_mesh_min_face_v(hdf_path: Path, round_to: str = "100ms") -> pd.DataFrame:
+    def get_mesh_min_face_v(
+        hdf_path: Path,
+        round_to: str = "100ms",
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get minimum face velocity for each mesh cell.
 
         Args:
             hdf_path (Path): Path to the HDF file.
             round_to (str): Time rounding specification (default "100ms").
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with face lines.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``face_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             pd.DataFrame: DataFrame containing minimum face velocities.
@@ -2205,7 +2285,10 @@ class HdfResultsMesh:
         """
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
-                return HdfResultsMesh.get_mesh_summary_output(hdf_file, "Minimum Face Velocity", round_to)
+                return HdfResultsMesh.get_mesh_summary_output(
+                    hdf_file, "Minimum Face Velocity", round_to,
+                    include_geometry=include_geometry,
+                )
         except OptionalDependencyError:
             raise
         except Exception as e:
@@ -2220,7 +2303,9 @@ class HdfResultsMesh:
         hdf_path: Path,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> pd.DataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get maximum water surface error for each mesh cell.
 
@@ -2230,6 +2315,13 @@ class HdfResultsMesh:
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False). Rows always
                 carry an ``is_ghost_cell`` column.
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with cell-center points.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             pd.DataFrame: DataFrame containing maximum water surface errors.
@@ -2240,7 +2332,8 @@ class HdfResultsMesh:
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 return HdfResultsMesh.get_mesh_summary_output(
-                    hdf_file, "Cell Maximum Water Surface Error", round_to, include_ghost_cells
+                    hdf_file, "Cell Maximum Water Surface Error", round_to, include_ghost_cells,
+                    include_geometry=include_geometry,
                 )
         except OptionalDependencyError:
             raise
@@ -2257,7 +2350,9 @@ class HdfResultsMesh:
         hdf_path: Path,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> gpd.GeoDataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get maximum iteration count for each mesh cell.
 
@@ -2267,6 +2362,13 @@ class HdfResultsMesh:
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False). Rows always
                 carry an ``is_ghost_cell`` column.
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: a GeoDataFrame with cell-center points.
+                False is the fast output: the typed DataFrame of
+                :meth:`get_mesh_summary_output` (no geometry, ``str``/``string``
+                mesh_name, ``int64`` IDs, stored value dtype), keyed by
+                ``mesh_name`` and ``cell_id`` for a join to geometry read once
+                per model (see :meth:`get_mesh_summary_output`).
 
         Returns:
             gpd.GeoDataFrame: GeoDataFrame containing maximum iteration counts with geometry.
@@ -2280,7 +2382,8 @@ class HdfResultsMesh:
         try:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 return HdfResultsMesh.get_mesh_summary_output(
-                    hdf_file, "Cell Last Iteration", round_to, include_ghost_cells
+                    hdf_file, "Cell Last Iteration", round_to, include_ghost_cells,
+                    include_geometry=include_geometry,
                 )
         except OptionalDependencyError:
             raise
@@ -2547,7 +2650,12 @@ class HdfResultsMesh:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
-    def get_mesh_max_depth(hdf_path: Path, include_ghost_cells: bool = False) -> gpd.GeoDataFrame:
+    def get_mesh_max_depth(
+        hdf_path: Path,
+        include_ghost_cells: bool = False,
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get the maximum depth for each 2D mesh cell.
 
@@ -2576,6 +2684,13 @@ class HdfResultsMesh:
             hdf_path (Path): Path to the HDF file.
             include_ghost_cells (bool): Keep rows for the ghost cells HEC-RAS
                 writes outside the mesh perimeter (default False).
+            include_geometry (bool): Keyword-only. Default True is the
+                convenient output: the GeoDataFrame below. False is the fast
+                output: a DataFrame with the same
+                rows, order and values but no ``geometry`` column, without
+                reading cell-center coordinates or building Shapely points:
+                ``mesh_name`` (pandas ``str``/``string``), ``cell_id`` (``int64``),
+                ``maximum_depth`` (``float32``), ``is_ghost_cell`` (``bool``).
 
         Returns:
             gpd.GeoDataFrame: GeoDataFrame with columns:
@@ -2591,15 +2706,23 @@ class HdfResultsMesh:
                 missing required geometry or result datasets, or their
                 dimensions and cell counts are inconsistent.
         """
-        GeoDataFrame = gpd.GeoDataFrame  # Fail fast with the install command.
-        Point = require_module(
-            "shapely.geometry", "Returning GeoDataFrame results from HdfResultsMesh"
-        ).Point
+        if include_geometry:
+            GeoDataFrame = gpd.GeoDataFrame  # Fail fast with the install command.
+            points = require_module(
+                "shapely", "Returning GeoDataFrame results from HdfResultsMesh"
+            ).points
 
         try:
             source_name = Path(hdf_path).name
 
             def empty_result(crs=None) -> gpd.GeoDataFrame:
+                if not include_geometry:
+                    return pd.DataFrame({
+                        "mesh_name": pd.Series(dtype=HdfUtils._TEXT_DTYPE),
+                        "cell_id": pd.Series(dtype="int64"),
+                        "maximum_depth": pd.Series(dtype="float32"),
+                        "is_ghost_cell": pd.Series(dtype="bool"),
+                    })
                 return GeoDataFrame(
                     {
                         "mesh_name": pd.Series(dtype="object"),
@@ -2614,15 +2737,14 @@ class HdfResultsMesh:
 
             dfs = []
             with h5py.File(hdf_path, 'r') as hdf_file:
-                crs = HdfBase.get_projection(hdf_file)
-                d2_flow_areas = hdf_file.get("Geometry/2D Flow Areas/Attributes")
-                if d2_flow_areas is None or len(d2_flow_areas) == 0:
+                crs = HdfBase.get_projection(hdf_file) if include_geometry else None
+                mesh_names = HdfMesh._mesh_area_names(hdf_file)
+                if not mesh_names:
                     logger.debug("No 2D Flow Areas found in HDF file")
                     return empty_result(crs)
                 cell_counts = HdfResultsMesh._physical_cell_counts(hdf_file)
 
-                for d2_flow_area in read_typed(d2_flow_areas, slice(None)):
-                    mesh_name = HdfUtils.convert_ras_string(d2_flow_area[0])
+                for mesh_name in mesh_names:
 
                     # Read cell centers
                     cc_path = f"Geometry/2D Flow Areas/{mesh_name}/Cells Center Coordinate"
@@ -2631,12 +2753,19 @@ class HdfResultsMesh:
                         raise ValueError(
                             f"Cell centers are missing for mesh '{mesh_name}'"
                         )
-                    xy = np.asarray(read_typed(cc_ds), dtype=np.float64)
-                    if xy.ndim != 2 or xy.shape[1] != 2:
+                    # The table needs only the cell count, so it validates the
+                    # stored shape without reading the coordinates.
+                    xy = (
+                        np.asarray(read_typed(cc_ds), dtype=np.float64)
+                        if include_geometry else None
+                    )
+                    xy_shape = xy.shape if include_geometry else tuple(cc_ds.shape)
+                    if len(xy_shape) != 2 or xy_shape[1] != 2:
                         raise ValueError(
-                            f"Cell-center shape {xy.shape} is not an (N, 2) "
+                            f"Cell-center shape {xy_shape} is not an (N, 2) "
                             f"coordinate array for mesh '{mesh_name}'"
                         )
+                    cell_center_count = xy_shape[0]
 
                     # Read depth time series
                     depth_path = (
@@ -2645,10 +2774,10 @@ class HdfResultsMesh:
                     )
                     depth_ds = hdf_file.get(depth_path)
                     if depth_ds is not None:
-                        if depth_ds.ndim != 2 or depth_ds.shape[1] != len(xy):
+                        if depth_ds.ndim != 2 or depth_ds.shape[1] != cell_center_count:
                             raise ValueError(
                                 f"Depth shape {depth_ds.shape} does not align "
-                                f"with cell-center count {len(xy)} for mesh "
+                                f"with cell-center count {cell_center_count} for mesh "
                                 f"'{mesh_name}'"
                             )
                         max_depth = HdfResultsMesh._get_mesh_temporal_maximum(
@@ -2702,10 +2831,10 @@ class HdfResultsMesh:
                                 f"{minimum_elevation.shape[0]} for mesh "
                                 f"'{mesh_name}'"
                             )
-                        if wse_ds.shape[1] != len(xy):
+                        if wse_ds.shape[1] != cell_center_count:
                             raise ValueError(
                                 f"Depth shape {wse_ds.shape} does not align "
-                                f"with cell-center count {len(xy)} for mesh "
+                                f"with cell-center count {cell_center_count} for mesh "
                                 f"'{mesh_name}'"
                             )
 
@@ -2726,12 +2855,17 @@ class HdfResultsMesh:
                     if len(max_depth) == 0:
                         continue
 
-                    geom = [Point(x, y) for x, y in xy]
-                    df = GeoDataFrame({
+                    columns = {
                         "mesh_name": [mesh_name] * len(max_depth),
                         "cell_id": range(len(max_depth)),
                         "maximum_depth": max_depth,
-                    }, geometry=geom)
+                    }
+                    if include_geometry:
+                        # One vectorized call; Point(x, y) per row builds the same points.
+                        geom = points(xy)
+                        df = GeoDataFrame(columns, geometry=geom)
+                    else:
+                        df = pd.DataFrame(columns)
                     df = HdfResultsMesh._flag_ghost_cell_rows(
                         df, mesh_name, cell_counts, include_ghost_cells
                     )
@@ -2739,6 +2873,12 @@ class HdfResultsMesh:
 
             if not dfs:
                 return empty_result(crs)
+
+            if not include_geometry:
+                result = pd.concat(dfs, ignore_index=True)
+                result["mesh_name"] = result["mesh_name"].astype(HdfUtils._TEXT_DTYPE)
+                logger.debug(f"Extracted max depth for {len(result)} cells")
+                return result
 
             result = GeoDataFrame(
                 pd.concat(dfs, ignore_index=True),
@@ -2775,8 +2915,10 @@ class HdfResultsMesh:
         Illinois State Water Survey. See results.py:cells_to_raster().
 
         Reads cell centers and max depth from the HDF file, interpolates onto
-        a regular grid using scipy.interpolate.griddata, and writes a COG with
-        LZW compression and overviews.
+        a regular grid using a SciPy interpolator evaluated in bounded blocks,
+        and writes a COG in windows with LZW compression and overviews. Output
+        values and interpolation queries are bounded by the window size; the
+        input mesh and GDAL write buffers still consume memory.
 
         Args:
             hdf_path (Path): Path to the HDF file.
@@ -2796,7 +2938,6 @@ class HdfResultsMesh:
         """
         import rasterio
         from rasterio.transform import from_bounds
-        from scipy.interpolate import griddata as scipy_griddata
 
         gdf = HdfResultsMesh.get_mesh_max_depth(hdf_path)
         if gdf.empty:
@@ -2833,17 +2974,9 @@ class HdfResultsMesh:
         rows = max(2, int(np.ceil((y_max - y_min) / resolution_m)) + 1)
         grid_x = np.linspace(x_min, x_max, cols)
         grid_y = np.linspace(y_max, y_min, rows)
-        gx, gy = np.meshgrid(grid_x, grid_y)
-
-        grid_vals = scipy_griddata(
-            points=xy,
-            values=values.astype(np.float64),
-            xi=(gx, gy),
-            method=method,
-            fill_value=nodata,
-        ).astype(np.float32)
-
-        grid_vals = np.where(np.isnan(grid_vals), nodata, grid_vals)
+        interpolator = _build_interpolator(
+            xy, values.astype(np.float64), method, nodata,
+        )
         transform = from_bounds(x_min, y_min, x_max, y_max, cols, rows)
 
         if owns_temporary_output:
@@ -2860,7 +2993,7 @@ class HdfResultsMesh:
                 compress="lzw", tiled=True, blockxsize=256, blockysize=256,
                 BIGTIFF="IF_SAFER",
             ) as dst:
-                dst.write(grid_vals, 1)
+                _write_interpolated_raster(dst, grid_x, grid_y, interpolator, nodata)
                 dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
                 dst.update_tags(ns="rio_overview", resampling="average")
         except Exception:
@@ -2912,7 +3045,10 @@ class HdfResultsMesh:
                 ``resolution`` is omitted.
             method: Rasterization method. ``nearest`` uses a precomputed cell
                 center nearest-neighbor lookup. ``linear`` and ``cubic`` use
-                scipy grid interpolation.
+                SciPy interpolation evaluated and written in bounded windows.
+                The mesh mask and nearest-cell indices remain in memory. Linear
+                and cubic batches reuse one triangulation within this call;
+                each timestamp retains its own values and cubic gradients.
             nodata: GeoTIFF nodata value.
 
         Returns:
@@ -3020,18 +3156,11 @@ class HdfResultsMesh:
         y_res = (y_max - y_min) / rows
         grid_x = np.linspace(x_min + x_res / 2.0, x_max - x_res / 2.0, cols)
         grid_y = np.linspace(y_max - y_res / 2.0, y_min + y_res / 2.0, rows)
-        gx, gy = np.meshgrid(grid_x, grid_y)
-        grid_points = np.column_stack([gx.ravel(), gy.ravel()])
-
-        if method == "nearest":
-            from scipy.spatial import cKDTree
-
-            tree = cKDTree(np.column_stack([x, y]))
-            _, nearest_indices = tree.query(grid_points)
-        else:
-            from scipy.interpolate import griddata as scipy_griddata
-
-            nearest_indices = None
+        points = np.column_stack([x, y])
+        nearest_indices = (
+            _nearest_grid_indices(points, grid_x, grid_y)
+            if method == "nearest" else None
+        )
 
         mesh_areas = HdfMesh.get_mesh_areas(geom_source)
         mesh_areas = mesh_areas[mesh_areas["mesh_name"] == mesh_name] if not mesh_areas.empty else mesh_areas
@@ -3097,6 +3226,7 @@ class HdfResultsMesh:
                 else None
             )
 
+            triangulation = None
             for original_value, target_time in zip(timestamp_values, target_times):
                 exact_matches = np.flatnonzero(hdf_times == target_time)
                 if len(exact_matches):
@@ -3126,19 +3256,17 @@ class HdfResultsMesh:
                         f"({len(cell_points)}) for mesh '{mesh_name}'"
                     )
 
-                if method == "nearest":
-                    grid_values = values[nearest_indices].reshape(rows, cols)
-                else:
-                    grid_values = scipy_griddata(
-                        points=np.column_stack([x, y]),
-                        values=values.astype(np.float64),
-                        xi=(gx, gy),
-                        method=method,
-                        fill_value=nodata,
-                    ).astype(np.float32)
-                    grid_values = np.where(np.isnan(grid_values), nodata, grid_values)
+                interpolator = None
+                if method != "nearest":
+                    if len(timestamp_values) > 1 and triangulation is None:
+                        from scipy.spatial import Delaunay
 
-                grid_values = np.where(mesh_mask, grid_values, nodata).astype(np.float32)
+                        triangulation = Delaunay(points)
+                    interpolator = _build_interpolator(
+                        points, values.astype(np.float64), method, nodata,
+                        triangulation=triangulation,
+                    )
+
                 safe_label = _safe_timestamp_label(original_value, target_time)
                 raster_path = output_dir / f"Depth ({safe_label}).hdf.tif"
 
@@ -3156,7 +3284,12 @@ class HdfResultsMesh:
                     compress="lzw",
                     BIGTIFF="IF_SAFER",
                 ) as dst:
-                    dst.write(grid_values, 1)
+                    _write_interpolated_raster(
+                        dst, grid_x, grid_y, interpolator, nodata,
+                        mesh_mask=mesh_mask,
+                        nearest_values=values if method == "nearest" else None,
+                        nearest_indices=nearest_indices,
+                    )
                     dst.update_tags(
                         mesh_name=mesh_name,
                         timestamp=target_time.strftime("%d%b%Y %H:%M:%S"),
@@ -3787,23 +3920,26 @@ class HdfResultsMesh:
         var: str,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
+        typed: bool = False,
     ) -> pd.DataFrame:
         """Read summary values from an open HDF without building geometry.
 
         Cell rows carry ``is_ghost_cell``; ``include_ghost_cells=False`` drops
-        the ghost rows. Face rows are unaffected.
+        the ghost rows. Face rows are unaffected. ``typed=True`` returns the
+        typed table layout: ``mesh_name`` as pandas ``str``/``string`` (no object
+        columns); identifiers are ``int64`` and values keep the stored dtype
+        in both layouts.
         """
         start_time = HdfBase.get_simulation_start_time(hdf_file)
-        d2_flow_areas = hdf_file.get("Geometry/2D Flow Areas/Attributes")
-        if d2_flow_areas is None:
+        mesh_names = HdfMesh._mesh_area_names(hdf_file)
+        if not mesh_names:
             logger.debug("No 2D Flow Areas found in HDF file")
             return pd.DataFrame()
         cell_counts = HdfResultsMesh._physical_cell_counts(hdf_file)
 
         frames = []
         combined_attrs = {}
-        for d2_flow_area in read_typed(d2_flow_areas, slice(None)):
-            mesh_name = HdfUtils.convert_ras_string(d2_flow_area[0])
+        for mesh_name in mesh_names:
             try:
                 group = HdfResultsMesh.get_mesh_summary_output_group(
                     hdf_file,
@@ -3823,7 +3959,7 @@ class HdfResultsMesh:
             value_column = var.lower().replace(" ", "_")
             if data.ndim == 2 and data.shape[0] == 2:
                 frame = pd.DataFrame({
-                    "mesh_name": [mesh_name] * data.shape[1],
+                    "mesh_name": HdfUtils._repeat_text(mesh_name, data.shape[1]),
                     id_column: range(data.shape[1]),
                     value_column: data[0, :],
                     f"{value_column}_time": (
@@ -3837,7 +3973,7 @@ class HdfResultsMesh:
                 })
             elif data.ndim == 1:
                 frame = pd.DataFrame({
-                    "mesh_name": [mesh_name] * len(data),
+                    "mesh_name": HdfUtils._repeat_text(mesh_name, len(data)),
                     id_column: range(len(data)),
                     value_column: data,
                 })
@@ -3880,9 +4016,11 @@ class HdfResultsMesh:
         if not frames:
             return pd.DataFrame()
         result = pd.concat(frames, ignore_index=True)
+        if typed:
+            result["mesh_name"] = result["mesh_name"].astype(HdfUtils._TEXT_DTYPE)
         result.attrs.update(combined_attrs)
         return result
-    
+
     
     @staticmethod
     @log_call
@@ -3892,7 +4030,9 @@ class HdfResultsMesh:
         var: str,
         round_to: str = "100ms",
         include_ghost_cells: bool = False,
-    ) -> gpd.GeoDataFrame:
+        *,
+        include_geometry: bool = True,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame]:
         """
         Get the summary output data for a given variable from the HDF file.
 
@@ -3909,13 +4049,54 @@ class HdfResultsMesh:
             values for ghost cells outside the mesh perimeter after the
             physical cells. Default False drops those rows; pass True to
             keep them.
+        include_geometry : bool, optional, keyword-only
+            Default True is the **convenient** output: a GeoDataFrame with a
+            cell-center point (cell variables) or face line (face variables)
+            on every row. The geometry is built from packed coordinate
+            buffers in one vectorized Shapely call (natively, where the
+            engine proves the layout), but it is still most of the call.
+            False is the **fast** output: the typed table described in
+            Returns, read straight from the stored arrays without building
+            geometry (no GeoPandas/Shapely). Use it when you only need the
+            values, or when you read several results of one model: read the
+            geometry once with :meth:`HdfMesh.get_mesh_cell_faces` or
+            :meth:`HdfMesh.get_mesh_cell_points` and join each table to it on
+            ``["mesh_name", "face_id"]`` or ``["mesh_name", "cell_id"]``.
 
         Returns
         -------
-        gpd.GeoDataFrame
+        gpd.GeoDataFrame or pd.DataFrame
             A GeoDataFrame containing the summary output data with decoded attributes as metadata.
             Returns empty GeoDataFrame if variable is not found.
+
+            With ``include_geometry=False``: a DataFrame with the same rows,
+            order, columns (except ``geometry``), values and ``attrs``.
+            ``mesh_name`` is pandas ``str``/``string``; ``cell_id``/``face_id`` are
+            ``int64`` keys; the value column keeps the stored dtype; the
+            ``*_time`` column is ``datetime64``; ``is_ghost_cell`` is
+            ``bool``. Join geometry on ``(mesh_name, face_id)`` from
+            :meth:`HdfMesh.get_mesh_cell_faces`, or on ``(mesh_name, cell_id)``
+            from :meth:`HdfMesh.get_mesh_cell_points` (``x``/``y`` columns with
+            ``include_geometry=False``). Returns an empty DataFrame if the
+            variable is not found.
+
+        Examples
+        --------
+        Read the face lines once, then join any number of face results:
+
+        >>> faces = HdfMesh.get_mesh_cell_faces(plan_hdf)
+        >>> vmax = HdfResultsMesh.get_mesh_max_face_v(plan_hdf, include_geometry=False)
+        >>> located = faces.merge(vmax, on=["mesh_name", "face_id"])  # GeoDataFrame
         """
+        if not include_geometry:
+            try:
+                return HdfResultsMesh._get_mesh_summary_values_output(
+                    hdf_file, var, round_to, include_ghost_cells, typed=True
+                )
+            except Exception as e:
+                reraise_required(e)
+                logger.error(f"Error processing summary output data: {e}")
+                raise ValueError(f"Error processing summary output data: {e}")
         GeoDataFrame = gpd.GeoDataFrame  # Fail fast with the install command.
         try:
             values = HdfResultsMesh._get_mesh_summary_values_output(
@@ -3935,18 +4116,25 @@ class HdfResultsMesh:
                 geometry = HdfMesh.get_mesh_cell_points(hdf_file)
                 id_column = "cell_id"
             if not geometry.empty:
-                values = values.merge(
-                    geometry[["mesh_name", id_column, "geometry"]],
-                    on=["mesh_name", id_column],
-                    how="left",
-                )
+                rows = HdfResultsMesh._geometry_rows(values, geometry, id_column)
+                if rows is not None:
+                    # Same rows, values and geometry as the left merge below,
+                    # without hashing the keys.
+                    values = values.reset_index(drop=True)
+                    values["geometry"] = geometry["geometry"].array.take(rows)
+                else:
+                    values = values.merge(
+                        geometry[["mesh_name", id_column, "geometry"]],
+                        on=["mesh_name", id_column],
+                        how="left",
+                    )
             else:
                 values["geometry"] = None
 
             result = GeoDataFrame(values, geometry="geometry")
             crs = HdfBase.get_projection(hdf_file)
             if crs:
-                result.set_crs(crs, inplace=True)
+                result.set_crs(HdfUtils._to_crs(crs), inplace=True)
             result.attrs.update(attrs)
             logger.debug("Processed %s rows of summary output data", len(result))
             return result
@@ -3957,6 +4145,46 @@ class HdfResultsMesh:
             reraise_required(e)
             logger.error(f"Error processing summary output data: {e}")
             raise ValueError(f"Error processing summary output data: {e}")
+
+    @staticmethod
+    def _geometry_rows(values: pd.DataFrame, geometry, id_column: str) -> Optional[np.ndarray]:
+        """Geometry row of every value row, or None to use the key merge.
+
+        A left merge on ``(mesh_name, id)`` keeps the value rows in order and
+        takes the single geometry row with the same key. When the geometry
+        frame is, per mesh, one contiguous block with IDs ``0..n-1`` (as the
+        mesh geometry readers build it), that row is the block start plus the
+        ID. Every value key must be found; anything else returns None.
+        """
+        right_names = geometry["mesh_name"].to_numpy()
+        right_ids = geometry[id_column].to_numpy()
+        left_names = values["mesh_name"].to_numpy()
+        left_ids = values[id_column].to_numpy()
+        if (right_ids.dtype.kind not in "iu" or left_ids.dtype.kind not in "iu"
+                or right_names.dtype != object or left_names.dtype != object
+                or not len(right_names) or not len(left_names)):
+            return None
+        starts = np.flatnonzero(np.r_[True, right_names[1:] != right_names[:-1]])
+        block_names = right_names[starts]
+        if not all(type(name) is str for name in block_names) or len(set(block_names)) != len(block_names):
+            return None
+        sizes = np.diff(np.r_[starts, len(right_names)])
+        expected = np.arange(len(right_ids)) - np.repeat(starts, sizes)
+        if not np.array_equal(right_ids, expected):
+            return None
+        block = {name: index for index, name in enumerate(block_names)}
+        left_starts = np.flatnonzero(np.r_[True, left_names[1:] != left_names[:-1]])
+        left_sizes = np.diff(np.r_[left_starts, len(left_names)])
+        indices = []
+        for name in left_names[left_starts]:
+            if type(name) is not str or name not in block:
+                return None
+            indices.append(block[name])
+        indices = np.repeat(np.asarray(indices, dtype=np.int64), left_sizes)
+        ids = left_ids.astype(np.int64, copy=False)
+        if (ids < 0).any() or (ids >= sizes[indices]).any():
+            return None
+        return starts[indices] + ids
 
     @staticmethod
     def get_mesh_summary_output_group(hdf_file: h5py.File, mesh_name: str, var: str) -> Union[h5py.Group, h5py.Dataset]:
