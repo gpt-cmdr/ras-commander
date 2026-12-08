@@ -6,8 +6,11 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from ras_commander.geom.GeomLateral import GeomLateral
+from ras_commander import GeomBridge, GeomCrossSection, GeomLateral, GeomStorage
 from ras_commander.RasExamples import RasExamples
+
+
+BALD_EAGLE_LATERALS = ("35300", "23100", "21200", "14800", "11950", "5999", "2700")
 
 
 @pytest.fixture(scope="module")
@@ -23,6 +26,165 @@ def bald_eagle_project(example_output_dir):
 @pytest.fixture(scope="module")
 def muncie_project(example_output_dir):
     return RasExamples.extract_project("Muncie", output_path=example_output_dir)
+
+
+def test_delete_reach_lateral_structures(bald_eagle_project, tmp_path):
+    source = bald_eagle_project / "BaldEagleDamBrk.g10"
+    geom_file = tmp_path / source.name
+    shutil.copy2(source, geom_file)
+    original = source.read_bytes()
+    before = GeomCrossSection.get_cross_sections(geom_file)
+
+    with pytest.raises(ValueError, match="absent"):
+        GeomLateral.delete_lateral_structures(
+            geom_file, "Bald Eagle Cr.", "Lock Haven", ["35300", "absent"]
+        )
+    assert geom_file.read_bytes() == original
+
+    backup = GeomLateral.delete_lateral_structures(
+        geom_file, "Bald Eagle Cr.", "Lock Haven", BALD_EAGLE_LATERALS
+    )
+    assert backup.read_bytes() == original
+    assert set(before.loc[before.Type == 6, "RS"]) == set(BALD_EAGLE_LATERALS)
+    pd.testing.assert_frame_equal(
+        GeomCrossSection.get_cross_sections(geom_file),
+        before.loc[before.Type != 6].reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        GeomBridge.get_bridges(geom_file), GeomBridge.get_bridges(source)
+    )
+
+
+def test_delete_disconnected_storage_areas(bald_eagle_project, tmp_path):
+    source = bald_eagle_project / "BaldEagleDamBrk.g10"
+    geom_file = tmp_path / source.name
+    source_bytes = source.read_bytes()
+    description = b"Geom Desc=Example geometry with a Windows-encoded caf\xe9\r\n"
+    original = source_bytes.replace(b"Viewing Rectangle=", description + b"Viewing Rectangle=", 1)
+    geom_file.write_bytes(original)
+
+    with pytest.raises(ValueError, match="still referenced"):
+        GeomStorage.delete_storage_areas(geom_file, ["193"])
+    with pytest.raises(ValueError, match="non-2D"):
+        GeomStorage.delete_storage_areas(geom_file, ["Upstream2D"])
+    assert geom_file.read_bytes() == original
+
+    GeomLateral.delete_lateral_structures(
+        geom_file, "Bald Eagle Cr.", "Lock Haven", BALD_EAGLE_LATERALS
+    )
+    without_laterals = geom_file.read_bytes()
+    assert description in without_laterals
+    backup = GeomStorage.delete_storage_areas(geom_file, ["193", "LockHaven"])
+    assert backup.read_bytes() == without_laterals
+    areas = GeomStorage.get_storage_areas(geom_file, exclude_2d=False)
+    assert areas.Name.tolist() == ["Upstream2D"]
+    assert areas.Is2D.tolist() == [True]
+    assert b"Reach Upstream Storage Area=Upstream2D" in geom_file.read_bytes()
+    assert b"BC Line Name=USFlow" in geom_file.read_bytes()
+    assert description in geom_file.read_bytes()
+    assert source.read_bytes() == source_bytes
+
+
+def _project_bytes(project: Path) -> dict:
+    return {path: path.read_bytes() for path in project.iterdir() if path.is_file()}
+
+
+def test_delete_lateral_rejects_unrecognized_record_in_block(tmp_path):
+    project = Path(RasExamples.extract_project("Muncie", output_path=tmp_path))
+    geom_file = project / "Muncie.g04"
+    marker = b"Lateral Weir Distance=175"
+    original = geom_file.read_bytes().replace(marker, marker + b"\r\nUnknown Record=1", 1)
+    geom_file.write_bytes(original)
+    before = _project_bytes(project)
+
+    with pytest.raises(ValueError, match="unrecognized record 'Unknown Record=1'"):
+        GeomLateral.delete_lateral_structures(geom_file, "White", "Muncie", ["7300"])
+    assert _project_bytes(project) == before
+
+
+EOF_SETTINGS = (
+    "Use User Specified Reach Order=0\n"
+    "GIS Ratio Cuts To Invert=-1\n"
+    "GIS Limit At Bridges=0\n"
+    "Composite Channel Slope=5\n"
+)
+EOF_FIXTURE = (
+    "Geom Title=Lateral at end of file\n"
+    "Program Version=5.00\n"
+    "River Reach=Test River      ,Test Reach      \n"
+    "Type RM Length L Ch R = 1 ,200     ,100,100,100\n"
+    "#Sta/Elev= 2 \n"
+    "       0     100      10     100\n"
+    "\n"
+    "Type RM Length L Ch R = 6 ,150     ,,,\n"
+    "Node Last Edited Time=Dec/26/2019 14:44:23\n"
+    "Lateral Weir Pos= 0 \n"
+    "Lateral Weir End=                ,                ,        ,Pond            \n"
+    "Lateral Weir Distance=0\n"
+    "Lateral Weir SE= 2 \n"
+    "       0     105      10     105\n"
+    "LW Div RC= 0 ,False,\n"
+    "\n"
+)
+
+
+def test_delete_last_lateral_preserves_end_of_file_settings(tmp_path):
+    # Older geometries end the last reach without LCMann Time= or Chan Stop Cuts=.
+    geom_file = tmp_path / "eof.g01"
+    geom_file.write_text(EOF_FIXTURE + EOF_SETTINGS, encoding="utf-8")
+
+    GeomLateral.delete_lateral_structures(geom_file, "Test River", "Test Reach", ["150"])
+
+    after = geom_file.read_text(encoding="utf-8")
+    assert after == EOF_FIXTURE.split("Type RM Length L Ch R = 6")[0] + EOF_SETTINGS
+
+    # An unknown trailing record is not deleted as part of the lateral.
+    geom_file.write_text(EOF_FIXTURE + "Future Setting=1\n", encoding="utf-8")
+    before = geom_file.read_bytes()
+    with pytest.raises(ValueError, match="unrecognized record 'Future Setting=1'"):
+        GeomLateral.delete_lateral_structures(geom_file, "Test River", "Test Reach", ["150"])
+    assert geom_file.read_bytes() == before
+
+
+def test_delete_lateral_refuses_unsteady_boundary_reference(tmp_path):
+    project = Path(RasExamples.extract_project("Lateral Strcuture with Gates", output_path=tmp_path))
+    geom_file = project / "TwoGateGrps.g01"
+    before = _project_bytes(project)
+
+    with pytest.raises(ValueError, match=r"Unsteady boundary conditions .*TwoGateGrps\.u01 line"):
+        GeomLateral.delete_lateral_structures(geom_file, "Beaver Creek", "Kentwood", ["5.4"])
+    assert _project_bytes(project) == before
+
+
+def test_delete_lateral_removes_plan_breach_blocks(tmp_path):
+    project = Path(RasExamples.extract_project("Muncie", output_path=tmp_path))
+    geom_file = project / "Muncie.g01"
+    p01 = project / "Muncie.p01"
+    # A non-UTF-8 byte outside the breach block must survive the plan edit.
+    p01_original = p01.read_bytes().replace(b"Plan Title=", b"Plan Title=caf\xe9 ", 1)
+    p01.write_bytes(p01_original)
+    existing_backup = project / "Muncie.p01.bak"
+    existing_backup.write_bytes(b"older backup")
+    others = {path: path.read_bytes() for path in project.glob("Muncie.p0[2-9]")}
+
+    lines = p01_original.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines)
+                 if line.startswith(b"Breach Loc=") and b",7300    ," in line)
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith(b"Breach Loc="))
+
+    backup = GeomLateral.delete_lateral_structures(geom_file, "White", "Muncie", ["7300"])
+
+    assert b"Type RM Length L Ch R = 6 ,7300" in backup.read_bytes()
+    assert b"Type RM Length L Ch R = 6 ,7300" not in geom_file.read_bytes()
+    assert p01.read_bytes() == b"".join(lines[:start] + lines[end:])
+    assert existing_backup.read_bytes() == b"older backup"
+    assert (project / "Muncie.p01.bak1").read_bytes() == p01_original
+    assert {path: path.read_bytes() for path in project.glob("Muncie.p0[2-9]")} == others
+
+    from ras_commander.RasBreach import RasBreach
+
+    stations = [block.location.station for block in RasBreach._read_breach_blocks_internal(p01)]
+    assert "7300" not in stations and {"13214", "12300"} <= set(stations)
 
 
 def _write_geom_file(tmp_path: Path, lines: list[str]) -> Path:

@@ -289,6 +289,85 @@ class GeomStorage:
         return None
 
     @staticmethod
+    @log_call
+    def delete_storage_areas(geom_file: Union[str, Path], names: Sequence[str]) -> Path:
+        """Remove disconnected storage area blocks from a geometry file.
+
+        Remove geometry references first. Update affected plan and unsteady flow
+        references, including initial storage elevations, before preprocessing.
+        Reinitialize any loaded project to refresh its geometry metadata.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            names: Unique storage area names. Each area must have an explicit non-2D flag.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: An area is missing, ambiguous, referenced, or lacks the required
+                flag. Geometries with pump stations require separate reference checks.
+        """
+        from .GeomLateral import GeomLateral
+
+        if isinstance(names, str) or not names or any(
+            not isinstance(name, str) or not name.strip() for name in names
+        ):
+            raise ValueError("Supply nonempty storage area names as a sequence of strings")
+        requested = set(names)
+        if len(requested) != len(names):
+            raise ValueError("Supply unique storage area names")
+
+        path = Path(geom_file)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
+        selected = {}
+        for start, end, block in GeomStorage._iter_storage_area_blocks(lines):
+            name = GeomStorage._extract_storage_area_name(block[0])
+            if name not in requested:
+                continue
+            if name in selected:
+                raise ValueError(f"Multiple storage area blocks named {name}")
+            end = next(
+                (i for i in range(start + 1, end)
+                 if lines[i].startswith(GeomLateral.CONNECTION_BLOCK_TERMINATORS)),
+                end,
+            )
+            flags = [GeomParser.extract_keyword_value(line, "Storage Area Is2D")
+                     for line in lines[start + 1:end] if line.startswith("Storage Area Is2D=")]
+            if flags != ["0"]:
+                raise ValueError(f"Storage area {name} must be explicitly non-2D")
+            selected[name] = start, end
+        if missing := requested.difference(selected):
+            raise ValueError(f"Storage area(s) absent: {sorted(missing)}")
+
+        reference_keys = (
+            "Reach Upstream Storage Area", "Reach Downstream Storage Area",
+            "BC Line Storage Area", "Reference Line Storage Area", "Reference Point Storage Area",
+            "IC Point Storage Area",
+        )
+        for line in lines:
+            key, separator, _ = line.partition("=")
+            if not separator:
+                continue
+            if key == "Pump Station":
+                raise ValueError("Storage area deletion requires a geometry without pump stations")
+            if key in reference_keys or key == "Lateral Weir End":
+                values = GeomParser.extract_comma_list(line, key)
+                references = values[3:4] if key == "Lateral Weir End" else values[:1]
+                if match := requested.intersection(references):
+                    raise ValueError(f"Storage area(s) {sorted(match)} still referenced by {key}")
+        connections = GeomLateral.get_connections(path)
+        if not connections.empty:
+            endpoints = set(connections["From"]).union(connections["To"])
+            if match := requested.intersection(endpoints):
+                raise ValueError(f"Storage area(s) {sorted(match)} still referenced by an SA/2D connection")
+
+        for start, end in sorted(selected.values(), reverse=True):
+            del lines[start:end]
+        return GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+
+    @staticmethod
     def _find_section_end(block_lines: List[str], keyword_idx: int) -> int:
         """Return the exclusive end index for a fixed-width data section."""
         end_idx = keyword_idx + 1
