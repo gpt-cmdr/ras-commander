@@ -6,8 +6,8 @@ time in days). The live test computes HEC's Tulsa sample and needs
 ``RAS_COMMANDER_RUN_RAS8_LIVE=1`` with a Ras8 install.
 
 Every reader is compared across the h5py reference, ``auto``, and ``native``
-backends of the fast-hdf engine; ``NATIVE_GAPS`` lists the readers the engine
-still refuses in native mode.
+backends of the fast-hdf engine; ``NATIVE_GAPS`` lists any readers the engine
+still refuses in native mode (none since ras-commander-fast-hdf 0.5.2).
 """
 
 from __future__ import annotations
@@ -40,9 +40,9 @@ VELOCITY = np.array([[0.1, -0.2], [-1.5, 0.4], [0.3, 0.9]], dtype="float32")
 CULVERT_FLOW = np.array([[1.0, 2.0], [5.0, 4.0], [3.0, 6.0]], dtype="float32")
 
 
-# Readers whose native-only run is refused by ras-commander-fast-hdf 0.5.1: the
-# culvert barrel table mixes text and numbers and has no typed engine route.
-NATIVE_GAPS = {"barrels", "culvert_flow"}
+# Readers whose native-only run the engine refuses. 0.5.2 added the culvert
+# barrel table (mixed text and numbers), face lines and magnitude maxima.
+NATIVE_GAPS: set = set()
 
 
 def _readers(path):
@@ -234,6 +234,68 @@ def test_native_reductions_run_natively(result_file):
     depth = "/Results/Output Blocks/Base Output/2D Flow Areas/Mesh/Cell Depth"
     assert (depth, "native-typed", "temporal_reduce") in routes
     assert all(r["backend"].startswith("native") for r in trace)
+
+
+def test_native_face_lines_and_velocity_magnitude(result_file):
+    pytest.importorskip("shapely")
+    if not fast_hdf.available():
+        pytest.skip("ras-commander-fast-hdf is not installed")
+    with fast_hdf.backend_scope("native"), fast_hdf.trace_reads() as trace:
+        speed = Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=True)
+    routes = {(r["path"], r["route"]) for r in trace}
+    velocity = "/Results/Output Blocks/Base Output/2D Flow Areas/Mesh/Face Velocity"
+    assert (velocity, "temporal_reduce") in routes
+    assert ("/Geometry/2D Flow Areas/Mesh", "read_ras8_face_lines") in routes
+    assert all(r["backend"].startswith("native") for r in trace)
+    np.testing.assert_allclose(speed["max_value"], [1.5, 0.9])
+    assert list(speed["max_time"]) == [pd.Timestamp("2000-01-01 01:00"), pd.Timestamp("2000-01-01 02:00")]
+    assert list(speed.geometry.iloc[0].coords) == [(1.0, 0.0), (1.1, 0.5), (1.0, 1.0)]
+
+
+def test_python_magnitude_reduction_matches_engine_rules(result_file):
+    from ras_commander import fast_results
+
+    with h5py.File(result_file, "r") as f:
+        stored = f["Results/Output Blocks/Base Output/2D Flow Areas/Mesh/Face Velocity"]
+        reduced = fast_results.temporal_reduce(stored, backend="h5py", magnitude=True)
+    np.testing.assert_array_equal(reduced.maximum, np.float32([1.5, 0.9]))
+    np.testing.assert_array_equal(reduced.peak_index, [1, 2])
+    assert reduced.backend == "python"
+
+
+def test_older_engine_falls_back_in_auto(result_file, monkeypatch):
+    """An engine without the 0.5.2 Ras8 additions still gives the h5py result in auto."""
+    pytest.importorskip("shapely")
+    if not fast_hdf.available():
+        pytest.skip("ras-commander-fast-hdf is not installed")
+    real, failure, exc = fast_hdf._load_native()
+
+    class _OldSession:  # no read_ras8_face_lines
+        pass
+
+    class _OldEngine:
+        HdfSession = _OldSession
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        @staticmethod
+        def temporal_reduce(*args, **kwargs):
+            if "magnitude" in kwargs:
+                raise TypeError("temporal_reduce() got an unexpected keyword argument 'magnitude'")
+            return real.temporal_reduce(*args, **kwargs)
+
+    with fast_hdf.backend_scope("h5py"):
+        expected = {name: Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=geometry)
+                    for name, geometry in (("plain", False), ("lines", True))}
+    monkeypatch.setattr(fast_hdf, "_load_native", lambda: (_OldEngine(), failure, exc))
+    with fast_hdf.backend_scope("auto"):
+        pd.testing.assert_frame_equal(Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=False),
+                                      expected["plain"], check_exact=True)
+        lines = Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=True)
+    assert [g.wkb for g in lines.geometry] == [g.wkb for g in expected["lines"].geometry]
+    with fast_hdf.backend_scope("native"), pytest.raises(fast_hdf.FastHdfError):
+        Ras8Results.get_mesh_faces(result_file)
 
 
 def test_missing_samples_follow_reduction_rules(tmp_path: Path):

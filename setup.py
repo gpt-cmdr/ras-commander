@@ -9,7 +9,7 @@ from pathlib import Path
 # (manylinux_2_28) and macOS arm64, so the marker limits the dependency to those
 # platforms and pip never tries to compile the Rust source distribution
 # elsewhere. Where the extension is not installed, every read uses h5py.
-FAST_HDF_REQUIREMENT = 'ras-commander-fast-hdf>=0.5.0,<0.6'
+FAST_HDF_REQUIREMENT = 'ras-commander-fast-hdf>=0.5.2,<0.6'
 FAST_MAP_REQUIREMENT = 'ras-commander-fast-map>=0.23.0,<0.24'
 FAST_MAP_WHEEL_MARKER = (
     '(platform_system == "Windows" and platform_machine == "AMD64")'

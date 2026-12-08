@@ -37,8 +37,9 @@ with h5py as the reference, the same policy as the ``Hdf*`` classes:
 refusal), ``h5py``, or ``native`` (refusals raise ``FastHdfError``). Maxima use
 the shared bounded reduction (``ras_commander.fast_results``): values reduce
 as ``float32``, NaN and infinity are missing samples (maximum NaN, time NaT),
-and ties keep the first output time. On engine 0.5.1 every read is native
-except the culvert barrel table (mixed text and numbers), which uses h5py.
+and ties keep the first output time. Engine 0.5.2 reads everything natively,
+including the culvert barrel table, face lines and velocity-magnitude maxima;
+with an older engine those fall back to h5py and Python (``auto``).
 """
 
 from __future__ import annotations
@@ -98,21 +99,6 @@ def _table(dataset: h5py.Dataset) -> np.ndarray:
 
 def _attrs(obj) -> dict:
     return fast_hdf.read_attrs(obj)
-
-
-class _Magnitude:
-    """``abs()`` view of a (time, face) dataset for the shared bounded reduction.
-
-    ``fast_results`` reduces any object with ``shape``, ``dtype``, ``ndim``, and
-    slice indexing; each block is a native read.
-    """
-
-    def __init__(self, dataset: h5py.Dataset):
-        self._dataset = dataset
-        self.shape, self.dtype, self.ndim, self.name = dataset.shape, dataset.dtype, dataset.ndim, dataset.name
-
-    def __getitem__(self, key):
-        return np.abs(_read(self._dataset, key))
 
 
 def _ticks(value) -> pd.Timestamp:
@@ -286,12 +272,15 @@ class Ras8Results:
             mesh = handle[f"Geometry/2D Flow Areas/{area}"]
             faces = _read(Ras8Results._require(mesh, "Face Data"))
             elevation = _read(Ras8Results._require(mesh, "Property Tables/Face Minimum Elevation"))
+            packed = None
             if include_geometry:
-                nodes = _read(Ras8Results._require(mesh, "Node Coordinates"))
+                nodes = Ras8Results._require(mesh, "Node Coordinates")
                 internal = Ras8Results._require(mesh, "Face Internal Points")
-                points = _read(internal)
-                spans = _attrs(internal)
-                starts, counts = spans["Start"], spans["Count"]
+                packed = fast_hdf.ras8_face_lines(handle.filename, area)
+                if packed is None:
+                    nodes, points = _read(nodes), _read(internal)
+                    spans = _attrs(internal)
+                    starts, counts = spans["Start"], spans["Count"]
             crs = Ras8Results._crs(handle)
         frame = pd.DataFrame({
             "flow_area": pd.Series([area] * len(faces), dtype=object),
@@ -302,12 +291,20 @@ class Ras8Results:
         })
         if not include_geometry:
             return frame
-        from shapely.geometry import LineString
+        import shapely
 
-        lines = [
-            LineString(np.vstack([nodes[a], points[s:s + c], nodes[b]]))
-            for a, b, s, c in zip(faces[:, 2], faces[:, 3], starts, counts)
-        ]
+        if packed is not None:
+            coordinates, offsets = packed
+            if len(offsets) != len(faces) + 1:
+                raise Ras8ResultLayoutError("Face lines do not match the Face Data rows.")
+        else:
+            parts = [np.vstack([nodes[a], points[s:s + c], nodes[b]])
+                     for a, b, s, c in zip(faces[:, 2], faces[:, 3], starts, counts)]
+            sizes = np.array([len(part) for part in parts], dtype=np.int64)
+            offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+            coordinates = np.vstack(parts) if parts else np.empty((0, 2))
+        line_index = np.repeat(np.arange(len(faces)), np.diff(offsets))
+        lines = shapely.linestrings(coordinates, indices=line_index) if len(faces) else []
         return Ras8Results._geo(frame, lines, crs)
 
     # ----------------------------------------------------------- results
@@ -395,10 +392,8 @@ class Ras8Results:
             area = Ras8Results._area(handle, flow_area)
             group = Ras8Results._require(Ras8Results._block(handle, block), f"2D Flow Areas/{area}")
             stored = Ras8Results._require(group, dataset)
-            if kind == "face":
-                reduced = fast_results.temporal_reduce(_Magnitude(stored), backend="h5py")
-            else:
-                reduced = fast_results.temporal_reduce(stored)
+            # Face velocity is signed; its maximum is of the magnitude.
+            reduced = fast_results.temporal_reduce(stored, magnitude=kind == "face")
             maximum = reduced.maximum.astype("float64")
             if key == "water_surface":
                 # The bottom elevation is constant per cell, so the peak row is

@@ -77,7 +77,10 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   `RAS_COMMANDER_FAST_HDF` applies as for the `Hdf*` classes with h5py as
   the reference. `tests/test_ras8_results.py` checks every reader is
   identical under h5py, auto, and native; its `NATIVE_GAPS` lists readers the
-  engine still refuses (the culvert barrel table on 0.5.1).
+  engine still refuses (none on ras-commander-fast-hdf 0.5.2, which added the
+  culvert barrel table, `fast_hdf.ras8_face_lines` for face geometry, and
+  `temporal_reduce(magnitude=True)` for velocity maxima; older engines fall
+  back to h5py and Python in `auto`).
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
   `init_ras_project()`. Read the `.ras` XML and inventory `.h5` layers into
   `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute names
@@ -180,9 +183,5 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
    polygons.
 3. Migration qualification: migrate RasExamples 6.x projects and compare
    results with HEC-RAS 6.x/7.x.
-4. ras-commander-fast-hdf: a typed route for the culvert barrel table, a
-   native face-line kernel for the Ras8 mesh layout, and a magnitude
-   option for `temporal_reduce` (velocity maxima now reduce in Python over
-   native block reads). Remove entries from `NATIVE_GAPS` as they land.
-5. Plan, geometry, and boundary-condition authoring (`plan modify`,
+4. Plan, geometry, and boundary-condition authoring (`plan modify`,
    `geometry modify`, terrain commands).
