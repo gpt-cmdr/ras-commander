@@ -138,6 +138,8 @@ class Ras8Cmdr:
             return source
         if source.project_folder.resolve() in dest.resolve().parents:
             raise ValueError(f"dest_folder must not be inside the source project: {dest}")
+        if dest.resolve() in source.project_folder.resolve().parents:
+            raise ValueError(f"dest_folder must not contain the source project: {dest}")
         if dest.exists() and any(dest.iterdir()):
             if not overwrite_dest:
                 raise FileExistsError(f"Destination folder is not empty: {dest}. Use overwrite_dest=True to replace it.")
@@ -160,14 +162,14 @@ class Ras8Cmdr:
         return rows.iloc[0]
 
     @staticmethod
-    def _check_result(run: Ras8ComputeResult, project: Ras8Prj) -> None:
+    def _check_result(run: Ras8ComputeResult, project: Ras8Prj, timeout: Optional[float] = None) -> None:
         """Read ``result info`` and set ``success`` from ``ComputedSuccessfully``."""
         if run.result_file is None or not run.result_file.is_file():
             run.success = False
             run.error = run.error or "Ras8 wrote no result file."
             return
         try:
-            run.result_info = Ras8Cli.result_info(run.result_file, ras_object=project)
+            run.result_info = Ras8Cli.result_info(run.result_file, ras_object=project, timeout=timeout)
         except Ras8CliError as error:
             run.commands.append(error.result)
             run.success = False
@@ -250,7 +252,7 @@ class Ras8Cmdr:
         run.failed_steps = [step for command in run.commands for step in command.failed_steps]
         run.success = ok
         if ok:
-            Ras8Cmdr._check_result(run, project)
+            Ras8Cmdr._check_result(run, project, timeout)
         else:
             failed = run.commands[-1]
             lines = [line.strip() for line in failed.output.splitlines() if line.strip()]
@@ -312,7 +314,7 @@ class Ras8Cmdr:
                 ready_to_run_file=row["ready_to_run_file"],
                 ras_object=project,
             )
-            Ras8Cmdr._check_result(run, project)
+            Ras8Cmdr._check_result(run, project, timeout)
             plans.append(run)
         result = Ras8ProjectComputeResult(
             success=command.ok and all(plan.success for plan in plans),

@@ -28,7 +28,8 @@ import json
 import re
 import shutil
 from datetime import datetime, timezone
-from pathlib import Path
+import tempfile
+from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Optional, Union
 
 import pandas as pd
@@ -216,7 +217,11 @@ class Ras8Examples:
         """Return problems comparing ``folder`` with manifest file entries."""
         problems = []
         for entry in files:
-            path = folder / Path(entry["Filename"])
+            relative = PureWindowsPath(entry["Filename"])  # HEC manifests use backslashes
+            if relative.anchor or ".." in relative.parts:
+                problems.append(f"unsafe path {entry['Filename']}")
+                continue
+            path = folder.joinpath(*relative.parts)
             if not path.is_file():
                 problems.append(f"missing {entry['Filename']}")
             elif path.stat().st_size != int(entry["Length"]):
@@ -250,19 +255,34 @@ class Ras8Examples:
                 "refresh the catalog with get_example_projects(refresh=True)."
             )
         files = info.get("Files") or []
-        staging = cache.with_name(cache.name + ".partial")
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.parent.mkdir(parents=True, exist_ok=True)
-        Ras8Cli.sample_pull(row["Project"], staging, force=True)
-        problems = cls._verify(staging, files)
-        if problems:
-            raise RuntimeError(f"Ras8 example {row['Project']!r} failed verification: {problems[:5]}")
-        (staging / "ras-commander-manifest.json").write_text(
-            json.dumps({"downloaded_utc": datetime.now(timezone.utc).isoformat(), "build": SUPPORTED_BUILD, **info}, indent=1),
-            encoding="utf-8",
-        )
-        shutil.rmtree(cache, ignore_errors=True)
-        staging.rename(cache)
+        # Each download stages in its own folder so concurrent downloads cannot delete each other's files.
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=cache.name + ".partial-", dir=cache.parent))
+        try:
+            Ras8Cli.sample_pull(row["Project"], staging, force=True)
+            problems = cls._verify(staging, files)
+            if problems:
+                raise RuntimeError(f"Ras8 example {row['Project']!r} failed verification: {problems[:5]}")
+            (staging / "ras-commander-manifest.json").write_text(
+                json.dumps({"downloaded_utc": datetime.now(timezone.utc).isoformat(), "build": SUPPORTED_BUILD, **info}, indent=1),
+                encoding="utf-8",
+            )
+            if force:
+                shutil.rmtree(cache, ignore_errors=True)
+            elif cache.is_dir() and cls._read_cached_manifest(row["ManifestKey"]):
+                logger.debug("Another download completed %s first", cache)
+                return cache
+            else:
+                shutil.rmtree(cache, ignore_errors=True)
+            try:
+                staging.rename(cache)
+            except OSError:
+                if not (cache.is_dir() and cls._read_cached_manifest(row["ManifestKey"])):
+                    raise
+                logger.debug("Another download completed %s first", cache)
+                return cache
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
         cls._catalog_df = None
         logger.info("Downloaded Ras8 example '%s' (%d files verified)", row["Project"], len(files))
         return cache

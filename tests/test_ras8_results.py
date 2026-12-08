@@ -218,6 +218,15 @@ def test_culverts(result_file):
     np.testing.assert_allclose(flow.values, CULVERT_FLOW)
 
 
+def test_culverts_empty_keeps_schema_dtypes(tmp_path: Path):
+    path = tmp_path / "NoCulverts.h5"
+    with h5py.File(path, "w"):
+        pass
+    barrels = Ras8Results.get_culvert_barrels(path)
+    assert barrels.empty
+    assert [(c, str(d)) for c, d in barrels.dtypes.items()] == _schema("ras8_culvert_barrels")
+
+
 def test_backends_agree(result_file):
     pytest.importorskip("shapely")
     if not fast_hdf.available():

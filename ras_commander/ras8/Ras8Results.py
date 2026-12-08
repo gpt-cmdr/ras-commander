@@ -441,7 +441,8 @@ class Ras8Results:
                    "downstream_invert", "downstream_opening"]
         with h5py.File(Ras8Results._path(result), "r") as handle:
             if "Geometry/Culverts/Barrels/Attributes" not in handle:
-                return pd.DataFrame(columns=columns)
+                dtypes = {"barrel_id": "int64", "upstream_invert": "float64", "downstream_invert": "float64"}
+                return pd.DataFrame({name: pd.Series(dtype=dtypes.get(name, object)) for name in columns})
             table = _table(handle["Geometry/Culverts/Barrels/Attributes"])
         return pd.DataFrame({
             "barrel_id": np.arange(len(table), dtype="int64"),

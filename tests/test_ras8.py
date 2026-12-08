@@ -156,6 +156,20 @@ def test_install_discovery_prefers_newest_and_rejects_legacy(tmp_path: Path, mon
     assert "not the supported build" in caplog.text
 
 
+def test_get_version_runs_through_ras8cli(tmp_path: Path, monkeypatch):
+    exe = _fake_install(tmp_path / SUPPORTED_BUILD) / "ras.exe"
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return subprocess.CompletedProcess(args, 0, stdout=f"ras {SUPPORTED_BUILD}-dev\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("get_version bypassed Ras8Cli"))
+    monkeypatch.setattr(Ras8Cli, "run", staticmethod(run))
+    assert Ras8Install.get_version(exe, timeout=5) == f"{SUPPORTED_BUILD}-dev"
+    assert calls == [(["--version"], {"ras_exe": exe, "timeout": 5, "check": False})]
+
+
 # --------------------------------------------------------------- Ras8Cli
 
 

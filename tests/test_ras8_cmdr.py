@@ -135,6 +135,23 @@ def test_compute_plan_argument_errors(ras8, fake_cli):
         Ras8Cmdr.compute_plan("Nope", ras_object=ras8)
     with pytest.raises(ValueError, match="inside the source project"):
         Ras8Cmdr.compute_plan("Plan A", dest_folder=ras8.project_folder / "sub", ras_object=ras8)
+    # A destination that contains the project would be deleted, source included, by overwrite_dest.
+    with pytest.raises(ValueError, match="contain the source project"):
+        Ras8Cmdr.compute_plan("Plan A", dest_folder=ras8.project_folder.parent, ras_object=ras8, overwrite_dest=True)
+    assert (ras8.project_folder / "Plans" / "Plan A.h5").is_file()
+
+
+def test_timeout_reaches_result_info(ras8, fake_cli, monkeypatch):
+    seen = []
+
+    def result_info(result, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return {"ComputedSuccessfully": True}
+
+    monkeypatch.setattr(Ras8Cli, "result_info", staticmethod(result_info))
+    assert Ras8Cmdr.compute_plan("Plan B", ras_object=ras8, timeout=7).success
+    Ras8Cmdr.compute_project(ras_object=ras8, timeout=9)
+    assert seen[0] == 7 and set(seen[1:]) == {9}
 
 
 def test_compute_project_collects_new_results(ras8, fake_cli):

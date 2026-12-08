@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Iterable, List, Optional, Union
 
@@ -187,11 +186,11 @@ class Ras8Install:
     @log_call
     def get_version(ras_exe: Optional[Union[str, Path]] = None, timeout: float = 60.0) -> str:
         """Return the build string reported by ``ras --version`` (e.g. ``0.1.0.5048-dev``)."""
+        from .Ras8Cli import Ras8Cli  # Ras8Cli imports this module
+
         exe = Ras8Install.resolve(ras_exe)
-        completed = subprocess.run(
-            [str(exe), "--version"], capture_output=True, text=True, timeout=timeout, check=False
-        )
-        text = (completed.stdout or "") + (completed.stderr or "")
+        completed = Ras8Cli.run(["--version"], ras_exe=exe, timeout=timeout, check=False)
+        text = completed.stdout + completed.stderr
         match = re.search(r"\d+\.\d+\.\d+\.\d+(?:-[\w.]+)?", text)
         if completed.returncode != 0 or not match:
             raise RuntimeError(

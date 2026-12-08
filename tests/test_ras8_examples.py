@@ -148,6 +148,31 @@ def test_download_rejects_corrupt_files(examples, monkeypatch):
     assert not Ras8Examples._cache_folder("Tabletop-2024-Apr-22 21-23-37.json").exists()
 
 
+def test_manifest_paths_are_portable_and_contained(tmp_path: Path):
+    (tmp_path / "Plans").mkdir()
+    (tmp_path / "Plans" / "Pl1.h5").write_bytes(b"plan")
+    ok = {"Filename": r"Plans\Pl1.h5", "Length": 4}
+    assert Ras8Examples._verify(tmp_path, [ok]) == []
+    bad = [{"Filename": r"..\outside.h5", "Length": 1}, {"Filename": r"C:\x.h5", "Length": 1}]
+    assert [p.split()[0] for p in Ras8Examples._verify(tmp_path, bad)] == ["unsafe", "unsafe"]
+
+
+def test_concurrent_download_keeps_the_finished_cache(examples, monkeypatch):
+    cache = Ras8Examples._cache_folder("Tabletop-2024-Apr-22 21-23-37.json")
+    pull = Ras8Cli.sample_pull
+
+    def racing_pull(title, directory, force=False, **kwargs):
+        # Another worker finishes first while this one is still downloading.
+        pull(title, cache, force=force)
+        (cache / "ras-commander-manifest.json").write_text("{}", encoding="utf-8")
+        pull(title, directory, force=force)
+
+    monkeypatch.setattr(Ras8Cli, "sample_pull", staticmethod(racing_pull))
+    assert Ras8Examples.download_project("Tabletop") == cache
+    assert (cache / "Plans" / "Pl1.h5").read_bytes() == b"plan"
+    assert [p.name for p in cache.parent.iterdir() if ".partial" in p.name] == []
+
+
 def test_unknown_project(examples):
     with pytest.raises(ValueError, match="not found"):
         Ras8Examples.extract_project("Nope")
