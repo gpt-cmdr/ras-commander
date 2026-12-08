@@ -119,6 +119,65 @@ def test_cell_info_outside_cell_points_is_rejected(tmp_path):
         _replace_hdf_area_seeds(path, "Upper", [[1.0, 1.0]])
 
 
+@pytest.mark.parametrize("missing", ["Cell Info", "Cell Points"])
+def test_incomplete_seed_table_pair_is_rejected_without_writing(tmp_path, missing):
+    """Only one seed table must not zero the other areas' seed blocks."""
+    path = _seed_hdf(
+        tmp_path / "Model.g01.hdf",
+        {"Upper": [[0.0, 0.0]], "Lower": [[5.0, 5.0], [6.0, 6.0]]},
+    )
+    with h5py.File(path, "r+") as hdf:
+        del hdf[f"{AREA}/{missing}"]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="incomplete"):
+        _replace_hdf_area_seeds(path, "Upper", [[1.0, 1.0]])
+    assert path.read_bytes() == before
+
+
+def test_staging_failure_keeps_the_original_seed_tables(tmp_path, monkeypatch):
+    path = _seed_hdf(
+        tmp_path / "Model.g01.hdf",
+        {"Upper": [[0.0, 0.0]], "Lower": [[5.0, 5.0]]},
+    )
+    with h5py.File(path, "r+") as hdf:
+        hdf[f"{AREA}/Cell Points"].attrs["Units"] = np.bytes_("Feet")
+    original = h5py.Group.create_dataset
+
+    def fail_on_points(self, name, *args, **kwargs):
+        if name.startswith("Cell Points"):
+            raise OSError("disk full")
+        return original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.Group, "create_dataset", fail_on_points)
+    with pytest.raises(OSError, match="disk full"):
+        _replace_hdf_area_seeds(path, "Upper", [[1.0, 1.0], [2.0, 2.0]])
+    monkeypatch.undo()
+
+    blocks, info, points = _read_blocks(path)
+    assert info.tolist() == [[0, 1], [1, 1]]
+    assert points.tolist() == [[0.0, 0.0], [5.0, 5.0]]
+    with h5py.File(path, "r") as hdf:
+        assert sorted(hdf[AREA]) == ["Attributes", "Cell Info", "Cell Points"]
+
+
+def test_replacement_keeps_attributes_and_leaves_no_staging_datasets(tmp_path):
+    path = _seed_hdf(
+        tmp_path / "Model.g01.hdf",
+        {"Upper": [[0.0, 0.0]], "Lower": [[5.0, 5.0]]},
+    )
+    with h5py.File(path, "r+") as hdf:
+        hdf[f"{AREA}/Cell Info"].attrs["Row"] = np.bytes_("Start, Count")
+        hdf[f"{AREA}/Cell Points"].attrs["Units"] = np.bytes_("Feet")
+    assert _replace_hdf_area_seeds(path, "Upper", [[1.0, 1.0], [2.0, 2.0]]) == 2
+    with h5py.File(path, "r") as hdf:
+        assert sorted(hdf[AREA]) == ["Attributes", "Cell Info", "Cell Points"]
+        assert hdf[f"{AREA}/Cell Info"].attrs["Row"] == np.bytes_("Start, Count")
+        assert hdf[f"{AREA}/Cell Points"].attrs["Units"] == np.bytes_("Feet")
+    blocks, info, _ = _read_blocks(path)
+    assert info.tolist() == [[0, 2], [2, 1]]
+    np.testing.assert_array_equal(blocks["Lower"], [[5.0, 5.0]])
+
+
 def _native_name_table(path, dataset, name, numeric_fields):
     """Write a compound table whose Name is a NULLTERM string sized to the name.
 

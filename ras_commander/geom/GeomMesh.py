@@ -2374,7 +2374,8 @@ def _replace_hdf_area_seeds(hdf_path: Path, mesh_name: str, cell_centers) -> int
 
     Raises:
         ValueError: If the HDF does not identify ``mesh_name`` exactly once or
-            its seed tables are malformed.
+            its seed tables are malformed or incomplete (only one of
+            ``Cell Info`` and ``Cell Points`` exists).
     """
     import h5py
     import numpy as np
@@ -2398,7 +2399,17 @@ def _replace_hdf_area_seeds(hdf_path: Path, mesh_name: str, cell_centers) -> int
                 f"Geometry HDF does not identify 2D flow area {mesh_name!r} exactly once"
             )
         index = names.index(mesh_name)
-        if "Cell Info" in group and "Cell Points" in group:
+        has_info, has_points = "Cell Info" in group, "Cell Points" in group
+        if has_info != has_points:
+            # Rebuilding from one table would treat every other area's seeds
+            # as empty and zero them in the rewritten pair.
+            present = "Cell Info" if has_info else "Cell Points"
+            absent = "Cell Points" if has_info else "Cell Info"
+            raise ValueError(
+                f"Geometry HDF seed tables are incomplete: {present!r} exists "
+                f"without {absent!r}"
+            )
+        if has_info:
             info = np.asarray(group["Cell Info"][()], dtype=np.int64)
             points = np.asarray(group["Cell Points"][()], dtype=np.float64)
             if (
@@ -2426,18 +2437,34 @@ def _replace_hdf_area_seeds(hdf_path: Path, mesh_name: str, cell_centers) -> int
         new_points = (
             np.concatenate(blocks) if blocks else np.empty((0, 2))
         ).astype(points_dtype)
-        for name, values in (("Cell Info", new_info), ("Cell Points", new_points)):
-            saved_attrs = dict(group[name].attrs) if name in group else {}
+        # Stage both tables under temporary names first. A failure while
+        # writing them (for example, a full disk) then leaves the original
+        # pair intact; only the final metadata-only swap replaces them.
+        staged: list[tuple[str, str]] = []
+        try:
+            for name, values in (("Cell Info", new_info), ("Cell Points", new_points)):
+                temp = f"{name} (seed replacement)"
+                if temp in group:
+                    del group[temp]
+                dataset = group.create_dataset(
+                    temp,
+                    data=values,
+                    maxshape=(None, values.shape[1]),
+                    chunks=True if len(values) else None,
+                )
+                staged.append((name, temp))
+                if name in group:
+                    for key, value in group[name].attrs.items():
+                        dataset.attrs[key] = value
+        except BaseException:
+            for _, temp in staged:
+                if temp in group:
+                    del group[temp]
+            raise
+        for name, temp in staged:
             if name in group:
                 del group[name]
-            dataset = group.create_dataset(
-                name,
-                data=values,
-                maxshape=(None, values.shape[1]),
-                chunks=True if len(values) else None,
-            )
-            for key, value in saved_attrs.items():
-                dataset.attrs[key] = value
+            group.move(temp, name)
     # Attributes is left as RASGeometry.Save() wrote it. Rewriting a compound
     # row through h5py re-encodes the native fixed-width Name field and can
     # drop its last character.
