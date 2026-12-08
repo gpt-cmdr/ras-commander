@@ -83,6 +83,7 @@ from ..fast_hdf import release_native_sessions
 from .._gdal_runtime import (
     configure_hecras_gdal_runtime,
     configure_rasmapper_gdal_bridge,
+    preserved_gdal_process_environment,
 )
 from .._geometry_association import (
     GEOMETRY_ASSOCIATION_FIELDS,
@@ -189,23 +190,26 @@ def _load_dlls(hecras_dir: Optional[str | Path] = None) -> None:
         hecras_dir = _find_hecras_dir()
     hecras_dir = str(hecras_dir)
 
-    if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
-        raise RuntimeError(
-            "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
-            "could not be initialized."
-        )
+    # HEC-RAS GDAL environment is needed only while the assemblies load;
+    # restore it so later GDAL/PROJ bindings keep their own PROJ data.
+    with preserved_gdal_process_environment():
+        if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
+            raise RuntimeError(
+                "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
+                "could not be initialized."
+            )
 
-    if hecras_dir not in sys.path:
-        sys.path.insert(0, hecras_dir)
+        if hecras_dir not in sys.path:
+            sys.path.insert(0, hecras_dir)
 
-    for dep in _DEPS:
-        dll = os.path.join(hecras_dir, f"{dep}.dll")
-        try:
-            clr.AddReference(dll)
-        except Exception as exc:
-            if dep == "RasMapperLib":
-                raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
-            logger.warning(f"Could not load {dep}.dll: {exc}")
+        for dep in _DEPS:
+            dll = os.path.join(hecras_dir, f"{dep}.dll")
+            try:
+                clr.AddReference(dll)
+            except Exception as exc:
+                if dep == "RasMapperLib":
+                    raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
+                logger.warning(f"Could not load {dep}.dll: {exc}")
 
     _dlls_loaded = True
     logger.debug("RasMapperLib DLLs loaded")

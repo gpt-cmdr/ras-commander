@@ -325,7 +325,8 @@ _SCENARIO = textwrap.dedent(
 @pytest.mark.skipif(sys.platform != "win32", reason="RASMapperLib requires Windows")
 @pytest.mark.parametrize("version", _NATIVE_VERSIONS)
 def test_sidecar_and_association_apis_after_h5py_import(tmp_path, version):
-    if importlib.util.find_spec("clr") is None:
+    # pythonnet sets clr.__spec__ to None once loaded, so find_spec raises.
+    if "clr" not in sys.modules and importlib.util.find_spec("clr") is None:
         pytest.skip("pythonnet is not installed")
     if not _installed(version):
         pytest.skip(f"HEC-RAS {version} with RasMapperLib is not installed")
