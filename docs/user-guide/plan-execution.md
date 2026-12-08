@@ -1034,20 +1034,21 @@ for line in msgs.split('\n'):
         print(f"⚠ {line}")  # Errors
 ```
 
-## Interactive Session Requirement
+## Windows session 0 and dialog monitoring
 
-On Windows, run `compute_plan()` from an interactive desktop session. Services,
-SSH sessions, and scheduled tasks that run without an interactive logon use
-session 0. There, HEC-RAS 7.0.2 stopped at a modal dialog ("The option to
-convert energy method bridges to cross sections with lids at runtime has been
-discontinued…") that no user could see and the dialog watchdog did not
-dismiss. Ras.exe never computed, and the call waited.
+Windows services, SSH sessions, and scheduled tasks can launch HEC-RAS in
+session 0. A hidden modal dialog can block a run there until the dialog is
+dismissed or the run times out.
 
-`compute_plan()` logs a warning when it starts a plan from session 0. It still
-launches the plan. Set `max_runtime` so such a run fails instead of waiting
-indefinitely. For unattended runs, use a scheduled task that runs as the
-signed-in user with an interactive logon, or a remote worker that launches into
-the user's desktop session (for example, PsExec with `session_id`).
+`RasCmdr.compute_plan()`, `RasPreprocess.preprocess_plan()`, and native
+`GeomPreprocessor.run_geometry_preprocessor()` warn before launching in
+session 0 without an active dialog watchdog. To require a running watchdog,
+install `pywin32` in the Python environment that launches HEC-RAS, keep
+`dialog_watchdog=True`, and pass `require_dialog_watchdog=True`. The launch
+then raises `RuntimeError` if the watchdog is disabled or cannot start.
+Run from an interactive Windows session if a user needs to dismiss dialogs.
+For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
+blocks HEC-RAS.
 
 ## Error Handling
 

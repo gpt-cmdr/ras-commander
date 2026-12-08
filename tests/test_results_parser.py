@@ -184,3 +184,73 @@ def test_coupling_flow_diagnostic_does_not_hide_solver_failure(tmp_path, failure
     assert parsed["error_count"] >= 1
     assert parsed["warning_count"] == 1
     assert RasCmdr._verify_completion(hdf_path, check_errors=True) is False
+
+
+WARMUP_PREFIX = "Simulation went unstable at: "
+WARMUP_SUFFIX = "(Simulation ended in warmup period)"
+WARMUP_TERMINATION = f"{WARMUP_PREFIX}example location and synthetic model time {WARMUP_SUFFIX}"
+
+
+@pytest.mark.parametrize(
+    ("messages", "failed", "warning_count"),
+    [
+        pytest.param(
+            WARMUP_TERMINATION,
+            True,
+            0,
+            id="warmup-termination-alone",
+        ),
+        pytest.param(
+            f"{COUPLING_FLOW_DIAGNOSTIC}\n{WARMUP_TERMINATION}\nComplete Process\t1:00\n",
+            True,
+            1,
+            id="warmup-termination-after-coupling-warning",
+        ),
+        pytest.param("Complete Process\t1:00\n", False, 0, id="plain-success"),
+        pytest.param(
+            COUPLING_FLOW_DIAGNOSTIC + "\nComplete Process\t1:00\n",
+            False,
+            1,
+            id="success-with-coupling-warning",
+        ),
+    ],
+)
+def test_warmup_termination_classification_and_verification(tmp_path, messages, failed, warning_count):
+    hdf_path = tmp_path / "warmup.p01.hdf"
+    _write_plan_hdf(hdf_path, messages)
+
+    parsed = ResultsParser.parse_compute_messages(messages)
+    assert parsed["has_errors"] is failed
+    assert parsed["warning_count"] == warning_count
+    warmup_errors = [
+        diagnostic for diagnostic in parsed["diagnostics"]
+        if diagnostic["reason_code"] == "hec_ras_unsteady_warmup_termination"
+    ]
+    if failed:
+        assert parsed["error_count"] >= 1
+        assert len(warmup_errors) == 1
+        assert warmup_errors[0]["severity"] == "error"
+    else:
+        assert parsed["error_count"] == 0
+        assert warmup_errors == []
+    assert RasCmdr._verify_completion(hdf_path, check_errors=True) is (not failed)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(WARMUP_PREFIX, id="prefix-alone"),
+        pytest.param(WARMUP_SUFFIX, id="suffix-alone"),
+        pytest.param(f"{WARMUP_PREFIX}\n{WARMUP_SUFFIX}", id="separate-records"),
+        pytest.param(f"Example note: {WARMUP_TERMINATION}", id="leading-text"),
+        pytest.param(f"{WARMUP_TERMINATION} example note", id="trailing-text"),
+    ],
+)
+def test_warmup_termination_requires_both_fragments_to_bound_one_record(tmp_path, record):
+    messages = f"{record}\nComplete Process\t1:00\n"
+    hdf_path = tmp_path / "warmup_fragments.p01.hdf"
+    _write_plan_hdf(hdf_path, messages)
+
+    parsed = ResultsParser.parse_compute_messages(messages)
+    assert parsed["error_count"] == 0
+    assert RasCmdr._verify_completion(hdf_path, check_errors=True) is True

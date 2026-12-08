@@ -17,6 +17,7 @@ from .ExecutionArtifacts import (
     remove_plan_execution_artifacts,
 )
 from .LoggingConfig import get_logger
+from .RasDialogWatchdog import _DialogWatchdogRequiredError
 from .RasPlan import RasPlan
 from .RasPreprocess import RasPreprocess
 from .RasPrj import RasPrj, _copied_prj_init_kwargs
@@ -300,6 +301,7 @@ class RasFastUnsteady:
         verify,
         max_runtime,
         dialog_watchdog,
+        require_dialog_watchdog=False,
     ):
         from .RasCmdr import RasCmdr
 
@@ -440,6 +442,7 @@ class RasFastUnsteady:
                     fix_line_endings=False,
                     require_linux_solver_ready=False,
                     dialog_watchdog=dialog_watchdog,
+                    require_dialog_watchdog=require_dialog_watchdog,
                     acknowledge_bridge_reprocess=dialog_watchdog,
                 )
                 details.update(
@@ -583,6 +586,8 @@ class RasFastUnsteady:
                         "Could not refresh results for plan %s: %s", number, exc
                     )
             return ComputeResult(True, result_row, True if verify else None, details)
+        except _DialogWatchdogRequiredError:
+            raise
         except (
             KeyError,
             OSError,

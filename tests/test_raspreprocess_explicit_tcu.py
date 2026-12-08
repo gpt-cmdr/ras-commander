@@ -74,6 +74,23 @@ def test_ambiguous_ras_descendants_refuse_assent(probe, monkeypatch):
     assert "exactly one witnessed" in reason
 
 
+def test_explicit_tcu_can_use_the_direct_debug_launch_root(probe, monkeypatch):
+    root = psutil.Process(1234)
+    root.name = lambda: "Ras.exe"
+    root.exe = lambda: str(probe["ras_exe"])
+    root.children = lambda recursive: []
+    calls = []
+
+    def accept(pid, **kwargs):
+        calls.append((pid, kwargs["expected_create_time"]))
+        return {"dialog_closed": True}
+
+    monkeypatch.setattr(RasTcu, "accept_running_terms", accept)
+    assert RasPreprocess._preprocessing_tcu_probe(**probe, direct_ras_launch=True) is None
+    assert calls == [(root.pid, root.create_time())]
+    assert probe["receipts"][0]["success"] is True
+
+
 def test_changed_descendant_ancestry_refuses_assent(probe, monkeypatch):
     psutil.Process(5678).parents = lambda: []
     monkeypatch.setattr(RasTcu, "accept_running_terms", lambda *_a, **_k: pytest.fail("Lost ancestry"))
@@ -186,7 +203,7 @@ def test_preprocess_captures_launch_identity_once_only_for_opt_in(tmp_path, monk
         plan_df=pd.DataFrame([{"plan_number": "01", "Geom File": "g03"}]),
         check_initialized=lambda: None,
     )
-    for filename in ["fixture.prj", "fixture.p01", "Ras.exe"]:
+    for filename in ["fixture.prj", "fixture.p01", "fixture.g03", "Ras.exe"]:
         (tmp_path / filename).write_text("fixture")
     monkeypatch.setattr(RasPreprocess, "_plan_precipitation_mode", lambda *_a: "none")
     monkeypatch.setattr(RasPreprocess, "_missing_land_classification_files", lambda *_a: [])

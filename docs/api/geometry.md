@@ -25,6 +25,30 @@ again, so rebuild it before computing. Then confirm the region is gone with
 `HdfLandCover.get_mannings_region_polygons()` and
 `HdfLandCover.get_mannings_calibration_table()`.
 
+## Clearing a percent-impervious association
+
+Use [`RasMap.clear_geometry_percent_impervious()`](rasmapper/index.md#ras_commander.RasMap.RasMap.clear_geometry_percent_impervious)
+on an independent copy of a compiled geometry HDF. RAS Mapper stores the
+percent-impervious and Manning's n associations separately, even when both
+refer to the same land-cover layer. See the [HEC-RAS 7.0 2D User's Manual](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/developing-a-terrain-model-and-geospatial-layers/creating-land-cover-mannings-n-values-and-impervious-layers).
+
+```python
+from ras_commander import RasMap
+
+geometry = "Child.g09.hdf"
+RasMap.clear_geometry_infiltration(geometry)
+cleared = RasMap.clear_geometry_percent_impervious(geometry)
+print(cleared["before"])
+```
+
+`RasMap.set_geometry_association(..., percent_impervious_hdf_path=...)` sets
+the same association; after the clear, `get_geometry_association()` reports no
+`percent_impervious_hdf_path`.
+The return value lists the removed attributes by HDF group in `before`.
+An empty `after` confirms that the percent-impervious association was cleared.
+The existing property tables still contain values from the previous associations.
+Rebuild the native property tables before using the edited geometry.
+
 ## Native property tables and regional mapping recovery
 
 Use `RasMap.recompute_property_tables(project, geometry, hecras_version="6.6")`
@@ -868,6 +892,14 @@ Lateral structure parsing and modification.
 
 - `get_lateral_structures(geom_file)` - List lateral structures
 - `get_lateral_weir_profile(geom_file, name)` - Get weir profile data
+- `delete_lateral_structures(geom_file, river, reach, stations)` - Remove Type 6
+  lateral weir blocks at the exact station identifiers in one reach. Pass a
+  sequence of station strings. The method validates every station before it
+  replaces the geometry file and returns the backup path. It raises when a
+  removed block contains a record outside lateral-structure grammar, or when an
+  unsteady flow file used with this geometry has a boundary condition at a
+  removed lateral. After the geometry write, it removes plan breach blocks at
+  the removed stations and leaves a unique `.bak` backup of each edited plan.
 
 ## GeomStorage
 
@@ -876,6 +908,13 @@ Storage area and 2D flow area geometry parsing and writing.
 ### Methods
 
 - `get_storage_areas(geom_file)` - List storage areas with elevation-volume data
+- `delete_storage_areas(geom_file, names)` - Remove named storage area blocks
+  after removing their geometry references. Each area must have an explicit
+  non-2D flag. The method rejects references from lateral weirs, reach ends,
+  SA/2D connections, and associated geometry lines and points. Geometries with
+  pump stations are outside its scope. The method returns the backup path.
+  Update affected plan and unsteady flow references, including initial storage
+  elevations, before preprocessing.
 - `get_2d_flow_areas(geom_file)` - List 2D flow areas with settings
 - `get_2d_flow_area_settings(geom_file)` - Read 2D flow area computation settings
 - `set_2d_flow_area_settings(geom_file, area_name, **settings)` - Write 2D flow area settings (subgrid sampling, composite classification)
@@ -1306,6 +1345,7 @@ with the other `GeomPreprocessor` methods above.
       show_source: false
       members:
         - clip_2d_flow_area
+        - delete_storage_areas
         - get_2d_flow_area_settings
         - get_elevation_volume
         - get_storage_area_polygons
@@ -1340,6 +1380,7 @@ with the other `GeomPreprocessor` methods above.
         - get_connection_gate_lines
         - remap_connection_areas
         - delete_connection
+        - delete_lateral_structures
         - get_bridge_approach_xs
         - get_bridge_data
         - get_bridge_deck
