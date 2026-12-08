@@ -1,12 +1,16 @@
 ---
 title: Native Rust Mapping Engine
 description: Map computed HEC-RAS results to rasters and inundation boundaries.
+social_image: assets/ras-commander-fast-map_social.png
+social_image_alt: "RAS Commander Fast-Map: Native Rust Mapping Engine"
 ---
 <a id="mapping-computed-results"></a>
 
 <a id="flood-inundation-mapping-optional"></a>
 
 # Native Rust Mapping Engine
+
+<p align="center"><img src="../assets/ras-commander-fast-map_logo.svg" alt="RAS Commander Fast-Map: Native Rust Mapping Engine" width="450"></p>
 
 `RasFim` maps computed HEC-RAS profiles to depth and water-surface elevation
 (WSE) rasters. The 2D routes provide ras2fim-2D Step 05, horizontal and sloping
