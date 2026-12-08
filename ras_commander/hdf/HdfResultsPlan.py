@@ -278,6 +278,12 @@ class HdfResultsPlan:
                         raise ValueError(
                             f"{attribute_path}: expected rank-one XS identity table"
                         )
+                    names = {name.lower() for name in (table.dtype.names or ())}
+                    if not {"river", "reach"} <= names or not names & {"station", "rs"}:
+                        raise ValueError(
+                            f"{attribute_path}: XS identity table lacks River, Reach "
+                            "and Station or RS fields"
+                        )
             attributes, fields = HdfResultsPlan._get_steady_cross_section_attributes(
                 hdf, dataset.shape[1]
             )
@@ -285,9 +291,15 @@ class HdfResultsPlan:
                 raise ValueError(f"{dataset.name}: profile count mismatch")
             indices = range(len(profiles)) if profile_index is None else [profile_index]
             frames = []
-            # Keep the profile dimension during selection for typed result readers.
+            # Read all profiles once; a single profile keeps the profile dimension
+            # during selection for typed result readers.
+            all_values = read_typed(dataset) if profile_index is None else None
             for index in indices:
-                values = read_typed(dataset, (slice(index, index + 1), slice(None)))[0]
+                values = (
+                    all_values[index]
+                    if all_values is not None
+                    else read_typed(dataset, (slice(index, index + 1), slice(None)))[0]
+                )
                 frame = pd.DataFrame(
                     {
                         "river": [

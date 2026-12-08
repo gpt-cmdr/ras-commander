@@ -170,7 +170,8 @@ def test_absent_optional_and_malformed_pairs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "damage", ["date", "points", "cell", "range", "profile", "shape"]
+    "damage",
+    ["date", "clock", "points", "cell", "range", "profile", "shape", "identity"],
 )
 def test_malformed_present_data(data_file, monkeypatch, damage):
     monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "h5py")
@@ -180,6 +181,18 @@ def test_malformed_present_data(data_file, monkeypatch, damage):
             data = h[path][()]
             data["Date"][0] = b"bad"
             h[path][...] = data
+        elif damage == "clock":
+            path = "Event Conditions/Observed Data/Flow/Ref Line: Gauge"
+            data = h[path][()]
+            data["Date"][0] = b"01JAN2020 123"
+            h[path][...] = data
+        elif damage == "identity":
+            path = "Results/Steady/Output/Geometry Info/Cross Section Attributes"
+            del h[path]
+            h[path] = np.array(
+                [(b"River", b"Reach"), (b"River", b"Reach")],
+                dtype=[("River", "S16"), ("Reach", "S16")],
+            )
         elif damage == "points":
             del h["Geometry/IC Points/Points"]
             h["Geometry/IC Points/Points"] = np.zeros((1, 2))
@@ -199,7 +212,7 @@ def test_malformed_present_data(data_file, monkeypatch, damage):
             del h[path]
             h[path] = np.zeros((2, 3))
     with pytest.raises(ValueError):
-        if damage == "date":
+        if damage in ["date", "clock"]:
             HdfResultsPlan.get_observed_timeseries(data_file)
         elif damage in ["points", "cell"]:
             HdfBndry.get_initial_condition_points(data_file)

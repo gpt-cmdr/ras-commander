@@ -1,6 +1,11 @@
 """Literal labels and civil observation dates for stored HDF data readers."""
 
+import re
 from datetime import datetime, timedelta
+
+
+# Complete clock shapes only: strptime would otherwise accept shortened fields.
+_CLOCK_SHAPE = re.compile(r"\d{4}|\d{2}:\d{2}(:\d{2}(\.\d+)?)?")
 
 
 def _stored_label(value):
@@ -20,6 +25,8 @@ def _observation_datetime(text):
         date, clock = text.strip().split()
     except ValueError as exc:
         raise ValueError(f"Invalid stored observation date: {text!r}") from exc
+    if not _CLOCK_SHAPE.fullmatch(clock):
+        raise ValueError(f"Invalid stored observation date: {text!r}")
     next_day = clock in ("2400", "24:00", "24:00:00")
     if next_day:
         clock = {"2400": "0000", "24:00": "00:00", "24:00:00": "00:00:00"}[clock]
