@@ -443,8 +443,12 @@ separate processes:
   MPI (MS-MPI on Windows, MPICH or Open MPI on Linux) is optional: without
   `mpiexec` each tool runs as one process.
 
-Both are GPL-3 software that RAS Commander runs only as separate processes and
-never installs.
+Both are GPL-3 software that RAS Commander runs only as separate processes.
+`pip install ras-commander` installs taudem-fast on Windows x64 and Linux x86_64
+(see below); RAS Commander never installs C++ TauDEM.
+
+taudem-fast is listed with the other native engines, and its benchmark terrains
+next to theirs, in [Native engine compatibility](../engine-compatibility.md).
 
 `engine="auto"` (the default) uses taudem-fast when it is found and C++ TauDEM
 otherwise. `engine="taudem-fast"` requires taudem-fast, and `engine="taudem"`
@@ -459,6 +463,117 @@ same link IDs, topology, stream geometries and catchments with 1 and 4 MPI
 ranks (`tests/test_ras_taudem_parity.py`, opt-in through `TAUDEM_PARITY_DEM`).
 In a direct StreamNet comparison at a 100-cell threshold, 3 of 7,287 DBF
 `Slope` values differed, by at most 1e-12, from rounding in the text format.
+
+### Speed, and how it compares with WhiteboxTools
+
+Fill, flow direction and flow accumulation (PitRemove → D8FlowDir → AreaD8) on
+real LiDAR terrains, outputs written:
+
+| Terrain | Cells | C++ TauDEM | WhiteboxTools 2.4 | taudem-fast | TauDEM stream cells within 3 cells of a WhiteboxTools stream |
+|---|---:|---:|---:|---:|---:|
+| Spring Creek, IL | 56 M | 280 s | 7.5 s | 2.1 s | 90% |
+| HEC-RAS 7.0 template mosaic | 83 M | 1,036 s | 18.3 s | 3.9 s | 87% |
+| Muncie (HEC-RAS example), 73% flat | 36 M | 1,951 s | 17.5 s | 1.8 s | 36% |
+| Lake Maurepas (FEMA eBFE) | 608 M | not finished in 3 h | 370 s | 35 s | 58% |
+
+C++ TauDEM ran on a 6-core Linux server at its fastest MPI rank count. There
+taudem-fast took 2.5, 4.6, 1.9 and 31 s. WhiteboxTools and the taudem-fast
+column ran on an 8-core Windows workstation.
+
+**The output does not change.** taudem-fast's rasters match C++ TauDEM's on
+every cell of these terrains. The speed comes from doing TauDEM's own steps in a
+cheaper order, not from approximating them. Almost all of the C++ time is flat
+routing (Garbrecht and Martz): the C++ code rescans every flat cell once per
+step of the longest drainage path across a flat, about 68 billion cell visits on
+Muncie. The values it builds are distances from where each flat drains, so
+taudem-fast computes the same values in one breadth-first pass that visits each
+cell once. On Muncie that step takes 0.7 s instead of 32 minutes. Filling has a
+single correct answer, so taudem-fast's parallel Priority-Flood gives the same
+elevations, and accumulation adds each cell's upstream areas in TauDEM's order,
+so the float32 values match. See
+[Where the speed comes from](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/docs/why-its-fast.md).
+
+**WhiteboxTools is fast but gives different answers.** WhiteboxTools, also written
+in Rust, was 3.6 to 10.5 times slower than taudem-fast and differs from TauDEM:
+
+- **Edges:** its `FillDepressions` raises flats and depressions that touch the
+  raster edge or nodata, which TauDEM drains. On Muncie it raised 13% of cells,
+  by up to 35 ft.
+- **Flats:** its `--fix_flats` slope builds up across wide flats. It raised
+  parts of Lake Maurepas by up to 9.6 ft.
+- **Ties:** it breaks ties between equally steep neighbours differently.
+
+On steep terrain the stream networks are close. On flat floodplain and coastal
+terrain, where most HEC-RAS and HEC-HMS models are built, they are not. See the
+[WhiteboxTools comparison](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/whitebox-2026-12.md).
+
+#### Thread scaling and peak memory
+
+Measured in a single quiet-host session on an 8-core Windows 11 workstation
+(Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published
+`taudem-fast 0.1.1` across `RAYON_NUM_THREADS` = `1, 2, 4, 6, 8` against
+C++ TauDEM 5.3.7 + MS-MPI on five public DEMs (`1.64 M–608.1 M` cells). All
+`taudem-fast` values are medians of `n = 5` interleaved rounds after one
+discarded warm-up round (`pipeline --mode in-memory`, writing `fel`, `p`,
+`sd8`, and `ad8`); all 25 `(dataset, thread)` pairs verified **100% cross-thread
+exact** (`0` differing cells, `0` nodata-mask mismatches, byte-identical output
+files across `1–8` threads). Against C++ TauDEM 5.3.7 on the four completed
+terrains, all raster and network outputs matched exactly except for two
+documented items in the full report: `3` of `3,592` Logan `net.dbf` `Slope`
+values `1e-12` apart in published `0.1.1` (fixed on `main` in PR #7), and a
+single-row `5,908`-cell `NaN` artifact in the single CLB-04 C++ `5.3.7` Muncie
+`sd8.tif` run from uninitialized `fact[m][0]` heap memory in upstream C++
+`src/d8.cpp` (5/5 fresh C++ `5.3.7` control runs matched `taudem-fast` with
+`0` differing cells).
+
+![TauDEM-fast 0.1.1 thread scaling, speedup vs C++ TauDEM 5.3.7, parallel efficiency, and peak memory on public DEMs](../assets/taudem-fast/taudem-fast-thread-scaling.png)
+
+*Figure 1: Wall-clock time (log scale), speedup vs 4-rank C++ TauDEM 5.3.7 (log scale), parallel efficiency `T₁ / (p · Tₚ)`, and peak working set (GiB, `1 GiB = 1,024 MiB`, log scale) across `1–8` threads on five public DEMs (`1.64 M–608.1 M` cells). Lake Maurepas C++ 4r `PitRemove` finished in `430.1 s` (`19.61 GiB` observed peak) and `D8FlowDir` hit the `1,200 s` timeout cap (`AreaD8` unrun; `>1,630 s` lower bound; `>10,800 s` in the prior 3 h Linux run).*
+
+| Dataset (public) | Cells | Flat % | C++ 5.3.7 (4r) | C++ Peak RAM | `taudem-fast` 1T | 2T | 4T | 6T | 8T | Speedup vs C++ (1T → 8T) | Efficiency (4T / 6T / 8T) | `taudem-fast` Peak RAM (1T → 8T) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Logan, UT (`logan.tif`) | 1.64 M | 1.3% | 1.04 s | 0.13 GiB | 0.397 s | 0.286 s | 0.243 s | 0.241 s | 0.248 s | 2.6× → 4.2× | 41% / 28% / 20% | 0.030 → 0.033 GiB |
+| Muncie, IN (HEC-RAS ex.) | 35.8 M | 73.0% | 1,781.9 s | 1.51 GiB | 8.504 s | 4.699 s | 2.761 s | 2.187 s | 1.973 s | 210× → 903× | 77% / 65% / 54% | 0.361 → 0.369 GiB |
+| Spring Creek, IL (3DEP) | 55.5 M | 12.7% | 248.7 s | 1.76 GiB | 10.063 s | 5.417 s | 3.125 s | 2.423 s | 2.213 s | 25× → 112× | 81% / 69% / 57% | 0.484 → 0.490 GiB |
+| HEC-RAS 7.0 mosaic | 83.2 M | 16.8% | 908.3 s | 3.32 GiB | 20.711 s | 9.682 s | 5.432 s | 4.183 s | 3.694 s | 44× → 246× | 95% / 83% / 70% | 0.742 → 0.753 GiB |
+| Lake Maurepas, LA (eBFE)* | 608.1 M | 48.4% | >1,630 s* | 19.61 GiB (partial)* | 129.76 s | 65.11 s | 37.25 s | 28.09 s | 24.94 s | >65×* (>433× vs 3h) | 87% / 77% / 65% | 5.167 → 5.180 GiB |
+
+![Per-step stage time share and 7-tool thread scaling on HEC-RAS 7.0 mosaic](../assets/taudem-fast/taudem-fast-per-step-scaling.png)
+
+*Figure 2: Left — On the three completed C++ LiDAR chains (`Muncie`, `Spring Creek`, `HEC-RAS 7.0 mosaic`), C++ TauDEM 5.3.7 spends `90%–99.6%` of wall time in `D8FlowDir` flat resolution, whereas `taudem-fast` balances all three raster stages; Lake Maurepas C++ stopped at the `1,200 s` `D8FlowDir` timeout cap (`PitRemove` `430 s`, `AreaD8` unrun) and is shown as a hatched stopped bar rather than completed-chain stage percentages. Right — thread scaling across all seven ported standalone tools on the `83.2 M`-cell HEC-RAS 7.0 mosaic (`pitremove` exceeds linear scaling at `2T–6T` because `T >= 2` activates tile-parallel `512×512` Priority-Flood with L2/L3 cache locality).*
+
+- **Typical thread setting (`RAYON_NUM_THREADS`):** On 8+ core workstations,
+  **`RAYON_NUM_THREADS=6`** is typically the best single-job balance of speed
+  and parallel efficiency — capturing **`88%–91%`** of 8-thread fused-pipeline
+  speed (`86%–99%` across all seven standalone tools on `36 M–608 M` terrains,
+  and `87.5%–98.5%` on the `83.2 M` HEC-RAS 7.0 mosaic) at **`65%–83%`**
+  parallel efficiency on `36 M–608 M` LiDAR terrains while leaving cores free
+  for the OS and I/O. As **practical guidance** rather than a directly measured
+  optimum (concurrent multi-terrain batches were not directly benchmarked, and
+  only one benchmarked DEM was under `5 M` cells), **`RAYON_NUM_THREADS=4`** is
+  typically preferred for concurrent batches on shared hosts — where
+  `36 M–608 M` LiDAR terrains retain **`77%–95%`** fused-pipeline efficiency —
+  as well as for smaller `< 5 M`-cell DEMs (where parallel efficiency drops
+  quickly, e.g., `41%` at `4T` on `1.64 M` Logan) and
+  `streamnet`/`areadinf`-dominated runs. Treat these recommendations as
+  **typical, not universal**; optimal thread count depends on DEM size, flat
+  fraction, core count, memory bandwidth, and concurrency.
+- **Peak memory (fused D8 pipeline):** `taudem-fast` fused `pipeline` uses
+  **`72%–77%` less peak working set** than 4-rank C++ TauDEM 5.3.7 on the four
+  completed datasets (`0.75 GiB` vs `3.32 GiB` on 83.2 M RAS 7.0 mosaic) and
+  `−74%` against the `19.61 GiB` highest observed peak before timeout on the
+  partial C++ run for 608 M Lake Maurepas (`5.18 GiB`), and remains flat across
+  `1–8` threads, whereas C++ memory grows with every added MPI rank (`+35%`
+  from 1r to 8r on Spring Creek). (Standalone `pitremove` steps up once from
+  `1T` to `2T` when tile-parallel Priority-Flood activates — e.g.,
+  `0.161 → 0.240 GiB` on Muncie — and C++ D-infinity memory was not measured.)
+- **Full report, figures, & benchmark harness:**
+  [2026-12-04-thread-scaling.md](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/2026-12-04-thread-scaling.md).
+  Figures in this page can be regenerated from the recorded measurements (or a
+  raw `summary.json` via `--summary-json`) with
+  `scripts/generate_taudem_scaling_figure.py`; to rerun the underlying
+  benchmark suite itself, use the harness in
+  [`gpt-cmdr/TauDEM-fast/bench/`](https://github.com/gpt-cmdr/TauDEM-fast/tree/main/bench).
 
 **taudem-fast installs with ras-commander.** On Windows x64 and Linux x86_64,
 `pip install ras-commander` also installs the

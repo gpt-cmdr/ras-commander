@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ..LoggingConfig import get_logger
-from .._gdal_runtime import configure_rasmapper_gdal_bridge
+from .._gdal_runtime import (
+    configure_rasmapper_gdal_bridge,
+    preserved_gdal_process_environment,
+)
 
 logger = get_logger(__name__)
 
@@ -130,32 +133,38 @@ def load_clr(hecras_dir: Path | None = None) -> None:
             "ras-commander 'mesh' extra or add pythonnet>=3.0.5."
         )
 
-    try:
-        configure_rasmapper_gdal_bridge(resolved_root)
-    except Exception as exc:
-        if platform.system() == "Windows":
-            raise RuntimeError(
-                "Cannot load RasMapperLib.dll because the HEC-RAS GDAL "
-                "bridge could not be initialized."
-            ) from exc
-        logger.debug(
-            "HEC-RAS GDAL bridge could not be initialized; attempting CLR "
-            "load anyway on this platform: %s",
-            exc,
-        )
-
-    import clr  # type: ignore
-
-    root_text = str(resolved_root)
-    if root_text not in sys.path:
-        sys.path.insert(0, root_text)
-
-    for dep in _DEPS:
-        dll = resolved_root / f"{dep}.dll"
+    # The HEC-RAS GDAL environment is needed only while the assemblies load.
+    # Restore it afterwards so GDAL/PROJ bindings that are imported later in
+    # this process (rasterio, fiona, pyproj) keep their own PROJ database.
+    with preserved_gdal_process_environment():
         try:
-            clr.AddReference(str(dll))
+            configure_rasmapper_gdal_bridge(resolved_root)
         except Exception as exc:
-            raise RuntimeError(f"Cannot load {dll}: {exc}") from exc
+            if platform.system() == "Windows":
+                raise RuntimeError(
+                    "Cannot load RasMapperLib.dll because the HEC-RAS GDAL "
+                    "bridge could not be initialized."
+                ) from exc
+            logger.debug(
+                "HEC-RAS GDAL bridge could not be initialized; attempting CLR "
+                "load anyway on this platform: %s",
+                exc,
+            )
+
+        import clr  # type: ignore
+
+        root_text = str(resolved_root)
+        if root_text not in sys.path:
+            # pythonnet resolves dependent assemblies through sys.path for
+            # the lifetime of the CLR, so this entry intentionally stays.
+            sys.path.insert(0, root_text)
+
+        for dep in _DEPS:
+            dll = resolved_root / f"{dep}.dll"
+            try:
+                clr.AddReference(str(dll))
+            except Exception as exc:
+                raise RuntimeError(f"Cannot load {dll}: {exc}") from exc
 
     _CLR_LOADED = True
     _CLR_INSTALL_ROOT = resolved_root

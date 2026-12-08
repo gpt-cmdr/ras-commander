@@ -1,6 +1,6 @@
 """fast-mesh engine runs and HEC-RAS 7.0.1 qualification on real RasExamples projects.
 
-Skips cleanly unless the experimental ``ras-commander-fast-mesh`` executable
+Skips cleanly unless the ``ras-commander-fast-mesh`` executable
 resolves (installed wheel, ``RAS_COMMANDER_FAST_MESH_EXE`` or ``PATH``). The
 qualification tests also need HEC-RAS 7.0.1, which runs only through
 ras-commander (``GeomPreprocessor``) on staged copies.
@@ -25,7 +25,7 @@ from ras_commander import (
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(not GeomMeshEngine.is_fast_mesh_available(),
-                       reason="experimental fast-mesh executable not installed"),
+                       reason="fast-mesh executable not installed"),
 ]
 
 
@@ -83,14 +83,31 @@ def test_engine_info_contract():
 def test_explicit_fast_mesh_build_warns_and_keeps_source(examples, workspace):
     source = examples["Muncie"]
     before = RasQualification.project_tree_fingerprint(source)
-    with pytest.warns(ExperimentalEngineWarning, match="EXPERIMENTAL"):
+    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN") as record:
         result = GeomMeshEngine.build_mesh("02", workspace / "Muncie", engine="fast-mesh",
                                            project=source)
+    assert not any("EXPERIMENTAL" in str(w.message) for w in record)
     assert result.engine == "fast-mesh" and result.requested_engine == "fast-mesh"
     assert result.manifest["profile"] == "hec701-exact"
     assert result.manifest["official_equivalent"] is True
     assert result.geometry_hdf.is_file() and result.geometry_file.is_file()
     assert "executable" not in result.engine_details
+    assert RasQualification.project_tree_fingerprint(source) == before
+
+
+def test_explicit_fast_mesh_build_with_threads_does_not_leak_env(examples, workspace, monkeypatch):
+    import os
+
+    source = examples["Muncie"]
+    before = RasQualification.project_tree_fingerprint(source)
+    monkeypatch.delenv("FAST_MESH_THREADS", raising=False)
+    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN"):
+        result = GeomMeshEngine.build_mesh("02", workspace / "Muncie_t2", engine="fast-mesh",
+                                           project=source, threads=2)
+    assert "FAST_MESH_THREADS" not in os.environ
+    assert result.engine == "fast-mesh"
+    assert result.manifest["official_equivalent"] is True
+    assert result.geometry_hdf.is_file() and result.geometry_file.is_file()
     assert RasQualification.project_tree_fingerprint(source) == before
 
 

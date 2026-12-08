@@ -50,10 +50,19 @@ from .._data_errors import (
     summarize_data_errors,
 )
 from .._ras_text import _write_ras_text
+from .._time_budget import (
+    as_limit,
+    deadline_after,
+    describe_limit,
+    remaining_budget,
+    validate_time_limit,
+    wait_timeout,
+)
 from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
+from ..RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
 from ..fast_hdf import read_attr, reraise_required
 from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
@@ -117,7 +126,7 @@ class GeomPreprocessor:
     def run_geometry_preprocessor(
         plan_number: Union[str, int, float, Path],
         ras_object=None,
-        max_wait: int = 600,
+        max_wait: Optional[float] = None,
         force: bool = True,
         clear_messages: bool = True,
         clear_geompre: bool = False,
@@ -129,6 +138,8 @@ class GeomPreprocessor:
         require_complete_products: bool = False,
         engine: str = "native",
         rust_engine_path: Optional[Union[str, Path]] = None,
+        *,
+        require_dialog_watchdog: bool = False,
     ) -> GeometryPreprocessResult:
         """
         Run HEC-RAS geometry preprocessing and review detailed compute messages.
@@ -158,8 +169,13 @@ class GeomPreprocessor:
         Args:
             plan_number: Plan number or path to a plan file.
             ras_object (RasPrj, optional): Optional RasPrj instance. If None, uses the global ras.
-            max_wait: Positive time budget in seconds, including setup and all
-                observed native children. Expiry returns a failed result.
+            max_wait: Optional time budget in seconds, including setup and all
+                observed native children. ``None`` (default) sets no time
+                limit: the call waits until HEC-RAS and every observed
+                preprocessing child exit, because large models can
+                legitimately preprocess for hours. A positive number bounds
+                the call; expiry terminates owned work and returns a failed
+                result. Zero, negative and non-numeric values are rejected.
             force: If True, set ``Run HTab=-1`` and
                 ``UNET Use Existing IB Tables=0`` to recompute rating curves
                 at all internal boundaries.
@@ -180,6 +196,9 @@ class GeomPreprocessor:
                 does not shorten the normal-exit wait.
             dialog_watchdog: Monitor and dismiss recognized native dialogs
                 of the Ras.exe this call starts and its children only.
+                A native launch in Windows session 0 without an active watchdog logs a warning.
+            require_dialog_watchdog: Raise ``RuntimeError`` before launching Ras.exe
+                if the dialog watchdog cannot run (default False).
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -218,6 +237,8 @@ class GeomPreprocessor:
             ``preprocess_engine`` records the requested and used engine.
 
         Raises:
+            RuntimeError: If ``require_dialog_watchdog=True`` and a native launch
+                needs a dialog watchdog that cannot run.
             ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
                 or ``engine="rust"`` with ``require_complete_products=True``
                 (a native completion check) or ``geometry_only=False`` (a
@@ -246,6 +267,7 @@ class GeomPreprocessor:
             flow_start_signals=flow_start_signals, dialog_watchdog=dialog_watchdog,
             native_worker_threads=native_worker_threads,
             require_complete_products=require_complete_products,
+            require_dialog_watchdog=require_dialog_watchdog,
         )
         if engine == "native":
             result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
@@ -256,12 +278,14 @@ class GeomPreprocessor:
         unrun = {"requested": engine, "engine_used": None}
         # One time budget covers the handoff, engine discovery, the Rust
         # attempt and any native fallback.
-        if isinstance(max_wait, bool) or not isinstance(max_wait, (int, float)) or max_wait <= 0:
+        try:
+            max_wait = validate_time_limit(max_wait, "max_wait")
+        except ValueError:
             return GeometryPreprocessResult(
                 success=False, preprocess_engine=unrun,
-                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive",
+                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive or None",
             )
-        deadline = start_time + float(max_wait)
+        deadline = deadline_after(start_time, max_wait)
         # Requests only native preprocessing can honour: the completion
         # contract is a native product check, and geometry_only=False asks for
         # the plan itself to run, which the tables-only Rust route never does.
@@ -341,7 +365,7 @@ class GeomPreprocessor:
             )
         selection = select_and_run_rust(
             plan_num, geometry_number, geometry_hdf_path, ras_obj,
-            engine=engine, rust_engine_path=rust_engine_path, timeout=remaining,
+            engine=engine, rust_engine_path=rust_engine_path, timeout=as_limit(remaining),
         )
         if selection.engine_used == "native":
             left = deadline - time.time()
@@ -355,7 +379,7 @@ class GeomPreprocessor:
                     preprocess_engine=selection.to_dict(),
                 )
             result = GeomPreprocessor._run_native_geometry_preprocessor(
-                plan_number, **{**native_kwargs, "max_wait": left})
+                plan_number, **{**native_kwargs, "max_wait": as_limit(left)})
             result.elapsed_seconds = time.time() - start_time
             selection.elapsed_seconds = result.elapsed_seconds
             result.preprocess_engine = selection.to_dict()
@@ -387,7 +411,7 @@ class GeomPreprocessor:
     def _run_native_geometry_preprocessor(
         plan_number: Union[str, int, float, Path],
         ras_object=None,
-        max_wait: int = 600,
+        max_wait: Optional[float] = None,
         force: bool = True,
         clear_messages: bool = True,
         clear_geompre: bool = False,
@@ -397,6 +421,8 @@ class GeomPreprocessor:
         dialog_watchdog: bool = True,
         native_worker_threads: int | None = 1,
         require_complete_products: bool = False,
+        *,
+        require_dialog_watchdog: bool = False,
     ) -> GeometryPreprocessResult:
         """Native HEC-RAS implementation of :meth:`run_geometry_preprocessor`."""
         start_time = time.time()
@@ -413,10 +439,12 @@ class GeomPreprocessor:
         single_plan_guard = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
-        if max_wait <= 0:
+        try:
+            max_wait = validate_time_limit(max_wait, "max_wait")
+        except ValueError:
             return GeometryPreprocessResult(
                 success=False,
-                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive",
+                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive or None",
             )
         if native_worker_threads is not None and (
             isinstance(native_worker_threads, bool)
@@ -487,7 +515,7 @@ class GeomPreprocessor:
             # process or Wine releases the temporary HDF. Do not inspect or
             # invalidate geometry, change the plan, or launch into that handoff.
             handoff_deadline = time.monotonic() + min(
-                30.0, max(0.0, max_wait - (time.time() - start_time))
+                30.0, remaining_budget(max_wait, time.time() - start_time)
             )
             GeomPreprocessor._wait_for_previous_native_exit(
                 prj_file,
@@ -558,7 +586,7 @@ class GeomPreprocessor:
                         0.0,
                         min(
                             handoff_deadline - time.monotonic(),
-                            max_wait - (time.time() - start_time),
+                            remaining_budget(max_wait, time.time() - start_time),
                         ),
                     ),
                 )
@@ -581,6 +609,12 @@ class GeomPreprocessor:
                 )
 
             try:
+                _watchdog = _start_launch_dialog_watchdog(
+                    enabled=dialog_watchdog,
+                    required=require_dialog_watchdog,
+                    operation="geometry preprocessing",
+                    plan_number=plan_num,
+                )
                 BcoMonitor.enable_detailed_logging(plan_path)
 
                 if force:
@@ -601,14 +635,6 @@ class GeomPreprocessor:
                 )
                 logger.debug("Running HEC-RAS geometry preprocessor validation:")
                 logger.debug(command_text)
-
-                _watchdog = None
-                if dialog_watchdog:
-                    from ..RasDialogWatchdog import DialogWatchdog
-                    # Only this run's Ras.exe and its children: never dialogs of
-                    # HEC-RAS runs this call did not start.
-                    _watchdog = DialogWatchdog(owned_only=True)
-                    _watchdog.start()
 
                 # HEC-RAS 7.0.2 computes every plan listed in the project and
                 # ignores the plan argument and Current Plan. Expose only the
@@ -823,7 +849,7 @@ class GeomPreprocessor:
                     stdout=stdout,
                     completion_contract=completion_contract,
                     signal_detected=signal_detected,
-                    error=f"GEOMETRY_PREPROCESS_TIMEOUT: timed out after {max_wait} seconds"
+                    error=f"GEOMETRY_PREPROCESS_TIMEOUT: timed out after {describe_limit(max_wait)}"
                     + ("; " + "; ".join(lifecycle_errors + child_monitor.get("errors", []))
                        if lifecycle_errors or child_monitor.get("errors") else ""),
                 )
@@ -886,10 +912,10 @@ class GeomPreprocessor:
                 log_data_errors(data_errors_file, data_errors)
                 errors.append("HEC_RAS_DATA_ERRORS: " + summarize_data_errors(data_errors))
             if timed_out:
-                errors.append(f"Timed out after {max_wait} seconds")
+                errors.append(f"Timed out after {describe_limit(max_wait)}")
             if child_monitor["timed_out"]:
                 errors.append(
-                    f"Timed out after {max_wait} seconds waiting for RasProcess.exe"
+                    f"Timed out after {describe_limit(max_wait)} waiting for RasProcess.exe"
                 )
             if process.returncode != 0:
                 errors.append(f"HEC-RAS exited with code {process.returncode}")
@@ -966,6 +992,8 @@ class GeomPreprocessor:
                 data_errors_path=data_errors_file,
             )
 
+        except _DialogWatchdogRequiredError:
+            raise
         except Exception as exc:
             logger.exception("Geometry preprocessor validation failed")
             return GeometryPreprocessResult(
@@ -1358,7 +1386,7 @@ class GeomPreprocessor:
         process: subprocess.Popen,
         message_paths: List[Path],
         start_time: float,
-        max_wait: int,
+        max_wait: Optional[float],
         signals: List[str],
         owned_registry: Optional[dict] = None,
     ) -> dict:
@@ -1369,7 +1397,7 @@ class GeomPreprocessor:
         """
         positions = {path: 0 for path in message_paths}
         signal_detected = None
-        deadline = time.monotonic() + max(0, max_wait - (time.time() - start_time))
+        deadline = deadline_after(time.monotonic(), remaining_budget(max_wait, time.time() - start_time))
         owned_registry = owned_registry if owned_registry is not None else {"children": {}}
         children = owned_registry["children"]
         import psutil
@@ -1599,14 +1627,14 @@ class GeomPreprocessor:
     def _wait_for_preprocess_child(
         tmp_hdf_path: Path,
         start_time: float,
-        max_wait: int,
+        max_wait: Optional[float],
         tracked_children: tuple = (),
         owned_registry: Optional[dict] = None,
     ) -> dict[str, Any]:
         """Wait for tracked and exact-path preprocessing children; never infer file quietness."""
         import psutil
 
-        deadline = time.monotonic() + max(0, max_wait - (time.time() - start_time))
+        deadline = deadline_after(time.monotonic(), remaining_budget(max_wait, time.time() - start_time))
         children = owned_registry["children"] if owned_registry is not None else {}
         children.update({tuple(record["identity"]): record for record in tracked_children})
         errors = []
@@ -1648,6 +1676,10 @@ class GeomPreprocessor:
                         errors.append(f"preprocessing child {identity[0]} exit status {code!r}")
                 if not active:
                     break
+                if errors:
+                    # A failed child makes the run a failure. Stop waiting on
+                    # the remaining owned children; they are terminated below.
+                    break
                 if time.monotonic() >= deadline:
                     timed_out = True
                     break
@@ -1674,7 +1706,8 @@ class GeomPreprocessor:
         }
         def wait():
             try:
-                record["exit_code"] = child.wait(timeout=max(0, deadline - time.monotonic()))
+                # An infinite deadline (no time limit) waits for the exit itself.
+                record["exit_code"] = child.wait(timeout=wait_timeout(deadline, time.monotonic()))
             except psutil.TimeoutExpired as exc:
                 record["timed_out"] = True
                 record["error"] = "preprocessing child timed out: " + str(exc)
@@ -2322,7 +2355,7 @@ class GeomPreprocessor:
         units: Optional[str] = None,
         restore_mtime: bool = True,
         restamp_currency: bool = True,
-        timeout: Optional[float] = 3600.0,
+        timeout: Optional[float] = None,
         keep_bundle: bool = False,
         require_supported_version: bool = False,
         allow_file_version_mismatch: Optional[bool] = None,
@@ -2464,7 +2497,8 @@ class GeomPreprocessor:
                 each written area (default ``True``). The choice, the stamp
                 and each area's before/after value are recorded in
                 ``result.currency`` and ``result.options``.
-            timeout: Engine time limit in seconds.
+            timeout: Optional engine time limit in seconds. ``None``
+                (default) sets no time limit.
             keep_bundle: Keep the engine's raw output bundle.
             require_supported_version: ``False`` (default) runs a geometry
                 HDF with an unsupported or missing ``File Version`` with a
@@ -2577,7 +2611,7 @@ class GeomPreprocessor:
         isolate_inputs: bool = True,
         max_ids: int = 20,
         keep_work: bool = True,
-        timeout: Optional[float] = 3600.0,
+        timeout: Optional[float] = None,
         require_supported_version: bool = False,
         allow_file_version_mismatch: Optional[bool] = None,
         correct_rotated_ellipse_crossings: bool = False,
@@ -2721,9 +2755,10 @@ class GeomPreprocessor:
             max_ids: Differing IDs listed per dataset.
             keep_work: Keep the project copies (the geometry HDFs and reports
                 are always kept).
-            timeout: Engine time limit in seconds per run; also the time budget
-                (``max_wait``) of each native geometry-only compute (conversion
-                and 1D tables).
+            timeout: Optional engine time limit in seconds per run; also the
+                time budget (``max_wait``) of each native geometry-only compute
+                (conversion and 1D tables). ``None`` (default) sets no time
+                limit on either.
             require_supported_version: ``True`` refuses a staged geometry HDF
                 whose ``File Version`` is still not HEC-RAS 7.0.1 or 7.0.2
                 after native conversion. ``False`` (default) proceeds with a

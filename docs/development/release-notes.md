@@ -9,19 +9,141 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
-- **`ras-commander-fast-mesh` 0.1.0 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`).**
+- **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
+  HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
+  `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.
+  `fix_bc_conflicts` only reads and writes per-area
+  `Geometry/2D Flow Areas/<area>/BC Lines` groups, so on those files it
+  returned an empty `BCFixResult` that looked like "no conflicts". When the
+  global table holds any BC line it now raises `NotImplementedError` before
+  reading or writing anything, in dry-run mode too, and the file is
+  unchanged. Callers that relied on the empty result must catch the error or
+  use `detect_bc_conflicts`. Per-area inputs and `detect_bc_conflicts` are
+  unchanged.
+
+- **`RasUtils.relocate_project_reference` rewrites one delivered plan path.**
+  On a caller-owned project copy, it changes exactly one `Plan File=` record
+  (for example `Plan File=.\delivered\Model.p01`) to the canonical
+  `Plan File=p01` once the plan sits beside the project. The target plan must
+  match an explicit SHA-256. Every other project byte, the encoding, and each
+  record terminator are preserved; the plan file is unchanged. The function
+  writes a byte-exact backup, publishes atomically, and returns a hash receipt.
+  It does not require an initialized project or a HEC-RAS installation.
+
+- **`fast_hdf.packed_meshes` works without the native extension.** The h5py
+  path packs the reference polygonizer's rings and is used with
+  `backend="h5py"`, when the extension is absent, and in `auto` mode after a
+  native failure. It returns the same buffers, byte for byte, as the native
+  engine on the BaldEagleCrkMulti2D and Muncie example geometries.
+  `export_pmtiles` and `export_mesh_pmtiles` still need the extension. Without
+  it they now fail before packing any mesh, and the `FastHdfError` message
+  names both supported routes (install the extension, or GeoParquet plus
+  `ras2cng pmtiles`).
+- **Native preprocessing and solver waits have no time limit by default.**
+  Example models can take one to two hours to preprocess, so wall-clock
+  defaults stopped valid runs. Each default below is now `None`, which means
+  no time limit: the call waits until HEC-RAS signals readiness, exits, or
+  reports a blocking error. An explicit positive value bounds the call exactly
+  as before. `run_geometry_preprocessor`, `preprocess_plan`,
+  `validate_rust_equivalence`, `BcoMonitor`, `compute_plan_linux`, and
+  `preprocess_geometry_linux` reject zero, negative, and non-numeric limits
+  before any work starts.
+  - `GeomPreprocessor.run_geometry_preprocessor(max_wait=...)` (was 600 s);
+    `compute_rust_experimental(timeout=...)` and
+    `validate_rust_equivalence(timeout=...)` (were 3,600 s).
+  - `RasPreprocess.preprocess_plan(max_wait=...)` (was 300 s) and
+    `run_ras_geom_preprocess(timeout_sec=...)` (was 300 s).
+  - `BcoMonitor.max_wait_seconds` (was 300 s).
+  - `RasCmdr` asynchronous `RasUnsteady.exe` completion wait when
+    `max_runtime` is omitted (was 7,200 s), reference-line native geometry
+    completion (was 1,800 s), `compute_plan_linux(timeout_sec=...)` (was
+    14,400 s), and `preprocess_geometry_linux(timeout_sec=...)` (was 7,200 s).
+  - `RasProcess.compute_geometry(timeout=...)` (was 1,800 s) and the native
+    RASMapper property-table worker behind `RasMap.recompute_property_tables`
+    (was 1,800 s).
+  - `GeomMeshEngine.build_mesh(timeout=...)` and
+    `RasEngineQualification.validate_mesh(timeout=...)` (were 3,600 s), and
+    `RasBreakout2D.prepare_cloned_geometry(timeout=...)` preprocessing (was
+    600 s).
+  - Waits without a time limit end on evidence instead of a clock. The
+    `RasPreprocess` BCO handoff wait fails when the launcher exited and no
+    launch-owned `Ras.exe`, `CompletePreProcess` writer, or solver remains
+    for the writer quiescence window, or after 50 consecutive process
+    inventory failures. Either failure ends exactly the launch-owned
+    HEC-RAS processes; when their shutdown cannot be proved, the error says
+    `PREPROCESS_SHUTDOWN_UNCONFIRMED` and the new
+    `PreprocessResult.shutdown_confirmed` field is `False`. An orphaned
+    solver keeps the wait alive until it exits. The `RasCmdr` asynchronous `RasUnsteady.exe` wait raises
+    `ASYNC_SOLVER_SUPERVISION_FAILED` after 12 consecutive inspection
+    failures while the `.tmp.hdf` remains. When a run cannot confirm that
+    its solver stopped, `compute_test_mode` and `compute_parallel` keep
+    that folder, mark it `worker_folder_unsafe`, publish nothing from it,
+    and run no further plans in it (`worker_reuse_blocked`). `GeomPreprocessor` stops waiting
+    when a preprocessing child fails and ends the remaining owned children.
+    The RASMapper property-table worker sends output to files rather than
+    pipes and suppresses Windows crash dialogs, so a crashed worker exits
+    and fails the call.
+  - `validate_rust_equivalence(timeout=...)` now also bounds the native pipe
+    network rebuild.
+- **Plans that request legacy bridge conversion are refused in
+  non-interactive sessions.** HEC-RAS 7 shows a modal notice for
+  `UNET Convert EG Bridges= 1` (runtime conversion of energy-method bridges,
+  which HEC-RAS 7 discontinued). In Windows session 0 or a window station
+  without an interactive desktop, nobody can answer it and `Ras.exe` waits
+  indefinitely. `RasCmdr.compute_plan` and `RasPreprocess.preprocess_plan`
+  now fail before launch with `LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE` for
+  HEC-RAS 7 or an unresolved version. The plan is never edited; setting the
+  flag to 0 in a copy is a modeling decision. `preprocess_plan` also fails
+  with `OWNED_MODAL_DIALOG_BLOCKING` when an owned dialog survives three
+  consecutive watchdog dismissal scans (`DialogWatchdog.blocking_dialogs()`).
+
+- **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
+  computation imports new or changed 2D reference lines, including 6.x
+  reference-line tables upgraded during the run, HEC-RAS can write
+  `Geometry/Reference Lines/Internal Cells` without `Internal Faces`
+  (observed for projects on a mapped network drive, not on a local disk).
+  The solver then
+  stops in `READ_UN_HDF_REF_PROF2` before the first time step.
+  `RasCmdr.compute_plan` now recognizes that failure and asks HEC-RAS to
+  complete the geometry HDF through `RasProcess.compute_geometry`. It confirms
+  that `Internal Faces` exists, then relaunches the plan once.
+  `execution_details["reference_line_connectivity"]` records the native
+  completion and the relaunch.
+  On a mapped drive HEC-RAS 7.0.2 can also fail to create the geometry HDF
+  (`H5Fcreate` `Permission denied` in the captured console output) and stop
+  with the same message. `compute_plan` then relaunches once so HEC-RAS
+  creates the file, and checks that it holds `Internal Faces`. When recovery
+  fails, `failure_detail` asks the user to run from a local NTFS folder. A
+  missing optional dependency of `RasProcess` now yields a failed result
+  instead of an exception from `compute_plan`. The new
+  `GeomReferenceFeatures.get_reference_line_connectivity` and
+  `complete_reference_line_connectivity` methods check or prepare a geometry
+  HDF. See [2D profiles and reference locations](../user-guide/2d-profile-and-reference-workflows.md#hec-ras-701-and-702-reference-line-face-connectivity).
+- **`ras-commander-fast-mesh` 0.1.1 is published on PyPI and crates.io (`FAST_MESH_PUBLISHED = True`), and `GeomMeshEngine.build_mesh` adds `threads=`.**
   `pip install "ras-commander[fast-mesh]"` (and the `full` and `all` extras) now installs
-  `ras-commander-fast-mesh>=0.1.0,<0.2` on Windows x64 and Linux x86_64
+  `ras-commander-fast-mesh>=0.1.1,<0.2` on Windows x64 and Linux x86_64
   (`manylinux_2_28_x86_64`, glibc 2.28+) wheels. macOS and non-x86_64 hosts are skipped by
   the environment marker (Linux x86_64 hosts with musl or glibc older than 2.28 still match
-  the marker; pass `--only-binary :all:` or omit `fast-mesh` there). Install hints,
+  the marker; pass `--only-binary :all:` or omit `fast-mesh` there). From `0.1.1`,
+  `fast-mesh` defaults to `min(4, logical CPUs)` when `FAST_MESH_THREADS` is unset;
+  `GeomMeshEngine.build_mesh(..., threads=N)` overrides `FAST_MESH_THREADS` for the
+  fast-mesh subprocess only without mutating `os.environ`. Install hints,
   gap-report repository metadata (`REPOSITORY_STATUS`), and the
-  [Experimental mesh engine](../native-engine.md#mesh-engine) documentation now point to the
+  [Mesh engine](../native-engine.md#mesh-engine) documentation now point to the
   public repository
   ([gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)),
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
   [crates.io](https://crates.io/crates/ras-commander-fast-mesh). Native HEC-RAS
   (`engine="native"`) remains the default mesh engine.
+- **`RasTauDem` and `RasTerrain` import on the core install.** On
+  `pip install ras-commander` without extras, `from ras_commander.terrain
+  import RasTauDem` raised `ModuleNotFoundError: No module named 'psutil'`
+  ([#942](https://github.com/gpt-cmdr/ras-commander/issues/942)).
+  `ras_commander.RasterPerformance` now imports psutil on first use, so
+  `ras_commander.terrain`, `RasTauDem` and the raster option and result types
+  load without it. `get_system_memory_snapshot()` and `ProcessTreeProfiler`
+  still need psutil; without it they raise `OptionalDependencyError` (an
+  `ImportError`) that names `pip install "ras-commander[compute]"`.
 
 ### 0.125.1 — 2026-12-03
 
@@ -55,6 +177,31 @@ DSS backend. Read the `boundaries_df` column correction before upgrading.
   catchments. `get_taudem_info()["executables"]` now maps each tool to the
   executable that runs it, and `cpp_executables` lists the C++ tools found.
   Pass `engine="taudem"` to keep the previous behavior.
+- **Geometry associations can set % Impervious.**
+  `RasMap.set_geometry_association()` and
+  `GeomMesh.set_geometry_association()` accept `percent_impervious_hdf_path`,
+  a land-cover HDF whose `Percent Impervious` variable supplies the class
+  values (it can be the Manning's n land cover). RasMapperLib's
+  `SetGeometryAssociationCommand` has no slot for it in HEC-RAS 6.6 through
+  7.0.2, so the API sets the native `RASGeometry.PercentImperviousLayer`
+  property in the isolated RASMapper worker, checks the `/Geometry` extents
+  before any association is written, and reads the attributes back.
+  `get_geometry_association()` reports
+  `percent_impervious_hdf_path`, `percent_impervious_layer_name` and both
+  dates. With HEC-RAS 6.6 on the Muncie example, geometry preprocessing then
+  wrote the per-cell `Percent Impervious` dataset with each cell's class
+  value.
+- **Geometry associations can clear % Impervious.**
+  `RasMap.clear_geometry_percent_impervious()` removes the % Impervious
+  association from an independent copy of a compiled geometry HDF and returns
+  the removed attributes by HDF group in `before`. It uses the same
+  `percent_impervious_hdf_path` association entry as the setter, so
+  `get_geometry_association()` reports no % Impervious path afterward. The
+  Manning's n association, the shared land-cover file and its `.rasmap`
+  registration are unchanged. `RasMap.clear_geometry_infiltration()` shares the
+  same backup, byte rollback and verification, and now also removes the
+  association attributes stored on the compiled `Infiltration` group of each
+  2D flow area. Rebuild the native property tables after either clear.
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux

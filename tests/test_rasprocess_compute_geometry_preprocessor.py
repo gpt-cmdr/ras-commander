@@ -140,7 +140,12 @@ def test_compute_geometry_reports_davis_pipe_writer_failure(tmp_path):
 
     assert result["return_code"] == 0
     assert "Geometry Writer Failed" in result["stderr"]
-    assert result["semantic_validation"]["success"] is True
+    # The 2D property tables remain on disk, but HEC-RAS marks the geometry
+    # incomplete, so semantic validation also rejects the run.
+    semantics = result["semantic_validation"]
+    assert all(area["ready"] for area in semantics["two_d_flow_areas"].values())
+    assert semantics["complete_geometry"] is False
+    assert semantics["success"] is False
     assert result["success"] is False
     assert result["error"].startswith("Error(s) found with Conduit")
 

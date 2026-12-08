@@ -1524,12 +1524,12 @@ class RasPrj:
     @log_call
     def find_ras_prj(folder_path):
         """
-        Find the appropriate HEC-RAS project file (.prj) in the given folder.
-        
-        This method uses several strategies to locate the correct project file:
-        1. If only one .prj file exists, it is selected
-        2. If multiple .prj files exist, it tries to match with .rasmap file names
-        3. As a last resort, it scans files for "Proj Title=" content
+        Select a HEC-RAS project file (.prj) in the given folder.
+
+        When multiple .prj files exist, prefer the file matching the stem of
+        the only .rasmap file. Otherwise, select the first file containing
+        "Proj Title=" in filesystem enumeration order. Log a warning with
+        the candidates and the selection outcome.
         
         Args:
             folder_path (str or Path): Path to the folder containing HEC-RAS files.
@@ -1549,23 +1549,41 @@ class RasPrj:
         from .RasUtils import RasUtils
         folder_path = Path(folder_path)
         prj_files = list(folder_path.glob("*.prj"))
-        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if not prj_files:
+            return None
         if len(prj_files) == 1:
             return RasUtils.safe_resolve(prj_files[0])
-        if len(prj_files) > 1:
-            if len(rasmap_files) == 1:
-                base_filename = rasmap_files[0].stem
-                prj_file = folder_path / f"{base_filename}.prj"
-                if prj_file.exists():
-                    return RasUtils.safe_resolve(prj_file)
+
+        selected_path = None
+        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if len(rasmap_files) == 1:
+            rasmap_file = rasmap_files[0]
+            prj_file = folder_path / f"{rasmap_file.stem}.prj"
+            if prj_file.exists():
+                selected_path = RasUtils.safe_resolve(prj_file)
+                selection = f"Selected {prj_file.name} because it matches the only .rasmap file ({rasmap_file.name})."
+
+        if selected_path is None:
             for prj_file in prj_files:
                 try:
                     content, _ = read_file_with_fallback_encoding(prj_file)
                     if content and "Proj Title=" in content:
-                        return RasUtils.safe_resolve(prj_file)
+                        selected_path = RasUtils.safe_resolve(prj_file)
+                        selection = f'Selected {prj_file.name} as the first candidate containing "Proj Title=".'
+                        break
                 except Exception:
                     continue
-        return None
+            else:
+                selection = 'No candidate could be selected using the "Proj Title=" marker.'
+
+        logger.warning(
+            "Multiple .prj files in %s (%s). %s "
+            "Pass the intended .prj path explicitly to init_ras_project().",
+            folder_path,
+            ", ".join(sorted(prj_file.name for prj_file in prj_files)),
+            selection,
+        )
+        return selected_path
 
     @staticmethod
     def _matching_copied_prj_file(target_folder, source_prj_file):
@@ -2728,6 +2746,10 @@ def init_ras_project(
     4. Loads project data (plans, geometries, flows)
     5. Creates dataframes containing project components
     6. Loads HDF results summaries (if load_results_summary=True)
+
+    When a folder contains multiple .prj files, initialization warns and
+    reports the selection outcome. Pass the intended .prj file path to
+    select a specific project.
 
     Args:
         ras_project_folder (str or Path): Path to the RAS project folder OR direct path to a .prj file.

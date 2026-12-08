@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.40"
+SCHEMA_VERSION = "1.41"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -1169,6 +1169,30 @@ DATAFRAME_SCHEMAS = {
             {"name": "encr_sta_l", "dtype": "float64", "description": "Stored left encroachment station in native model length units; NaN remains unavailable."},
             {"name": "encr_sta_r", "dtype": "float64", "description": "Stored right encroachment station in native model length units; NaN remains unavailable."},
         ],
+    },
+    "bridge_coefficient_sets": {
+        "description": (
+            "Every stored Bridge Coefficient Attributes set, one row per set in stored "
+            "order. A Multiple Opening structure may store one set per bridge opening; "
+            "HEC-RAS applies the first set to openings without their own. Read-only; "
+            "values and units are as stored. Empty with no columns when the file stores "
+            "no bridge coefficients."
+        ),
+        "accessor": "HdfStruc.get_bridge_coefficients(hdf_path)",
+        "source": "ras_commander.hdf.HdfStruc.HdfStruc.get_bridge_coefficients()",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [
+            {"name": "Structure ID", "dtype": "int64", "description": "One-based structure display ID, matching get_structures()."},
+            {"name": "Native Structure ID", "dtype": "int64", "description": "Zero-based Geometry/Structures/Attributes row index stored in the HDF."},
+            {"name": "Coefficient Set", "dtype": "int64", "description": "One-based coefficient-set ordinal within the structure, in stored order."},
+            {"name": "Type", "dtype": "str", "description": "Structure type from Geometry/Structures/Attributes (for example Bridge or Multiple Opening)."},
+        ],
+        "note": (
+            "After the four leading columns, every remaining Bridge Coefficient "
+            "Attributes field is passed through with its stored name and value; "
+            "the field set depends on the HEC-RAS version that wrote the file."
+        ),
     },
     "steady_profile_stored_maps": {
         "description": (
