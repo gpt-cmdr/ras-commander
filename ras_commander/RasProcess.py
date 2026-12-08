@@ -1322,7 +1322,7 @@ Step 5: Configure (optional — auto-detection usually works)
     def _run_rasprocess(
         rasprocess_path: Path,
         args: List[str],
-        timeout: int = 600,
+        timeout: Optional[int] = 600,
         working_dir: Path = None,
     ) -> subprocess.CompletedProcess:
         """
@@ -1393,8 +1393,37 @@ Step 5: Configure (optional — auto-detection usually works)
         return stat.st_size, stat.st_mtime_ns
 
     @staticmethod
+    def _complete_geometry_flag(value: Any) -> bool:
+        """Decode the scalar ``Complete Geometry`` attribute of ``/Geometry``.
+
+        HEC-RAS stores this flag as a boolean or as ``True``/``False`` text.
+        Any other value raises ``ValueError`` so completion validation fails
+        instead of guessing.
+        """
+        raw = np.asarray(value)
+        if raw.ndim != 0:
+            raise ValueError("Complete Geometry attribute must be a scalar")
+        item = raw.item()
+        if isinstance(item, bytes):
+            item = item.decode("ascii", errors="replace")
+        if isinstance(item, str):
+            item = item.strip().casefold()
+        if isinstance(item, bool):
+            return item
+        if item in ("true", "1") or (isinstance(item, int) and item == 1):
+            return True
+        if item in ("false", "0") or (isinstance(item, int) and item == 0):
+            return False
+        raise ValueError(f"Unrecognized Complete Geometry attribute value: {item!r}")
+
+    @staticmethod
     def _geometry_completion_semantics(geom_hdf_path: Path) -> Dict[str, Any]:
-        """Inspect 1D completion layers and 2D property-table readiness."""
+        """Inspect 1D completion layers and 2D property-table readiness.
+
+        When ``/Geometry`` carries a ``Complete Geometry`` attribute, a false
+        value fails validation even if the 1D and 2D products exist. When the
+        attribute is absent, the product checks alone decide success.
+        """
         evidence: Dict[str, Any] = {
             "readable": False,
             "has_1d_geometry": False,
@@ -1402,6 +1431,7 @@ Step 5: Configure (optional — auto-detection usually works)
             "edge_lines_written": False,
             "interpolation_surface_written": False,
             "two_d_flow_areas": {},
+            "complete_geometry": None,
             "success": False,
             "error": None,
         }
@@ -1410,6 +1440,15 @@ Step 5: Configure (optional — auto-detection usually works)
 
             with h5py.File(geom_hdf_path, "r") as hdf:
                 evidence["readable"] = True
+                geometry = hdf.get("Geometry")
+                if isinstance(geometry, h5py.Group) and (
+                    "Complete Geometry" in geometry.attrs
+                ):
+                    evidence["complete_geometry"] = (
+                        RasProcess._complete_geometry_flag(
+                            geometry.attrs["Complete Geometry"]
+                        )
+                    )
                 evidence["edge_lines_written"] = (
                     "Geometry/River Edge Lines" in hdf
                 )
@@ -1496,7 +1535,13 @@ Step 5: Configure (optional — auto-detection usually works)
                     (evidence["has_1d_geometry"] or evidence["has_2d_geometry"])
                     and one_d_ready
                     and two_d_ready
+                    and evidence["complete_geometry"] is not False
                 )
+                if evidence["complete_geometry"] is False:
+                    evidence["error"] = (
+                        "Geometry HDF reports Complete Geometry=False after "
+                        "geometry preprocessing"
+                    )
         except Exception as exc:
             evidence["error"] = f"{type(exc).__name__}: {exc}"
         return evidence
@@ -1554,7 +1599,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasprocess_path: Path,
         args: List[str],
         geom_hdf_path: Path,
-        timeout: int,
+        timeout: Optional[int],
         working_dir: Path,
         semantic_stable_seconds: float,
     ) -> Tuple[subprocess.CompletedProcess, str, Dict[str, Any]]:
@@ -1600,7 +1645,9 @@ Step 5: Configure (optional — auto-detection usually works)
                 stderr=stderr_file,
                 text=True,
             )
-            deadline = time.monotonic() + timeout
+            deadline = (
+                float("inf") if timeout is None else time.monotonic() + timeout
+            )
             ready_since = None
             ready_signature = None
             completion_mode = "process_exit"
@@ -1818,7 +1865,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """
@@ -1877,7 +1924,9 @@ Step 5: Configure (optional — auto-detection usually works)
             HEC-RAS release, executable path, or installation directory for the
             RasProcess.exe lookup. An explicit path keeps completion on that runtime.
         timeout : int, optional
-            Command timeout in seconds (default 1800).
+            Optional command timeout in seconds. ``None`` (default) sets no
+            time limit: the call waits for RasProcess to exit (or, under Wine,
+            for witnessed semantic completion). A positive value bounds it.
         semantic_stable_seconds : float, optional
             Under Wine, terminate only the owned ``RasProcess.exe`` tree after
             this invocation reports ``Completed Writing Geometry``, changes the
@@ -1893,7 +1942,9 @@ Step 5: Configure (optional — auto-detection usually works)
             ``completion_mode``, ``semantic_validation``, ``owned_process_cleanup``,
             ``success``, ``error`` (``None`` on success), and ``warnings``.
             Success requires a completed command, no native failure diagnostics,
-            and valid geometry completion artifacts in an updated HDF.
+            and valid geometry completion artifacts in an updated HDF. A
+            ``Complete Geometry`` attribute that reads false, or that cannot be
+            decoded, fails the call. ``PROGRESS=-100`` is a native failure.
             ``warnings`` lists each record HEC-RAS labels ``WARNING:``, with its
             detail lines joined by `` | ``; warnings do not fail the call.
 
@@ -2029,7 +2080,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """Deprecated alias for :meth:`compute_geometry`. Use ``compute_geometry``."""

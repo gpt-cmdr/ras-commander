@@ -25,7 +25,7 @@ native preprocessing success.
 | Check domain | `audit_domain_containment` | Selected 2D area and cell spacing → `DomainContainmentResult` |
 | Regenerate mesh | `generate`, `generate_all` | Current compiled HDF, domain, breaklines/refinements and spacing -> `MeshResult` records and updated computation points |
 | Build properties | `compute_property_tables` | Mesh and terrain/classification associations → native property tables; Boolean result |
-| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`. `fix_bc_conflicts` reads and writes only the old per-area `Geometry/2D Flow Areas/<area>/BC Lines` layout, so on HEC-RAS 6.x/7.x geometry HDFs (`Geometry/Boundary Condition Lines`) it finds no conflicts and changes nothing; use `detect_bc_conflicts` for detection |
+| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`. `fix_bc_conflicts` reads and writes only the old per-area `Geometry/2D Flow Areas/<area>/BC Lines` layout, so on HEC-RAS 6.x/7.x geometry HDFs whose `Geometry/Boundary Condition Lines` holds BC lines it raises `NotImplementedError` (also in dry-run mode) and leaves the file unchanged; use `detect_bc_conflicts` for detection |
 
 `write_computation_points` preserves UTF-8 or legacy CP1252 encoding, including
 non-ASCII area names. Undecodable text is refused before backup or replacement.
@@ -173,7 +173,7 @@ the explicitly configured `RAS_EXACT_SUBSET_NATIVE_CASE` fixture.
 | Missing mesh arrays or older HDF layout | `HdfMesh.diagnose_mesh_layout()` | Inspect capability status and source paths; preprocess a copy when topology is absent. A recovered perimeter does not supply face connectivity. |
 | Omitted or ambiguous cell polygons | `HdfMesh.diagnose_mesh_cell_polygons()`; `get_mesh_cell_polygons(strict=True)` | Review native cell/face IDs. The reader does not repair topology or substitute a convex hull. |
 | Breakline or structure outside the domain; invalid refinement polygon | `GeomMesh.audit_domain_containment()` | Correct the source controls or perimeter and recompile through ras-commander before regeneration. |
-| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. `detect_bc_conflicts()` reads `Geometry/Boundary Condition Lines` and the ghost-cell perimeter faces HEC-RAS writes; `fix_bc_conflicts()` still reads per-area `BC Lines` groups, which HEC-RAS does not write, so it finds nothing to repair in HEC-RAS output. |
+| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. `detect_bc_conflicts()` reads `Geometry/Boundary Condition Lines` and the ghost-cell perimeter faces HEC-RAS writes; `fix_bc_conflicts()` still reads per-area `BC Lines` groups, which HEC-RAS does not write, and raises `NotImplementedError` on HEC-RAS output instead of reporting no conflicts. |
 | Native generation fails | `GeomMesh.generate()` result or raised exception | Review the bounded retry/repair evidence below; persisted perimeter changes have a separate failure contract. |
 | Extreme areas, aspect ratios, or face velocities | `RasCheck.check_mesh_quality(plan_hdf, geom_hdf)` | Inspect messages and source outputs; these checks do not select an acceptable mesh resolution. |
 | Unusual subgrid sampling settings | `RasCheck.check_subgrid_sampling(geom_file)` | Review geometry-text settings against terrain resolution and the intended study. |
@@ -208,8 +208,12 @@ print(polygon_issues)
 # Set spacing from this model's geometry, in project length units.
 cell_size = 100.0
 conflicts = GeomMesh.detect_bc_conflicts(geom_hdf, cell_size)
-preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
-print(preview.conflicts_found, preview.modified_hdf)
+try:
+    preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
+    print(preview.conflicts_found, preview.modified_hdf)
+except NotImplementedError as exc:
+    # BC lines stored in Geometry/Boundary Condition Lines (HEC-RAS output).
+    print(len(conflicts), exc)
 ```
 
 The dry run reports candidates without computing a repair: `conflicts_fixed`
@@ -687,6 +691,24 @@ matching mesh generation. Replace checks for the old `"success"` string with
 `DomainContainmentResult.ok` means no recorded containment
 violations. `BCFixResult.ok` means no unresolved conflicts in that result; these
 are operation-specific states, not hydraulic acceptance criteria.
+
+`GeomMesh.generate()` and `generate_all()` apply the pre-mesh containment audit
+before meshing. `premesh_policy="strict"` (the default) returns an error for an
+area with violations. `premesh_policy="warn"` logs each violation as a warning,
+records it in `MeshResult.premesh_warnings` (each entry is a
+`DomainContainmentViolation.to_dict()` plus the `stage`, `initial` or
+`after_perimeter_repair`), and continues meshing. `allow_boundary_connections`
+is applied first, so SA/2D connections it admits are not warnings. HEC-RAS
+preprocessing still decides whether the mesh is accepted; run
+`GeomPreprocessor.run_geometry_preprocessor()` and check its result.
+
+```python
+result = GeomMesh.generate(
+    "02", ras_object=ras, allow_boundary_connections=True, premesh_policy="warn"
+)
+for warning in result.premesh_warnings:
+    print(warning["feature_type"], warning["feature_name"], warning["reason"])
+```
 
 ::: ras_commander.geom.GeomMeshDataclasses.MeshResult
     options:

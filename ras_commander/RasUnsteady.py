@@ -2812,6 +2812,89 @@ class RasUnsteady:
 
     @staticmethod
     @log_call
+    def stage_restart_file(
+        unsteady_file: Union[str, Path],
+        restart_file: Union[str, Path],
+        ras_object: Optional[Any] = None,
+    ) -> Path:
+        """Copy a restart file beside an unsteady-flow file and enable its use.
+
+        HEC-RAS reads the restart basename from the unsteady-flow file. A
+        byte-identical file already in the project is reused. If a different
+        file occupies that name, this method raises FileExistsError before
+        changing the unsteady-flow settings.
+
+        Args:
+            unsteady_file: Unsteady-flow file path or unsteady number.
+            restart_file: Path to an existing native .rst file.
+            ras_object: Initialized project. Defaults to the global project.
+
+        Returns:
+            Absolute path to the project-local restart file.
+
+        Raises:
+            FileNotFoundError: The restart source is missing.
+            ValueError: The flow file cannot be resolved or the restart is invalid.
+            FileExistsError: A different restart file has the same project-local name.
+
+        Plans that share the unsteady-flow file share this setting.
+        """
+        from shutil import copyfileobj
+
+        from .RasUtils import RasUtils
+
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        flow = RasUnsteady._resolve_unsteady_file_path(unsteady_file, ras_obj)
+
+        source = Path(restart_file)
+        name = source.name
+        if (
+            source.suffix.lower() != ".rst"
+            or name != name.strip()
+            or any(ord(char) < 32 for char in name)
+        ):
+            raise ValueError("Expected a .rst file with a valid restart filename")
+        if not source.is_file():
+            raise FileNotFoundError(f"Restart file not found: {source}")
+        if source.stat().st_size == 0:
+            raise ValueError(f"Restart file is empty: {source}")
+
+        destination = RasUtils.safe_resolve(flow).with_name(name)
+        if not destination.exists():
+            temporary = None
+            try:
+                with source.open("rb") as incoming, tempfile.NamedTemporaryFile(
+                    dir=destination.parent, delete=False
+                ) as outgoing:
+                    temporary = Path(outgoing.name)
+                    copyfileobj(incoming, outgoing)
+                try:
+                    if os.name == "nt":
+                        temporary.rename(destination)
+                    else:
+                        os.link(temporary, destination)
+                except FileExistsError:
+                    # A concurrent caller published this basename first.
+                    pass
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+        if not source.samefile(destination):
+            with source.open("rb") as incoming, destination.open("rb") as existing:
+                chunks = iter(lambda: incoming.read(1024 * 1024), b"")
+                if any(existing.read(len(chunk)) != chunk for chunk in chunks) or existing.read(1):
+                    raise FileExistsError(f"A different restart file already exists: {destination}")
+
+        RasUnsteady.set_restart_settings(
+            flow, use_restart=True, restart_filename=destination.name, ras_object=ras_obj
+        )
+        return destination
+
+
+    @staticmethod
+    @log_call
     def get_restart_settings(unsteady_file: Union[str, Path], ras_object: Optional[Any] = None) -> Dict[str, Optional[Any]]:
         """
         Parse restart-file usage settings from an unsteady flow file.

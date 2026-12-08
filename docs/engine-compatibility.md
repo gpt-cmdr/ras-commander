@@ -15,6 +15,9 @@ Each engine's own page is the authority for its scope. This page summarizes
 them; where a cell here and an engine page disagree, the engine page and the
 engine's scope guard decide.
 
+For the parity result each engine records on every published model it was
+compared on, see [Engine Parity by Model](engine-parity.md).
+
 | Engine | Stage | Release and status | HEC-RAS version it reproduces | Details |
 |---|---|---|---|---|
 | fast-mesh | 2D mesh generation | 0.1.0, released, opt-in | 7.0.1 (`hec701-exact`); RAS2025 build 0.1.0.5048 mesher (`ras2025-exact`) | [Mesh engine](native-engine.md#mesh-engine) |

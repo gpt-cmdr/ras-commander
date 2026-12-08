@@ -2716,7 +2716,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
     ]
     assert result.results_df_row["plan_number"] == "01"
     assert len(async_wait_calls) == 1
-    assert async_wait_calls[0][1]["timeout_seconds"] == 7200.0
+    # No time limit when max_runtime is omitted.
+    assert async_wait_calls[0][1]["timeout_seconds"] is None
     assert async_wait_calls[0][1]["deadline_monotonic"] is None
     assert async_wait_calls[0][1]["max_runtime_seconds"] is None
     assert result.execution_details["launcher_returncode"] == 1
@@ -5084,3 +5085,48 @@ def test_compute_plan_missing_result_delivers_failed_exec_complete(
     assert result.success is False
     assert result.execution_details["failure_stage"] == "result_missing"
     assert callback.events == [("on_exec_complete", "01", False)]
+
+
+def test_compute_plan_refuses_legacy_bridge_conversion_in_noninteractive_session(
+    monkeypatch, tmp_path, caplog
+):
+    """Ras.exe would wait forever on the HEC-RAS 7 bridge-conversion modal."""
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    before = plan_path.read_bytes()
+    monkeypatch.setattr(
+        bridge,
+        "noninteractive_session_reason",
+        lambda: "the process runs in Windows session 0",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = RasCmdr.compute_plan(
+            "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+        )
+
+    assert result.success is False
+    assert calls["ran"] is False
+    assert plan_path.read_bytes() == before
+    assert bridge.LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE in caplog.text
+
+
+def test_compute_plan_runs_bridge_conversion_plan_in_interactive_session(
+    monkeypatch, tmp_path
+):
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    monkeypatch.setattr(bridge, "noninteractive_session_reason", lambda: None)
+
+    result = RasCmdr.compute_plan(
+        "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+    )
+
+    assert result.success is True
+    assert calls["ran"] is True

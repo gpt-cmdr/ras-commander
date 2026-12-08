@@ -335,7 +335,7 @@ class GeomMeshEngine:
         hecras_version: Optional[str] = None,
         engine_path: Optional[Union[str, Path]] = None,
         areas: Optional[Sequence[str]] = None,
-        timeout: float = 3600,
+        timeout: Optional[float] = None,
         project: Optional[Union[str, Path, Any]] = None,
         ras_object: Optional[Any] = None,
         threads: Optional[int] = None,
@@ -375,7 +375,8 @@ class GeomMeshEngine:
             areas: 2D area names to mesh, only with ``engine="fast-mesh"`` (an
                 explicit, unqualified run). Native and ``auto`` builds mesh every area,
                 and approvals cover the whole geometry, so ``areas`` raises there.
-            timeout: Seconds allowed for the engine run.
+            timeout: Optional seconds allowed for the engine run (and for native
+                geometry preprocessing). ``None`` (default) sets no time limit.
             project: ``RasPrj``, project folder or ``.prj`` (default: ``ras_object``).
             ras_object: Optional ``RasPrj`` for the source project.
             threads: Fast-mesh engine only: worker thread count passed to the
@@ -472,7 +473,7 @@ def _inherited_ras_exe(project, ras_object) -> Optional[str]:
 
 
 def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair: bool,
-                     seeds: str, engine_path, areas, timeout: float, requested: str,
+                     seeds: str, engine_path, areas, timeout: Optional[float], requested: str,
                      reason: str, info: Optional[Dict[str, Any]] = None,
                      threads: Optional[int] = None) -> MeshBuildResult:
     warn_experimental("GeomMeshEngine.build_mesh")
@@ -563,7 +564,7 @@ def _select_plan(ras_obj, geometry_number: str, plan) -> str:
 
 
 def _build_native(files: Dict[str, Path], dest: Path, *, seeds: str, repair: bool, plan,
-                  hecras_version: str, timeout: float, requested: str, reason: str) -> MeshBuildResult:
+                  hecras_version: str, timeout: Optional[float], requested: str, reason: str) -> MeshBuildResult:
     from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
     from .GeomMesh import GeomMesh
     from .GeomPreprocessor import GeomPreprocessor
@@ -593,7 +594,7 @@ def _build_native(files: Dict[str, Path], dest: Path, *, seeds: str, repair: boo
             detail = "; ".join(f"{r.mesh_name}: {r.status}: {r.error_message}" for r in failed)
             raise RuntimeError(f"native seed generation failed for {len(failed)} area(s): {detail}")
     result = GeomPreprocessor.run_geometry_preprocessor(
-        plan_number, ras_object=copy, max_wait=int(timeout))
+        plan_number, ras_object=copy, max_wait=None if timeout is None else int(timeout))
     if not result:
         raise RuntimeError(f"native HEC-RAS geometry preprocessing failed: {getattr(result, 'error', None)}")
     label = Path(str(copy.ras_exe_path)).parent.name
