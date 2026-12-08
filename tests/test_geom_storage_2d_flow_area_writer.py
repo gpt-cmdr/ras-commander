@@ -579,6 +579,26 @@ def test_replace_breaklines_rejects_zero_length_without_mutation(
     assert {path.name for path in tmp_path.iterdir()} == original_files
 
 
+def test_replace_breaklines_rejects_line_collapsed_by_written_precision(tmp_path):
+    geom_file = _breakline_replacement_fixture(tmp_path)
+    original = geom_file.read_bytes()
+    original_files = {path.name for path in tmp_path.iterdir()}
+    coords = [(600000.0, 4500000.0), (600000.0 + 1e-10, 4500000.0 - 1e-10)]
+    assert coords[0] != coords[1]
+    assert GeomStorage._format_breakline_coord_lines(
+        [coords[0], coords[0]]
+    ) == GeomStorage._format_breakline_coord_lines(coords)
+    with pytest.raises(ValueError, match="non-zero length"):
+        GeomStorage.replace_breaklines(
+            geom_file,
+            "Mesh",
+            [{"name": "Collapsed", "coords": coords}],
+            expected_existing_names=["Retain", "Remove"],
+        )
+    assert geom_file.read_bytes() == original
+    assert {path.name for path in tmp_path.iterdir()} == original_files
+
+
 def test_replace_breaklines_preserves_short_line_at_projected_coordinates(tmp_path):
     geom_file = _breakline_replacement_fixture(tmp_path)
     coords = [(600000.0, 4500000.0), (600000.01, 4500000.0)]
