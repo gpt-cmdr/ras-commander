@@ -6,6 +6,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,12 @@ GDAL_PROCESS_ENVIRONMENT_NAMES = (
     "PROJ_LIB",
     "PATH",
 )
+
+# Serializes environment scopes across threads. Without it, a scope entered
+# while another is active would capture that scope's temporary HEC-RAS values
+# and could restore them after the first scope had already restored the
+# caller's. Reentrant so a scope may nest inside another on the same thread.
+_GDAL_PROCESS_ENVIRONMENT_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -142,12 +149,17 @@ def preserved_gdal_process_environment() -> Iterator[Dict[str, Optional[str]]]:
     because native libraries already loaded from them cannot be unloaded.
     Such directories do not shadow wheel-bundled GDAL/PROJ libraries, which
     use distinct mangled names.
+
+    Scopes in different threads run one at a time, so overlapping native
+    calls cannot restore each other's temporary values. Keep the block short:
+    configuration plus the load or environment copy, not the native work.
     """
-    snapshot = capture_gdal_process_environment()
-    try:
-        yield snapshot
-    finally:
-        restore_gdal_process_environment(snapshot)
+    with _GDAL_PROCESS_ENVIRONMENT_LOCK:
+        snapshot = capture_gdal_process_environment()
+        try:
+            yield snapshot
+        finally:
+            restore_gdal_process_environment(snapshot)
 
 
 def resolve_hecras_gdal_paths(hecras_dir: Union[str, Path]) -> GdalRuntimePaths:

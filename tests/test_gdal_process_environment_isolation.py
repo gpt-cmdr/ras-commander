@@ -14,6 +14,7 @@ import importlib
 import os
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -100,6 +101,57 @@ def test_preserved_environment_restores_values_after_an_error(monkeypatch):
 
     assert _gdal_runtime.capture_gdal_process_environment() == before
     assert "PROJ_LIB" not in os.environ
+
+
+def test_overlapping_scopes_in_threads_restore_the_callers_values(monkeypatch):
+    """A scope entered while another is active must not capture its values.
+
+    Thread A configures HEC-RAS values and exits before thread B. Unserialized,
+    B would capture A's temporary values and restore them last.
+    """
+    monkeypatch.setenv("GDAL_DATA", "caller")
+    a_configured = threading.Event()
+    b_started = threading.Event()
+    errors = []
+
+    def thread_a():
+        try:
+            with _gdal_runtime.preserved_gdal_process_environment():
+                os.environ["GDAL_DATA"] = "hec-ras-a"
+                a_configured.set()
+                # Give B the chance to enter while A's values are active.
+                b_started.wait(timeout=1.0)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    def thread_b():
+        try:
+            a_configured.wait(timeout=5.0)
+            b_started.set()
+            with _gdal_runtime.preserved_gdal_process_environment() as snapshot:
+                assert snapshot["GDAL_DATA"] == "caller"
+                os.environ["GDAL_DATA"] = "hec-ras-b"
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=thread_a), threading.Thread(target=thread_b)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+
+    assert not errors
+    assert os.environ["GDAL_DATA"] == "caller"
+
+
+def test_nested_scope_on_one_thread_restores_the_callers_values(monkeypatch):
+    monkeypatch.setenv("GDAL_DATA", "caller")
+    with _gdal_runtime.preserved_gdal_process_environment():
+        os.environ["GDAL_DATA"] = "outer"
+        with _gdal_runtime.preserved_gdal_process_environment():
+            os.environ["GDAL_DATA"] = "inner"
+        assert os.environ["GDAL_DATA"] == "outer"
+    assert os.environ["GDAL_DATA"] == "caller"
 
 
 def test_load_clr_restores_process_environment(caller_process, monkeypatch):
