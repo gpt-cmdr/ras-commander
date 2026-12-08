@@ -191,3 +191,19 @@ def test_artifact_cleanup_accepts_aliased_project_folder(
     assert not hdf.exists()
     assert (project / "Model.p01").is_file()
     assert len(cleanup.removed_paths) == 1
+
+
+def test_reproject_destination_guard_rejects_aliased_source(
+    aliased_project, mapped_drive_safe_resolve
+):
+    """A subst-style alias of the source is neither a new nor a sibling folder."""
+    from ras_commander.geom.GeomProjection import GeomProjection
+
+    project, alias = aliased_project
+    with pytest.raises(ValueError, match="different from the source"):
+        GeomProjection._validate_destination_project(project, alias)
+    with pytest.raises(ValueError, match="inside the source"):
+        GeomProjection._validate_destination_project(project, alias / "copy")
+    GeomProjection._validate_destination_project(
+        project, project.parent / "project_reprojected"
+    )
