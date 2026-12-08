@@ -265,7 +265,9 @@ def test_results_stamped_target_with_non_geometry_data_is_rejected(tmp_path, roo
         GeomMesh.plan_cell_subset(source, target, [5, 6, 9, 10], "Area")
 
 
-def test_results_stamped_source_is_rejected_even_without_results_group(tmp_path):
+def test_natively_compiled_source_with_only_geometry_is_accepted(tmp_path):
+    # Ras.exe geometry completion stamps a compiled parent .g##.hdf "HEC-RAS Results"
+    # although its sole root group is Geometry.
     source = tmp_path / "Parent.g01.hdf"
     grid(source)
     target = tmp_path / "Child.g02"
@@ -273,10 +275,25 @@ def test_results_stamped_source_is_rejected_even_without_results_group(tmp_path)
     grid(Path(str(target) + ".hdf"))
     with h5py.File(source, "r+") as handle:
         handle.attrs["File Type"] = np.bytes_("HEC-RAS Results")
+    plan = GeomMesh.plan_cell_subset(source, target, [5, 6, 9, 10], "Area")
+    assert list(plan.parent_cell_ids) == [5, 6, 9, 10]
+
+
+@pytest.mark.parametrize("extra_group", ["Plan Data", "Event Conditions"])
+def test_results_stamped_source_with_plan_content_is_rejected(tmp_path, extra_group):
+    source = tmp_path / "Parent.g01.hdf"
+    grid(source)
+    target = tmp_path / "Child.g02"
+    child_text(target)
+    grid(Path(str(target) + ".hdf"))
+    with h5py.File(source, "r+") as handle:
+        handle.attrs["File Type"] = np.bytes_("HEC-RAS Results")
+        handle.create_group(extra_group)
     with pytest.raises(ValueError, match="source.*geometry-only"):
         GeomMesh.plan_cell_subset(source, target, [5, 6, 9, 10], "Area")
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_results_source_and_crs_mismatch_block(tmp_path):
     source = tmp_path / "Parent.g01.hdf"
     grid(source)
@@ -410,6 +427,48 @@ def test_native_serialization_failure_preserves_both_owned_inputs(
         GeomMesh.apply_cell_subset(plan)
     assert all(p.read_bytes() == raw for p, raw in original.items())
     assert not list(tmp_path.glob(".ras-cell-subset-*"))
+
+
+def test_cell_subset_worker_gets_hecras_gdal_but_caller_keeps_its_own(
+    tmp_path, monkeypatch
+):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    import ras_commander._gdal_runtime as gdal
+
+    plan, _, _ = planned(tmp_path)
+    _fake_native_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("GDAL_DATA", "caller-gdal-data")
+    monkeypatch.delenv("PROJ_LIB", raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    def configure(install):
+        # Stand-in for the real bridge: point this process at HEC-RAS GDAL.
+        os.environ["GDAL_DATA"] = str(install / "GDAL" / "common" / "data")
+        os.environ["PROJ_LIB"] = os.environ["GDAL_DATA"]
+        sys.path.insert(0, str(install))
+
+    monkeypatch.setattr(gdal, "configure_rasmapper_gdal_bridge", configure)
+    environment_before = gdal.capture_gdal_process_environment()
+    sys_path_before = list(sys.path)
+    launched = {}
+
+    def worker(argv, **kwargs):
+        launched["env"] = {key.upper(): value for key, value in kwargs["env"].items()}
+        return SimpleNamespace(returncode=1, stderr="stop after launch", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    with pytest.raises(RuntimeError, match="stop after launch"):
+        GeomMesh.apply_cell_subset(plan)
+
+    hecras_data = str(tmp_path / "GDAL" / "common" / "data")
+    assert launched["env"]["GDAL_DATA"] == hecras_data
+    assert launched["env"]["PROJ_LIB"] == hecras_data
+    assert gdal.capture_gdal_process_environment() == environment_before
+    assert sys.path == sys_path_before
 
 
 def test_second_pair_replacement_failure_restores_exact_original_bytes(

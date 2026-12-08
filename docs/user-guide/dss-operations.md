@@ -9,6 +9,20 @@ capability. The native writer below is an optional backend alternative.
 For paired data, quality flags, location/vertical-datum metadata, and other
 native DSS record workflows, see [using pydsstools directly](../about/related-libraries.md#pydsstools-use-native-dss-features-directly).
 
+## Read and write backends
+
+`RasDss.backend` selects how DSS files are read and written: `java` (default,
+HEC Monolith), `native` (optional ras-commander-fast-dss package, no Java) or `shadow`
+(reads return the native result with a logged Java cross-check; writes run on
+Java and are repeated natively on a temporary copy for comparison). Native
+grid reads and native writes are gated on the installed engine
+(`native_grid_qualified`, `native_writes_available`).
+`RasDss.get_capabilities()` reports the support matrix. See
+[DSS Read and Write Backends](dss-native-backend.md) for selection,
+installation and every difference from the Java path. Notebook
+[322](../notebooks/322_native_dss_records_and_recovery.md) compares the backends on public
+HEC files and demonstrates the native-only operations.
+
 ## Direct precipitation arrays to DSS7
 
 `RasDss.write_precip_grid_arrays()` writes NumPy arrays through the native
@@ -181,6 +195,41 @@ for path, df in results.items():
     print(f"{path}: {len(df)} records")
 ```
 
+### Read Paired Data
+
+`read_paired_data()` reads one paired-data record (rating curves, damage
+curves, elevation-storage tables, Atlas 14 temporal patterns) with every curve:
+
+```python
+rating = RasDss.read_paired_data(dss_file, "/BASIN/LOC/STAGE-FLOW///RATING/")
+
+stage = rating.index.to_numpy()          # ordinates, stored order
+flows = rating.to_numpy()                # one column per curve
+print(rating.columns.tolist())           # curve labels, or curve_1..curve_n
+print(rating.attrs["x_units"], rating.attrs["y_units"])   # e.g. FEET, CFS
+print(rating.attrs["x_type"], rating.attrs["y_type"])     # e.g. UNT, LOG, PROB
+print(rating.attrs["labels"], rating.attrs["stored_dtype"])
+```
+
+- Values keep the stored precision by default: `float32` for PD records,
+  `float64` for PDD records. Pass `dtype="float64"` to widen (exact).
+- HEC missing markers are returned as stored, not NaN.
+- With `ignore_d_part=True` (default) a pathname whose D part does not match
+  falls back to the first paired-data record with the same A, B, C, E and F
+  parts, as `HecDss.get(pathname, True)` does. `attrs["record_pathname"]`
+  names the record read.
+- No record raises `DssPathnameNotFoundError` (a `ValueError`); a record of
+  another kind raises `DssRecordTypeError` (a `TypeError`). Both classes are
+  importable from `ras_commander.dss` and are the same on every backend.
+
+### DSS File Version
+
+```python
+RasDss.get_file_version(dss_file)   # 6 or 7; never creates or modifies the file
+```
+
+A file that is not DSS6/DSS7 raises `DssInvalidFileError` (a `ValueError`).
+
 ## Integration with HEC-RAS Projects
 
 ### Extract Boundary Timeseries
@@ -292,6 +341,11 @@ except RuntimeError as e:
 2. **Large files**: Successfully tested up to 1.3 GB DSS files
 3. **Memory**: Large time series may require chunked reading
 4. **Caching**: Catalog is cached per file during session
+5. **File release**: Java-bridge reads and writes (`get_catalog()`,
+   `read_timeseries()`, `read_grid()`, `write_timeseries()`,
+   `write_grid_timeseries()`) release the native file handle before they
+   return, so the file can be renamed, deleted, or opened by another program
+   while the JVM keeps running
 
 ## Writing Gridded DSS Precipitation
 
@@ -375,8 +429,9 @@ the bundled HEC Monolith version.
 | DSS Version 7 | Supported |
 | Write time series | Supported |
 | Write gridded precipitation | Supported |
-| Paired data | Not yet supported |
-| General grid reading API | Not yet supported |
+| Read paired data (all curves) | Supported (`read_paired_data`) |
+| Read one grid record | Supported (`read_grid`; native route gated) |
+| Write paired data | Not yet supported |
 
 ## Technology Stack
 

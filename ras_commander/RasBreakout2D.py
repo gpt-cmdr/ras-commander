@@ -688,13 +688,15 @@ class RasBreakout2D:
         refresh_method: str = "rasmapper",
         remesh: bool = True,
         compute_property_tables: bool = False,
-        timeout: int = 600,
+        timeout: Optional[int] = None,
         max_mesh_iterations: int = 8,
         disable_meteorology: bool = False,
         require_complete_products: bool = False,
         anchor_grid_to_parent: bool = False,
         computation_points: Optional[np.ndarray] = None,
+        repair_computation_points: bool = False,
         parent_cell_ids: Optional[Sequence[int]] = None,
+        native_worker_threads: Optional[int] = 1,
     ) -> Breakout2DPreparationResult:
         """Trim mesh-owned features and remesh only the cloned geometry.
 
@@ -741,14 +743,28 @@ class RasBreakout2D:
             remesh: Regenerate computation cells with :meth:`GeomMesh.generate`.
             compute_property_tables: Compute 2D property tables afterwards.
                 Requires a terrain association on the geometry.
-            timeout: Seconds allowed for the text-to-HDF import.
+            timeout: Optional seconds allowed for native geometry preprocessing
+                and the text-to-HDF import. ``None`` (default) sets no time limit
+                on geometry preprocessing; the cell-subset serializer and the
+                RASMapper refresh then keep their previous 600-second limit.
+            native_worker_threads: Positive managed geometry worker-pool limit
+                for headless refreshes, including a containment repair retry.
+                Defaults to one; None retains inherited pool settings. This
+                execution control does not change hydraulic solver cores.
             max_mesh_iterations: Mesh auto-fix iterations.
             computation_points: Optional N-by-2 XY coordinates in the source
                 geometry CRS/units, for a cookie-cut bootstrap. Requires
                 refresh_hdf=True, refresh_method="rasexe", remesh=False and
                 anchor_grid_to_parent=False. Points are written unchanged through
-                GeomMesh.write_computation_points; native compilation and QA
-                still follow. No point repair or face-identity claim is made.
+                GeomMesh.write_computation_points unless repair_computation_points
+                is enabled; native compilation and QA still follow. Writing
+                supplied points does not establish parent face identity.
+            repair_computation_points: Opt in to the bounded supplied-seed
+                MaxFaces/perimeter recipe before headless compilation. Requires
+                computation_points. The returned computation_points_result's
+                seed_repair records its plan and readback; default False leaves
+                supplied points and perimeter unchanged. Native completion and
+                hydraulic review remain required after repair.
             parent_cell_ids: Explicit physical cell IDs from the source geometry
                 HDF. Retain their exact cell/face topology through
                 :meth:`GeomMesh.plan_cell_subset` and
@@ -784,6 +800,10 @@ class RasBreakout2D:
         """
         if refresh_method not in ("rasmapper", "rasexe"):
             raise ValueError("refresh_method must be 'rasmapper' or 'rasexe'")
+        if native_worker_threads is not None and (
+            type(native_worker_threads) is not int or native_worker_threads < 1
+        ):
+            raise ValueError("native_worker_threads must be a positive integer or None")
         if parent_cell_ids is not None:
             if (
                 not refresh_hdf
@@ -807,6 +827,8 @@ class RasBreakout2D:
                 raise ValueError(
                     "parent_cell_ids must be unique nonnegative integer IDs"
                 )
+        if repair_computation_points and computation_points is None:
+            raise ValueError("repair_computation_points requires computation_points")
         if computation_points is not None and (
             not refresh_hdf
             or refresh_method != "rasexe"
@@ -943,7 +965,7 @@ class RasBreakout2D:
                 )
                 mesh_result = GeomMesh.apply_cell_subset(
                     subset_plan,
-                    timeout=timeout,
+                    timeout=timeout if timeout is not None else 600,
                     ras_object=ras_object,
                 )
                 points = mesh_result
@@ -953,6 +975,15 @@ class RasBreakout2D:
                     mesh_name=preflight.spec.source_2d_area,
                     ras_object=ras_object,
                 )
+            elif repair_computation_points:
+                repair_plan = GeomMesh.plan_computation_point_repair(
+                    clone.geometry_number,
+                    computation_points,
+                    mesh_name=preflight.spec.source_2d_area,
+                    ras_object=ras_object,
+                    allow_extended_connection_support=preflight.spec.allow_extended_connection_support,
+                )
+                points = GeomMesh.apply_computation_point_repair(repair_plan)
             else:
                 points = GeomMesh.write_computation_points(
                     clone.geometry_number,
@@ -975,6 +1006,7 @@ class RasBreakout2D:
                     clear_geompre=True,
                     geometry_only=True,
                     require_complete_products=require_complete_products,
+                    native_worker_threads=native_worker_threads,
                 )
             except Exception as exc:
                 raise RuntimeError("Headless geometry HDF refresh failed") from exc
@@ -992,7 +1024,7 @@ class RasBreakout2D:
                         geom_number=clone.geometry_number,
                         flow_area_name=preflight.spec.source_2d_area,
                         ras_object=ras_object,
-                        timeout=timeout,
+                        timeout=timeout if timeout is not None else 600,
                     )
                 )
             except Exception as exc:
@@ -1099,6 +1131,7 @@ class RasBreakout2D:
                     clear_geompre=True,
                     geometry_only=True,
                     require_complete_products=require_complete_products,
+                    native_worker_threads=native_worker_threads,
                 )
                 repair.update(
                     status="applied", native_preprocess_success=bool(retry.success)
@@ -1154,6 +1187,26 @@ class RasBreakout2D:
             if not property_tables:
                 raise RuntimeError("2D property-table computation returned False")
 
+        if repair_computation_points:
+            from .geom._seed_repair import _audit_text_features
+            from .geom.GeomMesh import _hdf_flow_area_perimeter
+
+            containment_result = GeomMesh.audit_domain_containment(
+                clone.geometry_number,
+                mesh_name=preflight.spec.source_2d_area,
+                ras_object=ras_object,
+            )
+            if not containment_result.ok:
+                raise ValueError("Repaired supplied-seed mesh features fail containment: "
+                                 f"{containment_result.violations}")
+            feature_audit = _audit_text_features(
+                clone.geometry_path,
+                preflight.spec.source_2d_area,
+                Polygon(_hdf_flow_area_perimeter(clone.geometry_hdf, preflight.spec.source_2d_area)),
+                preflight.spec.allow_extended_connection_support,
+            )
+            points.seed_repair["post_preprocess_containment"] = containment_result.to_dict()
+            points.seed_repair["post_preprocess_feature_audit"] = feature_audit
         if parent_cell_ids is not None:
             # Ras.exe may silently regenerate topology from unchanged seeds and
             # perimeter. Recheck exact planned arrays after every native phase.

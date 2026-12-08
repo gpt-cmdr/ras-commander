@@ -1102,6 +1102,10 @@ class RasMap:
         """
         Create and register a soils layer from direct GSSURGO input.
 
+        For restricted extents, read whole polygons intersecting the buffered,
+        grid-aligned bounds. Rasterize in tiles of at most 10 million cells;
+        all tiles share one mapping and feed one native soils-layer computation.
+
         ``restrict_to_extent`` accepts the same polygon and legacy bounds inputs
         as :meth:`add_landcover_layer`. ``buffer_distance`` is applied in project
         CRS units before raster bounds are derived and defaults to ``0.0``.
@@ -1137,6 +1141,11 @@ class RasMap:
     ) -> Path:
         """
         Create and register an infiltration classification layer.
+
+        RasMapperLib creates the sidecar and writes its starter parameters in
+        a separate Python process that loads the HEC-RAS ``bin64`` HDF5
+        runtime. An HDF5 library already loaded by h5py in the calling
+        process therefore does not affect these calls.
         """
         ras_project_path = Path(ras_project_path)
         landcover_hdf_path = (
@@ -1175,7 +1184,9 @@ class RasMap:
 
         This workflow delegates association writes to the selected HEC-RAS
         RasMapperLib generation. It does not hand-write ``/Geometry``
-        attributes.
+        attributes. For HEC-RAS 6.x and later, the native command runs in a
+        separate Python process that loads the HEC-RAS ``bin64`` HDF5
+        runtime.
 
         ``soil_layer_path`` is a deprecated compatibility parameter through
         v1.1.x. Hydrologic soils are not a geometry association: pass them to
@@ -1226,9 +1237,16 @@ class RasMap:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers directly on a geometry HDF.
+
+        ``percent_impervious_hdf_path`` sets RAS Mapper's separate
+        % Impervious association. Pass a land-cover HDF whose
+        ``Percent Impervious`` variable holds the class values; it may be the
+        same file as ``landcover_hdf_path``. See
+        :meth:`GeomMesh.set_geometry_association` for the full contract.
         """
         from .geom.GeomMesh import GeomMesh
 
@@ -1241,7 +1259,63 @@ class RasMap:
             hecras_dir=hecras_dir,
             ras_object=ras_object,
             validate=validate,
+            percent_impervious_hdf_path=percent_impervious_hdf_path,
         )
+
+    @staticmethod
+    @log_call
+    def plan_geometry_area_association_sync(
+        geometry_hdf: str | Path, mesh_names: Sequence[str] | None = None,
+    ) -> dict:
+        """Inspect stale area links against current geometry-wide sidecars.
+
+        Synchronize filenames and existing optional layer-name attributes.
+        Preserve absent area layer names: native geometry save can omit them
+        even when the geometry-wide association names the layer.
+
+        Args:
+            geometry_hdf: Owned compiled geometry-only HDF path (str or Path).
+            mesh_names: Selected exact area names, or all compiled areas.
+
+        Returns:
+            Read-only identity-bound plan of filename/layer changes. Current
+            geometry links must exist. Area-only links are preserved when no
+            geometry-wide filename is declared. A stale area layer name is
+            removed when the current geometry declares a filename without one.
+            Coordinates, CRS, calibration/override tables and mesh data are
+            unchanged; this API does not run native preprocessing.
+
+        Raises:
+            ValueError: Invalid area selection or geometry HDF.
+            FileNotFoundError: Geometry or current associated input is absent.
+            RuntimeError: Geometry changes during inspection.
+        """
+        from ._area_association_sync import _plan
+
+        return _plan(geometry_hdf, mesh_names)
+
+    @staticmethod
+    @log_call
+    def apply_geometry_area_association_sync(plan: dict) -> dict:
+        """Apply a reviewed area-link plan atomically with a numbered backup.
+
+        Args:
+            plan: Unchanged plan from plan_geometry_area_association_sync.
+
+        Returns:
+            Plan plus applied/unchanged status and final identity. An applied
+            change includes its backup path; unchanged files need no backup.
+            Only selected area filename/layer attributes change. Staged readback
+            must match the plan before replacement; native completion follows.
+
+        Raises:
+            ValueError: Invalid plan or selected geometry.
+            RuntimeError: Input identity or recomputed plan differs.
+            OSError: Backup or atomic replacement fails.
+        """
+        from ._area_association_sync import _apply
+
+        return _apply(plan)
 
     @staticmethod
     @log_call
@@ -1267,9 +1341,10 @@ class RasMap:
                 byte restoration fails (the error identifies the backup).
 
         Notes:
-            Mutates only infiltration filename, layer name and date attributes.
-            Terrain, roughness, CRS and units are unchanged. Rebuild native
-            property tables afterward; existing infiltration tables are stale.
+            Removes infiltration filename, layer name and date attributes from
+            the geometry, each 2D flow area and its compiled infiltration group.
+            Rebuild native property tables afterward. Existing infiltration
+            tables are stale.
             A byte-exact sibling backup is flushed before editing in place.
             Deletion or validation failures restore and flush the original
             bytes into the same file object. ACLs, owner, mode, hard links and
@@ -1286,6 +1361,49 @@ class RasMap:
         from ._geometry_association import clear_geometry_infiltration
 
         return clear_geometry_infiltration(geometry_hdf)
+
+    @staticmethod
+    @log_call
+    def clear_geometry_percent_impervious(geometry_hdf: str | Path) -> dict:
+        """Clear the RAS Mapper percent-impervious association on a cloned geometry.
+
+        Removes the filename, layer name and date attributes from the geometry,
+        each 2D flow area and its compiled percent-impervious group. The edit
+        preserves the land-cover association and Manning's n data. It operates
+        on the geometry HDF with h5py. Rebuild native property tables before
+        using the edited geometry.
+
+        The file must be an independent copy under exclusive access. A flushed
+        sibling backup supports byte-for-byte rollback in the original file if
+        editing or verification fails. A process interruption can leave a
+        sibling named ``.<stem>-percent-impervious-backup-*.hdf.bak`` for recovery.
+
+        Args:
+            geometry_hdf: Path to a cloned ``.gNN.hdf`` file, as str or Path.
+
+        Returns:
+            dict: ``geometry_hdf`` is the resolved Path. ``before`` and ``after``
+                map the affected HDF group paths to attribute names and decoded
+                values. Both mappings are empty if there is nothing to clear.
+                In that case the file stays byte-identical.
+
+        Raises:
+            FileNotFoundError: The geometry HDF is missing.
+            ValueError: The path is redirected, the filename or HDF layout is
+                invalid, or a file requiring an edit has other hard links.
+            KeyError: The HDF has no ``/Geometry`` group.
+            OSError: The HDF or its backup could not be read or written.
+            RuntimeError: Association metadata remains after editing or byte
+                restoration fails. A restoration error identifies the backup.
+
+        Example:
+            >>> report = RasMap.clear_geometry_percent_impervious("Child.g09.hdf")
+            >>> report["after"]
+            {}
+        """
+        from ._geometry_association import clear_geometry_percent_impervious
+
+        return clear_geometry_percent_impervious(geometry_hdf)
 
     @staticmethod
     @log_call
@@ -1599,8 +1717,11 @@ class RasMap:
         final Manning values after the native command.
 
         Modern native computation runs in an isolated process using the
-        selected HEC-RAS installation's bundled HDF5 DLLs, with a 1,800-second
-        timeout. Mutates the supplied geometry HDF in its existing CRS/units;
+        selected HEC-RAS installation's bundled HDF5 DLLs, with no time limit
+        (large models can take hours). That process runs RasMapperLib with the .NET Framework 4.7.2
+        target semantics of HEC-RAS's own hosts, so sorting ties in face
+        profiles resolve as in HEC-RAS plan compute.
+        Mutates the supplied geometry HDF in its existing CRS/units;
         use a disposable model copy. Process success does not replace the
         complete-geometry/table-pair checks or hydraulic QA.
         """
@@ -4348,10 +4469,6 @@ class RasMap:
                 unsupported_steady_options.append("arrival_depth")
             if benefit_area is not None:
                 unsupported_steady_options.append("benefit_area")
-            if performance is not None:
-                unsupported_steady_options.append(
-                    "performance (steady batches use one aggregate helper)"
-                )
             for product in ("arrival_time", "duration", "percent_inundated"):
                 if requested_flags.get(product):
                     unsupported_steady_options.append(product)
@@ -4596,6 +4713,7 @@ class RasMap:
                             map_flags.get("inundation_boundary")
                         ),
                         raise_on_missing=True,
+                        performance=performance,
                     )
                     records = frame.to_dict(orient="records")
                     grouped_profiles = []

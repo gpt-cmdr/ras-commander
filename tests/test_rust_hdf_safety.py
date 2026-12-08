@@ -168,7 +168,9 @@ def test_batch_fails_closed_on_one_unsupported_dataset():
 
 @pytest.mark.parametrize("dataset", ["encoding/i32_precision24_offset4", "endian/be_f8",
                                      "encoding/f32_exponent_bias100"])
-def test_adapter_required_raises_and_auto_uses_h5py(dataset):
+def test_adapter_required_raises_and_auto_uses_h5py(dataset, monkeypatch):
+    # backend="auto" follows RAS_COMMANDER_FAST_HDF; this test is about auto itself.
+    monkeypatch.delenv("RAS_COMMANDER_FAST_HDF", raising=False)
     path = fixture("numeric_types_v2.h5")
     with h5py.File(path, "r") as f:
         ds = f[dataset]
@@ -232,9 +234,8 @@ DEFAULT_REAL = [
     _SCRATCH / "real_src" / "507" / "Sacramento.g01.hdf",
     _SCRATCH / "real_src" / "507" / "WaterQualityExamp.g01.hdf",
     _H / "example_projects" / "BaldEagleCrkMulti2D_extent_demo" / "BaldEagleDamBrk.g12.hdf",
-    # Preexisting computed 5.0.7 plan result (not executed by this test slice).
-    Path("C:/Users/mallory/scratch/rust-hdf-task-workspaces/review-fluvial/qualification")
-    / "JUL2020_D100RAS.p04.hdf",
+    # Preexisting computed 5.0.7 plan result (public FEMA eBFE; not executed by this test slice).
+    _SCRATCH / "real_src" / "507" / "AustinOyster.p03.hdf",
     _SCRATCH / "real_src" / "600" / "WaterQualityExamp.p01.hdf",
     _SCRATCH / "real_src" / "600" / "Chippewa_2D.g01.hdf",
     _SCRATCH / "rasexamples" / "Muncie" / "Muncie.g02.hdf",

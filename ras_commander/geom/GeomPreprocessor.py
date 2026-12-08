@@ -13,6 +13,8 @@ List of Functions:
 - invalidate_legacy_geometry_hdf_preprocessor_cache() - Backup-first,
   explicitly acknowledged recovery for exact HEC-RAS 5.x/6.x schemas
 - clear_geompre_hdf() - Deprecated compatibility wrapper for guarded recovery
+- compute_rust_experimental() - EXPERIMENTAL Rust geometry preprocessing into a geometry HDF copy
+- validate_rust_equivalence() - EXPERIMENTAL native vs Rust equivalence harness
 
 Example Usage:
     >>> from ras_commander import GeomPreprocessor, RasPlan
@@ -29,6 +31,9 @@ Example Usage:
     >>> GeomPreprocessor.clear_geompre_files(plan_path)
 """
 
+import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,18 +41,44 @@ import tempfile
 import time
 import warnings
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
+from .._data_errors import (
+    data_errors_identity,
+    log_data_errors,
+    read_data_errors,
+    summarize_data_errors,
+)
 from .._ras_text import _write_ras_text
+from .._time_budget import (
+    as_limit,
+    deadline_after,
+    describe_limit,
+    remaining_budget,
+    validate_time_limit,
+    wait_timeout,
+)
+from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
+from ..RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
 from ..fast_hdf import read_attr, reraise_required
 from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
 from ..RasPrj import ras
 from ..RasUtils import RasUtils
+from .._single_plan_project import (
+    SinglePlanProjectError,
+    SinglePlanProjectTransaction,
+    _write_file_atomically,
+    active_project_launches,
+    single_plan_project_required,
+)
 from ..results.ResultsParser import ResultsParser
+
+if TYPE_CHECKING:
+    from ._rust_preprocess import RustEquivalenceReport, RustPreprocessResult
 
 logger = get_logger(__name__)
 
@@ -95,7 +126,7 @@ class GeomPreprocessor:
     def run_geometry_preprocessor(
         plan_number: Union[str, int, float, Path],
         ras_object=None,
-        max_wait: int = 600,
+        max_wait: Optional[float] = None,
         force: bool = True,
         clear_messages: bool = True,
         clear_geompre: bool = False,
@@ -105,6 +136,10 @@ class GeomPreprocessor:
         dialog_watchdog: bool = True,
         native_worker_threads: int | None = 1,
         require_complete_products: bool = False,
+        engine: str = "native",
+        rust_engine_path: Optional[Union[str, Path]] = None,
+        *,
+        require_dialog_watchdog: bool = False,
     ) -> GeometryPreprocessResult:
         """
         Run HEC-RAS geometry preprocessing and review detailed compute messages.
@@ -115,6 +150,12 @@ class GeomPreprocessor:
         A timeout terminates owned work and returns failure. HDF inspection occurs
         only before launch and after process completion; all handles opened by
         this method are closed before engine execution.
+
+        Before touching geometry, wait up to 30 seconds within ``max_wait`` for
+        the same plan's previous native tree and temporary-HDF handles to close.
+        An unverified handoff returns failure with
+        ``GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT`` and never starts another engine.
+        It does not terminate a previous caller's processes.
 
         Authored geometry inputs must survive unchanged. Native products must be
         freshly generated and complete for the current mesh; obsolete incoming
@@ -128,21 +169,36 @@ class GeomPreprocessor:
         Args:
             plan_number: Plan number or path to a plan file.
             ras_object (RasPrj, optional): Optional RasPrj instance. If None, uses the global ras.
-            max_wait: Positive time budget in seconds, including setup and all
-                observed native children. Expiry returns a failed result.
+            max_wait: Optional time budget in seconds, including setup and all
+                observed native children. ``None`` (default) sets no time
+                limit: the call waits until HEC-RAS and every observed
+                preprocessing child exit, because large models can
+                legitimately preprocess for hours. A positive number bounds
+                the call; expiry terminates owned work and returns a failed
+                result. Zero, negative and non-numeric values are rejected.
             force: If True, set ``Run HTab=-1`` and
-                ``UNET Use Existing IB Tables=-1`` before running.
+                ``UNET Use Existing IB Tables=0`` to recompute rating curves
+                at all internal boundaries.
             clear_messages: Delete stale compute-message files before running.
             clear_geompre: Delete stale ``.c##`` files before running.
             geometry_only: If True, temporarily disables unsteady flow,
                 post-processing, RAS Mapper, sediment, and water-quality run
                 flags where those plan settings exist. This keeps validation
-                focused on geometry preprocessing.
+                focused on geometry preprocessing. On HEC-RAS 7.0.2, whose
+                command line computes every plan listed in the project, the
+                project is temporarily reduced to the selected plan for the
+                launch (as ``RasCmdr.compute_plan`` does) so no other plan is
+                preprocessed or run; the original project bytes are restored
+                after the owned processes exit.
             restore_plan_settings: Restore original ``Run HTab`` and
                 related run flag values after the run.
             flow_start_signals: Optional diagnostic message strings. Detection
                 does not shorten the normal-exit wait.
-            dialog_watchdog: Monitor and dismiss recognized native dialogs.
+            dialog_watchdog: Monitor and dismiss recognized native dialogs
+                of the Ras.exe this call starts and its children only.
+                A native launch in Windows session 0 without an active watchdog logs a warning.
+            require_dialog_watchdog: Raise ``RuntimeError`` before launching Ras.exe
+                if the dialog watchdog cannot run (default False).
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -154,10 +210,221 @@ class GeomPreprocessor:
                 compatibility: structures run with the normal lifecycle checks,
                 but report completion contract not qualified for structures.
                 Structure-free geometry always receives the complete product checks.
+            engine: Geometry-preprocessing engine. ``"native"`` (default):
+                HEC-RAS preprocesses the geometry, as before. ``"rust"``
+                (EXPERIMENTAL, not for regulatory use): the ``ras-preprocess``
+                engine writes the tables into the existing HEC-RAS 7.0.2
+                geometry HDF in place; a refused component, a geometry or
+                runtime other than HEC-RAS 7.0.2, a missing, incomplete or
+                stale geometry HDF, or a missing engine raises (see Raises).
+                ``"auto"``: try the Rust engine and fall back to native
+                preprocessing when it refuses, is unavailable or fails without
+                changing the geometry HDF. Outputs of the two engines are
+                never mixed in one geometry. The choice, any fallback reason
+                and the refused components are in ``result.preprocess_engine``
+                and logged at INFO. One ``max_wait`` budget covers the handoff
+                wait, the Rust attempt and any native fallback, and
+                ``elapsed_seconds`` is measured from the start of the call.
+            rust_engine_path: ``ras-preprocess`` executable for ``"rust"`` and
+                ``"auto"``. Default: ``RAS_COMMANDER_PREPROCESS_ENGINE``, then
+                ``ras-preprocess`` on ``PATH``. Ignored for ``"native"``.
 
         Returns:
-            GeometryPreprocessResult: Bool-compatible validation result.
+            GeometryPreprocessResult: Bool-compatible validation result. When
+            the run writes ``<project>.p##.data_errors.txt`` (HEC-RAS rejected
+            the model data), its entries lead ``error`` as
+            ``HEC_RAS_DATA_ERRORS: ...`` and are kept in ``data_errors``.
+            ``preprocess_engine`` records the requested and used engine.
+
+        Raises:
+            RuntimeError: If ``require_dialog_watchdog=True`` and a native launch
+                needs a dialog watchdog that cannot run.
+            ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
+                or ``engine="rust"`` with ``require_complete_products=True``
+                (a native completion check) or ``geometry_only=False`` (a
+                native plan run); ``"auto"`` then preprocesses natively.
+            RustPreprocessRefusedError: ``engine="rust"`` and the geometry is
+                outside the engine's qualified scope; ``exc.components`` lists
+                the refused components and ``exc.reason`` the reason id.
+            RustPreprocessNotFoundError: ``engine="rust"`` and no engine was found.
+            RustPreprocessError: ``engine="rust"`` and the engine failed, or
+                (``"rust"`` or ``"auto"``) the geometry HDF changed although the
+                Rust write did not complete.
         """
+        from ._preprocess_engine import (
+            PreprocessEngineSelection,
+            _sha256,
+            ensure_geometry_not_in_use,
+            normalize_engine,
+            select_and_run_rust,
+        )
+
+        engine = normalize_engine(engine)
+        native_kwargs = dict(
+            ras_object=ras_object, max_wait=max_wait, force=force,
+            clear_messages=clear_messages, clear_geompre=clear_geompre,
+            geometry_only=geometry_only, restore_plan_settings=restore_plan_settings,
+            flow_start_signals=flow_start_signals, dialog_watchdog=dialog_watchdog,
+            native_worker_threads=native_worker_threads,
+            require_complete_products=require_complete_products,
+            require_dialog_watchdog=require_dialog_watchdog,
+        )
+        if engine == "native":
+            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            result.preprocess_engine = {"requested": "native", "engine_used": "native"}
+            return result
+
+        start_time = time.time()
+        unrun = {"requested": engine, "engine_used": None}
+        # One time budget covers the handoff, engine discovery, the Rust
+        # attempt and any native fallback.
+        try:
+            max_wait = validate_time_limit(max_wait, "max_wait")
+        except ValueError:
+            return GeometryPreprocessResult(
+                success=False, preprocess_engine=unrun,
+                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive or None",
+            )
+        deadline = deadline_after(start_time, max_wait)
+        # Requests only native preprocessing can honour: the completion
+        # contract is a native product check, and geometry_only=False asks for
+        # the plan itself to run, which the tables-only Rust route never does.
+        native_only = (
+            "require_complete_products=True requests the native completion contract"
+            if require_complete_products else
+            "geometry_only=False runs the plan with native HEC-RAS"
+            if not geometry_only else None
+        )
+        if native_only:
+            if engine == "rust":
+                raise ValueError(
+                    f"engine='rust' cannot honour this request: {native_only}; use engine='native' "
+                    "(or 'auto', which then preprocesses natively)"
+                )
+            result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
+            result.preprocess_engine = PreprocessEngineSelection(
+                requested=engine, engine_used="native", fallback_reason=native_only,
+            ).to_dict()
+            logger.info("Geometry preprocessing engine: native HEC-RAS (requested 'auto'; %s)", native_only)
+            return result
+
+        ras_obj = ras_object or ras
+        try:
+            ras_obj.check_initialized()
+            plan_path = GeomPreprocessor._resolve_plan_path(plan_number, ras_obj)
+            plan_num = GeomPreprocessor._extract_plan_number(plan_path)
+            geometry_number = GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj)
+            flow_type = GeomPreprocessor._resolve_flow_type(plan_num, ras_obj)
+        except Exception as exc:
+            return GeometryPreprocessResult(
+                success=False, error=f"Cannot resolve plan {plan_number}: {exc}",
+                elapsed_seconds=time.time() - start_time,
+                preprocess_engine=unrun,
+            )
+        project_folder = Path(ras_obj.project_folder)
+        geometry_hdf_path = project_folder / f"{ras_obj.project_name}.g{geometry_number}.hdf"
+        # The same bounded handoff as the native route: a previous native
+        # writer of this plan must have exited, and no caller may hold the
+        # geometry HDF open, before the Rust route reads or writes it.
+        try:
+            GeomPreprocessor._wait_for_previous_native_exit(
+                Path(ras_obj.prj_file),
+                plan_path,
+                project_folder / f"{ras_obj.project_name}.p{plan_num}.tmp.hdf",
+                paths_to_clear=[],
+                timeout_seconds=min(30.0, max(0.0, deadline - time.time())),
+            )
+            GeomPreprocessor._require_closed_geometry_hdf(geometry_hdf_path)
+            # Any other plan that uses this geometry must not be running.
+            ensure_geometry_not_in_use(ras_obj, geometry_number, plan_num)
+            if restore_plan_settings:
+                # A previous native call that had to defer restoring this
+                # plan's temporary run flags left a verified backup; with its
+                # processes now proved gone, restore it as the native route does.
+                deferred = GeomPreprocessor._adopt_deferred_plan_backup(plan_path)
+                if deferred is not None:
+                    GeomPreprocessor._restore_plan_file(plan_path, deferred)
+                    if plan_path.read_bytes() != deferred:
+                        raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
+                    GeomPreprocessor._discard_plan_backup(plan_path)
+                    logger.info("Restored the deferred original settings of %s", plan_path.name)
+        except (RuntimeError, OSError) as exc:
+            return GeometryPreprocessResult(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                flow_type=flow_type, error=str(exc), elapsed_seconds=time.time() - start_time,
+                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                preprocess_engine=unrun,
+            )
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return GeometryPreprocessResult(
+                success=False, plan_number=plan_num, geometry_number=geometry_number,
+                flow_type=flow_type, timed_out=True, elapsed_seconds=time.time() - start_time,
+                error="GEOMETRY_PREPROCESS_TIMEOUT: max_wait was used up before the Rust engine could start",
+                preprocess_engine=unrun,
+            )
+        selection = select_and_run_rust(
+            plan_num, geometry_number, geometry_hdf_path, ras_obj,
+            engine=engine, rust_engine_path=rust_engine_path, timeout=as_limit(remaining),
+        )
+        if selection.engine_used == "native":
+            left = deadline - time.time()
+            if left <= 0:
+                selection.elapsed_seconds = time.time() - start_time
+                return GeometryPreprocessResult(
+                    success=False, plan_number=plan_num, geometry_number=geometry_number,
+                    flow_type=flow_type, timed_out=True, elapsed_seconds=time.time() - start_time,
+                    error=("GEOMETRY_PREPROCESS_TIMEOUT: the max_wait budget was used up before "
+                           "the native fallback could start"),
+                    preprocess_engine=selection.to_dict(),
+                )
+            result = GeomPreprocessor._run_native_geometry_preprocessor(
+                plan_number, **{**native_kwargs, "max_wait": as_limit(left)})
+            result.elapsed_seconds = time.time() - start_time
+            selection.elapsed_seconds = result.elapsed_seconds
+            result.preprocess_engine = selection.to_dict()
+            return result
+
+        rust = selection.rust_result
+        after = _sha256(geometry_hdf_path)
+        return GeometryPreprocessResult(
+            success=True,
+            plan_number=plan_num,
+            geometry_number=geometry_number,
+            flow_type=flow_type,
+            elapsed_seconds=time.time() - start_time,
+            command=subprocess.list2cmdline([str(c) for c in rust.command]),
+            return_code=0,
+            executable_path=Path(rust.engine.path),
+            executable_sha256=rust.engine.sha256,
+            input_hdf_path=geometry_hdf_path,
+            input_hdf_sha256_before=rust.source_sha256,
+            input_hdf_sha256_after=after,
+            output_changed=after != rust.source_sha256,
+            hdf_readable=True,
+            geometry_group_present=True,
+            artifact_paths=[geometry_hdf_path],
+            preprocess_engine=selection.to_dict(),
+        )
+
+    @staticmethod
+    def _run_native_geometry_preprocessor(
+        plan_number: Union[str, int, float, Path],
+        ras_object=None,
+        max_wait: Optional[float] = None,
+        force: bool = True,
+        clear_messages: bool = True,
+        clear_geompre: bool = False,
+        geometry_only: bool = True,
+        restore_plan_settings: bool = True,
+        flow_start_signals: Optional[List[str]] = None,
+        dialog_watchdog: bool = True,
+        native_worker_threads: int | None = 1,
+        require_complete_products: bool = False,
+        *,
+        require_dialog_watchdog: bool = False,
+    ) -> GeometryPreprocessResult:
+        """Native HEC-RAS implementation of :meth:`run_geometry_preprocessor`."""
         start_time = time.time()
         ras_obj = ras_object or ras
         stdio = None
@@ -166,14 +433,18 @@ class GeomPreprocessor:
         geometry_number = None
         flow_type = "Unknown"
         command_text = ""
+        process = None
         completion_contract = {}
         owned_registry = {"children": {}, "parent_identity": None}
+        single_plan_guard = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
-        if max_wait <= 0:
+        try:
+            max_wait = validate_time_limit(max_wait, "max_wait")
+        except ValueError:
             return GeometryPreprocessResult(
                 success=False,
-                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive",
+                error="GEOMETRY_PREPROCESS_INVALID_TIMEOUT: max_wait must be positive or None",
             )
         if native_worker_threads is not None and (
             isinstance(native_worker_threads, bool)
@@ -240,11 +511,31 @@ class GeomPreprocessor:
             hdf_message_path = project_folder / f"{project_name}.p{plan_num}.hdf"
             tmp_hdf_path = project_folder / f"{project_name}.p{plan_num}.tmp.hdf"
 
-            original_plan_text = (
-                plan_path.read_bytes()
-                if restore_plan_settings
-                else None
+            # A previous preprocessing call may return before a detached native
+            # process or Wine releases the temporary HDF. Do not inspect or
+            # invalidate geometry, change the plan, or launch into that handoff.
+            handoff_deadline = time.monotonic() + min(
+                30.0, remaining_budget(max_wait, time.time() - start_time)
             )
+            GeomPreprocessor._wait_for_previous_native_exit(
+                prj_file,
+                plan_path,
+                tmp_hdf_path,
+                paths_to_clear=[],
+                timeout_seconds=max(0.0, handoff_deadline - time.monotonic()),
+            )
+
+            # A previous call that had to defer its plan restoration left the
+            # original plan bytes in a durable backup; the plan on disk still
+            # holds that call's temporary run flags.
+            original_plan_text = None
+            plan_backup_path = None
+            if restore_plan_settings:
+                original_plan_text = GeomPreprocessor._adopt_deferred_plan_backup(plan_path)
+                if original_plan_text is not None:
+                    plan_backup_path = GeomPreprocessor._plan_backup_paths(plan_path)[0]
+                else:
+                    original_plan_text = plan_path.read_bytes()
 
             geometry_hdf_path = (
                 project_folder / f"{project_name}.g{geometry_number}.hdf"
@@ -271,6 +562,7 @@ class GeomPreprocessor:
                 "native_worker_threads": native_worker_threads if geometry_only else None,
                 "lifecycle_verified": False,
                 "plan_restored": False,
+                "plan_backup_path": None,
             }
             invalidated_products = []
             geometry_backup_path = None
@@ -284,9 +576,22 @@ class GeomPreprocessor:
                 shutil.copy2(geometry_hdf_path, geometry_backup_path)
                 completion_contract["geometry_backup_path"] = str(geometry_backup_path)
             if clear_messages:
-                GeomPreprocessor._delete_files(message_paths)
-                GeomPreprocessor._delete_files([tmp_hdf_path])
+                # Retain the backup-first contract even when a handoff fails.
+                GeomPreprocessor._wait_for_previous_native_exit(
+                    prj_file,
+                    plan_path,
+                    tmp_hdf_path,
+                    paths_to_clear=message_paths + [tmp_hdf_path],
+                    timeout_seconds=max(
+                        0.0,
+                        min(
+                            handoff_deadline - time.monotonic(),
+                            remaining_budget(max_wait, time.time() - start_time),
+                        ),
+                    ),
+                )
             process = None
+            prior_data_errors = None
             _watchdog = None
             stdio = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the outer finally
             child_monitor = {
@@ -296,15 +601,25 @@ class GeomPreprocessor:
                 "errors": [],
             }
 
+            if restore_plan_settings and plan_backup_path is None:
+                # Keep the original plan durably before any run flag changes,
+                # so a restoration deferred past this call can still use it.
+                plan_backup_path = GeomPreprocessor._write_plan_backup(
+                    plan_path, original_plan_text
+                )
+
             try:
+                _watchdog = _start_launch_dialog_watchdog(
+                    enabled=dialog_watchdog,
+                    required=require_dialog_watchdog,
+                    operation="geometry preprocessing",
+                    plan_number=plan_num,
+                )
                 BcoMonitor.enable_detailed_logging(plan_path)
 
                 if force:
-                    RasPlan.set_geom_preprocessor(
-                        plan_path,
-                        run_htab=-1,
-                        use_ib_tables=-1,
-                        ras_object=ras_obj,
+                    RasPlan._update_geom_preprocessor_file(
+                        plan_path, run_htab=-1, use_ib_tables=0,
                     )
 
                 if geometry_only:
@@ -321,11 +636,27 @@ class GeomPreprocessor:
                 logger.debug("Running HEC-RAS geometry preprocessor validation:")
                 logger.debug(command_text)
 
-                _watchdog = None
-                if dialog_watchdog:
-                    from ..RasDialogWatchdog import DialogWatchdog
-                    _watchdog = DialogWatchdog()
-                    _watchdog.start()
+                # HEC-RAS 7.0.2 computes every plan listed in the project and
+                # ignores the plan argument and Current Plan. Expose only the
+                # selected plan for this owned launch.
+                if single_plan_project_required(
+                    ras_exe_path=ras_exe_path,
+                    ras_version=getattr(ras_obj, "ras_version", None),
+                ):
+                    single_plan_guard = SinglePlanProjectTransaction(
+                        prj_file,
+                        plan_num,
+                        launch_owner="GeomPreprocessor.run_geometry_preprocessor",
+                    )
+                    try:
+                        single_plan_guard.apply()
+                    except SinglePlanProjectError as guard_error:
+                        raise RuntimeError(
+                            "GEOMETRY_SINGLE_PLAN_GUARD: could not expose plan "
+                            f"{plan_num} as the only HEC-RAS 7.0.2 project plan: "
+                            f"{guard_error}"
+                        ) from guard_error
+                    completion_contract["single_plan_project"] = single_plan_guard.to_dict()
 
                 if GeomPreprocessor._resolve_geometry_number(plan_path, plan_num, ras_obj) != geometry_number:
                     raise RuntimeError(
@@ -336,6 +667,10 @@ class GeomPreprocessor:
                         invalidated_products = invalidate_products(geometry_hdf_path)
                         completion_contract["invalidated_products"] = invalidated_products
                     GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
+                # A report an earlier run left must never explain this one.
+                prior_data_errors = data_errors_identity(
+                    project_folder, project_name, plan_num
+                )
                 process = subprocess.Popen(
                     command_text,
                     cwd=str(project_folder),
@@ -411,11 +746,86 @@ class GeomPreprocessor:
                     if _watchdog:
                         _watchdog.stop()
                 finally:
-                    if restore_plan_settings and original_plan_text is not None:
-                        GeomPreprocessor._restore_plan_file(plan_path, original_plan_text)
-                        completion_contract["plan_restored"] = plan_path.read_bytes() == original_plan_text
-                        if not completion_contract["plan_restored"]:
-                            raise RuntimeError("GEOMETRY_PLAN_RESTORE_FAILED: original plan bytes differ")
+                    # Run both restorations even when the first one fails, so
+                    # a failed project restore never leaves the plan's run
+                    # flags disabled; report every failure together.
+                    restore_errors = []
+                    engines_active = False
+                    try:
+                        if single_plan_guard is not None and single_plan_guard.applied:
+                            # Restore the full plan list only once no engine is
+                            # using the project; otherwise keep the recoverable
+                            # backup and claim and fail with the recovery path.
+                            conflicts, inventory_complete = active_project_launches(prj_file)
+                            engines_active = bool(conflicts) or not inventory_complete
+                            restore_outcome = single_plan_guard.restore(
+                                owned_quiescent=not engines_active
+                            )
+                            completion_contract["single_plan_project"] = single_plan_guard.to_dict()
+                            if not restore_outcome.ok:
+                                restore_errors.append(
+                                    "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: "
+                                    f"{restore_outcome.detail}"
+                                )
+                    except Exception as restore_exc:
+                        restore_errors.append(
+                            f"GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: {restore_exc}"
+                        )
+                    finally:
+                        if restore_plan_settings and original_plan_text is not None:
+                            completion_contract["plan_restored"] = False
+                            if engines_active:
+                                # Never write project files while an engine
+                                # may still read them. The original plan stays
+                                # in its durable backup for the next call.
+                                kept = GeomPreprocessor._keep_plan_backup(
+                                    plan_path, plan_backup_path, original_plan_text
+                                )
+                                completion_contract["plan_backup_path"] = kept
+                                restore_errors.append(
+                                    "GEOMETRY_PLAN_RESTORE_DEFERRED: HEC-RAS engines "
+                                    "still use the project; plan settings were not "
+                                    f"restored in {plan_path.name}"
+                                    + (
+                                        f"; the original plan is kept in {kept} and "
+                                        "is restored by the next geometry "
+                                        "preprocessor run of this plan"
+                                        if kept else ""
+                                    )
+                                )
+                            else:
+                                try:
+                                    GeomPreprocessor._restore_plan_file(
+                                        plan_path, original_plan_text
+                                    )
+                                    completion_contract["plan_restored"] = (
+                                        plan_path.read_bytes() == original_plan_text
+                                    )
+                                    if not completion_contract["plan_restored"]:
+                                        restore_errors.append(
+                                            "GEOMETRY_PLAN_RESTORE_FAILED: original "
+                                            "plan bytes differ"
+                                        )
+                                except Exception as plan_exc:
+                                    detail = str(plan_exc)
+                                    restore_errors.append(
+                                        detail
+                                        if detail.startswith("GEOMETRY_PLAN_RESTORE_FAILED")
+                                        else f"GEOMETRY_PLAN_RESTORE_FAILED: {detail}"
+                                    )
+                                if completion_contract["plan_restored"]:
+                                    GeomPreprocessor._discard_plan_backup(plan_path)
+                                else:
+                                    kept = GeomPreprocessor._keep_plan_backup(
+                                        plan_path, plan_backup_path, original_plan_text
+                                    )
+                                    completion_contract["plan_backup_path"] = kept
+                                    if kept:
+                                        restore_errors.append(
+                                            f"the original plan is kept in {kept}"
+                                        )
+                        if restore_errors:
+                            raise RuntimeError("; ".join(restore_errors))
 
             if process is None:
                 raise RuntimeError("HEC-RAS process was not started")
@@ -439,7 +849,7 @@ class GeomPreprocessor:
                     stdout=stdout,
                     completion_contract=completion_contract,
                     signal_detected=signal_detected,
-                    error=f"GEOMETRY_PREPROCESS_TIMEOUT: timed out after {max_wait} seconds"
+                    error=f"GEOMETRY_PREPROCESS_TIMEOUT: timed out after {describe_limit(max_wait)}"
                     + ("; " + "; ".join(lifecycle_errors + child_monitor.get("errors", []))
                        if lifecycle_errors or child_monitor.get("errors") else ""),
                 )
@@ -475,18 +885,37 @@ class GeomPreprocessor:
             )
 
             native_messages = (
-                f"{messages}\n{stdout}"
+                GeomPreprocessor._join_message_sources(messages, stdout)
                 if expected_contract["contract_qualified"] else messages
             )
+            native_warnings = list(dict.fromkeys(native_warning_messages(native_messages)))
+            if native_warnings:
+                logger.warning(
+                    "HEC-RAS reported %d geometry warning(s): %s",
+                    len(native_warnings),
+                    "; ".join(native_warnings),
+                )
             parsed = ResultsParser.parse_compute_messages(native_messages)
             blocking_lines = GeomPreprocessor._find_blocking_message_lines(native_messages)
+            # HEC-RAS records why it rejected the model data only in
+            # <project>.p##.data_errors.txt; compute messages stay silent.
+            data_errors_file, data_errors = read_data_errors(
+                project_folder,
+                project_name,
+                plan_num,
+                modified_after=start_time,
+                prior_identity=prior_data_errors,
+            )
 
             errors = []
+            if data_errors:
+                log_data_errors(data_errors_file, data_errors)
+                errors.append("HEC_RAS_DATA_ERRORS: " + summarize_data_errors(data_errors))
             if timed_out:
-                errors.append(f"Timed out after {max_wait} seconds")
+                errors.append(f"Timed out after {describe_limit(max_wait)}")
             if child_monitor["timed_out"]:
                 errors.append(
-                    f"Timed out after {max_wait} seconds waiting for RasProcess.exe"
+                    f"Timed out after {describe_limit(max_wait)} waiting for RasProcess.exe"
                 )
             if process.returncode != 0:
                 errors.append(f"HEC-RAS exited with code {process.returncode}")
@@ -505,6 +934,8 @@ class GeomPreprocessor:
                 "lifecycle_verified": process.returncode == 0,
                 "plan_restored": completion_contract.get("plan_restored", False),
             }
+            if "single_plan_project" in completion_contract:
+                lifecycle_evidence["single_plan_project"] = completion_contract["single_plan_project"]
             if not timed_out and not child_monitor["timed_out"]:
                 missing_inventory, missing_products, completion_contract = validate(
                     geometry_text_path, geometry_hdf_path, expected_contract, start_time
@@ -549,14 +980,20 @@ class GeomPreprocessor:
                 completion_contract=completion_contract,
                 signal_detected=signal_detected,
                 compute_message_paths=existing_message_paths,
+                warnings=native_warnings,
                 artifact_paths=artifact_paths,
-                error_count=parsed["error_count"] + len(blocking_lines),
+                error_count=parsed["error_count"] + len(blocking_lines) + len(data_errors),
                 warning_count=parsed["warning_count"],
-                first_error_line=parsed["first_error_line"]
+                first_error_line=(data_errors[0] if data_errors else None)
+                or parsed["first_error_line"]
                 or (blocking_lines[0] if blocking_lines else None),
                 error="; ".join(errors) if errors else None,
+                data_errors=data_errors,
+                data_errors_path=data_errors_file,
             )
 
+        except _DialogWatchdogRequiredError:
+            raise
         except Exception as exc:
             logger.exception("Geometry preprocessor validation failed")
             return GeometryPreprocessResult(
@@ -567,6 +1004,7 @@ class GeomPreprocessor:
                 command=command_text,
                 return_code=getattr(process, "returncode", None),
                 error=str(exc),
+                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
                 elapsed_seconds=time.time() - start_time,
                 completion_contract=completion_contract,
             )
@@ -643,14 +1081,121 @@ class GeomPreprocessor:
         ]
 
     @staticmethod
-    def _delete_files(paths: List[Path]) -> None:
-        """Delete stale files if present."""
+    def _delete_files(paths: list[Path]) -> None:
+        """Delete stale files, propagating a locked or inaccessible artifact."""
         for path in paths:
-            if path.exists():
-                try:
-                    path.unlink()
-                except OSError as exc:
-                    logger.warning(f"Could not delete stale file {path}: {exc}")
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _probe_temporary_file_release(path: Path) -> None:
+        """Acquire and release an exclusive handle without reading HDF bytes."""
+        if not path.exists():
+            return
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = kernel.CreateFileW
+            create.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            create.restype = wintypes.HANDLE
+            close = kernel.CloseHandle
+            close.argtypes = [wintypes.HANDLE]
+            close.restype = wintypes.BOOL
+            # OPEN_EXISTING; no sharing, creation, truncation or HDF inspection.
+            handle = create(str(path), 0xC0000000, 0, None, 3, 0, None)
+            if handle == wintypes.HANDLE(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not close(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            import fcntl
+
+            with path.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @staticmethod
+    def _wait_for_previous_native_exit(
+        project_file: Path,
+        plan_file: Path,
+        tmp_hdf: Path,
+        *,
+        paths_to_clear: list[Path],
+        timeout_seconds: float,
+    ) -> None:
+        """Wait for this plan's native tree and file handles; never kill it.
+
+        Exact path matches establish scope; retained PID/create-time pairs also
+        cover children after their parent exits. Unknown ownership fails closed.
+        The caller bounds this handoff to 30 seconds within its overall budget.
+        """
+        import psutil
+
+        from ..RasPreprocess import RasPreprocess
+
+        normalize = RasPreprocess._normalized_preprocess_path
+        project, plan, temporary = map(normalize, (project_file, plan_file, tmp_hdf))
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        tracked = {}
+        detail = "native process ownership is unverified"
+        while True:
+            try:
+                inventory = RasPreprocess._preprocess_process_inventory()
+                if inventory is None:
+                    raise RuntimeError("native process ownership is unverified")
+                for candidate, info in inventory:
+                    arguments = {normalize(argument) for argument in info["cmdline"]}
+                    if not (temporary in arguments or {project, plan} <= arguments):
+                        continue
+                    for process in [candidate, *candidate.children(recursive=True)]:
+                        if (
+                            process is not candidate
+                            and GeomPreprocessor._is_wine_display_child(process)
+                        ):
+                            continue
+                        tracked[(process.pid, process.create_time())] = process
+                active = []
+                for (pid, created), process in tuple(tracked.items()):
+                    try:
+                        alive = (
+                            process.create_time() == created and process.is_running()
+                        )
+                        alive = alive and process.status() != psutil.STATUS_ZOMBIE
+                    except psutil.NoSuchProcess:
+                        alive = False
+                    if alive:
+                        active.append(pid)
+                    else:
+                        del tracked[(pid, created)]
+                if active:
+                    detail = "previous native processes still active: " + ", ".join(
+                        map(str, active)
+                    )
+                else:
+                    GeomPreprocessor._probe_temporary_file_release(tmp_hdf)
+                    GeomPreprocessor._delete_files(paths_to_clear)
+                    return
+            except psutil.NoSuchProcess:
+                # A root may exit between inventory and child discovery. Its
+                # already retained children still need verification next pass.
+                detail = "native process exited during handoff inventory"
+            except (OSError, psutil.Error, RuntimeError) as exc:
+                detail = f"{tmp_hdf.name}: {exc}"
+            if time.monotonic() >= deadline:
+                raise RuntimeError("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT: " + detail)
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
     @staticmethod
     def _read_plan_preprocessor_settings(plan_path: Path) -> dict:
@@ -711,10 +1256,128 @@ class GeomPreprocessor:
         _write_ras_text(plan_path, "".join(restored), encoding="utf-8")
 
     @staticmethod
+    def _plan_backup_paths(plan_path: Path) -> tuple[Path, Path]:
+        """Return the durable original-plan backup and its manifest."""
+        backup = plan_path.with_name(plan_path.name + ".geompre-backup")
+        return backup, backup.with_name(backup.name + ".json")
+
+    @staticmethod
+    def _write_plan_backup(plan_path: Path, original: bytes) -> Path:
+        """Durably keep the original plan before its run flags change.
+
+        Any manifest left beside an older backup is removed: the manifest is
+        written only when this call cannot restore the plan itself.
+        """
+        backup, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        try:
+            manifest.unlink()
+        except FileNotFoundError:
+            pass
+        _write_file_atomically(backup, original, None)
+        return backup
+
+    @staticmethod
+    def _keep_plan_backup(
+        plan_path: Path, backup: Optional[Path], original: bytes
+    ) -> Optional[str]:
+        """Record which plan state a kept backup restores; return its path.
+
+        The manifest names the plan bytes this call left on disk. A later
+        call reuses the backup only while the plan still has exactly those
+        bytes, so a plan edited in the meantime is never overwritten.
+        """
+        if backup is None:
+            return None
+        _, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        try:
+            if not backup.is_file() or backup.read_bytes() != original:
+                _write_file_atomically(backup, original, None)
+            record = {
+                "schema": "ras-geometry-plan-backup/v1",
+                "plan": plan_path.name,
+                "original_sha256": hashlib.sha256(original).hexdigest(),
+                "modified_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+                "created": time.time(),
+            }
+            _write_file_atomically(
+                manifest, json.dumps(record, indent=2).encode("utf-8"), None
+            )
+        except OSError as exc:
+            logger.error(
+                "Could not record the original-plan backup %s: %s", backup, exc
+            )
+        return str(backup)
+
+    @staticmethod
+    def _discard_plan_backup(plan_path: Path) -> None:
+        """Remove the backup once the plan is proved restored."""
+        for path in GeomPreprocessor._plan_backup_paths(plan_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not remove plan backup %s: %s", path, exc)
+
+    @staticmethod
+    def _adopt_deferred_plan_backup(plan_path: Path) -> Optional[bytes]:
+        """Return the original plan bytes a deferred restoration kept.
+
+        The backup is reused only when its manifest proves the plan on disk
+        is exactly the state the deferring call left. A backup that matches
+        the plan is simply removed; any other leftover backup is renamed
+        aside (never deleted) and the plan on disk is treated as original.
+        """
+        backup, manifest = GeomPreprocessor._plan_backup_paths(plan_path)
+        if not backup.exists() and not manifest.exists():
+            return None
+        current = plan_path.read_bytes()
+        original = None
+        try:
+            original = backup.read_bytes()
+            record = json.loads(manifest.read_text(encoding="utf-8"))
+            if (
+                record.get("plan") == plan_path.name
+                and record.get("original_sha256") == hashlib.sha256(original).hexdigest()
+                and record.get("modified_sha256") == hashlib.sha256(current).hexdigest()
+            ):
+                logger.warning(
+                    "Plan %s still holds the temporary run flags of an earlier "
+                    "geometry preprocessor run whose restoration was deferred; "
+                    "its original settings are restored from %s after this run",
+                    plan_path.name,
+                    backup,
+                )
+                return original
+        except (OSError, ValueError, AttributeError):
+            pass
+        if original is not None and original == current:
+            GeomPreprocessor._discard_plan_backup(plan_path)
+            return None
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        for path in (backup, manifest):
+            if path.exists():
+                aside = path.with_name(f"{path.name}.stale-{stamp}")
+                if path is manifest:
+                    aside = backup.with_name(f"{backup.name}.stale-{stamp}.json")
+                os.replace(path, aside)
+        logger.warning(
+            "Plan %s changed since an earlier deferred restoration kept %s; the "
+            "current plan is used and the old backup was renamed with a "
+            ".stale-%s suffix",
+            plan_path.name,
+            backup,
+            stamp,
+        )
+        return None
+
+    @staticmethod
     def _restore_plan_file(plan_path: Path, original_text: bytes) -> None:
         """Restore the plan file exactly after temporary validation edits."""
+        from .._ras_text import _replace_ras_bytes
+
         try:
-            plan_path.write_bytes(original_text)
+            _replace_ras_bytes(plan_path, original_text)
         except OSError as exc:
             raise RuntimeError(f"GEOMETRY_PLAN_RESTORE_FAILED: {exc}") from exc
 
@@ -723,7 +1386,7 @@ class GeomPreprocessor:
         process: subprocess.Popen,
         message_paths: List[Path],
         start_time: float,
-        max_wait: int,
+        max_wait: Optional[float],
         signals: List[str],
         owned_registry: Optional[dict] = None,
     ) -> dict:
@@ -734,7 +1397,7 @@ class GeomPreprocessor:
         """
         positions = {path: 0 for path in message_paths}
         signal_detected = None
-        deadline = time.monotonic() + max(0, max_wait - (time.time() - start_time))
+        deadline = deadline_after(time.monotonic(), remaining_budget(max_wait, time.time() - start_time))
         owned_registry = owned_registry if owned_registry is not None else {"children": {}}
         children = owned_registry["children"]
         import psutil
@@ -964,14 +1627,14 @@ class GeomPreprocessor:
     def _wait_for_preprocess_child(
         tmp_hdf_path: Path,
         start_time: float,
-        max_wait: int,
+        max_wait: Optional[float],
         tracked_children: tuple = (),
         owned_registry: Optional[dict] = None,
     ) -> dict[str, Any]:
         """Wait for tracked and exact-path preprocessing children; never infer file quietness."""
         import psutil
 
-        deadline = time.monotonic() + max(0, max_wait - (time.time() - start_time))
+        deadline = deadline_after(time.monotonic(), remaining_budget(max_wait, time.time() - start_time))
         children = owned_registry["children"] if owned_registry is not None else {}
         children.update({tuple(record["identity"]): record for record in tracked_children})
         errors = []
@@ -1013,6 +1676,10 @@ class GeomPreprocessor:
                         errors.append(f"preprocessing child {identity[0]} exit status {code!r}")
                 if not active:
                     break
+                if errors:
+                    # A failed child makes the run a failure. Stop waiting on
+                    # the remaining owned children; they are terminated below.
+                    break
                 if time.monotonic() >= deadline:
                     timed_out = True
                     break
@@ -1039,7 +1706,8 @@ class GeomPreprocessor:
         }
         def wait():
             try:
-                record["exit_code"] = child.wait(timeout=max(0, deadline - time.monotonic()))
+                # An infinite deadline (no time limit) waits for the exit itself.
+                record["exit_code"] = child.wait(timeout=wait_timeout(deadline, time.monotonic()))
             except psutil.TimeoutExpired as exc:
                 record["timed_out"] = True
                 record["error"] = "preprocessing child timed out: " + str(exc)
@@ -1190,7 +1858,17 @@ class GeomPreprocessor:
                 logger.debug(
                     f"Could not read HDF compute messages from {hdf_message_path}: {exc}"
                 )
-        return existing_paths, "\n".join(chunks)
+        return existing_paths, GeomPreprocessor._join_message_sources(*chunks)
+
+    @staticmethod
+    def _join_message_sources(*sources: str) -> str:
+        """Join independently read message sources with a blank line.
+
+        A blank line ends a HEC-RAS ``WARNING:`` record. The indented first
+        line of one source therefore cannot become a detail line of a warning
+        that ends the previous source and escape the blocking-message check.
+        """
+        return "\n\n".join(source for source in sources if source)
 
     @staticmethod
     def _preprocessor_artifacts(
@@ -1231,11 +1909,14 @@ class GeomPreprocessor:
 
     @staticmethod
     def _find_blocking_message_lines(messages: str) -> List[str]:
-        """Find message lines that indicate broken project assembly."""
+        """Find message lines that indicate broken project assembly.
+
+        Lines in a record HEC-RAS labels ``WARNING:`` are warnings, not
+        blocking failures.
+        """
         blocking_lines = []
-        for line in messages.splitlines():
-            stripped = line.strip()
-            if not stripped:
+        for stripped, warning_block in iter_native_lines(messages):
+            if not stripped or warning_block is not None:
                 continue
             if any(pattern.search(stripped) for pattern in GEOMETRY_PREPROCESSOR_BLOCKING_PATTERNS):
                 # Avoid common non-blocking metric text.
@@ -1655,3 +2336,498 @@ class GeomPreprocessor:
         except Exception as e:
             logger.error(f"Failed to update geometry dataframe: {str(e)}")
             raise
+
+    # ------------------------------------------------------------------
+    # Experimental: Rust 2D geometry preprocessor
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    @log_call
+    def compute_rust_experimental(
+        geom: Union[str, Path],
+        *,
+        engine_exe: Union[str, Path, None] = None,
+        out_path: Union[str, Path, None] = None,
+        in_place: bool = False,
+        threads: Optional[int] = None,
+        native_compatible: Optional[bool] = None,
+        sort: str = "introsort",
+        units: Optional[str] = None,
+        restore_mtime: bool = True,
+        restamp_currency: bool = True,
+        timeout: Optional[float] = None,
+        keep_bundle: bool = False,
+        require_supported_version: bool = False,
+        allow_file_version_mismatch: Optional[bool] = None,
+        correct_rotated_ellipse_crossings: bool = False,
+        correct_composite_mask: bool = False,
+        correct_face_mann_overrides: bool = False,
+        hecras_network_share_mfn_drop: bool = False,
+        hecras_workers: Optional[int] = None,
+        hecras_processors: Optional[int] = None,
+        correct_green_ampt_optional: bool = False,
+        correct_node_terrain_mods: bool = False,
+    ) -> "RustPreprocessResult":
+        """Compute qualified geometry tables with the experimental Rust preprocessor.
+
+        Writes 2D property tables for HEC-RAS 7.0.1 and 7.0.2 geometry HDFs.
+        In 7.0.2 the engine also supports 1D-only geometry (river reaches,
+        cross sections, junctions, storage areas, lateral structures and
+        SA/SA connections, with the compiled solver connectivity and the
+        storage-area ``Polygon Area``), and pipe networks, conduits, nodes and
+        their pump stations (``Inlet Cells`` / ``Outlet Cells``). The engine's
+        scope is in ``result.qualified_components``. Run
+        :meth:`validate_rust_equivalence` on the model before production use.
+        Every call emits :class:`ExperimentalWarning`.
+
+        The engine reads the input without modifying it and resolves layers
+        relative to it. The 2D writer validates and updates existing datasets.
+        The engine's 1D and pipe writers validate and write their native HDF
+        layouts on a copy. Set ``RAS_COMMANDER_PREPROCESS_SCRIPTS`` to the
+        matching engine scripts directory if it is outside the build tree.
+
+        With ``restamp_currency=True``, the 2D writer updates existing
+        ``Property Tables Last Computed`` stamps and retains the source's
+        ``Property Tables LC Hash``. The pipe writer stamps rebuilt networks.
+
+        The engine refuses inline structures, bridges, culverts, multiple
+        openings, SA/2D connections, SA/SA connections with a rating family,
+        pump stations outside a 7.0.2 pipe geometry, mixed 1D/2D geometry, and
+        older 1D and pipe layouts. :class:`RustPreprocessRefusedError` exposes
+        its reason and refused components (``exc.report`` holds the engine's
+        ``components``). Use :meth:`run_geometry_preprocessor` for native
+        fallback.
+
+        User Manning's n regions (``Geometry/Land Cover (Manning's n)``) are
+        computed by the engine but not written: the stored tables are kept and
+        ``result.land_cover_regions`` compares the engine's tables with them.
+
+        HEC-RAS version: the engine reproduces HEC-RAS 7.0.1 and 7.0.2
+        preprocessing. Geometry labeled ``"HEC-RAS 7.0.1 June 2026"`` or
+        ``"HEC-RAS 7.0.2 October 2026"`` (root ``File Version``) runs without
+        a warning. Any other label, or none, runs with a WARNING (logged and
+        emitted as :class:`ExperimentalWarning`) that names the file and its
+        label and says the results may differ from that version's native
+        preprocessing; it is recorded in ``result.file_version`` and
+        ``result.version_warning``. ``require_supported_version=True`` refuses
+        such a file before the engine runs instead. The label records the
+        HEC-RAS version that created the geometry HDF, not the preprocessor
+        that last ran. :meth:`validate_rust_equivalence` against a version's
+        native preprocessing is the way to establish equivalence.
+
+        Where HEC-RAS 7.0.2 fixed a 7.0.1 defect, the engine always follows
+        7.0.2. Today that is defect V-1 (line terrain modifications grouped
+        by ``System Name``): when the fix changes this geometry's result the
+        engine reports a notice (id ``hecras-7.0.1-groundline-system-name``)
+        that names the affected layers. Notices are in ``result.notices``
+        and are logged once at WARNING; the results then match 7.0.2 and can
+        differ from 7.0.1 output on those layers.
+
+        Native defects HEC-RAS has not fixed (in 7.0.1 or 7.0.2) are copied
+        by default, so the output matches native. Each has its own opt-in
+        correction:
+
+        - ``correct_rotated_ellipse_crossings=True``: defect W-1 (rotated
+          non-circular ellipse modifications: native takes the face
+          crossing in the ellipse's rotated frame). Recorded as
+          ``hecras-rotated-ellipse-face-crossings`` with the ``layers`` it
+          changed.
+        - ``correct_composite_mask=True``: defect D-4 (Composite LC: native
+          never clears its per-worker cell mask, so composite Manning's n
+          and land-cover parameters depend on cell order and on the RAS
+          Mapper worker count). Recorded as ``hecras-composite-mask-stale``
+          with the 2D ``areas`` it changed.
+        - ``hecras_network_share_mfn_drop=True`` approximates the D-5
+          override loss observed on network shares when the calibration row
+          count differs from the class count. The engine applies the
+          overrides by default, following local-disk native preprocessing.
+        - ``correct_green_ampt_optional=True``: defect D-2 (Green-Ampt
+          ``Residual Soil Water Content`` and ``Pore Size Distribution
+          Index`` treated as mandatory; native fails and writes no tables).
+          Missing values are written as -9999. Recorded as
+          ``hecras-green-ampt-optional-mandatory``.
+        - ``correct_node_terrain_mods=True``: pipe defect P1-7 (native
+          classifies pipe-node surface connections on the terrain without its
+          modifications). Recorded as ``hecras-pipe-node-terrain-mods`` with
+          the ``networks`` it changed.
+
+        Without the D-4 correction, the engine reproduces native for
+        ``hecras_workers`` RAS Mapper worker threads (default 1, the count
+        RAS Commander's native recompute uses) on a host with
+        ``hecras_processors`` logical processors (default: this host's) and
+        gives the notice
+        ``hecras-composite-mask-worker-dependent`` (with ``areas`` and
+        ``hecras_workers``) on each Composite LC area. Corrected tables
+        depart from native HEC-RAS on purpose: the corrections that changed
+        the result are in ``result.corrections``, logged at WARNING, and
+        the written HDF gets the root attribute ``ras-commander
+        Corrections`` (the ``;``-separated correction ids). A write without
+        a correction removes a stale mark.
+
+        Args:
+            geom: Geometry HDF (``.g##.hdf``) or plain-text ``.g##`` path.
+                It must be a complete geometry HDF with 2D areas, normally
+                written by HEC-RAS 7.0.1 or 7.0.2 (see
+                ``require_supported_version``).
+            engine_exe: ``ras-preprocess`` executable. Default: the
+                ``RAS_COMMANDER_PREPROCESS_ENGINE`` environment variable (legacy
+                ``RAS_COMMANDER_PREPROCESS_EXE``), then
+                ``PATH``. The engine is not distributed with RAS Commander.
+            out_path: New geometry HDF to write. Required unless ``in_place``.
+            in_place: Write the products into ``geom`` itself (a backup is
+                kept beside it as ``<name>.<random>.pre-rust.bak``, named in
+                ``result.writeback["backup"]``).
+            threads: Engine worker threads (default: all logical CPUs; the
+                output does not depend on the thread count).
+            native_compatible: Deprecated (emits :class:`DeprecationWarning`
+                when given). Native HEC-RAS is now the default and each
+                correction is its own argument. ``False`` means
+                ``correct_composite_mask=True``,
+                ``correct_face_mann_overrides=True`` and ``units="root"``
+                (unless ``units`` is given), exactly the engine's former
+                corrected mode; ``True`` adds nothing.
+            sort: Stage 1 sort tie order, ``introsort`` (fresh RASMapper and
+                plan-compute producers) or ``legacy``.
+            units: Stage 3 conveyance constant: ``None`` (the engine
+                default, ``us``, which native HEC-RAS applies), ``us``,
+                ``si`` or ``root``.
+            restore_mtime: Restore the geometry HDF's modification time after
+                writing.
+            restamp_currency: Restamp ``Property Tables Last Computed`` on
+                each written area (default ``True``). The choice, the stamp
+                and each area's before/after value are recorded in
+                ``result.currency`` and ``result.options``.
+            timeout: Optional engine time limit in seconds. ``None``
+                (default) sets no time limit.
+            keep_bundle: Keep the engine's raw output bundle.
+            require_supported_version: ``False`` (default) runs a geometry
+                HDF with an unsupported or missing ``File Version`` with a
+                WARNING. ``True`` refuses it with :class:`RustPreprocessError`
+                before the engine runs (and passes the engine's
+                ``--require-supported-version``).
+            allow_file_version_mismatch: Deprecated spelling, kept for
+                compatibility (emits :class:`DeprecationWarning`). ``False``
+                means ``require_supported_version=True``; ``True`` means the
+                default.
+            correct_rotated_ellipse_crossings: Pass the engine's
+                ``--correct-rotated-ellipse-crossings`` (defect W-1). Default
+                ``False`` (native-equivalent). The harness qualifies only the
+                uncorrected output.
+            correct_composite_mask: Pass the engine's
+                ``--correct-composite-mask`` (defect D-4). Default ``False``.
+            correct_face_mann_overrides: Legacy keyword. Current builds
+                apply the overrides by default.
+            hecras_network_share_mfn_drop: Pass the D-5 network-share
+                approximation. Defaults to local-disk behavior.
+            hecras_workers: The RAS Mapper worker-thread limit whose D-4
+                (Composite LC) result to reproduce, passed as
+                ``--hecras-workers``. ``None`` (default) uses the engine's
+                default, 1. Current engines reproduce any count from 1 to
+                1024 (the .NET ``Parallel.For`` schedule, engine workstream
+                R2). It has no other effect on the output.
+            hecras_processors: The logical processor count of the host whose
+                D-4 result to reproduce, passed as ``--hecras-processors``.
+                ``None`` (default) uses this host's count
+                (``os.cpu_count()``), which is what native HEC-RAS sees when
+                RAS Commander runs it here. Ignored with
+                ``correct_composite_mask=True``.
+            correct_green_ampt_optional: Pass the engine's
+                ``--correct-green-ampt-optional`` (defect D-2). Default
+                ``False`` (native: the run fails as HEC-RAS does).
+            correct_node_terrain_mods: Pass the engine's
+                ``--correct-node-terrain-mods`` (pipe defect P1-7). Default
+                ``False`` (native).
+
+        Returns:
+            RustPreprocessResult: Output path and provenance: engine path,
+                version and SHA-256, options, command, engine report, write-back
+                receipt (per-dataset validation and before/after hashes),
+                currency-attribute provenance, the source SHA-256, the
+                source ``file_version`` with any ``version_warning``, the
+                engine's ``notices`` and its ``corrections`` (empty for
+                native-equivalent output).
+
+        Raises:
+            RustPreprocessNotFoundError: The engine executable was not found.
+            RustPreprocessRefusedError: The engine refused the input: a
+                geometry with 1D, storage-area or pipe-network components
+                (``exc.components`` lists each component's ``id`` and
+                ``count``; ``exc.reason`` is
+                ``"unqualified-geometry-components"``), a geometry without 2D
+                flow areas (``exc.reason == "no-2d-flow-areas"``), or an
+                unsupported terrain-modification form. The message names what
+                was refused. There is no automatic fallback: run native
+                preprocessing (:meth:`run_geometry_preprocessor`) instead.
+            RustPreprocessError: Unsupported geometry ``File Version`` with
+                ``require_supported_version=True``, engine failure, or output
+                that failed validation.
+
+        Example:
+            >>> from ras_commander import GeomPreprocessor
+            >>> result = GeomPreprocessor.compute_rust_experimental(
+            ...     "copy/BaldEagleDamBrk.g09.hdf",
+            ...     out_path="copy/rust/BaldEagleDamBrk.g09.hdf",
+            ...     engine_exe=r"D:/tools/ras-preprocess.exe",
+            ... )
+            >>> result.engine.sha256
+        """
+        from ._rust_preprocess import compute_rust_experimental
+
+        return compute_rust_experimental(
+            geom, engine_exe=engine_exe, out_path=out_path, in_place=in_place,
+            threads=threads, native_compatible=native_compatible, sort=sort,
+            units=units, restore_mtime=restore_mtime,
+            restamp_currency=restamp_currency, timeout=timeout,
+            keep_bundle=keep_bundle,
+            require_supported_version=require_supported_version,
+            allow_file_version_mismatch=allow_file_version_mismatch,
+            correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+            correct_composite_mask=correct_composite_mask,
+            correct_face_mann_overrides=correct_face_mann_overrides,
+            hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
+            hecras_workers=hecras_workers,
+            hecras_processors=hecras_processors,
+            correct_green_ampt_optional=correct_green_ampt_optional,
+            correct_node_terrain_mods=correct_node_terrain_mods,
+        )
+
+    @staticmethod
+    @log_call
+    def validate_rust_equivalence(
+        project: Union[str, Path],
+        geom: Union[str, int, Path],
+        *,
+        work_dir: Union[str, Path],
+        engine_exe: Union[str, Path, None] = None,
+        hecras_version: Optional[str] = None,
+        plan_number: Optional[str] = None,
+        tolerance: Union[None, float, dict] = None,
+        native_repeats: int = 1,
+        include_corrected: bool = False,
+        engine_compare: bool = True,
+        threads: Optional[int] = None,
+        sort: str = "introsort",
+        units: Optional[str] = None,
+        isolate_inputs: bool = True,
+        max_ids: int = 20,
+        keep_work: bool = True,
+        timeout: Optional[float] = None,
+        require_supported_version: bool = False,
+        allow_file_version_mismatch: Optional[bool] = None,
+        correct_rotated_ellipse_crossings: bool = False,
+        correct_composite_mask: bool = False,
+        correct_face_mann_overrides: bool = False,
+        hecras_network_share_mfn_drop: bool = False,
+        allow_unqualified_components: Sequence[str] = (),
+        hecras_workers: Optional[int] = None,
+        hecras_processors: Optional[int] = None,
+        correct_green_ampt_optional: bool = False,
+        correct_node_terrain_mods: bool = False,
+    ) -> "RustEquivalenceReport":
+        """EXPERIMENTAL: prove Rust/native preprocessing equivalence on your model.
+
+        This is the qualification step for the experimental Rust
+        preprocessor. It runs native HEC-RAS preprocessing and the Rust engine
+        side by side on separate copies of the project and compares every
+        2D flow-area dataset and each 1D, connectivity, pipe and pump dataset
+        written by the engine (``area`` ``1d``, ``connectivity``, ``pipes``
+        or ``pumps`` in the comparisons), and the attributes of every
+        connectivity group.
+
+        1. **Stage.** Copy the project into ``work_dir/staged`` (plan result
+           HDFs are not copied). If its geometry HDF is not a complete
+           HEC-RAS 7.0.1 or 7.0.2 HDF, convert it with native
+           ``hecras_version`` through :meth:`run_geometry_preprocessor`
+           (``plan_number`` or the first plan that uses the geometry). The
+           source project is never written. On HEC-RAS 7.0.2, which ignores
+           the ``-c`` plan argument, that conversion relies on the
+           single-plan guard of :meth:`run_geometry_preprocessor`.
+        2. **Rust.** Copy the staged project to ``work_dir/rust``, overwrite
+           its stored float products with NaN (``isolate_inputs``, so the
+           engine provably uses none of them; stored solver connectivity is
+           removed and pump cells are seeded with an invalid cell for the
+           same reason), run the engine without any correction (native
+           HEC-RAS defects copied) and write its products back, restamping
+           ``Property Tables Last Computed`` as
+           :meth:`compute_rust_experimental` does.
+        3. **Native.** Copy the staged project to ``work_dir/native`` and
+           recompute its 2D products through RAS Mapper, 1D products and the
+           solver connectivity through a geometry-only plan compute, and pipe
+           and pump products through a forced native mesh rebuild. With
+           ``isolate_inputs`` the same products are poisoned, removed or
+           seeded first, and a native run that leaves any of them in place
+           raises. Each repeat starts from the same staged HDF.
+        4. **Compare.** Per dataset: bitwise flag, values differing, maximum
+           absolute difference, maximum float32 ulp, and the count and first
+           IDs of differing cells, faces or face points (``Info``/``Values``
+           tables are compared per owner). Topology datasets are compared
+           too and must be identical.
+
+        Known native behaviours are labeled, never hidden: D-4 (Composite LC,
+        reproduced for RAS Commander's 1-worker recompute) and local D-5
+        (Multiple Face Mann n) are followed by the compared engine run.
+        With ``include_corrected=True`` the departure from native of the
+        corrected Composite LC mask (with ``units="root"`` unless ``units`` is
+        given, the engine's former corrected mode) is reported separately
+        and does not affect the verdict. With
+        ``native_repeats > 1``, datasets on which native runs disagree are
+        labeled N-1/N-2. A 2D Rust dataset equal to any native run passes.
+        Faces with more than 1,000 profile points (L-1) are listed.
+
+        User Manning's n regions are compared with native run 1 in
+        ``report.land_cover_regions`` (informational; not written, not in the
+        verdict). ``same_set`` marks the known ``Internal Cells`` order
+        difference (R2-1).
+
+        Coverage limits stated in every report: the engine's own
+        ``--compare`` checks Stage 2 only through ``Cells Center Manning's
+        n``, so Infiltration and Percent Impervious arrays are not in it (the
+        engine's workstream P, in progress, adds them). Family datasets the
+        engine does not compute keep the staged input and are listed as not
+        compared. The native reference is RAS Mapper recomputation only;
+        comparison against the plan-compute preprocessor is out of scope here.
+
+        HEC-RAS version: the native side is ``hecras_version``; by default
+        the newest checked HEC-RAS installed (7.0.2 when present, otherwise
+        7.0.1), recorded in the notes. A staged geometry HDF labeled HEC-RAS
+        7.0.1 or 7.0.2 is used as is. Any other label is first converted with
+        native ``hecras_version``, unless it already names that version (then
+        it is used with a WARNING recorded in ``report.version_warning``, the
+        notes and both written reports). ``require_supported_version=True``
+        always converts such a label and raises if the result is still
+        unsupported. The label records the HEC-RAS version that created the
+        geometry HDF, not the preprocessor that last ran.
+
+        Engine notices are in ``report.notices``, logged once at WARNING.
+        Against a native HEC-RAS 7.0.1 oracle, when the engine's V-1 notice
+        (``hecras-7.0.1-groundline-system-name``) fired, the differences that
+        defect can produce are reported as expected differences ("HEC-RAS
+        7.0.1 defect V-1, fixed in 7.0.2", with HEC's release-notes link) in
+        ``report.expected_differences``, separate from real mismatches. Only
+        face-profile differences on faces within reach of a ground-line
+        feature 7.0.1 skipped, and the face tables, face points and cells
+        that derive from those faces, are explained; a dataset whose
+        differences are all explained has status ``expected_difference`` and
+        passes. Anything else still fails. Against native 7.0.2 nothing is
+        expected to differ.
+
+        The harness always compares the uncorrected engine output with
+        native. With any of ``correct_rotated_ellipse_crossings`` (W-1),
+        ``correct_composite_mask`` (D-4) or ``hecras_network_share_mfn_drop``
+        (D-5) it also runs the engine once with every requested correction
+        and reports, separately and without effect on the verdict, what they
+        changed relative to the uncorrected output:
+        ``report.correction_effect`` (per dataset, the differing faces or
+        cells and the largest difference), ``report.corrections`` (the
+        engine's records, with ``layers`` or ``areas``) and
+        ``report.corrections_requested``.
+
+        Args:
+            project: Project folder or ``.prj`` file. Not modified.
+            geom: Geometry number (``"09"``), or ``.g##`` / ``.g##.hdf`` name.
+            work_dir: New or empty folder for the copies and reports, outside
+                the project folder.
+            engine_exe: ``ras-preprocess`` executable (else
+                ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``PATH``).
+            hecras_version: Native HEC-RAS version. ``None`` (default) uses
+                the newest checked version installed: ``"7.0.2"`` when
+                present, otherwise ``"7.0.1"``. Other versions are allowed and
+                noted as unchecked.
+            plan_number: Plan used for native conversion, if needed.
+            tolerance: ``None`` (bitwise, the default), an absolute tolerance
+                for floating-point values in dataset units (for example
+                ``0.01`` ft), or a mapping by dataset path or leaf name with an
+                optional ``"*"`` default. Integer datasets are always exact.
+            native_repeats: Native runs (>= 1); more runs detect native
+                nondeterminism.
+            include_corrected: Also run with the corrected D-4 mask and
+                report its departure from native (informational).
+            engine_compare: Also run the engine's ``--compare`` against native
+                run 1 and attach its per-stage parity report.
+            threads: Engine worker threads (see :meth:`compute_rust_experimental`).
+            sort: Stage 1 sort tie order (see :meth:`compute_rust_experimental`).
+            units: Stage 3 conveyance constant (see :meth:`compute_rust_experimental`).
+            isolate_inputs: Overwrite stored float products with NaN in both
+                copies before each side runs. On the Rust side this proves the
+                engine reads none of them; on the native side, any value
+                RASMapper leaves unrecomputed (a skipped area reported as
+                success) raises instead of being compared as native output.
+            max_ids: Differing IDs listed per dataset.
+            keep_work: Keep the project copies (the geometry HDFs and reports
+                are always kept).
+            timeout: Optional engine time limit in seconds per run; also the
+                time budget (``max_wait``) of each native geometry-only compute
+                (conversion and 1D tables). ``None`` (default) sets no time
+                limit on either.
+            require_supported_version: ``True`` refuses a staged geometry HDF
+                whose ``File Version`` is still not HEC-RAS 7.0.1 or 7.0.2
+                after native conversion. ``False`` (default) proceeds with a
+                WARNING recorded in the report.
+            allow_file_version_mismatch: Deprecated spelling (emits
+                :class:`DeprecationWarning`); ``False`` means
+                ``require_supported_version=True``.
+            correct_rotated_ellipse_crossings: Also run the engine with
+                ``--correct-rotated-ellipse-crossings`` and report its effect
+                (informational).
+            correct_composite_mask: Also run the engine with
+                ``--correct-composite-mask`` (D-4) and report its effect
+                (informational).
+            correct_face_mann_overrides: Legacy keyword. Current builds
+                apply the overrides by default.
+            hecras_network_share_mfn_drop: Run the engine's D-5 share
+                approximation separately and report its effect.
+            allow_unqualified_components: Qualification only. Engine
+                component ids (for example ``("cross-sections",
+                "river-reaches", "lateral-structures")``, or ``"all"``) that the
+                engine may bypass for qualification
+                (``--allow-unqualified-component``). The comparison covers
+                the products actually written by the engine.
+                :meth:`compute_rust_experimental` has no such option. Default:
+                none, so a geometry with unqualified components gives
+                ``verdict="refused"`` with ``refused_components``.
+            hecras_workers: RAS Mapper worker threads whose D-4 result the
+                compared run reproduces (``None``: the engine default, 1, as
+                RAS Commander's native recompute uses).
+            hecras_processors: Logical processors of the native host
+                (``None``: this host's count, the native side's).
+            correct_green_ampt_optional: Also run the engine with
+                ``--correct-green-ampt-optional`` (D-2) and report its effect
+                (informational).
+            correct_node_terrain_mods: Also run the engine with
+                ``--correct-node-terrain-mods`` (P1-7) (informational; the
+                effect table covers the 2D tables only).
+
+        Returns:
+            RustEquivalenceReport: ``verdict`` (``"equivalent"``,
+                ``"not equivalent"`` or ``"refused"``, with
+                ``refused_components`` for the geometry scope check), per-dataset comparisons
+                (``to_dataframe()``), labels, provenance, and the paths of the
+                JSON and markdown reports written to ``work_dir``.
+
+        Raises:
+            RustPreprocessNotFoundError: The engine executable was not found.
+            RustPreprocessError: Staging, conversion or engine failure, or no
+                checked HEC-RAS installed when ``hecras_version`` is ``None``.
+            RuntimeError: Native recomputation failed.
+        """
+        from ._rust_preprocess import validate_rust_equivalence
+
+        return validate_rust_equivalence(
+            project, geom, work_dir=work_dir, engine_exe=engine_exe,
+            hecras_version=hecras_version, plan_number=plan_number,
+            tolerance=tolerance, native_repeats=native_repeats,
+            include_corrected=include_corrected, engine_compare=engine_compare,
+            threads=threads, sort=sort, units=units, isolate_inputs=isolate_inputs,
+            max_ids=max_ids, keep_work=keep_work, timeout=timeout,
+            require_supported_version=require_supported_version,
+            allow_file_version_mismatch=allow_file_version_mismatch,
+            correct_rotated_ellipse_crossings=correct_rotated_ellipse_crossings,
+            correct_composite_mask=correct_composite_mask,
+            correct_face_mann_overrides=correct_face_mann_overrides,
+            hecras_network_share_mfn_drop=hecras_network_share_mfn_drop,
+            allow_unqualified_components=allow_unqualified_components,
+            hecras_workers=hecras_workers,
+            hecras_processors=hecras_processors,
+            correct_green_ampt_optional=correct_green_ampt_optional,
+            correct_node_terrain_mods=correct_node_terrain_mods,
+        )

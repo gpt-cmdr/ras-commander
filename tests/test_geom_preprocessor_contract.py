@@ -9,6 +9,7 @@ import pytest
 
 from ras_commander.geom._preprocess_contract import (
     AREA,
+    CALIBRATION,
     CELL_PRODUCTS,
     FACE_PRODUCTS,
     _projection_equal,
@@ -16,6 +17,142 @@ from ras_commander.geom._preprocess_contract import (
     snapshot,
     validate,
 )
+
+
+CALIBRATION_DTYPE = [("Land Cover Name", "S32"), ("Base Manning's n Value", "f4")]
+
+
+def calibration_case(tmp_path, before, after, dtype=CALIBRATION_DTYPE):
+    """Snapshot an authored calibration fixture and validate its native replacement."""
+    text, path, expected = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_dataset(CALIBRATION, data=np.array(before, dtype=dtype))
+    captured = snapshot(text, path)
+    expected["inputs"] = captured["inputs"]
+    if "calibration_skeleton_dtype" in captured:
+        expected["calibration_skeleton_dtype"] = captured["calibration_skeleton_dtype"]
+    with h5py.File(path, "r+") as hdf:
+        del hdf[CALIBRATION]
+        if after is not None:
+            hdf.create_dataset(CALIBRATION, data=np.array(after, dtype=dtype))
+    return validate(text, path, expected, time.time() - 1)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("before", [[(b"", np.nan)], []])
+def test_empty_calibration_skeleton_can_expand_without_overrides(tmp_path, before):
+    """Accept native class-name expansion of a blank or zero-row skeleton."""
+    changed, missing, evidence = calibration_case(
+        tmp_path, before, [(b"Water", np.nan), (b"Forest", np.nan)]
+    )
+    assert not changed and not missing
+    assert evidence["inputs_preserved"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("value", [0.04, np.inf, -np.inf])
+def test_empty_calibration_skeleton_cannot_gain_numeric_override(tmp_path, value):
+    """Reject finite or infinite values introduced during skeleton expansion."""
+    changed, _, _ = calibration_case(tmp_path, [(b"", np.nan)], [(b"Forest", value)])
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "after",
+    [None, [(b"Forest", np.nan)], [(b"Forest", 0.05)], [(b"Water", 0.04)]],
+)
+def test_authored_calibration_override_is_preserved_exactly(tmp_path, after):
+    """Reject deletion, value changes and class reassociation of a base override."""
+    changed, _, _ = calibration_case(tmp_path, [(b"Forest", 0.04)], after)
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("after", [None, [(b"Forest", np.nan, np.nan)], [(b"Forest", np.nan, 0.06)]])
+def test_regional_calibration_override_is_preserved_exactly(tmp_path, after):
+    """Reject deletion or modification of a regional override."""
+    dtype = [*CALIBRATION_DTYPE, ("Region", "f4")]
+    changed, _, _ = calibration_case(tmp_path, [(b"Forest", np.nan, 0.05)], after, dtype)
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_authored_calibration_row_order_stays_strict(tmp_path):
+    """Keep exact row-order protection for authored calibration tables."""
+    before = [(b"Water", 0.03), (b"Forest", 0.08)]
+    changed, _, _ = calibration_case(tmp_path, before, before[::-1])
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_empty_calibration_skeleton_rejects_duplicate_class_names(tmp_path):
+    """Reject ambiguous duplicate native class names."""
+    changed, _, _ = calibration_case(
+        tmp_path, [(b"", np.nan)], [(b"Forest", np.nan), (b"Forest", np.nan)]
+    )
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("before", [[(b"", np.nan)], [(b"", np.nan), (b"", np.nan)]])
+def test_unchanged_blank_calibration_table_passes(tmp_path, before):
+    """Preserve unchanged blank tables through narrow or strict validation."""
+    changed, missing, _ = calibration_case(tmp_path, before, before)
+    assert not changed and not missing
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_deleted_blank_calibration_table_is_rejected(tmp_path):
+    """Require a captured blank table to remain present."""
+    changed, _, _ = calibration_case(tmp_path, [(b"", np.nan)], None)
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_named_all_nan_calibration_source_remains_strict(tmp_path):
+    """Keep named all-NaN source tables on exact input hashing."""
+    changed, _, _ = calibration_case(tmp_path, [(b"Forest", np.nan)], [(b"Water", np.nan)])
+    assert CALIBRATION in changed
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("after", [[(b"", np.nan)], [(b"Water", np.nan), (b"Forest", np.nan)]])
+def test_empty_calibration_name_storage_can_expand(tmp_path, after):
+    """Allow native string-capacity changes without changing numeric storage."""
+    text, path, expected = fixture(tmp_path)
+    narrow = [("Land Cover Name", "S1"), ("Base Manning's n Value", "f4")]
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_dataset(CALIBRATION, data=np.array([(b"", np.nan)], dtype=narrow))
+    captured = snapshot(text, path)
+    expected["calibration_skeleton_dtype"] = captured["calibration_skeleton_dtype"]
+    with h5py.File(path, "r+") as hdf:
+        del hdf[CALIBRATION]
+        hdf.create_dataset(CALIBRATION, data=np.array(after, dtype=CALIBRATION_DTYPE))
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    assert not changed and not missing and evidence["inputs_preserved"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "dtype,row",
+    [
+        ([("Land Cover Name", "S32"), ("Base Manning's n Value", "f8")], (b"Forest", np.nan)),
+        ([*CALIBRATION_DTYPE, ("Region", "f4")], (b"Forest", np.nan, np.nan)),
+    ],
+)
+def test_empty_calibration_skeleton_cannot_change_schema(tmp_path, dtype, row):
+    """Reject dtype changes or new region columns during skeleton expansion."""
+    text, path, expected = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_dataset(CALIBRATION, data=np.array([(b"", np.nan)], dtype=CALIBRATION_DTYPE))
+    captured = snapshot(text, path)
+    expected["calibration_skeleton_dtype"] = captured["calibration_skeleton_dtype"]
+    with h5py.File(path, "r+") as hdf:
+        del hdf[CALIBRATION]
+        hdf.create_dataset(CALIBRATION, data=np.array([row], dtype=dtype))
+    changed, _, _ = validate(text, path, expected, time.time() - 1)
+    assert CALIBRATION in changed
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -46,6 +183,7 @@ def test_native_perimeter_requires_exact_fixed_width_serialization(reverse):
     assert not _perimeter_serialization_matches(moved, text)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_bound_native_perimeter_must_remain_exactly_unchanged(tmp_path):
     text, path, expected = fixture(tmp_path)
     ring = expected["perimeters"]["Synthetic"].copy()
@@ -155,6 +293,7 @@ def products(path):
         area.create_dataset("Infiltration/Properties", data=[1])
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "dataset,value",
     [
@@ -183,6 +322,7 @@ def test_corrupt_required_topology_fails_completion(tmp_path, dataset, value):
     assert changed == []  # Regenerated products, rather than authored inputs.
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "dataset,index,value",
     [
@@ -204,6 +344,7 @@ def test_in_domain_but_inconsistent_topology_fails(tmp_path, dataset, index, val
     assert validate(text, path, expected, time.time() - 1)[1]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_fresh_child_topology_replaces_stale_parent_without_preserving_indexes(
     tmp_path,
 ):
@@ -220,6 +361,7 @@ def test_fresh_child_topology_replaces_stale_parent_without_preserving_indexes(
     assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "dataset", ["FacePoints Coordinate", "Cells Center Coordinate"]
 )
@@ -233,7 +375,8 @@ def test_coherent_translation_is_not_current_authored_mesh(tmp_path, dataset):
     assert not evidence["products_complete"]
 
 
-def test_centers_require_exact_native_precision_but_ghosts_are_not_seeds(tmp_path):
+@pytest.mark.synthetic_hdf_layout
+def test_centers_require_native_precision_but_ghosts_are_not_seeds(tmp_path):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
         obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
@@ -242,12 +385,18 @@ def test_centers_require_exact_native_precision_but_ghosts_are_not_seeds(tmp_pat
     with h5py.File(path, "r+") as hdf:
         obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
         obj[0, 0] = np.nextafter(obj[0, 0], np.inf)
+    # One ULP is native HEC-RAS rounding (see the Weise_2D regression below).
+    assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
+    with h5py.File(path, "r+") as hdf:
+        obj = hdf[f"{AREA}/Synthetic/Cells Center Coordinate"]
+        obj[0, 0] = obj[0, 0] + 3 * np.spacing(1.0)
     assert any(
         "interior centers" in v
         for v in validate(text, path, expected, time.time() - 1)[1]
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("direction", [-np.inf, np.inf])
 def test_current_native_seed_mirror_allows_one_ulp_decimal_parsing(tmp_path, direction):
     text, path, expected = fixture(tmp_path)
@@ -259,6 +408,10 @@ def test_current_native_seed_mirror_allows_one_ulp_decimal_parsing(tmp_path, dir
     assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
 
 
+@pytest.mark.synthetic_hdf_layout(
+    "1000000.0",
+    "two_ulps",
+)
 @pytest.mark.parametrize("value", [np.nan, np.inf, 1_000_000.0, "two_ulps"])
 def test_current_native_seed_and_center_displacement_is_not_waived(tmp_path, value):
     text, path, expected = fixture(tmp_path)
@@ -276,6 +429,7 @@ def test_current_native_seed_and_center_displacement_is_not_waived(tmp_path, val
     assert not evidence["inputs_preserved"]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_regenerated_seed_mirror_replaces_stale_parent_coordinates(tmp_path):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
@@ -286,6 +440,7 @@ def test_regenerated_seed_mirror_replaces_stale_parent_coordinates(tmp_path):
     assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_perimeter_roundoff_and_concave_ring(tmp_path):
     from ras_commander.geom._preprocess_contract import _mesh_binding_issues
 
@@ -310,6 +465,7 @@ def test_face_perimeter_roundoff_and_concave_ring(tmp_path):
             )
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("bend", [False, True])
 @pytest.mark.parametrize("offset", [(0.0, 0.0), (1_000_000.0, 10_000_000.0)])
@@ -343,6 +499,7 @@ def test_native_concave_face_uses_intermediates_not_endpoint_chord(
         assert any("face segments outside" in issue for issue in issues)
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("bend", [False, True])
 @pytest.mark.parametrize("offset", [(0.0, 0.0), (-1_000_000.0, 10_000_000.0)])
@@ -393,6 +550,7 @@ def test_native_faces_honor_keyhole_ring_and_ghosts(tmp_path, reverse, bend, off
     assert bool(issues) is (not bend)
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("sign", [1, -1])
 def test_slanted_offset_boundary_binding_is_read_only(tmp_path, reverse, sign):
@@ -429,6 +587,7 @@ def test_slanted_offset_boundary_binding_is_read_only(tmp_path, reverse, sign):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("offset", [(0.0, 0.0), (1_000_000.0, 10_000_000.0)])
 @pytest.mark.parametrize("ulps", [4, 8, 16])
 @pytest.mark.parametrize("target", ["endpoint", "intermediate", "seed"])
@@ -462,6 +621,37 @@ def test_local_binding_preserves_world_ulp_limit(tmp_path, offset, ulps, target)
         assert any("interior centers differ" in issue for issue in issues)
 
 
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("scale", [16.45, 2_060_000.0])
+@pytest.mark.parametrize("ulps,ok", [(1, True), (2, True), (3, False)])
+def test_interior_centers_allow_native_one_ulp_rounding(tmp_path, scale, ulps, ok):
+    """HEC-RAS writes centers within 1 ULP (at area magnitude) of Cell Points.
+
+    Regression: the public Weise_2D example (SI flume, x up to 16.45 m) has
+    1,977 centers 1 ULP of 16.45 away from their seeds in its HEC-RAS 6.6 file
+    and in a HEC-RAS 7.0.1 regeneration; exact equality rejected valid output.
+    """
+    from ras_commander.geom._preprocess_contract import _mesh_binding_issues
+
+    _, path, expected = fixture(tmp_path)
+    ring = np.array([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]) * scale
+    seeds = expected["seed_points"]["Synthetic"] * scale
+    step = np.spacing(max(1.0, float(np.max(np.abs(seeds)))))
+    with h5py.File(path, "r+") as hdf:
+        area = hdf[f"{AREA}/Synthetic"]
+        centers = area["Cells Center Coordinate"][()] * scale
+        centers[: len(seeds)] = seeds
+        centers[0] = seeds[0] + [ulps * step, -ulps * step]
+        area["Cells Center Coordinate"][...] = centers
+        area["FacePoints Coordinate"][...] = area["FacePoints Coordinate"][()] * scale
+        if "Faces Perimeter Values" in area and area["Faces Perimeter Values"].size:
+            area["Faces Perimeter Values"][...] = area["Faces Perimeter Values"][()] * scale
+        issues = _mesh_binding_issues(area, seeds, ring)
+    centre_issue = any("interior centers differ" in issue for issue in issues)
+    assert centre_issue is (not ok), issues
+
+
+@pytest.mark.synthetic_hdf_layout
 def test_exterior_native_intermediate_vertex_fails_complete_contract(tmp_path):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
@@ -473,6 +663,37 @@ def test_exterior_native_intermediate_vertex_fails_complete_contract(tmp_path):
     assert not changed and any(
         "Faces Perimeter Values: points outside" in issue for issue in missing
     )
+    assert not evidence["products_complete"]
+
+
+def replace_face_perimeter_values(path, shape, counts=(0, 0)):
+    with h5py.File(path, "r+") as hdf:
+        area = hdf[f"{AREA}/Synthetic"]
+        del area["Faces Perimeter Values"]
+        area.create_dataset("Faces Perimeter Values", data=np.empty(shape))
+        area["Faces Perimeter Info"][...] = [[0, counts[0]], [counts[0], counts[1]]]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_native_7x_empty_face_perimeter_values_without_intermediates(tmp_path):
+    # HEC-RAS 7.0.1 writes (0, 0) when no face has intermediate points.
+    text, path, expected = fixture(tmp_path)
+    replace_face_perimeter_values(path, (0, 0))
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    assert (changed, missing) == ([], [])
+    assert evidence["products_complete"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "shape,counts",
+    [((0, 0), (0, 1)), ((0, 2), (1, 0)), ((0,), (0, 0)), ((0, 3), (0, 0)), ((1, 0), (0, 0))],
+)
+def test_malformed_face_perimeter_values_still_fail(tmp_path, shape, counts):
+    text, path, expected = fixture(tmp_path)
+    replace_face_perimeter_values(path, shape, counts)
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    assert not changed and any("Faces Perimeter" in issue for issue in missing)
     assert not evidence["products_complete"]
 
 
@@ -506,6 +727,7 @@ def manning_region(text, path, outside=True):
     return snapshot(text, path)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_disjoint_manning_polygon_preserved_without_inapplicable_mappings(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path)
@@ -516,6 +738,7 @@ def test_disjoint_manning_polygon_preserved_without_inapplicable_mappings(tmp_pa
     ]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_intersecting_manning_polygon_still_requires_mappings(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path, outside=False)
@@ -527,6 +750,7 @@ def test_intersecting_manning_polygon_still_requires_mappings(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_disjoint_manning_polygon_change_is_not_waived(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path)
@@ -538,6 +762,7 @@ def test_disjoint_manning_polygon_change_is_not_waived(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_disjoint_region_does_not_accept_stale_attachment_indexes(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path)
@@ -554,6 +779,7 @@ def test_disjoint_region_does_not_accept_stale_attachment_indexes(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_table_name_without_polygon_has_no_attachment_requirement(tmp_path):
     text, path, _ = fixture(tmp_path)
     with text.open("a") as stream:
@@ -565,6 +791,7 @@ def test_table_name_without_polygon_has_no_attachment_requirement(tmp_path):
     assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_disjoint_region_rejects_even_in_bounds_stale_attachment(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path)
@@ -596,6 +823,7 @@ def test_disjoint_proof_requires_complete_perimeter_inventory(tmp_path, monkeypa
         snapshot(text, path)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_polygon_part_topology_is_preserved(tmp_path):
     text, path, _ = fixture(tmp_path)
     expected = manning_region(text, path)
@@ -607,6 +835,7 @@ def test_polygon_part_topology_is_preserved(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_current_explicit_bc_type_survives_reclassification(tmp_path):
     text, path, _ = fixture(tmp_path)
     points = np.array([[0.0, 0.0], [0.2, 0.2]])
@@ -653,6 +882,7 @@ def test_current_explicit_bc_type_survives_reclassification(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "name",
     ["Curve Number", "Abstraction Ratio", "Minimum Infiltration Rate", "Properties"],
@@ -666,6 +896,7 @@ def test_associated_method_requires_every_infiltration_product(tmp_path, name):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_control_products_include_interior_and_ghost_cells(tmp_path, monkeypatch):
     text, path, expected = fixture(tmp_path)
     changed, missing, evidence = validate(text, path, expected, time.time() - 1)
@@ -703,6 +934,7 @@ def test_authored_structure_unknown_product_schema_fails_before_mutation(
     assert path.read_bytes() == original
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_hdf_only_infiltration_override_loss_is_rejected(tmp_path):
     text, path, _ = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
@@ -716,6 +948,7 @@ def test_hdf_only_infiltration_override_loss_is_rejected(tmp_path):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("name", [*CELL_PRODUCTS, *FACE_PRODUCTS])
 def test_missing_product_is_rejected_even_with_populated_topology(
     tmp_path, monkeypatch, name
@@ -747,6 +980,7 @@ def test_stale_parent_products_are_invalidated_without_restoring_them(tmp_path):
         assert "Geometry/Land Cover (Manning's n)/Internal Faces" not in hdf
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("span", [[0, -1], [3, 2], [0, 0]])
 def test_malformed_active_cell_table_ranges_fail(tmp_path, monkeypatch, span):
     text, path, expected = fixture(tmp_path)
@@ -758,6 +992,7 @@ def test_malformed_active_cell_table_ranges_fail(tmp_path, monkeypatch, span):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_authored_projection_value_change_fails(tmp_path, monkeypatch):
     text, path, expected = fixture(tmp_path)
     with h5py.File(path, "r+") as hdf:
@@ -766,6 +1001,7 @@ def test_authored_projection_value_change_fails(tmp_path, monkeypatch):
     assert validate(text, path, expected, time.time() - 1)[0] == ["Projection"]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_projection_accepts_equivalent_native_wkt_encoding(tmp_path):
     from pyproj import CRS
 
@@ -809,6 +1045,7 @@ def test_native_esri_projection_rounding_and_parallel_order_are_equivalent():
     assert _projection_equal(before, after)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_unchanged_text_does_not_hide_missing_authored_bc(tmp_path, monkeypatch):
     text, path, expected = fixture(tmp_path)
     expected["features"]["Geometry/Boundary Condition Lines"] = 1
@@ -834,8 +1071,91 @@ def test_empty_authored_2d_area_is_rejected(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_text_modification_is_not_accepted_as_recompiled_input(tmp_path, monkeypatch):
     text, path, expected = fixture(tmp_path)
     text.write_text("Geom Title=changed\n")
     assert "geometry text" in validate(text, path, expected, time.time() - 1)[0]
     assert expected["text_sha256"] != hashlib.sha256(text.read_bytes()).hexdigest()
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("file_type", ["HEC-RAS Geometry", "HEC-RAS Results"])
+@pytest.mark.parametrize("version", ["HEC-RAS 7.0.1 June 2026", "HEC-RAS 7.1"])
+def test_7x_product_invalidation_preserves_authored_geometry(tmp_path, version, file_type):
+    text, path, expected = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.attrs["File Version"] = version
+        hdf.attrs["File Type"] = file_type
+        seeds = hdf[f"{AREA}/Cell Points"][()]
+        perimeter = hdf[f"{AREA}/Polygon Points"][()]
+        hdf[f"{AREA}/Synthetic"].attrs["Property Tables Last Computed"] = "old"
+    removed = invalidate_products(path)
+    assert f"{AREA}/Synthetic/Cells Volume Elevation Info" in removed
+    with h5py.File(path) as hdf:
+        np.testing.assert_array_equal(hdf[f"{AREA}/Cell Points"][()], seeds)
+        np.testing.assert_array_equal(hdf[f"{AREA}/Polygon Points"][()], perimeter)
+        assert "Property Tables Last Computed" not in hdf[f"{AREA}/Synthetic"].attrs
+    assert invalidate_products(path) == []
+    assert validate(text, path, expected, time.time() - 1)[1]
+
+
+@pytest.mark.parametrize("version", ["HEC-RAS 8.0", "HEC-RAS 70.1", "unknown"])
+def test_unsupported_product_version_does_not_modify_file(tmp_path, version):
+    _, path, _ = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.attrs["File Version"] = version
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="GEOMETRY_CACHE_SCHEMA_UNSUPPORTED"):
+        invalidate_products(path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("group", ["Results", "Event Conditions", "Plan Data"])
+def test_7x_results_file_is_not_invalidated(tmp_path, group):
+    _, path, _ = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.attrs["File Version"] = "HEC-RAS 7.0.1 June 2026"
+        hdf.attrs["File Type"] = "HEC-RAS Results"
+        hdf.create_group(group)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="GEOMETRY_CACHE_SCHEMA_UNSUPPORTED"):
+        invalidate_products(path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("section_type", "marker", "needs_family_curves"),
+    [
+        (2, "Bridge Culvert-", True),
+        (3, "Bridge Culvert-", True),
+        (4, "Bridge Culvert-", True),
+        (4, "", True),
+        (5, "IW Pilot Flow=0", False),
+        # Native lateral structures are type 6 sections with no marker line.
+        (6, "", False),
+        # The authored section type decides, whatever marker accompanies it.
+        (2, "IW Pilot Flow=0", True),
+        (3, "Lat Struct=", True),
+        # A bridge or culvert marker still requires curves when its section
+        # type is not 2-4.
+        (5, "Bridge Culvert-", True),
+    ],
+)
+def test_1d_structure_family_curve_requirement(
+    tmp_path, section_type, marker, needs_family_curves
+):
+    text = tmp_path / "Example.g01"
+    text.write_text(f"Type RM Length L Ch R = {section_type},100,0,0,0\n{marker}\n")
+    path = text.with_suffix(".g01.hdf")
+    expected = snapshot(text, path)
+    with h5py.File(path, "w") as hdf:
+        hdf.create_dataset("Geometry/GeomPreprocess/Node Info/Node Attributes", data=[0])
+        hdf.create_dataset("Geometry/Structures/Attributes", data=[0])
+        hdf.create_group("Geometry/Structures/Property Tables")
+
+    changed, missing, evidence = validate(text, path, expected, time.time())
+    assert changed == []
+    assert missing == (["Geometry/Structures/Property Tables"] if needs_family_curves else [])
+    assert evidence["products_complete"] is not needs_family_curves

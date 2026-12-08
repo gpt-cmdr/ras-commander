@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import h5py
@@ -251,6 +252,7 @@ def _convert_fixture_to_modern_schema(path: Path) -> None:
         bank_lines.move("Bank Lines Points", "Polyline Points")
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_reads_hec_ras_5_separated_cross_section_schema(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -289,6 +291,7 @@ def test_reads_hec_ras_5_separated_cross_section_schema(tmp_path, monkeypatch):
     assert cross_sections.iloc[1]["ineffective_blocks"] == []
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("selector", [1, "01", "p01"])
 def test_get_cross_sections_resolves_selector_with_ras_object(
     tmp_path,
@@ -322,6 +325,7 @@ def test_get_cross_sections_resolves_selector_with_ras_object(
     assert cross_sections["RS"].tolist() == ["200", "100"]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_get_cross_sections_accepts_path_string_and_open_hdf(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -345,6 +349,7 @@ def test_get_cross_sections_unresolved_input_raises_file_not_found(tmp_path):
         HdfXsec.get_cross_sections(missing)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_multipart_cross_section_preserves_disjoint_parts(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -417,6 +422,7 @@ def test_legacy_schema_row_mismatch_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_out_of_bounds_profile_slice_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -426,6 +432,7 @@ def test_legacy_schema_out_of_bounds_profile_slice_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_fractional_profile_slice_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -440,6 +447,7 @@ def test_legacy_schema_fractional_profile_slice_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_out_of_bounds_declared_polyline_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -449,6 +457,7 @@ def test_legacy_schema_out_of_bounds_declared_polyline_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_reads_legacy_centerline_and_bank_line_schemas(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -472,6 +481,7 @@ def test_reads_legacy_centerline_and_bank_line_schemas(tmp_path, monkeypatch):
     assert bank_lines.geometry.apply(lambda geometry: len(geometry.coords)).tolist() == [2, 2]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_multipart_legacy_centerline_preserves_disjoint_parts(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -528,3 +538,56 @@ def test_modern_compound_schema_remains_supported(tmp_path, monkeypatch):
     assert centerlines["River Name"].tolist() == ["River A"]
     assert centerlines["US Type"].tolist() == ["External"]
     assert bank_lines["bank_side"].tolist() == ["Left", "Right"]
+
+
+def test_current_layout_row_mismatch_is_logged_and_returns_empty(tmp_path, caplog):
+    hdf_path = tmp_path / "Modern.g01.hdf"
+    _write_legacy_geometry_hdf(hdf_path)
+    _convert_fixture_to_modern_schema(hdf_path)
+    with h5py.File(hdf_path, "a") as hdf:
+        xs = hdf["Geometry/Cross Sections"]
+        del xs["Manning's n Info"]
+        xs.create_dataset("Manning's n Info", data=np.array([[0, 3]], dtype=np.int32))
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.hdf.HdfXsec"):
+        assert HdfXsec.get_cross_sections(hdf_path).empty
+    assert "row count mismatch" in caplog.text
+
+
+def test_corrupt_compound_table_is_logged_and_returns_empty(tmp_path, caplog):
+    hdf_path = tmp_path / "Corrupt.g01.hdf"
+    _write_legacy_geometry_hdf(hdf_path)
+    _convert_fixture_to_modern_schema(hdf_path)
+    with h5py.File(hdf_path, "a") as hdf:
+        xs = hdf["Geometry/Cross Sections"]
+        del xs["Attributes"]
+        xs.create_dataset("Attributes", data=np.zeros((2, 3), dtype=np.float32))
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.hdf.HdfXsec"):
+        assert HdfXsec.get_cross_sections(hdf_path).empty
+    assert "one-dimensional" in caplog.text
+
+
+def test_unreadable_file_is_logged_and_returns_empty(tmp_path, caplog):
+    hdf_path = tmp_path / "Truncated.g01.hdf"
+    hdf_path.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 64)
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.hdf.HdfXsec"):
+        assert HdfXsec.get_cross_sections(hdf_path).empty
+    assert "Error processing cross-section data" in caplog.text
+
+
+def test_absent_and_zero_row_tables_return_empty_without_error(tmp_path, caplog):
+    no_group = tmp_path / "TwoD.g01.hdf"
+    with h5py.File(no_group, "w") as hdf:
+        hdf.create_group("Geometry/2D Flow Areas")
+    assert HdfXsec.get_cross_sections(no_group).empty
+
+    zero_rows = tmp_path / "Empty.g01.hdf"
+    with h5py.File(zero_rows, "w") as hdf:
+        hdf.create_group("Geometry/Cross Sections").create_dataset(
+            "Attributes", data=np.zeros((0,), dtype=np.dtype([("RS", "S8")]))
+        )
+    assert HdfXsec.get_cross_sections(zero_rows).empty
+
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)

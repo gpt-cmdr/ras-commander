@@ -169,6 +169,13 @@ class MeshResult:
 
     # Empty unless exact physical parent cells were copied into an owned child.
     cell_subset: Dict[str, Any] = field(default_factory=dict)
+    # Configured repair budget; None for operations other than generate().
+    max_midpoint_attempts: Optional[int] = None
+
+    # Pre-mesh containment policy used by generate(): "strict" refuses
+    # violations; "warn" logs them, records them here and continues.
+    premesh_policy: str = "strict"
+    premesh_warnings: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -176,6 +183,17 @@ class MeshResult:
 
     def __bool__(self) -> bool:
         return self.ok
+
+
+@dataclass
+class MeshSeedRepairResult(MeshResult):
+    """Supplied-seed operation result with its reviewed plan and text readback.
+
+    Separate from MeshResult so existing operations retain their serialized
+    result fields. Coordinates and repair distances use geometry CRS/units.
+    """
+
+    seed_repair: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

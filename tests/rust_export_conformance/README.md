@@ -18,17 +18,19 @@ the extension moved there from `rust/fast-hdf`.
 ```powershell
 uv pip install -e . pytest maturin geopandas pyproj pmtiles mapbox-vector-tile freestiler==0.3.0 psutil
 $env:VIRTUAL_ENV = "$PWD/.venv"
-maturin develop --release --locked --features extension-module --manifest-path $env:RAS_FAST_HDF_SOURCE/python/Cargo.toml
+Push-Location $env:RAS_FAST_HDF_SOURCE/python  # pyproject.toml; builds the root crate
+maturin develop --release --locked --features extension-module,exports-all,exports-pmtiles
+Pop-Location
 $env:RAS_EXPORT_FIXTURE_ROOT = "$PWD/working/fixtures"
 uv run --no-sync python -m pytest tests/rust_export_conformance tests/test_fast_hdf.py -q -rx -o junit_family=legacy
 ```
 
 The optional real fixture directory contains locally copied, unmodified HDFs:
-JUL2020_D100RAS.p04.hdf (stored 5.0.7), BaldEagleDamBrk.p03.hdf (6.6), and
-BaldEagleDamBrk.p18.hdf (7.0). Qualification receipts contain SHA256, HDF root
+AustinOyster.p03.hdf (stored 5.0.7, the public FEMA eBFE Austin-Oyster plan; Source:
+FEMA estimated Base Flood Elevation (eBFE) program), BaldEagleDamBrk.p03.hdf (6.6),
+and BaldEagleDamBrk.p18.hdf (7.0). Qualification receipts contain SHA256, HDF root
 attributes, selected mesh/cell identities and CRS. Model computation is not used.
-The 5.x API excludes two previously diagnosed invalid source cells; this suite
-exports bounded valid regions, not a full-model validity certification.
+This suite exports bounded valid regions, not a full-model validity certification.
 
 Geometry contract: coordinates are float64[N,2]; ring_offsets spans coordinates,
 polygon_offsets spans rings (exterior first), feature_offsets spans polygons.

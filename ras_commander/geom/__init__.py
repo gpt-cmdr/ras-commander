@@ -19,6 +19,8 @@ Classes:
     GeomHtabUtils - HTAB parameter calculation utilities
     GeomHtab - Unified HTAB optimization for all geometry elements
     GeomMetadata - Efficient geometry element count extraction
+    GeomNetwork - 1D reach and junction authoring
+    GeomMeshEngine - 2D mesh generation: native HEC-RAS (default) or experimental fast-mesh
 
 Example:
     >>> from ras_commander import GeomCrossSection, GeomBridge
@@ -45,6 +47,16 @@ Example:
 
 from .GeomParser import GeomParser
 from .GeomPreprocessor import GeomPreprocessor
+from ._rust_preprocess import (
+    ExperimentalWarning,
+    RustPreprocessError,
+    RustPreprocessNotFoundError,
+    RustPreprocessRefusedError,
+    RustEngineInfo,
+    RustPreprocessResult,
+    RustDatasetComparison,
+    RustEquivalenceReport,
+)
 from .GeomLandCover import GeomLandCover
 from .GeomCrossSection import (
     CrossSectionBankStations,
@@ -65,10 +77,19 @@ from .GeomCulvertGIS import GeomCulvertGIS
 from .GeomHtabUtils import GeomHtabUtils
 from .GeomHtab import GeomHtab
 from .GeomMetadata import GeomMetadata
+from .GeomNetwork import GeomNetwork
 from .GeomReferenceFeatures import GeomReferenceFeatures
 from .GeomBcLines import GeomBcLines
 from .GeomMesh import GeomMesh
 from .GeomMeshRepair import GeomMeshRepair
+from .GeomMeshEngine import (
+    ExperimentalEngineWarning,
+    FastMeshEngineError,
+    FastMeshNotFoundError,
+    GeomMeshEngine,
+    MeshBuildResult,
+)
+from ._seed_repair import ComputationPointRepairPlan
 from .GeomPipeNetwork import GeomPipeNetwork
 from .GeomMeshDataclasses import (
     BCConflict,
@@ -78,11 +99,20 @@ from .GeomMeshDataclasses import (
     GridAnchor,
     MeshResult,
     MeshCellSubsetPlan,
+    MeshSeedRepairResult,
 )
 
 __all__ = [
     'GeomParser',
     'GeomPreprocessor',
+    'ExperimentalWarning',
+    'RustPreprocessError',
+    'RustPreprocessNotFoundError',
+    'RustPreprocessRefusedError',
+    'RustEngineInfo',
+    'RustPreprocessResult',
+    'RustDatasetComparison',
+    'RustEquivalenceReport',
     'GeomLandCover',
     'ManningsFromLandCover',
     'GeomCrossSection',
@@ -101,13 +131,21 @@ __all__ = [
     'GeomHtabUtils',
     'GeomHtab',
     'GeomMetadata',
+    'GeomNetwork',
     'GeomReferenceFeatures',
     'GeomBcLines',
     'GeomMesh',
     'GeomMeshRepair',
+    'GeomMeshEngine',
+    'MeshBuildResult',
+    'ExperimentalEngineWarning',
+    'FastMeshEngineError',
+    'FastMeshNotFoundError',
     'GeomPipeNetwork',
     'MeshResult',
     'MeshCellSubsetPlan',
+    'MeshSeedRepairResult',
+    'ComputationPointRepairPlan',
     'BCConflict',
     'BCFixResult',
     'DomainContainmentResult',

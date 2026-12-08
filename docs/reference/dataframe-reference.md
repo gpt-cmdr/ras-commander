@@ -320,12 +320,16 @@ columns appear only when the source line is present):
 | `boundary_condition_number` | int | boundary sequence within the file (1-based) |
 | `bc_type` | str | high-level boundary type (e.g. `Flow Hydrograph`, `Normal Depth`, `Unknown`) |
 | `hydrograph_type` | str / None | hydrograph subtype when the BC is a hydrograph, else `None` |
-| `river_reach_name` | str | 1D river/reach location field (may be empty string) |
-| `river_station` | str | 1D river-station field (may be empty string) |
-| `storage_area_name` | str | storage-area location field when present |
-| `pump_station_name` | str | pump-station field when present |
-| `area_2d` | str | 2D flow-area name field when present |
-| `bc_line_name` | str | boundary-condition line name when present |
+| `river_reach_name` | str | compatibility alias of `river` |
+| `river` | str | 1D river name, `Boundary Location=` field 1 (may be empty string) |
+| `reach` | str | 1D reach name, field 2 (may be empty string) |
+| `river_station` | str | 1D river station, field 3 (may be empty string) |
+| `downstream_river_station` | str | downstream river station of uniform lateral inflow and groundwater interflow BCs, field 4 |
+| `structure_name` | str | structure or SA/2D connection of gate and rule BCs, field 5 |
+| `storage_area_name` | str | storage area or 2D flow area, field 6 (the unsteady file uses one field for both) |
+| `pump_station_name` | str | pump station, field 7 |
+| `area_2d` | str | storage area or 2D flow area, field 6; same value as `storage_area_name` |
+| `bc_line_name` | str | 2D boundary-condition line name, field 8 |
 | `Interval` | str | time interval (`Interval=`) |
 | `Use DSS` | str | `"True"` / `"False"` string (note: string, not bool) |
 | `DSS File` | str | raw DSS file reference |

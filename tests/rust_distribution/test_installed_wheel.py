@@ -9,7 +9,7 @@ this module from a directory outside the source checkout:
   HEC-RAS HDF files and/or directories containing them. Files named in
   ``CASES`` are hash-checked; real-fixture tests skip when none is found.
 
-The gate pins bridge ``API_VERSION`` 11 and accepts the engine commits of
+The gate pins bridge ``API_VERSION`` 12 and accepts the engine commits of
 ``tests/native_engine_provenance.py`` (set ``RAS_EXPECTED_ENGINE_COMMIT`` to
 require one specific build);
 checks that the extension is imported from site-packages and that its binary
@@ -35,7 +35,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_engine_provenance import accepted_engine_commits  # noqa: E402
 
-API_VERSION = 11
+API_VERSION = 12
 DIST = "ras-commander-fast-hdf"
 LICENCE_HOLDER = "CLB Engineering Corporation"
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -43,8 +43,9 @@ BINARY_SUFFIXES = {".pyd", ".so", ".dylib"}
 
 # Stored "File Version" prefix, polygon count, SHA256 of the immutable copy.
 CASES = {
-    "JUL2020_D100RAS.p04.hdf": ("HEC-RAS 5.0.7", 340246,
-                                "37d91b9f957f78067cb0a8ae5db7cf3355f9c5d7172cb40e7931c35be78b9683"),
+    # Public FEMA eBFE plan (Source: FEMA estimated Base Flood Elevation (eBFE) program).
+    "AustinOyster.p03.hdf": ("HEC-RAS 5.0.7", 1872746,
+                             "fdaff5045ad36bf5d424489ff64b3d86a1e0e3ef92a628554488f009047cad92"),
     "BaldEagleDamBrk.p07.hdf": ("HEC-RAS 6.6", 87039,
                                 "07cad3930a679891f87bbface1ab749b82fd7d7eae6aaac3b5ff041c44280984"),
     "BaldEagleDamBrk.p18.hdf": ("HEC-RAS 7.0", 4425,
@@ -257,7 +258,7 @@ def test_abi3_tag(wheel, wheel_path, dist):
     assert sys.version_info >= (3, 10)
 
 
-@pytest.mark.parametrize("name", ["THIRD-PARTY-NOTICES.md", "ras-commander-rust-LICENSE.txt",
+@pytest.mark.parametrize("name", ["THIRD-PARTY-NOTICES.md", "ras-commander-fast-hdf-LICENSE.txt",
                                   "ras-commander-LICENSE.txt"])
 def test_licence_files_installed_and_match_wheel(wheel, dist, name):
     installed = [f for f in dist.files if ".dist-info/licenses/" in f.as_posix()
@@ -266,7 +267,7 @@ def test_licence_files_installed_and_match_wheel(wheel, dist, name):
     member = _wheel_member(wheel, "/" + installed[0].as_posix().split(".dist-info/", 1)[1])
     data = Path(dist.locate_file(installed[0])).read_bytes()
     assert data == wheel.read(member)
-    if name == "ras-commander-rust-LICENSE.txt":
+    if name == "ras-commander-fast-hdf-LICENSE.txt":
         text = data.decode("utf-8")
         assert text.startswith("MIT License") and f"Copyright (c) 2024 {LICENCE_HOLDER}" in text
 
@@ -277,8 +278,8 @@ def test_embedded_notices_name_engine_licence_holder(dist):
     notices = next(f for f in dist.files if f.name == "THIRD-PARTY-NOTICES.md"
                    and ".dist-info/licenses/" in f.as_posix())
     text = Path(dist.locate_file(notices)).read_text(encoding="utf-8")
-    row = re.search(r"^\| ras-commander-rust \|.*\(#(licence-[0-9a-f]+)\)", text, re.M)
-    assert row, "ras-commander-rust missing from the notices table"
+    row = re.search(r"^\| ras-commander-fast-hdf \|.*\(#(licence-[0-9a-f]+)\)", text, re.M)
+    assert row, "ras-commander-fast-hdf missing from the notices table"
     section = text.split(f"### {row.group(1)}", 1)[1].split("\n### ", 1)[0]
     assert f"Copyright (c) 2024 {LICENCE_HOLDER}" in section, (
         f"engine licence section {row.group(1)} does not name {LICENCE_HOLDER}; "

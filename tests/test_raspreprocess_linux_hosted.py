@@ -43,6 +43,7 @@ def _seed_project(tmp_path: Path) -> _FakeRas:
         "Proj Title=fixture\n",
         encoding="utf-8",
     )
+    (tmp_path / "fixture.g03").write_text("Geom Title=fixture\n", encoding="utf-8")
     (tmp_path / "fixture.p01").write_text(
         "Plan Title=fixture\nGeom File=g03\n",
         encoding="utf-8",
@@ -81,6 +82,7 @@ def test_compute_command_line_rejects_quote_in_path():
         raise AssertionError("a quoted path must be rejected")
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("require_linux_solver_ready", [True, False])
 def test_preprocess_uses_owned_launcher_and_records_alternate_signal(
     tmp_path,
