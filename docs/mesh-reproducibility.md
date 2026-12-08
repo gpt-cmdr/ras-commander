@@ -19,7 +19,7 @@ With the area and version present, a missing stored date and an empty supplied d
 
 ### Record the build path
 
-The fast-mesh reproduction of HEC-RAS 7.0.1 found that mesh results can depend on which HEC-RAS process builds the mesh. Record whether the reference came from the GUI or a headless workflow, along with the HEC-RAS build. HEC-RAS 7.0.2 applies `Computation Reproducibility Mode` in the unsteady solver after it receives the compiled geometry. Verify the mesh separately when comparing solver modes.
+The fast-mesh reproduction of HEC-RAS 7.0.1 found that mesh results can depend on which HEC-RAS process builds the mesh. Record whether the reference came from the GUI or a headless workflow, along with the HEC-RAS build. HEC-RAS 7.0.2 applies `Computation Reproducibility Mode` in the unsteady solver after it receives the compiled geometry. Verify the mesh separately when comparing solver modes. [Reproduce an HEC-RAS unsteady solve](hec-ras-reproducibility.md)
 
 For HEC's descriptions of computation points, triangulation, and the minimum face-length ratio, see [Development of the 2D Computational Mesh](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/development-of-a-2d-or-combined-1d-2d-model/development-of-the-2d-computational-mesh) and [2D Flow Areas](https://www.hec.usace.army.mil/confluence/rasdocs/rmum/7.0/geometry-data/2d-flow-areas).
 
