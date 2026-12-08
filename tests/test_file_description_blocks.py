@@ -229,3 +229,80 @@ def test_clone_geom_description_does_not_touch_cross_sections(tmp_path):
     assert RasPlan.read_geom_description(new_file) == "Copy for Harvey"
     assert _xs_descriptions(text) == _xs_descriptions(GEOM_WITH_DESC)
     assert (tmp_path / "m.g01").read_text(encoding="utf-8") == GEOM_WITH_DESC
+
+
+# An unsteady file that an earlier release updated: the old writer did not
+# recognise ``BEGIN FILE DESCRIPTION:`` and inserted a plain block after
+# ``Program Version=``, leaving the original native block in place.
+UNSTEADY_MIXED = (
+    "Flow Title=Existing_2-Yr\n"
+    "Program Version=6.60\n"
+    "BEGIN DESCRIPTION:\n"
+    "Updated by older release\n"
+    "END DESCRIPTION:\n"
+    "BEGIN FILE DESCRIPTION:\n"
+    "Existing 2-Year\n"
+    "END FILE DESCRIPTION:\n"
+    "Use Restart= 0 \n"
+    "Boundary Location=Creek           ,Reach 1         ,1000    \n"
+)
+
+
+def test_unsteady_mixed_blocks_read_returns_legacy_update(tmp_path):
+    u = _write(tmp_path / "m.u01", UNSTEADY_MIXED)
+    assert RasUnsteady.read_unsteady_description(u) == "Updated by older release"
+
+
+def test_unsteady_mixed_blocks_write_leaves_single_native_block(tmp_path):
+    u = _write(tmp_path / "m.u01", UNSTEADY_MIXED)
+
+    assert RasUnsteady.update_unsteady_description(u, "Harvey in place") is True
+
+    assert u.read_text(encoding="utf-8") == UNSTEADY_WITH_DESC.replace(
+        "Existing 2-Year\n", "Harvey in place\n"
+    )
+    assert RasUnsteady.read_unsteady_description(u) == "Harvey in place"
+
+
+def test_geometry_mixed_blocks_write_leaves_single_native_block(tmp_path):
+    mixed = GEOM_WITH_DESC.replace(
+        "Program Version=6.00\n",
+        "Program Version=6.00\nBEGIN DESCRIPTION:\nOld legacy note\nEND DESCRIPTION:\n",
+    )
+    g = _write(tmp_path / "m.g01", mixed)
+    assert RasPlan.read_geom_description(g) == "Old legacy note"
+
+    RasPlan.update_geom_description(g, "Fresh note")
+
+    text = g.read_text(encoding="utf-8")
+    assert "Old legacy note" not in text
+    assert text.count("BEGIN GEOM DESCRIPTION:") == 1
+    assert "BEGIN GEOM DESCRIPTION:\nFresh note\nEND GEOM DESCRIPTION:\n" in text
+    assert _xs_descriptions(text) == _xs_descriptions(GEOM_WITH_DESC)
+
+
+def test_project_dataframes_read_file_level_descriptions(tmp_path):
+    from ras_commander import RasPrj, init_ras_project
+
+    (tmp_path / "m.prj").write_text(
+        "Proj Title=m\nCurrent Plan=\nDefault Exp/Contr=0.3,0.1\n"
+        "English Units\nGeom File=g01\nGeom File=g02\n"
+        "Unsteady File=u01\nUnsteady File=u02\n",
+        encoding="utf-8",
+    )
+    _write(tmp_path / "m.g01", GEOM_WITH_DESC)
+    _write(tmp_path / "m.g02", GEOM_NO_DESC)
+    _write(tmp_path / "m.u01", UNSTEADY_WITH_DESC)
+    _write(tmp_path / "m.u02", UNSTEADY_MIXED)
+    ras = RasPrj()
+    init_ras_project(tmp_path, "6.6", ras_object=ras)
+
+    geom = ras.geom_df.set_index("geom_number")["description"]
+    assert geom["01"] == "Existing condition\n1. Effective model as base."
+    # A geometry without a file description must not report a cross
+    # section's description.
+    assert geom["02"] is None
+
+    unsteady = ras.unsteady_df.set_index("unsteady_number")["description"]
+    assert unsteady["01"] == "Existing 2-Year"
+    assert unsteady["02"] == "Updated by older release"

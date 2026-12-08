@@ -2105,43 +2105,80 @@ class RasUtils:
         return end
 
     @staticmethod
-    def _find_description_block(
+    def _find_description_blocks(
         lines: List[str], marker: str
-    ) -> Tuple[Optional[int], Optional[int]]:
-        """Locate the file-level description block.
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """Locate the native and legacy file-level description blocks.
 
-        Returns ``(begin_idx, end_idx)`` of the block, or ``(None, None)`` when
-        the file has none (or the block is not closed).
+        Returns ``(native, legacy)``, each a ``(begin_idx, end_idx)`` pair or
+        ``None``. For ``marker='DESCRIPTION'`` (plan files) ``native`` is the
+        first plain block and ``legacy`` is always ``None``.
 
-        For ``marker='DESCRIPTION'`` (plan files) the first block is used. For
-        geometry and unsteady markers only the ``BEGIN <marker>:`` block is
-        used, so the description of a cross section or structure is never
-        mistaken for the file's. A plain ``BEGIN DESCRIPTION:`` block that sits
-        in the leading header is also accepted, because earlier ras-commander
-        releases wrote the file description in that form.
+        For geometry and unsteady markers, ``native`` is the first
+        ``BEGIN <marker>:`` block, so the description of a cross section or
+        structure is never mistaken for the file's. ``legacy`` is a plain
+        ``BEGIN DESCRIPTION:`` block that is the first record after the
+        leading header. Earlier ras-commander releases wrote the file
+        description in that form, including into files that already held a
+        native block, so a file can contain both.
         """
-        def _block_from(start: int, block_marker: str) -> Tuple[Optional[int], Optional[int]]:
+        def _block_from(start: int, block_marker: str) -> Optional[Tuple[int, int]]:
             for j in range(start + 1, len(lines)):
                 if RasUtils._is_description_line(lines[j], 'END', block_marker):
                     return start, j
-            return None, None
+            return None
 
+        native = None
         for i, line in enumerate(lines):
             if RasUtils._is_description_line(line, 'BEGIN', marker):
-                return _block_from(i, marker)
+                native = _block_from(i, marker)
+                break
 
+        legacy = None
         if marker != 'DESCRIPTION':
-            # Legacy: a plain block written into the header by earlier releases.
             header_end = RasUtils._leading_header_end(lines)
             for i in range(header_end, len(lines)):
                 line = lines[i]
                 if not line.strip():
                     continue
                 if RasUtils._is_description_line(line, 'BEGIN', 'DESCRIPTION'):
-                    return _block_from(i, 'DESCRIPTION')
+                    legacy = _block_from(i, 'DESCRIPTION')
                 break
 
-        return None, None
+        return native, legacy
+
+    @staticmethod
+    def _find_description_block(
+        lines: List[str], marker: str
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Locate the file-level description block to read.
+
+        Returns ``(begin_idx, end_idx)`` of the block, or ``(None, None)`` when
+        the file has none (or the block is not closed). When a geometry or
+        unsteady file holds both a legacy plain header block and a native
+        block, the legacy block is returned: earlier releases could only have
+        written it after the native block existed, so it holds the most
+        recent description (see :meth:`_find_description_blocks`).
+        """
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        block = legacy or native
+        if block is None:
+            return None, None
+        return block
+
+    @staticmethod
+    def _description_from_text(text: str, file_path: Union[str, Path]) -> str:
+        """Return the file-level description from already-read file text.
+
+        Uses the same rules as :meth:`_read_description_block`; ``file_path``
+        only selects the marker by extension.
+        """
+        lines = text.splitlines()
+        marker = RasUtils._description_marker(file_path)
+        begin_idx, end_idx = RasUtils._find_description_block(lines, marker)
+        if begin_idx is None:
+            return ""
+        return '\n'.join(line.strip() for line in lines[begin_idx + 1:end_idx])
 
     @staticmethod
     def _read_description_block(file_path: Union[str, Path]) -> str:
@@ -2220,7 +2257,15 @@ class RasUtils:
             return False
 
         marker = RasUtils._description_marker(file_path)
-        desc_start_idx, desc_end_idx = RasUtils._find_description_block(lines, marker)
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        if native is not None and legacy is not None:
+            # Both a native block and a legacy plain header block written by
+            # an earlier release: drop the legacy block and replace the native
+            # one, so the file keeps a single, native description.
+            legacy_start, legacy_end = legacy
+            lines = lines[:legacy_start] + lines[legacy_end + 1:]
+            native, _ = RasUtils._find_description_blocks(lines, marker)
+        desc_start_idx, desc_end_idx = native or legacy or (None, None)
 
         # Prepare the new description block
         description_clean = description.rstrip()
