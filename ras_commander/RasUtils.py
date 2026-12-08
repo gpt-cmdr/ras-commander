@@ -2129,10 +2129,21 @@ class RasUtils:
             return None
 
         native = None
+        in_component_block = False
         for i, line in enumerate(lines):
+            if in_component_block:
+                # Free text of a cross section or structure description can
+                # contain a literal native marker; never match inside it.
+                if RasUtils._is_description_line(line, 'END', 'DESCRIPTION'):
+                    in_component_block = False
+                continue
             if RasUtils._is_description_line(line, 'BEGIN', marker):
                 native = _block_from(i, marker)
                 break
+            if marker != 'DESCRIPTION' and RasUtils._is_description_line(
+                line, 'BEGIN', 'DESCRIPTION'
+            ):
+                in_component_block = True
 
         legacy = None
         if marker != 'DESCRIPTION':

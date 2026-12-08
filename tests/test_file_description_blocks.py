@@ -153,8 +153,10 @@ def test_geometry_update_keeps_crlf_endings(tmp_path):
     RasPlan.update_geom_description(g, "CRLF note")
 
     data = g.read_bytes()
-    assert b"BEGIN GEOM DESCRIPTION:\r\nCRLF note\r\nEND GEOM DESCRIPTION:\r\n" in data
-    assert XS_NOTE.encode() in data
+    expected = GEOM_WITH_DESC.replace(
+        "Existing condition\n1. Effective model as base.\n", "CRLF note\n"
+    ).replace("\n", "\r\n")
+    assert data == expected.encode("utf-8")
 
 
 def test_unsteady_description_reads_file_block(tmp_path):
@@ -195,9 +197,10 @@ def test_plan_files_keep_plain_description_marker(tmp_path):
 
     RasUtils._write_description_block(p, "New", "Plan Title")
 
-    text = p.read_text(encoding="utf-8")
-    assert "BEGIN DESCRIPTION:\nNew\nEND DESCRIPTION:\n" in text
-    assert "GEOM" not in text and "FILE DESCRIPTION" not in text
+    assert p.read_text(encoding="utf-8") == (
+        "Plan Title=Run 1\nProgram Version=6.60\nShort Identifier=run1\n"
+        "BEGIN DESCRIPTION:\nNew\nEND DESCRIPTION:\nGeom File=g01\n"
+    )
 
 
 def test_description_marker_by_extension():
@@ -306,3 +309,18 @@ def test_project_dataframes_read_file_level_descriptions(tmp_path):
     unsteady = ras.unsteady_df.set_index("unsteady_number")["description"]
     assert unsteady["01"] == "Existing 2-Year"
     assert unsteady["02"] == "Updated by older release"
+
+
+def test_native_marker_inside_cross_section_text_is_not_the_file_block(tmp_path):
+    tricky = GEOM_NO_DESC.replace(
+        f"Cross Section 1000\n{XS_NOTE}\n",
+        "Cross Section 1000\nBEGIN GEOM DESCRIPTION:\nquoted\nEND GEOM DESCRIPTION:\n",
+    )
+    g = _write(tmp_path / "m.g01", tricky)
+    assert RasPlan.read_geom_description(g) == ""
+
+    RasPlan.update_geom_description(g, "File note")
+
+    text = g.read_text(encoding="utf-8")
+    assert RasPlan.read_geom_description(g) == "File note"
+    assert _xs_descriptions(text) == _xs_descriptions(tricky)
