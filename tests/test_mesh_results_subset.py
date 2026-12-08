@@ -218,3 +218,43 @@ def test_existing_child_and_same_path_are_refused(tmp_path):
         HdfResultsMesh.write_cell_subset(parent, parent, [5], "Area", overwrite=True)
     HdfResultsMesh.write_cell_subset(parent, child, [5], "Area", overwrite=True)
     assert h5py.is_hdf5(child)
+
+
+class _Project:
+    """Minimal ras_object stand-in: an initialized project with a plan_df."""
+
+    def __init__(self, hdf):
+        import pandas as pd
+
+        self.plan_df = pd.DataFrame(
+            {"plan_number": ["01", "02"], "HDF_Results_Path": [str(hdf), None]}
+        )
+
+    def check_initialized(self):
+        return None
+
+
+@pytest.mark.parametrize("number", [1, "01", "p01"])
+def test_plan_number_resolves_through_ras_object(tmp_path, number):
+    parent = tmp_path / "Parent.p01.hdf"
+    plan(parent)
+    sub = HdfResultsMesh.write_cell_subset(
+        number,
+        tmp_path / "Child.p01.hdf",
+        [5, 6, 9, 10],
+        "Area",
+        ras_object=_Project(parent),
+    )
+    assert Path(sub.parent_plan_hdf).resolve() == parent.resolve()
+
+
+def test_plan_number_without_results_is_refused(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        HdfResultsMesh.write_cell_subset(
+            "02",
+            tmp_path / "Child.p02.hdf",
+            [5, 6, 9, 10],
+            "Area",
+            ras_object=_Project(tmp_path / "Parent.p01.hdf"),
+        )
+    assert not (tmp_path / "Child.p02.hdf").exists()

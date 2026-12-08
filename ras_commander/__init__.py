@@ -339,7 +339,7 @@ _LAZY_EXPORTS = {
             'HdfBase', 'HdfCompletion', 'HdfUtils', 'HdfPlan', 'HdfMesh', 'MeshCellPolygonError', 'HdfXsec',
             'HdfBndry', 'HdfStruc', 'HdfStorageArea',
             'HdfHydraulicTables', 'HdfResultsPlan', 'HdfResultsMesh',
-            'MeshSeriesAvailabilityError', 'HdfResultView', 'HdfResultsQuery', 'HdfResultsXsec',
+            'MeshSeriesAvailabilityError', 'MeshResultsSubset', 'HdfResultView', 'HdfResultsQuery', 'HdfResultsXsec',
             'HdfResultsBreach',
             'HdfResultsSediment', 'HdfResultsProducts', 'HdfPipe',
             'HdfPump', 'HdfInfiltration', 'HdfLandCover', 'HdfPlot',
@@ -586,7 +586,7 @@ __all__ = [
 
     # HDF handling
     'HdfBase', 'HdfCompletion', 'HdfBndry', 'HdfMesh', 'MeshCellPolygonError', 'HdfPlan', 'HdfProject',
-    'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'HdfResultView', 'HdfResultsPlan',
+    'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'MeshResultsSubset', 'HdfResultView', 'HdfResultsPlan',
     'HdfResultsProducts', 'HdfResultsQuery',
     'HdfResultsXsec', 'HdfResultsSediment',
     'HdfStruc', 'HdfStorageArea', 'HdfUtils', 'HdfXsec', 'HdfPump',

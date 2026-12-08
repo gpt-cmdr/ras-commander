@@ -95,7 +95,9 @@ from typing import (
     Iterator,
     List,
     Literal,
+    TYPE_CHECKING,
     Optional,
+    Sequence,
     Tuple,
     Union,
     overload,
@@ -131,6 +133,9 @@ from .HdfUtils import HdfUtils
 from ._raster_interpolation import (
     _build_interpolator, _nearest_grid_indices, _write_interpolated_raster,
 )
+
+if TYPE_CHECKING:
+    from ._results_subset import MeshResultsSubset
 
 gpd = optional_module("geopandas", "Returning GeoDataFrame results from HdfResultsMesh")
 xr = optional_module("xarray", "Returning xarray results from HdfResultsMesh")
@@ -4563,14 +4568,15 @@ class HdfResultsMesh:
     @staticmethod
     @log_call
     def write_cell_subset(
-        parent_plan_hdf: Union[str, Path],
+        parent_plan_hdf: Union[str, Path, int],
         child_plan_hdf: Union[str, Path],
-        parent_cell_ids,
+        parent_cell_ids: Union[Sequence[int], np.ndarray],
         mesh_name: str,
         *,
-        output_rows=None,
+        output_rows: Optional[Union[Sequence[int], np.ndarray]] = None,
         overwrite: bool = False,
-    ):
+        ras_object=None,
+    ) -> "MeshResultsSubset":
         """Write a mapping-only child plan HDF that keeps exact parent cells.
 
         The child holds one 2D area made of the selected physical parent cells
@@ -4595,7 +4601,9 @@ class HdfResultsMesh:
         HEC-RAS 6.6 plan HDFs.
 
         Args:
-            parent_plan_hdf: Read-only HEC-RAS 6.6 plan HDF (``.p##.hdf``).
+            parent_plan_hdf: Read-only HEC-RAS 6.6 plan HDF (``.p##.hdf``),
+                or a plan number (``2``, ``"02"`` or ``"p02"``) resolved through
+                ``ras_object.plan_df``.
             child_plan_hdf: New child plan HDF path; its folder must exist.
             parent_cell_ids: Explicit zero-based physical parent cell IDs. The
                 selection must form one region without holes or pinch points;
@@ -4604,6 +4612,8 @@ class HdfResultsMesh:
             output_rows: Zero-based rows of the parent ``Unsteady Time Series``
                 to keep, in the given order. ``None`` keeps every row.
             overwrite: Replace an existing child file.
+            ras_object: Project used to resolve a plan number. Defaults to the
+                global ``ras``. Not used when a path is given.
 
         Returns:
             MeshResultsSubset with parent and child hashes, counts, the
@@ -4624,6 +4634,14 @@ class HdfResultsMesh:
         """
         from ._results_subset import _write_cell_subset_results
 
+        if isinstance(parent_plan_hdf, (int, np.integer)) or (
+            isinstance(parent_plan_hdf, str)
+            and re.fullmatch(r"p?\d{1,2}", parent_plan_hdf.strip(), re.IGNORECASE)
+        ):
+            parent_plan_hdf = HdfResultsMesh._resolve_plan_number_hdf(
+                parent_plan_hdf, ras_object
+            )
+
         return _write_cell_subset_results(
             parent_plan_hdf,
             child_plan_hdf,
@@ -4632,3 +4650,20 @@ class HdfResultsMesh:
             output_rows,
             overwrite,
         )
+
+    @staticmethod
+    def _resolve_plan_number_hdf(plan_number, ras_object=None) -> Path:
+        """Resolve a plan number to its results HDF through ``plan_df``."""
+        from ..RasPrj import ras as global_ras
+
+        ras_obj = ras_object or global_ras
+        ras_obj.check_initialized()
+        number = int(str(plan_number).strip().lower().lstrip("p"))
+        plan_df = ras_obj.plan_df
+        rows = plan_df[plan_df["plan_number"].astype(str).str.lstrip("0") == str(number)]
+        if rows.empty:
+            raise ValueError(f"Plan {plan_number!r} not found in plan_df")
+        hdf_path = rows.iloc[0].get("HDF_Results_Path")
+        if hdf_path is None or pd.isna(hdf_path):
+            raise FileNotFoundError(f"Plan {plan_number!r} has no results HDF")
+        return Path(str(hdf_path))
