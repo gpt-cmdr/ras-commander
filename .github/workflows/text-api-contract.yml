@@ -102,6 +102,7 @@ jobs:
           tests/test_hdf_coastal_native_contract.py
           tests/test_resultsparser_write_attr_precheck.py
           tests/test_results_parser_fatal_records.py
+          tests/test_rasdocker.py
           tests/test_file_description_blocks.py
           tests/test_hdf_xsec_legacy_schema.py
           tests/test_ras_terrain_create_hdf.py
