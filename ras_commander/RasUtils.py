@@ -59,8 +59,8 @@ List of Functions in RasUtils:
 - rollback_geometry()        # Phase 2.1 - Restore from backup
 - validate_geometry_file_basic()  # Phase 2.1 - Basic validation
 - backup_files()             # Move files to timestamped Backup folder (safe deletion)
-- _read_description_block()  # Internal - Read BEGIN DESCRIPTION / END DESCRIPTION block
-- _write_description_block() # Internal - Write BEGIN DESCRIPTION / END DESCRIPTION block
+- _read_description_block()  # Internal - Read the file-level description block
+- _write_description_block() # Internal - Write the file-level description block
 
 """
 import os
@@ -2051,13 +2051,156 @@ class RasUtils:
             logger.error(f"Error validating geometry file {geom_file}: {e}")
             return False
 
+    # File-level description markers HEC-RAS writes, by file type. Geometry
+    # files use ``BEGIN GEOM DESCRIPTION:`` and unsteady flow files use
+    # ``BEGIN FILE DESCRIPTION:``; a plain ``BEGIN DESCRIPTION:`` block in a
+    # geometry file belongs to a cross section or structure, not to the file.
+    _FILE_DESCRIPTION_MARKERS = (
+        (re.compile(r'^\.g\d{2}$', re.IGNORECASE), 'GEOM DESCRIPTION'),
+        (re.compile(r'^\.u\d{2}$', re.IGNORECASE), 'FILE DESCRIPTION'),
+    )
+    # Records that may precede the file-level description block.
+    _DESCRIPTION_HEADER_KEYS = (
+        'Geom Title=', 'Flow Title=', 'Plan Title=', 'Program Version=',
+        'Viewing Rectangle=',
+    )
+
+    @staticmethod
+    def _description_marker(file_path: Union[str, Path]) -> str:
+        """Return the file-level description marker for a HEC-RAS text file.
+
+        ``'GEOM DESCRIPTION'`` for geometry (.g##), ``'FILE DESCRIPTION'`` for
+        unsteady flow (.u##), and ``'DESCRIPTION'`` otherwise (plan files).
+        """
+        suffix = Path(file_path).suffix
+        for pattern, marker in RasUtils._FILE_DESCRIPTION_MARKERS:
+            if pattern.match(suffix):
+                return marker
+        return 'DESCRIPTION'
+
+    @staticmethod
+    def _is_description_line(line: str, word: str, marker: str) -> bool:
+        """True for ``<word> <marker>`` with or without the trailing colon."""
+        stripped_upper = line.strip().upper()
+        return stripped_upper in (f'{word} {marker}:', f'{word} {marker}')
+
+    @staticmethod
+    def _leading_header_end(lines: List[str], extra_keys: Tuple[str, ...] = ()) -> int:
+        """Index of the first line after the file's leading header records.
+
+        The leading header is the run of title / ``Program Version`` /
+        ``Viewing Rectangle`` records (and blank lines) at the top of the file.
+        Returns the index just after the last such record, or 0 if none.
+        """
+        keys = RasUtils._DESCRIPTION_HEADER_KEYS + tuple(extra_keys)
+        end = 0
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(keys):
+                end = i + 1
+                continue
+            break
+        return end
+
+    @staticmethod
+    def _find_description_blocks(
+        lines: List[str], marker: str
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """Locate the native and legacy file-level description blocks.
+
+        Returns ``(native, legacy)``, each a ``(begin_idx, end_idx)`` pair or
+        ``None``. For ``marker='DESCRIPTION'`` (plan files) ``native`` is the
+        first plain block and ``legacy`` is always ``None``.
+
+        For geometry and unsteady markers, ``native`` is the first
+        ``BEGIN <marker>:`` block, so the description of a cross section or
+        structure is never mistaken for the file's. ``legacy`` is a plain
+        ``BEGIN DESCRIPTION:`` block that is the first record after the
+        leading header. Earlier ras-commander releases wrote the file
+        description in that form, including into files that already held a
+        native block, so a file can contain both.
+        """
+        def _block_from(start: int, block_marker: str) -> Optional[Tuple[int, int]]:
+            for j in range(start + 1, len(lines)):
+                if RasUtils._is_description_line(lines[j], 'END', block_marker):
+                    return start, j
+            return None
+
+        native = None
+        in_component_block = False
+        for i, line in enumerate(lines):
+            if in_component_block:
+                # Free text of a cross section or structure description can
+                # contain a literal native marker; never match inside it.
+                if RasUtils._is_description_line(line, 'END', 'DESCRIPTION'):
+                    in_component_block = False
+                continue
+            if RasUtils._is_description_line(line, 'BEGIN', marker):
+                native = _block_from(i, marker)
+                break
+            if marker != 'DESCRIPTION' and RasUtils._is_description_line(
+                line, 'BEGIN', 'DESCRIPTION'
+            ):
+                in_component_block = True
+
+        legacy = None
+        if marker != 'DESCRIPTION':
+            header_end = RasUtils._leading_header_end(lines)
+            for i in range(header_end, len(lines)):
+                line = lines[i]
+                if not line.strip():
+                    continue
+                if RasUtils._is_description_line(line, 'BEGIN', 'DESCRIPTION'):
+                    legacy = _block_from(i, 'DESCRIPTION')
+                break
+
+        return native, legacy
+
+    @staticmethod
+    def _find_description_block(
+        lines: List[str], marker: str
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Locate the file-level description block to read.
+
+        Returns ``(begin_idx, end_idx)`` of the block, or ``(None, None)`` when
+        the file has none (or the block is not closed). When a geometry or
+        unsteady file holds both a legacy plain header block and a native
+        block, the legacy block is returned: earlier releases could only have
+        written it after the native block existed, so it holds the most
+        recent description (see :meth:`_find_description_blocks`).
+        """
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        block = legacy or native
+        if block is None:
+            return None, None
+        return block
+
+    @staticmethod
+    def _description_from_text(text: str, file_path: Union[str, Path]) -> str:
+        """Return the file-level description from already-read file text.
+
+        Uses the same rules as :meth:`_read_description_block`; ``file_path``
+        only selects the marker by extension.
+        """
+        lines = text.splitlines()
+        marker = RasUtils._description_marker(file_path)
+        begin_idx, end_idx = RasUtils._find_description_block(lines, marker)
+        if begin_idx is None:
+            return ""
+        return '\n'.join(line.strip() for line in lines[begin_idx + 1:end_idx])
+
     @staticmethod
     def _read_description_block(file_path: Union[str, Path]) -> str:
         """
-        Read the BEGIN DESCRIPTION / END DESCRIPTION block from any HEC-RAS text file.
+        Read the file-level description block from a HEC-RAS text file.
 
-        HEC-RAS uses the same description block format in plan (.p##), geometry (.g##),
-        unsteady (.u##), and steady flow (.f##) files.
+        The block markers depend on the file type: ``BEGIN GEOM DESCRIPTION:``
+        in geometry (.g##) files, ``BEGIN FILE DESCRIPTION:`` in unsteady flow
+        (.u##) files, and ``BEGIN DESCRIPTION:`` in plan (.p##) and other
+        files. In a geometry file a plain ``BEGIN DESCRIPTION:`` block is a
+        cross section's or structure's description and is not returned.
 
         Parameters:
             file_path (Union[str, Path]): Path to the HEC-RAS text file.
@@ -2077,18 +2220,12 @@ class RasUtils:
             logger.error(f"Error reading file {file_path}: {e}")
             return ""
 
-        description_lines = []
-        in_description = False
-        for line in lines:
-            stripped_upper = line.strip().upper()
-            if stripped_upper in ('BEGIN DESCRIPTION:', 'BEGIN DESCRIPTION'):
-                in_description = True
-            elif stripped_upper in ('END DESCRIPTION:', 'END DESCRIPTION'):
-                break
-            elif in_description:
-                description_lines.append(line.strip())
+        marker = RasUtils._description_marker(file_path)
+        begin_idx, end_idx = RasUtils._find_description_block(lines, marker)
+        if begin_idx is None:
+            return ""
 
-        return '\n'.join(description_lines)
+        return '\n'.join(line.strip() for line in lines[begin_idx + 1:end_idx])
 
     @staticmethod
     def _write_description_block(
@@ -2097,11 +2234,16 @@ class RasUtils:
         title_keyword: str
     ) -> bool:
         """
-        Write a BEGIN DESCRIPTION / END DESCRIPTION block into any HEC-RAS text file.
+        Write the file-level description block into a HEC-RAS text file.
 
-        If an existing description block is found, it is replaced in place.
-        If no description block exists, a new one is inserted after the title and
-        Program Version lines.
+        The block markers depend on the file type (see
+        :meth:`_read_description_block`). An existing file-level block is
+        replaced in place; descriptions of cross sections and structures are
+        never touched. A plain ``BEGIN DESCRIPTION:`` header block written by
+        earlier ras-commander releases into a geometry or unsteady file is
+        rewritten with the native marker. If the file has no description, a
+        new block is inserted after the leading header records (title,
+        ``Program Version`` and, in geometry files, ``Viewing Rectangle``).
 
         Parameters:
             file_path (Union[str, Path]): Path to the HEC-RAS text file.
@@ -2125,29 +2267,29 @@ class RasUtils:
             logger.error(f"Error reading file {file_path}: {e}")
             return False
 
-        # Find existing description block
-        desc_start_idx = None
-        desc_end_idx = None
-        for i, line in enumerate(lines):
-            stripped_upper = line.strip().upper()
-            if stripped_upper.startswith('BEGIN DESCRIPTION'):
-                desc_start_idx = i
-            elif stripped_upper.startswith('END DESCRIPTION'):
-                desc_end_idx = i
-                break
+        marker = RasUtils._description_marker(file_path)
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        if native is not None and legacy is not None:
+            # Both a native block and a legacy plain header block written by
+            # an earlier release: drop the legacy block and replace the native
+            # one, so the file keeps a single, native description.
+            legacy_start, legacy_end = legacy
+            lines = lines[:legacy_start] + lines[legacy_end + 1:]
+            native, _ = RasUtils._find_description_blocks(lines, marker)
+        desc_start_idx, desc_end_idx = native or legacy or (None, None)
 
         # Prepare the new description block
         description_clean = description.rstrip()
         description_block = [
-            'BEGIN DESCRIPTION:\n',
+            f'BEGIN {marker}:\n',
             description_clean + '\n',
-            'END DESCRIPTION:\n'
+            f'END {marker}:\n'
         ]
 
         if desc_start_idx is not None and desc_end_idx is not None:
             # Replace existing description block in place
             new_lines = lines[:desc_start_idx] + description_block + lines[desc_end_idx + 1:]
-        else:
+        elif marker == 'DESCRIPTION':
             # Find insertion point: after title_keyword= and Program Version= lines
             last_header_idx = 0
             for i, line in enumerate(lines):
@@ -2155,6 +2297,13 @@ class RasUtils:
                 if stripped.startswith(f'{title_keyword}=') or stripped.startswith('Program Version='):
                     last_header_idx = max(last_header_idx, i)
             insertion_idx = last_header_idx + 1
+            new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
+        else:
+            # Insert after the leading header, past a blank separator line if
+            # there is one (HEC-RAS writes one before the geometry description).
+            insertion_idx = RasUtils._leading_header_end(lines, (f'{title_keyword}=',))
+            if insertion_idx < len(lines) and not lines[insertion_idx].strip():
+                insertion_idx += 1
             new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
 
         try:

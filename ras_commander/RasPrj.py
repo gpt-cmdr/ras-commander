@@ -1230,9 +1230,12 @@ class RasPrj:
                 if match:
                     unsteady_info[key] = match.group(1).strip()
 
-            # Extract description (case-insensitive, handles optional colon)
-            description_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-            unsteady_info['description'] = description_match.group(1).strip() if description_match else ''
+            # File-level description: BEGIN FILE DESCRIPTION:, or a legacy
+            # plain header block written by earlier ras-commander releases.
+            from .RasUtils import RasUtils
+            unsteady_info['description'] = RasUtils._description_from_text(
+                content, unsteady_file_path
+            ).strip()
 
         except Exception as e:
             logger.error(f"Error parsing unsteady file {unsteady_file_path}: {e}")
@@ -1939,9 +1942,14 @@ class RasPrj:
                             title_match = re.search(r'Geom Title=(.+)', content)
                             if title_match:
                                 geom_df.at[idx, 'geom_title'] = title_match.group(1).strip()
-                            desc_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-                            if desc_match:
-                                geom_df.at[idx, 'description'] = desc_match.group(1).strip()
+                            # File-level description (BEGIN GEOM DESCRIPTION:);
+                            # plain blocks belong to cross sections/structures.
+                            from .RasUtils import RasUtils
+                            description = RasUtils._description_from_text(
+                                content, geom_path
+                            ).strip()
+                            if description:
+                                geom_df.at[idx, 'description'] = description
                 except Exception as e:
                     logger.debug(f"Failed to extract title/description for {row['geom_file']}: {e}")
 
