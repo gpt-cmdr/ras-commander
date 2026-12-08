@@ -1259,6 +1259,65 @@ class TestDomainContainmentAudit:
         assert evidence["ok"] is False
         assert all(not hasattr(value, "geom_type") for value in evidence.values())
 
+    def test_breaklines_of_other_areas_are_not_audited(self, tmp_path):
+        # Breaklines are geometry-wide; one disjoint from this perimeter belongs
+        # to another 2D area (multi-area HEC example geometries).
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[
+                ("inside", [(200.0, 200.0), (800.0, 800.0)]),
+                ("other-area", [(2000.0, 2000.0), (2500.0, 2600.0)]),
+            ],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert result.ok, result.violations
+        assert result.checked_counts["breakline"] == 1
+
+    def test_boundary_connections_are_opt_in(self, tmp_path):
+        structures = [
+            ("perimeter-connection", [(0.0, 200.0), (0.0, 800.0)], "Connection", "MainArea", ""),
+            ("far-connection", [(1500.0, 200.0), (1500.0, 800.0)], "Connection", "MainArea", ""),
+            ("perimeter-lateral", [(1000.0, 200.0), (1000.0, 800.0)], "Lateral", "MainArea", ""),
+        ]
+        geom_text, _hdf_path = _write_containment_fixture(tmp_path, structures=structures)
+
+        default = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+        assert {v.feature_name for v in default.violations} == {
+            "perimeter-connection",
+            "far-connection",
+            "perimeter-lateral",
+        }
+
+        allowed = GeomMesh.audit_domain_containment(
+            geom_text, mesh_name="MainArea", allow_boundary_connections=True
+        )
+        reasons = {v.feature_name: v.reason for v in allowed.violations}
+        assert reasons == {
+            "far-connection": "outside_one_cell_boundary_band",
+            "perimeter-lateral": "outside_one_cell_inward_buffer",
+        }
+
+    def test_boundary_connection_option_does_not_shift_positional_arguments(self):
+        import inspect
+
+        # New options are appended in order, so existing positional calls keep
+        # their meaning: allow_boundary_connections, then max_midpoint_attempts
+        # (#852), then premesh_policy.
+        tails = {
+            GeomMesh.audit_domain_containment: ["allow_boundary_connections"],
+            GeomMesh.generate: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+            ],
+            GeomMesh.generate_all: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+            ],
+        }
+        for fn, tail in tails.items():
+            names = list(inspect.signature(fn).parameters)
+            assert names[-len(tail):] == tail, fn.__name__
+
     def test_boundary_condition_lines_do_not_fail_mesh_feature_gate(self, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(
             tmp_path,
@@ -3299,3 +3358,82 @@ def test_generate_escalates_from_requested_ratio(monkeypatch, breakline_geom_tex
     assert result.ok
     assert ratios == expected
     assert f"Ratio:{expected[0]:g}->{expected[1]:g}" in result.fixes_applied
+
+@pytest.mark.parametrize("budget", [None, 0, 2, 7])
+def test_generate_midpoint_budget_controls_ratio_escalation(monkeypatch, breakline_geom_text, budget):
+    breakline_geom_text.write_text(breakline_geom_text.read_text().replace("Storage Area=MainArea\n", "Storage Area=MainArea\nStorage Area Is2D=-1\n"))
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=True)
+    monkeypatch.setattr(geom_mesh_module, "_meshfv2d_takes_min_face_ratio", lambda ns: True)
+    ratios, repairs = [], []
+    limit = 5 if budget is None else budget
+
+    def compute(perimeter, seeds, breaklines, ratio, ns):
+        ratios.append(ratio)
+        mesh = FakeMesh()
+        if len(ratios) <= limit + 1:
+            mesh.MeshCompletionState = FakeMeshState(2, "MaxFacesPerCellExceeded")
+        return mesh
+
+    def repair(mesh, seeds, ns, **kwargs):
+        repairs.append(1)
+        return seeds + [MockPointM(25, 25)], 1, []
+
+    monkeypatch.setattr(geom_mesh_module, "_compute_mesh", compute)
+    monkeypatch.setattr(geom_mesh_module, "_autofix_max_faces", repair)
+    kwargs = {} if budget is None else {"max_midpoint_attempts": budget}
+    result = GeomMesh.generate(breakline_geom_text, max_iterations=limit + 2, **kwargs)
+    assert result.ok
+    assert len(repairs) == limit
+    assert ratios == [.05] * (limit + 1) + [.1]
+    assert result.max_midpoint_attempts == limit
+
+
+@pytest.mark.parametrize("value, error", [(-1, ValueError), (True, TypeError), (1.5, TypeError), ("5", TypeError), (None, TypeError)])
+def test_generate_invalid_midpoint_budget_before_path_resolution(value, error):
+    with pytest.raises(error, match="max_midpoint_attempts"):
+        GeomMesh.generate("missing.g01", max_midpoint_attempts=value)
+
+
+def test_generate_midpoint_provenance_on_early_exception(tmp_path):
+    geom = tmp_path / "missing.g01"
+    geom.write_text("Geom Title=Missing workspace\n")
+    result = GeomMesh.generate(geom, max_midpoint_attempts=9)
+    assert result.status == "exception"
+    assert result.max_midpoint_attempts == 9
+
+@pytest.mark.parametrize("adds_points", [True, False])
+def test_generate_midpoint_budget_respects_overall_limit(monkeypatch, breakline_geom_text, adds_points):
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=True)
+    monkeypatch.setattr(geom_mesh_module, "_meshfv2d_takes_min_face_ratio", lambda ns: True)
+    ratios = []
+    def compute(perimeter, seeds, breaklines, ratio, ns):
+        ratios.append(ratio)
+        mesh = FakeMesh()
+        mesh.MeshCompletionState = FakeMeshState(2, "MaxFacesPerCellExceeded")
+        return mesh
+    def repair(mesh, seeds, ns, **kwargs):
+        return seeds + ([MockPointM(25, 25)] if adds_points else []), int(adds_points), []
+    monkeypatch.setattr(geom_mesh_module, "_compute_mesh", compute)
+    monkeypatch.setattr(geom_mesh_module, "_autofix_max_faces", repair)
+    result = GeomMesh.generate(breakline_geom_text, max_iterations=2, max_midpoint_attempts=10)
+    assert result.status == "error"
+    assert result.iterations == 2
+    assert result.max_midpoint_attempts == 10
+    assert ratios == ([.05, .05] if adds_points else [.05, .1])
+
+
+@pytest.mark.parametrize("budget", [None, 0, 3])
+def test_generate_all_forwards_midpoint_budget(monkeypatch, breakline_geom_text, budget):
+    from ras_commander.geom.GeomMeshDataclasses import MeshResult
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=False)
+    captured = []
+
+    def generate(**kwargs):
+        captured.append(kwargs)
+        return MeshResult(mesh_name=kwargs["mesh_name"], status="complete")
+
+    monkeypatch.setattr(GeomMesh, "generate", generate)
+    kwargs = {} if budget is None else {"max_midpoint_attempts": budget}
+    results = GeomMesh.generate_all(breakline_geom_text, **kwargs)
+    assert len(results) == 1
+    assert captured[0]["max_midpoint_attempts"] == (5 if budget is None else budget)

@@ -5,13 +5,15 @@ import sys
 
 import pytest
 
-# Loading RasMapperLib (clr_bootstrap.load_clr) points GDAL_DATA, PROJ_LIB and
-# PROJ_DATA at HEC-RAS's bundled GDAL for the rest of the process. Its proj.db
-# is from another PROJ release, so GDAL-backed packages that read these
-# variables later in the same worker (rasterio, fiona, pyogrio) fail every
-# EPSG lookup. Restore the session's starting values after each test so test
-# order cannot matter; RasMapperLib is often loaded by a module-scoped fixture,
-# so a per-test snapshot would already include the change.
+# HEC-RAS's bundled proj.db is from another PROJ release, so GDAL-backed
+# packages (rasterio, fiona, pyogrio) fail every EPSG lookup once GDAL_DATA,
+# PROJ_LIB or PROJ_DATA point at it. The library's RasMapperLib loaders and
+# worker launchers restore these variables themselves
+# (_gdal_runtime.preserved_gdal_process_environment); the public
+# setup_gdal_bridge() APIs still configure the process on request. Restore the
+# session's starting values after each test as a backstop so test order cannot
+# matter. This cannot repair a leak on its own: rasterio reads PROJ_DATA and
+# PROJ_LIB once, when it is first imported.
 _GDAL_ENVIRONMENT = ("GDAL_DATA", "PROJ_LIB", "PROJ_DATA")
 _SESSION_GDAL_ENVIRONMENT = {name: os.environ.get(name) for name in _GDAL_ENVIRONMENT}
 

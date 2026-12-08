@@ -7,6 +7,9 @@ from typing import Iterator, List, Optional, Tuple
 _FAILURE_LINE = re.compile(
     r"^(?:(?:fatal )?error(?:\s*:|$)|"
     r"error\(s\) found\b|layer\s*=\s*error\s*$|"
+    # RasProcess reports an aborted operation as progress -100, for example
+    # after ``LAYER=Error``, even when the process exit code is zero.
+    r"progress\s*=\s*-100(?:\.0*)?\s*$|"
     r"error (?:processing geometry|completing geometry|writing geometry|"
     r"while writing file|cutting from terrain)\b|"
     r"(?:geometry|plan GIS data) writer failed\b|"

@@ -223,6 +223,8 @@ nav:
     - Overview: native-engine.md
     - Native Engine Compatibility: engine-compatibility.md
     - Engine Parity by Model: engine-parity.md
+    - Reproduce a 2D Mesh Across Runs: mesh-reproducibility.md
+    - Reproduce an HEC-RAS Unsteady Solve: hec-ras-reproducibility.md
     - HDF Engine:
       - Guide: https://rascommander.info/ras/native-engine/#hdf-engine
       - Performance: https://rascommander.info/fasthdf/performance/
