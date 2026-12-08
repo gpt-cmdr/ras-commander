@@ -6,15 +6,36 @@ import os
 import platform
 import subprocess
 import sys
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Dict, Iterator, Optional, Union
 
 from .LoggingConfig import get_logger
 
 logger = get_logger(__name__)
 
 _DLL_DIRECTORY_HANDLES = []
+
+# Process environment variables that HEC-RAS GDAL configuration rewrites.
+# GDAL/PROJ consumers in the same Python process read them too: rasterio picks
+# its PROJ data directory from PROJ_DATA/PROJ_LIB when it is first imported,
+# and HEC-RAS's proj.db comes from another PROJ release, so a leaked value
+# breaks every later EPSG lookup in rasterio, fiona, pyogrio, and pyproj.
+GDAL_PROCESS_ENVIRONMENT_NAMES = (
+    "GDAL_DATA",
+    "GDAL_DRIVER_PATH",
+    "PROJ_DATA",
+    "PROJ_LIB",
+    "PATH",
+)
+
+# Serializes environment scopes across threads. Without it, a scope entered
+# while another is active would capture that scope's temporary HEC-RAS values
+# and could restore them after the first scope had already restored the
+# caller's. Reentrant so a scope may nest inside another on the same thread.
+_GDAL_PROCESS_ENVIRONMENT_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -96,6 +117,49 @@ def _candidate_python_dirs(
         add(getattr(sys, "base_exec_prefix", None))
 
     return candidates
+
+
+def capture_gdal_process_environment() -> Dict[str, Optional[str]]:
+    """Return the current values of :data:`GDAL_PROCESS_ENVIRONMENT_NAMES`."""
+    return {name: os.environ.get(name) for name in GDAL_PROCESS_ENVIRONMENT_NAMES}
+
+
+def restore_gdal_process_environment(snapshot: Dict[str, Optional[str]]) -> None:
+    """Restore environment values captured by :func:`capture_gdal_process_environment`.
+
+    A variable that was absent when captured is removed again.
+    """
+    for name, value in snapshot.items():
+        if value is None:
+            os.environ.pop(name, None)
+        elif os.environ.get(name) != value:
+            os.environ[name] = value
+
+
+@contextmanager
+def preserved_gdal_process_environment() -> Iterator[Dict[str, Optional[str]]]:
+    """Restore the GDAL/PROJ process environment when the block exits.
+
+    HEC-RAS GDAL configuration must be visible while RasMapperLib assemblies
+    load or while a worker environment is copied, but it must not outlive that
+    step: other GDAL/PROJ bindings in the caller's process read the same
+    variables. Wrap configuration and the step that needs it in this block.
+
+    DLL search directories added with ``os.add_dll_directory`` are kept,
+    because native libraries already loaded from them cannot be unloaded.
+    Such directories do not shadow wheel-bundled GDAL/PROJ libraries, which
+    use distinct mangled names.
+
+    Scopes in different threads run one at a time, so overlapping native
+    calls cannot restore each other's temporary values. Keep the block short:
+    configuration plus the load or environment copy, not the native work.
+    """
+    with _GDAL_PROCESS_ENVIRONMENT_LOCK:
+        snapshot = capture_gdal_process_environment()
+        try:
+            yield snapshot
+        finally:
+            restore_gdal_process_environment(snapshot)
 
 
 def resolve_hecras_gdal_paths(hecras_dir: Union[str, Path]) -> GdalRuntimePaths:

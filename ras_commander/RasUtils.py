@@ -951,6 +951,249 @@ class RasUtils:
 
         if update_function:
             RasUtils.update_file(new_path, update_function, *args)
+
+    @staticmethod
+    @log_call
+    def relocate_project_reference(
+        prj_file: Union[str, Path],
+        entry_type: str,
+        old_reference: str,
+        new_reference: str,
+        *,
+        expected_target_sha256: str,
+        backup: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Relocate exactly one ``Plan File=`` reference in a project file.
+
+        Use this on a caller-owned writable copy of a delivered project whose
+        ``.prj`` points a plan at a nonstandard location (for example
+        ``Plan File=.\\delivered\\Model.p01``) after the plan file has been
+        placed beside the project as ``<project stem>.pNN``. The record is
+        rewritten to the canonical ``Plan File=pNN`` form. No initialized
+        ``RasPrj`` and no HEC-RAS installation are required, and the function
+        never searches for candidate files: every input is explicit.
+
+        Only the single matching project record changes. Every other project
+        byte, the text encoding, any BOM, and each original record terminator
+        (CRLF, LF or CR) are preserved. The plan file is never modified. The
+        new project bytes are staged beside the project, fsynced, read back,
+        and published with an atomic ``os.replace``.
+
+        Args:
+            prj_file: Path to the project ``.prj`` file (regular, non-symlink).
+            entry_type: Project record type. Only ``"Plan"`` is supported.
+            old_reference: Exact current record value after ``Plan File=``.
+                It must be relative, stay inside the project folder, and
+                name the same ``pNN`` identity as ``new_reference``.
+            new_reference: Canonical lowercase plan token, for example
+                ``"p01"``. The target file is ``<project stem>.<new_reference>``.
+            expected_target_sha256: SHA-256 of the target plan file. The
+                relocation is refused unless the target matches it before
+                and after publication.
+            backup: When True (default), write an exact byte copy of the
+                original project file to
+                ``<project folder>/Backup/<timestamp>_relocate_reference/``
+                before publication.
+
+        Returns:
+            Dict[str, Any]: JSON-compatible receipt with the project and target
+            paths, the before/after project SHA-256 values, the target
+            SHA-256, the detected encoding, and the backup path (or None).
+
+        Raises:
+            FileNotFoundError: If the project or target plan file is missing.
+            ValueError: For unsupported entry types, noncanonical or escaping
+                references, a target hash mismatch, a lossy encoding, a missing
+                or repeated old record, or a destination that is already
+                registered by another record.
+            RuntimeError: If the project or target changes during the
+                operation, or staged/published readback verification fails.
+
+        Example:
+            >>> import hashlib
+            >>> plan = Path("Model/Model.p01")
+            >>> sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            >>> receipt = RasUtils.relocate_project_reference(
+            ...     "Model/Model.prj", "Plan", r".\\delivered\\Model.p01", "p01",
+            ...     expected_target_sha256=sha,
+            ... )
+        """
+        import hashlib
+        import stat
+        import tempfile
+        from pathlib import PureWindowsPath
+
+        from ._ras_text import _split_ras_records
+        from .RasPrj import read_file_with_fallback_encoding
+
+        if entry_type != "Plan":
+            raise ValueError("Only explicit Plan reference relocation is supported")
+        if (
+            not isinstance(new_reference, str)
+            or re.fullmatch(r"p[0-9]{2}", new_reference) is None
+        ):
+            raise ValueError("New plan reference must be canonical lowercase pNN")
+        if (
+            not isinstance(old_reference, str)
+            or not old_reference
+            or any(char in old_reference for char in ("\r", "\n", "\x00"))
+        ):
+            raise ValueError("Old reference must be one explicit record value")
+        old_path = PureWindowsPath(old_reference)
+        if (
+            old_path.is_absolute()
+            or old_path.drive
+            or old_path.root
+            or ".." in old_path.parts
+        ):
+            raise ValueError(
+                f"Old reference escapes the project directory: {old_reference!r}"
+            )
+        old_token = old_path.name.lower()
+        if old_token == new_reference:
+            raise ValueError("Old reference is already the canonical new reference")
+        if not old_token.endswith("." + new_reference):
+            raise ValueError(
+                f"Relocation must preserve the plan identity {new_reference!r}; "
+                f"old reference names {old_path.name!r}"
+            )
+        if (
+            not isinstance(expected_target_sha256, str)
+            or re.fullmatch(r"[0-9a-fA-F]{64}", expected_target_sha256) is None
+        ):
+            raise ValueError(
+                "Expected target SHA-256 must contain 64 hexadecimal digits"
+            )
+
+        supplied = Path(prj_file)
+        if supplied.is_symlink() or not stat.S_ISREG(supplied.stat().st_mode):
+            raise ValueError(f"Project must be a regular non-symlink file: {supplied}")
+        project = supplied.resolve(strict=True)
+        if project.suffix.lower() != ".prj":
+            raise ValueError(f"Expected a project .prj file: {project}")
+        old_candidate = (project.parent / old_path.as_posix()).resolve(strict=False)
+        if not old_candidate.is_relative_to(project.parent):
+            raise ValueError("Old reference resolves outside the project directory")
+        target = project.with_suffix("." + new_reference)
+        if target.is_symlink() or not stat.S_ISREG(target.stat().st_mode):
+            raise ValueError(f"Target plan must be a regular non-symlink file: {target}")
+        if target.resolve(strict=True).parent != project.parent:
+            raise ValueError("Target plan escapes the project directory")
+
+        def _digest(path: Path) -> str:
+            result = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+                    result.update(block)
+            return result.hexdigest()
+
+        expected_hash = expected_target_sha256.lower()
+        actual_hash = _digest(target)
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"Target plan SHA-256 {actual_hash} differs from the expected "
+                f"{expected_hash}: {target}"
+            )
+
+        original = project.read_bytes()
+        _, encoding = read_file_with_fallback_encoding(project)
+        if encoding is None:
+            raise ValueError(f"Project encoding could not be detected: {project}")
+        text = original.decode(encoding, errors="strict")
+        if text.encode(encoding, errors="strict") != original:
+            raise ValueError(
+                f"Project encoding {encoding} does not round-trip the original bytes"
+            )
+
+        records = _split_ras_records(text)
+        prefix = entry_type + " File="
+        matches = [
+            index
+            for index, record in enumerate(records)
+            if record.rstrip("\r\n") == prefix + old_reference
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Old project reference must match exactly one complete record; "
+                f"found {len(matches)} for {prefix + old_reference!r}"
+            )
+        index = matches[0]
+        for other_index, record in enumerate(records):
+            content = record.rstrip("\r\n")
+            if other_index == index or not content.startswith(prefix):
+                continue
+            leaf = PureWindowsPath(content[len(prefix):].strip()).name.lower()
+            if leaf == new_reference or leaf.endswith("." + new_reference):
+                raise ValueError(
+                    f"New project reference {new_reference!r} is already "
+                    f"registered or ambiguous: {content!r}"
+                )
+
+        content = records[index].rstrip("\r\n")
+        terminator = records[index][len(content):]
+        updated = list(records)
+        updated[index] = prefix + new_reference + terminator
+        payload = "".join(updated).encode(encoding, errors="strict")
+
+        backup_path = None
+        if backup:
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+            backup_dir = project.parent / "Backup" / f"{timestamp}_relocate_reference"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / project.name
+            with backup_path.open("xb") as stream:
+                stream.write(original)
+            if backup_path.read_bytes() != original:
+                raise RuntimeError(f"Project backup readback failed: {backup_path}")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix="." + project.name + ".relocation-",
+            suffix=".tmp",
+            dir=project.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if temporary.read_bytes() != payload:
+                raise RuntimeError("Staged project readback differs from expected bytes")
+            shutil.copymode(project, temporary)
+            if project.read_bytes() != original or _digest(target) != expected_hash:
+                raise RuntimeError(
+                    "Project or target plan changed before relocation publication"
+                )
+            os.replace(temporary, project)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+        readback = project.read_bytes()
+        if readback != payload or _digest(target) != expected_hash:
+            raise RuntimeError("Published relocation or target plan readback failed")
+        logger.info(
+            f"Relocated {entry_type} reference {old_reference!r} -> "
+            f"{new_reference!r} in {project.name}"
+        )
+        return {
+            "schema": "ras-commander-project-reference-relocation/v1",
+            "project_file": str(project),
+            "entry_type": entry_type,
+            "old_reference": old_reference,
+            "new_reference": new_reference,
+            "target_file": str(target),
+            "target_sha256": expected_hash,
+            "project_before_sha256": hashlib.sha256(original).hexdigest(),
+            "project_after_sha256": hashlib.sha256(readback).hexdigest(),
+            "encoding": encoding,
+            "backup_file": str(backup_path) if backup_path else None,
+            "record_terminators_preserved": True,
+            "other_project_bytes_preserved": True,
+            "plan_bytes_unchanged": True,
+            "atomic_replace": True,
+        }
+
     @staticmethod
     @log_call
     def update_project_file(prj_file: Path, file_type: str, new_num: str, ras_object=None) -> None:

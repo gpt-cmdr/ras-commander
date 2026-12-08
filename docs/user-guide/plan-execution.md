@@ -37,7 +37,9 @@ diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
 diffusion-wave area through lateral structures. The CLI reports supported
 features and refusals for the specific bundle; see
 [Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
-project when comparing independent copies.
+project when comparing independent copies. For the plan stages fast-unsteady
+replaces and the features it supports next to the other native engines, see
+[Native engine compatibility](../engine-compatibility.md).
 
 ```python
 from pathlib import Path
@@ -120,6 +122,11 @@ finite-difference plans run in either CLI build.
   `engine_report.solver` records the solver that ran. RAS Commander does not
   pass `--solver`, so `compute_plan(engine="rust")` and
   `RasValidate.compare_engines()` run the CLI default, oneMKL.
+- **Keep one thread.** fast-unsteady 0.1.1-exp adds `--threads N` for the SWE-ELM face loops;
+  other routes run one worker. RAS Commander does not pass it. In the
+  [thread-scaling benchmark](../native-engine.md#unsteady-thread-scaling), every value above 1 was
+  slower on the qualified SWE-ELM plans (with bitwise-identical results), so one thread, the
+  default, is the recommended setting.
 - **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
   The CLI links it dynamically and cannot start without it, even for
   `capabilities`. RAS Commander passes its environment to the CLI unchanged.
@@ -300,9 +307,8 @@ and exact-plan quiescence confirmation; each phase does not receive a fresh
 timeout.
 
 `max_runtime=None` is the compatibility default. It does not add a deadline to
-the direct `Ras.exe` launcher wait. The existing 7,200-second bound for an
-asynchronous `RasUnsteady.exe` solver that outlives its launcher remains in
-place.
+the direct `Ras.exe` launcher wait or to an asynchronous `RasUnsteady.exe`
+solver that outlives its launcher; both are waited for until they exit.
 
 When an explicit deadline expires, ras-commander records the timeout and calls
 only `RasCmdr.cancel_plan_exact()` for that initialized project and plan. It
@@ -1028,20 +1034,21 @@ for line in msgs.split('\n'):
         print(f"⚠ {line}")  # Errors
 ```
 
-## Interactive Session Requirement
+## Windows session 0 and dialog monitoring
 
-On Windows, run `compute_plan()` from an interactive desktop session. Services,
-SSH sessions, and scheduled tasks that run without an interactive logon use
-session 0. There, HEC-RAS 7.0.2 stopped at a modal dialog ("The option to
-convert energy method bridges to cross sections with lids at runtime has been
-discontinued…") that no user could see and the dialog watchdog did not
-dismiss. Ras.exe never computed, and the call waited.
+Windows services, SSH sessions, and scheduled tasks can launch HEC-RAS in
+session 0. A hidden modal dialog can block a run there until the dialog is
+dismissed or the run times out.
 
-`compute_plan()` logs a warning when it starts a plan from session 0. It still
-launches the plan. Set `max_runtime` so such a run fails instead of waiting
-indefinitely. For unattended runs, use a scheduled task that runs as the
-signed-in user with an interactive logon, or a remote worker that launches into
-the user's desktop session (for example, PsExec with `session_id`).
+`RasCmdr.compute_plan()`, `RasPreprocess.preprocess_plan()`, and native
+`GeomPreprocessor.run_geometry_preprocessor()` warn before launching in
+session 0 without an active dialog watchdog. To require a running watchdog,
+install `pywin32` in the Python environment that launches HEC-RAS, keep
+`dialog_watchdog=True`, and pass `require_dialog_watchdog=True`. The launch
+then raises `RuntimeError` if the watchdog is disabled or cannot start.
+Run from an interactive Windows session if a user needs to dismiss dialogs.
+For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
+blocks HEC-RAS.
 
 ## Error Handling
 

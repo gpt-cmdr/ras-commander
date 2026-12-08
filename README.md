@@ -67,10 +67,10 @@ for installation, per-model comparisons, exact-match scopes and terrain-layout
 requirements. The engine's numerical modules are unchanged by this packaging
 extraction; existing timing observations are not new distribution benchmarks.
 
-## Experimental mesh engine (fast-mesh)
+## Mesh engine (fast-mesh, opt-in)
 
 HEC-RAS stays the default 2D mesh engine. `GeomMeshEngine.build_mesh(engine="fast-mesh")`
-opts in to the experimental `ras-commander-fast-mesh` engine, which reproduces the
+opts in to the released `ras-commander-fast-mesh` engine, which reproduces the
 HEC-RAS 7.0.1 or RAS2025 mesher rules. It is independent of HEC and is not official
 HEC software. `engine="auto"` uses it only for a project that has been qualified and
 approved:
@@ -85,8 +85,11 @@ if report.equivalent:
 
 Run the validation on your own project before relying on the engine. If it finds a
 gap, file an issue or PR with the gap report it writes; the report holds no project
-data by default. The `fast-mesh` extra is pending the package's first PyPI release. See
-[Experimental mesh engine](https://rascommander.info/ras/native-engine/#mesh-engine).
+data by default. Install it with `pip install "ras-commander[fast-mesh]"` (published on
+[PyPI](https://pypi.org/project/ras-commander-fast-mesh/) and
+[crates.io](https://crates.io/crates/ras-commander-fast-mesh), source at
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)). See
+[Mesh engine (fast-mesh)](https://rascommander.info/ras/native-engine/#mesh-engine).
 
 ## Docker, Slurm, and Apptainer
 
@@ -285,6 +288,7 @@ Install only what you need using pip extras:
 | `usgs` | USGS gauge data (dataretrieval) | `pip install ras-commander[usgs]` |
 | `notebooks` | Example notebook deps (rasterio, pyproj, aiohttp, dataretrieval) | `pip install ras-commander[notebooks]` |
 | `dss` | DSS file operations (pyjnius; requires Java JRE/JDK 8+) | `pip install ras-commander[dss]` |
+| `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.1,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
 | `precip-huc12` | HUC12 watershed boundaries (pygeohydro) | `pip install ras-commander[precip-huc12]` |
 
 Combine extras as needed: `pip install ras-commander[notebooks,usgs,dss]`
