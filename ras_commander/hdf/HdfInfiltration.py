@@ -904,6 +904,12 @@ class HdfInfiltration:
         metadata, classification IDs, and RASMapper save semantics. The
         returned DataFrame exposes ``classification_hdf_path``,
         ``backup_path``, and ``recompute_required`` in ``.attrs``.
+
+        The edit runs in a separate Python process that loads the HEC-RAS
+        ``bin64`` HDF5 runtime, so an HDF5 library already loaded by h5py
+        does not affect it. A failed edit restores the original sidecar
+        before the error propagates. Native failures raise ``RuntimeError``
+        with the failing call and the end of the worker's stderr.
         """
         if ras_object is None:
             from ..RasPrj import ras as ras_object

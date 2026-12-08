@@ -17,6 +17,7 @@ import subprocess
 import time
 import re
 from .LoggingConfig import get_logger
+from ._time_budget import validate_time_limit
 from ._ras_text import _write_ras_text
 
 logger = get_logger(__name__)
@@ -42,7 +43,9 @@ class BcoMonitor:
         project_name: Project name (without extension)
         signal_string: String to detect in .bco for early termination
         check_interval: Seconds between .bco file polls (default: 0.5)
-        max_wait_seconds: Maximum wait time before timeout (default: 300)
+        max_wait_seconds: Optional maximum wait time in seconds. ``None``
+            (default) sets no time limit; monitoring ends when the signal
+            appears, the process exits, or a blocking condition is found.
         message_callback: Optional callback for new messages
         blocking_condition: Optional callback returning a diagnostic when a
             known modal condition prevents progress
@@ -67,7 +70,7 @@ class BcoMonitor:
     project_name: str
     signal_string: str = "Starting Unsteady Flow Computations"
     check_interval: float = 0.5
-    max_wait_seconds: float = 300.0
+    max_wait_seconds: Optional[float] = None
 
     # Optional callback for streaming messages
     message_callback: Optional[Callable[[str], None]] = None
@@ -89,6 +92,11 @@ class BcoMonitor:
 
     def __post_init__(self):
         """Initialize paths and validate configuration."""
+        # None means no time limit; reject invalid explicit limits up front
+        # rather than reporting an immediate (or never-ending) timeout later.
+        self.max_wait_seconds = validate_time_limit(
+            self.max_wait_seconds, "max_wait_seconds"
+        )
         self.bco_file = self.project_path / f"{self.project_name}.bco{self.plan_number}"
         logger.debug(f"BcoMonitor initialized for {self.bco_file.name}")
 
@@ -163,7 +171,11 @@ class BcoMonitor:
             - File is read incrementally to minimize I/O overhead
         """
         self.execution_start_time = time.time()
-        deadline = time.monotonic() + float(self.max_wait_seconds)
+        deadline = (
+            float("inf")
+            if self.max_wait_seconds is None
+            else time.monotonic() + float(self.max_wait_seconds)
+        )
 
         logger.info(f"Monitoring {self.bco_file.name} for '{self.signal_string}' signal...")
 

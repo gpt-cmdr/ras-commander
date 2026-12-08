@@ -72,6 +72,11 @@ INFILTRATION_PRODUCTS = {
 }
 
 
+def GeomParser_type_code(line: str) -> str:
+    """Section type code of a ``Type RM Length L Ch R =`` header (``"1"``..``"6"``)."""
+    return line.split("=", 1)[1].split(",", 1)[0].strip()
+
+
 def _semantic(value):
     """Preserve values while ignoring fixed-string width and compound padding."""
     if isinstance(value, np.ndarray):
@@ -95,6 +100,24 @@ def _semantic(value):
 
 def _digest(value) -> str:
     return hashlib.sha256(repr(_semantic(value)).encode("utf-8")).hexdigest()
+
+
+def _calibration_skeleton(value, *, blank_names=False) -> bool:
+    """Recognize a base-only table with no numeric Manning overrides."""
+    names = ("Land Cover Name", "Base Manning's n Value")
+    if (
+        value.ndim != 1
+        or value.dtype.names != names
+        or value.dtype[names[0]].kind != "S"
+        or value.dtype[names[1]].kind != "f"
+        or not np.isnan(value[names[1]]).all()
+    ):
+        return False
+    classes = [bytes(name).rstrip(b"\x00") for name in value[names[0]]]
+    if blank_names:
+        return len(classes) <= 1 and not any(classes)
+    # Duplicate class names do not establish an unambiguous native skeleton.
+    return len(classes) == len(set(classes))
 
 
 def _projection_equal(before, after) -> bool:
@@ -313,24 +336,43 @@ def snapshot(
         "native_perimeters": {},
         "contract_qualified": True,
     }
-    result["features"]["Geometry/Structures"] += sum(
-        line.startswith(
-            ("SA/2D Area Conn=", "Bridge Culvert-", "IW Pilot Flow=", "Lat Struct=")
-        )
+    # HEC-RAS writes one Geometry/Structures/Attributes row per structure:
+    # bridges and culverts (``Bridge Culvert-``, section types 2-4), inline
+    # structures (``IW Pilot Flow=``, type 5), lateral structures (type 6
+    # sections, which carry no other marker line) and connections.
+    lateral_structures = sum(
+        line.startswith("Type RM Length L Ch R =")
+        and GeomParser_type_code(line) == "6"
         for line in lines
     )
+    bridge_culverts = sum(line.startswith("Bridge Culvert-") for line in lines)
+    result["features"]["Geometry/Structures"] += (
+        bridge_culverts
+        + lateral_structures
+        # ``SA/2D Area Conn=`` and ``Lat Struct=`` do not occur in native
+        # geometries; they stay recognized so such text is never under-counted.
+        + sum(
+            line.startswith(("SA/2D Area Conn=", "IW Pilot Flow=", "Lat Struct="))
+            for line in lines
+        )
+    )
+    # Native 7.0.2 builds Structures/Property Tables for bridges and culverts
+    # only; inline, lateral and connection structures have none.
+    result["bridge_culverts"] = bridge_culverts
     # A malformed structure block can lack its normal feature marker. Only
     # ordinary cross-section type 1 is understood in the structure-free scope.
     from .GeomParser import GeomParser
 
-    unsupported_sections = any(
+    section_types = {
         GeomParser.extract_keyword_value(line, "Type RM Length L Ch R")
         .split(",", 1)[0]
         .strip()
-        != "1"
         for line in lines
         if line.startswith("Type RM Length L Ch R =")
-    )
+    }
+    unsupported_sections = bool(section_types - {"1"})
+    # Only 1D culverts, bridges and multiple openings have family curves here.
+    result["requires_1d_structure_curves"] = bool(section_types & {"2", "3", "4"})
     # Metadata helper includes storage areas; only authored Is2D=-1 blocks belong
     # in the required mesh contract, including an invalid empty seed block.
     from .GeomStorage import GeomStorage
@@ -464,7 +506,13 @@ def snapshot(
                     )
         for path in ("Projection", CALIBRATION):
             if path in hdf:
-                result["inputs"][path] = _digest(read_typed(hdf[path]))
+                value = read_typed(hdf[path])
+                if path == CALIBRATION and _calibration_skeleton(value, blank_names=True):
+                    # Native preprocessing can populate class names in an empty
+                    # base-only skeleton. Keep authored/region tables exact.
+                    result["calibration_skeleton_dtype"] = value.dtype
+                else:
+                    result["inputs"][path] = _digest(value)
                 if path == "Projection":
                     result["projections"][path] = read_typed(hdf[path])
         # Refinement regions are HDF-only authored input, including when the
@@ -534,7 +582,6 @@ def invalidate_products(hdf_path: Path) -> list[str]:
             "Geometry/GeomPreprocess",
             "Geometry/Cross Sections/Property Tables",
             "Geometry/Cross Sections/Flow Distribution",
-            "Geometry/Structures/Property Tables",
         ]
         for path in ("Geometry/Boundary Condition Lines", "Geometry/Reference Lines"):
             paths.extend(
@@ -571,6 +618,23 @@ def invalidate_products(hdf_path: Path) -> list[str]:
                 del hdf[path]
                 removed.append(path)
     return removed
+
+
+def _empty_face_perimeter(area: h5py.Group) -> bool:
+    """Return whether native output stores no face intermediate points.
+
+    HEC-RAS 7.0.1 writes ``Faces Perimeter Values`` as an empty ``(0, 0)``
+    dataset when no face has intermediate points, for example a rectangular
+    perimeter whose corners all become facepoints. Accept that empty layout,
+    or ``(0, 2)``, only when every packed ``Faces Perimeter Info`` count is zero.
+    """
+    values = area.get("Faces Perimeter Values")
+    info = area.get("Faces Perimeter Info")
+    if not isinstance(values, h5py.Dataset) or not isinstance(info, h5py.Dataset):
+        return False
+    if values.shape not in ((0, 0), (0, 2)) or info.ndim != 2 or info.shape[1] != 2:
+        return False
+    return info.dtype.kind in "iu" and not np.any(read_typed(info)[:, 1])
 
 
 def _topology_issues(area: h5py.Group) -> list[str]:
@@ -730,7 +794,11 @@ def _topology_issues(area: h5py.Group) -> list[str]:
             issues.append("Faces NormalUnitVector and Length: face-coordinate mismatch")
 
     info = read("Faces Perimeter Info", nf, 2, integer=True)
-    values = read("Faces Perimeter Values", columns=2)
+    values = (
+        np.empty((0, 2))
+        if _empty_face_perimeter(area)
+        else read("Faces Perimeter Values", columns=2)
+    )
     if info is not None and values is not None:
         counts = info[:, 1]
         if (
@@ -778,12 +846,41 @@ def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -
     )
 
 
+# HEC-RAS-written interior cell centers can differ from the native
+# ``Cell Points`` they were generated from by one float64 ULP at the area's
+# coordinate magnitude. Observed in the public Weise_2D example (SI flume,
+# coordinates 0-16.45 m): 1,977 of 2,702 centers in the HEC-RAS 6.6 file and
+# 1,963 in a HEC-RAS 7.0.1 regeneration, max |difference| 3.55e-15 m. Larger
+# differences still fail, so a moved or substituted seed is still detected.
+_CENTER_BINDING_ULPS = 2
+
+
+def _centers_bind_seeds(centers: np.ndarray, seeds: np.ndarray) -> bool:
+    """True when interior centers equal native seeds up to the ULP allowance.
+
+    The allowance is absolute, measured at the largest coordinate magnitude of
+    the seeds (at least 1.0 CRS unit), not per element: a 1-ULP rounding of a
+    16 m coordinate is many ULPs of a 0.025 m one.
+    """
+    if centers.shape != seeds.shape:
+        return False
+    if np.array_equal(centers, seeds):
+        return True
+    if not (np.all(np.isfinite(centers)) and np.all(np.isfinite(seeds))):
+        return False
+    magnitude = max(1.0, float(np.max(np.abs(seeds))) if seeds.size else 1.0)
+    tolerance = _CENTER_BINDING_ULPS * np.spacing(magnitude)
+    return bool(np.max(np.abs(centers - seeds)) <= tolerance)
+
+
 def _mesh_binding_issues(
     area: h5py.Group, seeds: np.ndarray, ring: np.ndarray
 ) -> list[str]:
     """Bind native float64 coordinates to current text in its CRS and units.
 
-    Interior rows match current native computation points exactly. The caller
+    Interior rows match current native computation points within
+    ``_CENTER_BINDING_ULPS`` float64 ULPs at the area's coordinate magnitude
+    (see ``_centers_bind_seeds``). The caller
     validates that regenerated seed mirror against current text at one float64
     ULP for native decimal parsing; no incoming parent mirror is used.
     Remaining rows are native
@@ -801,7 +898,7 @@ def _mesh_binding_issues(
     points = read_typed(area["FacePoints Coordinate"])
     if any(v.dtype.kind != "f" or v.dtype.itemsize != 8 for v in (centers, points)):
         return ["mesh coordinates: unsupported native coordinate precision"]
-    if not np.array_equal(centers[: len(seeds)], seeds):
+    if not _centers_bind_seeds(centers[: len(seeds)], seeds):
         issues.append(
             "Cells Center Coordinate: interior centers differ from authored computation points"
         )
@@ -846,6 +943,8 @@ def _mesh_binding_issues(
         return issues + [
             "Faces Perimeter Values: unsupported native coordinate precision"
         ]
+    if _empty_face_perimeter(area):
+        values = values.reshape(0, 2)
     values = values - origin
     if not np.all(shapely.covers(domain, shapely.points(values))):
         issues.append("Faces Perimeter Values: points outside authored perimeter")
@@ -907,6 +1006,16 @@ def validate(
     if hdf_path.stat().st_mtime < started - 2:
         missing.append("geometry HDF not freshly written")
     with h5py.File(hdf_path, "r") as hdf:
+        if "calibration_skeleton_dtype" in expected:
+            if (
+                CALIBRATION not in hdf
+                or not isinstance(hdf[CALIBRATION], h5py.Dataset)
+                or not _calibration_skeleton(read_typed(hdf[CALIBRATION]))
+                # Native preprocessing can expand name storage without changing values.
+                or hdf[CALIBRATION].dtype["Base Manning's n Value"]
+                != expected["calibration_skeleton_dtype"]["Base Manning's n Value"]
+            ):
+                changed.append(CALIBRATION)
         for path, digest in expected["inputs"].items():
             same = path in hdf and (
                 _projection_equal(expected["projections"][path], read_typed(hdf[path]))
@@ -1107,6 +1216,10 @@ def validate(
                 ("FacePoints Face and Orientation Values", None, 2),
                 ("FacePoints Is Perimeter", len(points), None),
             ):
+                if topology == "Faces Perimeter Values" and _empty_face_perimeter(
+                    hdf[path]
+                ):
+                    continue
                 require(f"{path}/{topology}", rows, columns)
             topology_issues = _topology_issues(hdf[path])
             missing.extend(f"{path}/{issue}" for issue in topology_issues)
@@ -1264,8 +1377,10 @@ def validate(
                 )
                 pair(path, "Terrain Profiles", count, 2)
             elif path.endswith("Structures"):
-                if f"{path}/Property Tables" not in hdf or not len(
-                    hdf[f"{path}/Property Tables"]
+                # Only bridges and culverts get native property tables.
+                if expected.get("bridge_culverts", count) and (
+                    f"{path}/Property Tables" not in hdf
+                    or not len(hdf[f"{path}/Property Tables"])
                 ):
                     missing.append(f"{path}/Property Tables")
         if expected["manning_regions"]:
@@ -1292,6 +1407,12 @@ def validate(
                     active,
                     {i: region["areas"] for i, region in enumerate(interactions)},
                 )
+        # A culvert, bridge or multiple-opening section (types 2-4) needs
+        # family curves even when its ``Bridge Culvert-`` marker is absent.
+        if expected.get("requires_1d_structure_curves"):
+            path = "Geometry/Structures/Property Tables"
+            if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
+                missing.append(path)
     if expected["areas"]:
         changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
     evidence.update(inputs_preserved=not changed, products_complete=not missing)
