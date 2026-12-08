@@ -160,6 +160,30 @@ def test_staging_failure_keeps_the_original_seed_tables(tmp_path, monkeypatch):
         assert sorted(hdf[AREA]) == ["Attributes", "Cell Info", "Cell Points"]
 
 
+def test_swap_failure_restores_the_original_seed_tables(tmp_path, monkeypatch):
+    path = _seed_hdf(
+        tmp_path / "Model.g01.hdf",
+        {"Upper": [[0.0, 0.0]], "Lower": [[5.0, 5.0]]},
+    )
+    original = h5py.Group.move
+
+    def fail_on_points_swap(self, source, dest):
+        if source == "Cell Points (seed replacement)":
+            raise OSError("swap failed")
+        return original(self, source, dest)
+
+    monkeypatch.setattr(h5py.Group, "move", fail_on_points_swap)
+    with pytest.raises(OSError, match="swap failed"):
+        _replace_hdf_area_seeds(path, "Upper", [[1.0, 1.0], [2.0, 2.0]])
+    monkeypatch.undo()
+
+    blocks, info, points = _read_blocks(path)
+    assert info.tolist() == [[0, 1], [1, 1]]
+    assert points.tolist() == [[0.0, 0.0], [5.0, 5.0]]
+    with h5py.File(path, "r") as hdf:
+        assert sorted(hdf[AREA]) == ["Attributes", "Cell Info", "Cell Points"]
+
+
 def test_replacement_keeps_attributes_and_leaves_no_staging_datasets(tmp_path):
     path = _seed_hdf(
         tmp_path / "Model.g01.hdf",

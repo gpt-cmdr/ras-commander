@@ -2461,10 +2461,35 @@ def _replace_hdf_area_seeds(hdf_path: Path, mesh_name: str, cell_centers) -> int
                 if temp in group:
                     del group[temp]
             raise
-        for name, temp in staged:
-            if name in group:
-                del group[name]
-            group.move(temp, name)
+        # Swap with rollback: move each original aside, move the staged table
+        # into place, and delete the originals only after every move succeeds.
+        # Any failure restores the original pair under its normal names.
+        aside: list[tuple[str, str]] = []
+        placed: list[str] = []
+        try:
+            for name, temp in staged:
+                if name in group:
+                    original = f"{name} (seed replacement original)"
+                    if original in group:
+                        del group[original]
+                    group.move(name, original)
+                    aside.append((name, original))
+                group.move(temp, name)
+                placed.append(name)
+        except BaseException:
+            for name in placed:
+                if name in group:
+                    del group[name]
+            for name, original in aside:
+                if original in group and name not in group:
+                    group.move(original, name)
+            for _, temp in staged:
+                if temp in group:
+                    del group[temp]
+            raise
+        for _, original in aside:
+            if original in group:
+                del group[original]
     # Attributes is left as RASGeometry.Save() wrote it. Rewriting a compound
     # row through h5py re-encodes the native fixed-width Name field and can
     # drop its last character.
