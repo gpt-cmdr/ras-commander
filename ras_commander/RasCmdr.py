@@ -947,7 +947,7 @@ class RasCmdr:
         project_name: str,
     ) -> tuple[bool, Dict[str, Any]]:
         """Publish one plan's same-run evidence as a recoverable transaction."""
-        destination = Path(destination_folder).resolve(strict=False)
+        destination = RasUtils.safe_resolve(Path(destination_folder))
         normalized_plan = RasUtils.normalize_ras_number(plan_number)
         # Keep the hidden transaction path short enough for non-long-path
         # Windows installations. The destination promotion lock serializes
@@ -1257,7 +1257,9 @@ class RasCmdr:
         try:
             destination.mkdir(parents=True, exist_ok=True)
             for target in quarantine_targets:
-                if target.parent.resolve(strict=False) != destination:
+                if not RasUtils._same_location(
+                    target.resolve(strict=False).parent, destination
+                ):
                     raise ValueError(
                         f"Promotion artifact escapes destination: {target}"
                     )
@@ -1548,10 +1550,10 @@ class RasCmdr:
                 for plan_number in plan_numbers
             }
         )
-        destination = Path(project_folder).resolve(strict=False)
-        project_path = (
+        destination = RasUtils.safe_resolve(Path(project_folder))
+        project_path = RasUtils.safe_resolve(
             destination / f"{project_name}.prj"
-        ).resolve(strict=False)
+        )
         resolution_errors = []
         if not project_path.is_file():
             resolution_errors.append(
@@ -1595,12 +1597,12 @@ class RasCmdr:
             error.to_dict() for error in inventory.query_errors
         ]
         for plan_number in normalized_plans:
-            plan_path = (
+            plan_path = RasUtils.safe_resolve(
                 destination / f"{project_name}.p{plan_number}"
-            ).resolve(strict=False)
-            tmp_hdf_path = (
+            )
+            tmp_hdf_path = RasUtils.safe_resolve(
                 destination / f"{project_name}.p{plan_number}.tmp.hdf"
-            ).resolve(strict=False)
+            )
             if not plan_path.is_file():
                 resolution_errors.append(
                     {
@@ -1679,7 +1681,7 @@ class RasCmdr:
         project_name: str,
     ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         """Acquire one cooperative exact-create lock for shared promotion."""
-        destination = Path(project_folder).resolve(strict=False)
+        destination = RasUtils.safe_resolve(Path(project_folder))
         lock_path = destination / (
             f".{project_name}.ras-commander-promotion.lock"
         )
@@ -4606,7 +4608,11 @@ class RasCmdr:
             if dest_folder is not None:
                 dest_folder = Path(ras_obj.project_folder).parent / dest_folder if isinstance(dest_folder, str) else Path(dest_folder)
 
-                if dest_folder.resolve() == Path(ras_obj.project_folder).resolve():
+                # Identity check: compare real locations. safe_resolve()
+                # keeps a mapped drive letter, so H:\Model and its UNC
+                # target would compare unequal and overwrite_dest=True would
+                # delete the source project.
+                if RasUtils._same_location(dest_folder, ras_obj.project_folder):
                     logger.info("Destination folder matches the active project folder; executing in place.")
                     dest_folder = None
                     compute_ras = ras_obj
@@ -6312,6 +6318,14 @@ class RasCmdr:
 
             if dest_folder is not None:
                 dest_folder_path = Path(dest_folder)
+                if RasUtils._same_location(dest_folder_path, project_folder):
+                    error_msg = (
+                        f"Destination folder '{dest_folder_path}' is the active "
+                        "project folder. Choose a different dest_folder; the "
+                        "project folder is never removed or overwritten."
+                    )
+                    logger.error(error_msg)
+                    raise ValueError(error_msg)
                 if dest_folder_path.exists():
                     if overwrite_dest:
                         if not RasUtils.remove_with_retry(dest_folder_path, ras_object=None):
@@ -6629,7 +6643,7 @@ class RasCmdr:
                 worker_folder = Path(worker_ras.project_folder)
                 assigned_plan_numbers = worker_plan_numbers.get(worker_id, [])
                 retained_worker_folder = str(
-                    worker_folder.resolve(strict=False)
+                    RasUtils.safe_resolve(worker_folder)
                 )
                 worker_must_be_retained = (not promotion_allowed
                     or worker_id in unsafe_worker_ids
@@ -7227,6 +7241,15 @@ class RasCmdr:
             logger.info("Creating test folder: %s", compute_folder.name)
             logger.debug(f"Creating test folder path: {compute_folder}")
 
+            if RasUtils._same_location(compute_folder, project_folder):
+                error_msg = (
+                    f"Compute folder '{compute_folder}' is the active project "
+                    "folder. Choose a non-empty dest_folder_suffix; the "
+                    "project folder is never removed or overwritten."
+                )
+                logger.error(error_msg)
+                raise ValueError(error_msg)
+
             if compute_folder.exists():
                 if overwrite_dest:
                     release_native_sessions(compute_folder)
@@ -7387,7 +7410,7 @@ class RasCmdr:
             )
             artifact_files_copied = 0
             retained_test_folder = str(
-                compute_folder.resolve(strict=False)
+                RasUtils.safe_resolve(compute_folder)
             )
             if test_folder_unsafe_plan is not None:
                 for current_plan_number in execution_results:
