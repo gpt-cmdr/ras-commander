@@ -954,6 +954,7 @@ Compatibility aliases: `create` → `create_flow_file`, `known_ws` → `known_wa
         - is_windows_reserved_name
         - normalize_ras_number
         - perform_kdtree_query
+        - relocate_project_reference
         - remove_prj_entry
         - remove_with_retry
         - rename_prj_entry
@@ -990,6 +991,7 @@ Compatibility aliases: `create` → `create_flow_file`, `known_ws` → `known_wa
 | `get_next_number(folder, prefix)` | Find next available plan/geom number |
 | `update_plan_file(path, key, value)` | Update single key in plan file |
 | `update_project_file(prj_path, updates)` | Batch update .prj file |
+| `relocate_project_reference(prj, "Plan", old, "pNN", expected_target_sha256=...)` | Rewrite one delivered `Plan File=` path to canonical `pNN` on a project copy; byte-preserving, hash-gated, atomic, with backup |
 
 ##### Data Conversion
 
