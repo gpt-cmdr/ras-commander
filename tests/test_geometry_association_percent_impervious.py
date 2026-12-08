@@ -372,7 +372,10 @@ def test_native_percent_impervious_reaches_2d_cells(tmp_path):
     import pandas as pd
 
     from ras_commander import RasExamples, init_ras_project
+    from ras_commander._gdal_runtime import capture_gdal_process_environment
     from ras_commander.geom import GeomPreprocessor
+
+    caller_environment = capture_gdal_process_environment()
 
     try:
         project_dir = RasExamples.extract_project("Muncie", output_path=tmp_path)
@@ -421,6 +424,14 @@ def test_native_percent_impervious_reaches_2d_cells(tmp_path):
         percent_impervious_hdf_path=landcover,
         hecras_dir=install,
     )
+    # Native land-cover authoring loads RasMapperLib in this process and the
+    # association runs in a worker; neither may leave HEC-RAS's GDAL/PROJ
+    # configuration behind, or later rasterio EPSG lookups use its proj.db.
+    assert capture_gdal_process_environment() == caller_environment
+    import rasterio.crs
+
+    assert rasterio.crs.CRS.from_epsg(4326).to_epsg() == 4326
+
     association = RasMap.get_hdf_geometry_association(geometry_hdf)
     assert Path(association["percent_impervious_hdf_path"]) == landcover.resolve()
     assert Path(association["landcover_hdf_path"]) == landcover.resolve()

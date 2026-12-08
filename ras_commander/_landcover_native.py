@@ -1511,11 +1511,23 @@ def _launch_rasmapper_worker(
     The worker never imports h5py. It loads the HEC-RAS ``bin64`` HDF5 DLLs
     before RASMapperLib, so HDF.PInvoke cannot bind h5py's HDF5 build.
     """
-    from ._gdal_runtime import configure_rasmapper_gdal_bridge
+    from ._gdal_runtime import (
+        configure_rasmapper_gdal_bridge,
+        preserved_gdal_process_environment,
+    )
     from ._native_worker_environment import rasmapper_host_environment
 
     install = Path(install).absolute()
-    configure_rasmapper_gdal_bridge(install)
+    # The worker inherits the HEC-RAS GDAL environment; this process keeps its
+    # own, so GDAL/PROJ bindings imported here later still find their data.
+    original_sys_path = list(sys.path)
+    try:
+        with preserved_gdal_process_environment():
+            configure_rasmapper_gdal_bridge(install)
+            # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
+            worker_env = rasmapper_host_environment(1)
+    finally:
+        sys.path[:] = original_sys_path
     worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
     command = [sys.executable, "-I", str(worker), str(install), *arguments]
     # The wait has no time limit, so it must end exactly when the worker
@@ -1538,8 +1550,7 @@ def _launch_rasmapper_worker(
                     stderr=stderr_file,
                     timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS,
                     check=False,
-                    # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
-                    env=rasmapper_host_environment(1),
+                    env=worker_env,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(
