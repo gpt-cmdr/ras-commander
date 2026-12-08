@@ -49,6 +49,7 @@ jobs:
           tests/test_geom_mesh_fix_bc_conflicts_global.py
           tests/test_geom_mesh.py
           tests/test_geom_mesh_premesh_policy.py
+          tests/test_geom_mesh_seed_hdf_replacement.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py
@@ -68,6 +69,8 @@ jobs:
           tests/test_subdomain_split_lines.py
           tests/test_subdomain_breakouts.py
           tests/test_mesh_cell_subset_native.py
+          tests/test_mesh_results_subset.py
+          tests/test_mesh_results_subset_native.py
           tests/test_fast_hdf_packed_fallback.py
           tests/test_geom_preprocessor_contract.py
           tests/test_geom_mesh_1d_storage_area_metadata.py
@@ -102,6 +105,7 @@ jobs:
           tests/test_hdf_xsec_legacy_schema.py
           tests/test_ras_terrain_create_hdf.py
           tests/test_rasbco_logging.py
+          tests/test_geom_text_footprint.py
           tests/terrain_export_host_test.py -q
       - name: Check USGS Water Data translation without live HTTP
         run: >-

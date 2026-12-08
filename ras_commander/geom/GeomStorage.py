@@ -2229,13 +2229,19 @@ class GeomStorage:
         return result
 
     @staticmethod
+    def _format_breakline_value(val: float) -> str:
+        """Format one breakline coordinate exactly as it is written."""
+        col_w = GeomStorage.SURFACE_LINE_COLUMN
+        prec = GeomStorage._max_precision_for_field(val, col_w)
+        return f"{val:{col_w}.{prec}f}"
+
+    @staticmethod
     def _format_breakline_coord_lines(coords: List[tuple]) -> List[str]:
         """Format polyline XY pairs for BreakLine Polyline blocks.
 
         Uses 16-char right-justified fields with 4 values per line
         (2 coordinate pairs per line), matching HEC-RAS breakline format.
         """
-        col_w = GeomStorage.SURFACE_LINE_COLUMN
         vpl = GeomStorage.BREAKLINE_VALUES_PER_LINE
         lines = []
         flat_values = []
@@ -2244,10 +2250,7 @@ class GeomStorage:
 
         for i in range(0, len(flat_values), vpl):
             row_values = flat_values[i:i + vpl]
-            parts = []
-            for val in row_values:
-                prec = GeomStorage._max_precision_for_field(val, col_w)
-                parts.append(f"{val:{col_w}.{prec}f}")
+            parts = [GeomStorage._format_breakline_value(val) for val in row_values]
             lines.append("".join(parts) + "\n")
 
         return lines
@@ -2344,6 +2347,14 @@ class GeomStorage:
                 coords.append((x_coord, y_coord))
             if len(coords) < 2:
                 raise ValueError(f"Breakline {name!r} must contain at least two points")
+            # Compare the written fixed-width values so points that differ only
+            # below the serialized precision cannot produce a zero-length line.
+            written = [
+                tuple(GeomStorage._format_breakline_value(value) for value in point)
+                for point in coords
+            ]
+            if all(point == written[0] for point in written[1:]):
+                raise ValueError(f"Breakline {name!r} must have non-zero length")
 
             cell_sizes = {}
             for field_name in ("cell_size_near", "cell_size_far"):
@@ -2410,6 +2421,8 @@ class GeomStorage:
         Passing an empty ``breaklines`` sequence removes the collection.
         ``protection_radius`` accepts the native Boolean text encodings -1
         (enabled), 0 (disabled), and 1 (enabled), preserving the supplied value.
+        Each breakline must contain at least two distinct XY coordinates;
+        invalid collections are rejected before writing or creating a backup.
         """
         geom_file = Path(geom_file)
         if not geom_file.exists():

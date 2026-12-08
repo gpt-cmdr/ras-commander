@@ -467,7 +467,6 @@ nav:
       - "951 - Using eBFE Models: North Galveston Bay HMS + RAS Integration": notebooks/951_ebfe_north_galveston_bay.md
       - "952 - Using eBFE Models: Upper Guadalupe Cascaded Watersheds": notebooks/952_ebfe_upper_guadalupe_cascade.md
       - "953 - Using eBFE Models: Rio Hondo 1D Steady Collection": notebooks/953_ebfe_rio_hondo_steady_collection.md
-      - "954 - Using eBFE Models: Lake Maurepas Validation": notebooks/954_ebfe_lake_maurepas_validation.md
       - "955 - Using eBFE Models: Tickfaw Results-Ready Validation": notebooks/955_ebfe_tickfaw_validation.md
       - "956 - NextGen Hydrofabric Conflation Visual QA — Texas eBFE Shiloh Branch": notebooks/956_hydrofabric_conflation_visual_qa.md
       - "957 - Using eBFE Models: Spring River Validation": notebooks/957_ebfe_spring_river_validation.md
