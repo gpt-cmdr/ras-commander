@@ -36,6 +36,7 @@ Use the deepest traceback frame inside a Commander package, not the caller's cod
 |---|---|
 | `ras_commander` package | `gpt-cmdr/ras-commander` |
 | `hms_commander` package | `gpt-cmdr/hms-commander`. Shared DSS infrastructure belongs to `ras-commander` |
+| Experimental fast-mesh engine output (a mesh gap found by `RasEngineQualification.validate_mesh`) | `gpt-cmdr/ras-commander-fast-mesh`, created after its v0.1.0 release; until then `gpt-cmdr/ras-commander`. Start from the `write_gap_report` bundle, which holds no project data by default. The `GeomMeshEngine` and `RasEngineQualification` wrappers belong to `gpt-cmdr/ras-commander` |
 | RAS project MCP server | `gpt-cmdr/ras-commander-mcp` |
 | HMS project MCP server | `gpt-cmdr/hms-commander-mcp` |
 | Agent skill text | The repository that holds the canonical skill under `.claude/skills/`. The `ras-commander` Claude Code plugin (`ras-commander@ras-commander-plugin`) packages these sources; fix the source, not the bundle |

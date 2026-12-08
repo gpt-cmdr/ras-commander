@@ -38,6 +38,22 @@ def write_binary_mesh_inputs(
     max_staged_bytes=None,
 ):
     """Stage typed HDF arrays without constructing per-cell Python objects."""
+    from .RasFim import RasFim
+    RasFim.validate_2d_model(hdf_path)
+    return _write_binary_mesh_payloads(
+        hdf_path, output_folder, threads=threads, include_max=include_max,
+        include_vertex_elevations=include_vertex_elevations,
+        postprocessing_hdf=postprocessing_hdf,
+        corner_elevation_source=corner_elevation_source,
+        max_staged_bytes=max_staged_bytes)
+
+
+def _write_binary_mesh_payloads(
+    hdf_path, output_folder, *, threads=4, include_max=True,
+    include_vertex_elevations=False, postprocessing_hdf=None,
+    corner_elevation_source="auto", max_staged_bytes=None,
+):
+    """Write complete mesh payloads after the caller's dimensional admission."""
     import json
     import h5py
     import numpy as np
@@ -50,7 +66,6 @@ def write_binary_mesh_inputs(
     if corner_elevation_source not in ("auto", "geometry", "mapping_cache"):
         raise ValueError("corner_elevation_source must be auto, geometry or mapping_cache")
     root = Path(output_folder)
-    RasFim.validate_2d_model(path)
     with backend_scope("rust"):
         centers = HdfMesh.get_mesh_cell_points(
             path, include_ghost_cells=True, include_geometry=False
@@ -103,8 +118,7 @@ def write_binary_mesh_inputs(
                 raise FimUnsupportedError(f"Depth weighting needs stored FacePoints Elevation / FacePoint Elevation for {name!r}: {reason}")
             arrays = read_datasets(
                 source,
-                [prefix + field for field, _ in _BINARY_FIELDS.values()]
-                + ([summary.name] if summary is not None else []),
+                [prefix + field for field, _ in _BINARY_FIELDS.values()],
                 backend="rust",
                 threads=threads,
             )
@@ -140,10 +154,9 @@ def write_binary_mesh_inputs(
             if include_vertex_elevations:
                 stage("vertex_elevations", corner.require(), "<f4")
             if summary is not None:
-                values = np.asarray(arrays[summary.name], dtype="<f4")
-                if values.shape != (2, len(points)):
+                if summary.shape != (2, len(points)):
                     raise ValueError("Unsupported sloping Max profile dimensions")
-                max_values.append(np.ascontiguousarray(values[0]))
+                max_values.append({"dataset": summary.name})
             else:
                 max_values.append(None)
             metadata = dict(schema="ras-commander-sloping-mesh/1", arrays=descriptors)

@@ -8,6 +8,163 @@ rasterizes ownership through terrio, reconstructs sloping surfaces and maps
 pixels with bounded Rayon workers. Python manages requests and GeoTIFF delivery.
 Production mapping requires no HEC-RAS assemblies.
 
+## Deterministic vector boundary qualification
+
+Use `RasFim.map_inundation_boundaries()` for
+`deterministic-zero-depth-contours/1`, with no additional depth filtering.
+This is a distinct vector method with stable union order and canonical rings;
+the raster parity tables below do not establish native polygon equality.
+See the [boundary API](../native-mapping-engine.md#deterministic-inundation-boundaries)
+for original-terrain requirements and unsupported options.
+
+Development qualification on 27 October 2026 used Fast-Map 0.10.0, required-native
+Fast-HDF bitfield support from PR #31, and public computed Davis pipes/conduits.
+Horizontal and plain sloping each mapped Max, timestep 54 and timestep 108.
+All product bytes matched across two repeated batches at 1 worker/1 in-flight
+profile, 4 workers/1 profile, and 4 workers/4 profiles. Six Windows GNU release
+products also matched Linux release bytes. Bbox and polygon-with-hole tests
+retained deterministic output across workers, respected the selected extent,
+and retained the polygon exclusion. The standalone Rust concurrency test also
+passed on the staged real model. These checks establish repeatability for the
+listed inputs, rather than native vector parity.
+
+A public eBFE Spring River reach test also passed for horizontal and plain
+sloping Max. A 4,000-by-4,000 projected-unit bbox selected nine source tiles;
+full model hydraulics and stitch connectivity remained staged. Products matched
+byte-for-byte at 1/1, 4/1 and 4/4 requested worker/profile settings. With one
+profile the effective in-flight count was one. The sloping product contained
+42 polygons, 38 holes and 12,257 vertices. This bounded reach test does not
+qualify a full-terrain vector export or native polygon parity for Spring River.
+
+Fresh native references were generated through `RasProcess.store_maps()` on an
+isolated Davis project copy with RASMapper 7.0.1 and plain sloping. The rasmap
+and complete project-file inventory were unchanged after both native calls.
+The Rust call used four workers and two in-flight profiles. Raw workflow times
+on the shared workstation were:
+
+| Work | Native stored-map calls (s) | Rust batch (s) |
+| --- | ---: | ---: |
+| Davis Max and timestep 108, plain sloping | 85.165 (54.059 + 31.106) | 3.537 |
+
+The Rust batch includes shared Python preparation, native contour generation
+and GeoJSON delivery once. Native clocks cover two complete stored-map calls.
+Source hashing and geometry comparison are outside these clocks. These are
+observed workflow times, with no speed ratio because the vector methods and
+output formats differ. They are not a dedicated uncontended benchmark.
+
+The fresh native comparison measured the complete geometry, without repair,
+resampling, reference rounding or a depth cutoff. Areas below are square US
+survey feet in EPSG:2871; vertex counts include ring closure coordinates.
+
+| Profile | Rust / native polygons | Rust / native holes | Rust / native vertices | Rust-only area | Native-only area |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Max | 274 / 274 | 66 / 65 | 47,426 / 47,396 | 0.001034 | 7,423.028321 |
+| Timestep 108 | 469 / 469 | 10 / 9 | 35,616 / 35,587 | 0.004348 | 2,647.603286 |
+
+Both topological equality and quantized-coordinate equality were false.
+A separately retained timestep-108 export had 10 holes and 35,614 vertices;
+its symmetric difference from Rust was 0.009367 square feet. Thus the fresh
+timestamp export also differed from its retained native reference. Native
+variation is not restricted to Max. The comparison receipt retains the
+particular reference identities and each direction of difference rather than
+selecting a favorable native run. Hausdorff distance was omitted because the
+vertex-pair product exceeded its 25-million admission limit.
+
+### Boundary agreement and native ordering investigation
+
+The figures below use the complete, retained Davis vectors without geometry
+repair, reprojection, coordinate snapping or difference buffering. Blue is
+agreement, orange is native-only area, and purple is Rust-only area in the
+first two figures. Grey terrain supplies context. Dashed overview boxes locate
+the largest-divergence close-ups; narrow coordinate differences can be too small
+to see at these scales. All coordinates and areas use EPSG:2871 US survey feet.
+
+![Davis Max: overview agreement and close-up of the native-only filled hole.](../assets/images/fim-boundaries/davis-max.png)
+
+For Max, 7,423.019980 square feet of native-only area lies inside one Rust
+interior hole: 99.99989% of the total native-only difference. The small remainder
+and Rust-only slivers are separate coordinate differences.
+
+![Davis timestep 108: overview agreement and close-up of the native-only filled hole.](../assets/images/fim-boundaries/davis-t108.png)
+
+At timestep 108, the dominant native-only region is a 2,647.598266-square-foot
+Rust hole, accounting for 99.99981% of native-only area.
+
+![Two native Davis Max exports with one-CPU affinity: agreement and diverging interior holes.](../assets/images/fim-boundaries/davis-native-repeat.png)
+
+In the native-to-native figure, purple means run A only and orange means run B
+only. Both successful exports had 274 polygon parts and 65 holes. Nevertheless,
+one filled a 72,043.233529-square-foot hole and the other filled a different
+115,456.482041-square-foot hole. Their symmetric difference is 187,499.715569
+square feet, entirely inside interior holes of the opposite output. The 14
+watched HDF/TIFF/project input hashes were unchanged before and after each call,
+including the stored corner cache; rasmap restoration was verified.
+
+The investigation isolated an order-sensitive merge mechanism. Native contour
+workers collect results in an unordered collection and concatenate their contour
+streams. The final union assigns the first ring to the Subject set and subsequent
+rings to the Clip set, with NonZero filling evaluated for each set. Separating an
+exterior from its interior ring this way can fill a hole; evaluating all rings in
+one set preserves their winding relationship. Microsoft documents
+[`ConcurrentBag<T>` as unordered](https://learn.microsoft.com/en-us/dotnet/api/system.collections.concurrent.concurrentbag-1?view=netframework-4.8).
+
+A new isolated replay using unmodified `clipper2-rust` 1.2.0 changed only ring
+order. The separate-set merge changed a simple two-square example from area
+16,400 to 20,000 by filling its 3,600-unit hole. On retained Davis Max contours,
+changing the first ring filled the same 7,423.019980-square-foot hole visible
+above. The all-subject control retained the hole with both orders. The selected
+ring was a diagnostic counterexample, not a production rule or native parity fix.
+The executable counterexample and input format are in
+`scripts/benchmarks/rust_boundary_order/README.md`; it checks both orderings and
+both merge controls without executing HEC-RAS.
+
+This is strong evidence that collection/merge ordering explains the observed
+whole-hole instability. The exact worker partitions and contour stream order
+were not captured for each native export, so attributing every native difference
+to that mechanism remains an inference. Small intersection-coordinate differences
+also remain independent of hole topology. The one-CPU runs still had multiple
+helper threads: processor affinity restricts where threads execute and does not
+force a serial contour loop. See Microsoft's
+[processor-affinity description](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.processoraffinity).
+These observations concern the tested 7.0.1 runtime and Davis inputs.
+
+The order-sensitive collection and merge are inside the native RASMapper
+implementation. Commander invokes that implementation and does not perform
+its polygon union. Headless execution can influence thread scheduling and
+therefore which native order occurs. The observed variability was reproduced
+through Commander-driven native exports; repeated standalone RASMapper GUI
+exports have not been qualified. Do not extend this evidence to a GUI-specific
+claim or to every native runtime.
+
+The accepted boundary implementation is the deterministic Rust method, with
+these native vector differences disclosed. Native references remain available
+for comparison. Exact native polygon equality is not an acceptance criterion
+for this method; full raster mask and float32 equality requirements remain
+unchanged for the qualified Depth/WSE methods.
+
+Recreate figures from retained files with
+`scripts/benchmarks/fim_boundary_figures.py figure_case.json new_output`.
+The external JSON contains optional `terrain` and a `comparisons` list, each
+with `label`, `left_label`, `right_label`, `left` and `right` vector paths.
+It writes overview/close-up PNGs, a combined PDF, exact difference GeoJSONs and
+a source-hashed metrics receipt. Matplotlib is a plotting-only dependency.
+
+Reproduce Rust repeatability with
+`scripts/benchmarks/fim_boundary_compare.py case.json output_folder`.
+The external case supplies `hdf_path`, original `terrain_path`, `terrain_hdf`,
+`profiles` and `engine_path`; optionally supply `bbox`, `polygon`, `aoi_crs`
+and an independently verified `terrain_crs_fnv1a64`. Optional retained exports
+use `native_boundaries={"sloping": {"Max": "reference.shp"}}`, with every
+selected profile named for each supplied interpolation method. The script
+checks source hashes before/after and rejects product-byte differences across
+worker configurations. It never executes HEC-RAS. Use the comparison API on a
+project copy to generate fresh references and collect native timings.
+
+Initial boundaries require one original unmodified terrain source, matching
+terrain-HDF sample metadata, horizontal or plain sloping, and physical 2D
+geometry. Multi-source mosaics, terrain modifications, cell-face/shallow/weighted
+boundary options and native vector equality remain outside this qualification.
+
 ## Final implementation versus RASMapper
 
 | Model | Physical 2D cells | Interpolation | RASMapper (s) | Final Rust pipeline (s) | RASMapper / Rust | Raw comparison |
@@ -114,11 +271,16 @@ and failure.
 
 For repeated reach requests, use `RasFim.prepare_sloping_model()` as a context
 manager. It retains physical cell polygons/indexing, scope, terrain metadata and
-complete staged mesh/WSE files. Repeated selectors share files. Each request
-still starts a fresh native process, reconstructs stencils and decodes its
-terrain window. Source size/mtime changes invalidate the context; close waits
-for active calls and releases staging. No current prepared-context speed ratio
-is claimed on this page.
+complete staged mesh/WSE files. Repeated selectors share files. With
+`native_session=True` (default), capable engines also retain a serialized native
+process, geometry/stencils and decoded terrain tiles. Released Fast-Map 0.10.1
+retains one bounded last-window cache and reconstructs hydraulic values per
+profile. Development engines with `hydraulic_cache` and `multi_window_cache`
+also reuse reconstructed timesteps and retain multiple windows under explicit
+ceilings; see the retained-state measurements below. `native_session=False`
+explicitly uses a fresh CLI per request. Source size/mtime changes invalidate the
+context; close waits for active calls and releases the process and staging.
+The catalog study below separates setup costs from warm-call observations.
 
 ## Caller-supplied WSEL qualification
 
@@ -165,7 +327,62 @@ Run `scripts/benchmarks/fim_supplied_wsel_compare.py case.json new_output` with
 indices; `engine` is optional. The receipt records canonical input-vector hashes,
 source/engine hashes, timings and complete-mask/bit metrics. Opt-in pytest uses
 `RAS_COMMANDER_SUPPLIED_WSEL_CASE` with the same case file. See the
-[input contract and CSV example](../api/fim.md#supply-cell-wsel-profiles).
+[input contract and CSV example](../native-mapping-engine.md#supply-cell-wsel-profiles).
+
+## Global-lattice AOI qualification (engine 0.10.1)
+
+On 2026-10-28, the global-lattice polygon rule passed **96 bounded-map cases**
+and **480 Depth/WSE band comparisons** on Windows x64/Python 3.13.12, using a
+locally built and installed Fast-Map 0.10.1 release wheel and Fast-HDF 0.2.3.
+Davis pipes/conduits covers Max, indices 54/108 and a supplied cell-level
+maximum of the two timesteps rounded to three decimals. Bald Eagle bridges
+covers Max. Both retain complete physical/ghost input coverage.
+
+Each model runs horizontal, plain sloping and all four face-weighting/shallow
+combinations, with a bbox, triangle, concave polygon, holed polygon, multipart
+polygon, narrow diagonal sliver, tile-crossing polygon and a deliberate
+pixel-center edge case. Both source terrains use 256 × 256 tiles. Four native
+workers are used; sloping allows two in-flight profiles. No depth cutoff is
+added. All extra/missing and valid float32-bit difference counts are zero.
+
+The reference is the full Rust result masked on the **global source lattice**
+by a separate NumPy implementation of the declared half-open rule. Missing
+reference-valid pixels outside a candidate's raster extent also fail the
+comparison. All 12 unbounded model/method combinations additionally match the
+retained pre-fix products exactly: 60 band comparisons, complete masks and
+valid float32 bits. Source HDF, terrain and executable hashes bracket the run.
+This checks crop invariance; no new RAS Mapper export or hydraulic computation
+was performed, and it does not qualify native parity for the supplied aggregate.
+
+Linux x64/Python 3.11.15, using the CI-built manylinux 2.28 wheel, additionally
+passes Davis bbox and pixel-center-edge AOIs for all six configurations:
+12 cases and 96 band comparisons. Its full and bounded Davis products also
+match Windows in 144 cross-platform band comparisons. Seven global-mask unit
+tests pass on Linux. A prepared, depth-weighted/shallow Davis context separately
+passes the pixel-center-edge full/crop check on Windows. Other Linux model/shape
+combinations were not run for this change.
+
+The original GDAL full-grid versus cropped-grid mask fails six Davis
+pixel-center edge cases. The new rule intentionally replaces that ambiguous
+coverage; these results are **not** a claim of equality to legacy GDAL masks at
+boundary ties. See the [explicit coverage contract](../native-mapping-engine.md#global-terrain-lattice-aoi-coverage).
+
+A synthetic 2048 × 2048 rectangular-mask observation with four workers and
+20 warm iterations took 19.8 ms per mask through terrio and 24.7 ms through the
+new global-lattice kernel. It measures the mask kernel, not catalog throughput;
+the approximately 4.9 ms difference is shared once per mapping request, rather
+than repeated for each profile. This is one uncontrolled workstation observation,
+not a speed guarantee or an end-to-end performance comparison.
+
+Run `scripts/benchmarks/fim_aoi_full_crop_compare.py CASE.json NEW_OUTPUT` from
+the checkout with its root on `PYTHONPATH`. The case contains `engine`,
+`commander_commit` and `models`: each model has `label`, `hdf`, `terrain`,
+`profiles` and optional `max_working_mib`. Optional `modes`/`shapes` lists bound
+the qualification scope. `baseline_root` optionally checks retained unbounded
+products organized as `label/method/full/fim_manifest.json`. Receipts preserve
+per-band counts, geometry, grids, versions and hashes, including failures.
+The opt-in real test uses `RAS_COMMANDER_AOI_LATTICE_CASE`. Datasets and generated
+rasters stay external to the repository.
 
 ## Reproduce comparisons
 
@@ -269,12 +486,268 @@ paths). Use `--match-reference-grid` to include native nodata borders. The same
 cache arguments are accepted by the prepared-reach benchmark. The native
 reference must use the same options and original terrain source layout.
 
+## Reach timestep catalog throughput
+
+Use `RasFim.map_catalog()` for known reach/timestep groups. The final API was
+measured on Spring Creek eBFE (340,163 physical cells), with four groups across
+three unmodified NextGen watershed polygons: `wb-2408204`, `wb-2408158` and
+`wb-2408326`. Their lists contain 4, 8, 2 and 4 requested occurrences, including
+a repeated reach and duplicate selectors. Each catalog produces 18 Depth/WSE
+pairs (36 TIFFs). Saved indices are 48, 49, 50, 51, 52, 54, 96, 100, 104 and
+108; there are no Max aliases or added depth cutoffs in this comparison.
+
+| Final workflow | Median s (range) | Max sampled RSS GiB | Max sampled private GiB |
+|---|---:|---:|---:|
+| Direct sloping batch per reach, sequential | 14.592 (14.210–15.185) | 1.055 | 1.290 |
+| Catalog, source reuse, one worker | 9.137 (8.783–9.501) | 1.210 | 1.836 |
+| Catalog, independent jobs, two workers | 14.305 (14.031–14.472) | 2.141 | 3.015 |
+| Catalog, independent jobs, four workers | 12.683 (12.104–12.772) | 3.852 | 5.253 |
+
+Source reuse improved median whole-catalog throughput by **1.60×** in this
+workload. More workers did not improve its median. Reuse requires extra Python
+worker/coordinator state compared with direct calls, so it does not reduce
+private memory versus that bounded baseline. It avoids the much larger raster
+work of full-model exports; those earlier full/bounded measurements remain
+separate. These are shared-workstation observations, not a universal speedup
+or an automatic dispatch threshold.
+
+There are three rotated repetitions per arm, with warmed imports in a fresh
+outer process and an equal four-logical-CPU affinity envelope. Catalog startup,
+preparation, final LZW TIFF delivery, duplicate-output copies and close are
+included. Native workers and compression share each worker's CPU partition;
+profile concurrency and writer threads are one. Memory columns are maximum
+simultaneously sampled outer Python plus worker/native descendants across all
+three repetitions (20-ms requested interval), including process startup. The
+public API's own telemetry excludes its caller. Sampled RSS/private memory are
+not hard OS limits. Source/file caches and workstation load are uncontrolled.
+The engine is published Fast-Map 0.10.1 with Fast-HDF 0.2.4, on Windows x64 and
+Python 3.13.12. The native per-request admission limit is 2,048 MiB and the
+catalog budget is 16,384 MiB; these are plans, not the measured peaks.
+
+All **324 optimized Depth/WSE band comparisons** against the direct path have
+zero extra, missing or differing float32 bits. The receipt contains 432 band
+checks including reference self/repeat checks. Six additional independent
+full-source-lattice comparisons at saved timestep 48 cover all three watershed
+polygons; they also have zero mask/bit differences, including reference-valid
+pixels outside any candidate extent. HDF, terrain, polygons, engine and
+benchmark/mapping source hashes were unchanged. No RASMapper exports or
+hydraulic computations were performed: these checks qualify catalog/direct
+Rust consistency, not additional native RASMapper parity.
+
+### Choosing batches and workers
+
+Batch a known timestep list before adding workers. A single-use context has
+setup costs; repeated small requests benefit from prepared/native state. The
+earlier exploratory Spring Creek study observed a benefit by four timesteps
+and tested lists of 1, 4, 16 and 64. Its fitted two-timestep break-even is an
+estimate, not a measured threshold. The final table above replaces prototype
+mixed-catalog timings as the public API measurement. Start with one worker and
+measure `strategy="parallel"` for independent models, larger windows or
+different encodings before increasing the count.
+
+The source Water Surface array has shape `(145, 343014)`, gzip chunks
+`(1, 343014)`: each selected timestep occupies a whole compressed cell row.
+Spatial slices still require that row's decompression. Staging therefore keeps
+complete selected rows, deduplicates selectors, and combines contiguous times
+when their source payload fits its bounded 8-MiB read cache. Larger rows retain
+bounded spatial slabs. This does not spatially prune sloping dependencies.
+Terrain already reads only intersecting source TIFF blocks. Plain-sloping
+weights and window data follow the engine's bounded cache admission; larger
+windows can disable weight caching without changing results.
+
+Run `scripts/benchmarks/fim_catalog_compare.py jobs.json NEW_OUTPUT` from an
+installed source checkout. The JSON contains `jobs` in the
+[catalog API format](../native-mapping-engine.md#schedule-reachtimestep-catalogs), optional
+`threads`, `max_working_mib`, `max_memory_mib`, and `repetitions` (default three).
+The direct-reference harness currently targets sloping jobs. It rotates all
+four arms, records identities/time/memory and checks every emitted band outside
+the timing clocks. Real-model tests use `RAS_COMMANDER_FIM_CATALOG_CASE` with
+`hdf`, `terrain`, `polygon`, optional `polygon_layer`, and `timesteps`. Tests
+never execute HEC-RAS. Model data and generated products stay external.
+
+## Retained-state and native-output optimization
+
+Keep one `RasFim.prepare_sloping_model()` context open across reach requests
+when their timestep union is known. Development Fast-Map commit `6ec2be0b`
+adds bounded hydraulic and multiple-window LRU caches. Commander also retains
+passed geometry validation for identical cell subsets and exposes optional
+direct terrio LZW GeoTIFF output. These changes retain complete global
+hydraulic dependencies, existing interpolation options and the source terrain
+lattice. No depth cutoff is added.
+
+### Complete catalog calls
+
+The final Windows comparison uses Spring Creek eBFE (340,163 physical cells),
+the three unmodified NextGen watershed polygons `wb-2408204`, `wb-2408158` and
+`wb-2408326`, and four reach groups containing 18 requested Depth/WSE pairs.
+There are 10 distinct saved timestep selectors. The catalog writes 36 TIFFs,
+including separate ordinal products for duplicate requests.
+
+Each arm runs in a fresh outer process with warmed imports and four logical
+CPUs, including compression. Clocks include worker startup, model preparation,
+HDF staging, mapping, duplicate delivery, GeoTIFF writes and cleanup. All arms
+use plain sloping, one in-flight profile, one compression worker, a 4 GiB
+working allowance and a 1 GiB prepared allowance per actor. The large-cache
+case needs more than the default 2 GiB planned working allowance on the largest
+reach; its earlier refusal is excluded from these timings.
+
+| Complete catalog configuration | Median time, s (range) | Maximum sampled RSS, GiB | Maximum sampled private memory, GiB |
+|---|---:|---:|---:|
+| Previous catalog implementation (`32269cf`), released engine 0.10.1 | 9.276 (8.965–11.750) | 1.201 | 1.833 |
+| Updated implementation, default cache ceilings, Rasterio output | 8.617 (8.612–10.934) | 1.269 | 1.910 |
+| Updated implementation, 256 MiB hydraulic + 256 MiB window ceilings, Rasterio | 9.094 (8.583–9.233) | 1.458 | 2.159 |
+| Updated implementation, those larger ceilings, native terrio output | 8.126 (8.120–9.627) | 1.373 | 2.073 |
+
+These are three rotated observations per arm on a shared workstation. The
+final native-output configuration is **1.14 times as fast** by the ratio of
+medians; its maximum sampled RSS is about 0.17 GiB higher. Larger caches alone
+show little benefit for this single cold catalog and do not establish a
+general speedup. No new RAS Mapper generation timing is claimed here.
+
+### Repeated prepared requests
+
+A separate 24-run ablation repeats the same four reach groups twice per
+process. The second pass uses an already prepared context, except the explicit
+fresh-context arm. Returned duplicate selectors reference the same written
+profile within each request; this harness does not add catalog ordinal copies.
+
+| Second-pass configuration | Median time, s (range) | Maximum sampled RSS across both passes, GiB |
+|---|---:|---:|
+| Close and prepare a new context for each pass, released engine | 7.238 (6.686–12.019) | 1.068 |
+| Keep the existing context open, released engine | 4.021 (3.689–6.380) | 1.070 |
+| New engine, all optional retention disabled | 4.090 (3.720–8.321) | 1.061 |
+| Hydraulic retention only, 256 MiB | 3.503 (3.102–4.722) | 1.263 |
+| Multiple-window retention only, 256 MiB | 4.123 (3.581–4.703) | 1.118 |
+| Passed-validation retention only, 8 MiB ceiling | 3.195 (3.107–3.881) | 1.067 |
+| Combined retention, Rasterio output | 2.498 (2.477–3.670) | 1.308 |
+| Combined retention, native terrio output | 1.606 (1.565–4.693) | 1.256 |
+
+The final native-output second pass is **2.50 times as fast** as the previous
+open-context path by median ratio. Hydraulic hits avoid reconstructing shared
+timesteps; window and validation retention pay off when their entries survive
+until a reach is revisited. Multiple-window retention alone did not improve
+the median here. Budgets must fit the retained state and active work; increasing
+cache ceilings or worker counts does not guarantee higher throughput.
+
+### Paired writer check and SIMD experiment
+
+Five additional alternating writer pairs use one shared warm context, identical
+requests, cache ceilings and four-core affinity. Rasterio delivery takes a
+median **2.483 s** (2.398–3.142); direct terrio delivery takes **1.549 s**
+(1.525–1.610), a **1.60 times** median wall-time ratio. Median aggregate
+Python/native process CPU time is 2.969 s and 3.344 s respectively: the observed
+wall-time improvement is not a claim of lower total CPU consumption. Rasterio
+remains the default; native output is an explicit option, currently excluding
+templates, floodplain polygonization and velocity.
+
+A safe SIMD nodata/counting candidate preserves randomized and special-value
+float32 bits, but shows no demonstrated performance benefit. On 4,000,003
+pixels with four threads and 10 rotated repetitions, the scalar median is
+3.839 ms and the SIMD median is 3.999 ms. SIMD remains a test-only experiment;
+production keeps the scalar finalizer and the unsafe-code prohibition.
+
+### Numerical checks and reproduction
+
+All **1,728** retained-state ablation band checks, **432** complete-catalog
+checks and **360** paired-writer checks pass. Each comparison requires equal
+grid/CRS, complete validity masks and identical float32 bits at every valid
+pixel. Input, engine and harness/source hashes remain unchanged throughout
+each completed experiment. Interrupted development trials are excluded.
+
+An additional five-model check passes **256** band comparisons against released
+Fast-Map 0.10.1: Davis pipes/conduits and Bald Eagle bridges use depth-weighted
+cell-face sloping with shallow-to-horizontal reduction; Spring River, Spring
+Creek and Bald Eagle dam break use plain sloping. Bboxes and polygons are
+revisited after intervening requests, with both Rasterio and native writers.
+The eBFE checks are bounded; complete topology is retained. This verifies
+preservation of the qualified engine output, not a new native RAS Mapper run
+or broader native-version qualification. An isolated installed Windows wheel
+also passes the CLI capability check and four one-shot native-output band
+comparisons on Davis.
+
+The setup uses native Fast-HDF 0.2.4, Rasterio 1.5.2, NumPy 2.5.4 and Shapely
+2.2.0. Filesystem caches and workstation load are uncontrolled. External memory
+samples occur about every 250 ms, with descendant discovery every 500 ms;
+shorter peaks may be missed. Reported peaks include the outer caller and owned
+native/worker processes. Catalog admission/telemetry separately excludes its
+caller and remains a sampled guard, not a hard RSS limit.
+
+Run `scripts/benchmarks/fim_retained_compare.py`,
+`scripts/benchmarks/fim_writer_compare.py` and
+`scripts/qualification/qualify_fim_retained.py` with external fixture configs.
+The complete-call harness `scripts/benchmarks/fim_catalog_compare.py` also
+accepts named `variants` with an explicit interpreter, matching checkout `cwd`,
+engine and catalog options, so previous and current worker modules come from
+their intended versions. The Rust test-only SIMD experiment is reproducible
+with `cargo test --release --lib benchmark_scalar_and_safe_simd -- --ignored
+--nocapture`. Model files, generated rasters and raw receipts stay external.
+
 ## Roadmap and dependencies
 
-Later performance work includes chunked HDF staging, persistent native terrain
-and stencil reuse across reach requests, and bounded pixel-weight caches.
+Bounded HDF staging, persistent native terrain/stencil reuse and bounded plain
+pixel-weight caches are integrated through prepared contexts and catalog
+mapping. The development throughput implementation adds shared hydraulic
+reconstruction across windows, bounded multi-window retention and reuse of
+passed validation for identical cell subsets. Qualified spatial dependency
+pruning remains future work; output masks retain complete hydraulic topology.
 The engine is now separately packaged as `ras-commander-fast-map` on PyPI and
 crates.io, with Windows/Linux wheels and independent release CI. Extraction
 retains the qualified 0.8 numerical modules and their source fingerprints;
 the tables above remain the original mapping measurements, not new timing
 claims for the packaging change.
+
+## UPGU1 wet-extent report (#628)
+
+Use `RasFim.map_horizontal_profiles()` when comparing cell-constant horizontal
+surfaces. `map_profiles()` retains the triangulated ras2fim-2D Step 05 method;
+its grid anchor and polygon constraint do not change that interpolation method.
+The following bounded qualification addresses the large wet-extent discrepancy
+reported in [#628](https://github.com/gpt-cmdr/ras-commander/issues/628).
+
+The 2026-10-28 check reuses the original five UPGU1 reaches and seven saved
+p02 indices (198, 199, 201, 215, 216, 217, 220), parent-extract WSE, 500-ft cell
+selection buffer, strict reach domains, modifications-applied native terrain
+export and retained native horizontal Depth/WSE maps. Cell selection remains
+`WSE - minimum_elevation > 0`; no source values, hydraulic model or thresholds
+were changed. The terrain SHA256 is
+`7aeee3b977cabbc02025b6fb93ae703d94c7804973011d1992ae998eeb31b0be`.
+
+Both the explicit NumPy polygon path and released Fast-Map 0.8.0 Rust bbox path
+completed all 35 reach/time cases. Each was independently compared on the
+entire strict-domain bounding window of the native lattice. Native wet pixels
+outside a candidate extent count as missing. The same strict-domain mask is
+applied to both products; no reprojection or resampling occurs.
+
+| Strict depth cutoff (ft) | Candidate wet samples | Native wet samples | Extra / missing samples | Minimum per-case CSI |
+|---|---:|---:|---:|---:|
+| 0 | 46,602,055 | 46,602,057 | 2 / 4 | 0.999998255 |
+| 0.5 | 37,208,891 | 37,208,898 | 3 / 10 | 0.999997854 |
+| 2 | 23,574,365 | 23,574,367 | 2 / 4 | 0.999997731 |
+
+Counts sum raster samples across the 35 cases, not unique area or a seven-time
+maximum envelope. NumPy and Rust have the same reported counts. WSE values are
+exact on common-wet samples where both WSE bands are valid; maximum common-wet depth difference is
+0.015625 ft. The retained native maps have missing WSE at 580 positive-depth
+samples (539 above 0.5 ft, 357 above 2 ft); those gaps are reported, not filled
+from candidate values. These observations do not establish complete-band bit
+parity or resolve every native Depth/WSE/terrain inconsistency. No new numerical
+tolerance or threshold adjustment was introduced.
+
+The former 1.3–2.0 wet-area ratio is absent in this horizontal-method check.
+This supports surface-construction choice as the cause of the large discrepancy
+in the triangulated workflow. Existing triangulated products remain labelled
+with their own method; their results and defaults are not silently changed.
+
+Fast-Map 0.8.0 lacks `global-terrain-lattice/1`; it is qualified here only for bbox
+mapping followed by independent strict-domain comparison. Native polygon
+requests still require a capable newer engine and reject older wheels. The
+NumPy reference explicitly supports the current polygon rule; it is never an
+automatic fallback. This check reused historical native maps, so it provides no
+new native-generation timing or native/Rust speed ratio.
+
+Recheck retained products with
+`scripts/qualification/compare_horizontal_reach_products.py`. Supply product,
+domain and native-reference folders plus the reach IDs and saved indices. It
+checks full-AOI coverage, lattice/CRS, independent Depth/WSE validity, thresholds
+and band errors, and writes a JSON receipt. Large source/results stay outside
+the repository.

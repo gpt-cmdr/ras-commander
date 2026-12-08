@@ -42,6 +42,36 @@ receipt to the share. A qualification path whose fully qualified helper response
 name exceeded the legacy .NET 260-character limit also failed cleanly; long-path
 output staging remains unqualified.
 
+A failed export returns `success=False` with a `failure_kind` that callers can
+act on without parsing the error text:
+
+| `failure_kind` | Condition | Next action |
+|---|---|---|
+| `out_of_memory` | The helper raised .NET `System.OutOfMemoryException`, including when it is wrapped in a type-initializer exception | Retry with more memory available to the helper process |
+| `empty_extent` | RAS Mapper reported that its partial TIFF "does not have embedded statistics", and a full-resolution scan of every registered source that intersects the window found no valid cell | Skip the window, or pass `empty_extent="nodata"` |
+| `empty_extent_unconfirmed` | RAS Mapper reported the same error, but the coverage scan could not read a source or rasterio is not installed | Check the source paths listed in `empty_extent_check` |
+| `no_response`, `invalid_response` | The helper wrote no response file, or a response that failed schema validation | Inspect the exit code and stderr in `helper_invocations` |
+| `native_error` | Any other exception reported by the helper | Read `error` and the helper response |
+| `timeout`, `error` | The bounded runtime expired, or a host-side step such as GeoTIFF validation failed | Read `error` |
+
+With `empty_extent="nodata"`, a confirmed empty window produces an all-nodata
+Float32 GeoTIFF (nodata `-9999`) on the snapped export grid, using the
+`.rasmap` projection file's CRS, and the result sets `empty_extent=True`. If
+the scan finds any valid cell, the export fails as `native_error`; RAS Commander
+does not replace a native failure with nodata output.
+
+`helper_invocations` records each native helper call: the request, process
+exit code, parsed response, the last 20,000 characters of stderr, and a status.
+The receipt carries the same records, so the evidence remains after the
+task-local stage is removed. Under Wine, stderr often holds only the
+`XDG_RUNTIME_DIR is invalid or not set` warning, which also appears in
+successful runs. RAS Commander keeps that line in the record but never uses it
+as the failure summary. A helper that reports success and then exits non-zero,
+for example after a crash during runtime shutdown, is not treated as a failure.
+Its response must still validate, an export's TIFF must exist, and the output
+goes through the same semantic GeoTIFF validation. The record status is
+`success_nonzero_exit`, and `messages` notes the exit code.
+
 Supported HEC-RAS versions are deliberately narrow:
 
 | Runtime | Status | Evidence |
@@ -54,6 +84,7 @@ Supported HEC-RAS versions are deliberately narrow:
 | 6.7 beta releases | Unsupported prereleases | HEC's [archive](https://www.hec.usace.army.mil/software/hec-ras/download.aspx) lists Beta, Beta 2, Beta 3, Beta 4a, and Beta 5 before 7.0. The locally installed Beta 4-labeled and Beta 5 runtimes passed bounded checks, but the API accepts no beta runtime |
 | 7.0.0 | Unsupported | Although the checked windows completed, HEC documents a [terrain-modification export defect](https://www.hec.usace.army.mil/confluence/rasdocs/raski/7.0) that can omit the minimum-Y portion of a modification |
 | 7.0.1 | Supported | The official installer's signature was validated, then the installed runtime was reflected and qualified on native Windows and Wine after HEC reported the 7.0.0 defect fixed in [7.0.1 resolved issues](https://www.hec.usace.army.mil/confluence/rasdocs/rasrn/latest/resolved-issues). Bounded modification-aware, mixed-source, and stitched exports passed |
+| 7.0.2 | Supported on Windows for bounded raster export | The helper selects the changed spatial-index overload at runtime. A bounded two-source BaldEagle export matched the 7.0.1 control byte for byte. Vector modifications and Wine remain unqualified on this release |
 | 7.1 | Forward-open; not yet qualified | The API and installation discovery accept the exact 7.1 term so the official release can run when installed. The helper still verifies the exact managed method contract at runtime. The official [HEC-RAS downloads page](https://www.hec.usace.army.mil/software/hec-ras/download.aspx) currently contains no HEC-RAS Classic 7.1 release |
 | Other versions | Unsupported | Their exact mapper contract and semantics have not been qualified |
 
@@ -150,20 +181,31 @@ Line and polygon terrain modification HDF/`.rasmap` writing. Also available as t
 
 - `add_high_ground_modification(terrain_hdf_path, rasmap_path, name, polyline_points, top_width=20.0, side_slope=2.0, ...)` - Add levee/road terrain modification with trapezoidal profile along polyline (TakeHigher mode)
 - `add_fill_surface_modification(terrain_hdf_path, rasmap_path, name, polyline_points, top_width=20.0, side_slope=2.0, ...)` - Add fill-surface (SetValue) modification along polyline
-- `add_channel_modification(terrain_hdf_path, rasmap_path, name, polyline_points, width=50.0, depth=10.0, left_slope=3.0, right_slope=3.0, ...)` - Add trapezoidal channel modification (TakeLower mode)
+- `add_channel_modification(terrain_hdf_path, rasmap_path, name, polyline_points, width=50.0, depth=None, ..., *, elevation=None, profile_points=None, ...)` - Add trapezoidal channel modification (TakeLower mode). The invert is an absolute elevation profile (`profile_points`, `elevation` or polyline Z); `depth` instead sets it below the terrain source sampled at each vertex.
 
-### Polygon Modification Methods
+Ground lines are written as RAS Mapper saves them: `Type=Levee`, an empty `System Name` (a non-empty one sends even a lone line through RAS Mapper's system path and changes its footprint at bends; pass `system_name` only for an intended join), NaN `Transition Percent`, and an absolute profile in `Profile Info`/`Profile Values`. A new layer goes on top of the list (`Priority` 0, which wins), as in the RAS Mapper GUI; pass `priority` to place it elsewhere. HEC-RAS 6.6 and 7.0.1 exports of writer layers equal those of the same features authored in RAS Mapper.
 
-- `add_modification_polygon(terrain_hdf_path, name, polygon_coords, elevation_method="boundary_from_terrain", control_points=None, ...)` - Add polygon multipoint modification (detention pond/wetland grading)
+### Polygon and Ellipse Modification Methods
+
+- `add_modification_polygon(terrain_hdf_path, name, polygon_coords, elevation_method="boundary_from_terrain", control_points=None, ..., elevation=None, priority=None, perimeter_control_points=None)` - Add polygon modification: constant (`elevation`), vertex-Z (`shape_z`/`provided`, portable across 6.6 and 7.x), terrain-sampled boundary, or a boundary from `perimeter_control_points` (outside the ring, within `elev_pt_tolerance`; rendered identically by HEC-RAS 6.6, 6.7 Beta 4/5, 7.0, 7.0.1 and 7.0.2). `control_points` are interior mass points
+- `add_ellipse_modification(terrain_hdf_path, rasmap_path, name, ellipses, mode="set_value")` - Add ellipse/circle modifications (rotation in degrees)
+- `add_modification_layer(terrain_hdf_path, rasmap_path, layer)` - Write one layer in the `read_layers` form (ground line, constant polygon, ellipse) back to a terrain
+
+The RAS Mapper export (HEC-RAS 6.6 and 7.0.1) applies a terrain's HDF modifications only when its `.rasmap` terrain layer has an `ElevationModificationGroup` named exactly `Modifications`. Without that group, or with the group under any other name, the export applies none of them and reports nothing: a terrain written into a `Hydroconnectors` group exported unchanged, and renaming the group to `Modifications` applied it. The writers always register layers in `Modifications`. `group_name` accepts only `"Modifications"` (the default) and raises `ValueError` for any other name, before anything is written; an existing group under another name is renamed to `Modifications`, with a warning, because the terrain's other HDF layers then also apply. `RasFim.top_priority_terrain_source(terrain_hdf, rasmap_path=...)` flags an existing misnamed group in `rasmap_warnings` (code `modification_group_misnamed`) without changing either file.
 
 ### Group Management
 
-- `add_modification_group(terrain_hdf_path, rasmap_path, group_name="Modifications")` - Add empty modification group to terrain HDF and `.rasmap`
+- `add_modification_group(terrain_hdf_path, rasmap_path, group_name="Modifications")` - Add the empty `Modifications` group to terrain HDF and `.rasmap` (no other group name is accepted)
 
 ### Query Methods
 
 - `list_modifications(terrain_hdf_path)` - List all terrain modifications stored in HDF sidecar group
 - `get_modification_profile(terrain_hdf_path, name)` - Read modification station/elevation profile
+
+To read the modification layers in the form the native effective-terrain
+engine (`rasmapper-effective-terrain/2`) needs, with the reason for any form it
+refuses, use
+[`RasFim.read_terrain_modifications()`](../native-mapping-engine.md#read-the-modification-layers).
 
 ### Analysis Methods
 
@@ -388,15 +430,162 @@ multi-raster VRT as a HEC-RAS terrain source; use `build_terrain_raster()`.
 
 ## RasTauDem
 
-D8 stream links and catchments from a DEM, using the TauDEM 5 command-line
-tools (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet). TauDEM is GPL-3
-software that RAS Commander runs only as separate processes; install it from
-[hydrology.usu.edu/taudem](https://hydrology.usu.edu/taudem/). MPI (MS-MPI on
-Windows, MPICH or Open MPI on Linux) is optional: without `mpiexec` each tool
-runs as one process.
+D8 stream links and catchments from a DEM, using the TauDEM D8 tools
+(PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet). Two engines run them as
+separate processes:
 
-- `get_taudem_info(taudem_dir=None, mpiexec_path=None)` - Locate the tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Raises `TauDemNotFoundError`
-- `delineate(dem_path, dest_folder, *, stream_area_sqmi=0.1, cell_size=None, num_processes=4, edge_contamination_check=False, taudem_dir=None, mpiexec_path=None, overwrite=False, timeout=None)` - Returns `TauDemDelineation`
+- **taudem-fast** ([gpt-cmdr/TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)),
+  a Rust port of these tools and the default when it is installed. It runs each
+  tool in one multithreaded process and needs no MPI. Its rasters match C++
+  TauDEM, and StreamNet's `--emulate-ranks` reproduces the C++ link numbering
+  for a given MPI rank count.
+- **C++ TauDEM 5** ([hydrology.usu.edu/taudem](https://hydrology.usu.edu/taudem/)).
+  MPI (MS-MPI on Windows, MPICH or Open MPI on Linux) is optional: without
+  `mpiexec` each tool runs as one process.
+
+Both are GPL-3 software that RAS Commander runs only as separate processes.
+`pip install ras-commander` installs taudem-fast on Windows x64 and Linux x86_64
+(see below); RAS Commander never installs C++ TauDEM.
+
+taudem-fast is listed with the other native engines, and its benchmark terrains
+next to theirs, in [Native engine compatibility](../engine-compatibility.md).
+
+`engine="auto"` (the default) uses taudem-fast when it is found and C++ TauDEM
+otherwise. `engine="taudem-fast"` requires taudem-fast, and `engine="taudem"`
+uses C++ TauDEM only. The `TAUDEM_ENGINE` environment variable sets the default.
+The result's `engine` and `tool_engines`, `taudem.log` and the INFO log record
+the engine that ran.
+
+On the Logan DEM from TauDEM's test data (985 x 1,660 cells),
+`RasTauDem.delineate` with taudem-fast 0.1.0 and with C++ TauDEM wrote
+identical fel, p, sd8, ad8, src and watershed rasters. The two runs gave the
+same link IDs, topology, stream geometries and catchments with 1 and 4 MPI
+ranks (`tests/test_ras_taudem_parity.py`, opt-in through `TAUDEM_PARITY_DEM`).
+In a direct StreamNet comparison at a 100-cell threshold, 3 of 7,287 DBF
+`Slope` values differed, by at most 1e-12, from rounding in the text format.
+
+### Speed, and how it compares with WhiteboxTools
+
+Fill, flow direction and flow accumulation (PitRemove → D8FlowDir → AreaD8) on
+real LiDAR terrains, outputs written:
+
+| Terrain | Cells | C++ TauDEM | WhiteboxTools 2.4 | taudem-fast | TauDEM stream cells within 3 cells of a WhiteboxTools stream |
+|---|---:|---:|---:|---:|---:|
+| Spring Creek, IL | 56 M | 280 s | 7.5 s | 2.1 s | 90% |
+| HEC-RAS 7.0 template mosaic | 83 M | 1,036 s | 18.3 s | 3.9 s | 87% |
+| Muncie (HEC-RAS example), 73% flat | 36 M | 1,951 s | 17.5 s | 1.8 s | 36% |
+| Lake Maurepas (FEMA eBFE) | 608 M | not finished in 3 h | 370 s | 35 s | 58% |
+
+C++ TauDEM ran on a 6-core Linux server at its fastest MPI rank count. There
+taudem-fast took 2.5, 4.6, 1.9 and 31 s. WhiteboxTools and the taudem-fast
+column ran on an 8-core Windows workstation.
+
+**The output does not change.** taudem-fast's rasters match C++ TauDEM's on
+every cell of these terrains. The speed comes from doing TauDEM's own steps in a
+cheaper order, not from approximating them. Almost all of the C++ time is flat
+routing (Garbrecht and Martz): the C++ code rescans every flat cell once per
+step of the longest drainage path across a flat, about 68 billion cell visits on
+Muncie. The values it builds are distances from where each flat drains, so
+taudem-fast computes the same values in one breadth-first pass that visits each
+cell once. On Muncie that step takes 0.7 s instead of 32 minutes. Filling has a
+single correct answer, so taudem-fast's parallel Priority-Flood gives the same
+elevations, and accumulation adds each cell's upstream areas in TauDEM's order,
+so the float32 values match. See
+[Where the speed comes from](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/docs/why-its-fast.md).
+
+**WhiteboxTools is fast but gives different answers.** WhiteboxTools, also written
+in Rust, was 3.6 to 10.5 times slower than taudem-fast and differs from TauDEM:
+
+- **Edges:** its `FillDepressions` raises flats and depressions that touch the
+  raster edge or nodata, which TauDEM drains. On Muncie it raised 13% of cells,
+  by up to 35 ft.
+- **Flats:** its `--fix_flats` slope builds up across wide flats. It raised
+  parts of Lake Maurepas by up to 9.6 ft.
+- **Ties:** it breaks ties between equally steep neighbours differently.
+
+On steep terrain the stream networks are close. On flat floodplain and coastal
+terrain, where most HEC-RAS and HEC-HMS models are built, they are not. See the
+[WhiteboxTools comparison](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/whitebox-2026-12.md).
+
+#### Thread scaling and peak memory
+
+Measured in a single quiet-host session on an 8-core Windows 11 workstation
+(Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published
+`taudem-fast 0.1.1` across `RAYON_NUM_THREADS` = `1, 2, 4, 6, 8` against
+C++ TauDEM 5.3.7 + MS-MPI on five public DEMs (`1.64 M–608.1 M` cells). All
+`taudem-fast` values are medians of `n = 5` interleaved rounds after one
+discarded warm-up round (`pipeline --mode in-memory`, writing `fel`, `p`,
+`sd8`, and `ad8`); all 25 `(dataset, thread)` pairs verified **100% cross-thread
+exact** (`0` differing cells, `0` nodata-mask mismatches, byte-identical output
+files across `1–8` threads). Against C++ TauDEM 5.3.7 on the four completed
+terrains, all raster and network outputs matched exactly except for two
+documented items in the full report: `3` of `3,592` Logan `net.dbf` `Slope`
+values `1e-12` apart in published `0.1.1` (fixed on `main` in PR #7), and a
+single-row `5,908`-cell `NaN` artifact in the single CLB-04 C++ `5.3.7` Muncie
+`sd8.tif` run from uninitialized `fact[m][0]` heap memory in upstream C++
+`src/d8.cpp` (5/5 fresh C++ `5.3.7` control runs matched `taudem-fast` with
+`0` differing cells).
+
+![TauDEM-fast 0.1.1 thread scaling, speedup vs C++ TauDEM 5.3.7, parallel efficiency, and peak memory on public DEMs](../assets/taudem-fast/taudem-fast-thread-scaling.png)
+
+*Figure 1: Wall-clock time (log scale), speedup vs 4-rank C++ TauDEM 5.3.7 (log scale), parallel efficiency `T₁ / (p · Tₚ)`, and peak working set (GiB, `1 GiB = 1,024 MiB`, log scale) across `1–8` threads on five public DEMs (`1.64 M–608.1 M` cells). Lake Maurepas C++ 4r `PitRemove` finished in `430.1 s` (`19.61 GiB` observed peak) and `D8FlowDir` hit the `1,200 s` timeout cap (`AreaD8` unrun; `>1,630 s` lower bound; `>10,800 s` in the prior 3 h Linux run).*
+
+| Dataset (public) | Cells | Flat % | C++ 5.3.7 (4r) | C++ Peak RAM | `taudem-fast` 1T | 2T | 4T | 6T | 8T | Speedup vs C++ (1T → 8T) | Efficiency (4T / 6T / 8T) | `taudem-fast` Peak RAM (1T → 8T) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Logan, UT (`logan.tif`) | 1.64 M | 1.3% | 1.04 s | 0.13 GiB | 0.397 s | 0.286 s | 0.243 s | 0.241 s | 0.248 s | 2.6× → 4.2× | 41% / 28% / 20% | 0.030 → 0.033 GiB |
+| Muncie, IN (HEC-RAS ex.) | 35.8 M | 73.0% | 1,781.9 s | 1.51 GiB | 8.504 s | 4.699 s | 2.761 s | 2.187 s | 1.973 s | 210× → 903× | 77% / 65% / 54% | 0.361 → 0.369 GiB |
+| Spring Creek, IL (3DEP) | 55.5 M | 12.7% | 248.7 s | 1.76 GiB | 10.063 s | 5.417 s | 3.125 s | 2.423 s | 2.213 s | 25× → 112× | 81% / 69% / 57% | 0.484 → 0.490 GiB |
+| HEC-RAS 7.0 mosaic | 83.2 M | 16.8% | 908.3 s | 3.32 GiB | 20.711 s | 9.682 s | 5.432 s | 4.183 s | 3.694 s | 44× → 246× | 95% / 83% / 70% | 0.742 → 0.753 GiB |
+| Lake Maurepas, LA (eBFE)* | 608.1 M | 48.4% | >1,630 s* | 19.61 GiB (partial)* | 129.76 s | 65.11 s | 37.25 s | 28.09 s | 24.94 s | >65×* (>433× vs 3h) | 87% / 77% / 65% | 5.167 → 5.180 GiB |
+
+![Per-step stage time share and 7-tool thread scaling on HEC-RAS 7.0 mosaic](../assets/taudem-fast/taudem-fast-per-step-scaling.png)
+
+*Figure 2: Left — On the three completed C++ LiDAR chains (`Muncie`, `Spring Creek`, `HEC-RAS 7.0 mosaic`), C++ TauDEM 5.3.7 spends `90%–99.6%` of wall time in `D8FlowDir` flat resolution, whereas `taudem-fast` balances all three raster stages; Lake Maurepas C++ stopped at the `1,200 s` `D8FlowDir` timeout cap (`PitRemove` `430 s`, `AreaD8` unrun) and is shown as a hatched stopped bar rather than completed-chain stage percentages. Right — thread scaling across all seven ported standalone tools on the `83.2 M`-cell HEC-RAS 7.0 mosaic (`pitremove` exceeds linear scaling at `2T–6T` because `T >= 2` activates tile-parallel `512×512` Priority-Flood with L2/L3 cache locality).*
+
+- **Typical thread setting (`RAYON_NUM_THREADS`):** On 8+ core workstations,
+  **`RAYON_NUM_THREADS=6`** is typically the best single-job balance of speed
+  and parallel efficiency — capturing **`88%–91%`** of 8-thread fused-pipeline
+  speed (`86%–99%` across all seven standalone tools on `36 M–608 M` terrains,
+  and `87.5%–98.5%` on the `83.2 M` HEC-RAS 7.0 mosaic) at **`65%–83%`**
+  parallel efficiency on `36 M–608 M` LiDAR terrains while leaving cores free
+  for the OS and I/O. As **practical guidance** rather than a directly measured
+  optimum (concurrent multi-terrain batches were not directly benchmarked, and
+  only one benchmarked DEM was under `5 M` cells), **`RAYON_NUM_THREADS=4`** is
+  typically preferred for concurrent batches on shared hosts — where
+  `36 M–608 M` LiDAR terrains retain **`77%–95%`** fused-pipeline efficiency —
+  as well as for smaller `< 5 M`-cell DEMs (where parallel efficiency drops
+  quickly, e.g., `41%` at `4T` on `1.64 M` Logan) and
+  `streamnet`/`areadinf`-dominated runs. Treat these recommendations as
+  **typical, not universal**; optimal thread count depends on DEM size, flat
+  fraction, core count, memory bandwidth, and concurrency.
+- **Peak memory (fused D8 pipeline):** `taudem-fast` fused `pipeline` uses
+  **`72%–77%` less peak working set** than 4-rank C++ TauDEM 5.3.7 on the four
+  completed datasets (`0.75 GiB` vs `3.32 GiB` on 83.2 M RAS 7.0 mosaic) and
+  `−74%` against the `19.61 GiB` highest observed peak before timeout on the
+  partial C++ run for 608 M Lake Maurepas (`5.18 GiB`), and remains flat across
+  `1–8` threads, whereas C++ memory grows with every added MPI rank (`+35%`
+  from 1r to 8r on Spring Creek). (Standalone `pitremove` steps up once from
+  `1T` to `2T` when tile-parallel Priority-Flood activates — e.g.,
+  `0.161 → 0.240 GiB` on Muncie — and C++ D-infinity memory was not measured.)
+- **Full report, figures, & benchmark harness:**
+  [2026-12-04-thread-scaling.md](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/2026-12-04-thread-scaling.md).
+  Figures in this page can be regenerated from the recorded measurements (or a
+  raw `summary.json` via `--summary-json`) with
+  `scripts/generate_taudem_scaling_figure.py`; to rerun the underlying
+  benchmark suite itself, use the harness in
+  [`gpt-cmdr/TauDEM-fast/bench/`](https://github.com/gpt-cmdr/TauDEM-fast/tree/main/bench).
+
+**taudem-fast installs with ras-commander.** On Windows x64 and Linux x86_64,
+`pip install ras-commander` also installs the
+[`taudem-fast`](https://pypi.org/project/taudem-fast/) package, which carries the
+release executable, and `RasTauDem` finds it without any `PATH` setup. On other
+platforms, build it from [TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)
+and put it on `PATH` or set `TAUDEM_FAST_EXE`; otherwise `engine="auto"` uses
+C++ TauDEM. `RasTauDem.get_taudem_info()["taudem_fast_source"]` says where it
+was found.
+
+- `get_taudem_info(taudem_dir=None, mpiexec_path=None, *, engine=None, taudem_fast_path=None)` - Select the engine and locate it. taudem-fast: argument, then `TAUDEM_FAST_EXE`, then the installed `taudem-fast` package, then `PATH`; a named location without it raises. C++ tools: argument, then `RAS_COMMANDER_TAUDEM_DIR`, then `PATH`, then the default Windows folder. The launcher: argument, then `RAS_COMMANDER_MPIEXEC`, then `PATH`, then the default MS-MPI folder. Returns `engine`, `tool_engines`, `executables` (the executable that runs each tool), `cpp_executables`, `taudem_fast_version` and the launcher. Raises `TauDemNotFoundError` when the selected engine is missing
+- `delineate(dem_path, dest_folder, *, stream_area_sqmi=0.1, cell_size=None, num_processes=4, edge_contamination_check=False, taudem_dir=None, mpiexec_path=None, overwrite=False, timeout=None, engine=None, taudem_fast_path=None)` - Returns `TauDemDelineation`. On C++ TauDEM, `num_processes` is the MPI rank count. On taudem-fast, StreamNet emulates `num_processes` ranks, so link numbers match a C++ run under `mpiexec -n num_processes`
 
 `TauDemDelineation.streams` holds one row per link (schema `taudem_streams`):
 `LINKNO`, `DSLINKNO` (-1 at an outlet), `USLINKNO1`, `USLINKNO2`, `strmOrder`,
@@ -426,6 +615,7 @@ outlets = result.streams[result.streams["DSLINKNO"] < 0]
 | Notebook | Description |
 |----------|-------------|
 | `316_terrain_modifications.ipynb` | Terrain modification writer: high ground, channel, polygon |
+| `321_terrain_modification_layer_writers.ipynb` | Every writer layer kind, `read_layers` / `add_modification_layer` round trip, pixel checks against RAS Mapper exports (6.6, 7.0.1) |
 | `920_terrain_creation.ipynb` | Terrain HDF creation from rasters |
 | `930_terrain_modification_analysis.ipynb` | Cut/fill analysis with RasTerrainMod |
 | `931_native_rasmapper_terrain_export.ipynb` | Bounded native export, typed result, receipt, and visual grid evidence |

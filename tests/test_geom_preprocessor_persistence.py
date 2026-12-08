@@ -3,6 +3,7 @@
 import importlib
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
@@ -96,6 +97,7 @@ def test_unrelated_open_hdf_is_allowed(tmp_path):
         GP._require_closed_geometry_hdf(path)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_inventory_detects_lost_roughness_projection_and_attributes(tmp_path):
     path = geometry(tmp_path / "Synthetic.g01.hdf")
     expected = GP._geometry_hdf_inventory(path)
@@ -170,7 +172,9 @@ def project_run(
     timeout=False,
     changed_reference=False,
     monitor_hook=None,
+    launch_hook=None,
     use_watchdog=False,
+    require_dialog_watchdog=False,
     owned_children=(),
     real_cleanup=False,
     messages="",
@@ -182,6 +186,8 @@ def project_run(
     require_complete_products=False,
     max_wait=600,
     previous_process_inventory=(),
+    clear_messages=True,
+    keep_plan=False,
 ):
     module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
     import psutil
@@ -205,7 +211,8 @@ def project_run(
     path = geometry(folder / "Synthetic.g01.hdf")
     (folder / "Synthetic.g01").write_text(geometry_text)
     plan = folder / "Synthetic.p01"
-    plan.write_text("Geom File=g01\nRun UNet=-1\nRun HTab=0\n")
+    if not (keep_plan and plan.exists()):
+        plan.write_text("Geom File=g01\nRun UNet=-1\nRun HTab=0\n")
     original = plan.read_bytes()
     prj = folder / "Synthetic.prj"
     prj.write_text("Current Plan=p01\n")
@@ -220,14 +227,12 @@ def project_run(
         get_geom_entries=lambda: pd.DataFrame(),
     )
     monkeypatch.setattr(GP, "_resolve_plan_path", lambda *args: plan)
-    references = iter(("01", "02" if changed_reference else "01"))
-    monkeypatch.setattr(GP, "_resolve_geometry_number", lambda *args: next(references))
+    if changed_reference:
+        references = iter(("01", "02"))
+        monkeypatch.setattr(GP, "_resolve_geometry_number", lambda *args: next(references))
     monkeypatch.setattr(GP, "_resolve_flow_type", lambda *args: "unsteady_2d")
     monkeypatch.setattr(
         module.BcoMonitor, "enable_detailed_logging", lambda *args: None
-    )
-    monkeypatch.setattr(
-        module.RasPlan, "set_geom_preprocessor", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
         GP, "_read_compute_messages", lambda *args, **kwargs: ([], messages)
@@ -245,6 +250,10 @@ def project_run(
     killed = []
 
     def launch(*args, **kwargs):
+        if launch_hook is not None:
+            launch_hook()
+        assert module.RasPlan.get_use_existing_ib_tables(plan) is False
+        assert b"Run HTab= -1 " in plan.read_bytes()
         kwargs["stdout"].write(stdout.encode())
         kwargs["stdout"].flush()
         assert kwargs["shell"] is False
@@ -275,9 +284,11 @@ def project_run(
         "01",
         ras_object=obj,
         dialog_watchdog=use_watchdog,
+        require_dialog_watchdog=require_dialog_watchdog,
         clear_geompre=clear_geompre,
         require_complete_products=require_complete_products,
         max_wait=max_wait,
+        clear_messages=clear_messages,
     )
     if verify_restoration:
         assert plan.read_bytes() == original
@@ -308,6 +319,7 @@ def test_unqualified_structures_preserve_geometry_cache_before_launch(
     assert killed == []
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_default_structure_path_runs_without_claiming_qualified_products(
     tmp_path, monkeypatch
 ):
@@ -334,6 +346,7 @@ def test_default_structure_path_runs_without_claiming_qualified_products(
     assert "WRITE ATTR ERROR" in result.stdout
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "dataset", ["FacePoints Coordinate", "Cells Center Coordinate"]
 )
@@ -388,6 +401,7 @@ def test_public_wrapper_rejects_translated_regenerated_mesh(
     assert result.completion_contract["products_complete"] is False
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_normal_exit_with_complete_inventory_never_kills(tmp_path, monkeypatch):
     result, killed = project_run(tmp_path, monkeypatch)
     assert result.success and result.return_code == 0
@@ -397,6 +411,7 @@ def test_normal_exit_with_complete_inventory_never_kills(tmp_path, monkeypatch):
     assert result.completion_contract["plan_restored"] is True
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_captured_native_error_rejects_complete_products_and_zero_exit(
     tmp_path, monkeypatch
 ):
@@ -412,6 +427,7 @@ def test_captured_native_error_rejects_complete_products_and_zero_exit(
     assert not killed
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_nonspatial_compute_profile_does_not_require_shapely(tmp_path, monkeypatch):
     import sys
 
@@ -481,6 +497,7 @@ def test_real_wrapper_restoration_failure_has_no_successful_lifecycle_proof(
     ).read_bytes() != b"Geom File=g01\nRun UNet=-1\nRun HTab=0\n"
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_native_precipitation_error_with_zero_launcher_exit_fails(
     tmp_path, monkeypatch
 ):
@@ -525,6 +542,7 @@ def test_invalid_native_worker_limit_fails_before_project_setup(workers):
     assert "GEOMETRY_PREPROCESS_INVALID_WORKERS" in result.error
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_missing_geompreprocess_products_with_normal_exit_fails(tmp_path, monkeypatch):
     result, killed = project_run(tmp_path, monkeypatch, write_products=False)
     assert not result.success and result.return_code == 0
@@ -540,6 +558,7 @@ def test_plan_reference_changed_during_setup_fails_before_launch(tmp_path, monke
     assert killed == []
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_nonzero_exit_cannot_be_waived_by_diagnostic_signal(tmp_path, monkeypatch):
     result, killed = project_run(tmp_path, monkeypatch, exit_code=15)
     assert not result.success
@@ -547,6 +566,7 @@ def test_nonzero_exit_cannot_be_waived_by_diagnostic_signal(tmp_path, monkeypatc
     assert killed == []
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_populated_mesh_with_inventory_loss_is_failure(tmp_path, monkeypatch):
     result, killed = project_run(tmp_path, monkeypatch, remove=True)
     assert not result.success
@@ -670,8 +690,15 @@ def test_watchdog_registration_error_keeps_launcher_identity(tmp_path, monkeypat
     actions = []
 
     class BrokenWatchdog:
+        def __init__(self, *args, **kwargs):
+            # The preprocessor asks for an owned-only watchdog.
+            assert kwargs.get("owned_only") is True
+
         def start(self):
             actions.append("start")
+
+        def _is_running(self):
+            return True
 
         def add_pid(self, pid):
             raise OSError(22, "watchdog registration failed")
@@ -679,6 +706,7 @@ def test_watchdog_registration_error_keeps_launcher_identity(tmp_path, monkeypat
         def stop(self):
             actions.append("stop")
 
+    monkeypatch.setattr(module, "_WIN32", True)
     monkeypatch.setattr(module, "DialogWatchdog", BrokenWatchdog)
     record, child_calls = child_record()
     original_kill = record["process"].kill
@@ -1089,3 +1117,130 @@ def test_child_wait_role_query_failure_is_retained(tmp_path, monkeypatch):
     )
     assert result["errors"] == ["role query failed"]
     assert calls == ["kill", "reap"]
+
+
+class _FailingProjectRestore:
+    """A single-plan guard whose project restoration always fails."""
+
+    applied = True
+
+    def __init__(self, *args, **kwargs):
+        self.owned_quiescent = None
+
+    def apply(self):
+        return None
+
+    def restore(self, *, owned_quiescent=True):
+        self.owned_quiescent = owned_quiescent
+        return SimpleNamespace(ok=False, detail="injected project restore failure")
+
+    def to_dict(self):
+        return {"applied": True, "restored": False}
+
+
+def _guard_project_restore(monkeypatch, *, engines_active):
+    module = importlib.import_module("ras_commander.geom.GeomPreprocessor")
+    monkeypatch.setattr(module, "single_plan_project_required", lambda **kwargs: True)
+    monkeypatch.setattr(module, "SinglePlanProjectTransaction", _FailingProjectRestore)
+    monkeypatch.setattr(
+        module,
+        "active_project_launches",
+        lambda prj: (["Ras.exe PID 999"] if engines_active else [], True),
+    )
+
+
+def test_failed_project_restore_still_restores_plan_settings(tmp_path, monkeypatch):
+    # Greptile #922: the project-restore raise skipped the plan restore, so
+    # geometry_only left the plan's run flags disabled.
+    _guard_project_restore(monkeypatch, engines_active=False)
+    result, _ = project_run(tmp_path, monkeypatch)  # asserts the plan bytes
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "injected project restore failure" in result.error
+    assert result.completion_contract["plan_restored"] is True
+
+
+def test_plan_restore_is_deferred_while_engines_remain_active(tmp_path, monkeypatch):
+    _guard_project_restore(monkeypatch, engines_active=True)
+    result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in result.error
+    assert result.completion_contract["plan_restored"] is False
+    assert (
+        tmp_path / "Synthetic.p01"
+    ).read_bytes() != b"Geom File=g01\nRun UNet=-1\nRun HTab=0\n"
+
+
+def test_deferred_plan_restore_keeps_the_original_for_the_next_run(tmp_path, monkeypatch):
+    # CodeRabbit #924: a deferred restore kept the original plan bytes only
+    # in memory. The next run read the plan with the temporary run flags as
+    # its original and restored those, so the plan's settings were lost.
+    plan = tmp_path / "Synthetic.p01"
+    original = b"Geom File=g01\r\nRun UNet=-1\r\nRun HTab=0\r\nRun PostProcess=-1\r\n"
+    plan.write_bytes(original)
+
+    _guard_project_restore(monkeypatch, engines_active=True)
+    deferred, _ = project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in deferred.error
+    assert plan.read_bytes() != original
+    backup = Path(deferred.completion_contract["plan_backup_path"])
+    assert backup.read_bytes() == original
+    assert str(backup) in deferred.error
+
+    # The engines exit; the next run puts the original plan back.
+    _guard_project_restore(monkeypatch, engines_active=False)
+    project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert plan.read_bytes() == original
+    assert not backup.exists()
+    assert sorted(p.name for p in tmp_path.iterdir() if ".geompre-backup" in p.name) == []
+
+
+def test_plan_backup_is_not_reused_after_the_plan_was_edited(tmp_path, monkeypatch):
+    plan = tmp_path / "Synthetic.p01"
+    original = b"Geom File=g01\r\nRun UNet=-1\r\nRun HTab=0\r\nRun PostProcess=-1\r\n"
+    plan.write_bytes(original)
+    _guard_project_restore(monkeypatch, engines_active=True)
+    deferred, _ = project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    backup = Path(deferred.completion_contract["plan_backup_path"])
+
+    # The user rewrites the plan before the next run: that is the original now.
+    edited = b"Geom File=g01\r\nRun UNet=0\r\nRun HTab=-1\r\nRun PostProcess=0\r\n"
+    plan.write_bytes(edited)
+    _guard_project_restore(monkeypatch, engines_active=False)
+    project_run(tmp_path, monkeypatch, verify_restoration=False, keep_plan=True)
+    assert plan.read_bytes() == edited
+    assert not backup.exists()
+    stale = [p for p in tmp_path.iterdir() if p.name.startswith(backup.name + ".stale-")]
+    assert [p.read_bytes() for p in stale if p.suffix != ".json"] == [original]
+
+
+def test_project_and_plan_restore_failures_are_both_reported(tmp_path, monkeypatch):
+    _guard_project_restore(monkeypatch, engines_active=False)
+
+    def fail_restore(path, original):
+        raise OSError("injected plan write failure")
+
+    monkeypatch.setattr(GP, "_restore_plan_file", fail_restore)
+    result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
+    assert not result.success
+    assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED: injected project restore failure" in result.error
+    assert "GEOMETRY_PLAN_RESTORE_FAILED: injected plan write failure" in result.error
+    assert result.completion_contract["plan_restored"] is False
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("clear_messages", [True, False])
+def test_previous_data_errors_report_does_not_fail_a_retry(
+    tmp_path, monkeypatch, clear_messages
+):
+    # Greptile #922: with clear_messages=False a report left by a run seconds
+    # earlier passed the modified_after tolerance and failed the retry.
+    (tmp_path / "Synthetic.p01.data_errors.txt").write_text(
+        'River: "R"   Reach: "A"   RS: 1      BR\n - rejected by the previous run\n',
+        encoding="utf-8",
+    )
+    result, killed = project_run(tmp_path, monkeypatch, clear_messages=clear_messages)
+    assert result.success, result.error
+    assert result.data_errors == [] and result.data_errors_path is None
+    assert not killed

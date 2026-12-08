@@ -70,9 +70,25 @@ def run_batch(
     details,
     scratch_folder,
     timeout,
+    terrain_scope=None,
+    storage=None,
 ):
-    """Stage shared ownership once, run all profiles, validate every committed unit."""
+    """Stage shared ownership once, run all profiles, validate every committed unit.
+
+    ``storage`` is ``(areas, pools)``: storage-area polygons and, per profile
+    name, its float32 storage-area WSE (``storage-area-level-pool/1``).
+    """
     method = _engine.engine_method(engine).get("horizontal")
+    if terrain_scope is not None:
+        from . import _terrain_scope
+
+        _terrain_scope.require_engine(method, "horizontal")
+    if storage is not None:
+        from . import _storage_areas
+
+        _storage_areas.require_engine(method, "horizontal")
+        if grid.owner is not None:
+            raise FimUnsupportedError("storage areas need native terrio ownership")
     if (
         not isinstance(method, dict)
         or method.get("method_id") != "horizontal-cell-constant/2"
@@ -85,7 +101,13 @@ def run_batch(
         raise FimEngineError(
             "engine lacks native terrio ownership; install ras-commander-fast-map 0.8 or newer"
         )
-    identity = _engine.terrain_identity(engine, terrain, ordered.crs)
+    if grid.plan.mask_geometry and method.get("aoi_mask") != "global-terrain-lattice/1":
+        raise FimEngineError("Polygon masking requires Fast-Map global-terrain-lattice/1 (0.10.1+)")
+    if grid.plan.geometry is not None:
+        details["aoi_mask"] = "global-terrain-lattice/1"
+    identity = _engine.source_identity(
+        engine, terrain, ordered.crs, crs_any=_engine.crs_any(method),
+        terrain_hdf=terrain_scope["terrain_hdf"] if terrain_scope is not None else None)
     details["engine"] = {"path": str(engine), "method": method}
     pixels = int(np.prod(grid.plan.shape))
     required = (
@@ -135,7 +157,14 @@ def run_batch(
                         "horizontal WSE must be finite float32-range values or NaN"
                     )
                 _write_array(root / f"values-{i}.bin", values.astype("<f4"))
-                profiles.append({"id": name, "values_file": f"values-{i}.bin"})
+                unit = {"id": name, "values_file": f"values-{i}.bin"}
+                if storage is not None:
+                    from . import _storage_areas
+
+                    unit["storage_area_values_file"] = _storage_areas.stage_values(
+                        root, f"p{i}", storage[1][name]
+                    )
+                profiles.append(unit)
             except Exception as exc:
                 failures[name] = f"{type(exc).__name__}: {exc}"
         if not profiles:
@@ -144,7 +173,7 @@ def run_batch(
         request = {
             "schema": "ras2fim-horizontal-request/1",
             "terrain": str(terrain),
-            "epsg": identity["epsg"],
+            **_engine.request_crs(identity),
             "crs_identity": identity["crs_identity"],
             "terrain_transform": list(grid.plan.transform.to_gdal()),
             "window": [int(v) for v in grid.plan.window.flatten()],
@@ -156,6 +185,14 @@ def run_batch(
             "max_working_bytes": budget * (1 << 20),
             "stream_outputs": True,
         }
+        if terrain_scope is not None:
+            from . import _terrain_scope
+
+            request["terrain_scope"] = _terrain_scope.stage(terrain_scope, root)
+        if storage is not None:
+            from . import _storage_areas
+
+            request.update(_storage_areas.stage_polygons(storage[0], root))
         # Transform above belongs to the window; terrain identity is its full source transform.
         import rasterio
 
@@ -202,10 +239,16 @@ def run_batch(
                 errors.seek(0)
                 diagnostic = errors.read().decode("utf-8", errors="replace")[-4000:]
                 if not path.is_file():
+                    refusal = _engine.engine_refusal(diagnostic)
+                    if refusal is not None:
+                        raise refusal
                     raise FimEngineError(f"horizontal engine exit {code}: {diagnostic}")
                 report = json.loads(path.read_text(encoding="utf-8"))
                 details["engine_report"] = report
                 if report.get("status") == "aborted":
+                    refusal = _engine.engine_refusal(report.get("error"))
+                    if refusal is not None:
+                        raise refusal
                     raise FimEngineError(
                         f"horizontal session aborted: {report.get('error', diagnostic)}"
                     )
@@ -233,6 +276,11 @@ def run_batch(
                     )
                     if committed != unit:
                         raise FimEngineError("horizontal unit differs from session report")
+                if storage is not None:
+                    from . import _storage_areas
+
+                    block = _storage_areas.check_report(report, storage[0])
+                    details.setdefault("storage_areas", {})["pixels"] = block["pixels"]
 
             def next_result(name):
                 if name in failures:

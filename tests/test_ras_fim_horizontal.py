@@ -456,6 +456,8 @@ def test_rust_horizontal_block_seams_polygon_and_float32(scene, tiled, threshold
     engine = os.environ.get("RAS_COMMANDER_FIM_HORIZONTAL_ENGINE")
     if not engine:
         pytest.skip("set RAS_COMMANDER_FIM_HORIZONTAL_ENGINE")
+    if _engine.engine_method(Path(engine)).get("horizontal", {}).get("aoi_mask") != "global-terrain-lattice/1":
+        pytest.skip("polygon qualification requires a global-lattice AOI engine (0.10.1+)")
     _, _, root = scene
     terrain = root / "blocks.tif"
     data = np.full((37, 45), 100.0, dtype="float32")
@@ -744,6 +746,8 @@ def test_native_terrio_owns_boundary_and_polygon_mask(scene, monkeypatch, worker
     engine = os.environ.get("RAS_COMMANDER_FIM_HORIZONTAL_ENGINE")
     if not engine:
         pytest.skip("set RAS_COMMANDER_FIM_HORIZONTAL_ENGINE to the rebuilt engine")
+    if _engine.engine_method(Path(engine)).get("horizontal", {}).get("aoi_mask") != "global-terrain-lattice/1":
+        pytest.skip("polygon qualification requires a global-lattice AOI engine (0.10.1+)")
     cells, terrain, root = scene
     # Put a shared boundary exactly on pixel centres, with distinct cell values.
     cells.loc[0, "geometry"] = box(0, 0, 10.5, 10)
@@ -817,6 +821,11 @@ def test_native_geometry_transport_preserves_order_holes_and_multipart(tmp_path)
         assert source.read(1) == b""
 
 
+@pytest.mark.synthetic_hdf_layout(
+    "malformed_reach",
+    "orphan_node",
+    "text_reach",
+)
 @pytest.mark.parametrize("element", ["River Centerlines", "Cross Sections", "text_reach", "malformed_reach", "orphan_node"])
 def test_2d_only_gate_rejects_mixed_models_before_mapping(scene, monkeypatch, element):
     import h5py

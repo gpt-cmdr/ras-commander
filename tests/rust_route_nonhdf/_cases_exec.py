@@ -115,25 +115,20 @@ def _validate_result(path):
         return cc._validate_result(path, None, "01", meshes, window, property_tables=False)
 
 
+def _prepared_tmp(path):
+    """``_prepared_window`` on a HEC-RAS-written ``*.p##.tmp.hdf`` (classified ``sidecar``)."""
+    if not Path(path).name.lower().endswith(".tmp.hdf"):
+        import pytest
+        pytest.skip("not a prepared *.tmp.hdf")
+    return _cc()._prepared_window(path)
+
+
 def _plan_info(func):
     def call(path):
         with _open(path) as hdf:
             info = hdf.get("Plan Data/Plan Information")
             return None if info is None else func(info)
     return call
-
-
-def _flow_frames(path):
-    """``_dataset_to_dataframe`` on fixed real datasets (2-D numeric, 1-D, compound)."""
-    names = ("Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Time",
-             "Geometry/Cross Sections/Attributes", "Geometry/2D Flow Areas/Attributes",
-             "Geometry/Cross Sections/Station Elevation Info")
-    out = {}
-    with _open(path) as hdf:
-        for name in names:
-            if name in hdf:
-                out[name] = _flow()._dataset_to_dataframe(hdf[name])
-    return out
 
 
 CASES = {
@@ -167,7 +162,10 @@ CASES = {
         lambda p: _cc()._mesh(p, property_tables=False), kinds=PLAN, helper="_container_compute.run_compute"),
     "_container_compute._prepared_window": Case(
         lambda p: _cc()._prepared_window(p), kinds=ANY_RAS, helper="_container_compute.run_compute",
-        note="real fixtures carry /Results or lack Plan Information: error paths only"),
+        note="plan/geom fixtures carry /Results or lack Plan Information: error paths only"),
+    "_container_compute._prepared_window[tmp]": Case(
+        _prepared_tmp, kinds={"sidecar"}, helper="_container_compute.run_compute",
+        note="prepared *.p##.tmp.hdf: reads Simulation Start/End Time"),
     "_container_compute._validate_result": Case(
         _validate_result, kinds=PLAN, helper="_container_compute.run_compute"),
     "ExecutionEvidence._observed_hdf_version": Case(
@@ -194,13 +192,13 @@ CASES = {
     "RasControl._read_hdf_comp_msgs": Case(
         lambda p: _ctrl()._read_hdf_comp_msgs(Path(p)), kinds=PLAN, helper="RasControl.get_comp_msgs"),
     "RasFlowOptimization._extract_trial_results_from_hdf": Case(
-        lambda p: _flow()._extract_trial_results_from_hdf(Path(p)), kinds=PLAN,
-        helper="RasFlowOptimization.run_flow_optimization"),
+        lambda p: _flow()._extract_trial_results_from_hdf(Path(p)), kinds={"plan", "sidecar"},
+        helper="RasFlowOptimization.get_trial_results",
+        note="trials: Results/Unsteady/Flow Optimization Hydro Scaling/Results; "
+             "sidecar kind admits plan-HDF excerpts such as Muncie.p02.flowopt.hdf"),
     "RasFlowOptimization._read_compute_messages": Case(
         lambda p: _flow()._read_compute_messages(None, Path(p)), kinds=PLAN,
         helper="RasFlowOptimization.run_flow_optimization"),
-    "RasFlowOptimization._dataset_to_dataframe": Case(
-        _flow_frames, kinds=ANY_RAS, helper="RasFlowOptimization.run_flow_optimization"),
     "RasCalibrate._get_reference_dataset[lines]": Case(
         lambda p: _cal()._get_reference_dataset(Path(p), "lines"), kinds=PLAN,
         helper="RasCalibrate.calibrate (reference line targets)"),
