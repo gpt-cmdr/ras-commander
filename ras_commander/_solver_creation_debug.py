@@ -260,7 +260,7 @@ class _SolverCreationRun:
                         if cancel.is_set():
                             break
                         try:
-                            hashes = capture(deadline)
+                            hashes = capture(deadline, cancel.is_set)
                         except (OSError, ValueError) as exc:
                             return _SolverCreationOutcome(
                                 "solver_create_debug_event", str(exc), event.pid, created_at,

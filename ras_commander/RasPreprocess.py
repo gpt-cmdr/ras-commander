@@ -747,10 +747,10 @@ class RasPreprocess:
             artifacts = (tmp_hdf, b_file, x_file)
             captured_states = None
 
-            def capture(deadline):
+            def capture(deadline, cancelled=None):
                 nonlocal captured_states
                 hashes, captured_states = RasPreprocess._hash_solver_creation_handoff(
-                    artifacts, artifact_baseline, deadline,
+                    artifacts, artifact_baseline, deadline, cancelled,
                 )
                 return hashes
 
@@ -1911,6 +1911,32 @@ class RasPreprocess:
         return digest.hexdigest()
 
     @staticmethod
+    def _file_sha256_bounded(
+        path: Path,
+        deadline: float,
+        cancelled: Optional[Callable[[], bool]] = None,
+        chunk_size: int = 1024 * 1024,
+    ) -> str:
+        """Stream a SHA-256 digest, stopping between chunks at a deadline or cancel.
+
+        Raises ``TimeoutError`` once ``deadline`` (a ``time.monotonic()`` value;
+        ``math.inf`` means unlimited) has passed and ``InterruptedError`` when
+        ``cancelled()`` reports true. Both are checked before every chunk, so an
+        explicit time limit is overrun by at most one chunk read.
+        """
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as handle:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("Solver handoff hashing was cancelled")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Preprocessing timed out while hashing the solver handoff")
+                chunk = handle.read(chunk_size)
+                if not chunk:
+                    return digest.hexdigest()
+                digest.update(chunk)
+
+    @staticmethod
     def _artifact_state(path: Path) -> Optional[Tuple[int, int]]:
         """Return a size/mtime fingerprint, or None when an artifact is absent."""
         try:
@@ -2519,17 +2545,30 @@ class RasPreprocess:
         paths: Tuple[Path, Path, Path],
         artifact_baseline: Dict[Path, Optional[Tuple[int, int]]],
         deadline: float,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Dict[str, str], Tuple[Optional[Tuple[int, int]], ...]]:
-        """Check and hash fresh artifacts while the solver creation is paused."""
+        """Check and hash fresh artifacts while the solver creation is paused.
+
+        The deadline and ``cancelled`` are checked between files and between
+        chunks, so an explicit ``max_wait`` cannot be overrun by hashing a large
+        artifact and owned shutdown never waits for a full hash to finish.
+        """
         if not RasPreprocess._preprocessing_artifacts_ready(*paths, artifact_baseline=artifact_baseline):
             raise ValueError("Solver creation arrived without all three fresh preprocessing artifacts")
         states = tuple(RasPreprocess._artifact_state(path) for path in paths)
         quiet_timeout = min(10.0, deadline - time.monotonic())
-        if not RasPreprocess._wait_stopped_artifacts_quiet(paths, timeout=quiet_timeout):
+        if not RasPreprocess._wait_stopped_artifacts_quiet(
+            paths, timeout=quiet_timeout, cancelled=cancelled,
+        ):
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Solver handoff hashing was cancelled")
             if time.monotonic() >= deadline:
                 raise TimeoutError("Preprocessing timed out waiting for quiescence at solver creation")
             raise ValueError("Preprocessing artifacts did not become quiescent at solver creation")
-        hashes = {path.name: RasPreprocess._file_sha256(path) for path in paths}
+        hashes = {
+            path.name: RasPreprocess._file_sha256_bounded(path, deadline, cancelled)
+            for path in paths
+        }
         if states != tuple(RasPreprocess._artifact_state(path) for path in paths):
             raise ValueError("Preprocessing artifacts changed while the solver creation was paused")
         if time.monotonic() >= deadline:
@@ -2537,12 +2576,18 @@ class RasPreprocess:
         return hashes, states
 
     @staticmethod
-    def _wait_stopped_artifacts_quiet(paths: Tuple[Path, ...], timeout: float = 10.0) -> bool:
+    def _wait_stopped_artifacts_quiet(
+        paths: Tuple[Path, ...],
+        timeout: float = 10.0,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """Wait for preprocessing file metadata to remain stable."""
         deadline = time.monotonic() + timeout
         previous = None
         stable_since = time.monotonic()
         while time.monotonic() < deadline:
+            if cancelled is not None and cancelled():
+                return False
             current = tuple(RasPreprocess._artifact_state(path) for path in paths)
             now = time.monotonic()
             if current != previous:
