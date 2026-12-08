@@ -410,6 +410,32 @@ def test_polygon_transaction_rolls_back_base_exception(tmp_path: Path):
     assert sidecar.read_bytes() == b"original"
 
 
+def _route_worker_requests_in_process(monkeypatch):
+    """Run worker request operations here, against the fake RasMapperLib.
+
+    Errors are translated as ``run_rasmapper_request`` translates them.
+    """
+    import json
+    import runpy
+
+    worker = runpy.run_path(
+        str(Path(landcover_native.__file__).with_name("_property_tables_worker.py")),
+        run_name="worker_under_test",
+    )
+
+    def request(install, operation, arguments, *, cwd):
+        try:
+            return worker["_REQUEST_OPERATIONS"][operation](
+                json.loads(json.dumps(arguments))
+            )
+        except tuple(landcover_native._WORKER_PASSTHROUGH_ERRORS.values()):
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+    monkeypatch.setattr(landcover_native, "run_rasmapper_request", request)
+
+
 def test_landcover_parameter_rejection_restores_partial_native_save(
     tmp_path: Path,
     monkeypatch,
@@ -419,8 +445,20 @@ def test_landcover_parameter_rejection_restores_partial_native_save(
     native_backup = tmp_path / "LandCover.backup.hdf"
     native_backup.write_bytes(b"original native backup")
 
+    class _Columns:
+        def __init__(self):
+            self._items = [
+                SimpleNamespace(ColumnName="Name"),
+                SimpleNamespace(ColumnName="ManningsN"),
+            ]
+            self.Count = len(self._items)
+
+        def __getitem__(self, index):
+            return self._items[index]
+
     table = SimpleNamespace(
-        Rows=[{"Name": "Open Water", "ManningsN": 0.04}]
+        Columns=_Columns(),
+        Rows=[{"Name": "Open Water", "ManningsN": 0.04}],
     )
 
     class _Layer:
@@ -455,6 +493,7 @@ def test_landcover_parameter_rejection_restores_partial_native_save(
         "RasMapperLib",
         SimpleNamespace(LandCoverLayer=_LandCoverLayer),
     )
+    _route_worker_requests_in_process(monkeypatch)
 
     with pytest.raises(RuntimeError, match="rejected"):
         landcover_native.set_landcover_parameters(
@@ -551,6 +590,7 @@ def test_classification_reload_mismatch_restores_partial_native_save(
         "RasMapperLib",
         SimpleNamespace(LandCoverLayer=_LandCoverLayer),
     )
+    _route_worker_requests_in_process(monkeypatch)
 
     updates = pd.DataFrame(
         {"Name": ["Class A"], "Curve Number": [77.0]}
@@ -671,6 +711,7 @@ def test_classification_property_reload_mismatch_restores_native_save(
         "RasMapperLib",
         SimpleNamespace(LandCoverLayer=_LandCoverLayer),
     )
+    _route_worker_requests_in_process(monkeypatch)
 
     with pytest.raises(RuntimeError, match="properties"):
         landcover_native.set_classification_parameters(

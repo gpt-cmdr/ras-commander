@@ -134,7 +134,7 @@ class GeomProjection:
                 f"{geom_path.stem}_reprojected{geom_path.suffix}"
             )
         )
-        same_file = RasUtils.safe_resolve(out_path) == RasUtils.safe_resolve(geom_path)
+        same_file = RasUtils._same_location(out_path, geom_path)
         if out_path.exists() and not same_file and not overwrite:
             raise FileExistsError(
                 f"Output geometry already exists: {out_path}. "

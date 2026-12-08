@@ -1,9 +1,17 @@
-"""Internal native-only process for RASMapper property-table computation.
+"""Internal native-only process for RASMapperLib calls.
 
 Execute this file directly, never through ``python -m ras_commander``: package
 initialization imports h5py, whose same-name HDF5 DLL can capture HDF.PInvoke.
-The parent validates the resulting geometry tables with h5py after this process
-exits. This process must not import ras_commander or any Python GIS/HDF library.
+The parent validates the results with h5py after this process exits. This
+process must not import ras_commander or any Python GIS/HDF library.
+
+Command forms (the HEC-RAS installation directory is always first):
+
+- ``<install> <geometry.hdf>`` computes native property tables.
+- ``<install> <geometry.hdf> <source.hdf>`` copies Manning region mappings.
+- ``<install> <geometry.hdf> --bc-types <receipt.json>`` sets BC line types.
+- ``<install> --request <request.json>`` runs one operation from
+  ``_REQUEST_OPERATIONS`` and writes a JSON response.
 """
 
 from __future__ import annotations
@@ -13,6 +21,7 @@ import importlib.util
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 
@@ -175,16 +184,302 @@ def _initialize_runtime(install: Path) -> tuple[list, list]:
     return handles, libraries
 
 
+def _require_net45_sort_semantics() -> None:
+    """Refuse pre-4.5 .NET quirks; HEC-RAS's own hosts target 4.7.2.
+
+    Without a 4.5+ target, Array.Sort and List<T>.Sort use the legacy
+    quicksort, which orders equal-station face profile samples differently
+    from HEC-RAS plan compute. The parent sets COMPlus_TargetFrameworkMoniker.
+    """
+    from System import Object
+    from System.Reflection import BindingFlags
+
+    compatibility = Object().GetType().Assembly.GetType(
+        "System.Runtime.Versioning.BinaryCompatibility"
+    )
+    flag = (
+        compatibility.GetProperty(
+            "TargetsAtLeast_Desktop_V4_5", BindingFlags.NonPublic | BindingFlags.Static
+        )
+        if compatibility is not None
+        else None
+    )
+    if flag is None or not bool(flag.GetValue(None)):
+        raise RuntimeError(
+            "RasMapperLib host runs with pre-4.5 .NET Framework compatibility; "
+            "its sort order would differ from HEC-RAS. Launch this worker through "
+            "ras-commander, which sets COMPlus_TargetFrameworkMoniker. "
+            "Refusing native work."
+        )
+
+
+def _json_value(value):
+    """Convert one native DataTable cell to a JSON value; DBNull becomes None."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    get_type = getattr(value, "GetType", None)
+    if get_type is not None and str(get_type().FullName) == "System.DBNull":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _table_records(table) -> tuple[list[str], list[dict]]:
+    columns = [str(table.Columns[i].ColumnName) for i in range(table.Columns.Count)]
+    records = [
+        {column: _json_value(row[column]) for column in columns}
+        for row in table.Rows
+    ]
+    return columns, records
+
+
+def _edit_classification_table(arguments: dict) -> dict:
+    """Edit a classification sidecar through RASMapper's table API.
+
+    Rows are matched by ``Name``; IDs and membership are preserved. Return the
+    native rows before editing and after reloading the saved layer, so the
+    parent can verify persistence.
+    """
+    from RasMapperLib import LandCoverLayer  # type: ignore
+
+    path = str(Path(arguments["layer_hdf_path"]).absolute())
+    label = str(arguments["label"])
+    native_type = getattr(LandCoverLayer.LandCoverType, arguments["layer_type"])
+    loaded, layer, error = LandCoverLayer.TryLoadLayer(path, None, "", native_type)
+    if not loaded or layer is None:
+        raise RuntimeError(
+            f"RASMapper could not load the {label} layer for editing: "
+            f"{error or '<no diagnostic>'}"
+        )
+    table = LandCoverLayer.GetClassificationVariablesAsDataTable(
+        layer.Classification, layer.Parameters
+    )
+    columns, before = _table_records(table)
+    updates = arguments.get("updates") or []
+    parameter_columns = sorted({key for row in updates for key in row if key != "Name"})
+    unknown = sorted(set(parameter_columns).difference(columns))
+    if unknown:
+        raise ValueError(
+            "Parameters are not present in the native layer schema: "
+            + ", ".join(unknown)
+        )
+    rows = {}
+    for row in table.Rows:
+        name = str(row["Name"]).strip()
+        if name in rows and arguments.get("reject_duplicate_names"):
+            raise RuntimeError(f"RASMapper returned duplicate {label} class {name!r}.")
+        rows[name] = row
+    missing = sorted({row["Name"] for row in updates}.difference(rows))
+    if missing:
+        raise ValueError(
+            f"Class names not found in the native {label} table: " + ", ".join(missing)
+        )
+    for update in updates:
+        native_row = rows[update["Name"]]
+        for column, value in update.items():
+            if column != "Name":
+                native_row[column] = float(value)
+    # The public method name is misspelled in RasMapperLib itself.
+    if parameter_columns and not bool(
+        layer.TryAssigningNewParamtersUsingTable(table, True)
+    ):
+        raise RuntimeError(f"RASMapper rejected the updated {label} parameter table.")
+    properties = arguments.get("properties") or {}
+    for name, value in properties.items():
+        if not bool(layer.TrySetPropertyValue(name, float(value))):
+            raise ValueError(f"Native layer does not expose property {name!r}.")
+    if properties:
+        save_result = layer.Save()
+        if save_result is not None and not bool(save_result):
+            raise RuntimeError(f"RASMapper rejected the {label}-layer save.")
+
+    loaded, saved_layer, error = LandCoverLayer.TryLoadLayer(
+        path, None, "", native_type
+    )
+    if not loaded or saved_layer is None:
+        raise RuntimeError(
+            f"RASMapper could not reload its saved {label} layer: "
+            f"{error or '<no diagnostic>'}"
+        )
+    saved_columns, after = _table_records(
+        LandCoverLayer.GetClassificationVariablesAsDataTable(
+            saved_layer.Classification, saved_layer.Parameters
+        )
+    )
+    readback = {}
+    for name in properties:
+        try:
+            property_loaded, observed = saved_layer.TryGetPropertyValue(name, 0.0)
+        except Exception as exc:
+            raise RuntimeError(f"RASMapper could not reload property {name!r}.") from exc
+        readback[name] = {"loaded": bool(property_loaded), "value": float(observed)}
+    return {
+        "columns": saved_columns,
+        "before": before,
+        "after": after,
+        "properties": readback,
+    }
+
+
+def _create_infiltration_layer(arguments: dict) -> dict:
+    """Create an infiltration sidecar from one or two classification layers."""
+    from RasMapperLib import LandCoverLayer  # type: ignore
+    from System import Single  # type: ignore
+    from System.Collections.Generic import Dictionary  # type: ignore
+
+    properties = Dictionary[str, Single]()
+    for name, value in (arguments.get("properties") or {}).items():
+        properties[name] = Single(float(value))
+    layer_type = getattr(LandCoverLayer.LandCoverType, arguments["layer_type"])
+    output = str(Path(arguments["output_hdf_path"]).absolute())
+    inputs = [
+        LandCoverLayer(str(Path(path).absolute())) for path in arguments["input_paths"]
+    ]
+    if len(inputs) == 2:
+        LandCoverLayer.CreateMerged(inputs[0], inputs[1], output, layer_type, properties)
+    elif len(inputs) == 1:
+        LandCoverLayer.CreateCopy(inputs[0], output, layer_type, properties)
+    else:
+        raise ValueError("An infiltration layer needs one or two input layers.")
+    created = LandCoverLayer(output)
+    return {
+        "ids": [int(value) for value in created.GetIDs()],
+        "names": [str(value) for value in created.GetNames()],
+    }
+
+
+_ASSOCIATION_PROPERTIES = frozenset(
+    {"TerrainFilename", "NValueFilename", "InfiltrationFilename", "SedimentSoilsFilename"}
+)
+
+
+def _set_geometry_association(arguments: dict) -> dict:
+    """Run SetGeometryAssociationCommand on an existing geometry HDF."""
+    from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
+
+    geometry = Path(arguments["geometry_hdf_path"]).absolute()
+    command = SetGeometryAssociationCommand()
+    command.GeometryFilename = str(geometry)
+    for name, value in arguments["properties"].items():
+        if name not in _ASSOCIATION_PROPERTIES:
+            raise ValueError(f"Unknown geometry association property {name!r}.")
+        setattr(command, name, str(Path(value).absolute()))
+    try:
+        command.Execute(None)
+    except Exception as exc:
+        raise RuntimeError(
+            f"SetGeometryAssociationCommand failed for {geometry.name}: {exc}"
+        ) from exc
+    return {"geometry_hdf_path": str(geometry)}
+
+
+# Associations that SetGeometryAssociationCommand has no property for; only
+# RASGeometry exposes them, as land-cover layers.
+_GEOMETRY_LAYER_PROPERTIES = frozenset({"PercentImperviousLayer"})
+
+
+def _set_geometry_layers(arguments: dict) -> dict:
+    """Assign land-cover layers through ``RASGeometry`` on a geometry HDF.
+
+    Each setter calls ``RASGeometry.WriteParameters()``, which rewrites the
+    ``/Geometry`` associations and reports write errors only to the RAS
+    Mapper status bar, so the parent reads the attributes back. The process
+    exits after the request, which releases the HDF handles ``RASGeometry``
+    keeps until .NET finalizers run.
+    """
+    geometry = Path(arguments["geometry_hdf_path"]).absolute()
+    layers = arguments["layers"]
+    for name in layers:
+        if name not in _GEOMETRY_LAYER_PROPERTIES:
+            raise ValueError(f"Unknown geometry layer property {name!r}.")
+    from RasMapperLib import LandCoverLayer, RASGeometry  # type: ignore
+
+    try:
+        target = RASGeometry(str(geometry))
+        for name, value in layers.items():
+            setattr(target, name, LandCoverLayer(str(Path(value).absolute())))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RASGeometry association update failed for {geometry.name}: {exc}"
+        ) from exc
+    return {"geometry_hdf_path": str(geometry)}
+
+
+_REQUEST_OPERATIONS = {
+    "edit_classification_table": _edit_classification_table,
+    "create_infiltration_layer": _create_infiltration_layer,
+    "set_geometry_association": _set_geometry_association,
+    "set_geometry_layers": _set_geometry_layers,
+}
+
+
+def _run_request(install: Path, request_path: Path) -> None:
+    """Run one JSON request; record a typed error before re-raising it."""
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    response_path = Path(request["response_path"])
+    try:
+        operation = _REQUEST_OPERATIONS[request["operation"]]
+        handles, libraries = _initialize_runtime(install)
+        _require_net45_sort_semantics()
+        result = operation(request["arguments"])
+        # Keep DLL handles alive through all native operations.
+        del libraries, handles
+    except BaseException as exc:
+        response_path.write_text(
+            json.dumps(
+                {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback": traceback.format_exc(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        raise
+    response_path.write_text(
+        json.dumps({"status": "ok", "result": result}), encoding="utf-8"
+    )
+
+
+def _suppress_crash_dialogs() -> None:
+    """Let a native crash end this process instead of showing a modal.
+
+    The parent waits without a time limit for this process to exit. Windows
+    Error Reporting and critical-error dialogs would keep a crashed worker
+    alive indefinitely, especially in a non-interactive session.
+    """
+    if os.name != "nt":
+        return
+    sem_failcriticalerrors = 0x0001
+    sem_nogpfaulterrorbox = 0x0002
+    sem_noopenfileerrorbox = 0x8000
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.SetErrorMode(
+            sem_failcriticalerrors | sem_nogpfaulterrorbox | sem_noopenfileerrorbox
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> None:
-    """Compute native tables in the caller's disposable geometry HDF."""
+    """Run the native operation selected by the command-line arguments."""
+    _suppress_crash_dialogs()
     if importlib.util.find_spec("clr") is None:
         raise ImportError(
             "Native RASMapper requires pythonnet>=3.0.5. "
             "Install ras-commander[mesh] in this Windows Python environment."
         )
     install = Path(sys.argv[1]).absolute()
+    if len(sys.argv) == 4 and sys.argv[2] == "--request":
+        _run_request(install, Path(sys.argv[3]).absolute())
+        return
     geometry = Path(sys.argv[2]).absolute()
     handles, libraries = _initialize_runtime(install)
+    _require_net45_sort_semantics()
     if len(sys.argv) == 5 and sys.argv[3] == "--bc-types":
         from RasMapperLib import RASGeometry
 

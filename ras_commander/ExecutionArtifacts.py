@@ -247,7 +247,11 @@ def get_plan_result_artifact_paths(
         resolved.legacy_output,
         *resolved.message_sidecars,
     ):
-        if RasUtils.safe_resolve(candidate).parent != folder:
+        # Containment is an identity check: compare real locations, not the
+        # drive-preserving display paths returned to callers.
+        if not RasUtils._same_location(
+            candidate.resolve(strict=False).parent, folder
+        ):
             raise ValueError(
                 f"Execution artifact escapes the project folder: {candidate}"
             )
@@ -451,7 +455,9 @@ def remove_plan_execution_artifacts(
     # unreported partially-cleaned project.
     project_root = RasUtils.safe_resolve(paths.plan_file.parent)
     for candidate in candidates:
-        if RasUtils.safe_resolve(candidate).parent != project_root:
+        if not RasUtils._same_location(
+            candidate.resolve(strict=False).parent, project_root
+        ):
             raise ValueError(
                 f"Refusing to remove an artifact outside {project_root}: "
                 f"{candidate}"

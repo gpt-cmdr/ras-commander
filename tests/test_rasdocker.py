@@ -512,3 +512,12 @@ def test_apparmor_profile_is_opt_in_and_validated(monkeypatch, project):
     assert command[command.index("--security-opt") + 1] == "apparmor=unconfined"
     with pytest.raises(ValueError, match="apparmor_profile"):
         RasDocker.preprocess_plan(project, 1, apparmor_profile="unconfined --privileged")
+
+
+def test_prepare_stage_disables_networking_and_compute_does_not(monkeypatch, project):
+    calls = _fake_run(monkeypatch, project)
+    preparation, computation = RasDocker.run_plan(project, 1, run_id="network-policy")
+    assert preparation and computation
+    prepare_command, compute_command = calls[0][0], calls[1][0]
+    assert prepare_command[prepare_command.index("--network") + 1] == "none"
+    assert "--network" not in compute_command

@@ -1407,13 +1407,16 @@ class RasFim:
         hecras_version: Optional[str] = None,
         ras_object: Any = None,
         basis: str = "export",
+        sample_terrain_boundaries: bool = False,
+        extent: Optional[Sequence[float]] = None,
+        downsample_factor: int = 1,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
         Writes the float32 grid ``RasTerrain.export_rasmapper_terrain(
         downsample_factor=1, rasterize_modifications=False)`` obtains from
-        RasMapperLib, without HEC-RAS: stitch TIN first, then the sources in
-        proven priority order (``Priority`` attributes or the terrain VRT),
+        RasMapperLib, without HEC-RAS. The sources are sampled in proven
+        priority order (``Priority`` attributes or the terrain VRT),
         each answering where its four surrounding pixel centres are valid and
         in its level-0 footprint, rounded to binary32 and 1/32 as RAS Mapper
         stores terrain. Output: 256 x 256 tiled DEFLATE GeoTIFF, nodata
@@ -1460,6 +1463,17 @@ class RasFim:
                 ``reason`` ``"unqualified_hecras_version"``.
             ras_object: Optional initialized RAS project whose HEC-RAS
                 version selects ``hecras_version``.
+            sample_terrain_boundaries: Opt in to experimental polygon
+                perimeter sampling on the export basis. Requires a Fast-Map
+                executable that advertises terrain-sampled boundaries.
+            extent: Optional export bounds as xmin, ymin, xmax, ymax in the
+                terrain CRS. Fast-Map snaps the bounds outward to its export grid.
+            downsample_factor: Experimental full-export factors 2, 4, or 8.
+                Requires one aligned source in US survey feet with registered
+                internal TIFF overviews and a compatible Fast-Map engine.
+                Output cells use the registered terrain's extent-derived size.
+                The base uses a registered overview and polygon boundary
+                sampling uses the original terrain. The default is 1.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1474,7 +1488,9 @@ class RasFim:
                 the modifications rasterized as for the export, without
                 rounding. Map on it to match RAS Mapper's stored maps.
                 Multi-source terrains need an engine that composes sources
-                on one lattice (``rasmapper-stored-map-composition/1``);
+                on one lattice (``rasmapper-stored-map-composition/1``, or
+                ``/2`` from Fast-Map 0.23.0; the receipt's
+                ``composition_rule_id`` names the rule applied);
                 otherwise they are refused before the engine runs. Composed
                 terrains can differ from RAS Mapper's stored maps on source
                 seams, where RAS Mapper composes per-source depth maps: on
@@ -1505,11 +1521,12 @@ class RasFim:
         densified in the project's unit system (``SI Units`` in the ``.prj``
         beside ``rasmap_path`` means meters). Qualified against HEC-RAS 6.6,
         6.7 (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2 exports. The engine refuses the
-        remaining forms (boundary elevations sampled from the terrain,
-        shape-Z polygons, polygons with more than one ring (holes or several
+        remaining forms (polygons with more than one ring (holes or several
         parts; refused before the engine runs, ``reason`` ``multi_ring_polygon``), named ground lines
         with control points or a NaN template, named ground lines under 6.6 or 6.7,
-        other RAS layer types), so the caller uses the RAS Mapper export. An
+        other RAS layer types), so the caller uses the RAS Mapper export.
+        Single-ring shape-Z polygons require the corresponding engine capability.
+        Terrain-sampled boundaries require ``sample_terrain_boundaries=True``. An
         engine advertising only ``/1`` refuses every modified terrain. Layer types RAS Mapper ignores (for example
         ``Type=Channel`` from older ras-commander writers) are skipped, and
         when ``rasmap_path`` is given without an ``ElevationModificationGroup``
@@ -1532,6 +1549,8 @@ class RasFim:
             threads=threads, max_working_mib=max_working_mib, timeout=timeout,
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
+            should_sample_terrain_boundaries=sample_terrain_boundaries,
+            extent=extent, downsample_factor=downsample_factor,
         )
 
     @staticmethod
@@ -1562,17 +1581,15 @@ class RasFim:
     TERRAIN_MODIFICATIONS_SCHEMA = "ras-commander-terrain-modifications/1"
 
     @staticmethod
-    def _engine_hecras_versions(engine_path: Optional[PathLike] = None) -> Optional[Dict[str, str]]:
-        """The engine's advertised ``effective_terrain.hecras_versions``, or None."""
+    def _engine_effective_terrain_record(engine_path: Optional[PathLike] = None) -> Dict[str, Any]:
+        """The engine's effective-terrain method record, or an empty dict."""
         from . import _effective_terrain, _engine
         from .errors import FimError
 
         try:
-            record = _effective_terrain._record(_engine.find_engine(engine_path))
+            return _effective_terrain._record(_engine.find_engine(engine_path)) or {}
         except (FimError, OSError, ValueError):
-            return None
-        table = (record or {}).get("hecras_versions")
-        return table if isinstance(table, dict) else None
+            return {}
 
     @staticmethod
     @log_call
@@ -1644,7 +1661,9 @@ class RasFim:
                 returning a ``"refused"`` record.
             engine_path: Optional engine executable whose advertised
                 ``hecras_versions`` table maps the release to a rule, as
-                :meth:`build_effective_terrain` does. Otherwise the engine is
+                :meth:`build_effective_terrain` does. Its polygon capability
+                also controls admission of single-ring shape-Z polygons.
+                Otherwise the engine is
                 found as there (environment, PATH, installed wheel); without
                 one, or with an engine that advertises no table, the Fast-Map
                 0.18.0 mapping applies.
@@ -1754,8 +1773,8 @@ class RasFim:
         point outside the ring within Elev Pt Tolerance and no stored
         profile; under 6.6 any boundary elevations without such a point); a
         HEC-RAS release without a qualified rule
-        (``"unqualified_hecras_version"``); shape-Z
-        polygons without boundary elevations; invalid geometry or control
+        (``"unqualified_hecras_version"``); shape-Z polygons without engine
+        support; invalid geometry or control
         points; and project files in the folder that state different units
         when there are layers to stage.
         An engine can still refuse a staged terrain; compare the layers with
@@ -1768,7 +1787,7 @@ class RasFim:
             ValueError: ``length_units`` is not ``"feet"`` or ``"meters"``.
             OSError: The terrain HDF does not exist or cannot be opened.
         """
-        from . import _terrain_mods, _terrain_scope
+        from . import _effective_terrain, _terrain_mods, _terrain_scope
 
         if length_units is not None and length_units not in _terrain_mods.LENGTH_UNITS:
             raise ValueError(f"length_units must be one of {_terrain_mods.LENGTH_UNITS}")
@@ -1790,7 +1809,10 @@ class RasFim:
             "warnings": _terrain_scope.rasmap_modification_warnings(terrain_path, rasmap_path),
         }
         try:
-            rules = RasFim._engine_hecras_versions(engine_path)
+            engine_record = RasFim._engine_effective_terrain_record(engine_path)
+            table = engine_record.get("hecras_versions")
+            rules = table if isinstance(table, dict) else None
+            can_use_shape_z = _effective_terrain.can_stage_shape_z(engine_record)
             try:
                 if hecras_version is not None:
                     version, basis = (
@@ -1817,13 +1839,13 @@ class RasFim:
                     # Units matter only for layers to stage; build_effective_terrain
                     # resolves them only for a modified terrain.
                     if _terrain_mods.read_layers(terrain_path, length_units="feet",
-                                                 hecras_version=version):
+                                                 hecras_version=version, can_use_shape_z=can_use_shape_z):
                         raise
                     record.update(status="none")
                     return record
             record.update(length_units=units, length_units_basis=units_basis)
             layers = _terrain_mods.read_layers(
-                terrain_path, length_units=units, hecras_version=version)
+                terrain_path, length_units=units, hecras_version=version, can_use_shape_z=can_use_shape_z)
         except FimUnsupportedError as exc:
             if strict:
                 raise

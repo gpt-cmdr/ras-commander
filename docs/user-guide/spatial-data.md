@@ -256,12 +256,29 @@ Common returned keys include:
 | `infiltration_hdf_path` | `Infiltration Filename` |
 | `infiltration_layer_name` | `Infiltration Layername` |
 | `sediment_soils_hdf_path` | `SedimentSoilsFilename` |
+| `percent_impervious_hdf_path` | `Percent Impervious Filename` |
+| `percent_impervious_layer_name` | `Percent Impervious Layername` |
 
 ### Writing Geometry Associations
 
 Use `RasMap.set_geometry_association()` when the exact association paths are
 known. Omitted layer arguments preserve their existing associations and that
 preservation is verified after the native HEC-RAS call.
+
+`percent_impervious_hdf_path` sets RAS Mapper's separate % Impervious
+association. Pass a land-cover HDF whose
+`Percent Impervious` variable holds the class values; the same file can also be
+the Manning's n association. HEC-RAS writes per-cell values to
+`/Geometry/2D Flow Areas/<area>/Percent Impervious/Percent Impervious` the next
+time geometry preprocessing or `RasMap.recompute_property_tables()` runs.
+`RasProcess.validate_geometry_association_cli()` cannot check this slot
+because RasProcess.exe has no argument for it.
+
+To remove the association again, call
+`RasMap.clear_geometry_percent_impervious()` on an independent copy of the
+geometry HDF. It clears the same `percent_impervious_hdf_path` entry and keeps
+the Manning's n association. See
+[Clearing a percent-impervious association](../api/geometry.md#clearing-a-percent-impervious-association).
 
 ```python
 from pathlib import Path

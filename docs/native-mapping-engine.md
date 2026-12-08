@@ -1,12 +1,16 @@
 ---
 title: Native Rust Mapping Engine
 description: Map computed HEC-RAS results to rasters and inundation boundaries.
+social_image: assets/ras-commander-fast-map_social.png
+social_image_alt: "RAS Commander Fast-Map: Native Rust Mapping Engine"
 ---
 <a id="mapping-computed-results"></a>
 
 <a id="flood-inundation-mapping-optional"></a>
 
 # Native Rust Mapping Engine
+
+<p align="center"><img src="../assets/ras-commander-fast-map_logo.svg" alt="RAS Commander Fast-Map: Native Rust Mapping Engine" width="450"></p>
 
 `RasFim` maps computed HEC-RAS profiles to depth and water-surface elevation
 (WSE) rasters. The 2D routes provide ras2fim-2D Step 05, horizontal and sloping
@@ -1088,7 +1092,10 @@ receipt["basis"], receipt["basis_rule_id"]
   modifications rasterized as for the export, without rounding. Unmodified,
   it is the source TIFF bit for bit.
 - Multi-source terrains need an engine whose `effective_terrain.stored_map`
-  record has `multi_source` (`rasmapper-stored-map-composition/1`). It
+  record has `multi_source` (`rasmapper-stored-map-composition/1`, or `/2`
+  from Fast-Map 0.23.0; `/2` clamps the neighbourhood at the outer bounds of
+  the union grid for the 7.0.1 rule family, and the receipt's
+  `composition_rule_id` names the rule applied). It
   composes sources that share one lattice (same cell size, origins whole cells
   apart) as RAS Mapper's stored maps do: priority order, a lower source hidden
   under a higher source's 8-connected interior and on its edge ring unless

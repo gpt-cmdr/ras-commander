@@ -212,6 +212,8 @@ and [931 — native terrain export](../../notebooks/931_native_rasmapper_terrain
       members:
         - associate_geometry_layers
         - set_geometry_association
+        - clear_geometry_infiltration
+        - clear_geometry_percent_impervious
         - get_geometry_association
         - list_geometry_associations
         - validate_geometry_associations

@@ -289,6 +289,85 @@ class GeomStorage:
         return None
 
     @staticmethod
+    @log_call
+    def delete_storage_areas(geom_file: Union[str, Path], names: Sequence[str]) -> Path:
+        """Remove disconnected storage area blocks from a geometry file.
+
+        Remove geometry references first. Update affected plan and unsteady flow
+        references, including initial storage elevations, before preprocessing.
+        Reinitialize any loaded project to refresh its geometry metadata.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            names: Unique storage area names. Each area must have an explicit non-2D flag.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: An area is missing, ambiguous, referenced, or lacks the required
+                flag. Geometries with pump stations require separate reference checks.
+        """
+        from .GeomLateral import GeomLateral
+
+        if isinstance(names, str) or not names or any(
+            not isinstance(name, str) or not name.strip() for name in names
+        ):
+            raise ValueError("Supply nonempty storage area names as a sequence of strings")
+        requested = set(names)
+        if len(requested) != len(names):
+            raise ValueError("Supply unique storage area names")
+
+        path = Path(geom_file)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
+        selected = {}
+        for start, end, block in GeomStorage._iter_storage_area_blocks(lines):
+            name = GeomStorage._extract_storage_area_name(block[0])
+            if name not in requested:
+                continue
+            if name in selected:
+                raise ValueError(f"Multiple storage area blocks named {name}")
+            end = next(
+                (i for i in range(start + 1, end)
+                 if lines[i].startswith(GeomLateral.CONNECTION_BLOCK_TERMINATORS)),
+                end,
+            )
+            flags = [GeomParser.extract_keyword_value(line, "Storage Area Is2D")
+                     for line in lines[start + 1:end] if line.startswith("Storage Area Is2D=")]
+            if flags != ["0"]:
+                raise ValueError(f"Storage area {name} must be explicitly non-2D")
+            selected[name] = start, end
+        if missing := requested.difference(selected):
+            raise ValueError(f"Storage area(s) absent: {sorted(missing)}")
+
+        reference_keys = (
+            "Reach Upstream Storage Area", "Reach Downstream Storage Area",
+            "BC Line Storage Area", "Reference Line Storage Area", "Reference Point Storage Area",
+            "IC Point Storage Area",
+        )
+        for line in lines:
+            key, separator, _ = line.partition("=")
+            if not separator:
+                continue
+            if key == "Pump Station":
+                raise ValueError("Storage area deletion requires a geometry without pump stations")
+            if key in reference_keys or key == "Lateral Weir End":
+                values = GeomParser.extract_comma_list(line, key)
+                references = values[3:4] if key == "Lateral Weir End" else values[:1]
+                if match := requested.intersection(references):
+                    raise ValueError(f"Storage area(s) {sorted(match)} still referenced by {key}")
+        connections = GeomLateral.get_connections(path)
+        if not connections.empty:
+            endpoints = set(connections["From"]).union(connections["To"])
+            if match := requested.intersection(endpoints):
+                raise ValueError(f"Storage area(s) {sorted(match)} still referenced by an SA/2D connection")
+
+        for start, end in sorted(selected.values(), reverse=True):
+            del lines[start:end]
+        return GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+
+    @staticmethod
     def _find_section_end(block_lines: List[str], keyword_idx: int) -> int:
         """Return the exclusive end index for a fixed-width data section."""
         end_idx = keyword_idx + 1
@@ -485,6 +564,14 @@ class GeomStorage:
         if geometry is not None:
             geom_type = getattr(geometry, "geom_type", None)
             if geom_type == "Polygon":
+                hole_count = len(geometry.interiors)
+                if hole_count:
+                    logger.warning(
+                        "2D flow area perimeter uses the polygon exterior only; "
+                        "%d interior ring(s) (hole(s)) are ignored and not "
+                        "written as excluded areas.",
+                        hole_count,
+                    )
                 raw_coords = list(geometry.exterior.coords)
             elif geom_type == "LinearRing":
                 raw_coords = list(geometry.coords)
@@ -1260,6 +1347,9 @@ class GeomStorage:
 
         Parses the ``Storage Area Surface Line= N`` block to build a Shapely
         Polygon from the N 16-char fixed-width XY pairs that follow it.
+        The ring is returned as written. If it is a keyhole ring that encodes
+        interior holes (excluded areas), a warning names the area and the
+        hole count; the holes are not returned as interior rings.
 
         Parameters:
             geom_file: Path to .g## geometry file
@@ -1311,6 +1401,42 @@ class GeomStorage:
                         continue  # skip malformed line
                 vertices.append((x, y))
             return vertices
+
+        def _warn_if_ring_encodes_holes(sa_name, polygon):
+            """Warn when a single-ring perimeter encodes excluded areas.
+
+            HEC-RAS can store a perimeter with holes as one keyhole ring
+            whose connecting cut edges appear twice. This reader returns that
+            ring as-is (an invalid Polygon without interior rings), so the
+            holes would otherwise be dropped without notice. Diagnostic only:
+            the returned geometry is never changed.
+            """
+            if polygon.is_valid:
+                return
+            try:
+                import shapely
+
+                domain = shapely.build_area(
+                    shapely.node(shapely.LineString(polygon.exterior.coords))
+                )
+                parts = getattr(domain, "geoms", [domain])
+                hole_count = sum(
+                    len(part.interiors)
+                    for part in parts
+                    if part.geom_type == "Polygon"
+                )
+            except Exception as err:  # diagnostic must never break the read
+                logger.debug(
+                    f"Could not check '{sa_name}' perimeter for holes: {err}"
+                )
+                return
+            if hole_count:
+                logger.warning(
+                    f"Storage area '{sa_name}' perimeter ring encodes "
+                    f"{hole_count} interior hole(s) (excluded areas); "
+                    f"get_storage_area_polygons() returns the raw ring and "
+                    f"the hole(s) are dropped (not returned as interior rings)."
+                )
 
         try:
             with open(geom_file, 'r', encoding='utf-8', errors='replace') as f:
@@ -1375,6 +1501,8 @@ class GeomStorage:
                                 logger.warning(
                                     f"Could not create polygon for '{sa_name}': {poly_err}"
                                 )
+                            if polygon is not None:
+                                _warn_if_ring_encodes_holes(sa_name, polygon)
 
                     records.append({
                         'Name': sa_name,
@@ -1640,6 +1768,24 @@ class GeomStorage:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         GeomStorage._validate_flow_area_name(flow_area_name)
+
+        hole_count = (
+            len(geometry.interiors)
+            if getattr(geometry, "geom_type", None) == "Polygon"
+            else 0
+        )
+        if hole_count:
+            from shapely.geometry import Polygon as ShapelyPolygon
+
+            logger.warning(
+                "2D flow area '%s' perimeter uses the polygon exterior only; "
+                "%d interior ring(s) (hole(s)) are ignored and not written as "
+                "excluded areas.",
+                flow_area_name,
+                hole_count,
+            )
+            # Same exterior ring; avoids repeating the unnamed warning below.
+            geometry = ShapelyPolygon(geometry.exterior.coords)
 
         plan = GeomStorage.plan_2d_flow_area_perimeter(
             coordinates=coordinates,
@@ -2083,13 +2229,19 @@ class GeomStorage:
         return result
 
     @staticmethod
+    def _format_breakline_value(val: float) -> str:
+        """Format one breakline coordinate exactly as it is written."""
+        col_w = GeomStorage.SURFACE_LINE_COLUMN
+        prec = GeomStorage._max_precision_for_field(val, col_w)
+        return f"{val:{col_w}.{prec}f}"
+
+    @staticmethod
     def _format_breakline_coord_lines(coords: List[tuple]) -> List[str]:
         """Format polyline XY pairs for BreakLine Polyline blocks.
 
         Uses 16-char right-justified fields with 4 values per line
         (2 coordinate pairs per line), matching HEC-RAS breakline format.
         """
-        col_w = GeomStorage.SURFACE_LINE_COLUMN
         vpl = GeomStorage.BREAKLINE_VALUES_PER_LINE
         lines = []
         flat_values = []
@@ -2098,10 +2250,7 @@ class GeomStorage:
 
         for i in range(0, len(flat_values), vpl):
             row_values = flat_values[i:i + vpl]
-            parts = []
-            for val in row_values:
-                prec = GeomStorage._max_precision_for_field(val, col_w)
-                parts.append(f"{val:{col_w}.{prec}f}")
+            parts = [GeomStorage._format_breakline_value(val) for val in row_values]
             lines.append("".join(parts) + "\n")
 
         return lines
@@ -2198,6 +2347,14 @@ class GeomStorage:
                 coords.append((x_coord, y_coord))
             if len(coords) < 2:
                 raise ValueError(f"Breakline {name!r} must contain at least two points")
+            # Compare the written fixed-width values so points that differ only
+            # below the serialized precision cannot produce a zero-length line.
+            written = [
+                tuple(GeomStorage._format_breakline_value(value) for value in point)
+                for point in coords
+            ]
+            if all(point == written[0] for point in written[1:]):
+                raise ValueError(f"Breakline {name!r} must have non-zero length")
 
             cell_sizes = {}
             for field_name in ("cell_size_near", "cell_size_far"):
@@ -2264,6 +2421,8 @@ class GeomStorage:
         Passing an empty ``breaklines`` sequence removes the collection.
         ``protection_radius`` accepts the native Boolean text encodings -1
         (enabled), 0 (disabled), and 1 (enabled), preserving the supplied value.
+        Each breakline must contain at least two distinct XY coordinates;
+        invalid collections are rejected before writing or creating a backup.
         """
         geom_file = Path(geom_file)
         if not geom_file.exists():
