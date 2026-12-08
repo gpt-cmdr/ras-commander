@@ -46,6 +46,7 @@ from .ComputeResults import (
     GeometryCompleteResult,
     GeometryLayerResult,
 )
+from .fast_hdf import release_native_sessions
 
 logger = get_logger(__name__)
 
@@ -379,6 +380,11 @@ class RasGeometryCompute:
 
         Mutates the geometry HDF in place. No subprocess; Windows only (on Linux,
         use ``RasProcess.compute_geometry()``).
+
+        If h5py has loaded HDF5 2.0 into this process, vendor HDF.PInvoke can
+        fail with a missing ``H5E_LOGFAIL_g`` export (observed on HEC-RAS 7.0.2).
+        Use ``RasProcess.compute_geometry()`` on a separate project copy to
+        isolate the vendor DLLs from Python's native dependencies.
 
         Parameters
         ----------
@@ -721,6 +727,7 @@ class RasGeometryCompute:
             return report
         finally:
             if not keep_working_copy or not audit_completed:
+                release_native_sessions(tmp_root)
                 shutil.rmtree(tmp_root, ignore_errors=True)
 
     @staticmethod
@@ -1459,6 +1466,7 @@ class RasGeometryCompute:
         temp_dir = Path(tempfile.gettempdir()).resolve(strict=False)
         if path.parent != temp_dir or not path.name.startswith("reach_audit_"):
             raise RuntimeError(f"Refusing to remove unverified audit directory: {path}")
+        release_native_sessions(path)
         shutil.rmtree(path, ignore_errors=True)
 
     @staticmethod

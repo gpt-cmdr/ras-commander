@@ -82,7 +82,7 @@ def _configure_successful_export(monkeypatch, tmp_path, *, sidecars=()):
         lambda stage, *_args: (stage / "helper.exe", tmp_path / "fake-ras", None),
     )
 
-    def fake_helper(_helper, _ras, _config, request, _stage, _timeout):
+    def fake_helper(_helper, _ras, _config, request, _stage, _timeout, **_kwargs):
         response = {
             "schema_version": 1,
             "helper": "RasMapperTerrainExportHelper",
@@ -226,6 +226,10 @@ def test_windows_path_str_path_unc_and_spaces_remain_lossless(monkeypatch, value
         ("7.0.1", "7.0.1"),
         ("7.01", "7.0.1"),
         ("701", "7.0.1"),
+        ("7.0.2", "7.0.2"),
+        ("7.02", "7.0.2"),
+        ("702", "7.0.2"),
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\Ras.exe", "7.0.2"),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.1\Ras.exe", "7.0.1"),
         ("7.1", "7.1"),
         ("7.1.0", "7.1"),
@@ -271,7 +275,7 @@ def test_hecras_70_beta_is_rejected_as_prerelease_not_release_defect():
         message
         == "HEC-RAS '7.0 Beta' is unsupported by "
         "RasTerrain.export_rasmapper_terrain(). Supported versions are exactly "
-        "6.4.1, 6.5, 6.6, 7.0.1, and 7.1. Prerelease HEC-RAS builds are not "
+        "6.4.1, 6.5, 6.6, 7.0.1, 7.0.2, and 7.1. Prerelease HEC-RAS builds are not "
         "accepted by this production API; use a qualified official release instead."
     )
     assert "minimum-Y" not in message
@@ -336,7 +340,7 @@ def test_public_api_rejects_unsupported_rasprj_before_filesystem_work(tmp_path):
 
     with pytest.raises(
         ValueError,
-        match="exactly 6\\.4\\.1, 6\\.5, 6\\.6, 7\\.0\\.1, and 7\\.1",
+        match="exactly 6\\.4\\.1, 6\\.5, 6\\.6, 7\\.0\\.1, 7\\.0\\.2, and 7\\.1",
     ):
         RasTerrain.export_rasmapper_terrain(
             tmp_path / "missing.prj",
@@ -668,6 +672,59 @@ def test_request_and_response_schema_validation():
         host.validate_helper_response({**response, "resample_method": "average"}, "export")
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_native_failure_preserves_details_and_stderr(tmp_path, monkeypatch, exit_code):
+    response = {
+        "schema_version": 1,
+        "helper": "RasMapperTerrainExportHelper",
+        "success": False,
+        "error": "Insufficient memory",
+        "error_type": "System.OutOfMemoryException",
+        "details": "System.OutOfMemoryException: Insufficient memory\n  at SpatialIndex.Initialize()",
+    }
+
+    def complete(command, **kwargs):
+        Path(command[-1]).write_text(json.dumps(response), encoding="utf-8")
+        return subprocess.CompletedProcess(command, exit_code, "", "native diagnostic")
+
+    monkeypatch.setattr(host, "run_owned_process", complete)
+    monkeypatch.setattr(host, "_runtime_env", lambda *_: {})
+    request = {
+        "schema_version": 1, "operation": "inspect", "terrain_name": "Terrain",
+        "rasmap_path": str(tmp_path / "example.rasmap"),
+    }
+    with pytest.raises(RuntimeError) as error:
+        host._run_helper(tmp_path / "helper.exe", tmp_path, None, request, tmp_path, 1)
+    message = str(error.value)
+    for expected in ["Insufficient memory", "System.OutOfMemoryException", "SpatialIndex.Initialize", "native diagnostic"]:
+        assert expected in message
+    with pytest.raises(RuntimeError, match="SpatialIndex.Initialize"):
+        host.validate_helper_response(response, "inspect")
+
+
+def test_export_result_preserves_native_failure_details(tmp_path, monkeypatch):
+    rasmap, output = _configure_successful_export(monkeypatch, tmp_path)
+
+    def fail(*args, **kwargs):
+        host.validate_helper_response({
+            "schema_version": 1, "helper": "RasMapperTerrainExportHelper",
+            "success": False, "error": "Insufficient memory",
+            "details": "System.OutOfMemoryException\n  at SpatialIndex.Initialize()",
+        }, "inspect")
+
+    monkeypatch.setattr(host, "_run_helper", fail)
+    result = RasTerrain.export_rasmapper_terrain(rasmap, output, hecras_version="6.6")
+    assert not result.success
+    assert "SpatialIndex.Initialize" in result.error
+    assert not output.exists()
+
+
+def test_native_failure_short_and_stderr_only_fallbacks():
+    assert host._helper_failure_detail({"error": "short"}) == "short"
+    assert host._helper_failure_detail({}, "stderr only") == "stderr only"
+    assert host._helper_failure_detail({}) == "unknown native error"
+
+
 def test_inspect_response_requires_deep_valid_extent_and_source_shape():
     response = {
         "schema_version": 1,
@@ -755,7 +812,7 @@ def test_operational_failure_cleans_owned_partial_and_stage(monkeypatch, tmp_pat
     )
     calls = []
 
-    def fake_helper(_helper, _ras, _config, request, _stage, _timeout):
+    def fake_helper(_helper, _ras, _config, request, _stage, _timeout, **_kwargs):
         calls.append(request["operation"])
         if request["operation"] == "inspect":
             return {
@@ -919,7 +976,9 @@ def test_forced_timeout_terminates_only_owned_process_tree(tmp_path):
     with pytest.raises(subprocess.TimeoutExpired):
         host.run_owned_process(
             [sys.executable, "-c", child_code, str(child_pid)],
-            timeout=0.75,
+            # Long enough for both interpreters to start on a loaded machine; the
+            # tree still sleeps 60 s, so the forced-timeout path is what runs.
+            timeout=10,
             cwd=tmp_path,
             env=dict(os.environ),
         )

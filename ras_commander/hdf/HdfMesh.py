@@ -42,9 +42,11 @@ get_mesh_cell_property_tables()
 Write API (Face Property Tables) — EXPERIMENTAL / NOT RECOMMENDED:
 ------------------------------------------------------------------
 These methods are not recommended for production or any other
-non-experimental use. They have been tested only with HEC-RAS 7.0 April 2026
-``*.p##.tmp.hdf`` artifacts in one Windows-preprocess/Linux-solve workflow;
-all other versions and workflows are untested. They require explicit
+non-experimental use. They have been tested with HEC-RAS 7.0 April 2026
+``*.p##.tmp.hdf`` artifacts in one Windows-preprocess/Linux-solve workflow.
+HEC-RAS 7.0.1 June 2026 and 7.0.2 October 2026 are qualified for temporary-HDF
+schema and write/readback only; their Linux solves after mutation are untested.
+All other versions and workflows are untested. They require explicit
 acknowledgement, create a full-file backup, validate the HDF role and schema,
 and verify the write by reopening the file. Windows preprocessing overwrites
 these edits.
@@ -93,6 +95,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -523,16 +526,37 @@ class HdfMesh:
             with h5py.File(hdf_path, 'r') as hdf_file:
                 if "Geometry/2D Flow Areas" not in hdf_file:
                     return list()
-                return list(
-                    [
-                        HdfUtils.convert_ras_string(n.decode('utf-8'))
-                        for n in read_typed(hdf_file["Geometry/2D Flow Areas/Attributes"])["Name"]
-                    ]
-                )
+                return HdfMesh._mesh_area_names(hdf_file)
         except Exception as e:
             reraise_required(e)
             logger.error(f"Error reading mesh area names from {hdf_path}: {str(e)}")
             return list()
+
+    @staticmethod
+    def _mesh_area_names(hdf_file: h5py.File) -> List[str]:
+        """Read stored inventory order; a present Attributes table takes precedence."""
+        group = hdf_file.get("Geometry/2D Flow Areas")
+        if group is None:
+            return []
+        if "Attributes" in group:
+            values = read_typed(group["Attributes"])
+            if values.ndim != 1 or "Name" not in (values.dtype.names or ()):
+                raise _MeshLayoutError("2D Flow Areas/Attributes has no rank-one Name field")
+            values = values["Name"]
+        else:
+            if "Names" not in group:
+                raise _MeshLayoutError("2D Flow Areas inventory is missing")
+            values = read_typed(group["Names"])
+            if values.ndim != 1 or values.dtype.kind not in ("S", "U", "O"):
+                raise _MeshLayoutError("2D Flow Areas/Names must be rank-one strings")
+            # RAS 5.0.x blank-pads these values, including NULLPAD datasets.
+            values = [_decode_hdf_scalar(n).rstrip(" ") for n in values]
+        names = [_decode_hdf_scalar(n) for n in values]
+        if any(not isinstance(n, str) or not n or "/" in n or "\\" in n for n in names):
+            raise _MeshLayoutError("Invalid 2D flow area name")
+        if len(set(names)) != len(names):
+            raise _MeshLayoutError("2D flow area inventory has duplicate names")
+        return names
 
     @staticmethod
     @log_call
@@ -612,19 +636,8 @@ class HdfMesh:
                     )
 
                 group = hdf_file[base]
-                attributes_path = f"{base}/Attributes"
-                if "Attributes" not in group:
-                    raise _MeshLayoutError("2D Flow Areas/Attributes is missing")
-                attributes = read_typed(group["Attributes"])
-                if (
-                    attributes.dtype.names is None
-                    or "Name" not in attributes.dtype.names
-                ):
-                    raise _MeshLayoutError("2D Flow Areas/Attributes has no Name field")
-                mesh_names = [
-                    HdfUtils.convert_ras_string(_decode_hdf_scalar(value))
-                    for value in attributes["Name"]
-                ]
+                attributes_path = f"{base}/" + ("Attributes" if "Attributes" in group else "Names")
+                mesh_names = HdfMesh._mesh_area_names(hdf_file)
 
                 collection_paths = [
                     f"{base}/Polygon Info",
@@ -1200,9 +1213,15 @@ class HdfMesh:
         HEC-RAS lists a 2D area's physical cells first in ``Cells Center
         Coordinate`` and in cell result arrays, followed by ghost cells outside
         the perimeter. ``Geometry/2D Flow Areas/Attributes`` ``Cell Count`` is
-        the physical count. Meshes without a recorded count are omitted.
+        the physical count. With legacy ``Names`` metadata, qualify the count
+        from contiguous cell-face ranges: polygon cells followed by one-face
+        boundary ghosts. Ambiguous topology raises; stale maximum-index
+        attributes and result widths are never used to infer this boundary.
         """
         attributes = hdf_file.get("Geometry/2D Flow Areas/Attributes")
+        if attributes is None and "Geometry/2D Flow Areas/Names" in hdf_file:
+            return {name: HdfMesh._legacy_physical_cell_count(hdf_file, name)
+                    for name in HdfMesh._mesh_area_names(hdf_file)}
         if attributes is None or "Cell Count" not in (attributes.dtype.names or ()):
             return {}
         counts = {}
@@ -1211,6 +1230,39 @@ class HdfMesh:
             if np.isfinite(count) and count > 0:
                 counts[str(HdfUtils.convert_ras_string(row["Name"]))] = int(count)
         return counts
+
+    @staticmethod
+    def _legacy_physical_cell_count(hdf_file: h5py.File, name: str) -> int:
+        from .. import fast_hdf
+
+        if (fast_hdf.native_required()
+                and fast_hdf._native("rust").API_VERSION == 11):
+            raise fast_hdf.FastHdfError(
+                "Native legacy Names physical-cell qualification requires API 12"
+            )
+        group = hdf_file[f"Geometry/2D Flow Areas/{name}"]
+        centers = group["Cells Center Coordinate"]
+        faces = group["Cells Face and Orientation Values"]
+        info = read_typed(group["Cells Face and Orientation Info"])
+        if (len(centers.shape) != 2 or centers.shape[1] != 2
+                or info.shape != centers.shape or info.dtype.kind not in "iu"
+                or len(faces.shape) != 2 or faces.shape[1] != 2):
+            raise _MeshLayoutError("Legacy cell-face tables must align with N by 2 centers")
+        end, physical, ghosts = 0, 0, False
+        for start, count in info:
+            start, count = int(start), int(count)
+            if start != end or count < 1 or start + count > faces.shape[0]:
+                raise _MeshLayoutError("Invalid legacy cell-face range")
+            if count == 1:
+                ghosts = True
+            elif count < 3 or ghosts:
+                raise _MeshLayoutError("Legacy physical/ghost cell boundary is unqualified")
+            else:
+                physical += 1
+            end = start + count
+        if end != faces.shape[0] or physical == 0:
+            raise _MeshLayoutError("Legacy cell-face ranges do not cover stored values")
+        return physical
 
     @staticmethod
     @standardize_input(file_type='geom_hdf')
@@ -1285,26 +1337,44 @@ class HdfMesh:
                         cell_centers = cell_centers[:physical_counts[mesh_name]]
                     cell_count = len(cell_centers)
 
-                    # Extend lists efficiently
-                    all_mesh_names.extend([mesh_name] * cell_count)
-                    all_cell_ids.extend(range(cell_count))
-                    all_points.extend(points(cell_centers))
+                    all_mesh_names.append(HdfUtils._repeat_text(mesh_name, cell_count))
+                    all_cell_ids.append(np.arange(cell_count, dtype=np.int64))
+                    centers = points(cell_centers)
+                    if not (isinstance(centers, np.ndarray) and centers.ndim == 1):
+                        raise ValueError(f"Cells Center Coordinate of {mesh_name!r} is not an Nx2 table")
+                    all_points.append(centers)
 
                 # Create GeoDataFrame in one go
                 return GeoDataFrame(
                     {
-                        "mesh_name": all_mesh_names,
-                        "cell_id": all_cell_ids,
-                        "geometry": all_points
+                        "mesh_name": HdfMesh._join_chunks(all_mesh_names),
+                        "cell_id": HdfMesh._join_chunks(all_cell_ids),
+                        "geometry": HdfMesh._join_chunks(all_points),
                     },
                     geometry="geometry",
-                    crs=HdfBase.get_projection(hdf_file)
+                    crs=HdfMesh._frame_crs(HdfBase.get_projection(hdf_file))
                 )
 
         except Exception as e:
             reraise_required(e)
             logger.error(f"Error reading mesh cell points from {hdf_path}: {str(e)}")
             return GeoDataFrame()
+
+    @staticmethod
+    def _join_chunks(chunks: List[np.ndarray]):
+        """Concatenate per-mesh column chunks; an empty list when there are none.
+
+        The empty list keeps the column dtypes of a frame with no rows exactly
+        as the list-building readers always produced them.
+        """
+        if not sum(len(chunk) for chunk in chunks):
+            return []
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+    @staticmethod
+    def _frame_crs(projection: Optional[str]):
+        """The CRS object for ``projection`` (parsed once per process), or it unchanged."""
+        return HdfUtils._to_crs(projection) if isinstance(projection, str) and projection else projection
 
     @staticmethod
     def _get_mesh_cell_points_table(hdf_path: Path, include_ghost_cells: bool) -> pd.DataFrame:
@@ -1335,11 +1405,11 @@ class HdfMesh:
                     cell_centers = read_typed(hdf_file[f"Geometry/2D Flow Areas/{mesh_name}/Cells Center Coordinate"])
                     if mesh_name in physical_counts:
                         cell_centers = cell_centers[:physical_counts[mesh_name]]
-                    names.extend([mesh_name] * len(cell_centers))
+                    names.append(HdfUtils._repeat_text(mesh_name, len(cell_centers)))
                     ids.append(np.arange(len(cell_centers), dtype=np.int64))
                     centers.append(cell_centers)
                 xy = np.concatenate(centers) if centers else np.empty((0, 2))
-                return table(names, np.concatenate(ids), xy[:, 0], xy[:, 1])
+                return table(np.concatenate(names), np.concatenate(ids), xy[:, 0], xy[:, 1])
         except Exception as e:
             reraise_required(e)
             logger.error(f"Error reading mesh cell points from {hdf_path}: {str(e)}")
@@ -1442,14 +1512,15 @@ class HdfMesh:
                     if packed is not None:
                         coordinates, offsets = packed
                         count = len(offsets) - 1
-                        all_mesh_names.extend([mesh_name] * count)
-                        all_face_ids.extend(range(count))
-                        all_geometries.extend(shapely.from_ragged_array(
+                        all_mesh_names.append(HdfUtils._repeat_text(mesh_name, count))
+                        all_face_ids.append(np.arange(count, dtype=np.int64))
+                        all_geometries.append(shapely.from_ragged_array(
                             shapely.GeometryType.LINESTRING, coordinates, (offsets,)
                         ))
                         continue
 
                     # Process each face
+                    mesh_lines = []
                     for face_id, ((pnt_a_idx, pnt_b_idx), (start_row, count)) in enumerate(zip(facepoints_index, faces_perim_info)):
                         coords = [facepoints_coords[pnt_a_idx]]
 
@@ -1458,19 +1529,23 @@ class HdfMesh:
 
                         coords.append(facepoints_coords[pnt_b_idx])
 
-                        all_mesh_names.append(mesh_name)
-                        all_face_ids.append(face_id)
-                        all_geometries.append(LineString(coords))
+                        mesh_lines.append(LineString(coords))
+                    lines = np.empty(len(mesh_lines), dtype=object)
+                    lines[:] = mesh_lines
+                    all_mesh_names.append(HdfUtils._repeat_text(mesh_name, len(lines)))
+                    all_face_ids.append(np.arange(len(lines), dtype=np.int64))
+                    all_geometries.append(lines)
 
-                # Create GeoDataFrame in one go
+                # Create GeoDataFrame in one go. With no face rows the columns
+                # stay empty lists, as they always were.
                 return GeoDataFrame(
                     {
-                        "mesh_name": all_mesh_names,
-                        "face_id": all_face_ids,
-                        "geometry": all_geometries
+                        "mesh_name": HdfMesh._join_chunks(all_mesh_names),
+                        "face_id": HdfMesh._join_chunks(all_face_ids),
+                        "geometry": HdfMesh._join_chunks(all_geometries),
                     },
                     geometry="geometry",
-                    crs=HdfBase.get_projection(hdf_file)
+                    crs=HdfMesh._frame_crs(HdfBase.get_projection(hdf_file))
                 )
 
         except Exception as e:
@@ -2642,6 +2717,66 @@ class HdfMesh:
             logger.error(f"Error extracting cell property tables from {hdf_path}: {str(e)}")
             return {}
 
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def iter_mesh_cell_property_tables(
+        hdf_path: Union[Path, str],
+        mesh_name: Optional[str] = None,
+        *,
+        batch_cells: int = 65536,
+    ) -> Iterator[Tuple[str, pd.DataFrame]]:
+        """Read stored cell elevation-volume rows in bounded cell batches.
+
+        Args:
+            hdf_path: Geometry or plan HDF containing the stored geometry.
+                Accepts a path string or ``Path``; the file is read only.
+            mesh_name: Exact mesh name to read, or ``None`` for all meshes in
+                stored inventory order. An absent name yields no batches.
+            batch_cells: Positive number of source cells per batch (default
+                65536). A single cell's table is indivisible and may contain
+                many rows.
+
+        Returns:
+            Iterator yielding ``(mesh_name, DataFrame)`` pairs in original cell
+            and point order. Nonempty frames have the legacy getter's columns
+            and dtypes: ``Cell ID`` (zero-based int64), ``Elevation`` and
+            ``Volume`` (float64). Values retain source length/volume units and
+            vertical datum; no transformation occurs. Missing datasets yield
+            the legacy empty three-column frame; present tables with no rows
+            yield its empty frame without columns. Empty cell batches within
+            a nonempty mesh are omitted. No HDF or native session remains open
+            between yields. Inputs must remain unchanged during iteration.
+
+        Raises:
+            ValueError: ``batch_cells`` is not a positive integer, or table
+                datasets have an incompatible shape.
+            OSError: A source read fails. Other read/backend errors propagate
+                rather than returning a silently truncated iterator; required
+                native mode preserves ``FastHdfError``.
+
+        Notes:
+            Each batch reads only referenced Info/Values ranges through the
+            existing backend adapter. Memory scales with its cell tables and
+            one indivisible cell, rather than all model rows. The existing
+            full-table getter and its return/failure policy are unchanged.
+        """
+        if (
+            isinstance(batch_cells, bool)
+            or not isinstance(batch_cells, (int, np.integer))
+            or batch_cells < 1
+        ):
+            raise ValueError("batch_cells must be a positive integer")
+        from ._cell_property_batches import _source_file, iter_cell_property_batches
+
+        # The legacy inventory getter deliberately logs ordinary read failures
+        # and returns []; a streaming iterator must not disguise them as EOF.
+        with _source_file(Path(hdf_path)) as source:
+            names = HdfMesh._mesh_area_names(source)
+        if mesh_name is not None:
+            names = [mesh_name] if mesh_name in names else []
+        return iter_cell_property_batches(Path(hdf_path), names, int(batch_cells))
+
     # =========================================================================
     # Spatial Query Utilities
     # =========================================================================
@@ -3233,11 +3368,16 @@ class HdfMesh:
         re.IGNORECASE,
     )
     _LINUX_TMP_HDF_FILE_TYPE = "HEC-RAS Results"
-    _LINUX_TMP_HDF_FILE_VERSION = "HEC-RAS 7.0 April 2026"
+    _LINUX_TMP_HDF_FILE_VERSIONS = frozenset({
+        "HEC-RAS 7.0 April 2026", "HEC-RAS 7.0.1 June 2026",
+        "HEC-RAS 7.0.2 October 2026",
+    })
     _LINUX_TMP_EXPERIMENTAL_NOTICE = (
         "EXPERIMENTAL / NOT RECOMMENDED FOR PRODUCTION OR OTHER "
-        "NON-EXPERIMENTAL USE. Tested only with HEC-RAS 7.0 April 2026 "
-        "in the Windows-preprocess/Linux-solve '*.p##.tmp.hdf' workflow; "
+        "NON-EXPERIMENTAL USE. HEC-RAS 7.0 April 2026 is qualified for "
+        "the Windows-preprocess/Linux-solve workflow. HEC-RAS 7.0.1 June "
+        "2026 and 7.0.2 October 2026 are qualified for temporary-HDF schema "
+        "and write/readback only; their Linux solves after mutation are untested; "
         "all other versions and workflows are untested."
     )
     _FACE_PROPERTY_COLUMNS = (
@@ -3277,7 +3417,7 @@ class HdfMesh:
         hdf_path: Path,
         mesh_name: str,
     ) -> Tuple[str, str, np.ndarray, np.ndarray]:
-        """Validate the exact HEC-RAS 7.0 Linux temporary-result schema."""
+        """Validate exact qualified versions and the temporary-result schema."""
         if not HdfMesh._LINUX_TMP_HDF_PATTERN.search(hdf_path.name):
             raise ValueError(
                 "Direct face-property writes accept only filenames matching "
@@ -3294,10 +3434,10 @@ class HdfMesh:
                 f"File Type={HdfMesh._LINUX_TMP_HDF_FILE_TYPE!r}; "
                 f"observed {file_type!r}."
             )
-        if file_version != HdfMesh._LINUX_TMP_HDF_FILE_VERSION:
+        if file_version not in HdfMesh._LINUX_TMP_HDF_FILE_VERSIONS:
             raise ValueError(
                 "Linux temporary-HDF version guard requires root "
-                f"File Version={HdfMesh._LINUX_TMP_HDF_FILE_VERSION!r}; "
+                f"File Version in {sorted(HdfMesh._LINUX_TMP_HDF_FILE_VERSIONS)!r}; "
                 f"observed {file_version!r}."
             )
         if "Geometry" not in hdf_file:
@@ -3318,7 +3458,7 @@ class HdfMesh:
         for dataset_path in (info_path, values_path, facepoints_path):
             if dataset_path not in hdf_file:
                 raise KeyError(
-                    f"Required HEC-RAS 7.0 face-table dataset is missing: "
+                    f"Required face-table dataset is missing: "
                     f"{dataset_path}"
                 )
             if not isinstance(hdf_file[dataset_path], h5py.Dataset):
@@ -3476,13 +3616,15 @@ class HdfMesh:
         *,
         acknowledge_unsupported: bool = False,
     ) -> Path:
-        """Write face tables to a guarded HEC-RAS 7.0 Linux ``.tmp.hdf``.
+        """Write face tables to a guarded HEC-RAS Linux ``.tmp.hdf``.
 
         Warning:
             EXPERIMENTAL. Not recommended for production or any other
-            non-experimental use. Tested only with HEC-RAS 7.0 April 2026 in
-            the Windows-preprocess/Linux-solve temporary-HDF workflow; all
-            other versions and workflows are untested.
+            non-experimental use. HEC-RAS 7.0 April 2026 is qualified for the
+            Windows-preprocess/Linux-solve workflow. HEC-RAS 7.0.1 June 2026
+            and 7.0.2 October 2026 are qualified for temporary-HDF schema and
+            write/readback only; their Linux solves after mutation are untested.
+            All other versions and workflows are untested.
 
         This API is limited to the proven two-phase workflow: preprocess a plan
         into ``*.p##.tmp.hdf``, modify that temporary result, then pass it to
@@ -3495,7 +3637,7 @@ class HdfMesh:
         It does not protect edits from Windows HEC-RAS preprocessing.
 
         Args:
-            hdf_path: HEC-RAS 7.0 ``*.p##.tmp.hdf`` path.
+            hdf_path: Qualified HEC-RAS ``*.p##.tmp.hdf`` path.
             mesh_name: Exact 2D flow-area name.
             face_tables: Face ID to DataFrame mapping. Required columns are
                 ``Elevation``, ``Area``, ``Wetted Perimeter``, and
@@ -4447,9 +4589,11 @@ class HdfMesh:
 
         Warning:
             EXPERIMENTAL. Not recommended for production or any other
-            non-experimental use. Tested only with HEC-RAS 7.0 April 2026 in
-            the Windows-preprocess/Linux-solve temporary-HDF workflow; all
-            other versions and workflows are untested.
+            non-experimental use. HEC-RAS 7.0 April 2026 is qualified for the
+            Windows-preprocess/Linux-solve workflow. HEC-RAS 7.0.1 June 2026
+            and 7.0.2 October 2026 are qualified for temporary-HDF schema and
+            write/readback only; their Linux solves after mutation are untested.
+            All other versions and workflows are untested.
 
         ``Pinned`` is informational metadata that may be recognized by
         RASMapper. It is ignored by Windows HEC-RAS preprocessing and does not

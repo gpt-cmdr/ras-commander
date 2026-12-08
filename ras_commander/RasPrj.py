@@ -1524,12 +1524,12 @@ class RasPrj:
     @log_call
     def find_ras_prj(folder_path):
         """
-        Find the appropriate HEC-RAS project file (.prj) in the given folder.
-        
-        This method uses several strategies to locate the correct project file:
-        1. If only one .prj file exists, it is selected
-        2. If multiple .prj files exist, it tries to match with .rasmap file names
-        3. As a last resort, it scans files for "Proj Title=" content
+        Select a HEC-RAS project file (.prj) in the given folder.
+
+        When multiple .prj files exist, prefer the file matching the stem of
+        the only .rasmap file. Otherwise, select the first file containing
+        "Proj Title=" in filesystem enumeration order. Log a warning with
+        the candidates and the selection outcome.
         
         Args:
             folder_path (str or Path): Path to the folder containing HEC-RAS files.
@@ -1549,23 +1549,41 @@ class RasPrj:
         from .RasUtils import RasUtils
         folder_path = Path(folder_path)
         prj_files = list(folder_path.glob("*.prj"))
-        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if not prj_files:
+            return None
         if len(prj_files) == 1:
             return RasUtils.safe_resolve(prj_files[0])
-        if len(prj_files) > 1:
-            if len(rasmap_files) == 1:
-                base_filename = rasmap_files[0].stem
-                prj_file = folder_path / f"{base_filename}.prj"
-                if prj_file.exists():
-                    return RasUtils.safe_resolve(prj_file)
+
+        selected_path = None
+        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if len(rasmap_files) == 1:
+            rasmap_file = rasmap_files[0]
+            prj_file = folder_path / f"{rasmap_file.stem}.prj"
+            if prj_file.exists():
+                selected_path = RasUtils.safe_resolve(prj_file)
+                selection = f"Selected {prj_file.name} because it matches the only .rasmap file ({rasmap_file.name})."
+
+        if selected_path is None:
             for prj_file in prj_files:
                 try:
                     content, _ = read_file_with_fallback_encoding(prj_file)
                     if content and "Proj Title=" in content:
-                        return RasUtils.safe_resolve(prj_file)
+                        selected_path = RasUtils.safe_resolve(prj_file)
+                        selection = f'Selected {prj_file.name} as the first candidate containing "Proj Title=".'
+                        break
                 except Exception:
                     continue
-        return None
+            else:
+                selection = 'No candidate could be selected using the "Proj Title=" marker.'
+
+        logger.warning(
+            "Multiple .prj files in %s (%s). %s "
+            "Pass the intended .prj path explicitly to init_ras_project().",
+            folder_path,
+            ", ".join(sorted(prj_file.name for prj_file in prj_files)),
+            selection,
+        )
+        return selected_path
 
     @staticmethod
     def _matching_copied_prj_file(target_folder, source_prj_file):
@@ -2115,6 +2133,42 @@ class RasPrj:
         
         return merged_df
 
+    # Positional fields of an unsteady-file ``Boundary Location=`` line, as
+    # written by HEC-RAS:
+    #   0 river, 1 reach, 2 river station, 3 downstream river station
+    #   (uniform lateral inflow and groundwater interflow), 4 structure or
+    #   SA/2D connection (gate boundaries), 5 storage area or 2D flow area,
+    #   6 pump station, 7 2D boundary condition line.
+    _BOUNDARY_LOCATION_FIELDS = (
+        (0, 'river'),
+        (1, 'reach'),
+        (2, 'river_station'),
+        (3, 'downstream_river_station'),
+        (4, 'structure_name'),
+        (5, 'storage_area_name'),
+        (6, 'pump_station_name'),
+        (5, 'area_2d'),
+        (7, 'bc_line_name'),
+    )
+
+    @staticmethod
+    def _parse_boundary_location_fields(boundary_location: str) -> Dict[str, str]:
+        """Map the comma-separated ``Boundary Location=`` value to named columns.
+
+        Unused positions are padded with spaces (and, in some legacy files,
+        NUL bytes); both are stripped. ``river_reach_name`` is kept as a
+        compatibility alias of ``river``.
+        """
+        fields = [
+            field.replace('\x00', '').strip()
+            for field in boundary_location.rstrip('\r\n').split(',')
+        ]
+        located = {
+            name: fields[index] if len(fields) > index else ''
+            for index, name in RasPrj._BOUNDARY_LOCATION_FIELDS
+        }
+        return {'river_reach_name': located['river'], **located}
+
     def _parse_boundary_condition(self, block: str, unsteady_number: str, bc_number: int) -> Tuple[Dict, str]:
         lines = block.split('\n')
         bc_info = {
@@ -2125,16 +2179,7 @@ class RasPrj:
         parsed_lines = set()
         
         # Parse Boundary Location
-        boundary_location = lines[0].split('=')[1].strip()
-        fields = [field.strip() for field in boundary_location.split(',')]
-        bc_info.update({
-            'river_reach_name': fields[0] if len(fields) > 0 else '',
-            'river_station': fields[1] if len(fields) > 1 else '',
-            'storage_area_name': fields[2] if len(fields) > 2 else '',
-            'pump_station_name': fields[3] if len(fields) > 3 else '',
-            'area_2d': fields[5] if len(fields) > 5 else '',
-            'bc_line_name': fields[7] if len(fields) > 7 else ''
-        })
+        bc_info.update(self._parse_boundary_location_fields(lines[0].split('=', 1)[1]))
         parsed_lines.add(0)
         
         # Determine BC Type
@@ -2702,6 +2747,10 @@ def init_ras_project(
     5. Creates dataframes containing project components
     6. Loads HDF results summaries (if load_results_summary=True)
 
+    When a folder contains multiple .prj files, initialization warns and
+    reports the selection outcome. Pass the intended .prj file path to
+    select a specific project.
+
     Args:
         ras_project_folder (str or Path): Path to the RAS project folder OR direct path to a .prj file.
                                           If a .prj file is provided:
@@ -3082,7 +3131,7 @@ def get_ras_exe(ras_version=None):
     # ACTUAL folder names in C:/Program Files (x86)/HEC/HEC-RAS/
     # This list matches the exact folder names on disk (verified 2026-08-29)
     ras_version_folders = [
-        "7.1", "7.1.0", "7.0.1", "7.0", "6.7 Beta 5", "6.7 Beta 4", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
+        "7.1", "7.1.0", "7.0.2", "7.0.1", "7.0", "6.7 Beta 5", "6.7 Beta 4", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
         "5.0.7", "5.0.6", "5.0.5", "5.0.4", "5.0.3", "5.0.1", "5.0",
         "4.1.0", "4.0"
     ]
@@ -3123,6 +3172,7 @@ def get_ras_exe(ras_version=None):
         "67": "6.7 Beta 5",
         "70": "7.0",
         "701": "7.0.1",
+        "702": "7.0.2",
         "7.1.0": "7.1",
         "71": "7.1",
     }

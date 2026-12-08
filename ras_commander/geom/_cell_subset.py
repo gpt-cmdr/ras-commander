@@ -786,7 +786,10 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
     from pathlib import Path
     from uuid import uuid4
 
-    from .._gdal_runtime import configure_rasmapper_gdal_bridge
+    from .._gdal_runtime import (
+        configure_rasmapper_gdal_bridge,
+        preserved_gdal_process_environment,
+    )
     from .._native_worker_environment import worker_environment
     from ._preprocess_contract import CALIBRATION, _digest, invalidate_products
     from .GeomMesh import GeomMesh
@@ -816,7 +819,17 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
             "Cell subset plan does not match the current validated inputs"
         )
     install = _resolve_subset_install(hecras_version, hecras_dir, ras_object)
-    configure_rasmapper_gdal_bridge(install)
+    # The worker inherits the HEC-RAS GDAL environment; this process keeps its
+    # own, so GDAL/PROJ bindings imported here later still find their data.
+    # sys.path is captured and restored under the same lock, so a concurrent
+    # load_clr() keeps the HEC-RAS entry pythonnet needs.
+    with preserved_gdal_process_environment():
+        original_sys_path = list(sys.path)
+        try:
+            configure_rasmapper_gdal_bridge(install)
+            subset_worker_env = worker_environment(1)
+        finally:
+            sys.path[:] = original_sys_path
     with h5py.File(source, "r") as hdf:
         _, subset = _selection(
             hdf["Geometry/2D Flow Areas/" + plan.mesh_name], plan.parent_cell_ids
@@ -861,7 +874,7 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
                     str(receipt),
                 ],
                 cwd=staged_hdf.parent,
-                env=worker_environment(1),
+                env=subset_worker_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -907,6 +920,9 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
         shutil.copy2(geometry, text_backup)
         shutil.copy2(target, hdf_backup)
         try:
+            from ..fast_hdf import release_native_sessions
+
+            release_native_sessions(staged_hdf, target)
             os.replace(staged_hdf, target)
             os.replace(staged, geometry)
         except BaseException:

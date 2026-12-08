@@ -40,6 +40,7 @@ import ntpath
 import os
 import re
 import socket
+import struct
 import sys
 import subprocess
 import tempfile
@@ -71,7 +72,8 @@ class StoredMapProductsIncompleteError(RuntimeError):
     def __init__(self, message: str, frame: pd.DataFrame):
         super().__init__(message)
         self.frame = frame
-        self.missing = frame[frame["status"] != "generated"].to_dict(orient="records")
+        missing = frame[frame["status"] != "generated"].astype(object)
+        self.missing = missing.where(pd.notna(missing), None).to_dict(orient="records")
 
 
 @dataclass
@@ -107,13 +109,14 @@ class WineConfig:
 
 
 from ._ras_text import _normalize_ras_newlines, _write_ras_text, _write_ras_xml
+from ._rasprocess_messages import native_failure_message, native_warning_messages
 from .RasPrj import ras
 from .RasMap import RasMap
 from .RasBenefits import BenefitAreaConfig, RasBenefits
 from .RasUtils import RasUtils
 from .LoggingConfig import get_logger
 from .Decorators import log_call
-from .fast_hdf import read_attr, read_typed, reraise_required
+from .fast_hdf import read_attr, read_typed, release_native_sessions, reraise_required
 from ._native_helper import (
     _is_wine_helper_runtime,
     normalize_store_map_render_mode,
@@ -384,6 +387,34 @@ def _wait_for_store_map_admission(
                 "Timed out waiting for StoreMap memory admission: " + "; ".join(reasons)
             )
         time.sleep(performance.admission_poll_interval_seconds)
+
+
+def _validate_native_job_cap_route(performance, map_types, *, wine_runtime=None):
+    """Refuse unsupported cap routes before output or project-file mutation."""
+    if performance.native_job_memory_limit_mb is None:
+        return
+    if (platform.system() != "Windows"
+            or (wine_runtime if wine_runtime is not None else _is_wine_helper_runtime())):
+        raise ValueError("native_job_memory_limit_mb requires the direct native Windows helper")
+    if (tuple(map_types) != ("inundation_boundary",)
+            or performance.native_polygon_serial is not True
+            or performance.max_workers != 1 or performance.memory_policy != "enforce"
+            or performance.worker_memory_override_mb is not None):
+        raise ValueError("native_job_memory_limit_mb requires serial boundary-only, max_workers=1 and enforce policy without an override")
+
+
+def _preflight_native_job_cap(limit_mib):
+    """Verify the packaged helper's OS job cap without loading HEC-RAS/model data."""
+    from ._native_helper import probe_native_job_memory_limit
+    proof = probe_native_job_memory_limit(limit_mib, timeout=15)
+    expected = f"NATIVE_JOB_MEMORY_LIMIT_EFFECTIVE_MIB={limit_mib}"
+    if (not isinstance(proof, dict) or type(proof.get("limit_mib")) is not int
+            or proof["limit_mib"] != limit_mib
+            or expected not in str(proof.get("stdout", "")).splitlines()
+            or not isinstance(proof.get("helper_sha256"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", proof["helper_sha256"])):
+        raise RuntimeError("Native job memory limit preflight proof is missing or inconsistent")
+    return proof
 
 
 def _run_memory_admitted_store_map_jobs(
@@ -1174,22 +1205,40 @@ Step 5: Configure (optional — auto-detection usually works)
 
     @staticmethod
     @log_call
-    def find_rasprocess(ras_version: str = None) -> Optional[Path]:
+    def find_rasprocess(ras_version: Optional[Union[str, Path]] = None) -> Optional[Path]:
         """
-        Find RasProcess.exe in standard HEC-RAS installation paths.
+        Find RasProcess.exe beside an explicit executable or discovered runtime.
 
-        On Windows, searches standard Program Files paths.
+        On Windows, resolves the requested release before searching Program Files.
         On Linux, searches within the Wine prefix drive_c/ directory.
 
         Args:
-            ras_version: Optional specific version to look for (e.g., "7.0").
+            ras_version: Release (e.g., "7.0.2"), executable path, or install directory.
                         If None, searches all known paths.
 
         Returns:
             Path to RasProcess.exe if found, None otherwise.
             On Linux, returns the Linux filesystem path (under drive_c/).
         """
+        if ras_version:
+            requested = Path(ras_version)
+            if requested.is_dir():
+                candidate = requested / "RasProcess.exe"
+                return candidate if candidate.is_file() else None
+            if requested.is_file():
+                candidate = requested.parent / "RasProcess.exe"
+                return candidate if candidate.is_file() else None
+
         if IS_WINDOWS:
+            if ras_version:
+                from .RasPrj import get_ras_exe
+
+                executable = get_ras_exe(ras_version)
+                if executable != "Ras.exe":
+                    candidate = Path(executable).parent / "RasProcess.exe"
+                    # Never substitute another installation when discovery found
+                    # the requested engine but its companion is missing.
+                    return candidate if candidate.is_file() else None
             # Original Windows behavior
             if ras_version:
                 paths = [
@@ -1273,7 +1322,7 @@ Step 5: Configure (optional — auto-detection usually works)
     def _run_rasprocess(
         rasprocess_path: Path,
         args: List[str],
-        timeout: int = 600,
+        timeout: Optional[int] = 600,
         working_dir: Path = None,
     ) -> subprocess.CompletedProcess:
         """
@@ -1335,8 +1384,46 @@ Step 5: Configure (optional — auto-detection usually works)
             )
 
     @staticmethod
+    def _geometry_hdf_state(path: Path) -> Optional[Tuple[int, int]]:
+        """Return size and modification time for a geometry HDF."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
+    def _complete_geometry_flag(value: Any) -> bool:
+        """Decode the scalar ``Complete Geometry`` attribute of ``/Geometry``.
+
+        HEC-RAS stores this flag as a boolean or as ``True``/``False`` text.
+        Any other value raises ``ValueError`` so completion validation fails
+        instead of guessing.
+        """
+        raw = np.asarray(value)
+        if raw.ndim != 0:
+            raise ValueError("Complete Geometry attribute must be a scalar")
+        item = raw.item()
+        if isinstance(item, bytes):
+            item = item.decode("ascii", errors="replace")
+        if isinstance(item, str):
+            item = item.strip().casefold()
+        if isinstance(item, bool):
+            return item
+        if item in ("true", "1") or (isinstance(item, int) and item == 1):
+            return True
+        if item in ("false", "0") or (isinstance(item, int) and item == 0):
+            return False
+        raise ValueError(f"Unrecognized Complete Geometry attribute value: {item!r}")
+
+    @staticmethod
     def _geometry_completion_semantics(geom_hdf_path: Path) -> Dict[str, Any]:
-        """Inspect 1D completion layers and 2D property-table readiness."""
+        """Inspect 1D completion layers and 2D property-table readiness.
+
+        When ``/Geometry`` carries a ``Complete Geometry`` attribute, a false
+        value fails validation even if the 1D and 2D products exist. When the
+        attribute is absent, the product checks alone decide success.
+        """
         evidence: Dict[str, Any] = {
             "readable": False,
             "has_1d_geometry": False,
@@ -1344,6 +1431,7 @@ Step 5: Configure (optional — auto-detection usually works)
             "edge_lines_written": False,
             "interpolation_surface_written": False,
             "two_d_flow_areas": {},
+            "complete_geometry": None,
             "success": False,
             "error": None,
         }
@@ -1352,6 +1440,15 @@ Step 5: Configure (optional — auto-detection usually works)
 
             with h5py.File(geom_hdf_path, "r") as hdf:
                 evidence["readable"] = True
+                geometry = hdf.get("Geometry")
+                if isinstance(geometry, h5py.Group) and (
+                    "Complete Geometry" in geometry.attrs
+                ):
+                    evidence["complete_geometry"] = (
+                        RasProcess._complete_geometry_flag(
+                            geometry.attrs["Complete Geometry"]
+                        )
+                    )
                 evidence["edge_lines_written"] = (
                     "Geometry/River Edge Lines" in hdf
                 )
@@ -1438,7 +1535,13 @@ Step 5: Configure (optional — auto-detection usually works)
                     (evidence["has_1d_geometry"] or evidence["has_2d_geometry"])
                     and one_d_ready
                     and two_d_ready
+                    and evidence["complete_geometry"] is not False
                 )
+                if evidence["complete_geometry"] is False:
+                    evidence["error"] = (
+                        "Geometry HDF reports Complete Geometry=False after "
+                        "geometry preprocessing"
+                    )
         except Exception as exc:
             evidence["error"] = f"{type(exc).__name__}: {exc}"
         return evidence
@@ -1496,7 +1599,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasprocess_path: Path,
         args: List[str],
         geom_hdf_path: Path,
-        timeout: int,
+        timeout: Optional[int],
         working_dir: Path,
         semantic_stable_seconds: float,
     ) -> Tuple[subprocess.CompletedProcess, str, Dict[str, Any]]:
@@ -1527,11 +1630,7 @@ Step 5: Configure (optional — auto-detection usually works)
         if semantic_stable_seconds < 0:
             raise ValueError("semantic_stable_seconds must be non-negative")
 
-        try:
-            before = geom_hdf_path.stat()
-            initial_signature = (before.st_size, before.st_mtime_ns)
-        except OSError:
-            initial_signature = None
+        initial_signature = RasProcess._geometry_hdf_state(geom_hdf_path)
 
         with tempfile.TemporaryDirectory(prefix="ras-geometry-") as log_directory, open(
             Path(log_directory) / "stdout.log", "w+", encoding="utf-8", errors="replace"
@@ -1546,7 +1645,9 @@ Step 5: Configure (optional — auto-detection usually works)
                 stderr=stderr_file,
                 text=True,
             )
-            deadline = time.monotonic() + timeout
+            deadline = (
+                float("inf") if timeout is None else time.monotonic() + timeout
+            )
             ready_since = None
             ready_signature = None
             completion_mode = "process_exit"
@@ -1568,12 +1669,14 @@ Step 5: Configure (optional — auto-detection usually works)
                     reader.seek(max(0, reader.tell() - 65536))
                     tail = reader.read().decode("utf-8", errors="replace")
                 terminal_message = tail.rstrip().endswith("Completed Writing Geometry")
-                try:
-                    stat = geom_hdf_path.stat()
-                    signature = (stat.st_size, stat.st_mtime_ns)
-                except OSError:
-                    signature = None
-                fresh_geometry = signature is not None and signature != initial_signature
+                signature = RasProcess._geometry_hdf_state(geom_hdf_path)
+                # An unknown starting state is not evidence of an update: the
+                # stable fallback requires a known, changed signature.
+                fresh_geometry = (
+                    initial_signature is not None
+                    and signature is not None
+                    and signature != initial_signature
+                )
                 if semantics["success"] and terminal_message and fresh_geometry:
                     if signature == ready_signature:
                         ready_since = ready_since or time.monotonic()
@@ -1736,7 +1839,11 @@ Step 5: Configure (optional — auto-detection usually works)
             after,
             expected_attrs,
         )
-        passed = result.returncode == 0 and not mismatches
+        passed = (
+            result.returncode == 0
+            and native_failure_message(result.stdout or "", result.stderr or "") is None
+            and not mismatches
+        )
 
         return {
             "rasprocess_path": str(rasprocess),
@@ -1758,7 +1865,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """
@@ -1799,8 +1906,8 @@ Step 5: Configure (optional — auto-detection usually works)
         ``ExecuteWith`` implementation raises ``NotImplementedException``.
         ``CompleteGeometry`` is the working command. Its CLI key is
         ``GeomFilename`` (not the .NET property name ``GeometryFilename``).
-        RasProcess.exe can report argument errors on stderr while returning zero,
-        so this wrapper treats a leading ``Error:`` there as unsuccessful.
+        RasProcess.exe can report a native failure on either output stream
+        while returning exit code zero.
 
         Parameters
         ----------
@@ -1814,9 +1921,12 @@ Step 5: Configure (optional — auto-detection usually works)
             RAS project object used to locate the ``.rasmap`` and version-matched
             RasProcess.exe when not supplied.
         ras_version : str, optional
-            Specific HEC-RAS version for the RasProcess.exe lookup.
+            HEC-RAS release, executable path, or installation directory for the
+            RasProcess.exe lookup. An explicit path keeps completion on that runtime.
         timeout : int, optional
-            Command timeout in seconds (default 1800).
+            Optional command timeout in seconds. ``None`` (default) sets no
+            time limit: the call waits for RasProcess to exit (or, under Wine,
+            for witnessed semantic completion). A positive value bounds it.
         semantic_stable_seconds : float, optional
             Under Wine, terminate only the owned ``RasProcess.exe`` tree after
             this invocation reports ``Completed Writing Geometry``, changes the
@@ -1828,9 +1938,15 @@ Step 5: Configure (optional — auto-detection usually works)
         -------
         dict
             ``rasprocess_path``, ``command_args``, ``return_code``, ``stdout``,
-            ``stderr``, ``edge_lines_written`` (bool), ``interpolation_surface_written``
-            (bool), and ``success`` (return code 0, no ``Error:`` in stdout, and the
-            River Edge Lines group present afterward).
+            ``stderr``, ``edge_lines_written``, ``interpolation_surface_written``,
+            ``completion_mode``, ``semantic_validation``, ``owned_process_cleanup``,
+            ``success``, ``error`` (``None`` on success), and ``warnings``.
+            Success requires a completed command, no native failure diagnostics,
+            and valid geometry completion artifacts in an updated HDF. A
+            ``Complete Geometry`` attribute that reads false, or that cannot be
+            decoded, fails the call. ``PROGRESS=-100`` is a native failure.
+            ``warnings`` lists each record HEC-RAS labels ``WARNING:``, with its
+            detail lines joined by `` | ``; warnings do not fail the call.
 
         Raises
         ------
@@ -1880,6 +1996,7 @@ Step 5: Configure (optional — auto-detection usually works)
             )
 
         logger.info(f"Running RasProcess.exe CompleteGeometry on {geom_hdf_path.name}")
+        initial_hdf_state = RasProcess._geometry_hdf_state(geom_hdf_path)
         completion_mode = "process_exit"
         owned_process_cleanup = None
         if _is_wine_helper_runtime():
@@ -1911,20 +2028,33 @@ Step 5: Configure (optional — auto-detection usually works)
             "interpolation_surface_written"
         ]
 
-        process_completed = (
-            result.returncode == 0 or completion_mode == "semantic_hdf_stable"
-        )
-        success = (
-            process_completed
-            and "Error:" not in stdout
-            and not stderr.lstrip().startswith("Error:")
-            and semantic_validation["success"]
-        )
-        if not success:
+        error = native_failure_message(stdout, stderr)
+        if error is None:
+            final_hdf_state = RasProcess._geometry_hdf_state(geom_hdf_path)
+            if result.returncode != 0 and completion_mode != "semantic_hdf_stable":
+                detail = (stderr.strip() or stdout.strip()).splitlines()
+                error = f"RasProcess exited with code {result.returncode}"
+                if detail:
+                    error += f". {detail[-1]}"
+            elif not semantic_validation["success"]:
+                error = (
+                    semantic_validation["error"]
+                    or "Geometry HDF lacks required completion artifacts"
+                )
+            elif completion_mode != "semantic_hdf_stable" and (
+                initial_hdf_state is None
+                or final_hdf_state is None
+                or final_hdf_state == initial_hdf_state
+            ):
+                error = "Geometry HDF was not updated"
+        if error is not None:
+            logger.warning("CompleteGeometry failed. %s", error)
+        native_warnings = native_warning_messages(stderr, stdout)
+        if native_warnings:
             logger.warning(
-                f"CompleteGeometry did not fully succeed (rc={result.returncode}, "
-                f"mode={completion_mode}, semantics="
-                f"{semantic_validation['success']}). stdout: {stdout.strip()[:400]}"
+                "CompleteGeometry reported %d HEC-RAS warning(s): %s",
+                len(native_warnings),
+                "; ".join(native_warnings),
             )
 
         return {
@@ -1938,7 +2068,9 @@ Step 5: Configure (optional — auto-detection usually works)
             "completion_mode": completion_mode,
             "semantic_validation": semantic_validation,
             "owned_process_cleanup": owned_process_cleanup,
-            "success": success,
+            "success": error is None,
+            "error": error,
+            "warnings": native_warnings,
         }
 
     @staticmethod
@@ -1948,7 +2080,7 @@ Step 5: Configure (optional — auto-detection usually works)
         rasmap_path: Optional[Union[str, Path]] = None,
         ras_object=None,
         ras_version: str = None,
-        timeout: int = 1800,
+        timeout: Optional[int] = None,
         semantic_stable_seconds: float = 10.0,
     ) -> Dict[str, Any]:
         """Deprecated alias for :meth:`compute_geometry`. Use ``compute_geometry``."""
@@ -2021,7 +2153,9 @@ Step 5: Configure (optional — auto-detection usually works)
 
         The estimate is deliberately conservative and reports its formula and
         limiters. It does not edit the `.rasmap`, create output directories, or
-        launch HEC-RAS helpers.
+        launch HEC-RAS helpers. An explicit native job cap plans combined
+        private commit plus the OS reserve and verifies the pinned runtime
+        identity; the actual helper cap is probed only by ``store_maps``.
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -2044,6 +2178,18 @@ Step 5: Configure (optional — auto-detection usually works)
         )
         if not normalized_maps or any(not item for item in normalized_maps):
             raise ValueError("map_types must contain at least one non-empty value")
+        _validate_native_job_cap_route(options, normalized_maps)
+        cap_terrain = None
+        cap_runtime = None
+        if options.native_job_memory_limit_mb is not None:
+            from ._native_helper import validate_native_job_memory_runtime
+            cap_runtime = validate_native_job_memory_runtime(Path(str(ras_obj.ras_exe_path)).parent)
+            layers = RasMap.list_terrain_layers(ras_obj.project_folder, ras_object=ras_obj)
+            selected = layers if terrain_name is None else layers.loc[layers["name"] == terrain_name]
+            if len(selected) != 1:
+                raise ValueError("native job cap requires exactly one selected registered terrain")
+            cap_terrain = {"name": str(selected.iloc[0]["name"]),
+                           "terrain_hdf": str(Path(selected.iloc[0]["resolved_path"]).resolve(strict=True))}
         supported_maps = {"wse", "depth", "velocity"}
         fallback_reasons = []
         unsupported = sorted(set(normalized_maps) - supported_maps)
@@ -2065,13 +2211,17 @@ Step 5: Configure (optional — auto-detection usually works)
         terrain_estimates, estimate_warnings = _terrain_resource_estimates(
             terrain_paths
         )
-        if not terrain_estimates and options.worker_memory_override_mb is None:
+        if (not terrain_estimates and options.worker_memory_override_mb is None
+                and options.native_job_memory_limit_mb is None):
             fallback_reasons.append(
                 "active terrain dimensions are unavailable for memory estimation"
             )
 
         raw_surface_mb = sum(item.float32_surface_mb for item in terrain_estimates)
-        if options.worker_memory_override_mb is not None:
+        if options.native_job_memory_limit_mb is not None:
+            base_worker_mb = options.native_job_memory_limit_mb
+            estimate_source = "native_job_cap"
+        elif options.worker_memory_override_mb is not None:
             base_worker_mb = options.worker_memory_override_mb
             estimate_source = "override"
         elif terrain_estimates:
@@ -2086,7 +2236,11 @@ Step 5: Configure (optional — auto-detection usually works)
         # GDAL_CACHEMAX is a per-helper cap. Conservatively include an explicit
         # cap in admission so large per-process caches cannot oversubscribe RAM.
         estimated_gdal_cache_mb = options.gdal_cachemax_mb or 0
-        estimated_worker_mb = base_worker_mb + estimated_gdal_cache_mb
+        estimated_worker_mb = (base_worker_mb if options.native_job_memory_limit_mb is not None
+                               else base_worker_mb + estimated_gdal_cache_mb)
+        if options.native_job_memory_limit_mb is not None:
+            warnings_list_cap = ("Windows job cap reserves combined helper/merge private commit; "
+                                 "GDAL is included, and this is not an RSS or output-size estimate")
 
         memory = get_system_memory_snapshot()
         effective_reserve_mb = max(
@@ -2112,6 +2266,8 @@ Step 5: Configure (optional — auto-detection usually works)
         job_limit = len(normalized_maps)
         parallel_eligible = not fallback_reasons
         warnings_list = list(estimate_warnings)
+        if options.native_job_memory_limit_mb is not None:
+            warnings_list.append(warnings_list_cap)
         if raw_memory_limit < 1:
             warnings_list.append(
                 "current memory headroom is below one estimated worker plus reserve"
@@ -2131,7 +2287,7 @@ Step 5: Configure (optional — auto-detection usually works)
         if options.memory_policy == "ignore":
             warnings_list.append("memory limit ignored by explicit policy")
 
-        return StoreMapResourceEstimate(
+        estimate = StoreMapResourceEstimate(
             plan_number=normalized_plan,
             hecras_version=(
                 getattr(ras_obj, "ras_version", None)
@@ -2140,10 +2296,11 @@ Step 5: Configure (optional — auto-detection usually works)
             map_types=normalized_maps,
             job_count=job_limit,
             terrain=terrain_estimates,
-            formula_version="float32-surface-v1",
+            formula_version=("native-job-private-commit-v1" if options.native_job_memory_limit_mb is not None
+                             else "float32-surface-v1"),
             estimate_source=estimate_source,
-            surface_multiplier=4.0,
-            fixed_overhead_mb=512,
+            surface_multiplier=0.0 if options.native_job_memory_limit_mb is not None else 4.0,
+            fixed_overhead_mb=0 if options.native_job_memory_limit_mb is not None else 512,
             estimated_gdal_cache_mb=estimated_gdal_cache_mb,
             estimated_worker_private_mb=int(estimated_worker_mb),
             total_physical_mb=memory.total_physical_mb,
@@ -2161,6 +2318,19 @@ Step 5: Configure (optional — auto-detection usually works)
             fallback_reasons=tuple(fallback_reasons),
             warnings=tuple(warnings_list),
         )
+        if options.native_job_memory_limit_mb is not None:
+            estimate = replace(estimate,
+                estimate_method="windows-job-private-commit-cap/1",
+                native_job_memory_limit_mb=options.native_job_memory_limit_mb,
+                native_job_memory_limit_bytes=options.native_job_memory_limit_mb * 1024**2,
+                memory_measure="combined helper and merge-descendant private committed bytes; not RSS",
+                source_scope={"plan_hdf": str(plan_hdf.resolve()),
+                    "selected_terrain": cap_terrain,
+                    "native_runtime": cap_runtime,
+                    "geometry": "complete native model geometry; no AOI or hydraulic subsetting",
+                    "raster_header_inventory": [str(item.path) for item in terrain_estimates],
+                    "source_order": "original registered terrain HDF order; no planner reordering"})
+        return estimate
 
     @staticmethod
     @log_call
@@ -2763,7 +2933,13 @@ Step 5: Configure (optional — auto-detection usually works)
     ):
         """Temporarily swap in a mapper-compatible HDF copy when required."""
         source = Path(hdf_path)
-        if not str(ras_version or "").startswith("7.0"):
+        version_label = str(ras_version or "")
+        if version_label.lower().endswith(".exe"):
+            version_label = PureWindowsPath(version_label).parent.name
+        version_label = {"70": "7.0", "701": "7.0.1", "702": "7.0.2"}.get(
+            version_label, version_label
+        )
+        if not version_label.startswith("7.0"):
             yield source
             return
 
@@ -2779,12 +2955,19 @@ Step 5: Configure (optional — auto-detection usually works)
                 _windows_extended_length_path(source),
                 _windows_extended_length_path(working_copy),
             )
+            # copy2 preserves a read-only source's permissions/attributes.
+            # Only this task-owned copy is opened for mutation and cleanup;
+            # the original backup retains the source's permissions unchanged.
+            import stat
+            working_io = _windows_extended_length_path(working_copy)
+            os.chmod(working_io, os.stat(working_io).st_mode | stat.S_IWUSR)
             changed = RasProcess._normalize_mapper_geometry_timestamps(working_copy)
             if not changed:
                 os.remove(_windows_extended_length_path(working_copy))
                 yield source
                 return
 
+            release_native_sessions(source, original_backup, working_copy)
             os.replace(
                 _windows_extended_length_path(source),
                 _windows_extended_length_path(original_backup),
@@ -2811,6 +2994,7 @@ Step 5: Configure (optional — auto-detection usually works)
             yield source
         finally:
             if swapped:
+                release_native_sessions(source, original_backup)
                 source_io = _windows_extended_length_path(source)
                 if os.path.exists(source_io):
                     os.remove(source_io)
@@ -2818,10 +3002,14 @@ Step 5: Configure (optional — auto-detection usually works)
                     _windows_extended_length_path(original_backup),
                     source_io,
                 )
-            for temporary_path in (working_copy, original_backup):
-                temporary_io = _windows_extended_length_path(temporary_path)
-                if os.path.exists(temporary_io):
-                    os.remove(temporary_io)
+            # A successful restoration consumes the backup via os.replace.
+            # If restoration failed, this is the only original: retain it.
+            backup_io = _windows_extended_length_path(original_backup)
+            if os.path.exists(backup_io):
+                logger.error("Mapper HDF restoration failed; original retained at %s", original_backup)
+            working_io = _windows_extended_length_path(working_copy)
+            if os.path.exists(working_io):
+                os.remove(working_io)
 
     @staticmethod
     def _get_plan_short_id(hdf_path: Path) -> Optional[str]:
@@ -2876,6 +3064,68 @@ Step 5: Configure (optional — auto-detection usually works)
         safe_profile = RasProcess._safe_stored_map_profile(profile_name)
         extension = ".shp" if "Polygon" in output_mode else ".vrt"
         return f".\\{output_folder}\\{display_name} ({safe_profile}){extension}"
+
+    @staticmethod
+    def _stored_boundary_has_features(path: Path) -> bool:
+        """Check the native polygon SHP/SHX/DBF bundle without a GIS dependency.
+
+        This checks file structure and nonempty polygon records, not polygon
+        topology or hydraulic accuracy. Empty or incomplete products remain on
+        disk for inspection but are not returned as generated boundaries.
+        """
+        try:
+            shp_size = path.stat().st_size
+            with path.open("rb") as stream:
+                header = stream.read(100)
+                if (
+                    len(header) != 100
+                    or struct.unpack_from(">i", header)[0] != 9994
+                    or struct.unpack_from(">i", header, 24)[0] * 2 != shp_size
+                    or struct.unpack_from("<ii", header, 28) not in (
+                        (1000, 5), (1000, 15), (1000, 25)
+                    )
+                ):
+                    return False
+                records = 0
+                polygons = 0
+                while stream.tell() < shp_size:
+                    record_header = stream.read(8)
+                    if len(record_header) != 8:
+                        return False
+                    record_bytes = struct.unpack(">ii", record_header)[1] * 2
+                    if record_bytes < 4 or stream.tell() + record_bytes > shp_size:
+                        return False
+                    data = stream.read(min(record_bytes, 44))
+                    shape_type = struct.unpack_from("<i", data)[0]
+                    if shape_type in (5, 15, 25):
+                        if len(data) < 44:
+                            return False
+                        parts, points = struct.unpack_from("<ii", data, 36)
+                        if parts < 1 or points < 4 or record_bytes < 44 + 4 * parts + 16 * points:
+                            return False
+                        polygons += 1
+                    elif shape_type != 0:
+                        return False
+                    stream.seek(record_bytes - len(data), 1)
+                    records += 1
+            with path.with_suffix(".shx").open("rb") as stream:
+                index = stream.read(100)
+            with path.with_suffix(".dbf").open("rb") as stream:
+                table = stream.read(32)
+            return (
+                polygons > 0
+                and len(index) == 100
+                and struct.unpack_from(">i", index)[0] == 9994
+                and path.with_suffix(".shx").stat().st_size == 100 + 8 * records
+                and struct.unpack_from(">i", index, 24)[0] * 2 == 100 + 8 * records
+                and len(table) == 32
+                and struct.unpack_from("<I", table, 4)[0] == records
+                and path.with_suffix(".dbf").stat().st_size
+                >= struct.unpack_from("<H", table, 8)[0]
+                + records * struct.unpack_from("<H", table, 10)[0]
+            )
+        except (OSError, struct.error):
+            return False
 
     @staticmethod
     def _add_stored_maps_to_rasmap(
@@ -3022,6 +3272,7 @@ Step 5: Configure (optional — auto-detection usually works)
         profile_index: int = 2147483647,
         output_mode: str = "Stored Current Terrain",
         extra_attrs: Optional[Dict[str, str]] = None,
+        display_name: Optional[str] = None,
     ) -> bool:
         """
         Add a stored map configuration to the .rasmap file.
@@ -3041,6 +3292,7 @@ Step 5: Configure (optional — auto-detection usually works)
             extra_attrs: Additional attributes set on the MapParameters element
                 (e.g. {"ArrivalDepth": "0.1"} for arrival time / duration /
                 percent-inundated maps).
+            display_name: Optional native layer label and output filename base.
 
         Returns:
             True if successful, False otherwise
@@ -3093,15 +3345,13 @@ Step 5: Configure (optional — auto-detection usually works)
 
             # Determine display name and output filename
             type_info = None
-            for key, (xml_name, display_name, _) in RasProcess.MAP_TYPES.items():
+            for key, (xml_name, candidate_display_name, _) in RasProcess.MAP_TYPES.items():
                 if xml_name == map_type:
-                    type_info = (xml_name, display_name)
+                    type_info = (xml_name, candidate_display_name)
                     break
 
-            if type_info is None:
-                display_name = map_type.title()
-            else:
-                display_name = type_info[1]
+            if display_name is None:
+                display_name = map_type.title() if type_info is None else type_info[1]
 
             # Create output filename
             # Polygon outputs use .shp; raster outputs use .vrt
@@ -3804,7 +4054,16 @@ Step 5: Configure (optional — auto-detection usually works)
             shear_stress: Generate Shear Stress map (default: False)
             depth_x_velocity: Generate D*V hazard map (default: False)
             depth_x_velocity_sq: Generate D*V² impact map (default: False)
-            inundation_boundary: Generate inundation boundary polygon (default: False)
+            inundation_boundary: Generate RAS Mapper's native Inundation Boundary
+                stored polygon at the zero-depth contour (default: False).
+                Uses MapType="depth", OutputMode="Stored Polygon Specified Depth"
+                and ContourPolygonValue=0, not a raster polygonization step.
+                Returned under ``inundation_boundary`` as SHP paths; companion
+                SHX/DBF/PRJ files are moved with them when output_path is given.
+                Missing, empty or incomplete boundaries are omitted with a warning.
+                Boundary-only calls can request ``native_polygon_serial=True``
+                in ``performance`` to verify the native serial polygon loop.
+                This is separate from CPU affinity and does not assert parity.
             arrival_time: Generate flood Arrival Time map in hours (default: False).
                 Whole-simulation product; ignores the ``profile`` argument.
             duration: Generate inundation Duration map in hours (default: False).
@@ -3830,6 +4089,9 @@ Step 5: Configure (optional — auto-detection usually works)
                 The default preserves serial StoreAllMaps behavior. Use
                 ``StoreMapPerformanceOptions(max_workers=None)`` for automatic
                 memory- and CPU-bounded map-level parallelism.
+                An explicit ``native_job_memory_limit_mb`` requires a serial
+                boundary-only native Windows request and a verified runtime.
+                It caps combined helper/merge private commit, with no unbounded retry.
             max_workers: Deprecated keyword-only worker-count migration alias.
             memory_per_worker_mb: Deprecated keyword-only per-worker memory alias.
             reserve_memory_mb: Deprecated keyword-only reserved-memory alias. Do not combine them with
@@ -3969,8 +4231,32 @@ Step 5: Configure (optional — auto-detection usually works)
         depth = True if depth is None else bool(depth)
         velocity = True if velocity is None else bool(velocity)
 
+        serial_polygon = performance_options.native_polygon_serial
+        if serial_polygon:
+            if not inundation_boundary or any((wse, depth, velocity, froude,
+                    shear_stress, depth_x_velocity, depth_x_velocity_sq,
+                    arrival_time, duration, percent_inundated)):
+                raise ValueError(
+                    "native_polygon_serial requires an inundation-boundary-only "
+                    "request; disable all raster and whole-simulation products"
+                )
+            if max_workers != 1:
+                raise ValueError("native_polygon_serial requires max_workers=1")
+            if wine_serial_runtime:
+                raise ValueError("native_polygon_serial is not qualified under Wine")
+        _validate_native_job_cap_route(performance_options, ("inundation_boundary",),
+                                       wine_runtime=wine_serial_runtime)
+
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
+
+        serial_polygon_terrain = None
+        if serial_polygon:
+            layers = RasMap.list_terrain_layers(ras_obj.project_folder, ras_object=ras_obj)
+            selected = layers if terrain_name is None else layers.loc[layers["name"] == terrain_name]
+            if len(selected) != 1:
+                raise ValueError("native_polygon_serial requires exactly one selected registered terrain")
+            serial_polygon_terrain = Path(selected.iloc[0]["resolved_path"]).resolve(strict=True)
 
         # Locate HEC-RAS directory
         hecras_dir = Path(str(ras_obj.ras_exe_path)).parent
@@ -3988,6 +4274,22 @@ Step 5: Configure (optional — auto-detection usually works)
 
         if not plan_hdf_path.exists():
             raise FileNotFoundError(f"Plan HDF not found: {plan_hdf_path}")
+
+        serial_steady_profiles = None
+        if serial_polygon:
+            from .hdf.HdfResultsPlan import HdfResultsPlan
+            if HdfResultsPlan.is_steady_plan(plan_hdf_path):
+                serial_steady_profiles = HdfResultsPlan.get_steady_profile_names(plan_hdf_path)
+                if serial_steady_profiles.count(profile) != 1:
+                    raise ValueError("Serial steady boundaries require an exact, unambiguous stored profile name")
+
+        job_cap_preflight = None
+        if performance_options.native_job_memory_limit_mb is not None:
+            from ._native_helper import validate_native_job_memory_runtime
+            cap_runtime = validate_native_job_memory_runtime(hecras_dir)
+            job_cap_preflight = _preflight_native_job_cap(performance_options.native_job_memory_limit_mb)
+            job_cap_preflight = dict(job_cap_preflight, native_runtime=cap_runtime)
+            logger.debug("Native boundary job-cap preflight: %s", json.dumps(job_cap_preflight))
 
         # RasProcess.exe uses the Plan ShortID from HDF to determine output folder name
         # This is the authoritative source - rasmap Layer Name should match but isn't used by RasProcess
@@ -4026,8 +4328,11 @@ Step 5: Configure (optional — auto-detection usually works)
         logger.debug(f"Actual output directory: {output_dir}")
 
         # Determine profile index
-        if profile.upper() in ("MAX", "MIN"):
-            profile_index = 2147483647  # Special value for Max/Min
+        if serial_steady_profiles is not None:
+            profile_index = serial_steady_profiles.index(profile)
+            profile_name = profile
+        elif profile.upper() in ("MAX", "MIN"):
+            profile_index = 2147483647 if profile.upper() == "MAX" else -2147483648
             profile_name = profile.title()  # "Max" or "Min"
         else:
             # Specific timestamp - need to find index
@@ -4036,6 +4341,8 @@ Step 5: Configure (optional — auto-detection usually works)
                 profile_index = timestamps.index(profile)
                 profile_name = profile
             except ValueError:
+                if serial_polygon:
+                    raise ValueError(f"Serial boundary timestamp is not a stored profile: {profile!r}") from None
                 logger.warning(
                     f"Timestamp '{profile}' not found. Available: {timestamps[:5]}..."
                 )
@@ -4126,7 +4433,7 @@ Step 5: Configure (optional — auto-detection usually works)
 
             # Add inundation boundary if requested (shapefile polygon output)
             if inundation_boundary:
-                RasProcess._add_stored_map_to_rasmap(
+                configured = RasProcess._add_stored_map_to_rasmap(
                     rasmap_path,
                     plan_hdf,
                     "depth",
@@ -4134,7 +4441,11 @@ Step 5: Configure (optional — auto-detection usually works)
                     output_folder,
                     profile_index,
                     output_mode="Stored Polygon Specified Depth",
+                    extra_attrs={"ContourPolygonValue": "0"},
+                    display_name="Inundation Boundary",
                 )
+                if not configured:
+                    raise RuntimeError("Could not configure native inundation boundary")
 
             # Resolve output_path to absolute if provided
             resolved_output_path = None
@@ -4238,6 +4549,10 @@ Step 5: Configure (optional — auto-detection usually works)
                     performance=performance_options,
                     ras_object=ras_obj,
                 )
+                if job_cap_preflight is not None:
+                    resource_estimate = replace(resource_estimate, native_job_preflight=job_cap_preflight)
+                    logger.debug("Native boundary job-cap admission plan: %s",
+                                 json.dumps(resource_estimate.to_dict(), default=str))
 
             if parallel_requested and len(maps_to_add) > 1:
                 if resource_estimate is None:
@@ -4295,6 +4610,7 @@ Step 5: Configure (optional — auto-detection usually works)
                                 performance_options.gdal_num_threads_per_helper
                             ),
                             gdal_cachemax_mb=performance_options.gdal_cachemax_mb,
+                            native_cpu_limit=performance_options.native_cpu_limit,
                         )
 
                     helper_results = _run_memory_admitted_store_map_jobs(
@@ -4365,30 +4681,58 @@ Step 5: Configure (optional — auto-detection usually works)
                         plan_num,
                         helper_mode,
                     )
-                    result = run_store_all_maps_helper(
-                        hecras_dir=hecras_dir,
-                        render_mode=helper_mode,
-                        rasmap_path=rasmap_path,
-                        result_hdf_path=mapper_hdf_path,
-                        timeout=timeout,
-                        working_dir=ras_obj.project_folder,
-                        gdal_num_threads=(
-                            performance_options.gdal_num_threads_per_helper
-                        ),
-                        gdal_cachemax_mb=performance_options.gdal_cachemax_mb,
-                    )
+                    if serial_polygon:
+                        safe_profile = profile_name.replace(":", " ").replace("/", "_")
+                        result = run_store_map_helper(
+                            hecras_dir=hecras_dir,
+                            render_mode=helper_mode,
+                            map_type="ProfileMap:depth",
+                            result_hdf_path=mapper_hdf_path,
+                            profile_name=profile_name,
+                            output_base_path=output_dir / f"Inundation Boundary ({safe_profile})",
+                            terrain_hdf_path=serial_polygon_terrain,
+                            native_polygon_serial=True,
+                            timeout=timeout,
+                            working_dir=ras_obj.project_folder,
+                            gdal_num_threads=performance_options.gdal_num_threads_per_helper,
+                            gdal_cachemax_mb=performance_options.gdal_cachemax_mb,
+                            native_cpu_limit=performance_options.native_cpu_limit,
+                            **({"native_job_memory_limit_mb": performance_options.native_job_memory_limit_mb}
+                               if performance_options.native_job_memory_limit_mb is not None else {}),
+                        )
+                        if result.returncode == 0 and "NATIVE_POLYGON_SERIAL_EFFECTIVE=True" not in result.stdout.splitlines():
+                            raise RuntimeError("Native helper did not verify serial polygon execution")
+                        if (result.returncode == 0 and performance_options.native_job_memory_limit_mb is not None
+                                and f"NATIVE_JOB_MEMORY_LIMIT_EFFECTIVE_MIB={performance_options.native_job_memory_limit_mb}"
+                                not in result.stdout.splitlines()):
+                            raise RuntimeError("Native helper did not verify the requested job memory limit")
+                    else:
+                        result = run_store_all_maps_helper(
+                            hecras_dir=hecras_dir,
+                            render_mode=helper_mode,
+                            rasmap_path=rasmap_path,
+                            result_hdf_path=mapper_hdf_path,
+                            timeout=timeout,
+                            working_dir=ras_obj.project_folder,
+                            gdal_num_threads=(
+                                performance_options.gdal_num_threads_per_helper
+                            ),
+                            gdal_cachemax_mb=performance_options.gdal_cachemax_mb,
+                            native_cpu_limit=performance_options.native_cpu_limit,
+                        )
 
-                    logger.debug(f"StoreAllMaps stdout: {result.stdout}")
+                    operation = "StoreMap polygon" if serial_polygon else "StoreAllMaps"
+                    logger.debug("%s stdout: %s", operation, result.stdout)
                     if result.stderr:
                         stderr_lines = result.stderr.splitlines()
                         stderr_preview = (
                             stderr_lines[0] if stderr_lines else result.stderr[:200]
                         )
                         logger.warning(
-                            "StoreAllMaps reported stderr: %s",
+                            "%s reported stderr: %s", operation,
                             stderr_preview,
                         )
-                        logger.debug("StoreAllMaps full stderr: %s", result.stderr)
+                        logger.debug("%s full stderr: %s", operation, result.stderr)
                     if result.returncode != 0:
                         stderr_detail = next(
                             (
@@ -4402,7 +4746,7 @@ Step 5: Configure (optional — auto-detection usually works)
                             f": {stderr_detail[:500]}" if stderr_detail else ""
                         )
                         raise RuntimeError(
-                            "StoreAllMaps failed for plan "
+                            f"{operation} failed for plan "
                             f"{plan_num} (exit code {result.returncode})"
                             f"{detail_suffix}"
                         )
@@ -4529,11 +4873,27 @@ Step 5: Configure (optional — auto-detection usually works)
             # Collect inundation boundary shapefile if requested
             if inundation_boundary:
                 safe_profile = profile_name.replace(":", " ").replace("/", "_")
-                shp_pattern = f"Inundation Boundary ({safe_profile})*.shp"
-                shp_files = fresh_glob(shp_pattern)
-                if not shp_files:
-                    shp_pattern_alt = f"Inundation_Boundary*({safe_profile})*.shp"
-                    shp_files = fresh_glob(shp_pattern_alt)
+                # Native RAS Mapper inserts the contour value INSIDE the
+                # parentheses: "Inundation Boundary (Max Value_0).shp".
+                # Match the entire profile to avoid accepting a prefix match.
+                boundary_pattern = re.compile(
+                    r"Inundation[ _]Boundary \("
+                    + re.escape(safe_profile)
+                    + r"(?: Value_0(?:\.0+)?)?\)\.shp$",
+                    re.IGNORECASE,
+                )
+                fresh_keys = {
+                    os.path.normcase(os.path.abspath(path)) for path in produced_paths
+                }
+                shp_files = [
+                    path for path in produced_paths
+                    if boundary_pattern.fullmatch(path.name)
+                    and all(
+                        os.path.normcase(os.path.abspath(path.with_suffix(ext))) in fresh_keys
+                        for ext in (".shp", ".shx", ".dbf")
+                    )
+                    and RasProcess._stored_boundary_has_features(path)
+                ]
                 if shp_files:
                     generated_files["inundation_boundary"] = shp_files
                     logger.debug(
@@ -4541,8 +4901,11 @@ Step 5: Configure (optional — auto-detection usually works)
                         len(shp_files),
                     )
                 else:
-                    logger.debug(
-                        f"No inundation boundary shapefiles found with pattern: {shp_pattern}"
+                    logger.warning(
+                        "No fresh nonempty native inundation boundary SHP/SHX/DBF "
+                        "product for plan %s, profile %r; inspect the mapping "
+                        "output in %s",
+                        plan_num, profile_name, search_dir,
                     )
 
             # Fix georeferencing if requested
@@ -4728,6 +5091,7 @@ Step 5: Configure (optional — auto-detection usually works)
         terrain_name: Optional[str] = None,
         inundation_boundary: bool = True,
         raise_on_missing: bool = True,
+        performance: Optional[StoreMapPerformanceOptions] = None,
     ) -> pd.DataFrame:
         """Generate all selected steady-profile maps with one helper launch.
 
@@ -4768,6 +5132,11 @@ Step 5: Configure (optional — auto-detection usually works)
                 generated is moved to ``output_path`` and kept on disk first;
                 the exception's ``frame`` carries the per-product status.
                 When False, return the frame with ``status="missing"`` rows.
+            performance: Per-helper GDAL threads, GDAL cache and native CPU
+                controls. Aggregate steady export uses one helper; scheduler
+                and memory-admission fields must retain their defaults and
+                are not applied by this aggregate route. Wine helpers inherit
+                one CPU and accept ``native_cpu_limit`` of 1 or None.
 
         Returns:
             DataFrame with one row per logical profile/product and stable
@@ -4790,6 +5159,30 @@ Step 5: Configure (optional — auto-detection usually works)
         """
         from .hdf.HdfResultsPlan import HdfResultsPlan
 
+        performance_options = (
+            StoreMapPerformanceOptions() if performance is None else performance
+        )
+        if not isinstance(performance_options, StoreMapPerformanceOptions):
+            raise TypeError("performance must be a StoreMapPerformanceOptions")
+        if replace(
+            performance_options,
+            gdal_num_threads_per_helper=1,
+            gdal_cachemax_mb=None,
+            native_cpu_limit=None,
+        ) != StoreMapPerformanceOptions():
+            raise ValueError(
+                "steady aggregate performance supports only GDAL threads/cache "
+                "and native_cpu_limit; scheduler fields must retain defaults"
+            )
+        if (
+            _is_wine_helper_runtime()
+            and performance_options.native_cpu_limit is not None
+            and performance_options.native_cpu_limit > 1
+        ):
+            raise ValueError(
+                "Wine stored-map helpers inherit one CPU; "
+                "native_cpu_limit must be 1 or None"
+            )
         started = time.perf_counter()
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -4850,7 +5243,7 @@ Step 5: Configure (optional — auto-detection usually works)
                 )
         if inundation_boundary:
             boundary_index, boundary_name = selected_profiles[-1]
-            boundary_attrs = {**extra_attrs, "ArrivalDepth": "0"}
+            boundary_attrs = {**extra_attrs, "ContourPolygonValue": "0"}
             map_specs.append(
                 {
                     "map_key": "inundation_boundary",
@@ -4964,6 +5357,9 @@ Step 5: Configure (optional — auto-detection usually works)
                     result_hdf_path=mapper_hdf_path,
                     timeout=timeout,
                     working_dir=ras_obj.project_folder,
+                    gdal_num_threads=performance_options.gdal_num_threads_per_helper,
+                    gdal_cachemax_mb=performance_options.gdal_cachemax_mb,
+                    native_cpu_limit=performance_options.native_cpu_limit,
                 )
                 helper_elapsed = time.perf_counter() - helper_started
 
@@ -5137,6 +5533,16 @@ Step 5: Configure (optional — auto-detection usually works)
             frame.attrs["configured_map_count"] = len(configured_specs)
             frame.attrs["generated_file_count"] = len(produced_paths)
             frame.attrs["runtime_provenance"] = runtime_provenance
+            frame.attrs["performance_requested"] = performance_options.to_dict()
+            frame.attrs["performance_effective"] = {
+                "helper_count": 1,
+                "gdal_num_threads_per_helper": performance_options.gdal_num_threads_per_helper,
+                "gdal_cachemax_mb": performance_options.gdal_cachemax_mb,
+                "native_cpu_limit": (
+                    1 if _is_wine_helper_runtime()
+                    else performance_options.native_cpu_limit
+                ),
+            }
             frame.attrs["missing_product_count"] = len(missing_messages)
             if missing_messages:
                 message = (

@@ -17,7 +17,7 @@ try:
     __version__ = version("ras-commander")
 except PackageNotFoundError:
     # package is not installed
-    __version__ = "0.108.1"
+    __version__ = "0.125.1"
 
 # Canonical machine-readable agent index (see docs() helper below)
 __llms_txt__ = "https://rascommander.info/ras/llms.txt"
@@ -139,6 +139,9 @@ _LAZY_EXPORTS = {
     'RasTcu': ('.RasTcu', 'RasTcu'),
     'TcuStatus': ('.RasTcu', 'TcuStatus'),
     'RasPreprocess': ('.RasPreprocess', 'RasPreprocess'),
+    'RasFastUnsteady': ('.RasFastUnsteady', 'RasFastUnsteady'),
+    'RasValidate': ('.RasValidate', 'RasValidate'),
+    'EngineComparisonResult': ('.RasValidate', 'EngineComparisonResult'),
     **{
         name: ('.ExecutionEvidence', name)
         for name in (
@@ -218,6 +221,13 @@ _LAZY_EXPORTS = {
     },
     'RasProcess': ('.RasProcess', 'RasProcess'),
     'RasQualification': ('.RasQualification', 'RasQualification'),
+    **{
+        name: ('.RasEngineQualification', name)
+        for name in (
+            'RasEngineQualification', 'EngineSpec', 'EngineQualificationReport',
+            'MeshQualificationReport', 'EngineApprovalStatus',
+        )
+    },
     'ProjectionInfo': ('.RasProcess', 'ProjectionInfo'),
     'StoredMapProductsIncompleteError': (
         '.RasProcess', 'StoredMapProductsIncompleteError'
@@ -309,13 +319,16 @@ _LAZY_EXPORTS = {
         name: ('.geom', name)
         for name in (
             'GeomParser', 'GeomPreprocessor', 'GeomLandCover',
+            'ExperimentalWarning', 'RustPreprocessError', 'RustPreprocessNotFoundError', 'RustPreprocessRefusedError', 'RustEngineInfo', 'RustPreprocessResult', 'RustDatasetComparison', 'RustEquivalenceReport',
             'ManningsFromLandCover', 'GeomCrossSection',
             'CrossSectionBankStations', 'CrossSectionBuildInput',
             'CrossSectionBuildResult', 'CrossSectionManningsN',
             'CrossSectionReachLengths', 'GeomStorage', 'GeomProjection',
             'GeomLateral', 'GeomInlineWeir', 'GeomBridge', 'GeomCulvert',
-            'GeomCulvertGIS', 'GeomReferenceFeatures', 'GeomBcLines',
+            'GeomCulvertGIS', 'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork',
             'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'MeshResult', 'BCConflict',
+            'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
+            'FastMeshEngineError', 'FastMeshNotFoundError',
             'BCFixResult', 'DomainContainmentResult',
             'DomainContainmentViolation', 'GridAnchor',
         )
@@ -332,6 +345,7 @@ _LAZY_EXPORTS = {
             'HdfPump', 'HdfInfiltration', 'HdfLandCover', 'HdfPlot',
             'HdfResultsPlot', 'HdfFluvialPluvial', 'HdfBenefitAreas',
             'HdfChannelCapacity', 'HdfResultsAnalysis', 'HdfProject',
+            'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
         )
     },
 }
@@ -349,7 +363,7 @@ _REMOTE_EXPORTS = {
 
 # DSS operations - lazy loaded to avoid importing pyjnius/Java until needed
 # This keeps the Java dependency truly optional for users who don't need DSS
-_DSS_EXPORTS = {'RasDss'}
+_DSS_EXPORTS = {'RasDss', 'RasDssGrid'}
 
 # Check module - QA validation for HEC-RAS steady flow models (unofficial cHECk-RAS clone)
 _CHECK_EXPORTS = {
@@ -462,6 +476,8 @@ __all__ = [
     'StageProjectResult', 'STAGE_PROJECT_TREE_FINGERPRINT_ALGORITHM',
     'inspect_project_assets', 'stage_project',
     'RasQualification',
+    'RasEngineQualification', 'EngineSpec', 'EngineQualificationReport',
+    'MeshQualificationReport', 'EngineApprovalStatus',
     'BoundaryMutationResult', 'BoundaryMutationError',
     'BoundaryStageOwnershipError', 'BoundarySelectorError',
     'BoundaryStaleEvidenceError', 'BoundaryFormatError',
@@ -485,6 +501,9 @@ __all__ = [
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
+    'RasFastUnsteady',
+    'RasValidate',
+    'EngineComparisonResult',
     'RasExamples', 'RasEbfeModels', 'AlabamaBleModels', 'M3Model', 'RasCmdr', 'RasCurrency', 'RasControl', 'RasTcu', 'TcuStatus', 'RasMap', 'RasEncroachments', 'RasProcess', 'ProjectionInfo', 'StoredMapProductsIncompleteError', 'GeoTiffWriteOptions', 'RasterOperationProfileResult', 'StoreMapPerformanceOptions', 'StoreMapProfileResult', 'StoreMapResourceEstimate', 'StoreMapResourceSample', 'TerrainResourceEstimate', 'RasGuiAutomation', 'RasScreenshot', 'HdfFluvialPluvial',
     'RasBenefits', 'BenefitAreaConfig', 'BenefitAreaResult', 'BenefitCategory',
     'RasFim', 'FimAoi', 'FimPreparedProfile', 'FimPreparedSlopingModel', 'FimError', 'FimEngineNotFoundError',
@@ -514,11 +533,15 @@ __all__ = [
 
     # Geometry handling (new in v0.86.0)
     'GeomParser', 'GeomPreprocessor', 'GeomLandCover', 'ManningsFromLandCover',
+    # Experimental Rust 2D geometry preprocessing
+    'ExperimentalWarning', 'RustPreprocessError', 'RustPreprocessNotFoundError', 'RustPreprocessRefusedError', 'RustEngineInfo', 'RustPreprocessResult', 'RustDatasetComparison', 'RustEquivalenceReport',
     'GeomCrossSection', 'CrossSectionBankStations', 'CrossSectionBuildInput',
     'CrossSectionBuildResult', 'CrossSectionManningsN', 'CrossSectionReachLengths',
     'GeomStorage', 'GeomProjection', 'GeomLateral',
     'GeomInlineWeir', 'GeomBridge', 'GeomCulvert', 'GeomCulvertGIS',
-    'GeomReferenceFeatures', 'GeomBcLines', 'GeomMesh', 'GeomMeshRepair',
+    'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork', 'GeomMesh', 'GeomMeshRepair',
+    'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
+    'FastMeshEngineError', 'FastMeshNotFoundError',
     'GeomPipeNetwork',
     'MeshResult', 'BCConflict', 'BCFixResult', 'DomainContainmentResult',
     'DomainContainmentViolation', 'GridAnchor',
@@ -538,7 +561,7 @@ __all__ = [
     'RasApptainer', 'ApptainerSiteProfile', 'ApptainerJob', 'ApptainerStatus', 'ApptainerCollection', 'ApptainerPrepareCollection', 'RasContainerImages', 'ApptainerTransport', 'SshApptainerTransport', 'ApptainerProfileError', 'InputCheckError',
 
     # DSS operations (lazy loaded)
-    'RasDss',
+    'RasDss', 'RasDssGrid',
 
     # Check module - QA validation (lazy loaded) - unofficial cHECk-RAS clone
     'RasCheck', 'CheckResults', 'CheckMessage', 'Severity',
@@ -569,6 +592,7 @@ __all__ = [
     'HdfStruc', 'HdfStorageArea', 'HdfUtils', 'HdfXsec', 'HdfPump',
     'HdfPipe', 'HdfInfiltration', 'HdfLandCover', 'HdfHydraulicTables', 'HdfResultsBreach', 'RasBreach',
     'HdfBenefitAreas', 'HdfChannelCapacity', 'HdfResultsAnalysis',
+    'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
 
     # Plotting functionality
     'HdfPlot', 'HdfResultsPlot',
