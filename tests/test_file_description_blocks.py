@@ -324,3 +324,23 @@ def test_native_marker_inside_cross_section_text_is_not_the_file_block(tmp_path)
     text = g.read_text(encoding="utf-8")
     assert RasPlan.read_geom_description(g) == "File note"
     assert _xs_descriptions(text) == _xs_descriptions(tricky)
+
+
+def test_preprocess_records_skip_native_description_text():
+    from ras_commander._preprocess_inputs import _file_records
+
+    lines = [
+        "Flow Title=Existing",
+        "BEGIN FILE DESCRIPTION:",
+        "Use Prior WS=1",
+        "Prior WS Filename=old.hdf",
+        "END FILE DESCRIPTION:",
+        "BEGIN GEOM DESCRIPTION:",
+        "Gridded DSS Filename=narrative.dss",
+        "END GEOM DESCRIPTION:",
+        "Use Prior WS=0",
+    ]
+    assert list(_file_records(lines)) == [
+        ("flow title", "Existing"),
+        ("use prior ws", "0"),
+    ]
