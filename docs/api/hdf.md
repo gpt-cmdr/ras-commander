@@ -1161,6 +1161,7 @@ The exporter retains source geometry in memory and spools encoded tile batches.
 | `RAS_COMMANDER_FAST_HDF` | see the table in the next section | Backend policy for every routed reader. An **unrecognised value** (for example `yes`) is treated as `auto` and logs one warning per value, so a typo can never turn reads into empty results. |
 | `RAS_COMMANDER_HDF_SESSION_CACHE` | unset or `1` (default), `0`/`off`/`false`, `persist` | Native session policy, below. |
 | `RAS_COMMANDER_FAST_TEXT` | `0`/`off`/`false`/`python`, `auto` (default), `required`/`rust` | Same policy for the optional native plain-text index in `ras_commander.fast_text`. It is not wired into any existing `Geom*`/`Ras*` method; only code that calls `fast_text` directly is affected, and there an unrecognised value raises `ValueError`. |
+| `RAS_COMMANDER_FAST_MESH_EXE` | path to a `ras-commander-fast-mesh` executable | Used by the experimental fast-mesh engine (`GeomMeshEngine`), not by HDF readers. Searched after an explicit `engine_path` and before the installed wheel and `PATH`. |
 
 **Native sessions and open files.** The native engine reads through a session
 that keeps the HDF open. By default a session is opened inside the first public
