@@ -813,6 +813,7 @@ class PreprocessResult:
             ``completepreprocess_writer_quiescent``,
             ``bco_completepreprocess_writer_quiescent``, ``natural_completion``,
             ``full_result_copy``, ``completepreprocess_repair``, ``timeout``,
+            ``solver_create_debug_event``, ``no_solver_child``, ``solver_create_debug_error``,
             or a blocking-condition identifier.
         full_result_copied: Whether a naturally completed ``p##.hdf`` supplied
             the temporary HDF fallback.
@@ -829,11 +830,14 @@ class PreprocessResult:
             after the attempt; empty when complete), ``timed_out`` and
             ``error`` (launch, legal-dialog or cleanup failure). Empty when
             no repair was attempted.
-        shutdown_confirmed: Set on failure paths that clean up exact
-            launch-owned processes. ``True`` when no exact-plan HEC-RAS
-            preprocessing process remains, ``False`` when one survived or
-            the process inventory failed so shutdown could not be proved,
-            and ``None`` when that cleanup did not run.
+        shutdown_confirmed: Set by solver-creation supervision and by failure
+            paths that clean up exact launch-owned processes. ``True`` when
+            owned shutdown was confirmed, ``False`` when it could not be
+            confirmed, and ``None`` when that cleanup did not run.
+        solver_pid: PID observed at the solver creation debug event, if any.
+        solver_created_at: ISO 8601 UTC time when the debug event was received.
+        artifact_sha256: SHA-256 by filename for the temporary HDF, boundary
+            and geometry files at the creation stop, before line-ending conversion.
 
     Examples:
         # Simple usage (bool-compatible):
@@ -862,6 +866,9 @@ class PreprocessResult:
     tcu_acceptance_receipts: List[Dict[str, Any]] = field(default_factory=list)
     precipitation_repair_attempts: List[Dict[str, Any]] = field(default_factory=list)
     shutdown_confirmed: Optional[bool] = None
+    solver_pid: Optional[int] = None
+    solver_created_at: Optional[str] = None
+    artifact_sha256: Dict[str, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return self.success
