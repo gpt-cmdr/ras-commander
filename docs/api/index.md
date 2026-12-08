@@ -32,6 +32,8 @@ Primary classes for project management and execution:
 - [RASMapper](rasmapper/index.md) — screenshots, map/geometry layers, display, associations, and geometry completion
 - [Results Queries](results-queries.md) — offline sampling, native profiles, and recorded reference hydrographs
 - [Stored Maps](stored-maps.md) — export existing results to raster products
+- <a id="ras2fim-2d-flood-inundation-mapping-optional"></a>[Mapping computed results](../native-mapping-engine.md) — depth, WSE, velocity,
+  derived and temporal products, storage-area level pools and inundation boundaries
 
 ## Benefits Analysis
 
@@ -75,6 +77,8 @@ Classes for reading HDF result files:
 - [`HdfResultsMesh`](hdf.md#hdfresultsmesh) - 2D mesh results
 - [`HdfResultsProducts`](hdf.md#hdfresultsproducts) - Completed-result
   inspection and deterministic hydraulic product contracts
+- [`HdfSlim`](hdf.md#hdfslim) - Lossless slim copies of 2D results (selected
+  series, re-chunked, verified)
 - [`HdfResultsPlan`](hdf.md#hdfresultsplan) - Plan-level results
 - [`HdfResultsXsec`](hdf.md#hdfresultsxsec) - 1D cross-section results
 - [`HdfStruc`](hdf.md#hdfstruc) - Structure data
@@ -123,6 +127,7 @@ Automated geometry repair:
 Classes for reading and writing DSS files:
 
 - [`RasDss`](dss.md#rasdss) - DSS file operations
+- [`RasDssGrid`](dss.md#rasdssgrid) - Gridded import and grid tools for DSS files
 
 ## Containers and Slurm
 
