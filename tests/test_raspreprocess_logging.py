@@ -365,3 +365,27 @@ def test_full_simulation_fallback_rejects_unchanged_existing_hdf(
     assert result.signal_source == "bco"
     assert result.error == "Preprocessing did not generate: .p01.tmp.hdf"
     assert hdf.read_bytes() == b"unchanged existing result"
+
+
+@pytest.mark.parametrize("plan_df", [None, pd.DataFrame()])
+def test_preprocess_plan_falls_back_when_plan_df_missing_or_empty(
+    tmp_path,
+    monkeypatch,
+    plan_df,
+):
+    """A None/empty plan_df falls back to plan-file parsing (PR #976 regression)."""
+    ras_obj = _seed_project(tmp_path)
+    ras_obj.plan_df = plan_df
+    plan_file = ras_obj.project_folder / "PreprocessProject.p01"
+    (ras_obj.project_folder / "PreprocessProject.prj").unlink()
+    monkeypatch.setattr(
+        raspreprocess_module.RasPlan,
+        "get_plan_path",
+        staticmethod(lambda _plan_number, _ras_object=None: str(plan_file)),
+    )
+
+    result = RasPreprocess.preprocess_plan("01", ras_object=ras_obj)
+
+    assert result.success is False
+    assert result.geometry_number == "03"
+    assert "Project file not found" in result.error

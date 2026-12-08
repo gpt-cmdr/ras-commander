@@ -375,10 +375,43 @@ def _set_geometry_association(arguments: dict) -> dict:
     return {"geometry_hdf_path": str(geometry)}
 
 
+# Associations that SetGeometryAssociationCommand has no property for; only
+# RASGeometry exposes them, as land-cover layers.
+_GEOMETRY_LAYER_PROPERTIES = frozenset({"PercentImperviousLayer"})
+
+
+def _set_geometry_layers(arguments: dict) -> dict:
+    """Assign land-cover layers through ``RASGeometry`` on a geometry HDF.
+
+    Each setter calls ``RASGeometry.WriteParameters()``, which rewrites the
+    ``/Geometry`` associations and reports write errors only to the RAS
+    Mapper status bar, so the parent reads the attributes back. The process
+    exits after the request, which releases the HDF handles ``RASGeometry``
+    keeps until .NET finalizers run.
+    """
+    geometry = Path(arguments["geometry_hdf_path"]).absolute()
+    layers = arguments["layers"]
+    for name in layers:
+        if name not in _GEOMETRY_LAYER_PROPERTIES:
+            raise ValueError(f"Unknown geometry layer property {name!r}.")
+    from RasMapperLib import LandCoverLayer, RASGeometry  # type: ignore
+
+    try:
+        target = RASGeometry(str(geometry))
+        for name, value in layers.items():
+            setattr(target, name, LandCoverLayer(str(Path(value).absolute())))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RASGeometry association update failed for {geometry.name}: {exc}"
+        ) from exc
+    return {"geometry_hdf_path": str(geometry)}
+
+
 _REQUEST_OPERATIONS = {
     "edit_classification_table": _edit_classification_table,
     "create_infiltration_layer": _create_infiltration_layer,
     "set_geometry_association": _set_geometry_association,
+    "set_geometry_layers": _set_geometry_layers,
 }
 
 

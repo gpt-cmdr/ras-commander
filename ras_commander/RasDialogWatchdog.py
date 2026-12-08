@@ -21,7 +21,6 @@ Usage standalone:
 """
 
 import hashlib
-import logging
 import math
 import os
 import re
@@ -31,12 +30,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from .LoggingConfig import get_logger
+
 try:
     import win32gui
     import win32con
     import win32process
     _WIN32 = True
-except ImportError:
+except (ImportError, OSError):
     win32gui = win32con = win32process = None
     _WIN32 = False
 
@@ -47,7 +48,7 @@ except ImportError:
     psutil = None
     _PSUTIL = False
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _DIALOG_CLASS = "#32770"
 
@@ -884,22 +885,11 @@ class DialogWatchdog:
     # -- public API --------------------------------------------------------
 
     def start(self) -> None:
-        global _WIN32_UNAVAILABLE_WARNED
-
         if not _WIN32:
-            if not _WIN32_UNAVAILABLE_WARNED:
-                logger.warning(
-                    "DialogWatchdog requires pywin32 (win32gui); dialogs will NOT "
-                    "be auto-dismissed. Install pywin32 on Windows "
-                    '(pip install "ras-commander[compute]") or pass '
-                    "dialog_watchdog=False to disable this watchdog."
-                )
-                _WIN32_UNAVAILABLE_WARNED = True
-            else:
-                logger.debug("DialogWatchdog unavailable because pywin32 is not installed")
+            _warn_win32_unavailable()
             return
 
-        if self._started and self._thread and self._thread.is_alive():
+        if self._is_running():
             logger.debug("DialogWatchdog start requested while already running")
             return
 
@@ -964,6 +954,9 @@ class DialogWatchdog:
         return "\n".join(lines)
 
     # -- internals ---------------------------------------------------------
+
+    def _is_running(self) -> bool:
+        return self._started and self._thread is not None and self._thread.is_alive()
 
     def _collect_ras_pids(self) -> Set[int]:
         if self._owned_only:
@@ -1356,3 +1349,76 @@ class DialogWatchdog:
         except Exception as exc:
             logger.debug("DialogWatchdog: failed to dismiss hwnd %s: %s", hwnd, exc)
             self._seen_hwnds.discard(hwnd)
+
+
+def _warn_win32_unavailable() -> None:
+    global _WIN32_UNAVAILABLE_WARNED
+
+    if not _WIN32_UNAVAILABLE_WARNED:
+        logger.warning(
+            "DialogWatchdog requires pywin32 (win32gui); dialogs will NOT "
+            "be auto-dismissed. Install pywin32 on Windows "
+            '(pip install "ras-commander[compute]") or pass '
+            "dialog_watchdog=False to disable this watchdog."
+        )
+        _WIN32_UNAVAILABLE_WARNED = True
+    else:
+        logger.debug("DialogWatchdog unavailable because pywin32 is not installed")
+
+
+class _DialogWatchdogRequiredError(RuntimeError):
+    """An opted-in launch requires a running dialog watchdog."""
+
+
+def _start_launch_dialog_watchdog(
+    *, enabled: bool, required: bool, operation: str, plan_number: str, **options
+) -> Optional[DialogWatchdog]:
+    """Start an owned watchdog and apply the policy before launching HEC-RAS."""
+    from .RasCmdr import RasCmdr
+
+    session_zero = RasCmdr._current_windows_session_id() == 0
+    startup_error = None
+    if not enabled:
+        reason = "dialog_watchdog=False was passed"
+    elif not _WIN32:
+        reason = "pywin32 (win32gui) could not be imported"
+    else:
+        watchdog = None
+        try:
+            watchdog = DialogWatchdog(owned_only=True, **options)
+            watchdog.start()
+            if watchdog._is_running():
+                return watchdog
+        except Exception as exc:
+            startup_error = exc
+        if watchdog is not None:
+            watchdog.stop()
+        reason = "the dialog watchdog failed to start"
+        if startup_error is not None:
+            reason += f" ({startup_error})"
+
+    session = " in Windows session 0" if session_zero else ""
+    issue = (
+        f"HEC-RAS {operation} for plan {plan_number}{session} has no active dialog watchdog "
+        f"because {reason}."
+    )
+    fix = (
+        "Install pywin32 in this Python environment, upgrade ras-commander, "
+        "and keep dialog_watchdog=True."
+    )
+    if required:
+        raise _DialogWatchdogRequiredError(
+            f"{issue} Launch refused because require_dialog_watchdog=True. {fix}"
+        ) from startup_error
+    if session_zero:
+        logger.warning(
+            "%s A hidden modal dialog can block the run, with no way to dismiss it "
+            "from an interactive desktop. %s Or run in an interactive Windows session.",
+            issue, fix,
+        )
+    elif enabled:
+        if not _WIN32:
+            _warn_win32_unavailable()
+        else:
+            logger.warning("%s %s", issue, fix)
+    return None

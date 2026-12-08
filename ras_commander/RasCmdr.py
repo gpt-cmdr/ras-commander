@@ -85,6 +85,7 @@ from .ExecutionArtifacts import (
 from .LoggingConfig import get_logger
 from ._optional_deps import require_module
 from .RasBco import BcoMonitor
+from .RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
 from ._time_budget import validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import (
@@ -173,29 +174,6 @@ class RasCmdr:
         except Exception as exc:  # pragma: no cover - platform-specific
             logger.debug("Could not read the Windows session ID: %s", exc)
             return None
-
-    @staticmethod
-    def _warn_if_session_zero(plan_number) -> Optional[int]:
-        """Warn when Ras.exe would start in non-interactive Windows session 0.
-
-        Services, SSH sessions and scheduled tasks that run without an
-        interactive logon use session 0. HEC-RAS can stop there at a modal
-        dialog that no user can see and that the dialog watchdog did not
-        dismiss in testing, so the run waits until ``max_runtime``.
-        """
-        session_id = RasCmdr._current_windows_session_id()
-        if session_id == 0:
-            logger.warning(
-                "Plan %s is being launched from Windows session 0 (a service, "
-                "an SSH session, or a scheduled task without an interactive "
-                "logon). HEC-RAS can stop at a modal dialog in session 0 that "
-                "cannot be dismissed, and the run then waits until max_runtime "
-                "(indefinitely when max_runtime is None). Run compute_plan() "
-                "from an interactive desktop session, or set max_runtime. "
-                "See: https://rascommander.info/ras/user-guide/plan-execution/",
-                plan_number,
-            )
-        return session_id
 
     @staticmethod
     def _ras_version_tuple(ras_object: 'RasPrj') -> Optional[tuple[int, int, int]]:
@@ -3765,6 +3743,7 @@ class RasCmdr:
         preprocess_engine: str = "native",
         rust_engine_path: Optional[Union[str, Path]] = None,
         *,
+        require_dialog_watchdog: bool = False,
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
@@ -3904,6 +3883,10 @@ class RasCmdr:
                 executable for ``"rust"`` and ``"auto"``. Default:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
                 ``PATH``.
+            dialog_watchdog: Start an owned Windows dialog watchdog (default True).
+                Launching in Windows session 0 without a running watchdog logs a warning.
+            require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
+                if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
                 Rust uses native preprocessing and always computes fresh results.
             rust_executable: fast-unsteady CLI path when engine="rust".
@@ -3935,6 +3918,7 @@ class RasCmdr:
                 ``ComputeResult.failure_reason`` states the cause.
 
         Raises:
+            RuntimeError: If ``require_dialog_watchdog=True`` and no watchdog can run.
             TypeError: If ``disable_omp_affinity`` is not a bool.
             ValueError: If ``max_runtime`` is not a positive finite number
                 within the Windows subprocess-wait range, or ``None``; if
@@ -3942,9 +3926,9 @@ class RasCmdr:
                 ``"auto"``; or if ``force_geompre=True`` is combined with a
                 non-native ``preprocess_engine``.
 
-        Setup, launch, verification, and filesystem failures that occur after
-        runtime validation are represented by ``ComputeResult(success=False)``
-        and its structured ``execution_details`` rather than propagated.
+        Other setup, launch, verification, and filesystem failures after
+        runtime validation return ``ComputeResult(success=False)`` with
+        structured ``execution_details``.
 
         Examples:
             # Run a plan in the original project folder
@@ -4071,6 +4055,7 @@ class RasCmdr:
             hdf_output_options=hdf_output_options,
             hdf_output_profile=hdf_output_profile,
             dialog_watchdog=dialog_watchdog,
+            require_dialog_watchdog=require_dialog_watchdog,
             max_runtime=max_runtime,
             disable_omp_affinity=disable_omp_affinity,
             preprocess_engine=preprocess_engine,
@@ -4444,6 +4429,7 @@ class RasCmdr:
         preprocess_engine: str = "native",
         rust_engine_path: Optional[Union[str, Path]] = None,
         *,
+        require_dialog_watchdog: bool = False,
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
@@ -4487,6 +4473,7 @@ class RasCmdr:
                 executable=rust_executable, intel_libm=intel_libm, num_cores=num_cores,
                 overwrite_dest=overwrite_dest, verify=verify,
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
+                require_dialog_watchdog=require_dialog_watchdog,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
@@ -5006,14 +4993,13 @@ class RasCmdr:
 
             # Execute the HEC-RAS command
             start_time = None
-            RasCmdr._warn_if_session_zero(plan_number)
             try:
-                if dialog_watchdog:
-                    from .RasDialogWatchdog import DialogWatchdog
-                    # Watch only the launcher this call starts and its RAS
-                    # descendants, never HEC-RAS runs other sessions started.
-                    _watchdog = DialogWatchdog(owned_only=True)
-                    _watchdog.start()
+                _watchdog = _start_launch_dialog_watchdog(
+                    enabled=dialog_watchdog,
+                    required=require_dialog_watchdog,
+                    operation="compute",
+                    plan_number=plan_number,
+                )
 
                 # Both callback and non-callback runs use one exact launch
                 # path. This avoids cmd.exe identity ambiguity and keeps the
@@ -5688,6 +5674,8 @@ class RasCmdr:
                         _active_failure_stage = "result_completion"
                         raise _incomplete_after_nonzero_exit from e
                     raise e
+        except _DialogWatchdogRequiredError:
+            raise
         except BaseException as e:
             runtime_timed_out = isinstance(e, _RuntimeDeadlineExceeded)
             failure_type = (

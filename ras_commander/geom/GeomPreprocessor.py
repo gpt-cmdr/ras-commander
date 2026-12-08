@@ -62,6 +62,7 @@ from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
+from ..RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
 from ..fast_hdf import read_attr, reraise_required
 from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
@@ -137,6 +138,8 @@ class GeomPreprocessor:
         require_complete_products: bool = False,
         engine: str = "native",
         rust_engine_path: Optional[Union[str, Path]] = None,
+        *,
+        require_dialog_watchdog: bool = False,
     ) -> GeometryPreprocessResult:
         """
         Run HEC-RAS geometry preprocessing and review detailed compute messages.
@@ -193,6 +196,9 @@ class GeomPreprocessor:
                 does not shorten the normal-exit wait.
             dialog_watchdog: Monitor and dismiss recognized native dialogs
                 of the Ras.exe this call starts and its children only.
+                A native launch in Windows session 0 without an active watchdog logs a warning.
+            require_dialog_watchdog: Raise ``RuntimeError`` before launching Ras.exe
+                if the dialog watchdog cannot run (default False).
             native_worker_threads: Managed preprocessing worker-pool limit.
                 Defaults to a requested limit of one for geometry-only work;
                 it does not guarantee deterministic native products.
@@ -231,6 +237,8 @@ class GeomPreprocessor:
             ``preprocess_engine`` records the requested and used engine.
 
         Raises:
+            RuntimeError: If ``require_dialog_watchdog=True`` and a native launch
+                needs a dialog watchdog that cannot run.
             ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
                 or ``engine="rust"`` with ``require_complete_products=True``
                 (a native completion check) or ``geometry_only=False`` (a
@@ -259,6 +267,7 @@ class GeomPreprocessor:
             flow_start_signals=flow_start_signals, dialog_watchdog=dialog_watchdog,
             native_worker_threads=native_worker_threads,
             require_complete_products=require_complete_products,
+            require_dialog_watchdog=require_dialog_watchdog,
         )
         if engine == "native":
             result = GeomPreprocessor._run_native_geometry_preprocessor(plan_number, **native_kwargs)
@@ -412,6 +421,8 @@ class GeomPreprocessor:
         dialog_watchdog: bool = True,
         native_worker_threads: int | None = 1,
         require_complete_products: bool = False,
+        *,
+        require_dialog_watchdog: bool = False,
     ) -> GeometryPreprocessResult:
         """Native HEC-RAS implementation of :meth:`run_geometry_preprocessor`."""
         start_time = time.time()
@@ -598,6 +609,12 @@ class GeomPreprocessor:
                 )
 
             try:
+                _watchdog = _start_launch_dialog_watchdog(
+                    enabled=dialog_watchdog,
+                    required=require_dialog_watchdog,
+                    operation="geometry preprocessing",
+                    plan_number=plan_num,
+                )
                 BcoMonitor.enable_detailed_logging(plan_path)
 
                 if force:
@@ -618,14 +635,6 @@ class GeomPreprocessor:
                 )
                 logger.debug("Running HEC-RAS geometry preprocessor validation:")
                 logger.debug(command_text)
-
-                _watchdog = None
-                if dialog_watchdog:
-                    from ..RasDialogWatchdog import DialogWatchdog
-                    # Only this run's Ras.exe and its children: never dialogs of
-                    # HEC-RAS runs this call did not start.
-                    _watchdog = DialogWatchdog(owned_only=True)
-                    _watchdog.start()
 
                 # HEC-RAS 7.0.2 computes every plan listed in the project and
                 # ignores the plan argument and Current Plan. Expose only the
@@ -983,6 +992,8 @@ class GeomPreprocessor:
                 data_errors_path=data_errors_file,
             )
 
+        except _DialogWatchdogRequiredError:
+            raise
         except Exception as exc:
             logger.exception("Geometry preprocessor validation failed")
             return GeometryPreprocessResult(

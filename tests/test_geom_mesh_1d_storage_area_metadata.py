@@ -23,7 +23,10 @@ from ras_commander.geom.GeomMesh import (
 
 @pytest.fixture
 def bald_eagle(tmp_path):
-    project = Path(RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path))
+    try:
+        project = Path(RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path))
+    except Exception as exc:
+        pytest.skip(f"Official example archive unavailable: {exc}")
     return project, project / "BaldEagleDamBrk.g13"
 
 
