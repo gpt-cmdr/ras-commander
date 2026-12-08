@@ -104,7 +104,7 @@ This file is the canonical shared instruction contract for repository-local codi
 ## Experimental Engines (Native By Default)
 
 - Native engines stay the default. HEC-RAS builds 2D meshes unless the caller
-  explicitly opts in to the experimental fast-mesh engine
+  explicitly opts in to the released, opt-in fast-mesh engine
   (`GeomMeshEngine.build_mesh(engine="fast-mesh")`), or the project holds a valid
   approval and the caller uses `engine="auto"`. fast-mesh is independent of HEC and is not
   official HEC software; say so when recommending it.
@@ -124,8 +124,57 @@ This file is the canonical shared instruction contract for repository-local codi
 - Do not change the default behavior of fast-hdf, fast-map or fast-dss through the
   engine registry. A new engine adds its equivalence check with
   `RasEngineQualification.register_engine`.
-- Details: `docs/native-engine.md#mesh-engine`, `docs/user-guide/fast-mesh-validation.md`,
-  `ras_commander/geom/AGENTS.md`.
+- From `ras-commander-fast-mesh 0.1.1`, fast-mesh defaults to `min(4, logical CPUs)` when
+  `FAST_MESH_THREADS` is unset; pass `threads=N` to `GeomMeshEngine.build_mesh`
+  (subprocess-only) or set `FAST_MESH_THREADS` to override it (on `0.1.0`, set
+  `FAST_MESH_THREADS=4` on hosts with 4 or more cores, fewer on smaller hosts). Four threads
+  is typically the best balance of performance and efficiency (typical, not universal;
+  measured on an 8-core Windows host: `84%–98%` of 8-thread speed, `36%–44%` parallel
+  efficiency vs `19%–26%` at 8 threads, limited beyond 4 threads by single-threaded
+  triangulation and serialized HDF5 writes). The 15 geometry HDF mesh tables are
+  deterministic across thread counts (verified byte-identical across 1, 2, 4, 6, and 8
+  threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
+- When running `ras-commander-fast-preprocess` (`ras-preprocess` directly via `--threads N`,
+  or through `GeomPreprocessor.compute_rust_experimental(..., threads=N)` /
+  `GeomPreprocessor.validate_rust_equivalence(..., threads=N)`; note
+  `run_geometry_preprocessor(engine="rust"|"auto")` does not accept `threads` and uses the
+  engine default), use `threads=6` (`--threads 6`) as the typical single-job setting on hosts
+  with 8 or more cores (scale down on smaller hosts), and `threads=4` for concurrent
+  multi-model batches, small (`< 50k`-cell) models, or modification/region-heavy models. This
+  guidance is **typical, not universal** (measured on an 8-core Windows host across 8 public
+  2D models `18k–1.51M` cells vs HEC-RAS 7.0.1, plus 2 HEC-RAS 7.0.2 models: on the 6
+  standard 2D eBFE models, `6` threads retains `61%–77%` parallel efficiency and captures
+  `82%–93%` of 8-thread speed while leaving 2 cores for OS/I/O, whereas modification-heavy
+  Upper Guadalupe 3 reaches `30%` efficiency and `96%` of 8-thread speed at `6` threads; all
+  10 benchmarked models were verified `100%` cross-thread byte-deterministic across tested
+  counts `1, 2, 4, 6, 8`; peak working set was `29%–60%` lower across the 8 2D models vs
+  HEC-RAS 7.0.1 and `67%–94%` lower on the 2 HEC-RAS 7.0.2 models).
+- Details: `docs/native-engine.md#mesh-engine`, `docs/native-engine.md#preprocess-engine`,
+  `docs/user-guide/fast-mesh-validation.md`,
+  `docs/user-guide/experimental-rust-geometry-preprocessing.md`, `ras_commander/geom/AGENTS.md`.
+
+## TauDEM Delineation (taudem-fast By Default)
+
+- `RasTauDem` runs TauDEM's D8 tools on taudem-fast (gpt-cmdr/TauDEM-fast, a Rust
+  port; `taudem-fast` PyPI dependency on Windows x64 and Linux x86_64) when it can,
+  and on C++ TauDEM otherwise. Unlike fast-mesh, taudem-fast is the default
+  (`engine="auto"`), because its outputs match C++ TauDEM on the qualified cases.
+- Before running TauDEM, read the shared
+  [.claude/skills/taudem-fast/SKILL.md](.claude/skills/taudem-fast/SKILL.md) skill:
+  supported tools and options, rank emulation, memory modes and receipts.
+- Before relying on taudem-fast for a project, or when a delineation looks wrong,
+  follow [.claude/skills/taudem-fast-validation/SKILL.md](.claude/skills/taudem-fast-validation/SKILL.md):
+  run the project's DEM through `engine="taudem"` and `engine="taudem-fast"` and
+  compare, and report the status with its accepted differences.
+- Thread tuning (`RAYON_NUM_THREADS`): on 8+ core hosts, `RAYON_NUM_THREADS=6`
+  is typically the best single-job balance of speed and parallel efficiency
+  (`88%–91%` of 8T fused-pipeline speed at `65%–83%` efficiency on `36 M–608 M`
+  DEMs, flat fused-pipeline peak RAM); as a practical heuristic (concurrent
+  batches were not directly benchmarked), `RAYON_NUM_THREADS=4` is typically
+  preferred for concurrent multi-terrain batches or `< 5 M`-cell DEMs. Treat
+  this as typical, not universal (`docs/api/terrain.md`).
+- Both skills are identical copies of the canonical files in gpt-cmdr/TauDEM-fast.
+  Change them there first, then copy them here unchanged.
 
 ## Controlled CLB runtime qualification
 

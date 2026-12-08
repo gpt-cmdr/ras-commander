@@ -120,6 +120,11 @@ def test_registry_lists_builtin_engines_and_keeps_defaults():
     assert engines.loc["fast-mesh", "has_equivalence_check"]
     assert not engines.loc["fast-mesh", "platform_default"]
     assert engines.loc["fast-hdf", "platform_default"]
+    assert engines.loc["fast-mesh", "status"] == "optional"
+    assert engines.loc["fast-preprocess", "status"] == "optional"
+    assert engines.loc["fast-unsteady", "status"] == "experimental"
+    assert not engines.loc[["fast-preprocess", "fast-unsteady"], "platform_default"].any()
+    assert not engines.loc[["fast-preprocess", "fast-unsteady"], "has_equivalence_check"].any()
 
 
 @pytest.mark.parametrize("engine", ["fast-hdf", "fast-map", "fast-dss",
@@ -694,3 +699,111 @@ def test_case_distinct_projects_keep_separate_approvals_end_to_end(tmp_path, tes
     # A folder holding both projects names no single project, so auto stays native.
     assert RasEngineQualification.resolve_engine(
         tmp_path, "mesh", scope="g02", config=config)["engine"] == "native"
+
+
+@pytest.mark.parametrize("bad_threads", [0, -1, -8, True, False, 1.5, "4"])
+def test_build_mesh_rejects_invalid_threads(muncie, tmp_path, bad_threads):
+    with pytest.raises(ValueError, match="threads must be a positive integer"):
+        GeomMeshEngine.build_mesh("02", tmp_path / "bad", engine="fast-mesh",
+                                  project=muncie, threads=bad_threads)
+
+
+def test_build_mesh_rejects_threads_with_native_engine(muncie, tmp_path):
+    with pytest.raises(ValueError, match="threads is supported only with the fast-mesh engine"):
+        GeomMeshEngine.build_mesh("02", tmp_path / "native", engine="native",
+                                  project=muncie, threads=4)
+
+
+def test_fast_mesh_run_env_overrides_isolated_to_subprocess(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    fake_exe = tmp_path / "ras-commander-fast-mesh.exe"
+    fake_exe.write_bytes(b"fake")
+    captured = []
+
+    def fake_run(command, **kwargs):
+        captured.append(kwargs.get("env"))
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(_fast_mesh_engine.subprocess, "run", fake_run)
+
+    # Case 1: unset in parent env -> set in subprocess only, parent untouched.
+    monkeypatch.delenv("FAST_MESH_THREADS", raising=False)
+    _fast_mesh_engine.run(["--version"], engine_path=fake_exe,
+                          env_overrides={"FAST_MESH_THREADS": "2"})
+    assert captured[-1] is not None
+    assert captured[-1]["FAST_MESH_THREADS"] == "2"
+    assert "FAST_MESH_THREADS" not in os.environ
+
+    # Case 2: already set in parent env -> overridden in subprocess only, parent restored/untouched.
+    monkeypatch.setenv("FAST_MESH_THREADS", "8")
+    _fast_mesh_engine.run(["--version"], engine_path=fake_exe,
+                          env_overrides={"FAST_MESH_THREADS": "2"})
+    assert captured[-1] is not None
+    assert captured[-1]["FAST_MESH_THREADS"] == "2"
+    assert os.environ["FAST_MESH_THREADS"] == "8"
+
+    # Case 3: env_overrides=None -> passes env=None (inherits parent environment as-is).
+    _fast_mesh_engine.run(["--version"], engine_path=fake_exe, env_overrides=None)
+    assert captured[-1] is None
+
+
+def test_build_mesh_threads_passed_only_to_fast_mesh_subprocess(muncie, tmp_path, monkeypatch):
+    import os
+    import sys
+
+    geom_module = sys.modules["ras_commander.geom.GeomMeshEngine"]
+    fake_exe = tmp_path / "ras-commander-fast-mesh.exe"
+    fake_exe.write_bytes(b"fake")
+    fake_info = {
+        "engine": "fast-mesh",
+        "version": "0.1.1",
+        "git_commit": "abcdef0",
+        "hdf5_feature": True,
+        "executable": str(fake_exe),
+        "executable_sha256": "0" * 64,
+        "capabilities": {},
+    }
+    recorded_env_overrides = []
+
+    def fake_run(args, *, engine_path=None, timeout=None, what="fast-mesh", env_overrides=None):
+        recorded_env_overrides.append(env_overrides)
+        return None
+
+    monkeypatch.delenv("FAST_MESH_THREADS", raising=False)
+    monkeypatch.setattr(_fast_mesh_engine, "engine_info", lambda _p=None: dict(fake_info))
+    monkeypatch.setattr(_fast_mesh_engine, "executable_digest", lambda _p: fake_info["executable_sha256"])
+    monkeypatch.setattr(_fast_mesh_engine, "run", fake_run)
+    monkeypatch.setattr(
+        _fast_mesh_engine,
+        "read_manifest",
+        lambda _d, _g: {"schema": _fast_mesh_engine.MANIFEST_SCHEMA, "validation_passed": True, "label": "ok"},
+    )
+    monkeypatch.setattr(
+        _fast_mesh_engine,
+        "verify_outputs",
+        lambda _m, _d, expected=None: {"geometry_hdf": True, "geometry_text": True},
+    )
+
+    with pytest.warns(geom_module.ExperimentalEngineWarning):
+        GeomMeshEngine.build_mesh("02", tmp_path / "out_t2", engine="fast-mesh",
+                                  project=muncie, engine_path=fake_exe, threads=2)
+    assert recorded_env_overrides[-1] == {"FAST_MESH_THREADS": "2"}
+    assert "FAST_MESH_THREADS" not in os.environ
+
+    with pytest.warns(geom_module.ExperimentalEngineWarning):
+        GeomMeshEngine.build_mesh("02", tmp_path / "out_default", engine="fast-mesh",
+                                  project=muncie, engine_path=fake_exe)
+    assert recorded_env_overrides[-1] is None
+
+    # engine="auto" falling back to native ignores threads without raising.
+    native_called = []
+    monkeypatch.setattr(
+        geom_module,
+        "_build_native",
+        lambda files, dest, **kw: native_called.append(dest) or "native-sentinel",
+    )
+    res = GeomMeshEngine.build_mesh("02", tmp_path / "out_auto_native", engine="auto",
+                                    project=muncie, threads=2)
+    assert res == "native-sentinel" and native_called == [tmp_path / "out_auto_native"]

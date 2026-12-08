@@ -1,4 +1,4 @@
-"""2D mesh generation with a selectable engine: native HEC-RAS (default) or experimental fast-mesh.
+"""2D mesh generation with a selectable engine: native HEC-RAS (default) or the opt-in fast-mesh engine.
 
 ``GeomMeshEngine.build_mesh`` writes a meshed copy of a HEC-RAS project and
 never changes the source project:
@@ -7,7 +7,7 @@ never changes the source project:
   optional seed generation runs through ``GeomMesh.generate_all``, and HEC-RAS
   geometry preprocessing (``GeomPreprocessor.run_geometry_preprocessor``)
   compiles the mesh into the copy's geometry HDF.
-- ``engine="fast-mesh"``: explicit opt-in to the **experimental** Rust engine
+- ``engine="fast-mesh"``: explicit opt-in to the released Rust engine
   ``ras-commander-fast-mesh``. It is an independent reimplementation; it is not
   HEC software and is not endorsed by HEC. It writes the mesh and locks the
   area so HEC-RAS keeps it.
@@ -43,7 +43,11 @@ DEFAULT_REFERENCE_VERSION = "7.0.1"
 
 
 class ExperimentalEngineWarning(UserWarning):
-    """An experimental, non-HEC engine produced or will produce a result."""
+    """An opt-in, non-HEC engine produced or will produce a result.
+
+    The class keeps its original name for backward compatibility; fast-mesh is
+    released and opt-in, not experimental.
+    """
 
 
 @dataclass
@@ -207,9 +211,9 @@ def _copy_project(source: Path, dest: Path) -> None:
 
 
 def warn_experimental(context: str) -> None:
-    """Emit the standard experimental-engine warning and log line."""
+    """Emit the standard opt-in (non-HEC) engine warning and log line."""
     message = (
-        f"{context}: fast-mesh is an EXPERIMENTAL mesh engine, independent of HEC and not "
+        f"{context}: fast-mesh is an OPT-IN mesh engine, independent of HEC and not "
         "official HEC software. HEC-RAS (engine='native') remains the default. Run "
         "RasEngineQualification.validate_mesh on your project before relying on it, and file "
         f"an issue or PR for any gap ({_engine.REPOSITORY_URL}); keep private project data out."
@@ -219,7 +223,7 @@ def warn_experimental(context: str) -> None:
 
 
 class GeomMeshEngine:
-    """Engine-selectable 2D mesh generation (native HEC-RAS default; fast-mesh experimental).
+    """Engine-selectable 2D mesh generation (native HEC-RAS default; fast-mesh released, opt-in).
 
     All methods are static; do not instantiate this class.
     """
@@ -246,7 +250,7 @@ class GeomMeshEngine:
     @staticmethod
     @log_call
     def get_engine_info(engine_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-        """Describe the installed experimental fast-mesh engine.
+        """Describe the installed fast-mesh engine.
 
         Args:
             engine_path: Explicit executable path (see :meth:`is_fast_mesh_available`).
@@ -301,7 +305,7 @@ class GeomMeshEngine:
         if engine == "native":
             return {"engine": "native", "reason": "requested"}
         if engine == "fast-mesh":
-            return {"engine": "fast-mesh", "reason": "requested (explicit experimental opt-in)"}
+            return {"engine": "fast-mesh", "reason": "requested (explicit opt-in)"}
         if profile not in _engine.QUALIFIABLE_PROFILES:
             return {"engine": "native",
                     "reason": f"auto never selects profile {profile!r}; it has no qualification path"}
@@ -331,14 +335,15 @@ class GeomMeshEngine:
         hecras_version: Optional[str] = None,
         engine_path: Optional[Union[str, Path]] = None,
         areas: Optional[Sequence[str]] = None,
-        timeout: float = 3600,
+        timeout: Optional[float] = None,
         project: Optional[Union[str, Path, Any]] = None,
         ras_object: Optional[Any] = None,
+        threads: Optional[int] = None,
     ) -> MeshBuildResult:
         """Write a meshed copy of a project with the selected engine.
 
         The native HEC-RAS engine is the default. ``engine="fast-mesh"`` is an
-        explicit opt-in to the experimental Rust engine (not HEC software).
+        explicit opt-in to the released Rust engine (not HEC software).
         ``engine="auto"`` uses fast-mesh only when the project holds a valid
         approval from :meth:`RasEngineQualification.approve`; any change to the
         approved inputs or engine version reverts it to native. Run
@@ -370,9 +375,19 @@ class GeomMeshEngine:
             areas: 2D area names to mesh, only with ``engine="fast-mesh"`` (an
                 explicit, unqualified run). Native and ``auto`` builds mesh every area,
                 and approvals cover the whole geometry, so ``areas`` raises there.
-            timeout: Seconds allowed for the engine run.
+            timeout: Optional seconds allowed for the engine run (and for native
+                geometry preprocessing). ``None`` (default) sets no time limit.
             project: ``RasPrj``, project folder or ``.prj`` (default: ``ras_object``).
             ras_object: Optional ``RasPrj`` for the source project.
+            threads: Fast-mesh engine only: worker thread count passed to the
+                fast-mesh subprocess via ``FAST_MESH_THREADS`` (without modifying
+                ``os.environ``). Must be a positive integer when set. When
+                ``None`` (default), ``FAST_MESH_THREADS`` is inherited if set in
+                the environment; otherwise ``ras-commander-fast-mesh`` (>=0.1.1)
+                defaults to 4 threads (``min(4, logical CPUs)``; ``0.1.0``
+                defaulted to all logical CPUs, so pass ``threads=4`` if using a
+                ``0.1.0`` binary). Raises ``ValueError`` with ``engine="native"``;
+                with ``engine="auto"``, applies only when fast-mesh is selected.
 
         Returns:
             MeshBuildResult: Engine used, reason, version and output paths.
@@ -392,6 +407,14 @@ class GeomMeshEngine:
             # available as an explicit, unqualified fast-mesh run.
             raise ValueError("areas is supported only with engine='fast-mesh'; native and auto "
                              "builds mesh every 2D area of the geometry")
+        if threads is not None:
+            if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+                raise ValueError(f"threads must be a positive integer or None, got {threads!r}")
+            if engine == "native":
+                raise ValueError(
+                    "threads is supported only with the fast-mesh engine "
+                    "(engine='fast-mesh' or 'auto'), not engine='native'"
+                )
         files = resolve_project_files(project, geometry, ras_object)
         decision = GeomMeshEngine.resolve_mesh_engine(
             files["geometry_file"], engine=engine, profile=profile, repair=repair, seeds=seeds,
@@ -417,7 +440,11 @@ class GeomMeshEngine:
         if decision["engine"] == "fast-mesh":
             return _build_fast_mesh(files, dest, profile=profile, repair=repair, seeds=seeds,
                                     engine_path=engine_path, areas=areas, timeout=timeout,
-                                    requested=engine, reason=decision["reason"], info=info)
+                                    requested=engine, reason=decision["reason"], info=info,
+                                    threads=threads)
+        if threads is not None:
+            logger.debug("Ignoring threads=%s because engine=%r resolved to native",
+                         threads, engine)
         if hecras_version is None:
             hecras_version = _inherited_ras_exe(project, ras_object)
         return _build_native(files, dest, seeds=seeds, repair=repair, plan=plan,
@@ -446,21 +473,25 @@ def _inherited_ras_exe(project, ras_object) -> Optional[str]:
 
 
 def _build_fast_mesh(files: Dict[str, Path], dest: Path, *, profile: str, repair: bool,
-                     seeds: str, engine_path, areas, timeout: float, requested: str,
-                     reason: str, info: Optional[Dict[str, Any]] = None) -> MeshBuildResult:
+                     seeds: str, engine_path, areas, timeout: Optional[float], requested: str,
+                     reason: str, info: Optional[Dict[str, Any]] = None,
+                     threads: Optional[int] = None) -> MeshBuildResult:
     warn_experimental("GeomMeshEngine.build_mesh")
     # ``info`` is the identity already checked (for auto: against the approval);
     # the run uses that executable and re-hashes it afterwards.
     info = info if info is not None else _engine.engine_info(engine_path)
     if not info["hdf5_feature"]:
         raise FastMeshEngineError("unsupported", "this fast-mesh build cannot write HDF (no hdf5 feature)")
-    logger.info("Running experimental fast-mesh %s (profile %s, seeds %s, repair %s)",
-                info["version"], profile, seeds, repair)
+    logger.info("Running fast-mesh %s (profile %s, seeds %s, repair %s%s)",
+                info["version"], profile, seeds, repair,
+                f", threads {threads}" if threads is not None else "")
     logger.debug("fast-mesh executable: %s", info["executable"])
     source_hdf = files["geometry_hdf"] if files["geometry_hdf"].is_file() else None
     args = _engine.mesh_command(files["geometry_file"], dest, profile=profile, seeds=seeds,
                                 repair=repair, source_hdf=source_hdf, areas=areas)
-    _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh")
+    env_overrides = {_engine.THREADS_ENV_VAR: str(threads)} if threads is not None else None
+    _engine.run(args, engine_path=info["executable"], timeout=timeout, what="fast-mesh mesh",
+                env_overrides=env_overrides)
     if _engine.executable_digest(info["executable"]) != info["executable_sha256"]:
         raise FastMeshEngineError("verify", "the fast-mesh executable changed during the run",
                                   path=str(dest))
@@ -533,7 +564,7 @@ def _select_plan(ras_obj, geometry_number: str, plan) -> str:
 
 
 def _build_native(files: Dict[str, Path], dest: Path, *, seeds: str, repair: bool, plan,
-                  hecras_version: str, timeout: float, requested: str, reason: str) -> MeshBuildResult:
+                  hecras_version: str, timeout: Optional[float], requested: str, reason: str) -> MeshBuildResult:
     from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
     from .GeomMesh import GeomMesh
     from .GeomPreprocessor import GeomPreprocessor
@@ -563,7 +594,7 @@ def _build_native(files: Dict[str, Path], dest: Path, *, seeds: str, repair: boo
             detail = "; ".join(f"{r.mesh_name}: {r.status}: {r.error_message}" for r in failed)
             raise RuntimeError(f"native seed generation failed for {len(failed)} area(s): {detail}")
     result = GeomPreprocessor.run_geometry_preprocessor(
-        plan_number, ras_object=copy, max_wait=int(timeout))
+        plan_number, ras_object=copy, max_wait=None if timeout is None else int(timeout))
     if not result:
         raise RuntimeError(f"native HEC-RAS geometry preprocessing failed: {getattr(result, 'error', None)}")
     label = Path(str(copy.ras_exe_path)).parent.name

@@ -17,7 +17,7 @@ try:
     __version__ = version("ras-commander")
 except PackageNotFoundError:
     # package is not installed
-    __version__ = "0.124.0"
+    __version__ = "0.125.1"
 
 # Canonical machine-readable agent index (see docs() helper below)
 __llms_txt__ = "https://rascommander.info/ras/llms.txt"
@@ -319,6 +319,7 @@ _LAZY_EXPORTS = {
         name: ('.geom', name)
         for name in (
             'GeomParser', 'GeomPreprocessor', 'GeomLandCover',
+            'ExperimentalWarning', 'RustPreprocessError', 'RustPreprocessNotFoundError', 'RustPreprocessRefusedError', 'RustEngineInfo', 'RustPreprocessResult', 'RustDatasetComparison', 'RustEquivalenceReport',
             'ManningsFromLandCover', 'GeomCrossSection',
             'CrossSectionBankStations', 'CrossSectionBuildInput',
             'CrossSectionBuildResult', 'CrossSectionManningsN',
@@ -532,6 +533,8 @@ __all__ = [
 
     # Geometry handling (new in v0.86.0)
     'GeomParser', 'GeomPreprocessor', 'GeomLandCover', 'ManningsFromLandCover',
+    # Experimental Rust 2D geometry preprocessing
+    'ExperimentalWarning', 'RustPreprocessError', 'RustPreprocessNotFoundError', 'RustPreprocessRefusedError', 'RustEngineInfo', 'RustPreprocessResult', 'RustDatasetComparison', 'RustEquivalenceReport',
     'GeomCrossSection', 'CrossSectionBankStations', 'CrossSectionBuildInput',
     'CrossSectionBuildResult', 'CrossSectionManningsN', 'CrossSectionReachLengths',
     'GeomStorage', 'GeomProjection', 'GeomLateral',

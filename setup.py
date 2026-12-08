@@ -10,7 +10,7 @@ from pathlib import Path
 # platforms and pip never tries to compile the Rust source distribution
 # elsewhere. Where the extension is not installed, every read uses h5py.
 FAST_HDF_REQUIREMENT = 'ras-commander-fast-hdf>=0.5.0,<0.6'
-FAST_MAP_REQUIREMENT = 'ras-commander-fast-map>=0.21.0,<0.22'
+FAST_MAP_REQUIREMENT = 'ras-commander-fast-map>=0.23.0,<0.24'
 FAST_MAP_WHEEL_MARKER = (
     '(platform_system == "Windows" and platform_machine == "AMD64")'
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
@@ -28,6 +28,10 @@ FAST_HDF_WHEEL_MARKER = (
 # There are no macOS wheels; macOS users can build it from the sdist with
 # `pip install ras-commander-fast-dss` and a Rust toolchain.
 FAST_DSS_REQUIREMENT = 'ras-commander-fast-dss>=0.1.2,<0.2'
+# taudem-fast (Rust TauDEM) is RasTauDem's default engine. Its wheels carry the
+# executable for Windows x64 and Linux x86_64 only (no sdist), so the marker
+# matches FAST_MAP_WHEEL_MARKER. Elsewhere RasTauDem uses C++ TauDEM.
+TAUDEM_FAST_REQUIREMENT = 'taudem-fast>=0.1.1,<0.2'
 FAST_DSS_WHEEL_MARKER = (
     'platform_python_implementation == "CPython" and ('
     '(platform_system == "Windows" and platform_machine == "AMD64")'
@@ -35,21 +39,19 @@ FAST_DSS_WHEEL_MARKER = (
     ' or (platform_system == "Linux" and platform_machine == "aarch64"))'
 )
 FAST_DSS_DEPENDENCY = f'{FAST_DSS_REQUIREMENT}; {FAST_DSS_WHEEL_MARKER}'
-# The experimental mesh engine (fast-mesh) is an optional external executable
+# The opt-in mesh engine (fast-mesh) is an optional external executable
 # that RAS Commander drives as a subprocess; HEC-RAS stays the default mesh
-# engine. Its wheels are planned for Windows x64 and manylinux_2_28 x86_64.
-# ras-commander-fast-mesh is not published on PyPI yet, so the explicit
-# ``fast-mesh`` extra cannot resolve until it is, and the broad ``full``/``all``
-# extras leave it out while FAST_MESH_PUBLISHED is False; adding an unpublished
-# requirement there would break ``pip install ras-commander[all]``. Flip the
-# switch in the release that follows the first PyPI upload.
-FAST_MESH_REQUIREMENT = 'ras-commander-fast-mesh>=0.1,<0.2'
+# engine. Release 0.1.1 is published on PyPI as wheels for Windows x64 and
+# Linux x86_64 (manylinux_2_28), so the marker keeps pip from requesting a
+# source build on unsupported platforms. With FAST_MESH_PUBLISHED = True, the
+# broad ``full``/``all`` extras also include the wheel on supported platforms.
+FAST_MESH_REQUIREMENT = 'ras-commander-fast-mesh>=0.1.1,<0.2'
 FAST_MESH_WHEEL_MARKER = (
     '(platform_system == "Windows" and platform_machine == "AMD64")'
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
 )
 FAST_MESH_DEPENDENCY = f'{FAST_MESH_REQUIREMENT}; {FAST_MESH_WHEEL_MARKER}'
-FAST_MESH_PUBLISHED = False
+FAST_MESH_PUBLISHED = True
 FAST_MESH_IN_BROAD_EXTRAS = [FAST_MESH_DEPENDENCY] if FAST_MESH_PUBLISHED else []
 
 # Keep the default installation import-safe and suitable for inventory/HDF work.
@@ -59,6 +61,7 @@ CORE_DEPENDENCIES = [
     'numpy',
     'pandas',
     f'{FAST_HDF_REQUIREMENT}; {FAST_HDF_WHEEL_MARKER}',
+    f'{TAUDEM_FAST_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
 ]
 
 COMPUTE_DEPENDENCIES = [
@@ -120,7 +123,7 @@ class CustomBuildPy(build_py):
 
 setup(
     name="ras-commander",
-    version="0.124.0",
+    version="0.125.1",
     packages=find_packages(include=['ras_commander', 'ras_commander.*']),
     include_package_data=True,
     package_data={
@@ -193,8 +196,9 @@ setup(
         # Optional mapping engine and Python preparation/delivery stack.
         # Runtime calls never download or compile the engine.
         'fast-map': [f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],
-        # Experimental Rust mesh engine (pending PyPI publication; see
-        # FAST_MESH_PUBLISHED). HEC-RAS remains the default mesh engine.
+        # Experimental Rust mesh engine (PyPI wheels on Windows x64 and Linux
+        # x86_64; see FAST_MESH_PUBLISHED). HEC-RAS remains the default mesh
+        # engine.
         'fast-mesh': [FAST_MESH_DEPENDENCY],
         'fim': ['scipy', 'geopandas', 'shapely>=2.0', 'rasterio', 'affine>=3', 'pyproj',
                 f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],

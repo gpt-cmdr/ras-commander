@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.37"
+SCHEMA_VERSION = "1.39"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -135,6 +135,34 @@ DATAFRAME_SCHEMAS = {
                 "description": "Authored seed point; not a compiled mesh cell. All declarations are retained in attrs.declared_counts."
             }
         ]
+    },
+    "rust_preprocess_equivalence": {
+        "description": (
+            "EXPERIMENTAL. One row per 2D flow-area dataset compared between a native HEC-RAS "
+            "geometry HDF and the Rust preprocessor's geometry HDF, from the equivalence harness. "
+            "Values keep the datasets' own units; tolerances are absolute in those units."
+        ),
+        "accessor": "GeomPreprocessor.validate_rust_equivalence(project, geom, work_dir=...).to_dataframe()",
+        "source": "ras_commander.geom._rust_preprocess.RustEquivalenceReport.to_dataframe()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "area", "dtype": "str", "description": "2D flow area name, or the component group of a non-2D row: '1d', 'connectivity', 'pipes' or 'pumps'."},
+            {"name": "dataset", "dtype": "str", "description": "Dataset path below the area group for 2D rows (e.g. 'Faces Area Elevation Values' or 'Infiltration/Curve Number'); for component rows the full HDF path, or a group path ending in ' (attributes)' for a group-attribute comparison."},
+            {"name": "category", "dtype": "str", "description": "'product' (a preprocessing output), 'input' (topology and other datasets neither side should change) or 'carried' (a Stage 2 family dataset the engine does not compute; listed as not compared and outside the verdict)."},
+            {"name": "status", "dtype": "str", "description": "'bitwise', 'within_tolerance', 'matches_other_native_run', 'expected_difference' (explained by a known HEC-RAS defect the engine follows the fix of, such as V-1 against native 7.0.1), 'not_compared' (a carried dataset the engine does not write; coverage evidence outside the verdict), 'different', 'missing_native' or 'missing_rust'."},
+            {"name": "passed", "dtype": "bool", "description": "Whether the dataset counts as equivalent."},
+            {"name": "dtype", "dtype": "str", "description": "Stored dtype of the Rust dataset."},
+            {"name": "values", "dtype": "int64", "description": "Number of values compared."},
+            {"name": "n_different", "dtype": "int64", "description": "Values that are not bitwise equal."},
+            {"name": "max_abs_diff", "dtype": "float64", "description": "Largest absolute difference, in dataset units; inf for shape or row-count mismatches."},
+            {"name": "max_ulp", "dtype": "int64", "description": "Largest float32 units-in-the-last-place distance (0 for non-float32 datasets)."},
+            {"name": "id_kind", "dtype": "str", "description": "'cell', 'face', 'facepoint' or 'row': what ids_different indexes."},
+            {"name": "n_ids_different", "dtype": "int64", "description": "Cells, faces or face points with any difference (Info/Values tables are compared per owner)."},
+            {"name": "ids_different", "dtype": "list[int]", "description": "First differing IDs, up to max_ids."},
+            {"name": "tolerance", "dtype": "float64 | None", "description": "Absolute tolerance applied; None means bitwise."},
+            {"name": "labels", "dtype": "list[str]", "description": "Known native behaviours bearing on the dataset (D-4, D-5, L-1, N-1/N-2) and alternate-native-run matches."},
+        ],
     },
     "taudem_streams": {
         "description": "TauDEM StreamNet stream links, one row per link, in the DEM CRS.",
@@ -1141,6 +1169,30 @@ DATAFRAME_SCHEMAS = {
             {"name": "encr_sta_l", "dtype": "float64", "description": "Stored left encroachment station in native model length units; NaN remains unavailable."},
             {"name": "encr_sta_r", "dtype": "float64", "description": "Stored right encroachment station in native model length units; NaN remains unavailable."},
         ],
+    },
+    "bridge_coefficient_sets": {
+        "description": (
+            "Every stored Bridge Coefficient Attributes set, one row per set in stored "
+            "order. A Multiple Opening structure may store one set per bridge opening; "
+            "HEC-RAS applies the first set to openings without their own. Read-only; "
+            "values and units are as stored. Empty with no columns when the file stores "
+            "no bridge coefficients."
+        ),
+        "accessor": "HdfStruc.get_bridge_coefficients(hdf_path)",
+        "source": "ras_commander.hdf.HdfStruc.HdfStruc.get_bridge_coefficients()",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [
+            {"name": "Structure ID", "dtype": "int64", "description": "One-based structure display ID, matching get_structures()."},
+            {"name": "Native Structure ID", "dtype": "int64", "description": "Zero-based Geometry/Structures/Attributes row index stored in the HDF."},
+            {"name": "Coefficient Set", "dtype": "int64", "description": "One-based coefficient-set ordinal within the structure, in stored order."},
+            {"name": "Type", "dtype": "str", "description": "Structure type from Geometry/Structures/Attributes (for example Bridge or Multiple Opening)."},
+        ],
+        "note": (
+            "After the four leading columns, every remaining Bridge Coefficient "
+            "Attributes field is passed through with its stored name and value; "
+            "the field set depends on the HEC-RAS version that wrote the file."
+        ),
     },
     "steady_profile_stored_maps": {
         "description": (

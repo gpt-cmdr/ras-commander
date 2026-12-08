@@ -27,7 +27,14 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
     metadata = _setup_metadata(monkeypatch)
 
     assert metadata["install_requires"][:3] == ["h5py", "numpy", "pandas"]
-    assert len(metadata["install_requires"]) == 4
+    # The other two are platform-marked binary engines: fast-hdf and taudem-fast
+    # (the RasTauDem default engine; its wheels carry only the executable).
+    assert len(metadata["install_requires"]) == 5
+    assert metadata["install_requires"][3].startswith("ras-commander-fast-hdf>=")
+    assert metadata["install_requires"][4] == (
+        'taudem-fast>=0.1.1,<0.2; (platform_system == "Windows" and platform_machine == "AMD64")'
+        ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+    )
     expected = [
         "psutil>=5.6.6",
         'pywin32>=227; sys_platform == "win32"',
@@ -155,6 +162,66 @@ print(json.dumps({
     assert payload["initializer_callable"] is True
 
 
+def test_terrain_and_taudem_import_on_the_core_install():
+    """Issue #942: the core install has neither psutil nor the full stack."""
+    script = r'''
+import importlib.abc
+import json
+import sys
+
+forbidden = {
+    "psutil", "win32api", "win32con", "win32gui", "win32process",
+    "pythoncom", "pywintypes", "clr", "pythonnet",
+    "geopandas", "rasterio", "matplotlib", "scipy", "xarray", "shapely",
+    "pyarrow", "pyproj", "rasterstats", "rtree", "requests", "tqdm",
+    "hms_commander",
+}
+
+class Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".", 1)[0] in forbidden:
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+from ras_commander.terrain import RasTauDem, RasTerrain
+from ras_commander.RasterPerformance import (
+    GeoTiffWriteOptions,
+    ProcessTreeProfiler,
+    get_system_memory_snapshot,
+)
+from ras_commander._optional_deps import OptionalDependencyError
+
+assert "psutil" not in sys.modules
+errors = []
+for call in (get_system_memory_snapshot, ProcessTreeProfiler):
+    try:
+        call()
+    except OptionalDependencyError as exc:
+        errors.append(str(exc))
+print(json.dumps({
+    "classes": [RasTauDem.__name__, RasTerrain.__name__],
+    "options": GeoTiffWriteOptions().compression,
+    "errors": errors,
+}))
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert payload["classes"] == ["RasTauDem", "RasTerrain"]
+    assert payload["options"] == "LZW"
+    assert len(payload["errors"]) == 2
+    for message in payload["errors"]:
+        assert "'psutil'" in message
+        assert 'pip install "ras-commander[compute]"' in message
+
+
 def test_representative_top_level_exports_remain_available():
     from ras_commander import (
         BenefitAreaConfig,
@@ -249,9 +316,10 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
     assert "pyjnius" in extras["dss"]
 
 
-def test_fast_mesh_extra_is_explicit_and_pending_publication(monkeypatch):
-    """The experimental mesh engine is opt-in and stays out of the broad extras
-    until ras-commander-fast-mesh is published, so ``[all]`` keeps resolving."""
+def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
+    """The opt-in fast-mesh engine is published on PyPI as Windows x64 and
+    Linux x86_64 wheels, stays out of core install_requires, and is included in
+    ``fast-mesh``, ``full``, and ``all`` with a platform marker."""
     from packaging.requirements import Requirement
 
     metadata = _setup_metadata(monkeypatch)
@@ -259,11 +327,48 @@ def test_fast_mesh_extra_is_explicit_and_pending_publication(monkeypatch):
     (spec,) = extras["fast-mesh"]
     requirement = Requirement(spec)
     assert requirement.name == "ras-commander-fast-mesh"
-    assert str(requirement.specifier) == "<0.2,>=0.1"
+    assert str(requirement.specifier) == "<0.2,>=0.1.1"
     assert requirement.marker is not None
     assert not any(dep.startswith("ras-commander-fast-mesh") for dep in metadata["install_requires"])
 
+    for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64")):
+        assert requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+    for system, machine in (("Darwin", "arm64"), ("Darwin", "x86_64"),
+                            ("Windows", "ARM64"), ("Linux", "aarch64")):
+        assert not requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+
     namespace = runpy.run_path(str(REPO_ROOT / "setup.py"), run_name="setup_inspection")
-    in_broad = [any(dep.startswith("ras-commander-fast-mesh") for dep in extras[name])
-                for name in ("all", "full")]
-    assert in_broad == [namespace["FAST_MESH_PUBLISHED"]] * 2
+    assert namespace["FAST_MESH_PUBLISHED"] is True
+    for name in ("full", "all"):
+        matching = [Requirement(dep) for dep in extras[name]
+                    if dep.startswith("ras-commander-fast-mesh")]
+        assert len(matching) == 1, name
+        assert str(matching[0].specifier) == "<0.2,>=0.1.1"
+        assert matching[0].marker == requirement.marker
+
+
+def test_fast_mesh_published_install_hint_and_repository_status(monkeypatch):
+    """Install errors and gap-report repository metadata reflect the published release."""
+    import pytest
+
+    from ras_commander.geom import _fast_mesh_engine as fm
+
+    assert "pending" not in fm.REPOSITORY_STATUS.lower()
+    assert "until it exists" not in fm.REPOSITORY_STATUS.lower()
+    assert fm.REPOSITORY_URL in fm.REPOSITORY_STATUS
+
+    monkeypatch.delenv(fm.ENV_VAR, raising=False)
+    monkeypatch.setattr(fm, "_installed_executable", lambda: None)
+    monkeypatch.setattr(fm.shutil, "which", lambda _name: None)
+    with pytest.raises(fm.FastMeshNotFoundError) as exc_info:
+        fm.find_executable()
+    message = str(exc_info.value)
+    assert 'pip install "ras-commander[fast-mesh]"' in message
+    assert "pip install ras-commander-fast-mesh" in message
+    assert "once ras-commander-fast-mesh is published" not in message.lower()

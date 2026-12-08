@@ -13,7 +13,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - Project management: `RasPrj`, `init_ras_project()`
 - Network conflation: `RasNetworkConflation`, `NetworkConflationResult`, and `NetworkAdapter` are the generic network-to-RAS API; keep NWM/NextGen behavior in their adapters rather than the core workflow.
 - Plan execution: `RasCmdr`
-- Experimental Rust unsteady engine: `RasCmdr.compute_plan(engine="rust")` runs native preprocessing and then the opt-in fast-unsteady CLI through `RasFastUnsteady`. `RasFastUnsteady.check_bundle(plan_hdf, executable=None, execution_sidecar=None, timeout=60)` returns the CLI capabilities report for an existing preprocessed `.tmp.hdf` bundle (keep its `.b##` and `.x##` beside it) without running either solver; a refusal is returned with `verdict="refused"`, and invalid bundles or CLI errors raise. `RasValidate.compare_engines()` runs both engines on independent copies and reports parity. See `docs/user-guide/plan-execution.md`.
+- Experimental Rust unsteady engine: `RasCmdr.compute_plan(engine="rust")` runs native preprocessing and then the opt-in fast-unsteady CLI through `RasFastUnsteady`. `RasFastUnsteady.check_bundle(plan_hdf, executable=None, execution_sidecar=None, timeout=60)` returns the CLI capabilities report for an existing preprocessed `.tmp.hdf` bundle (keep its `.b##` and `.x##` beside it) without running either solver; a refusal is returned with `verdict="refused"`, and invalid bundles or CLI errors raise. `RasValidate.compare_engines()` runs both engines on independent copies and reports parity. See `docs/user-guide/plan-execution.md`. Keep the CLI defaults (`--solver mkl`, one thread): in the 0.1.1-exp benchmark (`docs/native-engine.md#unsteady-thread-scaling`) every `--threads` value above 1 slowed the qualified SWE-ELM plans, and `--solver faer` is faster but L2 rather than L1.
 - Plan and model files: `RasPlan`, `RasMap`, `RasControl` (legacy COM execution, including exact Controller identity, blocking batch compute, and owned-process cleanup), `RasUnsteady` (includes BC CRUD: `delete_boundary()`; IC method selection: `get_initial_flow_method()`, `set_initial_flow_method()`, `get_prior_ws_filename()`, `set_prior_ws_filename()`; IC table: `get_initial_conditions()`, `set_initial_conditions()`, `validate_initial_flow_stations()`; Storage Area IC: `get_initial_storage_elevations()`, `set_initial_storage_elevation()`, `get_min_storage_elevations()`; IC from Output: `set_ic_from_output_profile()`; Non-Newtonian: `get_non_newtonian_method()`, `set_non_newtonian_method()`, `get_non_newtonian_concentration()`, `set_non_newtonian_concentration()`, `get_non_newtonian_shear()`, `set_non_newtonian_shear()`, `get_non_newtonian_herschel_bulkley()`, `set_non_newtonian_herschel_bulkley()`, `get_non_newtonian_clastic()`, `set_non_newtonian_clastic()`; Gate Openings: `get_gate_openings()`, `set_gate_openings()`; Groundwater Interflow: `get_groundwater_interflow()`, `set_groundwater_interflow()`; Navigation Dam: `get_navigation_dam()`, `set_navigation_dam()`; Rule Operations: `get_rules_bc()`, `set_rules_bc()`; Sediment Output: `get_sediment_output_variables()`, `set_sediment_output_variables()` — request optional per-cell 2D sediment outputs such as active-layer gradation, read back via `HdfResultsSediment`)
 - Validation framework: `RasValidation`
 - Uncertainty / ensembles: `RasPermutation` (parameter sweeps; `execute_and_summarize(workers=)` for distributed execution) and `RasMonteCarlo` (Monte Carlo uncertainty: `generate_samples()` LHS/truncnorm with a single threaded `default_rng`; `run_ensemble(workers=)` distributes plans across a remote fleet when workers are provided, falls back to local `compute_parallel()` otherwise; returns a `status_histogram` and excludes `completed_with_errors` unless `include_error_runs=True`; statistics entry points guard on `min_valid_fraction` (default 0.95); `convergence()` running-statistic stabilization check; `prediction_intervals()`/`confidence_intervals(interval_type=...)`; `make_*_apply_fn` for Manning's n / breach / flow-multiplier perturbation. Flow multiplier is a uniform peak+volume ordinate scaler, not an AEP sample. Morris/Sobol sensitivity is out of scope in this version.)
@@ -36,11 +36,23 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   `RasTerrainMod.compute_modified_terrain_raster()` is a deprecated row-sampled
   compatibility path scheduled for removal in 1.1; do not use it for new work
   or as the production consolidation fallback.
-- Terrain delineation: `terrain.RasTauDem.delineate()` runs the external TauDEM 5
+- Terrain delineation: `terrain.RasTauDem.delineate()` runs the external TauDEM
   D8 tools and returns stream links and catchments (`taudem_streams`,
-  `taudem_catchments`). TauDEM is GPL-3 and only ever runs as a separate
-  process: never import, link, vendor or install it. Keep `RasTauDem` lazily
-  exported so `import ras_commander.terrain` does not load geopandas.
+  `taudem_catchments`). `engine="auto"` (the default) runs them on taudem-fast
+  (gpt-cmdr/TauDEM-fast, Rust, no MPI) when it is found, and on C++ TauDEM 5
+  otherwise; `engine="taudem-fast"` and `engine="taudem"` select one. taudem-fast
+  ports pitremove, d8flowdir, aread8, threshold, streamnet, dinfflowdir and
+  areadinf (without `-o`); every other TauDEM tool is C++ only. Keep the engine
+  recorded in results and logs. TauDEM and taudem-fast are GPL-3 and only ever
+  run as separate processes: never import, link or vendor them. The `taudem-fast`
+  PyPI package is a dependency on Windows x64 and Linux x86_64 only so pip
+  installs its executable; `RasTauDem` finds it from the package's install record
+  (`importlib.metadata`) and never imports it. Never install C++ TauDEM. Keep
+  `RasTauDem` lazily exported so `import ras_commander.terrain` does not load
+  geopandas. For `RAYON_NUM_THREADS` on 8+ core hosts, `6` is typically the
+  best single-job balance of speed and efficiency (`4` as a practical heuristic
+  for concurrent batches or `< 5 M`-cell DEMs; typical, not universal; see
+  `docs/api/terrain.md`).
 
 ## Coding Rules
 
@@ -87,6 +99,9 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 
 ## Initialization Guidance
 
+- Pass the intended `.prj` path to `init_ras_project()` when a folder holds
+  multiple project files. Folder initialization warns and reports how it
+  selected a project.
 - Keep the friendly citation and sharing reminder in the user-facing
   `init_ras_project()` intro banner, at INFO level and inside the existing
   `hide_intro` control.
@@ -98,6 +113,13 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 ## Execution Rules
 
 - Preserve originals when practical. Prefer `dest_folder=` for plan execution and isolated working directories for derived artifacts.
+- Use `RasPreprocess.preprocess_plan(require_pre_solve=True)` when the next
+  step needs the native `.p##.tmp.hdf`, `.b##`, and `.x##` captured at the
+  pre-solve handoff. Small models can finish before that capture. The default
+  may substitute a fresh final HDF. Strict mode returns a failed result in
+  that case. Both `poll` and `solver_create` apply `Write Detailed= 1`
+  before launch. Pre-solve references use the staged plan with detailed
+  logging enabled. Use a project copy to preserve the stock plan text.
 - Copied project folders (`compute_plan`/`compute_parallel` `dest_folder`, parallel worker folders, `compute_test_mode`, permutation batches, local/Docker/PsExec remote staging) and in-place `RasPlan` refreshes re-initialize against the source project's own `.prj` file name via the module-level `ras_commander.RasPrj._matching_copied_prj_file()` (also reachable as the `RasPrj` static alias; call the module-level function so code paths that substitute the `RasPrj` class keep working). `DockerWorker` also passes `PROJECT_NAME` to the container, and `run_ras.sh` uses `${PROJECT_NAME}.prj` when it exists; images built before this change ignore it and still take the first `.prj`, so rebuild the image for multi-project folders. This only changes behavior when the folder holds several `.prj` files; single-project folders still use the normal `find_ras_prj()` folder search. New code that re-initializes a copied project must do the same instead of initializing by folder.
 - Be conservative with `max_workers * num_cores` when parallelizing runs.
 - Remote execution details live in [ras_commander/remote/AGENTS.md](remote/AGENTS.md).

@@ -535,6 +535,7 @@ _INFLOW_HYDROGRAPH_KEYS = (
     "Uniform Lateral Inflow Hydrograph=",
 )
 _STAGE_DRIVEN_KEYS = ("Stage Hydrograph=", "Stage and Flow Hydrograph=")
+_PRECIPITATION_HYDROGRAPH_KEY = "Precipitation Hydrograph="
 
 
 def _plan_flow_type(flow_path: Path) -> str | None:
@@ -613,6 +614,12 @@ def _inflow_not_determinable(flow_text: str) -> list[str]:
                 count = line.split("=", 1)[1].strip()
                 if uses_dss or (count.isdigit() and int(count) > 0):
                     reasons.add("UNSTEADY_INFLOW_STAGE_DRIVEN_BOUNDARY")
+            elif line.startswith(_PRECIPITATION_HYDROGRAPH_KEY):
+                # Rain on a 2D area is boundary inflow whatever the Precipitation
+                # Mode; its volume needs the area, which is not read here.
+                count = line.split("=", 1)[1].strip()
+                if uses_dss or not count.isdigit() or int(count) > 0:
+                    reasons.add("UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH")
         if is_inflow and uses_dss:
             reasons.add("UNSTEADY_INFLOW_FROM_DSS")
         if is_inflow and fixed_start:
@@ -696,7 +703,8 @@ def validate_unsteady_results(
     ``volume_error_percent_limit``.
 
     When every inflow is an inline hydrograph -- no DSS-sourced inflow, no
-    stage-driven boundary, no fixed start time, and precipitation disabled --
+    stage-driven boundary, no fixed start time, precipitation disabled, and no
+    ``Precipitation Hydrograph=`` boundary --
     the authored inflow volume is integrated over the simulation window and
     must match HEC-RAS's ``Total Boundary Flux of Water In`` within
     ``inflow_relative_tolerance``. Otherwise that reconciliation is recorded as
