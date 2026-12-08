@@ -192,7 +192,6 @@ def test_monitor_stops_on_blocking_condition(tmp_path):
     assert monitor.signal_source is None
 
 
-
 def test_blocking_probe_failure_does_not_hide_fresh_bco_signal(tmp_path, caplog):
     import os
     import time
