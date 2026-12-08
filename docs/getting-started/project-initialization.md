@@ -130,9 +130,11 @@ complete, canonical column schema (including every derived column), see the
 |--------|------|-------------|
 | `unsteady_number` | str | Links to .u## file |
 | `boundary_condition_number` | int | Sequential ID within file |
-| `river_reach_name` | str | River/reach location |
-| `river_station` | str | Station location |
-| `storage_area_name` | str | SA name (if applicable) |
+| `river` | str | River name (1D) |
+| `reach` | str | Reach name (1D) |
+| `river_station` | str | River station (1D) |
+| `storage_area_name` | str | Storage area or 2D flow area (if applicable) |
+| `river_reach_name` | str | Compatibility alias of `river` |
 | `bc_type` | str | Boundary type |
 | `hydrograph_type` | str | Specific hydrograph type |
 | `Interval` | str | Time interval |

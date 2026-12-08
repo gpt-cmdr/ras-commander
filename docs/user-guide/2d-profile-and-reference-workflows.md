@@ -231,6 +231,77 @@ they are proposals to inspect, not proof of a valid hydraulic section.
 See [314 — reference-line generation](../notebooks/314_reference_line_generation.md)
 and [207 — reference lines and points](../notebooks/207_reference_lines_and_points.md).
 
+### HEC-RAS 7.0.1 and 7.0.2: reference-line face connectivity
+
+When a HEC-RAS 7.0.1 or 7.0.2 plan computation imports new or changed 2D
+reference lines, it can write `Geometry/Reference Lines/Internal Cells`
+without `Internal Faces`. This includes lines added with `add_reference_lines`
+and 6.x reference-line tables upgraded during the run. The unsteady solver then
+stops before the first time step. The compute messages report
+`HDF_ERROR` in `READ_UN_HDF_REF_PROF2`. The omission occurred in every
+observed run of a project on a mapped network drive (7 of 7, HEC-RAS 7.0.1
+and 7.0.2, including FEMA eBFE models). It did not occur for the same
+BaldEagleCrkMulti2D case on a local disk (0 of 5). HEC-RAS 6.6 wrote the
+dataset on the network drive.
+
+`RasCmdr.compute_plan` recognizes this failure and asks HEC-RAS to complete
+the run's geometry HDF through `RasProcess.compute_geometry` (RasProcess
+`CompleteGeometry`, the RAS Mapper *Compute Geometry* pipeline). It confirms
+that `Internal Faces` now exists, then relaunches the plan once in the same
+folder. HEC-RAS keeps the completed table on that and later runs.
+`execution_details["reference_line_connectivity"]` records the first failure,
+the native completion report and the relaunch. RAS Commander writes no
+connectivity table itself. Keep reference lines in the model; removing them
+is not necessary.
+
+On a mapped network drive, HEC-RAS 7.0.2 can instead fail to create the
+geometry HDF at all. The console output that `compute_plan` captures in
+`_compute_p##.log` shows an HDF5 `H5Fcreate` failure for `<project>.g##.hdf`
+(`errno = 13`, `Permission denied`), and the solver stops with the same
+`READ_UN_HDF_REF_PROF2` message. For a few seconds or longer the file can stay
+listed while it cannot be opened. Native completion needs an existing file, so
+for this form `compute_plan` waits up to 30 seconds for that file to clear,
+relaunches the plan once, and HEC-RAS creates the geometry HDF itself. The
+recovery runs only when all of these hold: the plan HDF was written by
+HEC-RAS 7.x, the compute messages carry the solver signature, the geometry
+text assigns a reference line to a 2D area, and the console output names that
+exact geometry HDF in the `H5Fcreate` failure. In Muncie plan 03 with an added
+reference line on a mapped drive, the first launch hit this form in 7 of 12
+observed runs. Four completed without writing the geometry HDF; the plan
+HDF still held `Internal Faces` and reference-line results. One
+stopped in a different mapped-drive error (`Muncie.p03.tmp.hdf already
+exists` in RasProcess `CompletePreprocess`), which this recovery does not
+handle.
+
+In both forms, the record's `failure_form` is `internal_faces_missing` or
+`geometry_hdf_not_created`. After the relaunch the geometry HDF must exist
+with `Internal Faces`. If native completion or the relaunch fails, the
+result is a failure whose `failure_detail` asks you to run the plan from a
+project folder on a local NTFS disk, for example with
+`dest_folder=r"D:\work\run"`. No observed local-disk run needed either
+recovery.
+
+Native completion rewrites the geometry HDF in place, so `compute_plan` skips
+it while another plan that uses the same geometry may be running
+(`geometry_in_use` in the record). A `max_runtime` budget covers both
+launches. The relaunch receives only the time that remains, and no relaunch
+happens once the budget is spent (`runtime_budget_exhausted`).
+
+To check or prepare a geometry HDF yourself:
+
+```python
+from ras_commander import GeomReferenceFeatures
+
+status = GeomReferenceFeatures.get_reference_line_connectivity("model/Project.g01.hdf")
+if status["needs_native_completion"]:
+    report = GeomReferenceFeatures.complete_reference_line_connectivity(
+        "model/Project.g01.hdf", ras_object=project
+    )
+    assert report["success"], report
+```
+
+The completion modifies the geometry HDF in place, so run it on a working copy.
+
 The `add_reference_points` writer now writes native Reference Point records and
 preserves literal names. Existing IC-prefixed records are unchanged and excluded
 from native readback; migrate explicitly by supplying native names/coordinates.

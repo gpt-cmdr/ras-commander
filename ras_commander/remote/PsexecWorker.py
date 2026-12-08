@@ -16,7 +16,7 @@ import zipfile
 from copy import copy
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict
 
 from .RasWorker import RasWorker
@@ -36,6 +36,7 @@ from ..RasCurrency import RasCurrency
 from ..RasPlan import RasPlan
 from ..RasPrj import _matching_copied_prj_file
 from ..RasUtils import RasUtils
+from .._single_plan_project import SinglePlanProjectTransaction, single_plan_project_required
 from ..geom import GeomPreprocessor
 from ..fast_hdf import release_native_sessions
 
@@ -401,7 +402,8 @@ def execute_psexec_plan(
         ras_obj: RAS project object
         num_cores: Number of cores
         clear_geompre: Clear geompre files (.c## only)
-        force_geompre: Clear staged geometry caches in place and force execution
+        force_geompre: Clear the staged geometry preprocessor file, recompute all
+            internal-boundary rating curves, and force execution.
         force_rerun: Force execution even if results are current
         sub_worker_id: Sub-worker ID for parallel execution (default 1)
         autoclean: Delete temporary worker folder after execution (default True).
@@ -520,10 +522,8 @@ def execute_psexec_plan(
         )
         plan_file = worker_project_path / f"{project_name}.p{plan_number}"
 
-        # Clear only the staged worker copy. Mutating the source before staging
-        # destroys its land-cover association and makes failed remote runs alter
-        # the caller project. clear_geompre_files() clears .c## plus the cached
-        # in-HDF tables in place, preserving the staged association for rebuild.
+        # Clear the .c## file in the staged project. The native preprocessor
+        # owns the geometry HDF and its rating curves.
         if force_geompre or clear_geompre:
             try:
                 GeomPreprocessor.clear_geompre_files(plan_file, ras_object=ras_obj)
@@ -632,10 +632,28 @@ def execute_psexec_plan(
         # child has finished, so normalization belongs after the result wait
         # and verification phase, not merely after the PsExec parent returns.
         result_complete = False
+        original_plan = None
+        single_plan_guard = None
         execution_deadline = (
             time.monotonic() + worker.max_runtime_minutes * 60
         )
         try:
+            if force_geompre:
+                # PsExec runs this pathname on the worker host. A controller
+                # file at the same path proves nothing about the remote bytes,
+                # so decide from the release folder alone, without the
+                # patched-executable exemption.
+                if single_plan_project_required(
+                    ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
+                ):
+                    single_plan_guard = SinglePlanProjectTransaction(
+                        prj_file, plan_number, launch_owner="execute_psexec_plan",
+                    )
+                    single_plan_guard.apply()
+                original_plan = plan_file.read_bytes()
+                RasPlan._update_geom_preprocessor_file(
+                    plan_file, run_htab=-1, use_ib_tables=0,
+                )
             psexec_launch_attempted = True
             result = subprocess.run(
                 psexec_cmd,
@@ -705,6 +723,15 @@ def execute_psexec_plan(
                 )
                 return False
         finally:
+            safe_to_restore = result_complete or not psexec_launch_attempted
+            try:
+                if original_plan is not None and safe_to_restore:
+                    GeomPreprocessor._restore_plan_file(plan_file, original_plan)
+            finally:
+                if single_plan_guard is not None and single_plan_guard.applied:
+                    restored = single_plan_guard.restore(owned_quiescent=safe_to_restore)
+                    if not restored.ok and safe_to_restore:
+                        raise RuntimeError(restored.detail)
             if result_complete:
                 # Run only after result waiting/verification confirms the
                 # asynchronous solver reached a completed output state.

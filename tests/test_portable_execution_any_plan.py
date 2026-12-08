@@ -240,6 +240,82 @@ def test_undeterminable_inflow_is_recorded_never_assumed(tmp_path, flow, reason)
     assert reason in summary["inflow_reconciliation"]["reasons"]
 
 
+# A direct precipitation boundary on a 2D area: 0.5 in over the first hour,
+# authored in the .u## with meteorology off (Precipitation Mode=Disable).
+_PRECIPITATION_BOUNDARY = (
+    "Boundary Location=                ,                ,        ,        ,"
+    "                ,Area 1          ,                ,"
+    "                                ,                                \n"
+    "Interval=1HOUR\n"
+    "Precipitation Hydrograph= 2 \n"
+    "     0.5       0\n"
+    "DSS Path=\n"
+    "Use DSS=False\n"
+    "Use Fixed Start Time=False\n"
+    "Fixed Start Date/Time=,\n"
+    "Is Critical Boundary=False\n"
+    "Critical Boundary Flow=\n"
+)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("precipitation", ["Disable", "Enable"])
+@pytest.mark.parametrize("with_flow_boundary", [False, True])
+def test_a_direct_precipitation_hydrograph_is_not_reconciled(
+    tmp_path, precipitation, with_flow_boundary
+):
+    """Rain on a 2D area enters as boundary inflow but has no inline flow ordinates.
+
+    HEC-RAS counts the rain in ``Total Boundary Flux of Water In`` even with
+    ``Precipitation Mode=Disable``, so integrating only the flow hydrographs
+    would report a false mismatch. The reconciliation is not applicable; the
+    volume-error check still gates the result.
+    """
+    hdf, flow, plan = _files(tmp_path, precipitation=precipitation)
+    if with_flow_boundary:
+        flow.write_text(_flow_text(precipitation=precipitation) + _PRECIPITATION_BOUNDARY)
+    else:
+        lines = _flow_text(precipitation=precipitation).splitlines()
+        header = lines[:3]
+        footer = [line for line in lines if line.startswith(("Met Station", "Precipitation Mode"))]
+        flow.write_text("\n".join(header) + "\n" + _PRECIPITATION_BOUNDARY + "\n".join(footer) + "\n")
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert "UNSTEADY_INFLOW_MISMATCH" not in summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    assert "UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH" in reconciliation["reasons"]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_a_precipitation_hydrograph_does_not_mask_a_volume_error(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_flow_text() + _PRECIPITATION_BOUNDARY)
+    _result_hdf(hdf, **{"Error Percent": 5.0})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert not summary["passed"]
+    assert summary["reason_codes"] == ["UNSTEADY_VOLUME_ERROR_EXCEEDED"]
+    assert summary["inflow_reconciliation"]["status"] == "not_applicable"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_an_empty_precipitation_hydrograph_still_reconciles_the_flow(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        _flow_text() + _PRECIPITATION_BOUNDARY.replace(
+            "Precipitation Hydrograph= 2 \n     0.5       0", "Precipitation Hydrograph= 0 "
+        )
+    )
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert summary["inflow_reconciliation"]["status"] == "passed"
+
 @pytest.mark.synthetic_hdf_layout
 def test_a_hydrograph_shorter_than_the_run_is_not_reconciled(tmp_path):
     hdf, flow, plan = _files(tmp_path)
