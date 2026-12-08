@@ -118,7 +118,7 @@ Load HEC-RAS projects, analyze all DataFrames, and produce structured intelligen
 - `geom_df` columns: geom_number, geom_file, full_path, hdf_path
 - `flow_df` columns: flow_number, full_path
 - `unsteady_df` columns: unsteady_number, full_path, Precipitation Mode, etc.
-- `boundaries_df` columns: bc_type, river_reach_name, river_station, hydrograph_type, DSS Path, etc.
+- `boundaries_df` columns: bc_type, river, reach, river_station, storage_area_name, area_2d, bc_line_name, hydrograph_type, DSS Path, etc.
 
 ### DataFrame-First Principle
 
@@ -255,8 +255,10 @@ Produce reports following this structured output format:
 | Column | Type | Description |
 |--------|------|-------------|
 | `bc_type` | str | Type: Flow Hydrograph, Stage Hydrograph, Normal Depth, etc. |
-| `river_reach_name` | str | River/reach location |
-| `river_station` | str | Station ID |
+| `river` | str | River name (1D) |
+| `reach` | str | Reach name (1D) |
+| `river_station` | str | River station (1D) |
+| `storage_area_name` | str | Storage area or 2D flow area |
 | `hydrograph_type` | str/None | Hydrograph subtype |
 | `DSS Path` | str | DSS pathname for external data |
 | `DSS File` | str | DSS filename |

@@ -68,8 +68,9 @@ def test_add_stored_map_creates_checked_expanded_results_plan_layer(tmp_path):
     assert params.get("StoredFilename") == r".\PipePumpUpgrade\Depth (Max).vrt"
 
 
+@pytest.mark.parametrize("version", ["7.0", "7.0.2", "702", r"C:\HEC\7.0.2\Ras.exe"])
 def test_mapper_compatible_hdf_normalizes_temporary_copy_and_restores_source(
-    tmp_path,
+    tmp_path, version,
 ):
     hdf_path = tmp_path / "Demo.p01.hdf"
     with h5py.File(hdf_path, "w") as hdf:
@@ -84,7 +85,7 @@ def test_mapper_compatible_hdf_normalizes_temporary_copy_and_restores_source(
         pump_stations.create_dataset("Attributes", data=[4.0])
 
     original_bytes = hdf_path.read_bytes()
-    with RasProcess._mapper_compatible_result_hdf(hdf_path, "7.0") as mapped:
+    with RasProcess._mapper_compatible_result_hdf(hdf_path, version) as mapped:
         assert mapped == hdf_path
         assert hdf_path.read_bytes() != original_bytes
         with h5py.File(hdf_path, "r") as hdf:
@@ -374,6 +375,9 @@ def test_store_maps_parallel_runs_individual_helpers_and_moves_outputs(
     )
     state_lock = threading.Lock()
     state = {"active": 0, "maximum": 0, "calls": []}
+    # All three helpers must be running at once; a fixed sleep let a loaded
+    # machine serialise them. A serial implementation breaks the barrier.
+    all_running = threading.Barrier(3)
 
     monkeypatch.setattr(
         RasProcess,
@@ -402,7 +406,7 @@ def test_store_maps_parallel_runs_individual_helpers_and_moves_outputs(
             state["maximum"] = max(state["maximum"], state["active"])
             state["calls"].append(kwargs)
         try:
-            time.sleep(0.05)
+            all_running.wait(timeout=30)
             output_base = Path(kwargs["output_base_path"])
             output_base.with_name(output_base.name + ".Terrain.tif").write_text(
                 kwargs["map_type"],
@@ -1500,3 +1504,323 @@ def test_mapper_staging_keeps_original_if_swap_and_restore_fail(tmp_path, monkey
     assert len(backups) == 1
     assert backups[0].read_bytes() == b"irreplaceable original"
     assert not list(tmp_path.glob("*.mapper-work"))
+
+
+def _write_boundary_bundle(path, *, empty=False):
+    """Write a real ESRI polygon bundle, including an empty native-style product."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon
+
+    geometry = [] if empty else [Polygon([(0, 0), (3, 0), (3, 2), (0, 2)])]
+    frame = gpd.GeoDataFrame(
+        {"id": list(range(len(geometry)))}, geometry=geometry, crs="EPSG:32615"
+    )
+    frame.to_file(path)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("profile", ["Max", "Big"])
+def test_native_serial_boundary_uses_selected_terrain_and_verified_helper(
+    monkeypatch, tmp_path, verified, profile,
+):
+    import pandas as pd
+    from ras_commander import StoreMapPerformanceOptions
+    from ras_commander.hdf.HdfResultsPlan import HdfResultsPlan
+    monkeypatch.setattr(HdfResultsPlan, "is_steady_plan", lambda _: profile == "Big")
+    monkeypatch.setattr(HdfResultsPlan, "get_steady_profile_names", lambda _: ["Big", "Bigger", "Biggest"])
+
+    ras_obj, output_dir, destination = _configure_store_maps_test(monkeypatch, tmp_path)
+    terrain = tmp_path / "terrain.hdf"
+    terrain.write_bytes(b"selected terrain")
+    monkeypatch.setattr(ras_process_module.RasMap, "list_terrain_layers",
+        lambda *a, **k: pd.DataFrame([dict(name="selected", resolved_path=str(terrain))]))
+    monkeypatch.setattr(RasProcess, "_select_terrain_for_mapping", lambda *a, **k: None)
+    monkeypatch.setattr(RasProcess, "estimate_store_map_resources", lambda *a, **k: None)
+    monkeypatch.setattr(ras_process_module, "run_store_all_maps_helper",
+        lambda **k: pytest.fail("Serial polygon control must reach the individual result map"))
+    rasmap = tmp_path / "Demo.rasmap"
+    original = rasmap.read_bytes()
+    filename = f"Inundation Boundary ({profile}).shp"
+
+    def helper(**kwargs):
+        assert kwargs["native_polygon_serial"] is True
+        assert kwargs["terrain_hdf_path"] == terrain.resolve()
+        assert kwargs["map_type"] == "ProfileMap:depth"
+        assert kwargs["output_base_path"] == output_dir / f"Inundation Boundary ({profile})"
+        assert kwargs["profile_name"] == profile
+        _write_boundary_bundle(output_dir / filename)
+        return subprocess.CompletedProcess([], 0,
+            "NATIVE_POLYGON_SERIAL_EFFECTIVE=True\n" if verified else "", "")
+
+    monkeypatch.setattr(ras_process_module, "run_store_map_helper", helper)
+    kwargs = dict(profile=profile, wse=False, depth=False, velocity=False, inundation_boundary=True,
+        terrain_name="selected", output_path=destination, fix_georef=False,
+        ras_object=ras_obj, performance=StoreMapPerformanceOptions(native_polygon_serial=True))
+    if verified:
+        assert RasProcess.store_maps("01", **kwargs) == {"inundation_boundary": [destination / filename]}
+    else:
+        with pytest.raises(RuntimeError, match="did not verify"):
+            RasProcess.store_maps("01", **kwargs)
+    assert rasmap.read_bytes() == original
+
+
+@pytest.mark.parametrize("outcome", ["success", "wrong-marker", "no-marker", "exit-failure", "probe-failure", "runtime-failure"])
+def test_capped_native_boundary_forwards_cap_and_restores_project(monkeypatch, tmp_path, outcome):
+    import pandas as pd
+    from ras_commander import StoreMapPerformanceOptions
+    from ras_commander.hdf.HdfResultsPlan import HdfResultsPlan
+    from ras_commander.RasterPerformance import SystemMemorySnapshot
+    helper_module = import_module("ras_commander._native_helper")
+
+    ras_obj, output_dir, destination = _configure_store_maps_test(monkeypatch, tmp_path)
+    terrain = tmp_path / "terrain.hdf"
+    terrain.write_bytes(b"selected terrain")
+    monkeypatch.setattr(ras_process_module.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(HdfResultsPlan, "is_steady_plan", lambda _: False)
+    monkeypatch.setattr(ras_process_module.RasMap, "list_terrain_layers", lambda *a, **k:
+        pd.DataFrame([dict(name="selected", resolved_path=str(terrain))]))
+    monkeypatch.setattr(RasProcess, "_select_terrain_for_mapping", lambda *a, **k: None)
+    monkeypatch.setattr(RasProcess, "_get_projection_info", lambda _: ras_process_module.ProjectionInfo(None, None))
+    monkeypatch.setattr(ras_process_module, "_terrain_resource_estimates", lambda _: ((), ()))
+    monkeypatch.setattr(ras_process_module, "get_system_memory_snapshot",
+        lambda: SystemMemorySnapshot(32768, 30000, 2000, 40000))
+    calls = []
+
+    def runtime(_):
+        calls.append("runtime")
+        if outcome == "runtime-failure":
+            raise ValueError("unqualified runtime")
+        return {"runtime_id": "6.6"}
+
+    def probe(limit, *, timeout):
+        calls.append("probe")
+        assert (limit, timeout) == (8192, 15)
+        if outcome == "probe-failure":
+            raise RuntimeError("probe refused")
+        return dict(limit_mib=limit, helper_sha256="a" * 64,
+                    stdout=f"NATIVE_JOB_MEMORY_LIMIT_EFFECTIVE_MIB={limit}\n")
+
+    monkeypatch.setattr(helper_module, "validate_native_job_memory_runtime", runtime)
+    monkeypatch.setattr(helper_module, "probe_native_job_memory_limit", probe)
+
+    def helper(**kwargs):
+        calls.append("helper")
+        assert kwargs["native_job_memory_limit_mb"] == 8192
+        assert kwargs["native_polygon_serial"] is True
+        assert kwargs["terrain_hdf_path"] == terrain.resolve()
+        if outcome != "exit-failure":
+            _write_boundary_bundle(output_dir / "Inundation Boundary (Max).shp")
+        cap_marker = {"success": "NATIVE_JOB_MEMORY_LIMIT_EFFECTIVE_MIB=8192\n",
+                      "wrong-marker": "NATIVE_JOB_MEMORY_LIMIT_EFFECTIVE_MIB=81920\n"}.get(outcome, "")
+        return subprocess.CompletedProcess([], 99 if outcome == "exit-failure" else 0,
+            "NATIVE_POLYGON_SERIAL_EFFECTIVE=True\n" + cap_marker, "cap exceeded" if outcome == "exit-failure" else "")
+
+    monkeypatch.setattr(ras_process_module, "run_store_map_helper", helper)
+    monkeypatch.setattr(ras_process_module, "run_store_all_maps_helper", lambda **k: pytest.fail("unbounded fallback"))
+    original = (tmp_path / "Demo.rasmap").read_bytes()
+    original_plan = (tmp_path / "Demo.p01.hdf").read_bytes()
+    before_names = set(tmp_path.rglob("*"))
+    kwargs = dict(wse=False, depth=False, velocity=False, inundation_boundary=True,
+        terrain_name="selected", output_path=destination, fix_georef=False, ras_object=ras_obj,
+        performance=StoreMapPerformanceOptions(native_polygon_serial=True, native_job_memory_limit_mb=8192))
+    if outcome == "success":
+        assert RasProcess.store_maps("01", **kwargs)["inundation_boundary"] == [destination / "Inundation Boundary (Max).shp"]
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            RasProcess.store_maps("01", **kwargs)
+    assert (tmp_path / "Demo.rasmap").read_bytes() == original
+    assert (tmp_path / "Demo.p01.hdf").read_bytes() == original_plan
+    assert terrain.read_bytes() == b"selected terrain"
+    assert calls.count("helper") == (0 if outcome in {"probe-failure", "runtime-failure"} else 1)
+    if outcome in {"probe-failure", "runtime-failure"}:
+        assert set(tmp_path.rglob("*")) == before_names
+
+
+@pytest.mark.parametrize("overrides", [dict(wse=True), dict(depth=True),
+    dict(inundation_boundary=False), dict(arrival_time=True)])
+def test_native_serial_polygon_rejects_incompatible_products_before_project_access(overrides):
+    from ras_commander import StoreMapPerformanceOptions
+    options = dict(wse=False, depth=False, velocity=False, inundation_boundary=True)
+    options.update(overrides)
+    with pytest.raises(ValueError, match="boundary-only"):
+        RasProcess.store_maps("01", performance=StoreMapPerformanceOptions(native_polygon_serial=True), **options)
+
+
+@pytest.mark.parametrize("invalid", [None, 0, 1, "true"])
+def test_native_polygon_serial_requires_boolean(invalid):
+    from ras_commander import StoreMapPerformanceOptions
+    with pytest.raises(ValueError, match="native_polygon_serial"):
+        StoreMapPerformanceOptions(native_polygon_serial=invalid)
+
+
+@pytest.mark.parametrize("profile", ["Max", "Min", "10JAN2000 21:00:00"])
+def test_store_maps_native_boundary_collects_value_suffix_and_restores(
+    monkeypatch, tmp_path, profile
+):
+    add_map = RasProcess._add_stored_map_to_rasmap
+    ras_obj, output_dir, destination = _configure_store_maps_test(monkeypatch, tmp_path)
+    monkeypatch.setattr(RasProcess, "_add_stored_map_to_rasmap", staticmethod(add_map))
+    monkeypatch.setattr(
+        RasProcess, "get_plan_timestamps", staticmethod(lambda *args: [profile])
+    )
+    rasmap = tmp_path / "Demo.rasmap"
+    original = rasmap.read_bytes()
+    safe = profile.replace(":", " ")
+    filename = f"Inundation Boundary ({safe} Value_0).shp"
+
+    def helper(**kwargs):
+        params = ET.parse(rasmap).find(".//MapParameters")
+        assert params.get("MapType") == "depth"
+        assert params.get("OutputMode") == "Stored Polygon Specified Depth"
+        assert params.get("ContourPolygonValue") == "0"
+        assert params.get("ArrivalDepth") is None
+        assert params.get("ProfileName") == profile
+        expected_index = (
+            -2147483648 if profile == "Min" else 2147483647 if profile == "Max" else 0
+        )
+        assert int(params.get("ProfileIndex")) == expected_index
+        assert params.get("StoredFilename").endswith(
+            f"Inundation Boundary ({safe}).shp"
+        )
+        _write_boundary_bundle(output_dir / filename)
+        # A different profile and a nonzero depth must not be claimed.
+        _write_boundary_bundle(
+            output_dir / f"Inundation Boundary ({safe} extra Value_0).shp"
+        )
+        _write_boundary_bundle(output_dir / f"Inundation Boundary ({safe} Value_2).shp")
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(ras_process_module, "run_store_all_maps_helper", helper)
+    result = RasProcess.store_maps(
+        "01",
+        profile=profile,
+        wse=False,
+        depth=False,
+        velocity=False,
+        inundation_boundary=True,
+        output_path=destination,
+        fix_georef=False,
+        ras_object=ras_obj,
+    )
+    assert result == {"inundation_boundary": [destination / filename]}
+    assert rasmap.read_bytes() == original
+    for ext in (".shp", ".shx", ".dbf", ".prj"):
+        assert (destination / filename).with_suffix(ext).is_file()
+        assert not (output_dir / filename).with_suffix(ext).exists()
+
+
+@pytest.mark.parametrize(
+    "product",
+    [
+        "missing",
+        "empty",
+        "truncated",
+        "incomplete",
+        "stale",
+        "stale_sidecars",
+        "legacy_name",
+    ],
+)
+def test_store_maps_boundary_rejects_unusable_products(
+    monkeypatch, tmp_path, caplog, product
+):
+    ras_obj, output_dir, destination = _configure_store_maps_test(monkeypatch, tmp_path)
+    rasmap = tmp_path / "Demo.rasmap"
+    original = rasmap.read_bytes()
+    filename = (
+        "Inundation Boundary (Max).shp"
+        if product == "legacy_name"
+        else "Inundation Boundary (Max Value_0).shp"
+    )
+    path = output_dir / filename
+    if product in ("stale", "stale_sidecars"):
+        _write_boundary_bundle(path)
+    stale_bytes = path.read_bytes() if path.exists() else None
+
+    def helper(**kwargs):
+        if product == "stale_sidecars":
+            # Only the SHP is refreshed; old index/attributes are not a new bundle.
+            import os
+
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        elif product not in ("missing", "stale"):
+            _write_boundary_bundle(path, empty=product == "empty")
+            if product == "truncated":
+                path.write_bytes(path.read_bytes()[:104])
+            if product == "incomplete":
+                path.with_suffix(".dbf").unlink()
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(ras_process_module, "run_store_all_maps_helper", helper)
+    result = RasProcess.store_maps(
+        "01",
+        wse=False,
+        depth=False,
+        velocity=False,
+        inundation_boundary=True,
+        output_path=destination,
+        fix_georef=False,
+        ras_object=ras_obj,
+    )
+    assert rasmap.read_bytes() == original
+    if product == "legacy_name":
+        assert result == {"inundation_boundary": [destination / filename]}
+    else:
+        assert result == {}
+        assert "No fresh nonempty native inundation boundary" in caplog.text
+    if product == "stale":
+        assert path.read_bytes() == stale_bytes
+        assert not (destination / filename).exists()
+
+
+def test_store_maps_boundary_helper_failure_restores_rasmap(monkeypatch, tmp_path):
+    ras_obj, output_dir, destination = _configure_store_maps_test(monkeypatch, tmp_path)
+    rasmap = tmp_path / "Demo.rasmap"
+    original = rasmap.read_bytes()
+
+    def helper(**kwargs):
+        rasmap.write_text("<changed/>")
+        return subprocess.CompletedProcess([], 7, "", "native boundary failed")
+
+    monkeypatch.setattr(ras_process_module, "run_store_all_maps_helper", helper)
+    with pytest.raises(RuntimeError, match="native boundary failed"):
+        RasProcess.store_maps(
+            "01",
+            wse=False,
+            depth=False,
+            velocity=False,
+            inundation_boundary=True,
+            fix_georef=False,
+            ras_object=ras_obj,
+        )
+    assert rasmap.read_bytes() == original
+
+
+def test_store_maps_boundary_configuration_failure_restores_rasmap(
+    monkeypatch, tmp_path
+):
+    ras_obj, _, _ = _configure_store_maps_test(monkeypatch, tmp_path)
+    rasmap = tmp_path / "Demo.rasmap"
+    original = rasmap.read_bytes()
+
+    def fail_configuration(*args, **kwargs):
+        rasmap.write_text("<changed/>")
+        return False
+
+    monkeypatch.setattr(
+        RasProcess, "_add_stored_map_to_rasmap", staticmethod(fail_configuration)
+    )
+    with pytest.raises(
+        RuntimeError, match="Could not configure native inundation boundary"
+    ):
+        RasProcess.store_maps(
+            "01",
+            wse=False,
+            depth=False,
+            velocity=False,
+            inundation_boundary=True,
+            fix_georef=False,
+            ras_object=ras_obj,
+        )
+    assert rasmap.read_bytes() == original

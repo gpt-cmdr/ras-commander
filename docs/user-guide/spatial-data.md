@@ -256,12 +256,29 @@ Common returned keys include:
 | `infiltration_hdf_path` | `Infiltration Filename` |
 | `infiltration_layer_name` | `Infiltration Layername` |
 | `sediment_soils_hdf_path` | `SedimentSoilsFilename` |
+| `percent_impervious_hdf_path` | `Percent Impervious Filename` |
+| `percent_impervious_layer_name` | `Percent Impervious Layername` |
 
 ### Writing Geometry Associations
 
 Use `RasMap.set_geometry_association()` when the exact association paths are
 known. Omitted layer arguments preserve their existing associations and that
 preservation is verified after the native HEC-RAS call.
+
+`percent_impervious_hdf_path` sets RAS Mapper's separate % Impervious
+association. Pass a land-cover HDF whose
+`Percent Impervious` variable holds the class values; the same file can also be
+the Manning's n association. HEC-RAS writes per-cell values to
+`/Geometry/2D Flow Areas/<area>/Percent Impervious/Percent Impervious` the next
+time geometry preprocessing or `RasMap.recompute_property_tables()` runs.
+`RasProcess.validate_geometry_association_cli()` cannot check this slot
+because RasProcess.exe has no argument for it.
+
+To remove the association again, call
+`RasMap.clear_geometry_percent_impervious()` on an independent copy of the
+geometry HDF. It clears the same `percent_impervious_hdf_path` entry and keeps
+the Manning's n association. See
+[Clearing a percent-impervious association](../api/geometry.md#clearing-a-percent-impervious-association).
 
 ```python
 from pathlib import Path
@@ -776,6 +793,15 @@ The demonstrated change is earlier runtime sizing. These observations cover
 this fixture and installed HEC-RAS 7.0.1 runtime; the native vendor race remains
 separate from the supported opt-in mitigation.
 
+The same retained Davis fixture was tested with the official HEC-RAS 7.0.2
+Windows runtime. Unrestricted controls failed in two of six aggregate exports;
+`native_cpu_limit=1` completed 24/24 aggregate and 24/24 independent exports.
+The first successful 7.0.2 depth/WSE reference matched the retained 7.0.1
+reference exactly. All 54 calls restored the result HDF, `.rasmap`, and caller
+affinity, with no surviving helpers or staging files. The intermittent failure
+remains observable on 7.0.2; this bounded result supports the opt-in mitigation for
+this fixture, rather than a guarantee for every model.
+
 `scripts/qualification/qualify_native_pipe_maps.py` creates a disposable copy
 of a complete computed project and repeats both routes while recording runtime
 identity and restoration. It does not run a solver. Stage every dependency
@@ -792,6 +818,13 @@ before using the harness; retain failed exports as failures.
 | `shear_stress` | Bed Shear Stress | False |
 | `depth_x_velocity` | D×V Hazard Index | False |
 | `depth_x_velocity_sq` | D×V² Impact Index | False |
+| `inundation_boundary` | Native zero-depth Inundation Boundary stored polygon | False |
+
+For a boundary-only export, set `wse=False`, `depth=False`, `velocity=False`,
+and `inundation_boundary=True`. Returned `inundation_boundary` paths point to
+SHP files; their companion files move with them when `output_path` is supplied.
+See the [native inundation boundary contract](../api/stored-maps.md#native-inundation-boundary)
+for native layer parameters, missing-product behavior, and qualification limits.
 
 #### Profile Selection
 
@@ -1305,10 +1338,18 @@ first configured infiltration sidecar from an initialized project:
 ```python
 raster_map = HdfInfiltration.get_infiltration_map(ras_object=ras)
 parameters = HdfInfiltration.get_infiltration_parameters(
-    mukey="100",
+    mukey="Mixed Forest : B",  # a Variables Name of the layer
     ras_object=ras,
 )
+# e.g. {'Curve Number': 60.0, 'Abstraction Ratio': 0.2,
+#       'Minimum Infiltration Rate': 0.12} for an SCS layer
 ```
+
+The parameters are the layer's `Variables` row for that class, keyed by the
+HEC-RAS names of the layer's method. Layers built from a soils layer only key
+classes by soil class (for example a mukey); layers built from land cover and
+soils key them as `"<land cover> : <soil>"`, and a bare soil class raises
+`ValueError` there.
 
 The implicit lookup checks `rasmap_status` and `rasmap_field_errors`. It raises
 `ValueError` with map/path context when the map is absent or failed, the target

@@ -32,8 +32,8 @@ from .dotnet.clr_bootstrap import find_hecras_install, load_clr
 from .LoggingConfig import get_logger
 from .RasUtils import RasUtils
 from .fast_hdf import read_attr, read_typed
+from ._rasprocess_messages import native_failure_message
 from ._spatial_extent import _normalize_extent_bounds
-from .fast_hdf import h5py_until_qualified
 
 logger = get_logger(__name__)
 
@@ -760,7 +760,6 @@ def _create_legacy_landcover(
     return RasUtils.safe_resolve(output_hdf_path)
 
 
-@h5py_until_qualified
 def validate_native_landcover(
     output_hdf_path: Union[str, Path],
     *,
@@ -875,55 +874,38 @@ def _set_landcover_parameters_native(
             )
 
     install = find_hecras_install(hecras_version)
-    load_clr(install)
-    from RasMapperLib import LandCoverLayer  # type: ignore
-
-    loaded, layer, error = LandCoverLayer.TryLoadLayer(
-        str(landcover_hdf_path),
-        None,
-        "",
-        LandCoverLayer.LandCoverType.LandCover,
+    response = run_rasmapper_request(
+        install,
+        "edit_classification_table",
+        {
+            "layer_hdf_path": str(landcover_hdf_path),
+            "layer_type": "LandCover",
+            "label": "land-cover",
+            "reject_duplicate_names": True,
+            "updates": [
+                {"Name": name, "ManningsN": value}
+                for name, value in normalized_mapping.items()
+            ],
+            "properties": {},
+        },
+        cwd=landcover_hdf_path.parent,
     )
-    if not loaded or layer is None:
-        raise RuntimeError(
-            "RASMapper could not load the land-cover layer for editing: "
-            f"{error or '<no diagnostic>'}"
-        )
 
-    table = LandCoverLayer.GetClassificationVariablesAsDataTable(
-        layer.Classification,
-        layer.Parameters,
-    )
-    rows_by_name = {}
-    for row in table.Rows:
-        name = str(row["Name"]).strip()
-        if name in rows_by_name:
-            raise RuntimeError(
-                f"RASMapper returned duplicate land-cover class {name!r}."
-            )
-        rows_by_name[name] = row
-
-    missing = sorted(set(normalized_mapping).difference(rows_by_name))
-    if missing:
-        raise ValueError(
-            "Class names not found in native land-cover table: "
-            + ", ".join(missing)
-        )
+    def _mannings_value(row: Mapping[str, Any]) -> float:
+        value = row.get("ManningsN")
+        if value is None or not str(value).strip():
+            return float("nan")
+        return float(value)
 
     details = []
-    for name, row in rows_by_name.items():
-        old_value = (
-            float(row["ManningsN"])
-            if str(row["ManningsN"]).strip()
-            else float("nan")
-        )
+    for row in response["before"]:
+        name = str(row["Name"]).strip()
+        old_value = _mannings_value(row)
         new_value = normalized_mapping.get(name, old_value)
         changed = name in normalized_mapping and not np.isclose(
             old_value,
             new_value,
         )
-        if name in normalized_mapping:
-            row["ManningsN"] = new_value
         details.append(
             {
                 "class_name": name,
@@ -934,33 +916,10 @@ def _set_landcover_parameters_native(
             }
         )
 
-    # The public method name is misspelled in RasMapperLib itself.
-    if normalized_mapping and not bool(
-        layer.TryAssigningNewParamtersUsingTable(table, True)
-    ):
-        raise RuntimeError(
-            "RASMapper rejected the updated land-cover parameter table."
-        )
-
-    loaded, saved_layer, error = LandCoverLayer.TryLoadLayer(
-        str(landcover_hdf_path),
-        None,
-        "",
-        LandCoverLayer.LandCoverType.LandCover,
-    )
-    if not loaded or saved_layer is None:
-        raise RuntimeError(
-            "RASMapper could not reload its saved land-cover layer: "
-            f"{error or '<no diagnostic>'}"
-        )
-    saved_table = LandCoverLayer.GetClassificationVariablesAsDataTable(
-        saved_layer.Classification,
-        saved_layer.Parameters,
-    )
     saved_values = {
-        str(row["Name"]).strip(): float(row["ManningsN"])
-        for row in saved_table.Rows
-        if str(row["ManningsN"]).strip()
+        str(row["Name"]).strip(): _mannings_value(row)
+        for row in response["after"]
+        if not math.isnan(_mannings_value(row))
     }
     mismatches = [
         name
@@ -1384,90 +1343,21 @@ def _set_classification_parameters_native(
             raise ValueError(f"Property {name!r} must be finite.")
 
     install = find_hecras_install(hecras_version)
-    load_clr(install)
-    from RasMapperLib import LandCoverLayer  # type: ignore
-
-    native_type = getattr(
-        LandCoverLayer.LandCoverType,
-        type_names[normalized_type],
-    )
-    loaded, layer, error = LandCoverLayer.TryLoadLayer(
-        str(layer_hdf_path),
-        None,
-        "",
-        native_type,
-    )
-    if not loaded or layer is None:
-        raise RuntimeError(
-            "RASMapper could not load the classification layer for editing: "
-            f"{error or '<no diagnostic>'}"
-        )
-    table = LandCoverLayer.GetClassificationVariablesAsDataTable(
-        layer.Classification,
-        layer.Parameters,
-    )
-    native_columns = {
-        str(table.Columns[index].ColumnName)
-        for index in range(table.Columns.Count)
-    }
-    unknown_columns = sorted(set(parameter_columns).difference(native_columns))
-    if unknown_columns:
-        raise ValueError(
-            "Parameters are not present in the native layer schema: "
-            + ", ".join(unknown_columns)
-        )
-
-    native_rows = {
-        str(row["Name"]).strip(): row
-        for row in table.Rows
-    }
-    missing_names = sorted(set(updates["Name"]).difference(native_rows))
-    if missing_names:
-        raise ValueError(
-            "Class names not found in the native classification table: "
-            + ", ".join(missing_names)
-        )
-    for update in updates.to_dict(orient="records"):
-        native_row = native_rows[update["Name"]]
-        for column in parameter_columns:
-            native_row[column] = float(update[column])
-
-    if parameter_columns and not bool(
-        layer.TryAssigningNewParamtersUsingTable(table, True)
-    ):
-        raise RuntimeError(
-            "RASMapper rejected the updated classification parameter table."
-        )
-    for name, value in normalized_properties.items():
-        if not bool(layer.TrySetPropertyValue(name, value)):
-            raise ValueError(
-                f"Native layer does not expose property {name!r}."
-            )
-    if normalized_properties:
-        save_result = layer.Save()
-        if save_result is not None and not bool(save_result):
-            raise RuntimeError(
-                "RASMapper rejected the classification-layer save."
-            )
-
-    loaded, saved_layer, error = LandCoverLayer.TryLoadLayer(
-        str(layer_hdf_path),
-        None,
-        "",
-        native_type,
-    )
-    if not loaded or saved_layer is None:
-        raise RuntimeError(
-            "RASMapper could not reload its saved classification layer: "
-            f"{error or '<no diagnostic>'}"
-        )
-    saved_table = LandCoverLayer.GetClassificationVariablesAsDataTable(
-        saved_layer.Classification,
-        saved_layer.Parameters,
+    response = run_rasmapper_request(
+        install,
+        "edit_classification_table",
+        {
+            "layer_hdf_path": str(layer_hdf_path),
+            "layer_type": type_names[normalized_type],
+            "label": "classification",
+            "updates": updates[["Name", *parameter_columns]].to_dict(orient="records"),
+            "properties": normalized_properties,
+        },
+        cwd=layer_hdf_path.parent,
     )
     saved_rows = {
         str(row["Name"]).strip(): row
-        for row in saved_table.Rows
+        for row in response["after"]
     }
     mismatches: list[str] = []
     for update in updates.to_dict(orient="records"):
@@ -1490,17 +1380,9 @@ def _set_classification_parameters_native(
         )
     property_mismatches: list[str] = []
     for name, expected in normalized_properties.items():
-        try:
-            property_loaded, observed = saved_layer.TryGetPropertyValue(
-                name,
-                0.0,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"RASMapper could not reload property {name!r}."
-            ) from exc
-        if not bool(property_loaded) or not np.isclose(
-            float(observed),
+        observed = response["properties"][name]
+        if not observed["loaded"] or not np.isclose(
+            float(observed["value"]),
             expected,
             rtol=1.0e-6,
             atol=1.0e-7,
@@ -1512,14 +1394,7 @@ def _set_classification_parameters_native(
             + ", ".join(property_mismatches)
         )
 
-    records: list[dict[str, Any]] = []
-    for row in saved_table.Rows:
-        record = {
-            str(saved_table.Columns[index].ColumnName): row[index]
-            for index in range(saved_table.Columns.Count)
-        }
-        records.append(record)
-    return pd.DataFrame.from_records(records)
+    return pd.DataFrame.from_records(response["after"], columns=response["columns"])
 
 
 def set_classification_parameters(
@@ -1586,10 +1461,17 @@ def recompute_property_tables(
                 "compute_property_tables": True,
             },
         )
-        if result.returncode != 0:
+        # The helper exits 0 unless PowerShell throws, so a native failure
+        # reported only in its output must also reject the run; otherwise
+        # existing tables would pass the postcondition below.
+        failure = native_failure_message(result.stdout or "", result.stderr or "")
+        if result.returncode != 0 or failure:
+            detail = (
+                failure or (result.stderr or result.stdout or "").strip()
+                or f"exit {result.returncode}"
+            )
             raise RuntimeError(
-                "HEC-RAS 5.x native property-table computation failed: "
-                f"{result.stderr.strip() or result.stdout.strip()}"
+                f"HEC-RAS 5.x native property-table computation failed: {detail}"
             )
     else:
         _run_property_tables_worker(install, geometry_hdf_path)
@@ -1597,47 +1479,210 @@ def recompute_property_tables(
     return geometry_hdf_path
 
 
+# None: no time limit. Native property-table and land-cover work on large
+# models can legitimately run for hours; the worker ends on exit or error.
+_RASMAPPER_WORKER_TIMEOUT_SECONDS = None
+# Validation errors raised in the worker keep their type in the caller.
+_WORKER_PASSTHROUGH_ERRORS = {
+    "ValueError": ValueError,
+    "FileNotFoundError": FileNotFoundError,
+    "TypeError": TypeError,
+    "ImportError": ImportError,
+    "ModuleNotFoundError": ImportError,
+}
+
+
+def _worker_import_error(stderr: str) -> str | None:
+    """Return the message of a final ImportError line in worker stderr."""
+    for line in reversed((stderr or "").strip().splitlines()):
+        for prefix in ("ImportError: ", "ModuleNotFoundError: "):
+            if line.startswith(prefix):
+                return line[len(prefix):].strip()
+        if line.strip():
+            return None
+    return None
+
+
+def _launch_rasmapper_worker(
+    install: Path, arguments: list[str], *, cwd: Path, description: str
+) -> subprocess.CompletedProcess:
+    """Run ``_property_tables_worker.py`` in a separate ``python -I`` process.
+
+    The worker never imports h5py. It loads the HEC-RAS ``bin64`` HDF5 DLLs
+    before RASMapperLib, so HDF.PInvoke cannot bind h5py's HDF5 build.
+    """
+    from ._gdal_runtime import (
+        configure_rasmapper_gdal_bridge,
+        preserved_gdal_process_environment,
+    )
+    from ._native_worker_environment import rasmapper_host_environment
+
+    install = Path(install).absolute()
+    # The worker inherits the HEC-RAS GDAL environment; this process keeps its
+    # own, so GDAL/PROJ bindings imported here later still find their data.
+    # sys.path is captured and restored under the same lock, so a concurrent
+    # load_clr() keeps the HEC-RAS entry pythonnet needs.
+    with preserved_gdal_process_environment():
+        original_sys_path = list(sys.path)
+        try:
+            configure_rasmapper_gdal_bridge(install)
+            # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
+            worker_env = rasmapper_host_environment(1)
+        finally:
+            sys.path[:] = original_sys_path
+    worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
+    command = [sys.executable, "-I", str(worker), str(install), *arguments]
+    # The wait has no time limit, so it must end exactly when the worker
+    # process ends. Output goes to files, not pipes: a pipe read waits for
+    # every inherited handle to close, so a native descendant of a crashed
+    # worker could otherwise keep the call blocked after the worker died.
+    # The worker also disables Windows crash dialogs, so a native crash ends
+    # the process (nonzero exit) instead of parking it on a modal.
+    io_dir = Path(tempfile.mkdtemp(prefix="ras-commander-worker-io-"))
+    stdout_path = io_dir / "stdout.txt"
+    stderr_path = io_dir / "stderr.txt"
+    try:
+        with open(stdout_path, "wb") as stdout_file, open(stderr_path, "wb") as stderr_file:
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=str(Path(cwd).absolute()),
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS,
+                    check=False,
+                    env=worker_env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"{description} exceeded {exc.timeout} seconds."
+                ) from exc
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+    finally:
+        # A surviving descendant may still hold the files open on Windows.
+        shutil.rmtree(io_dir, ignore_errors=True)
+    return subprocess.CompletedProcess(command, completed.returncode, stdout, stderr)
+
+
+def _output_tail(text: str, max_lines: int = 40, max_chars: int = 4000) -> str:
+    tail = "\n".join((text or "").strip().splitlines()[-max_lines:])
+    return tail[-max_chars:] if tail else "<no output>"
+
+
+def run_rasmapper_request(
+    install: str | Path,
+    operation: str,
+    arguments: Mapping[str, Any],
+    *,
+    cwd: str | Path,
+) -> dict[str, Any]:
+    """Run one RASMapperLib operation in the isolated native worker.
+
+    ``operation`` names an entry in the worker's ``_REQUEST_OPERATIONS``.
+    Paths in ``arguments`` must already be absolute. A ``ValueError``,
+    ``FileNotFoundError``, ``TypeError`` or ``ImportError`` (for example,
+    pythonnet missing in the worker) is raised again with the same message.
+    Any other failure, including a .NET exception or an unreadable response,
+    raises ``RuntimeError`` naming the operation, the worker's error and the
+    end of its stderr. A response that reports success is returned even when
+    the worker then exits with a nonzero code; a warning records that code.
+    """
+    with tempfile.TemporaryDirectory(prefix="ras-commander-rasmapper-") as temp:
+        request_path = Path(temp) / "request.json"
+        response_path = Path(temp) / "response.json"
+        request_path.write_text(
+            json.dumps(
+                {
+                    "operation": operation,
+                    "arguments": dict(arguments),
+                    "response_path": str(response_path),
+                }
+            ),
+            encoding="utf-8",
+        )
+        description = f"Isolated RASMapper call {operation!r}"
+        result = _launch_rasmapper_worker(
+            install, ["--request", str(request_path)], cwd=Path(cwd),
+            description=description,
+        )
+        response = None
+        response_error = None
+        if response_path.exists():
+            try:
+                response = json.loads(response_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:  # JSONDecodeError is a ValueError
+                response_error = exc
+            if response is not None and not isinstance(response, dict):
+                response = None
+                response_error = TypeError("response is not a JSON object")
+    stdout, stderr = result.stdout or "", result.stderr or ""
+    if response and response.get("status") == "ok":
+        if result.returncode != 0:
+            # The operation finished and reported success; a later failure,
+            # e.g. during .NET runtime shutdown, does not undo its file writes.
+            logger.warning(
+                "%s reported success but the worker exited with code %s.",
+                description,
+                result.returncode,
+            )
+        if stdout.strip():
+            logger.debug("%s", stdout.strip())
+        return response["result"]
+    if response and response.get("status") == "error":
+        passthrough = _WORKER_PASSTHROUGH_ERRORS.get(response.get("error_type"))
+        if passthrough is not None:
+            raise passthrough(response.get("message", ""))
+        message = f"{response.get('error_type')}: {response.get('message')}"
+    elif response_error is not None:
+        message = (
+            f"unreadable worker response ({type(response_error).__name__}: "
+            f"{response_error}), exit code {result.returncode}"
+        )
+    else:
+        import_error = _worker_import_error(stderr)
+        if import_error is not None:
+            raise ImportError(import_error)
+        message = native_failure_message(stdout, stderr) or (
+            f"exit code {result.returncode} without a worker response"
+        )
+    raise RuntimeError(
+        f"{description} failed in the HEC-RAS runtime at {Path(install)}: "
+        f"{message}\nWorker stderr (last lines):\n{_output_tail(stderr or stdout)}"
+    )
+
+
 def _run_property_tables_worker(
     install: Path, geometry_hdf_path: Path, *, calibration_source: Path | None = None,
     bc_types_receipt: Path | None = None,
 ) -> None:
     """Keep HEC-RAS's native HDF5 runtime separate from h5py's loaded DLLs."""
-    from ._gdal_runtime import configure_rasmapper_gdal_bridge
-    from ._native_worker_environment import worker_environment
-
     # Normalize in the caller's cwd before the subprocess changes directory.
     # absolute() preserves mapped drives, unlike resolve() on Windows.
-    install = Path(install).absolute()
     geometry_hdf_path = Path(geometry_hdf_path).absolute()
-    configure_rasmapper_gdal_bridge(install)
-    worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
-    command = [sys.executable, "-I", str(worker), str(install), str(geometry_hdf_path)]
+    arguments = [str(geometry_hdf_path)]
     if calibration_source is not None:
         if bc_types_receipt is not None:
             raise ValueError("Native calibration and BC classification are separate operations.")
-        command.append(str(Path(calibration_source).absolute()))
+        arguments.append(str(Path(calibration_source).absolute()))
     if bc_types_receipt is not None:
-        command.extend(("--bc-types", str(Path(bc_types_receipt).absolute())))
-    try:
-        result = subprocess.run(
-            command,
-            cwd=str(geometry_hdf_path.parent),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1800,
-            check=False,
-            env=worker_environment(1),
+        arguments.extend(("--bc-types", str(Path(bc_types_receipt).absolute())))
+    result = _launch_rasmapper_worker(
+        install,
+        arguments,
+        cwd=geometry_hdf_path.parent,
+        description="Native property-table computation",
+    )
+    failure = native_failure_message(result.stdout or "", result.stderr or "")
+    if result.returncode != 0 or failure:
+        detail = (
+            failure or (result.stderr or result.stdout or "").strip()
+            or f"exit {result.returncode}"
         )
-    except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            "Native property-table computation exceeded 1800 seconds."
-        ) from exc
-    if result.returncode != 0:
-        raise RuntimeError(
-            "Native property-table computation failed in the isolated HEC-RAS runtime: "
-            + (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+            "Native property-table computation failed in the isolated HEC-RAS runtime. "
+            + detail
         )
     if result.stdout:
         logger.info("%s", result.stdout.strip())

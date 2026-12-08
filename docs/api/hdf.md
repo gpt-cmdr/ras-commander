@@ -324,9 +324,11 @@ endpoint ring, or selected repaired component.
 > **EXPERIMENTAL — not recommended for production or any other
 > non-experimental use.** HEC-RAS 7.0 April 2026 has been tested in one
 > Windows-preprocess/Linux-solve `*.p##.tmp.hdf` workflow. The exact
-> `HEC-RAS 7.0.1 June 2026` version is also accepted after native temporary-file
-> schema and write/readback qualification; its Linux solve after mutation
-> remains untested. All other HEC-RAS versions and workflows are untested. They are not general land-cover or geometry-authoring APIs.
+> `HEC-RAS 7.0.1 June 2026` and `HEC-RAS 7.0.2 October 2026` versions are also
+> accepted after native temporary-file schema and write/readback qualification;
+> their Linux solves after mutation remain untested. All other HEC-RAS versions
+> and workflows are untested. These are not general land-cover or
+> geometry-authoring APIs.
 
 The methods require `acknowledge_unsupported=True`, validate the exact
 temporary-result role and schema, retain a unique full-file backup, emit a
@@ -637,6 +639,92 @@ Synthetic HDFs created by focused tests are labeled test artifacts. Real-file
 integration uses pre-existing producer HDFs read-only and does not run HEC-RAS
 or generate model output; it generates only temporary derivative packages.
 
+### HdfSlim
+
+Lossless slim copies of finished 2D unsteady plan result HDFs. A slim copy keeps
+only the per-mesh time series that a policy names, re-chunks them for fast
+spatial and temporal reads, and copies everything else unchanged with the same
+dataset paths, so HDF readers and RAS Mapper open it like the original.
+
+- `plan(hdf_path, policy=None, extra_series=None)` - Read-only dry run: which
+  series would be kept and dropped per mesh, their stored sizes, and the scratch
+  space a slim needs
+- `slim(hdf_path, output_hdf, policy=None, extra_series=None, *,
+  manifest_path=None, workers=None, hash_source=True)` - Write the verified slim
+  copy and return its manifest
+- `verify(hdf_path, output_hdf, manifest)` - Re-check an existing slim copy
+  against its source and manifest
+- `get_policy(policy=None, extra_series=None, **overrides)` and
+  `list_presets()` - Resolve, validate and inspect policies
+
+Only the series under
+`Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/2D Flow Areas/<mesh>`
+are subject to the policy. Geometry, plan and event data, summary maxima,
+boundary-condition line series, other output blocks and all attributes are
+copied unchanged. Kept series are bit-identical to the source and stored in
+tiles of 16 time steps by 16,384 cells or faces with the HDF5 shuffle and
+deflate level 4 filters (configurable per policy).
+
+HEC-RAS writes hard links, for example property tables shared by
+`Geometry/Cross Sections` and `Geometry/GeomPreprocess`, one `Summary Output`
+group shared by several output blocks, and boundary-condition tables shared by
+a mesh's `Boundary Conditions` subgroup and the output block. These are kept as
+hard links: each object is copied once and its other paths link to the copy,
+and every path is verified. The manifest lists them under `hard_links`: each
+later `path` with its `target`, the first path to the same object in walk order
+(HDF5 link iteration order). A hard link is refused with
+`HDF_SLIM_UNSUPPORTED_LAYOUT` only at a path the policy acts on: the 2D series
+root or a group above it, a mesh group, or a dataset directly in a mesh group.
+Soft and external links are refused everywhere.
+
+The default `inundation-mapping` preset keeps, for every 2D flow area,
+`Water Surface` and `Face Flow` (or `Face Velocity` for a mesh without
+`Face Flow`), plus `Depth`, `Cell Cumulative Precipitation Depth` and
+`Cell Cumulative Excess Depth` whenever they are present. A user-defined policy
+is a mapping:
+
+```python
+from ras_commander import HdfSlim
+
+report = HdfSlim.plan("project.p03.hdf")  # nothing is written
+manifest = HdfSlim.slim(
+    "project.p03.hdf",
+    "slim/project.p03.hdf",
+    manifest_path="slim/project.p03.hdf_slim.json",
+)
+
+# Keep Water Surface and, where present, Cell Courant; drop every other series.
+custom = {"required": ["Water Surface"], "keep_if_present": ["Cell Courant"]}
+HdfSlim.slim("project.p03.hdf", "slim/project.p03.ws.hdf", custom)
+```
+
+Policy keys are `required`, `keep_if_present`, `fallbacks` (a required series
+mapped to a substitute kept when the required one is absent), `extra_series`
+(additional required series), `time_chunk_steps`, `space_chunk_size` and
+`deflate_level`. A manifest's `policy` object can be passed back unchanged.
+
+The source is opened read-only. The copy is written as `<output>.partial`,
+every non-dropped source path is compared with it (shape, dtype, attributes,
+exact bytes and hard-link identity), and only then is it renamed. On any failure neither file
+remains, and `HdfSlimError.reason_code` gives a stable `HDF_SLIM_*` code. The
+manifest (schema `ras-commander-hdf-slim/v1`) records the policy, every dropped
+and re-chunked dataset with its chunks and filters, the source and output
+names, sizes and SHA-256 values (never host paths), the verification result,
+and the software versions, including `implementation_sha256` of the engine file.
+
+The same operation is available from the command line:
+
+```bash
+python -m ras_commander.hdf.HdfSlim project.p03.hdf slim/project.p03.hdf \
+    --manifest slim/project.p03.hdf_slim.json
+python -m ras_commander.hdf.HdfSlim project.p03.hdf --dry-run
+```
+
+Exit codes are 0 for a completed slim, 1 for a failed one and 2 for bad
+arguments, policy or input; a manifest is written in every case. Values, units,
+CRS and vertical datum are never converted. A slim copy is a storage
+optimization, not hydraulic review of the results.
+
 ## Plan Results
 
 ### HdfResultsPlan
@@ -696,6 +784,9 @@ Structure geometry and SA/2D connections.
 - `list_sa2d_connections(hdf_path, *, ras_object=None)` - List SA/2D connections with time-series results
 - `get_structures(hdf_path, datetime_to_str=False)` - Structure geometry and available attributes as a GeoDataFrame
 - `get_geom_structures_attrs(hdf_path)` - Stored geometry structure attributes as a DataFrame
+- `get_bridge_coefficients(hdf_path)` - Every stored bridge coefficient set, one row per set.
+  A Multiple Opening structure may store one set per bridge opening; HEC-RAS applies the
+  first set to openings without their own. `get_structures` joins that first set.
 - `get_storage_area_polygons(hdf_path, *, ras_object=None)` - Extract storage
   area polygons and attributes from geometry or plan HDF files, including
   multi-ring polygons with interior rings; returns an empty GeoDataFrame when no
@@ -865,8 +956,10 @@ Ras Commander never hand-authors or selectively deletes
 - `get_significant_mukeys(hdf_path, threshold)` - Identify mukeys above percentage threshold
 - `calculate_total_significant_percentage(hdf_path)` - Compute total coverage
 - `get_infiltration_parameters(hdf_path=None, mukey=None, ras_object=None)` - Get
-  parameters for a specific mukey, with the same optional `rasmap_df` lookup
-- `calculate_weighted_parameters(hdf_path)` - Compute weighted average parameters
+  the `Variables` row of one infiltration-layer class (a soil class, or
+  `"<land cover> : <soil>"` for combined layers), keyed by the method's HEC-RAS
+  parameter names, with the same optional `rasmap_df` lookup
+- `calculate_weighted_parameters(soil_stats, infiltration_params)` - Compute weighted average parameters
 
 **Data Export:**
 
@@ -883,6 +976,7 @@ Land-cover sidecar and final Manning's n extraction.
 - `get_preprocessed_mannings_n(hdf_path)` - Read preprocessed cell-center Manning's n values from geometry HDF
 - `audit_final_mannings_n(hdf_path, ...)` - Strictly audit solver-owned final cell/face Manning arrays
 - `estimate_final_mannings_raster(hdf_path, ...)` - Build a non-authoritative visualization estimate
+- `export_final_mannings_raster(hdf_path, output_tif_path, ...)` - Write RAS Mapper's Final n Values raster without HEC-RAS (fast-hdf engine; pure 2D geometries, other layouts are refused)
 
 Compatibility mappings are retained through v1.1.x and will not be removed
 before v1.2.0:
@@ -989,6 +1083,29 @@ passes them to freestiler's Rust core, without building per-cell Python geometry
 objects. Each feature retains `mesh_name` and `cell_id`; IDs are not renumbered
 when a source cell has no polygon. Tile feature identifiers are independently
 unique across meshes.
+
+`fast_hdf.packed_meshes` has an h5py path. With `backend="h5py"`, without the
+extension, or (in `auto` mode) after any native failure, it packs the exterior
+rings of the reference polygonizer (`HdfMesh.get_mesh_cell_polygons` with
+`engine="h5py"`). Both paths return float64 `coordinates`, int64 ring
+`offsets` and int64 `cell_ids`; each ring is closed, clockwise and starts at
+the cell's first listed face. On the BaldEagleCrkMulti2D and Muncie example
+geometries (13 files, about 210,000 cells) the two paths are byte-identical.
+The h5py path was 4 to 40 times slower on those files. Cells with fewer than three
+faces are omitted on both paths. A cell the native strict policy refuses (no
+polygon, more than one polygon, an invalid face span or reference, missing
+topology) raises `FastHdfError` on both paths.
+
+PMTiles export (`export_pmtiles`, `export_mesh_pmtiles`) has no h5py path:
+the tiler is part of the extension. Without it, both functions raise
+`FastHdfError` before any mesh is packed, and the message names the two
+supported routes: install the extension (`pip install ras-commander` on the
+wheel platforms, `pip install "ras-commander[fast]"` elsewhere), or write the
+cells to GeoParquet with `HdfMesh.get_mesh_cell_polygons(...).to_parquet(...)`
+and tile that file with `ras2cng pmtiles` (tippecanoe or the
+`ras2cng[freestiler]` extra). ras-commander does not import ras2cng, because
+ras2cng depends on ras-commander and its HDF mesh route calls
+`export_mesh_pmtiles` itself.
 
 `HdfMesh.get_mesh_cell_polygons(strict=True)` retains its diagnostic behavior.
 Automatic mode returns the native result only when its diagnostic records,
@@ -1148,7 +1265,7 @@ Routing policy:
 - **Attributes.** `fast_hdf.read_attrs(obj)` returns `{name: obj.attrs[name]}`
   in h5py's key order and `fast_hdf.read_attr(obj, name[, default])` returns
   one attribute (`obj.attrs[name]` / `obj.attrs.get(name, default)`), with
-  values rebuilt exactly from the engine's typed attributes (bridge API 11):
+  values rebuilt exactly from the engine's typed attributes (bridge API 11 or 12):
   numeric scalars/arrays in the stored dtype and byte order; bitfields as the
   unsigned integer of the same size and order; fixed strings with HDF5's
   NULLPAD conversion; an H5S_NULL dataspace as `h5py.Empty(dtype)`, never a
@@ -1405,6 +1522,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
       heading_level: 3
       show_source: false
       members:
+        - get_bridge_coefficients
         - get_connection_attachments
         - get_culvert_hydraulics
         - get_geom_structures_attrs
@@ -1578,6 +1696,23 @@ prerequisites and return contracts take precedence over abbreviated summaries.
         - export
         - inspect_result
 
+### HdfSlim source reference
+
+::: ras_commander.hdf.HdfSlim.HdfSlim
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+      members:
+        - get_policy
+        - list_presets
+        - plan
+        - slim
+        - verify
+        - write_manifest
+        - engine_path
+        - implementation_sha256
+
 ### HdfPipe source reference
 
 ::: ras_commander.hdf.HdfPipe.HdfPipe
@@ -1664,6 +1799,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
         - compare_base_vs_calibrated
         - compute_final_mannings_raster
         - estimate_final_mannings_raster
+        - export_final_mannings_raster
         - get_classification_polygons
         - get_landcover_association
         - get_landcover_raster_map

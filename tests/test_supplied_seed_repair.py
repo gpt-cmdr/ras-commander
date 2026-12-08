@@ -475,3 +475,137 @@ def test_native_cookie_seed_repair_when_explicitly_enabled(tmp_path, pattern):
         assert plan.evidence["feature_audit"]["ok"]
         assert plan.evidence["native_constraint_count"] == 1
     assert GeomMesh.apply_computation_point_repair(plan).ok
+
+
+def _seed_only_preview(monkeypatch, calls, bad_seed=(85.0, 10.0), report_bad=True):
+    """Perimeter-connection error while ``bad_seed`` is present; record each ratio."""
+
+    def preview(perimeter, seeds, constraints, ratio, ns):
+        calls.append(float(ratio))
+        coords = [(p.X, p.Y) for p in seeds]
+        repaired = (20, 30) in coords
+        bad = [i for i, c in enumerate(coords) if c == bad_seed]
+        return SimpleNamespace(
+            NonVirtualCellCount=len(seeds),
+            CellFacesCount=lambda i: 9 if not repaired and i == 0 else 4,
+            MeshCompletionState=Status.FacePerimeterConnectionError
+            if bad
+            else Status.Complete,
+            BadIndexes=bad if report_bad else [],
+        )
+
+    monkeypatch.setattr(gm, "_compute_mesh", preview)
+
+
+def test_seed_only_removes_flagged_seed_and_keeps_perimeter(setup, monkeypatch):
+    path, install, ras = setup
+    original = path.read_bytes()
+    calls = []
+    _seed_only_preview(monkeypatch, calls)
+    plan = GeomMesh.plan_computation_point_repair(
+        path,
+        [[20, 70], [85, 10]],
+        mesh_name="Area",
+        hecras_dir=install,
+        ras_object=ras,
+        max_parent_seed_loss_fraction=0.5,
+        seed_only=True,
+    )
+    assert path.read_bytes() == original
+    evidence = plan.to_dict()
+    assert evidence["mode"] == "seed_only"
+    assert evidence["validation_ratios"] == [0.05]
+    assert evidence["ratio_source"].startswith("HEC-RAS default")
+    assert set(calls) == {0.05}
+    assert evidence["added_points"] == [[20.0, 30.0]]
+    assert evidence["dropped_parent_points"] == [[85.0, 10.0]]
+    assert evidence["perimeter_rounds"][0]["removed_seeds"] == [[85.0, 10.0]]
+    assert "removed_vertices" not in evidence["perimeter_rounds"][0]
+    assert evidence["perimeter_after"] == evidence["perimeter_before"]
+    assert evidence["area_lost"] == 0.0
+    GeomMesh.apply_computation_point_repair(plan)
+    perimeter = GeomStorage.get_storage_area_polygons(
+        path, exclude_2d=False
+    ).geometry.iloc[0]
+    assert perimeter.equals(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+
+
+def test_seed_only_validates_at_the_area_ratio_from_text(setup, monkeypatch):
+    path, install, ras = setup
+    GeomStorage.set_2d_flow_area_settings(path, "Area", min_face_length_ratio=0.1)
+    calls = []
+    _seed_only_preview(monkeypatch, calls)
+    plan = GeomMesh.plan_computation_point_repair(
+        path,
+        [[20, 70]],
+        mesh_name="Area",
+        hecras_dir=install,
+        ras_object=ras,
+        seed_only=True,
+    )
+    evidence = plan.to_dict()
+    assert evidence["validation_ratios"] == [0.1]
+    assert evidence["ratio_source"].startswith("geometry text")
+    assert set(calls) == {0.1}
+
+
+def test_seed_only_never_edits_the_perimeter_without_flagged_seeds(setup, monkeypatch):
+    path, install, ras = setup
+    original = path.read_bytes()
+    _seed_only_preview(monkeypatch, [], report_bad=False)
+    with pytest.raises(RuntimeError, match="perimeter edits are disabled"):
+        GeomMesh.plan_computation_point_repair(
+            path,
+            [[20, 70], [85, 10]],
+            mesh_name="Area",
+            hecras_dir=install,
+            ras_object=ras,
+            max_parent_seed_loss_fraction=0.5,
+            seed_only=True,
+        )
+    assert path.read_bytes() == original
+    assert not list(path.parent.glob("*.bak*"))
+
+
+def test_default_mode_keeps_the_three_ratio_ladder(setup):
+    path, install, ras = setup
+    plan = GeomMesh.plan_computation_point_repair(
+        path,
+        [[20, 70], [85, 10]],
+        mesh_name="Area",
+        hecras_dir=install,
+        ras_object=ras,
+        max_parent_seed_loss_fraction=0.5,
+        max_area_loss_fraction=0.5,
+    )
+    evidence = plan.to_dict()
+    assert evidence["mode"] == "default"
+    assert evidence["validation_ratios"] == [0.0025, 0.05, 0.1]
+    assert evidence["ratio_source"] == "default preview ladder"
+
+
+def test_seed_only_does_not_audit_the_unchanged_authored_perimeter(setup, monkeypatch):
+    path, install, ras = setup
+    _seed_only_preview(monkeypatch, [])
+
+    def authored_breakline_outside(*args, **kwargs):
+        raise RuntimeError("Repaired perimeter excludes kept breakline Outside")
+
+    monkeypatch.setattr(repair_module, "_audit_text_features", authored_breakline_outside)
+    plan = GeomMesh.plan_computation_point_repair(
+        path,
+        [[20, 70]],
+        mesh_name="Area",
+        hecras_dir=install,
+        ras_object=ras,
+        seed_only=True,
+    )
+    assert plan.to_dict()["feature_audit"]["skipped"].startswith("perimeter unchanged")
+    with pytest.raises(RuntimeError, match="excludes kept breakline"):
+        GeomMesh.plan_computation_point_repair(
+            path,
+            [[20, 70]],
+            mesh_name="Area",
+            hecras_dir=install,
+            ras_object=ras,
+        )

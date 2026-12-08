@@ -198,9 +198,12 @@ def _load_native():
         except (ImportError, OSError) as exc:
             _native_state = (None, "The ras-commander-fast-hdf extension is unavailable", exc)
         else:
-            if getattr(module, "API_VERSION", None) != 11:
+            # API 12 adds legacy mesh layouts without changing the API 11
+            # signatures. Published API 11 wheels remain valid for their
+            # supported layouts; required-native reads still propagate refusals.
+            if getattr(module, "API_VERSION", None) not in (11, 12):
                 logger.warning("Ignoring incompatible ras-commander-fast-hdf extension")
-                _native_state = (None, "Incompatible ras-commander-fast-hdf API; version 11 is required", None)
+                _native_state = (None, "Incompatible ras-commander-fast-hdf API; version 11 or 12 is required", None)
             else:
                 _native_state = (module, None, None)
     return _native_state
@@ -263,7 +266,7 @@ def close_sessions(path=None):
     Omit path to close all cached files. Explicit HdfSession objects are owned
     by their caller and must be closed separately.
     """
-    resolved = None if path is None else str(Path(path).resolve())
+    resolved = None if path is None else _comparable(Path(path).resolve())
     # A file closed here may be replaced next (writers call this first): forget
     # the stats remembered for the current adapter read.
     _forget_stats()
@@ -271,7 +274,7 @@ def close_sessions(path=None):
     _fast_hdf_typed.clear_cache(path)
     with _sessions_lock:
         for key in list(_sessions):
-            if resolved is None or key[0] == resolved:
+            if resolved is None or _comparable(key[0]) == resolved:
                 session, _ = _sessions.pop(key)
                 _scoped_keys.discard(key)
                 session.close()
@@ -281,14 +284,46 @@ def release_native_sessions(*paths):
     """Close cached native sessions on ``paths`` before they are replaced, moved or renamed.
 
     A session opened inside a public call stays mapped until the outermost call
-    returns, and Windows refuses to replace or rename a mapped file. Writers call
-    this immediately before ``os.replace``/``shutil.move`` on both source and
-    destination. Their typed-result cache entries are dropped too. Paths without
-    a cached session (including non-HDF files) only clear that cache.
+    returns, and Windows refuses to replace or rename a mapped file - or a folder
+    that contains one. Writers call this immediately before ``os.replace``/
+    ``shutil.move`` on both source and destination; code that renames, moves or
+    removes a project folder passes the folder, which releases every session of a
+    file inside it. Their typed-result cache entries are dropped too. Paths
+    without a cached session (including non-HDF files) only clear that cache.
+    Released files are reopened by the next read; values do not change.
     """
     for path in paths:
-        if path is not None:
+        if path is None:
+            continue
+        if Path(path).is_dir():
+            _release_tree(path)
+        else:
             close_sessions(path)
+
+
+def _comparable(path):
+    """``path`` (a resolved path string) without a Windows extended-length prefix,
+    case-normalised, so ``\\\\?\\D:\\x`` and ``D:\\x`` compare equal."""
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return os.path.normcase(text)
+
+
+def _release_tree(root):
+    """Close the cached sessions and typed results of every file under ``root``."""
+    prefix = _comparable(Path(root).resolve()).rstrip("\\/") + os.sep
+    _forget_stats()
+    from . import _fast_hdf_typed
+    _fast_hdf_typed.clear_cache_under(root)
+    with _sessions_lock:
+        for key in list(_sessions):
+            if _comparable(key[0]).startswith(prefix):
+                session, _ = _sessions.pop(key)
+                _scoped_keys.discard(key)
+                session.close()
 
 
 def _resolved(path):
@@ -380,10 +415,14 @@ def _typed_source(module, path):
         return session
 
 
+# Typed entry points whose ``path`` argument is a plain path, not a session source.
+_PATH_ONLY_TYPED = frozenset({"read_structure_series"})
+
+
 @_one_read
 def typed_call(module, path, name, *args, **kwargs):
     """Call the path-based engine entry point ``name`` on ``path`` (see :func:`_typed_source`)."""
-    source = _typed_source(module, path)
+    source = path if name in _PATH_ONLY_TYPED else _typed_source(module, path)
     function = getattr(module, name)
     if source is path:
         return function(path, *args, **kwargs)
@@ -1103,20 +1142,87 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
     return result
 
 
+# Reference diagnostic statuses that the native assembler rejects (strict ring
+# policy) or cannot read. Cells with fewer than three faces
+# (``insufficient_faces``) or none (``zero_faces``, status ``omitted``) are
+# omitted by both paths without an error.
+_PACKED_REFERENCE_REJECTS = frozenset({"omitted", "ambiguous", "not_present", "read_error"})
+_PACKED_REFERENCE_SKIPS = frozenset({"insufficient_faces", "zero_faces"})
+
+
+def _reference_packed_meshes(hdf, names):
+    """h5py fallback for :func:`packed_meshes`, built from the reference polygonizer.
+
+    The cells are the ones :meth:`HdfMesh.get_mesh_cell_polygons` returns with
+    ``engine="h5py"``, and each ring is that polygon's exterior coordinates
+    (closed, clockwise, starting at the first listed face). The native
+    assembler follows the same ring-order contract, so on supported layouts
+    both paths return byte-identical buffers. Every cell the native strict
+    policy refuses (no polygon, several polygons, an invalid face span or
+    reference, missing topology, a read error, a polygon with holes) raises
+    :class:`FastHdfError`; no ring or cell is invented.
+    """
+    import shapely
+    from .hdf.HdfMesh import HdfMesh
+    source = Path(os.fsdecode(hdf.filename))
+    with backend_scope("python"):
+        polygons = HdfMesh._reference_mesh_cell_polygons(source, strict=False, backend="python")
+    selected = set(names)
+    for record in polygons.attrs.get("cell_polygon_diagnostics", ()):
+        if record["mesh_name"] is not None and record["mesh_name"] not in selected:
+            continue
+        if (record["status"] in _PACKED_REFERENCE_REJECTS
+                and record["reason_code"] not in _PACKED_REFERENCE_SKIPS):
+            raise FastHdfError(
+                f"Reference mesh assembly failed for {source} mesh {record['mesh_name']!r} "
+                f"cell {record['cell_id']}: {record['status']} ({record['reason_code']})")
+    result = {}
+    mesh_column = polygons["mesh_name"].to_numpy() if len(polygons) else np.empty(0, dtype=object)
+    for name in names:
+        rows = polygons[mesh_column == name] if len(polygons) else polygons
+        geometries = np.asarray(rows.geometry.values if len(rows) else [], dtype=object)
+        if len(geometries) and (shapely.get_num_interior_rings(geometries) > 0).any():
+            raise FastHdfError(f"Reference mesh {name!r} in {source} has a cell polygon "
+                               "with holes; packed buffers hold one exterior ring per cell")
+        exteriors = shapely.get_exterior_ring(geometries) if len(geometries) else geometries
+        coordinates = (shapely.get_coordinates(exteriors) if len(exteriors)
+                       else np.empty((0, 2), dtype=np.float64))
+        lengths = (shapely.get_num_coordinates(exteriors) if len(exteriors)
+                   else np.empty(0, dtype=np.int64))
+        offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
+        np.cumsum(lengths, out=offsets[1:])
+        result[name] = {
+            "coordinates": np.ascontiguousarray(coordinates, dtype=np.float64),
+            "offsets": offsets,
+            "cell_ids": np.ascontiguousarray(
+                rows["cell_id"].to_numpy() if len(rows) else [], dtype=np.int64),
+        }
+    return result
+
+
 @log_call
 @_one_read
 def packed_meshes(hdf_path, *, mesh_names=None, backend="auto", threads=None):
-    """Return native packed polygon buffers keyed by mesh name.
+    """Return packed polygon buffers keyed by mesh name.
 
-    Each entry contains coordinates (N, 2), ring offsets (C+1), and original
-    cell IDs (C). Unsupported topology raises; no ring or cell is invented.
-    This task API requires the optional extension, including in auto mode.
+    Each entry contains ``coordinates`` (float64, N by 2), ring ``offsets``
+    (int64, C+1) and original ``cell_ids`` (int64, C). Ring ``i`` is
+    ``coordinates[offsets[i]:offsets[i + 1]]``: closed, clockwise, starting
+    at the first listed face of the cell, every face perimeter vertex kept.
+    Cells with fewer than three faces are omitted; unsupported topology
+    raises :class:`FastHdfError`. No ring or cell is invented.
+
+    ``backend``: ``"native"`` requires the Rust extension. ``"h5py"`` packs the
+    rings of the reference polygonizer
+    (:meth:`HdfMesh.get_mesh_cell_polygons` with ``engine="h5py"``).
+    ``"auto"`` uses the extension when it is installed and falls back to the
+    h5py path on any native failure. On supported layouts both paths return
+    byte-identical buffers; the h5py path is much slower on large meshes.
+    ``threads`` bounds native parallelism and is ignored by the h5py path.
     """
     from .hdf.HdfMesh import HdfMesh
     mode, threads = _mode(backend), _threads(threads)
     module = _native(mode)
-    if module is None:
-        raise FastHdfError("Packed mesh extraction requires the enabled Rust extension")
     context = nullcontext(hdf_path) if isinstance(hdf_path, h5py.File) else h5py.File(Path(hdf_path), "r")
     with context as hdf:
         names = HdfMesh.get_mesh_area_names(hdf.filename)
@@ -1126,12 +1232,16 @@ def packed_meshes(hdf_path, *, mesh_names=None, backend="auto", threads=None):
             if missing:
                 raise ValueError(f"Unknown mesh areas: {sorted(missing)}")
             names = list(dict.fromkeys(requested))
-        try:
-            return {name: _assemble(hdf, name, module, backend, threads) for name in names}
-        except Exception as exc:
-            if isinstance(exc, FastHdfError):
-                raise
-            raise FastHdfError(f"Native mesh assembly failed for {hdf.filename}: {exc}") from exc
+        if module is not None:
+            try:
+                return {name: _assemble(hdf, name, module, backend, threads) for name in names}
+            except Exception as exc:
+                if mode != "auto":
+                    if isinstance(exc, FastHdfError):
+                        raise
+                    raise FastHdfError(f"Native mesh assembly failed for {hdf.filename}: {exc}") from exc
+                logger.debug("h5py packed meshes for %s after native failure: %s", hdf.filename, exc)
+        return _reference_packed_meshes(hdf, names)
 
 
 @_one_read
@@ -1462,6 +1572,41 @@ def _pmtiles_column(value, count, name, module):
     return _property_values(value, count, name)
 
 
+def _pmtiles_requirement(mode):
+    """The error message for a PMTiles export without the native tiler."""
+    if mode == "python":
+        reason = "the h5py backend was selected (backend or RAS_COMMANDER_FAST_HDF)"
+    else:
+        reason = _load_native()[1] or "The ras-commander-fast-hdf extension is unavailable"
+        reason = reason[:1].lower() + reason[1:]
+    return (
+        f"Direct PMTiles export needs the native ras-commander-fast-hdf tiler, but {reason}. "
+        "Option 1: install the extension. `pip install ras-commander` includes it on "
+        "Windows x64, Linux x64 and macOS arm64; elsewhere `pip install \"ras-commander[fast]\"` "
+        "builds it from source (needs Rust). Option 2: write the cells with "
+        "`HdfMesh.get_mesh_cell_polygons(hdf, engine=\"h5py\").to_parquet(\"cells.parquet\")` "
+        "and tile that GeoParquet with ras2cng (`pip install ras2cng`, plus "
+        "tippecanoe or the `ras2cng[freestiler]` extra; then "
+        "`ras2cng pmtiles cells.parquet cells.pmtiles`). ras2cng's HDF mesh route calls this "
+        "exporter, so it also needs the extension.")
+
+
+def _pmtiles_engine(mode):
+    """The native module for PMTiles export, or :class:`FastHdfError` with guidance.
+
+    There is no h5py tiler in ras-commander; a PMTiles writer would be a heavy
+    core dependency. ras2cng depends on ras-commander, so ras-commander does not
+    import it; the error names both supported routes instead.
+    """
+    try:
+        module = _native(mode)
+    except FastHdfError as exc:
+        raise FastHdfError(_pmtiles_requirement(mode)) from exc
+    if module is None:
+        raise FastHdfError(_pmtiles_requirement(mode))
+    return module
+
+
 @log_call
 def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
                    min_zoom=0, max_zoom=12, backend="auto", threads=None):
@@ -1486,9 +1631,7 @@ def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
     """
     from pyproj import CRS, Transformer
     mode, threads = _mode(backend), _threads(threads)
-    module = _native(mode)
-    if module is None:
-        raise FastHdfError("Direct PMTiles export requires the enabled Rust extension")
+    module = _pmtiles_engine(mode)
     if isinstance(min_zoom, bool) or isinstance(max_zoom, bool):
         raise ValueError("Zoom levels must be integers")
     min_zoom, max_zoom = operator.index(min_zoom), operator.index(max_zoom)
@@ -1609,6 +1752,9 @@ def export_mesh_pmtiles(hdf_path, output_path, *, mesh_names=None, properties=No
                 and os.path.samefile(source_path, destination))):
         raise ValueError("PMTiles output must not overwrite the source HDF file")
     from .hdf.HdfBase import HdfBase
+    # Fail before packing the meshes (the h5py packing path is slow on large
+    # meshes) when no native tiler can write the archive.
+    _pmtiles_engine(_mode(backend))
     meshes = packed_meshes(hdf_path, mesh_names=mesh_names, backend=backend, threads=threads)
     properties = {} if properties is None else properties
     unknown = set(properties) - set(meshes)

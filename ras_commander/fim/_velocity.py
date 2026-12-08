@@ -15,6 +15,104 @@ from pathlib import Path
 import numpy as np
 
 METHOD_ID = "rasmapper-sloping-velocity/0"
+DERIVED_METHOD_ID = "rasmapper-depth-velocity-products/1"
+#: slopingPretty velocity, per-time derived products and their Max, qualified with
+#: the slopingPretty options listed in ``velocity_with_faces_options``.
+WITH_FACES_METHOD_ID = "rasmapper-with-faces-velocity-derived/1"
+#: Derived products in engine stream order.
+DERIVED = ("depth_x_velocity", "depth_x_velocity_squared", "froude")
+#: RAS Mapper's float32 gravity constants (``SharedData.GravityUSC``/``GravitySI``).
+GRAVITY = {"US Customary": 32.174, "SI Units": 9.80665}
+VELOCITY_DEPTHS = ("rendered", "horizontal")
+
+
+def validate_products(derived_products, velocity_depth) -> tuple:
+    """Return derived products as a tuple after checking names and the depth mode."""
+    if velocity_depth not in VELOCITY_DEPTHS:
+        raise ValueError(f"velocity_depth must be one of {VELOCITY_DEPTHS}")
+    if isinstance(derived_products, str):
+        raise ValueError("derived_products must be a sequence of product names")
+    products = tuple(derived_products or ())
+    if len(set(products)) != len(products) or any(p not in DERIVED for p in products):
+        raise ValueError(f"derived_products must be unique names from {DERIVED}")
+    return products
+
+
+def gravity(hdf: Path) -> float:
+    """RAS Mapper's gravity constant for the plan's unit system."""
+    import h5py
+
+    with h5py.File(hdf, "r") as source:
+        units = source.attrs.get("Units System")
+    if isinstance(units, bytes):
+        units = units.decode()
+    if units not in GRAVITY:
+        from .errors import FimUnsupportedError
+
+        raise FimUnsupportedError(f"unknown plan unit system {units!r}; Froude needs gravity")
+    return GRAVITY[units]
+
+
+def with_faces_options(method: dict) -> tuple:
+    """slopingPretty options the engine qualifies velocity and derived products with.
+
+    Empty unless the sloping method advertises ``velocity_with_faces``
+    (``rasmapper-with-faces-velocity-derived/1``); then the names in
+    ``velocity_with_faces_options`` (``reduce_shallow_to_horizontal``,
+    ``use_depth_weighted_faces``).
+    """
+    if method.get("velocity_with_faces") != WITH_FACES_METHOD_ID:
+        return ()
+    return tuple(method.get("velocity_with_faces_options") or ())
+
+
+def require_engine(
+    method: dict, render_mode: str, velocity_depth: str, products, *,
+    reduce_shallow_to_horizontal: bool = False, use_depth_weighted_faces: bool = False,
+) -> None:
+    """Check the engine advertises what a velocity request needs."""
+    from .errors import FimUnsupportedError
+
+    requested = tuple(
+        name for name, on in (
+            ("reduce_shallow_to_horizontal", reduce_shallow_to_horizontal),
+            ("use_depth_weighted_faces", use_depth_weighted_faces),
+        ) if on
+    )
+    missing = [name for name in requested if name not in with_faces_options(method)]
+    if missing:
+        raise FimUnsupportedError(
+            f"engine does not advertise {WITH_FACES_METHOD_ID} with {missing}; velocity "
+            "with slopingPretty options needs a newer ras-commander-fast-map"
+        )
+
+    if method.get("velocity") != METHOD_ID:
+        raise FimUnsupportedError(
+            f"engine sloping method lacks {METHOD_ID}; install ras-commander-fast-map "
+            "with velocity support"
+        )
+    if render_mode != "sloping" and render_mode not in (method.get("velocity_render_modes") or ()):
+        raise FimUnsupportedError(
+            f"engine does not advertise velocity for render_mode={render_mode!r} "
+            "(velocity_render_modes); install a newer ras-commander-fast-map"
+        )
+    if velocity_depth != "rendered" and velocity_depth not in (method.get("velocity_depth") or ()):
+        raise FimUnsupportedError("engine does not advertise velocity_depth='horizontal'")
+    if products and (
+        method.get("derived_method_id") != DERIVED_METHOD_ID
+        or not set(products) <= set(method.get("derived_products") or ())
+    ):
+        raise FimUnsupportedError(
+            f"engine does not advertise {DERIVED_METHOD_ID} for {list(products)}"
+        )
+
+
+def derived_path(folder: Path, profile: str, product: str) -> Path:
+    return Path(folder) / f"13_{profile}_{product}.tif"
+
+
+def max_derived_path(folder: Path, product: str) -> Path:
+    return Path(folder) / f"14_max_{product}.tif"
 
 
 def polyline_lengths(normals, facepoints, face_facepoints, perimeter_info, perimeter_values):
