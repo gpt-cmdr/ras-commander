@@ -46,6 +46,7 @@ jobs:
           tests/test_property_tables_worker.py
           tests/test_rasprocess_geometry_completion_markers.py
           tests/test_mesh_quality_coverage.py
+          tests/test_geom_mesh_fix_bc_conflicts_global.py
           tests/test_geom_mesh.py
           tests/test_geom_mesh_premesh_policy.py
           tests/test_mannings_region_recovery.py

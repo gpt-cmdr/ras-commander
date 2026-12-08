@@ -1283,7 +1283,8 @@ def _iter_bc_flow_area_groups(hf):
     Used only by :meth:`GeomMesh.fix_bc_conflicts`. HEC-RAS does not write
     per-area ``BC Lines`` groups (it keeps 2D BC lines in
     ``Geometry/Boundary Condition Lines``, read by
-    :meth:`GeomMesh.detect_bc_conflicts`), so real files yield nothing here.
+    :meth:`GeomMesh.detect_bc_conflicts`); ``fix_bc_conflicts`` rejects files
+    whose global table holds BC lines before calling this helper.
     """
     root_key = "Geometry/2D Flow Areas"
     if root_key not in hf:
@@ -1372,6 +1373,17 @@ def _read_bc_lines_by_area(hf) -> dict[str, list]:
             }
         )
     return by_area
+
+
+def _global_bc_line_count(hf) -> int:
+    """Number of BC lines in ``Geometry/Boundary Condition Lines`` (0 if absent)."""
+    if _BC_LINES_GROUP not in hf:
+        return 0
+    group = hf[_BC_LINES_GROUP]
+    if "Attributes" not in group:
+        return 0
+    shape = group["Attributes"].shape
+    return int(shape[0]) if shape else 0
 
 
 def _read_normal_depth_bc_lines(hf) -> set:
@@ -7170,12 +7182,14 @@ class GeomMesh:
         Detect and fix BC conflicts by trimming overlapping BC endpoints.
 
         .. warning::
-            This method reads and writes the old per-area
+            This method reads and writes only the old per-area
             ``Geometry/2D Flow Areas/<area>/BC Lines`` layout. HEC-RAS 6.x and
             7.x geometry HDFs store 2D boundary condition lines in
-            ``Geometry/Boundary Condition Lines`` instead, so on those files it
-            finds no conflicts and changes nothing (an empty ``BCFixResult``).
-            Use :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
+            ``Geometry/Boundary Condition Lines`` instead. When that table
+            holds any BC line, this method raises ``NotImplementedError``
+            before reading or writing anything, in dry-run mode too, rather
+            than return a misleading empty ``BCFixResult``. Use
+            :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
             6.x/7.x geometry.
 
         Prefers trimming Normal Depth BCs (least sensitive to endpoint placement).
@@ -7192,6 +7206,11 @@ class GeomMesh:
 
         Returns:
             BCFixResult with conflicts_found, conflicts_fixed, unresolvable.
+
+        Raises:
+            NotImplementedError: ``Geometry/Boundary Condition Lines`` holds
+                one or more BC lines (the layout HEC-RAS writes). The file is
+                left unchanged; use :meth:`detect_bc_conflicts` for detection.
         """
         import h5py
         from math import hypot
@@ -7203,6 +7222,18 @@ class GeomMesh:
         geom_hdf_path = str(geom_hdf_path)
         area_results = []
         with h5py.File(geom_hdf_path, "r") as hf:
+            global_count = _global_bc_line_count(hf)
+            if global_count:
+                raise NotImplementedError(
+                    f"fix_bc_conflicts cannot repair {geom_hdf_path}: its "
+                    f"{global_count} BC line(s) are stored in "
+                    f"'{_BC_LINES_GROUP}', the layout HEC-RAS writes, and this "
+                    "method only reads and writes per-area "
+                    "'Geometry/2D Flow Areas/<area>/BC Lines' groups. No "
+                    "conflict assessment or repair was performed and the file "
+                    "is unchanged. Use GeomMesh.detect_bc_conflicts() to "
+                    "detect conflicts in this layout."
+                )
             for area_group in _iter_bc_flow_area_groups(hf):
                 bcs = _read_bc_features(area_group, ShapelyLine)
                 if not bcs:

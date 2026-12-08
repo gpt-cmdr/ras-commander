@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
+  HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
+  `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.
+  `fix_bc_conflicts` only reads and writes per-area
+  `Geometry/2D Flow Areas/<area>/BC Lines` groups, so on those files it
+  returned an empty `BCFixResult` that looked like "no conflicts". When the
+  global table holds any BC line it now raises `NotImplementedError` before
+  reading or writing anything, in dry-run mode too, and the file is
+  unchanged. Callers that relied on the empty result must catch the error or
+  use `detect_bc_conflicts`. Per-area inputs and `detect_bc_conflicts` are
+  unchanged.
+
 - **`RasUtils.relocate_project_reference` rewrites one delivered plan path.**
   On a caller-owned project copy, it changes exactly one `Plan File=` record
   (for example `Plan File=.\delivered\Model.p01`) to the canonical
