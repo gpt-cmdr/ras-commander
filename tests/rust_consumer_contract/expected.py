@@ -1,7 +1,8 @@
-"""Explicit API11 full-feature native entrypoint contract (78); additions require review."""
+"""Explicit API11 full-feature native entrypoint contract (85); additions require review."""
 EXPECTED = {
     # Test hook: panics inside the boundary guard (contained as FastHdfPanicError).
-    "_panic_for_test": ("function", None, "src/python/panic_guard.rs"),
+    # Only in builds with the engine's test-hooks feature (after 0.2.4).
+    "_panic_for_test": ("function", "test-hooks", "src/python/mod.rs"),
     "HdfSession": ("class", None, "src/python/session.rs"),
     "mesh_summary_inventory": ("function", None, "src/python/fim.rs"),
     "mesh_series_inventory": ("function", None, "src/python/fim.rs"),
@@ -44,6 +45,8 @@ EXPECTED = {
     "reference_point_geometry": ("function", None, "src/python/wave3.rs"),
     "classification_catalogue": ("function", None, "src/python/wave3.rs"),
     "stored_family_index": ("function", None, "src/python/wave3.rs"),
+    # Additive within API 11 (engine 0.2.3): HdfMesh.get_mesh_corner_elevations.
+    "mesh_corner_elevations": ("function", None, "src/python/wave3.rs"),
 
     "structure_inventory": ("function", None, "src/python/structures.rs"),
     "read_structure_series": ("function", None, "src/python/structures.rs"),
@@ -57,6 +60,15 @@ EXPECTED = {
     "export_ipc_file": ("function", "exports-arrow", "src/python/mod.rs"),
     "validate_export_wkb": ("function", "exports-arrow", "src/python/mod.rs"),
     "export_pmtiles_ipc_file": ("function", "exports-pmtiles", "src/python/mod.rs"),
+    # Additive within API 11 (engine 0.3.0): Arrow layer stream (release wheels build python-arrow).
+    # Engine 0.3.0 removed export_geoparquet_ipc_files (the GeoParquet archive profile moved to terrio).
+    "arrow_layer": ("function", "python-arrow", "src/python/arrow_stream.rs"),
+    "layer_catalog": ("function", "python-arrow", "src/python/arrow_stream.rs"),
+    "ArrowLayer": ("class", "python-arrow", "src/python/arrow_stream.rs"),
+    # Additive within API 11 (engine 0.3.0): RAS Mapper Final n Values and precipitation grids.
+    "FinalManningsModel": ("class", None, "src/python/land_cover.rs"),
+    "PrecipitationSteps": ("class", None, "src/python/land_cover.rs"),
+    "precipitation_grid_info": ("function", None, "src/python/land_cover.rs"),
     "NativeAnalysis": ("class", None, "src/python/fluvial_bindings.rs"),
     "assemble_rings": ("function", None, "src/python/fluvial_bindings.rs"),
     "face_graph": ("function", None, "src/python/fluvial_bindings.rs"),

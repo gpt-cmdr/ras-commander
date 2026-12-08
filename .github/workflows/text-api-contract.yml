@@ -1,5 +1,9 @@
 name: Text API contract
 
+# Every job runs on CLB's self-hosted Slurm runners (clb-ci-linux,
+# clb-ci-windows). There is no GitHub-hosted fallback: pull requests from
+# forks skip these jobs (shown as skipped), and a maintainer runs the checks
+# from a branch in this repository instead.
 on:
   pull_request:
   push:
@@ -11,7 +15,8 @@ permissions:
 
 jobs:
   text-api:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     strategy:
       fail-fast: false
       matrix:
@@ -24,23 +29,34 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install public library and focused test runner
-        run: python -m pip install -e . pytest geopandas 'shapely>=2.0' xarray requests rasterio psutil
+        run: python -m pip install -e . pytest geopandas 'shapely>=2.0' xarray requests rasterio psutil scipy tqdm nbformat
       - name: Check text API and geometry write safety
         run: >-
           python -m pytest tests/ras_text_read_only_test.py
           tests/test_geom_storage_record_preservation.py
           tests/test_geom_storage_2d_flow_area_writer.py
           tests/test_geom_storage_perimeter_serialization.py
+          tests/test_geom_storage_dropped_holes_warning.py
           tests/test_clear_geometry_infiltration.py
+          tests/test_clear_geometry_percent_impervious.py
+          tests/test_geometry_association_percent_impervious.py
+          tests/test_gdal_process_environment_isolation.py
           tests/test_geometry_association_inventory.py
           tests/test_area_association_sync.py
           tests/test_property_tables_worker.py
+          tests/test_rasprocess_geometry_completion_markers.py
           tests/test_mesh_quality_coverage.py
+          tests/test_geom_mesh_fix_bc_conflicts_global.py
+          tests/test_geom_mesh.py
+          tests/test_geom_mesh_premesh_policy.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py
+          tests/test_hdf_mesh_face_hydraulic_properties.py
           tests/test_rasunsteady_disable_meteorology.py
           tests/test_rasunsteady_constant_precipitation.py
+          tests/test_rasunsteady_inline_precision.py
+          tests/test_rasrestart_header.py
           tests/test_rasunsteady_remove_met_sources.py
           tests/test_rasunsteady_initial_flow_validation.py
           tests/test_rasunsteady_meteorology_transaction.py
@@ -52,11 +68,20 @@ jobs:
           tests/test_subdomain_split_lines.py
           tests/test_subdomain_breakouts.py
           tests/test_mesh_cell_subset_native.py
+          tests/test_fast_hdf_packed_fallback.py
           tests/test_geom_preprocessor_contract.py
+          tests/test_geom_mesh_1d_storage_area_metadata.py
+          tests/test_hdf_struc_bridge_coefficients.py
           tests/test_preprocess_process_inventory.py
+          tests/test_process_inspection.py
+          tests/test_process_inspection_event_writers.py
           tests/test_hdf_completion.py
+          tests/test_project_reference_relocation.py
           tests/test_hdf_followup_native_contract.py
           tests/test_stored_maps_native_contract.py
+          tests/test_soils_tiling.py
+          tests/ras_process_store_maps_output_path_test.py
+          tests/test_store_map_native_cpu_limit.py
           tests/test_precipitation_boundary_authoring.py
           tests/test_precip_native_contract.py
           tests/test_rasunsteady_precipitation_contract.py
@@ -73,8 +98,73 @@ jobs:
           tests/test_hdf_nonnewtonian_native_contract.py
           tests/test_hdf_coastal_native_contract.py
           tests/test_resultsparser_write_attr_precheck.py
-          tests/test_results_parser_fatal_records.py -q
+          tests/test_results_parser_fatal_records.py
+          tests/terrain_export_host_test.py -q
+      - name: Check USGS Water Data translation without live HTTP
+        run: >-
+          python -m pytest tests/test_usgs_waterdata_migration.py
+          tests/test_usgs_study.py tests/test_usgs_catalog_logging.py
+          tests/test_usgs_spatial.py -q
       - name: Check DSS read contracts without optional runtimes
         run: >-
           python -m pytest tests/test_rasdss_java_read_fixes.py
+          tests/test_rasdss_backend.py tests/test_rasdss_shadow_regressions.py
           -m "not integration" -q
+      - name: Check WPC QPF notebook contracts offline (14 tests, none skipped)
+        run: |
+          python - <<'PY'
+          import socket, sys
+          import rasterio  # required: the corrupt-download case must not skip
+          def _blocked(*args, **kwargs):
+              raise OSError("network access is blocked in this CI step")
+          socket.socket.connect = _blocked
+          socket.socket.connect_ex = _blocked
+          socket.create_connection = _blocked
+          socket.getaddrinfo = _blocked
+          import pytest
+          class Outcomes:
+              def __init__(self):
+                  self.counts = {}
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call" or report.outcome != "passed":
+                      self.counts[report.outcome] = self.counts.get(report.outcome, 0) + 1
+          outcomes = Outcomes()
+          code = pytest.main(
+              ["tests/test_wpc_qpf_precipitation_notebook.py", "-v", "-rA",
+               "-p", "no:cacheprovider", f"--basetemp={__import__('os').environ['RUNNER_TEMP']}/pytest-wpc-qpf"],
+              plugins=[outcomes],
+          )
+          print(f"WPC QPF outcomes: {outcomes.counts}")
+          if code != 0 or outcomes.counts != {"passed": 14}:
+              sys.exit(1)
+          PY
+      - name: Check example notebook contracts 731, 916, 917, 926 offline (40 tests, none skipped)
+        run: |
+          python - <<'PY'
+          import socket, sys
+          def _blocked(*args, **kwargs):
+              raise OSError("network access is blocked in this CI step")
+          socket.socket.connect = _blocked
+          socket.socket.connect_ex = _blocked
+          socket.create_connection = _blocked
+          socket.getaddrinfo = _blocked
+          import pytest
+          class Outcomes:
+              def __init__(self):
+                  self.counts = {}
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call" or report.outcome != "passed":
+                      self.counts[report.outcome] = self.counts.get(report.outcome, 0) + 1
+          outcomes = Outcomes()
+          code = pytest.main(
+              ["tests/test_rasplan_hdf_default_outputs.py",
+               "tests/test_hrrr_precipitation_forecast_notebook.py",
+               "tests/test_mrms_boundary_hyetograph_notebook.py",
+               "tests/test_atlas14_shared_pattern_notebook.py", "-v", "-rA",
+               "-p", "no:cacheprovider", f"--basetemp={__import__('os').environ['RUNNER_TEMP']}/pytest-notebook-contracts"],
+              plugins=[outcomes],
+          )
+          print(f"Notebook contract outcomes: {outcomes.counts}")
+          if code != 0 or outcomes.counts != {"passed": 40}:
+              sys.exit(1)
+          PY

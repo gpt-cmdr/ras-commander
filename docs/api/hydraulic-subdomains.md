@@ -45,7 +45,8 @@ partition.subdomains[["subdomain_id", "tier", "upstream_subdomain_ids", "area_sq
 - **Units:** US Customary (feet) models only in this release; SI raises
   `NotImplementedError`.
 - **Python packages:** geopandas, shapely 2 and pyproj (`pip install ras-commander[full]`).
-- **TauDEM:** TauDEM 5 for the stream network (see [Terrain Modules](terrain.md#rastaudem)).
+- **TauDEM:** taudem-fast (default when installed) or C++ TauDEM 5 for the stream network
+  (see [Terrain Modules](terrain.md#rastaudem)).
 
 ## Finding split lines
 
@@ -136,7 +137,10 @@ writes nothing. Per subdomain it records:
 - the BC lines:
   - the outlet split line as Normal Depth at its fitted slope;
   - one Flow Hydrograph line per upstream subdomain, carrying the parent's own
-    flow across that split line until the upstream child has run;
+    flow across that split line until the upstream child has run. The flow comes
+    from the parent run of the same plan: the search event whose plan HDF was
+    forced by that plan's unsteady file. Without one, the
+    `inflow_event_matches_plan` check blocks the plan;
   - Normal Depth along each stretch of the parent perimeter.
 
 Every other edge, the divide with a neighbouring subdomain, is a closed wall

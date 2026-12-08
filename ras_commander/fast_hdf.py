@@ -198,9 +198,12 @@ def _load_native():
         except (ImportError, OSError) as exc:
             _native_state = (None, "The ras-commander-fast-hdf extension is unavailable", exc)
         else:
-            if getattr(module, "API_VERSION", None) != 11:
+            # API 12 adds legacy mesh layouts without changing the API 11
+            # signatures. Published API 11 wheels remain valid for their
+            # supported layouts; required-native reads still propagate refusals.
+            if getattr(module, "API_VERSION", None) not in (11, 12):
                 logger.warning("Ignoring incompatible ras-commander-fast-hdf extension")
-                _native_state = (None, "Incompatible ras-commander-fast-hdf API; version 11 is required", None)
+                _native_state = (None, "Incompatible ras-commander-fast-hdf API; version 11 or 12 is required", None)
             else:
                 _native_state = (module, None, None)
     return _native_state
@@ -263,7 +266,7 @@ def close_sessions(path=None):
     Omit path to close all cached files. Explicit HdfSession objects are owned
     by their caller and must be closed separately.
     """
-    resolved = None if path is None else str(Path(path).resolve())
+    resolved = None if path is None else _comparable(Path(path).resolve())
     # A file closed here may be replaced next (writers call this first): forget
     # the stats remembered for the current adapter read.
     _forget_stats()
@@ -271,7 +274,7 @@ def close_sessions(path=None):
     _fast_hdf_typed.clear_cache(path)
     with _sessions_lock:
         for key in list(_sessions):
-            if resolved is None or key[0] == resolved:
+            if resolved is None or _comparable(key[0]) == resolved:
                 session, _ = _sessions.pop(key)
                 _scoped_keys.discard(key)
                 session.close()
@@ -281,14 +284,46 @@ def release_native_sessions(*paths):
     """Close cached native sessions on ``paths`` before they are replaced, moved or renamed.
 
     A session opened inside a public call stays mapped until the outermost call
-    returns, and Windows refuses to replace or rename a mapped file. Writers call
-    this immediately before ``os.replace``/``shutil.move`` on both source and
-    destination. Their typed-result cache entries are dropped too. Paths without
-    a cached session (including non-HDF files) only clear that cache.
+    returns, and Windows refuses to replace or rename a mapped file - or a folder
+    that contains one. Writers call this immediately before ``os.replace``/
+    ``shutil.move`` on both source and destination; code that renames, moves or
+    removes a project folder passes the folder, which releases every session of a
+    file inside it. Their typed-result cache entries are dropped too. Paths
+    without a cached session (including non-HDF files) only clear that cache.
+    Released files are reopened by the next read; values do not change.
     """
     for path in paths:
-        if path is not None:
+        if path is None:
+            continue
+        if Path(path).is_dir():
+            _release_tree(path)
+        else:
             close_sessions(path)
+
+
+def _comparable(path):
+    """``path`` (a resolved path string) without a Windows extended-length prefix,
+    case-normalised, so ``\\\\?\\D:\\x`` and ``D:\\x`` compare equal."""
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return os.path.normcase(text)
+
+
+def _release_tree(root):
+    """Close the cached sessions and typed results of every file under ``root``."""
+    prefix = _comparable(Path(root).resolve()).rstrip("\\/") + os.sep
+    _forget_stats()
+    from . import _fast_hdf_typed
+    _fast_hdf_typed.clear_cache_under(root)
+    with _sessions_lock:
+        for key in list(_sessions):
+            if _comparable(key[0]).startswith(prefix):
+                session, _ = _sessions.pop(key)
+                _scoped_keys.discard(key)
+                session.close()
 
 
 def _resolved(path):
@@ -380,10 +415,14 @@ def _typed_source(module, path):
         return session
 
 
+# Typed entry points whose ``path`` argument is a plain path, not a session source.
+_PATH_ONLY_TYPED = frozenset({"read_structure_series"})
+
+
 @_one_read
 def typed_call(module, path, name, *args, **kwargs):
     """Call the path-based engine entry point ``name`` on ``path`` (see :func:`_typed_source`)."""
-    source = _typed_source(module, path)
+    source = path if name in _PATH_ONLY_TYPED else _typed_source(module, path)
     function = getattr(module, name)
     if source is path:
         return function(path, *args, **kwargs)
@@ -1103,20 +1142,87 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
     return result
 
 
+# Reference diagnostic statuses that the native assembler rejects (strict ring
+# policy) or cannot read. Cells with fewer than three faces
+# (``insufficient_faces``) or none (``zero_faces``, status ``omitted``) are
+# omitted by both paths without an error.
+_PACKED_REFERENCE_REJECTS = frozenset({"omitted", "ambiguous", "not_present", "read_error"})
+_PACKED_REFERENCE_SKIPS = frozenset({"insufficient_faces", "zero_faces"})
+
+
+def _reference_packed_meshes(hdf, names):
+    """h5py fallback for :func:`packed_meshes`, built from the reference polygonizer.
+
+    The cells are the ones :meth:`HdfMesh.get_mesh_cell_polygons` returns with
+    ``engine="h5py"``, and each ring is that polygon's exterior coordinates
+    (closed, clockwise, starting at the first listed face). The native
+    assembler follows the same ring-order contract, so on supported layouts
+    both paths return byte-identical buffers. Every cell the native strict
+    policy refuses (no polygon, several polygons, an invalid face span or
+    reference, missing topology, a read error, a polygon with holes) raises
+    :class:`FastHdfError`; no ring or cell is invented.
+    """
+    import shapely
+    from .hdf.HdfMesh import HdfMesh
+    source = Path(os.fsdecode(hdf.filename))
+    with backend_scope("python"):
+        polygons = HdfMesh._reference_mesh_cell_polygons(source, strict=False, backend="python")
+    selected = set(names)
+    for record in polygons.attrs.get("cell_polygon_diagnostics", ()):
+        if record["mesh_name"] is not None and record["mesh_name"] not in selected:
+            continue
+        if (record["status"] in _PACKED_REFERENCE_REJECTS
+                and record["reason_code"] not in _PACKED_REFERENCE_SKIPS):
+            raise FastHdfError(
+                f"Reference mesh assembly failed for {source} mesh {record['mesh_name']!r} "
+                f"cell {record['cell_id']}: {record['status']} ({record['reason_code']})")
+    result = {}
+    mesh_column = polygons["mesh_name"].to_numpy() if len(polygons) else np.empty(0, dtype=object)
+    for name in names:
+        rows = polygons[mesh_column == name] if len(polygons) else polygons
+        geometries = np.asarray(rows.geometry.values if len(rows) else [], dtype=object)
+        if len(geometries) and (shapely.get_num_interior_rings(geometries) > 0).any():
+            raise FastHdfError(f"Reference mesh {name!r} in {source} has a cell polygon "
+                               "with holes; packed buffers hold one exterior ring per cell")
+        exteriors = shapely.get_exterior_ring(geometries) if len(geometries) else geometries
+        coordinates = (shapely.get_coordinates(exteriors) if len(exteriors)
+                       else np.empty((0, 2), dtype=np.float64))
+        lengths = (shapely.get_num_coordinates(exteriors) if len(exteriors)
+                   else np.empty(0, dtype=np.int64))
+        offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
+        np.cumsum(lengths, out=offsets[1:])
+        result[name] = {
+            "coordinates": np.ascontiguousarray(coordinates, dtype=np.float64),
+            "offsets": offsets,
+            "cell_ids": np.ascontiguousarray(
+                rows["cell_id"].to_numpy() if len(rows) else [], dtype=np.int64),
+        }
+    return result
+
+
 @log_call
 @_one_read
 def packed_meshes(hdf_path, *, mesh_names=None, backend="auto", threads=None):
-    """Return native packed polygon buffers keyed by mesh name.
+    """Return packed polygon buffers keyed by mesh name.
 
-    Each entry contains coordinates (N, 2), ring offsets (C+1), and original
-    cell IDs (C). Unsupported topology raises; no ring or cell is invented.
-    This task API requires the optional extension, including in auto mode.
+    Each entry contains ``coordinates`` (float64, N by 2), ring ``offsets``
+    (int64, C+1) and original ``cell_ids`` (int64, C). Ring ``i`` is
+    ``coordinates[offsets[i]:offsets[i + 1]]``: closed, clockwise, starting
+    at the first listed face of the cell, every face perimeter vertex kept.
+    Cells with fewer than three faces are omitted; unsupported topology
+    raises :class:`FastHdfError`. No ring or cell is invented.
+
+    ``backend``: ``"native"`` requires the Rust extension. ``"h5py"`` packs the
+    rings of the reference polygonizer
+    (:meth:`HdfMesh.get_mesh_cell_polygons` with ``engine="h5py"``).
+    ``"auto"`` uses the extension when it is installed and falls back to the
+    h5py path on any native failure. On supported layouts both paths return
+    byte-identical buffers; the h5py path is much slower on large meshes.
+    ``threads`` bounds native parallelism and is ignored by the h5py path.
     """
     from .hdf.HdfMesh import HdfMesh
     mode, threads = _mode(backend), _threads(threads)
     module = _native(mode)
-    if module is None:
-        raise FastHdfError("Packed mesh extraction requires the enabled Rust extension")
     context = nullcontext(hdf_path) if isinstance(hdf_path, h5py.File) else h5py.File(Path(hdf_path), "r")
     with context as hdf:
         names = HdfMesh.get_mesh_area_names(hdf.filename)
@@ -1126,12 +1232,56 @@ def packed_meshes(hdf_path, *, mesh_names=None, backend="auto", threads=None):
             if missing:
                 raise ValueError(f"Unknown mesh areas: {sorted(missing)}")
             names = list(dict.fromkeys(requested))
-        try:
-            return {name: _assemble(hdf, name, module, backend, threads) for name in names}
-        except Exception as exc:
+        if module is not None:
+            try:
+                return {name: _assemble(hdf, name, module, backend, threads) for name in names}
+            except Exception as exc:
+                if mode != "auto":
+                    if isinstance(exc, FastHdfError):
+                        raise
+                    raise FastHdfError(f"Native mesh assembly failed for {hdf.filename}: {exc}") from exc
+                logger.debug("h5py packed meshes for %s after native failure: %s", hdf.filename, exc)
+        return _reference_packed_meshes(hdf, names)
+
+
+@_one_read
+def mesh_face_lines(hdf_path, mesh_name, *, backend="auto"):
+    """Native packed face polylines of one mesh, or ``None`` to build them in Python.
+
+    Returns ``(coordinates, offsets)`` as :func:`HdfMesh._packed_face_lines`
+    does: float64 ``(N, 2)`` coordinates and int64 offsets, face ``i`` being
+    ``coordinates[offsets[i]:offsets[i + 1]]``. The engine builds them only for
+    layouts proven identical to the Python per-face loop and refuses the rest.
+    ``None`` (build in Python) with h5py, with an extension that predates
+    ``HdfSession.read_mesh_face_lines`` (the face tables are then still read
+    natively), and in ``auto`` mode on any native refusal or failure. ``native``
+    mode raises :class:`FastHdfError` on a refusal.
+    """
+    mode = _mode(backend)
+    module = _native(mode)
+    if module is None or not hasattr(getattr(module, "HdfSession", None), "read_mesh_face_lines"):
+        return None
+    try:
+        with _session(module, hdf_path, None, any_threads=True) as session:
+            packed = session.read_mesh_face_lines(mesh_name)
+        coordinates = np.asarray(packed["coordinates"])
+        offsets = np.asarray(packed["offsets"])
+        face_ids = np.asarray(packed["face_ids"])
+        count = len(face_ids)
+        if (coordinates.dtype != np.float64 or coordinates.ndim != 2 or coordinates.shape[1] != 2
+                or offsets.dtype != np.int64 or offsets.shape != (count + 1,)
+                or offsets[0] != 0 or offsets[-1] != len(coordinates)
+                or (np.diff(offsets) < 2).any()
+                or not np.array_equal(face_ids, np.arange(count))):
+            raise FastHdfError("Native face lines are not a packed line buffer in face order")
+    except Exception as exc:
+        if mode != "auto":
             if isinstance(exc, FastHdfError):
                 raise
-            raise FastHdfError(f"Native mesh assembly failed for {hdf.filename}: {exc}") from exc
+            raise FastHdfError(f"Native face lines failed for {hdf_path} mesh {mesh_name!r}: {exc}") from exc
+        logger.debug("Python face lines for %s/%s after native refusal: %s", hdf_path, mesh_name, exc)
+        return None
+    return coordinates, offsets
 
 
 def _try_mesh_polygons(hdf_path, *, backend="auto", threads=None, strict=None):
@@ -1154,11 +1304,42 @@ def _try_mesh_polygons(hdf_path, *, backend="auto", threads=None, strict=None):
         return None
 
 
+_PARALLEL_POLYGONS = 50_000
+
+
+def _polygons_and_validity(coordinates, offsets, count, threads):
+    """Single-ring polygons from packed buffers, and ``shapely.is_valid`` of each.
+
+    Large meshes are split into contiguous cell ranges built and checked on
+    worker threads (Shapely releases the GIL); every polygon and flag is the
+    one the single vectorized call gives, in the same order.
+    """
+    import shapely
+
+    def build(start, stop):
+        rings = np.asarray(offsets[start:stop + 1], dtype=np.int64)
+        polygons = shapely.from_ragged_array(
+            shapely.GeometryType.POLYGON, coordinates[rings[0]:rings[-1]],
+            (rings - rings[0], np.arange(stop - start + 1, dtype=np.int64)),
+        )
+        return polygons, shapely.is_valid(polygons)
+
+    workers = min(threads or os.cpu_count() or 1, 8)
+    if count < _PARALLEL_POLYGONS or workers < 2:
+        return build(0, count)
+    from concurrent.futures import ThreadPoolExecutor
+    bounds = np.linspace(0, count, workers * 4 + 1).astype(np.int64)
+    with ThreadPoolExecutor(workers) as pool:
+        parts = list(pool.map(build, bounds[:-1], bounds[1:]))
+    return (np.concatenate([part[0] for part in parts]),
+            np.concatenate([part[1] for part in parts]))
+
+
 def _native_mesh_polygons(module, mode, hdf_path, backend, threads, strict):
     from geopandas import GeoDataFrame
-    import shapely
     from .hdf.HdfBase import HdfBase
     from .hdf.HdfMesh import HdfMesh
+    from .hdf.HdfUtils import HdfUtils
     names, ids, geometries, diagnostics = [], [], [], []
     with h5py.File(hdf_path, "r") as hdf:
         mesh_names = HdfMesh.get_mesh_area_names(hdf_path)
@@ -1191,11 +1372,8 @@ def _native_mesh_polygons(module, mode, hdf_path, backend, threads, strict):
             count = len(packed["cell_ids"])
             diagnostics.extend(packed.get("diagnostics", ()))
             if count:
-                polygons = shapely.from_ragged_array(
-                    shapely.GeometryType.POLYGON, packed["coordinates"],
-                    (packed["offsets"], np.arange(count + 1, dtype=np.int64)),
-                )
-                valid = shapely.is_valid(polygons)
+                polygons, valid = _polygons_and_validity(
+                    packed["coordinates"], packed["offsets"], count, threads)
                 if not np.all(valid):
                     bad_ids = np.asarray(packed["cell_ids"])[~valid]
                     message = f"Native polygon geometry is invalid for {name}, cell IDs {bad_ids[:10].tolist()}"
@@ -1206,14 +1384,17 @@ def _native_mesh_polygons(module, mode, hdf_path, backend, threads, strict):
                         from .hdf.HdfMesh import MeshCellPolygonError
                         raise MeshCellPolygonError(message)
                     raise FastHdfError(message)
-                names.extend([name] * count)
+                names.append(HdfUtils._repeat_text(name, count))
                 ids.append(packed["cell_ids"])
                 geometries.append(polygons)
         if not names and strict is None:
             return GeoDataFrame()
-        result = GeoDataFrame({"mesh_name": names, "cell_id": np.concatenate(ids) if ids else [],
+        projection = HdfBase.get_projection(hdf)
+        result = GeoDataFrame({"mesh_name": np.concatenate(names) if names else [],
+                               "cell_id": np.concatenate(ids) if ids else [],
                                "geometry": np.concatenate(geometries) if geometries else []},
-                              geometry="geometry", crs=HdfBase.get_projection(hdf))
+                              geometry="geometry",
+                              crs=HdfUtils._to_crs(projection) if projection else projection)
         if strict is not None:
             result.attrs["cell_polygon_diagnostics"] = tuple(diagnostics)
             omitted = [record for record in diagnostics if record["status"] == "omitted"]
@@ -1264,6 +1445,168 @@ def _property_values(values, count, name):
     return result
 
 
+# NumPy dtypes ``write_pmtiles`` reads without a Python object per value
+# (ras-commander-fast-hdf PR #37). Narrower integer and float dtypes widen
+# exactly to one of these first.
+_COLUMNAR_DTYPES = frozenset(np.dtype(code) for code in ("f8", "f4", "i8", "i4", "u8", "u4", "?"))
+_COLUMNAR_WIDEN = {"i": np.dtype("i4"), "u": np.dtype("u4"), "f": np.dtype("f4")}
+_COLUMNAR_SUPPORT = {}
+_COLUMNAR_LOCK = RLock()
+
+
+def _supports_columnar_properties(module) -> bool:
+    """Whether this engine's ``write_pmtiles`` takes columnar property forms.
+
+    Detected by capability, not by version: engines without it parse every
+    property column as a Python list and reject a NumPy column with
+    ``TypeError``. The probe is an empty layer carrying one column of each
+    form (array, ``(values, valid)`` pair, categorical dict). A columnar
+    engine parses all three and then refuses the featureless layer with
+    ``ValueError`` before any output is opened. Cached per ``write_pmtiles``.
+    """
+    write = getattr(module, "write_pmtiles", None)
+    if write is None:
+        return False
+    with _COLUMNAR_LOCK:
+        try:
+            return _COLUMNAR_SUPPORT[write]
+        except (KeyError, TypeError):
+            pass
+        empty = np.zeros(0, dtype=np.float64)
+        layer = {"name": "probe", "coordinates": np.zeros((0, 2), dtype=np.float64),
+                 "offsets": np.zeros(1, dtype=np.int64), "cell_ids": np.zeros(0, dtype=np.int64),
+                 "properties": {"array": empty, "masked": (empty, np.zeros(0, dtype=bool)),
+                                "categorical": {"codes": np.zeros(0, dtype=np.int64),
+                                                "categories": []}}}
+        with tempfile.TemporaryDirectory(prefix="ras-commander-pmtiles-probe-") as folder:
+            try:
+                write([layer], str(Path(folder) / "probe.pmtiles"), 0, 0, threads=1)
+                supported = False
+            except ValueError as exc:
+                supported = "nonempty layer" in str(exc)
+            except Exception:  # noqa: BLE001 - any other refusal means list-only
+                supported = False
+        try:
+            _COLUMNAR_SUPPORT[write] = supported
+        except TypeError:
+            pass
+        logger.debug("write_pmtiles columnar properties: %s", supported)
+        return supported
+
+
+def _columnar_array(values):
+    """Return ``values`` as an array ``write_pmtiles`` reads natively, or None.
+
+    Only typed NumPy arrays qualify; lists and object arrays keep the list form,
+    whose per-value scalar rules (for example ``[1, "a"]``) must not change.
+    Widening (int8 -> int32, float16 -> float32) and byte-order normalisation
+    are exact, so the tiles equal those of the list form.
+    """
+    if not isinstance(values, np.ndarray) or values.ndim != 1:
+        return None
+    dtype = values.dtype
+    if dtype.kind in _COLUMNAR_WIDEN and dtype.itemsize < 4:
+        dtype = _COLUMNAR_WIDEN[dtype.kind]
+    elif not dtype.isnative:
+        dtype = dtype.newbyteorder("=")
+    if dtype not in _COLUMNAR_DTYPES:
+        return None
+    return np.ascontiguousarray(values, dtype=dtype)
+
+
+def _categorical_column(values):
+    """A one-dimensional NumPy unicode array as ``{"codes", "categories"}``, or None."""
+    if not isinstance(values, np.ndarray) or values.ndim != 1 or values.dtype.kind != "U":
+        return None
+    categories, codes = np.unique(values, return_inverse=True)
+    return {"codes": np.ascontiguousarray(codes.reshape(-1), dtype=np.int64),
+            "categories": [str(value) for value in categories]}
+
+
+def _pmtiles_column(value, count, name, module):
+    """Prepare one property column in the cheapest form the engine accepts.
+
+    Accepted inputs: a sequence of scalars (list form), a typed 1-D NumPy
+    array, a ``(values, valid)`` pair (``False`` meaning null) or a
+    ``{"codes", "categories"}`` dict (code ``-1`` meaning null). Columnar
+    inputs are passed through when the engine supports them and converted to
+    the equivalent list otherwise; both give byte-identical archives.
+    """
+    if isinstance(value, tuple):
+        if len(value) != 2:
+            raise ValueError(f"Property {name!r}: a masked column is a (values, valid) pair")
+        values, valid = _columnar_array(value[0]), value[1]
+        if values is None:
+            raise ValueError(f"Property {name!r}: masked values must be a typed 1-D NumPy array")
+        if not isinstance(valid, np.ndarray) or valid.dtype != np.bool_ or valid.shape != values.shape:
+            raise ValueError(f"Property {name!r}: the validity mask must be a bool array of the same length")
+        if len(values) != count:
+            raise ValueError(f"Property {name!r} must have one value per feature")
+        if _supports_columnar_properties(module):
+            return values, np.ascontiguousarray(valid)
+        result = _property_values(values, count, name)
+        return [item if ok else None for item, ok in zip(result, valid.tolist())]
+    if isinstance(value, Mapping):
+        if set(value) != {"codes", "categories"}:
+            raise ValueError(f"Property {name!r}: a categorical column has exactly 'codes' and 'categories'")
+        codes = np.asarray(value["codes"])
+        categories = list(value["categories"])
+        if codes.ndim != 1 or codes.dtype.kind not in "iu" or len(codes) != count:
+            raise ValueError(f"Property {name!r}: categorical codes must be one integer per feature")
+        if not all(isinstance(item, str) for item in categories):
+            raise TypeError(f"Property {name!r}: categories must be strings")
+        if len(codes) and (codes.min() < -1 or codes.max() >= len(categories)):
+            raise ValueError(f"Property {name!r}: categorical code out of range")
+        if _supports_columnar_properties(module):
+            return {"codes": np.ascontiguousarray(codes, dtype=np.int64), "categories": categories}
+        return [None if code < 0 else categories[code] for code in codes.tolist()]
+    native = _columnar_array(value)
+    if native is None:
+        native = _categorical_column(value)
+    if native is not None:
+        length = len(native["codes"]) if isinstance(native, dict) else len(native)
+        if length != count:
+            raise ValueError(f"Property {name!r} must have one value per feature")
+        if _supports_columnar_properties(module):
+            return native
+    return _property_values(value, count, name)
+
+
+def _pmtiles_requirement(mode):
+    """The error message for a PMTiles export without the native tiler."""
+    if mode == "python":
+        reason = "the h5py backend was selected (backend or RAS_COMMANDER_FAST_HDF)"
+    else:
+        reason = _load_native()[1] or "The ras-commander-fast-hdf extension is unavailable"
+        reason = reason[:1].lower() + reason[1:]
+    return (
+        f"Direct PMTiles export needs the native ras-commander-fast-hdf tiler, but {reason}. "
+        "Option 1: install the extension. `pip install ras-commander` includes it on "
+        "Windows x64, Linux x64 and macOS arm64; elsewhere `pip install \"ras-commander[fast]\"` "
+        "builds it from source (needs Rust). Option 2: write the cells with "
+        "`HdfMesh.get_mesh_cell_polygons(hdf, engine=\"h5py\").to_parquet(\"cells.parquet\")` "
+        "and tile that GeoParquet with ras2cng (`pip install ras2cng`, plus "
+        "tippecanoe or the `ras2cng[freestiler]` extra; then "
+        "`ras2cng pmtiles cells.parquet cells.pmtiles`). ras2cng's HDF mesh route calls this "
+        "exporter, so it also needs the extension.")
+
+
+def _pmtiles_engine(mode):
+    """The native module for PMTiles export, or :class:`FastHdfError` with guidance.
+
+    There is no h5py tiler in ras-commander; a PMTiles writer would be a heavy
+    core dependency. ras2cng depends on ras-commander, so ras-commander does not
+    import it; the error names both supported routes instead.
+    """
+    try:
+        module = _native(mode)
+    except FastHdfError as exc:
+        raise FastHdfError(_pmtiles_requirement(mode)) from exc
+    if module is None:
+        raise FastHdfError(_pmtiles_requirement(mode))
+    return module
+
+
 @log_call
 def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
                    min_zoom=0, max_zoom=12, backend="auto", threads=None):
@@ -1271,6 +1614,12 @@ def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
 
     ``layers`` maps source-layer names to coordinates, offsets, cell_ids and
     optional property columns. Properties are aligned with the supplied IDs.
+    A property column is a sequence of scalars, a typed 1-D NumPy array, a
+    ``(values, valid)`` pair (``False`` meaning null) or a
+    ``{"codes": int array, "categories": [str, ...]}`` dict (``-1`` null).
+    Engines that read columns natively (detected by capability) receive the
+    arrays without a Python object per value; others receive the equivalent
+    lists. Both give byte-identical archives.
     Each layer may override ``source_crs``. No feature-dropping is requested.
     Legacy ``offsets`` describes one closed exterior ring per feature.
     For holes/multipart, replace it with ``ring_offsets`` (coordinate spans),
@@ -1282,9 +1631,7 @@ def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
     """
     from pyproj import CRS, Transformer
     mode, threads = _mode(backend), _threads(threads)
-    module = _native(mode)
-    if module is None:
-        raise FastHdfError("Direct PMTiles export requires the enabled Rust extension")
+    module = _pmtiles_engine(mode)
     if isinstance(min_zoom, bool) or isinstance(max_zoom, bool):
         raise ValueError("Zoom levels must be integers")
     min_zoom, max_zoom = operator.index(min_zoom), operator.index(max_zoom)
@@ -1324,7 +1671,7 @@ def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
         for values in (ids,):
             if values.size and values.max() > np.iinfo(np.int64).max:
                 raise ValueError("Packed indices exceed int64")
-        columns = {key: _property_values(value, len(ids), key)
+        columns = {key: _pmtiles_column(value, len(ids), key, module)
                    for key, value in layer.get("properties", {}).items()}
         if any(not isinstance(key, str) for key in columns):
             raise TypeError("Property names must be strings")
@@ -1363,6 +1710,30 @@ def export_pmtiles(output_path, layers: Mapping, *, source_crs="EPSG:4326",
     return output
 
 
+def _mesh_property_column(parts, counts, key):
+    """Concatenate one property across meshes; ``None`` parts are missing (null).
+
+    Typed parts sharing one native dtype become an array, or a
+    ``(values, valid)`` pair when some mesh lacks the column. Anything else
+    (object, string or mixed dtypes) keeps the per-value list form, so the
+    scalar type of every value is exactly what it was.
+    """
+    present = [part for part in parts if part is not None]
+    dtypes = {part.dtype for part in present}
+    if len(dtypes) == 1 and _columnar_array(present[0][:0]) is not None:
+        dtype = dtypes.pop()
+        values = np.concatenate([np.zeros(count, dtype=dtype) if part is None else part
+                                 for part, count in zip(parts, counts)])
+        if len(present) == len(parts):
+            return values
+        valid = np.concatenate([np.full(count, part is not None) for part, count in zip(parts, counts)])
+        return values, valid
+    column = []
+    for part, count in zip(parts, counts):
+        column.extend([None] * count if part is None else _property_values(part, count, key))
+    return column
+
+
 @log_call
 def export_mesh_pmtiles(hdf_path, output_path, *, mesh_names=None, properties=None,
                         layer_name="mesh_cells", source_crs=None, min_zoom=0,
@@ -1381,6 +1752,9 @@ def export_mesh_pmtiles(hdf_path, output_path, *, mesh_names=None, properties=No
                 and os.path.samefile(source_path, destination))):
         raise ValueError("PMTiles output must not overwrite the source HDF file")
     from .hdf.HdfBase import HdfBase
+    # Fail before packing the meshes (the h5py packing path is slow on large
+    # meshes) when no native tiler can write the archive.
+    _pmtiles_engine(_mode(backend))
     meshes = packed_meshes(hdf_path, mesh_names=mesh_names, backend=backend, threads=threads)
     properties = {} if properties is None else properties
     unknown = set(properties) - set(meshes)
@@ -1395,30 +1769,42 @@ def export_mesh_pmtiles(hdf_path, output_path, *, mesh_names=None, properties=No
     property_names = list(dict.fromkeys(key for columns in properties.values() for key in columns))
     if set(property_names) & {"mesh_name", "cell_id"}:
         raise ValueError("mesh_name and cell_id are reserved source identity properties")
-    columns = {key: [] for key in ["mesh_name", "cell_id", *property_names]}
-    coordinates, offsets, cursor = [], [0], 0
+    # Columns are built as arrays: mesh_name as a categorical, typed result
+    # columns gathered by cell ID (masked where a mesh lacks the column).
+    # export_pmtiles passes them to an engine that reads columns natively and
+    # converts them to the equivalent lists for one that does not.
+    names, counts, id_parts, offset_parts = [], [], [], [np.zeros(1, dtype=np.int64)]
+    parts = {key: [] for key in property_names}
+    coordinates, cursor = [], 0
     for name, packed in meshes.items():
         ids = np.asarray(packed["cell_ids"])
         count = len(ids)
         if not count:
             continue
         coordinates.append(packed["coordinates"])
-        offsets.extend((np.asarray(packed["offsets"])[1:] + cursor).tolist())
+        offset_parts.append(np.asarray(packed["offsets"], dtype=np.int64)[1:] + cursor)
         cursor += len(packed["coordinates"])
-        columns["mesh_name"].extend([name] * count)
-        columns["cell_id"].extend(ids.tolist())
+        names.append(name)
+        counts.append(count)
+        id_parts.append(ids)
         for key in property_names:
             if key not in properties.get(name, {}):
-                columns[key].extend([None] * count)
+                parts[key].append(None)
                 continue
-            values = np.asarray(properties[name][key], dtype=object)
+            source = properties[name][key]
+            values = source if isinstance(source, np.ndarray) else np.asarray(source, dtype=object)
             if values.ndim != 1 or len(values) <= int(ids.max()):
                 raise ValueError(f"Property {name}/{key} does not cover every source cell ID")
-            columns[key].extend(_property_values(values[ids], count, key))
+            parts[key].append(values[ids])
     if not coordinates:
         raise ValueError("No mesh cell polygons are available for export")
-    count = len(columns["cell_id"])
-    layer = {"coordinates": np.concatenate(coordinates), "offsets": np.asarray(offsets, dtype=np.int64),
+    columns = {"mesh_name": {"codes": np.repeat(np.arange(len(names), dtype=np.int64), counts),
+                             "categories": names},
+               "cell_id": np.concatenate(id_parts)}
+    for key in property_names:
+        columns[key] = _mesh_property_column(parts[key], counts, key)
+    count = sum(counts)
+    layer = {"coordinates": np.concatenate(coordinates), "offsets": np.concatenate(offset_parts),
              "cell_ids": np.arange(count, dtype=np.int64), "properties": columns}
     return export_pmtiles(output_path, {layer_name: layer}, source_crs=source_crs,
                           min_zoom=min_zoom, max_zoom=max_zoom, backend=backend, threads=threads)

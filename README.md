@@ -31,11 +31,12 @@ Linux x64 and macOS arm64; no extra and no code changes are needed.
   columns, index, CRS, attributes and exceptions as the h5py reference
   implementation. On Windows and Linux this was checked on 201 public method
   cases across 137 HEC-RAS 5.x–7.x files (3,800 method × file pairs).
-- **Faster reads.** In the 0.2.0 / 0.108.0 benchmark, building 2D cell
-  polygons was 4–19× faster than with h5py, depending on mesh size, and mesh
-  time series 2–8× faster on large meshes; across all 50 cases the engine was
-  1.17× faster on a first call and 1.41× on repeat calls (geometric mean), and
-  small reads were at most a few milliseconds slower. This makes it practical to extract results from many
+- **Faster on large models.** Against ras-commander 0.106.1 (before the
+  engine), ras-commander 0.110.1 is 46× faster at building 2D cell polygons,
+  10–16× faster at per-cell and per-face summaries, 7–8× faster at mesh time
+  series on the largest test models, and over 700× faster at the
+  fluvial-pluvial boundary on an 18,066-cell mesh; small calls stay within a few milliseconds
+  ([Performance](https://rascommander.info/fasthdf/performance/)). This makes it practical to extract results from many
   large 2D models for flood science, research and new kinds of analysis.
 - **h5py fallback.** In the default `auto` mode, any read the engine refuses,
   and any method not yet proven on the test corpus, uses h5py. Set
@@ -44,6 +45,51 @@ Linux x64 and macOS arm64; no extra and no code changes are needed.
 
 See [Native Rust HDF engine](https://rascommander.info/ras/native-engine/) for
 modes, qualification evidence, performance and limitations.
+
+## Native Rust mapping engine
+
+`RasFim` uses the separate
+[`ras-commander-fast-map`](https://github.com/gpt-cmdr/ras-commander-fast-map)
+engine for horizontal and sloping Depth/WSE mapping of computed physical 2D
+cells. Install `ras-commander[fim]` for its Windows/Linux x64 wheel and Python
+preparation/delivery stack. The compatible command remains `ras2fim-batch`.
+Rust consumers can use the crate or `cargo install ras-commander-fast-map --locked`.
+
+Mapping supports bbox/polygon masks, shared terrain, bounded timestep concurrency,
+and optional cell-face/depth-weighted sloping. Models with 1D river/cross-section
+geometry are rejected. The Rust mapping engine does not require Python, GDAL
+or HEC-RAS; the Commander workflow uses Python for HDF preparation and GeoTIFF
+delivery. Preparing missing stored corner elevations remains an explicit
+Windows/HEC-RAS/pythonnet operation.
+
+See the [Mapping Engine guide](https://rascommander.info/ras/native-mapping-engine/)
+for installation, per-model comparisons, exact-match scopes and terrain-layout
+requirements. The engine's numerical modules are unchanged by this packaging
+extraction; existing timing observations are not new distribution benchmarks.
+
+## Mesh engine (fast-mesh, opt-in)
+
+HEC-RAS stays the default 2D mesh engine. `GeomMeshEngine.build_mesh(engine="fast-mesh")`
+opts in to the released `ras-commander-fast-mesh` engine, which reproduces the
+HEC-RAS 7.0.1 or RAS2025 mesher rules. It is independent of HEC and is not official
+HEC software. `engine="auto"` uses it only for a project that has been qualified and
+approved:
+
+```python
+from ras_commander import RasEngineQualification
+
+report = RasEngineQualification.validate_mesh(r"D:\models\Muncie", "02")  # 15 mesh tables vs HEC-RAS 7.0.1
+if report.equivalent:
+    report.approve()
+```
+
+Run the validation on your own project before relying on the engine. If it finds a
+gap, file an issue or PR with the gap report it writes; the report holds no project
+data by default. Install it with `pip install "ras-commander[fast-mesh]"` (published on
+[PyPI](https://pypi.org/project/ras-commander-fast-mesh/) and
+[crates.io](https://crates.io/crates/ras-commander-fast-mesh), source at
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)). See
+[Mesh engine (fast-mesh)](https://rascommander.info/ras/native-engine/#mesh-engine).
 
 ## Docker, Slurm, and Apptainer
 
@@ -242,6 +288,7 @@ Install only what you need using pip extras:
 | `usgs` | USGS gauge data (dataretrieval) | `pip install ras-commander[usgs]` |
 | `notebooks` | Example notebook deps (rasterio, pyproj, aiohttp, dataretrieval) | `pip install ras-commander[notebooks]` |
 | `dss` | DSS file operations (pyjnius; requires Java JRE/JDK 8+) | `pip install ras-commander[dss]` |
+| `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.1,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
 | `precip-huc12` | HUC12 watershed boundaries (pygeohydro) | `pip install ras-commander[precip-huc12]` |
 
 Combine extras as needed: `pip install ras-commander[notebooks,usgs,dss]`

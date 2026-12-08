@@ -1844,10 +1844,10 @@ notebooks:
   series_name: Geometry & Calibration
   summary: In the delivered HEC-RAS 6.4.1, delineate TauDEM stream links on the FEMA eBFE Salt Draw terrain,
     find normal-depth split lines that hold in both the 1% and 0.2% AEP parent runs across the whole HUC,
-    nest them into tiered hydraulic subdomains, then cut, author, validate and run one headwater subdomain
-    as an exact-cell breakout and compare its maximum WSE and outlet hydrograph with the parent; compare
-    walled closed edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and
-    compare runtime with the parent.
+    nest them into tiered hydraulic subdomains, then cut, author, validate and run a headwater and a larger
+    main-stem subdomain as exact-cell breakouts and compare them with the parent; compare walled closed
+    edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and compare runtime
+    with the parent at 2 cores.
   tags:
   - 2d
   - rain-on-grid
@@ -1881,8 +1881,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 23
-  executed_cells: 23
+  code_cells: 27
+  executed_cells: 27
 - id: 300_unsteady_flow_operations
   filename: 300_unsteady_flow_operations.ipynb
   title: Unsteady Flow Operations
@@ -1995,6 +1995,7 @@ notebooks:
   functions_used:
   - HdfResultsXsec.get_xsec_timeseries
   - RasCmdr.compute_plan
+  - RasDss.get_backend
   - RasDss.get_file_version
   - RasDss.read_timeseries
   - RasDss.write_timeseries
@@ -2051,7 +2052,7 @@ notebooks:
   learning_paths: []
   excluded: false
   code_cells: 56
-  executed_cells: 49
+  executed_cells: 56
 - id: 313_hms_to_ras_boundary_matching
   filename: 313_hms_to_ras_boundary_matching.ipynb
   title: HMS-to-RAS Boundary Condition Matching
@@ -2337,6 +2338,69 @@ notebooks:
   excluded: false
   code_cells: 14
   executed_cells: 14
+- id: 321_terrain_modification_layer_writers
+  filename: 321_terrain_modification_layer_writers.ipynb
+  title: 'Terrain Modification Layer Writers: Write, Read Back, Verify in RAS Mapper'
+  series: 300
+  series_name: Unsteady & DSS
+  summary: write channel, high-ground, constant-polygon and ellipse terrain-modification layers into a
+    copied Bald Eagle Creek terrain, read them back with read_layers, write them into a second terrain
+    with add_modification_layer, and compare RAS Mapper's native exports (HEC-RAS 6.6 and 7.0.1) pixel
+    by pixel; no hydraulic plans are run
+  tags:
+  - terrain
+  difficulty: advanced
+  est_runtime: null
+  data_project: BaldEagleCrkMulti2D
+  functions_used:
+  - RasExamples.extract_project
+  - RasFim.read_terrain_modifications
+  - RasTerrain.export_rasmapper_terrain
+  - RasTerrainModWriter.add_channel_modification
+  - RasTerrainModWriter.add_ellipse_modification
+  - RasTerrainModWriter.add_high_ground_modification
+  - RasTerrainModWriter.add_modification_layer
+  - RasTerrainModWriter.add_modification_polygon
+  - RasTerrainModWriter.list_modifications
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 11
+  executed_cells: 11
+- id: 322_native_dss_records_and_recovery
+  filename: 322_native_dss_records_and_recovery.ipynb
+  title: Native DSS Records, Backends, and Copy-Out Recovery
+  series: 300
+  series_name: Unsteady & DSS
+  summary: Drive RasDss on the native FAST-DSS engine with public HEC data, covering regular and irregular
+    DSS6/DSS7 round trips and merges, the sync= flush policies, a java/native/shadow comparison, multi-curve
+    paired data, location metadata and RasDss.repair copy-out recovery on a healthy file.
+  tags:
+  - dss
+  - native-engine
+  difficulty: intermediate
+  est_runtime: 1 min
+  data_project: Muncie
+  functions_used:
+  - HdfBndry.get_bc_lines
+  - RasDss.get_backend
+  - RasDss.get_capabilities
+  - RasDss.get_catalog
+  - RasDss.get_file_version
+  - RasDss.read_associated_location
+  - RasDss.read_paired_data
+  - RasDss.read_timeseries
+  - RasDss.repair
+  - RasDss.write_location
+  - RasDss.write_paired_data
+  - RasDss.write_timeseries
+  - RasExamples.extract_project
+  - ras.geom_df
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 17
+  executed_cells: 17
 - id: 400_1d_hdf_data_extraction
   filename: 400_1d_hdf_data_extraction.ipynb
   title: 1D HDF Data Extraction
@@ -3053,6 +3117,39 @@ notebooks:
   excluded: false
   code_cells: 12
   executed_cells: 12
+- id: 602_rust_horizontal_mapping_comparison
+  filename: 602_rust_horizontal_mapping_comparison.ipynb
+  title: Compare Rust 2D horizontal mapping with RAS Mapper
+  series: 600
+  series_name: Floodplain Mapping
+  summary: Compare Rust and native horizontal 2D maps on two eBFE models, Bald Eagle dam/levees and bridges,
+    and Davis pipes, with identical depth filtering, configuration restoration and timing returns.
+  tags:
+  - floodplain-mapping
+  - rust
+  - rasmapper
+  - ebfe
+  - performance
+  - validation
+  difficulty: intermediate
+  est_runtime: null
+  data_project: null
+  functions_used:
+  - GeomLateral.get_connections
+  - HdfPipe.get_pipe_conduits
+  - HdfStruc.get_structures
+  - RasFim.canonicalize_terrain_crs
+  - RasFim.compare_rasters
+  - RasFim.compare_with_rasmapper
+  - RasFim.get_cells_from_plan_hdf
+  - RasFim.map_horizontal_profiles
+  - RasFim.validate_2d_model
+  - RasTerrain.export_rasmapper_terrain
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 5
+  executed_cells: 5
 - id: 610_generate_fluvial_pluvial_delineations_max_wse_arrival_time
   filename: 610_generate_fluvial_pluvial_delineations_max_wse_arrival_time.ipynb
   title: Generate Fluvial Pluvial Delineations using Max WSE Arrival Time
@@ -3530,6 +3627,7 @@ notebooks:
   - HdfResultsPlan.get_volume_accounting
   - RasCmdr.compute_plan
   - RasDss.copy_grid_with_zero_tail
+  - RasDss.get_backend
   - RasDss.get_catalog
   - RasDss.get_file_version
   - RasDss.read_grid
@@ -3616,19 +3714,23 @@ notebooks:
   series: 700
   series_name: Sensitivity & Precipitation
   summary: Apply a shared NOAA temporal curve to an existing model footprint, validate native rainfall
-    NetCDF, export Float32 intervals with explicit bilinear SHG conversion, and optionally configure a
-    staged model copy without computing.
+    NetCDF, export Float32 intervals to SHG DSS on a stated envelope with explicit bilinear conversion,
+    gate missing cells, full-source spatial agreement and mesh coverage, and optionally configure a staged
+    model copy without computing.
   tags:
   - precipitation
   difficulty: intermediate
   est_runtime: null
-  data_project: null
+  data_project: NewOrleansMetro
   functions_used:
   - HdfLandCover.sanitize_classification_names
   - HdfMesh.get_mesh_areas
+  - HdfMesh.get_mesh_cell_points
   - HdfPlan.get_plan_met_precip_values
   - RasDss.get_catalog
   - RasDss.read_grid
+  - RasDssGrid.import_gridded
+  - RasExamples.extract_project
   - RasMap.list_landcover_layers
   - RasPlan.clone_plan
   - RasPlan.clone_unsteady
@@ -3641,8 +3743,57 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 10
-  executed_cells: 0
+  code_cells: 11
+  executed_cells: 11
+- id: 732_native_gridded_import_and_grid_tools
+  filename: 732_native_gridded_import_and_grid_tools.ipynb
+  title: Native Gridded Import and Grid Tools on Real Precipitation
+  series: 700
+  series_name: Sensitivity & Precipitation
+  summary: Import real AORC (local Zarr and NetCDF), IMERG HDF5, Stage IV GRIB1/GRIB2 and MRMS GRIB2 precipitation
+    to DSS grids with RasDssGrid, then apply every grid tool and the eight zonal statistics to an MRMS
+    storm over the NewOrleansMetro 2D area, without Java, HEC-Vortex or GDAL.
+  tags:
+  - dss
+  - precipitation
+  - native-engine
+  difficulty: intermediate
+  est_runtime: 1 min
+  data_project: NewOrleansMetro
+  functions_used:
+  - HdfMesh.get_mesh_areas
+  - RasDss.get_backend
+  - RasDss.get_file_version
+  - RasDss.read_grid
+  - RasDss.read_timeseries
+  - RasDssGrid.calculate
+  - RasDssGrid.calculate_raster
+  - RasDssGrid.clip
+  - RasDssGrid.get_features
+  - RasDssGrid.grid_to_point
+  - RasDssGrid.import_gridded
+  - RasDssGrid.import_zarr
+  - RasDssGrid.list_variables
+  - RasDssGrid.normalize
+  - RasDssGrid.read_min_max
+  - RasDssGrid.read_nearest
+  - RasDssGrid.read_window
+  - RasDssGrid.read_zarr
+  - RasDssGrid.resample_times
+  - RasDssGrid.sanitize
+  - RasDssGrid.series_info
+  - RasDssGrid.shift_times
+  - RasDssGrid.time_steps
+  - RasDssGrid.zarr_variables
+  - RasDssGrid.zonal_statistics
+  - RasDssGrid.zone_masks
+  - RasExamples.extract_project
+  - ras.geom_df
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 20
+  executed_cells: 20
 - id: 800_quality_assurance_rascheck
   filename: 800_quality_assurance_rascheck.ipynb
   title: Quality Assurance with RasCheck
@@ -3970,6 +4121,8 @@ notebooks:
   - RasCmdr.compute_plan
   - RasDss.get_catalog
   - RasDss.read_grid
+  - RasDssGrid.import_gridded
+  - RasDssGrid.list_variables
   - RasExamples.extract_project
   - RasPlan.clone_plan
   - RasPlan.clone_unsteady
@@ -3987,8 +4140,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 11
-  executed_cells: 11
+  code_cells: 15
+  executed_cells: 15
 - id: 917_mrms_precipitation_qpe
   filename: 917_mrms_precipitation_qpe.ipynb
   title: MRMS QPE Boundary-Hyetograph Hydraulic Comparison
@@ -4018,8 +4171,10 @@ notebooks:
   - HdfResultsPlan.get_compute_messages_hdf_only
   - RasCmdr.compute_plan
   - RasCmdr.inspect_plan_processes
+  - RasDss.get_backend
   - RasDss.get_catalog
   - RasDss.read_grid
+  - RasDssGrid.import_gridded
   - RasExamples.extract_project
   - RasPlan.get_plan_value
   - RasPlan.update_plan_intervals
@@ -4059,8 +4214,8 @@ notebooks:
     inspection/rendering only. Native run durations are recorded separately. Uniform boundaries follow
     simulation start; spatial rain-on-grid, other configurations and hydraulic acceptance remain unqualified.
     Follow-ups: issues 398, 438, 440 and 441.'
-  code_cells: 10
-  executed_cells: 10
+  code_cells: 13
+  executed_cells: 13
 - id: 918_hms_ras_coupled_forecast
   filename: 918_hms_ras_coupled_forecast.ipynb
   title: HMS-RAS Coupled Forecast Execution
@@ -4276,9 +4431,10 @@ notebooks:
   title: WPC QPF DSS-to-HEC-RAS Rain-on-Grid Qualification
   series: 900
   series_name: Data Integration
-  summary: qualify a complete current WPC forecast through verified native-projection GRIB crops, 28 DSS
-    grids, temporary and final HDF forcing, no-rain/event HEC-RAS 7.0 simulations, hydraulic response,
-    mapped convergence exceptions, and explicit manual review
+  summary: import a complete WPC forecast cycle with RasDssGrid to 28 six-hour DSS grids, validate every
+    frame against a full-source GDAL warp with missing-cell and mesh-coverage gates, then check temporary
+    and final HDF forcing, no-rain/event HEC-RAS 7.0 simulations, hydraulic response and mapped convergence
+    exceptions; the earlier qpkit route is kept as a disclosed comparison that fails spatial qualification
   tags:
   - dss
   - forecast
@@ -4301,6 +4457,8 @@ notebooks:
   - RasCmdr.compute_plan
   - RasDss.get_catalog
   - RasDss.read_grid
+  - RasDssGrid.import_gridded
+  - RasDssGrid.list_variables
   - RasExamples.extract_project
   - RasPlan.clone_plan
   - RasPlan.clone_unsteady
@@ -4317,16 +4475,16 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 11
-  executed_cells: 11
+  code_cells: 13
+  executed_cells: 13
 - id: 930_terrain_modification_analysis
   filename: 930_terrain_modification_analysis.ipynb
   title: Terrain Modification Analysis
   series: 900
   series_name: Data Integration
-  summary: write and verify a channel terrain modification in the Bald Eagle Creek example, then use the
-    optional GDAL bridge to report terrain extent and sample the modified profile and polygon elevation-volume
-    curve; no baseline or modified hydraulic plans are run
+  summary: write a channel terrain modification with a uniform design-grade invert along Bald Eagle Creek,
+    then use the optional GDAL bridge to compare existing and proposed terrain profiles and polygon elevation-volume
+    curves and report the cut volume; no baseline or modified hydraulic plans are run
   tags:
   - terrain
   difficulty: advanced
@@ -4340,11 +4498,12 @@ notebooks:
   - RasTerrainMod.setup_gdal_bridge
   - RasTerrainModWriter.add_channel_modification
   - RasTerrainModWriter.add_modification_group
+  - RasTerrainModWriter.list_modifications
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 10
-  executed_cells: 10
+  code_cells: 11
+  executed_cells: 11
 - id: 931_native_rasmapper_terrain_export
   filename: 931_native_rasmapper_terrain_export.ipynb
   title: Native RAS Mapper Terrain Export
@@ -4370,6 +4529,29 @@ notebooks:
   excluded: false
   code_cells: 9
   executed_cells: 9
+- id: 932_louisiana_endmc_public_models
+  filename: 932_louisiana_endmc_public_models.ipynb
+  title: 'Louisiana LWI EnDMC: Public Catalog, Cloud Raster Reads, and Selective Download'
+  series: 900
+  series_name: Data Integration
+  summary: Read the public Louisiana Watershed Initiative EnDMC catalog without an account, filter models
+    by region and software, classify a resource's S3 files, window-read an online depth raster through
+    /vsicurl/, and download HEC-RAS project text files with a receipt and checksum verification.
+  tags:
+  - model-sources
+  - catalog
+  - cloud-native
+  - louisiana
+  - 2d
+  difficulty: intermediate
+  est_runtime: 1 min
+  data_project: null
+  functions_used: []
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 14
+  executed_cells: 14
 - id: 950_ebfe_spring_creek
   filename: 950_ebfe_spring_creek.ipynb
   title: 'Using eBFE Models: Spring Creek 2D Analysis'

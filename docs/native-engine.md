@@ -1,11 +1,59 @@
-# Native Rust HDF Engine
+---
+title: Native Rust Engines
+description: RAS Commander's native Rust engines for HDF extraction, 2D flood inundation mapping and HEC-DSS reads and writes, their installation, API controls, and measured performance.
+social_image: assets/ras-commander-rust-engines-dss_social.png
+social_image_alt: "RAS Commander Native Rust Engines: FAST-HDF, FAST-MAP and FAST-DSS"
+---
+# Native Rust Engines
 
-ras-commander reads HEC-RAS HDF files (plan results, geometry, terrain and
+<p align="center"><img src="../assets/ras-commander-rust-engines-dss_logo.svg" alt="RAS Commander Native Rust Engines: FAST-HDF, FAST-MAP and FAST-DSS" width="450"></p>
+
+RAS Commander uses native Rust engines for three different operations: reading
+HEC-RAS HDF data, mapping computed 2D results to depth and water surface
+elevation (WSE) rasters, and reading and writing HEC-DSS files. The HDF engine
+accelerates existing `Hdf*` calls. The optional Mapping Engine runs through
+`RasFim` and uses the HDF engine to read its numeric model inputs. The optional
+DSS Engine (FAST-DSS) is a backend of the existing `RasDss` methods, and its
+gridded importer replaces HEC-Vortex for gridded data. The released, opt-in [Mesh Engine](#mesh-engine) (fast-mesh) is opt-in per project; HEC-RAS stays the
+default mesh engine. The opt-in [Geometry Preprocessing Engine](#preprocess-engine) (fast-preprocess,
+experimental) computes geometry property tables; HEC-RAS stays the default geometry preprocessor.
+The experimental [unsteady engine](#unsteady-engine) (fast-unsteady) is opt-in
+per call; HEC-RAS stays the default unsteady solver.
+
+| Engine | Operation | Python entry points | Installation and status |
+|---|---|---|---|
+| **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
+| **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
+| **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
+| **Unsteady Engine** (fast-unsteady, experimental) | Solve 1D, 2D and coupled unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` CLI from the [ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) release archive or crates.io ([install](#unsteady-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Geometry Preprocessing Engine** ([fast-preprocess](#preprocess-engine), released, opt-in) | Compute the geometry property tables HEC-RAS 7.0.1 and 7.0.2 write into a geometry HDF: 2D face and cell tables, Manning's n and classification layers; for 7.0.2, 1D cross-section tables, solver connectivity and pipe networks | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.compute_rust_experimental`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` 0.1.0 (the `ras-preprocess` executable), published on PyPI and crates.io and not installed with RAS Commander ([install](#preprocess-installation)). Released, opt-in; the engine labels itself experimental and not for regulatory use. HEC-RAS (`engine="native"`) remains the default. |
+| **TauDEM Engine** (taudem-fast) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet), with the same rasters as C++ TauDEM | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI and crates.io), installed with RAS Commander as `taudem-fast>=0.1.1,<0.2` on Windows x64 and Linux x86_64 ([RasTauDem](api/terrain.md#rastaudem)). `RasTauDem` uses it by default when it is found (`engine="auto"`) and C++ TauDEM otherwise. It does not replace a HEC-RAS stage. |
+
+The HEC-RAS plan stage each engine replaces, the model features each one supports or
+refuses, and the models each one was benchmarked on are in
+[Native engine compatibility](engine-compatibility.md).
+
+## Choose an engine workflow
+
+For result extraction, keep using the existing `Hdf*` API. The
+[HDF installation](#installation), [mode controls](#engine-modes),
+[equivalence contract](#the-equivalence-contract) and [HDF benchmarks](#performance)
+below describe the default native reader and its h5py reference path.
+
+<a id="native-rust-hdf-engine"></a>
+
+## HDF engine
+
+<p align="center"><img src="../assets/ras-commander-fast-hdf_logo.svg" alt="RAS Commander Fast-HDF: Native Rust HDF Engine" width="450"></p>
+
+RAS Commander reads HEC-RAS HDF files (plan results, geometry, terrain and
 land-cover sidecars) through its native HDF engine, written in Rust. h5py
 remains the reference implementation and serves every read the engine does
 not. This page explains what the engine is, how it is installed and selected,
 what "identical results" means and how that was proven, how fast it is, and
-what it does not do.
+what it does not do. The remaining sections retain the detailed HDF guide and
+its existing section links.
 
 !!! info "Short version"
     - The native engine is ras-commander's **default HDF engine**. Its
@@ -17,16 +65,26 @@ what it does not do.
       qualified and uses h5py for any read the engine refuses. **Public
       results are identical to h5py**: same values, dtypes, columns, index,
       CRS, attributes and exceptions.
-    - Large reads are faster than with h5py. In the 0.2.0 / 0.108.0 benchmark
-      of public methods, building 2D cell polygons was 4–19× faster depending
-      on mesh size, and mesh time series 2–8× faster on large meshes; small
-      reads were at most a few milliseconds slower (see
-      [Performance](#performance)).
+    - Calls that take noticeable time on large models are much faster than
+      before the engine. On the largest test models, against ras-commander
+      0.106.1: cell polygons 42×, per-cell and per-face summaries 10–16×,
+      mesh time series 7–8×, and the fluvial-pluvial boundary 690× on an
+      18,066-cell mesh (ras-commander 0.112.0, October 2026). Small calls stay
+      within a few milliseconds (see [Performance](#performance)).
     - Set `RAS_COMMANDER_FAST_HDF=h5py` to switch the engine off. On
       platforms without a wheel the engine is not installed, and every read
       uses h5py automatically.
 
 ## What it is and why
+
+For native 2D inundation mapping, the optional FIM engine uses this HDF reader
+to stage model inputs, then reconstructs horizontal or sloping surfaces in Rust.
+Depth-weighted sloping additionally requires the stored-corner reader capability.
+See [depth-weighted mapping](native-mapping-engine.md#depth-weighted-sloping-faces) and
+[five-model RASMapper comparison](development/fim-mapping-performance.md#depth-weighted-sloping-faces-engine-08)
+for setup, retained Windows/Linux wheels, exact mask/value qualification, and
+mapping times. Those mapping measurements are separate from the HDF-read
+benchmarks on this page.
 
 ras-commander's `Hdf*` classes originally read HDF5 only through h5py and the
 HDF5 C library. The native engine replaces the *value reads* underneath those
@@ -39,7 +97,9 @@ classes, not the classes themselves:
   attributes are decoded by the engine, then handed to the same pandas,
   xarray and GeoPandas construction code as before.
 - **Mesh geometry in Rust.** 2D cell polygons are assembled natively, with the
-  same ring order, vertex order and WKB as the Python polygonizer.
+  same ring order, vertex order and WKB as the Python polygonizer. Face lines
+  are packed natively too, and every mesh's lines become Shapely geometry in
+  one vectorized call (see [Geometry: convenient or fast](#geometry-convenient-or-fast)).
 - **Hardened against damaged files.** The engine is written in safe Rust
   (`#![forbid(unsafe_code)]`), budgets every read before allocating, and turns
   a panic into a Python exception instead of a process crash. A truncated or
@@ -68,7 +128,7 @@ repository,
 [gpt-cmdr/ras-commander-fast-hdf](https://github.com/gpt-cmdr/ras-commander-fast-hdf),
 and published on PyPI as `ras-commander-fast-hdf` (and, from 0.2.0, on
 crates.io as a Rust crate of the same name). ras-commander 0.107.1 and later
-list it as a core dependency (0.108.0 and later: `>=0.2,<0.3`), limited by an environment marker to the
+list it as a core dependency (0.108.0 and later: `>=0.2,<0.3`; 0.109.0 and later: `>=0.2.3,<0.3`; 0.112.0 and later: `>=0.2.5,<0.3`; 0.113.0 and later: `>=0.3.0,<0.4`; 0.117.0 and later: `>=0.5.0,<0.6`), limited by an environment marker to the
 platforms that have wheels, so the normal install is enough:
 
 ```bash
@@ -113,20 +173,30 @@ automatically, use `pip install "ras-commander[fast]"` or
 
 ```python
 import ras_commander_fast_hdf as native
-print(native.API_VERSION)      # 11
-print(native.ENGINE_COMMIT)    # b2ab8280617383519d38aad9bd47b88b654009b1
+print(native.API_VERSION)      # 12 (0.5.0 and later; 11 before: no legacy mesh layouts)
+print(native.ENGINE_COMMIT)    # Source revision of the installed engine
 print(native.ENGINE_FEATURES)  # ('catalog', 'hdf', 'mesh', 'results')
 
 from ras_commander import fast_hdf
 print(fast_hdf.available())    # True
 ```
 
-ras-commander only uses an extension whose `API_VERSION` is exactly the one it
-was built against (11 for this release). An older or newer wheel is ignored
+RAS Commander accepts the compatible extension contracts 11 and 12. API 12
+adds native legacy mesh metadata support without changing the API 11 function
+signatures. Published API 11 wheels retain their supported layouts; unsupported
+legacy typed reads still raise in required-native mode. Other API versions are ignored
 with one logged warning, and every read uses h5py; in `native` mode it raises
 `FastHdfError` instead. `fast_hdf.available()` returns `False` in both cases.
 If the extension is not installed at all, `available()` returns `False` and
 every read uses h5py without a warning.
+
+The legacy metadata compatibility build reads 2D area names from
+`Geometry/2D Flow Areas/Names` when `Attributes` is absent. It qualifies the
+physical-cell count from contiguous cell-face ranges: polygon cells must
+precede the one-face boundary ghosts, with one range per stored cell center.
+Ambiguous layouts raise instead of using a stale `Cell Maximum Index` or a
+result width to infer the boundary. Both the Python fallback and native engine
+apply this rule; a present `Attributes` table continues to take precedence.
 
 ## Engine modes
 
@@ -232,43 +302,35 @@ fixture run on h5py in auto mode until a fixture proves them
 | `HdfChannelCapacity` | 4 | 58 | 0 |
 | `HdfCompletion` | 1 | 53 | 0 |
 | `HdfHydraulicTables` | 3 | 66 | 0 |
-| `HdfInfiltration` | 12 | 140 | 2 |
-| `HdfLandCover` | 11 | 338 | 2 |
+| `HdfInfiltration` | 14 | 148 | 0 |
+| `HdfLandCover` | 15 | 466 | 0 |
 | `HdfMesh` | 15 | 168 | 1 |
 | `HdfPipe` | 22 | 191 | 0 |
-| `HdfPlan` | 11 | 584 | 1 |
+| `HdfPlan` | 12 | 657 | 0 |
 | `HdfProject` | 7 | 175 | 0 |
-| `HdfPump` | 4 | 23 | 1 |
+| `HdfPump` | 5 | 33 | 0 |
 | `HdfResultsAnalysis` | 2 | 14 | 0 |
 | `HdfResultsBreach` | 4 | 92 | 0 |
 | `HdfResultsMesh` | 24 | 277 | 0 |
-| `HdfResultsPlan` | 13 | 298 | 2 |
+| `HdfResultsPlan` | 15 | 312 | 0 |
 | `HdfResultsProducts` | 1 | 13 | 0 |
 | `HdfResultsQuery` | 12 | 192 | 0 |
-| `HdfResultsSediment` | 6 | 28 | 2 |
+| `HdfResultsSediment` | 6 | 28 | 0 |
 | `HdfResultsXsec` | 4 | 24 | 0 |
 | `HdfStorageArea` | 6 | 129 | 0 |
 | `HdfStruc` | 6 | 214 | 0 |
 | `HdfStruc1D` | 1 | 10 | 0 |
 | `HdfUtils` | 4 | 248 | 0 |
 | `HdfXsec` | 10 | 181 | 0 |
-| **Total** | **201** | **3800** | **11** |
+| **Total** | **211** | **4033** | **1** |
 
 Public methods running on h5py in auto mode (no corpus fixture made a native read that could prove them:
 their data is absent from every fixture, or they read only metadata):
 
-- `HdfInfiltration.get_infiltration_parameters`
-- `HdfInfiltration.get_soils_raster_stats`
-- `HdfLandCover.compute_final_mannings_raster`
-- `HdfLandCover.estimate_final_mannings_raster`
-- `HdfPlan.get_starting_wse_method`
-- `HdfPump.get_pump_station_summary`
-- `HdfResultsPlan.get_reference_summary[lines]`
-- `HdfResultsPlan.get_reference_summary[points]`
-- `HdfResultsSediment.get_sediment_mesh_areas`
-- `HdfResultsSediment.is_sediment_plan`
 
-`HdfMesh.get_mesh_geometry_inventory` reads only metadata through h5py and is unaffected.
+`HdfMesh.get_mesh_geometry_inventory`, `HdfResultsSediment.is_sediment_plan` and
+`HdfResultsSediment.get_sediment_mesh_areas` read only HDF metadata (group membership)
+through h5py and have no native read path, so they are not marked.
 Internal helpers outside `ras_commander/hdf` are marked the same way (see
 `UNQUALIFIED_NATIVE`).
 <!-- /QUALIFIED_METHODS_TABLE -->
@@ -331,32 +393,115 @@ pending.
 
 ### Release benchmark (public methods)
 
-The release benchmark of public methods for extension 0.2.0 with
-ras-commander 0.108.0 is published on the extension's
-[Performance](https://github.com/gpt-cmdr/ras-commander-fast-hdf/blob/main/docs/performance.md)
-page: 19 public methods on 7 HEC-RAS result files (50 method × file cases,
-1,200 fresh processes) on a quiet Windows workstation, `h5py` mode against the
-default `auto` mode, interleaved with 0.1.1 and ras-commander 0.107.1, with
-every result hashed and identical in `h5py`, `auto` and `native` mode. Its
-largest gains, repeat calls on the heaviest file for each method:
+Measured on October 30, 2026 on a Windows workstation (CLB01, Intel Core
+i7-11700K, 8 logical CPUs) after a quiet-machine check: **ras-commander
+0.106.1**, the last release before the native engine and the vectorization
+work, installed without the engine (pure h5py), against **ras-commander
+0.112.0 with ras-commander-fast-hdf 0.2.5**, measured as the release
+candidates the release gate qualified (ras-commander `29a2085ef`, engine wheel
+built from `4013987`); 0.112.0 also contains #750, which changes none of the
+measured methods. All columns ran on the same Python 3.13.9, numpy 2.3.3,
+pandas 2.3.2, h5py 3.14.0 and Shapely 2.1.2, measuring 20 public methods on 9
+HEC-RAS result files. Each measurement used a fresh process, with three timed
+processes per column. Every result was hashed: in 0.112.0 it was identical in
+`h5py`, `auto` and `native` mode, and identical to ras-commander-fast-hdf
+0.2.4. The full tables, charts, the load during the run and the method are on
+the extension's [Performance](https://rascommander.info/fasthdf/performance/)
+page.
 
-| Method | Result rows | h5py | Native | Speed-up |
-|---|---:|---:|---:|---:|
-| `HdfMesh.get_mesh_cell_polygons` | 340,246 | 17,252 ms | 960 ms | 18.0× |
-| `HdfResultsMesh.get_mesh_cells_timeseries` (water surface) | 1 | 1,405 ms | 173 ms | 8.1× |
-| `HdfResultsMesh.get_mesh_timeseries` (water surface) | 865 | 1,433 ms | 193 ms | 7.4× |
-| `HdfResultsMesh.get_mesh_timeseries` (face velocity) | 865 | 1,516 ms | 253 ms | 6.0× |
-| `HdfFluvialPluvial.calculate_fluvial_pluvial_boundary` | 4,569 | 10,638 ms | 6,856 ms | 1.6× |
+**Calls that take 100 ms or more with 0.106.1 on the largest test model**,
+repeat calls on that model, ranked by the 0.106.1 time:
 
-Whole-array summaries such as `get_mesh_max_ws` ran at about the same speed.
-Small reads were at most about 7 ms slower on repeat calls and 37 ms on the
-first call in a process. Across all 50 cases (geometric mean) the native
-engine was 1.17× faster on the first call in a process and 1.41× faster on
-repeat calls (0.1.1 with ras-commander 0.107.1: 1.07× and 1.27×). The gain on
-small reads comes from ras-commander 0.108.0 opening each HDF once per public
-call and sharing that native session across the call's reads (it used to be
-opened 3 to 23 times). Timings were taken with the files in the operating
-system's cache; cold-disk reads were not measured.
+| Method | Largest test model | 0.106.1 | 0.112.0 `auto` | Speed-up vs 0.106.1 | Native vs h5py (0.112.0) |
+|---|---|---:|---:|---:|---:|
+| `HdfFluvialPluvial.calculate_fluvial_pluvial_boundary` | BaldEagleDamBrk.p03 (18,066 cells) | 164,253 ms | 238 ms | **690×** | 7.4× |
+| `HdfMesh.get_mesh_cell_polygons` | Glaise Creek (582,931 cells) | 37,853 ms | 906 ms | **41.8×** | 25.9× |
+| `HdfResultsMesh.get_mesh_max_face_v` | Glaise Creek (1,393,564 faces) | 16,270 ms | 1,242 ms | **13.1×** | 1.1× |
+| `HdfMesh.get_mesh_cell_faces` | JUL2020_D100RAS.p04 (705,332 faces) | 7,713 ms | 403 ms | **19.2×** | 1.1× |
+| `HdfResultsMesh.get_mesh_max_ws` | Glaise Creek (582,934 cells) | 4,509 ms | 440 ms | **10.3×** | 1.1× |
+| `HdfMesh.get_mesh_cell_points` | Glaise Creek (586,935 cells) | 4,086 ms | 252 ms | **16.2×** | 1.1× |
+| `HdfResultsMesh.get_mesh_max_depth` | JUL2020_D100RAS.p04 (340,248 cells) | 3,258 ms | 262 ms | **12.5×** | 2.5× |
+| `HdfResultsMesh.get_mesh_summary` (maximum face velocity) | BaldEagleDamBrk.p07 (177,301 faces) | 2,209 ms | 177 ms | **12.5×** | 1.2× |
+| `HdfResultsMesh.get_mesh_timeseries` (face velocity) | BaldEagleDamBrk.p07 (865 × 177,301) | 1,521 ms | 187 ms | **8.1×** | 7.7× |
+| `HdfResultsMesh.get_mesh_timeseries` (water surface) | BaldEagleDamBrk.p07 (865 × 87,039) | 1,464 ms | 210 ms | **7.0×** | 6.5× |
+| `HdfResultsMesh.get_mesh_cells_timeseries` (one cell) | BaldEagleDamBrk.p07 (87,039 cells) | 1,348 ms | 188 ms | **7.2×** | 7.3× |
+
+Glaise Creek is the Glaise Creek–White River model (1101001306.p01) from
+FEMA's estimated Base Flood Elevation (eBFE) program; BaldEagleDamBrk.p03 is
+the single 2D area plan of HEC's BaldEagleCrkMulti2D example. On
+BaldEagleDamBrk.p07 (87,039 cells) the fluvial-pluvial boundary did not finish
+with 0.106.1 within 30 minutes; 0.112.0 takes 927 ms in `auto` mode.
+
+- **Speed-up vs 0.106.1** is what you notice after upgrading. **Native vs
+  h5py** (0.112.0 in h5py mode ÷ `auto` mode) is the Rust engine's share. Where
+  it is about 1.0× but the speed-up is large, the gain is from vectorizing
+  ras-commander itself (face lines and points built in one Shapely call,
+  geometry joined by position, summary times converted once per distinct
+  value), so h5py mode gets it too. The remaining time in those calls is
+  mostly building the Shapely geometry, which is the same in both modes.
+- **Engine 0.2.5 against 0.2.4:** the same ras-commander with the published
+  ras-commander-fast-hdf 0.2.4 in native mode differs from 0.2.5 only in the
+  engine. Over the 58 cases, the geometric mean of the 0.2.5 ÷ 0.2.4
+  repeat-call ratios is 0.98. Two cases that looked slower were timed again
+  in eight alternating rounds and are within noise.
+- **Small calls** (under 100 ms even on the largest models: structures,
+  boundary lines, run statistics, timestamps and the like) stay within a few
+  milliseconds of 0.106.1 either way; opening the file and building the
+  result dominate them. Their absolute times are on the
+  [Performance](https://rascommander.info/fasthdf/performance/#small-calls-under-100-ms)
+  page.
+- Timings were taken with the files in the operating system's cache.
+
+### Geometry: convenient or fast
+
+Per-cell and per-face result readers (`get_mesh_max_ws`, `get_mesh_max_face_v`,
+`get_mesh_max_depth` and the others listed in [HDF API](api/hdf.md)) have two
+outputs:
+
+| Output | Call | Returns | Use it when |
+|---|---|---|---|
+| **Convenient** (default) | `include_geometry=True` | GeoDataFrame: every row carries its cell-center point or face line, with the CRS | you want a layer to map or export in one call |
+| **Fast** | `include_geometry=False` | pandas DataFrame with the same rows, order, values, dtypes and `attrs`, keyed by `mesh_name` plus `cell_id` or `face_id`; no GeoPandas or Shapely needed | you only need the numbers, or you read several results of one model |
+
+For several results of one model, read the geometry **once** and join each
+fast table to it. `HdfMesh.get_mesh_cell_faces` (face lines) and
+`HdfMesh.get_mesh_cell_points` (cell centers; pass `include_ghost_cells=False`
+to match the default ghost-free cell results) return exactly the geometry the
+convenient output attaches:
+
+```python
+from ras_commander import HdfMesh, HdfResultsMesh
+
+faces = HdfMesh.get_mesh_cell_faces(plan_hdf)                      # once
+vmax = HdfResultsMesh.get_mesh_max_face_v(plan_hdf, include_geometry=False)
+vmin = HdfResultsMesh.get_mesh_min_face_v(plan_hdf, include_geometry=False)
+face_results = (faces.merge(vmax, on=["mesh_name", "face_id"])
+                     .merge(vmin, on=["mesh_name", "face_id"]))    # GeoDataFrame
+
+cells = HdfMesh.get_mesh_cell_points(plan_hdf, include_ghost_cells=False)
+wse = HdfResultsMesh.get_mesh_max_ws(plan_hdf, include_geometry=False)
+cell_results = cells.merge(wse, on=["mesh_name", "cell_id"])
+```
+
+**How the convenient output is built.** Geometry is no longer built one
+Shapely object per row. Each mesh's face lines are packed into coordinate and
+offset buffers and turned into lines by one `shapely.from_ragged_array` call;
+cell-center points use one `shapely.points` call. In `auto` and `native`
+mode the native engine builds the face-line buffers
+(`HdfSession.read_mesh_face_lines`, ras-commander-fast-hdf 0.2.3 and later); with
+h5py, or an older extension, NumPy builds the same buffers. A layout that
+neither builder can prove identical to the per-face loop (for example a
+negative endpoint index, an out-of-range perimeter span or a non-finite
+coordinate) keeps the per-face loop; in `native` mode an engine refusal raises
+`FastHdfError`. The geometry is identical in every case: WKB, coordinate order
+and validity were compared on all 139 release-gate fixtures in `h5py`, `auto`
+and `native` mode. The fast output is still the faster of the two, because it
+builds no geometry at all.
+
+The convenient output's current timings are in the
+[release benchmark](#release-benchmark-public-methods) above
+(`get_mesh_max_face_v`, `get_mesh_max_ws`, `get_mesh_summary`,
+`get_mesh_cell_points`).
 
 The figures below come from the earlier engine performance work. They measure
 the **HDF read layer** (the reads under the public methods), not complete
@@ -418,9 +563,11 @@ result was identical between h5py and native.
   0.21 s during the engine performance work).
 - **Equal: most of a public call is not the read.** Public methods build
   pandas, xarray and GeoPandas objects (cell points and polygons, CRS
-  resolution, timestamp conversion). That code is unchanged and runs the same
-  in both modes, so a method's end-to-end gain is smaller than its read gain,
-  and on small models it can be negligible.
+  resolution, timestamp conversion). That code runs the same in both modes,
+  so a method's end-to-end native gain is smaller than its read gain, and on
+  small models it can be negligible. ras-commander 0.109.0 and 0.110.1
+  vectorized much of it, which made those calls faster in h5py mode too (see
+  the [release benchmark](#release-benchmark-public-methods)).
 - **Slower: very small reads, and reused h5py handles.** For reads of a few
   milliseconds (single boundary-condition series, small summaries on
   3-5k-cell models), the engine's fixed per-read cost (selection checks,
@@ -511,8 +658,9 @@ raises `FastHdfError`.
 | **2 GiB per-call budget** | See [Large reads](#large-reads). The budget cannot be changed from Python in this release. |
 | **Unsupported selections** | Basic slices and single increasing integer index vectors are read natively. Field names, boolean masks and other fancy indexing stay on h5py. Invalid selections raise h5py's own exception in every mode. |
 | **Group walks, `in` checks, shape probes** | Always h5py. `native` mode guarantees native *value and attribute* reads, not that h5py is never opened. |
-| **Fluvial/pluvial with `delta_t=0`** | Not supported natively (the native kernel would mark equal-time cell pairs ambiguous; the reference marks nothing). `auto` uses the Python reference. Native is also refused when a mesh lacks `Faces Cell Indexes`, when the cell set differs from the one the reference can polygonize, or when cells have invalid geometry (for example cells whose curved faces cross another cell boundary). |
+| **Fluvial/pluvial with `delta_t=0`** | Not supported natively (the native kernel would mark equal-time cell pairs ambiguous; the reference marks nothing). `auto` uses the Python reference. Native is also refused when a mesh lacks `Faces Cell Indexes` or when the cell set differs from the one the reference can polygonize. Cells with invalid geometry (for example cells whose curved faces cross another cell boundary): the boundary runs natively, deciding for each such cell with the reference polygonizer's own rule whether the reference leaves it out (no polygon) and then dropping its cell pairs as the reference does; the polygons are refused. |
 | **Mesh polygon diagnostics** | Automatic mode returns the native polygons only when their diagnostic records, warnings and `strict` outcome are provably the Python polygonizer's. Ambiguous or multi-polygon cells and other edge cases use the Python polygonizer. In `native` mode, the diagnostics records of a `no_polygon` cell can carry extra `native_reason_code`/`reason` keys. Diagnostics are attached only with `diagnostics=True`. |
+| **Mesh face lines** | `auto`/`native` build face lines from native buffers only when each face table is `(rows, 2)`, the tables have one row per face, every endpoint index and perimeter span is in range, counts are not negative and coordinates are finite. Otherwise `auto` builds them in NumPy or with the per-face loop (same geometry); `native` raises `FastHdfError`. |
 | **Methods not yet qualified** | Run on h5py in `auto` mode; see the [qualified-methods table](#qualified-methods). |
 
 Other notes:
@@ -558,7 +706,7 @@ print({r["backend"] for r in records})
 ```
 
 **The extension is installed but not used.** Check
-`ras_commander_fast_hdf.API_VERSION` (must be 11) and the log for "Ignoring
+`ras_commander_fast_hdf.API_VERSION` (must be 11 or 12) and the log for "Ignoring
 incompatible ras-commander-fast-hdf extension". Also check that
 `RAS_COMMANDER_FAST_HDF` is not set to `h5py`/`0`.
 
@@ -569,11 +717,11 @@ first.
 
 ## Versions and licence
 
-| Component | This release |
+| Component | Documented HDF qualification baseline |
 |---|---|
 | Engine | `ras-commander-fast-hdf` crate 0.2.0 ([crates.io](https://crates.io/crates/ras-commander-fast-hdf); source in [gpt-cmdr/ras-commander-fast-hdf](https://github.com/gpt-cmdr/ras-commander-fast-hdf)), engine API 10 |
 | Bridge | Python package `ras-commander-fast-hdf` 0.2.0 (module `ras_commander_fast_hdf`), `API_VERSION` 11, text API 1, features `catalog, hdf, mesh, results`, `ENGINE_COMMIT` = the commit of tag `v0.2.0` |
-| ras-commander | 0.108.0 and later require `ras-commander-fast-hdf>=0.2,<0.3` and bridge API 11 |
+| ras-commander | 0.108.0 and later require `ras-commander-fast-hdf>=0.2,<0.3` and bridge API 11; 0.109.0 and later require `>=0.2.3,<0.3`; 0.112.0 and later require `>=0.2.5,<0.3`; 0.113.0 and later require `>=0.3.0,<0.4` (bridge API 11 unchanged); 0.117.0 and later require `>=0.5.0,<0.6` (bridge API 12, the first published build with the legacy mesh layouts) |
 | Wheels | On PyPI: Windows `cp310-abi3-win_amd64`, Linux `cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64` and `cp310-abi3-musllinux_1_2_x86_64`, macOS `cp310-abi3-macosx_11_0_arm64` (not yet qualified); source distribution |
 
 `ENGINE_COMMIT` is the commit of the ras-commander-fast-hdf repository the
@@ -592,3 +740,998 @@ redistribute.
 Report engine problems (a refusal you did not expect, a crash, a difference
 from h5py) at
 [ras-commander-fast-hdf issues](https://github.com/gpt-cmdr/ras-commander-fast-hdf/issues).
+
+## Mapping engine
+
+For inundation catalogs, use the [Mapping Engine guide](native-mapping-engine.md).
+Mapping supports bounded shared-timestep/window caches and
+optional native terrio GeoTIFF delivery. The
+[retained-state measurements](development/fim-mapping-performance.md#retained-state-and-native-output-optimization)
+separate complete catalog calls from repeated warm-context requests.
+It covers horizontal, cell-corner sloping and depth-weighted cell-face mapping,
+bbox/polygon masks, shared terrain, bounded timestep concurrency, and reusable
+prepared inputs. `RasFim.map_catalog()` schedules known reach/timestep groups
+with shared model state, bounded staging and optional CPU-partitioned workers;
+see [reach/timestep catalogs](native-mapping-engine.md#schedule-reachtimestep-catalogs).
+These methods map already-computed hydraulics; they do not
+run the HEC-RAS hydraulic solver. Models containing 1D river or cross-section
+elements are rejected, and standalone storage-area surfaces are outside the
+physical-2D mapping scope.
+
+The [mapping comparison report](development/fim-mapping-performance.md)
+measure complete mapping calls against native RAS Mapper, separately from HDF
+read timings. Matching requires the same interpolation options and effective
+terrain. Raw qualification compares complete valid/nodata masks and float32
+Depth/WSE values, without an added depth cutoff.
+
+!!! note "Independent engine packages"
+    HDF extraction is published as `ras-commander-fast-hdf`; mapping is
+    published as `ras-commander-fast-map`. The latter preserves the compatible
+    `ras2fim-batch` executable and 0.8 mapping contracts. Weighted mapping needs
+    the corner-reader capability included in fast-HDF 0.2.3. Historical 0.2.2
+    development wheels and the published 0.2.2 release differ in that capability;
+    current installations should use 0.2.3 or newer; ras-commander 0.112.0
+    requires 0.2.5, and 0.113.0 requires 0.3.0.
+
+<a id="mesh-engine"></a>
+
+## Mesh engine (fast-mesh, opt-in)
+
+<p align="center"><img src="../assets/ras-commander-fast-mesh_logo.svg" alt="RAS Commander Fast-Mesh: Native Rust Mesh Engine" width="450"></p>
+
+!!! note "Released and opt-in, independent of HEC, native by default"
+    fast-mesh (`ras-commander-fast-mesh`) is a released (0.1.0), opt-in Rust reimplementation
+    of HEC-RAS 2D mesh generation. It is independent of HEC, and it is not official HEC
+    software or endorsed by HEC. HEC-RAS stays the default mesh engine.
+    A project uses fast-mesh by default only after it has been qualified on that
+    project and an approval is saved.
+
+fast-mesh offers two profiles. `hec701-exact` reproduces the HEC-RAS 7.0.1 mesher, and
+`ras2025-exact` reproduces the RAS2025 mesher (build 0.1.0.5048). Optional repair
+(`--repair`) ports RAS Commander's seed and perimeter repairs. fast-mesh writes a
+meshed copy of the project: the geometry text, the geometry HDF and a run manifest
+(`fast-mesh-run-manifest/v1`). The manifest records the profile, its label and
+`official_equivalent`, and the validation codes. The area is locked, so HEC-RAS
+keeps the written mesh when it preprocesses the copy.
+
+HEC-RAS 7.0.1 writes 15 mesh tables per 2D area in the geometry HDF. These are every
+per-area mesh dataset except `Perimeter`. fast-mesh's equivalence claim is byte
+equality of all 15 ("15/15") on qualified inputs. Every claim depends on your
+project's inputs, so verify it on your own project before relying on the engine.
+Which model features fast-mesh handles, next to the preprocessing and unsteady
+engines, is in [Native engine compatibility](engine-compatibility.md).
+
+![fast-mesh 0.1.0 mesh over terrain on BaldEagleCrkMulti2D g01 with breakline refinement inset](assets/fast-mesh/fast-mesh-hero-baldeagle.png)
+
+*Figure 1: `ras-commander-fast-mesh 0.1.0` (`hec701-exact`) mesh rendered over terrain on the public HEC example project `BaldEagleCrkMulti2D` (`g01`, 87,039 real cells, 177,301 faces), with a zoomed inset showing breakline-aligned cell refinement. All 15 geometry HDF mesh tables match HEC-RAS 7.0.1 byte for byte.*
+
+### Choosing the engine
+
+`GeomMeshEngine.build_mesh` writes a meshed copy of the project into a new folder. It
+never changes the source project.
+
+| `engine=` | What runs |
+|---|---|
+| `"native"` (default) | HEC-RAS: the project is copied, then `GeomPreprocessor.run_geometry_preprocessor` compiles the mesh. With `seeds="generated"`, `GeomMesh.generate_all` regenerates the seeds first. |
+| `"fast-mesh"` | fast-mesh, by explicit opt-in. Emits an `ExperimentalEngineWarning` and logs the engine version and profile. |
+| `"auto"` | fast-mesh only when the project holds a valid approval for this geometry, profile, `repair` and `seeds`. Otherwise HEC-RAS. `auto` never selects `ras2025-exact`. |
+
+```python
+from ras_commander import GeomMeshEngine
+
+result = GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed",
+                                   engine="auto", project=r"D:\models\Muncie")
+print(result.engine, result.resolution_reason)
+
+# Optional per-call thread override for fast-mesh (sets FAST_MESH_THREADS for the subprocess only)
+result = GeomMeshEngine.build_mesh("02", r"D:\work\Muncie_meshed_8t",
+                                   engine="fast-mesh", project=r"D:\models\Muncie",
+                                   threads=8)
+```
+
+For fast-mesh runs, the optional `threads` parameter sets `FAST_MESH_THREADS` for the
+fast-mesh subprocess only without modifying `os.environ`. When `threads=None` (default),
+`FAST_MESH_THREADS` is inherited if set in the environment; otherwise
+`ras-commander-fast-mesh` (`>=0.1.1`) defaults to 4 threads (`min(4, logical CPUs)`).
+Passing `threads` with `engine="native"` raises `ValueError`; with `engine="auto"`, it
+applies only when fast-mesh is selected.
+
+### Validate before relying on it
+
+Run the validation API on your own project first.
+`RasEngineQualification.validate_mesh` stages copies of the project and builds the
+HEC-RAS 7.0.1 mesh both ways: natively through RAS Commander, and with fast-mesh. It
+then compares the 15 tables of every 2D area byte for byte. It also checks the run
+manifest: schema, mesh validation, profile and label, `official_equivalent`, and the
+output hashes. Finally it confirms the source project is unchanged.
+
+When the report shows full equivalence, `report.approve()` saves an approval in
+`<project>/.ras-commander/engine_approvals.json`. An approval is bound to the SHA-256
+of the geometry text, the source geometry HDF and the `.prj`, and to the engine
+version, commit and executable SHA-256. A change to any of them makes it invalid, and `auto` reverts to
+HEC-RAS until you validate again.
+
+When a validation finds a gap, it writes a gap report. File an issue or prepare a pull request with it at
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues)
+(wrapper issues belong in [gpt-cmdr/ras-commander](https://github.com/gpt-cmdr/ras-commander/issues)).
+This is crowdsourced validation: the gap report holds no coordinates, values, paths or
+project names unless you opt in, and it is never posted automatically.
+
+The step-by-step procedure is in
+[Validating, approving and reporting gaps for fast-mesh](user-guide/fast-mesh-validation.md).
+
+### Evidence and limits (0.1.0)
+
+On the RAS Commander wrapper side, `RasEngineQualification.validate_mesh` reported 15/15
+identical tables against HEC-RAS 7.0.1 on two HEC example projects using stored seeds:
+
+| Project | Geometry | Real cells | Tables identical |
+|---|---|---|---|
+| Muncie | g02 | 5,391 | 15 / 15 |
+| BaldEagleCrkMulti2D | g10 | 5,330 | 15 / 15 |
+
+![Native HEC-RAS 7.0.1 vs fast-mesh 0.1.0 side-by-side on Muncie g02 with 15/15 byte-for-byte verification](assets/fast-mesh/fast-mesh-native-vs-fastmesh-muncie.png)
+
+*Figure 2: Side-by-side comparison of native HEC-RAS 7.0.1 (`Muncie.g02.hdf`) and `ras-commander-fast-mesh 0.1.0` (`hec701-exact`) on the public HEC example project `Muncie` (`g02`, 5,391 real cells, 11,164 faces, 2 enforced breaklines), showing full extent (top) and a 76-cell breakline-junction zoom (bottom). All 15 geometry HDF mesh tables match byte for byte with identical SHA-256 digests.*
+
+Engine qualification for `ras-commander-fast-mesh` **0.1.0**:
+
+- **Reference fixtures (`legacy-compare`):** 93 fixtures with mesher inputs pass stored-
+  and generated-seed checks (`legacy_matches_reference_topology`).
+- **Expanded corpus (34 areas, 11 to 1,511,766 cells):** 32 of 34 areas match all 15
+  native HEC-RAS 7.0.1 geometry HDF mesh tables byte for byte from stored seeds
+  (`hec701-exact`), including the 1.5M-cell public FEMA eBFE area (`Cummins2D`, 1,511,766
+  real cells: 15/15 stored-seed on Windows and Linux; 15/15 generated-seed with `--repair`
+  on Windows using the bundled `netpow32.exe` x86 helper; 6/15 generated-seed with
+  `--repair` on Linux against the archived Windows native HDF where `netpow32.exe` cannot
+  run and `official_equivalent` is withheld). All 32 areas under the 600k-cell cap mesh
+  with `ras2025-exact`. Output is identical between 1 thread and the default thread count
+  across all runs.
+- **RAS2025 controls:** 134 native RAS2025 projects read (129 bit-exact facepoints, with
+  documented exceptions unchanged) and 142 face-centric parity controls (1,704 compared
+  fields) match.
+
+![1,511,766-cell public FEMA eBFE Cummins2D mesh rendered from fast-mesh 0.1.0](assets/fast-mesh/fast-mesh-scale-cummins-1p5m.png)
+
+*Figure 3: Full watershed extent and cell-level breakline zoom of the 1,511,766-cell public FEMA eBFE `Cummins2D` 200 ft mesh (3,103,758 faces, 899 enforced breaklines) generated by `ras-commander-fast-mesh 0.1.0` (`hec701-exact`). All 15 geometry HDF mesh tables match native HEC-RAS 7.0.1 byte for byte on stored seeds (Windows and Linux) and on generated seeds with `--repair` on Windows (bundled `netpow32.exe`).*
+
+![Controlled timing benchmark comparing fast-mesh 0.1.0 and terrain-less HEC-RAS 7.0.1 geometry preprocessing](assets/fast-mesh/fast-mesh-timing-benchmark.png)
+
+*Figure 4: Controlled wall-clock timing (`n = 5` interleaved medians after warm-up, same Windows host, stored seeds) on the four identity-checked 15/15 areas from 3,439 to 1,511,766 cells at 1 and 8 threads. HEC-RAS 7.0.1 timings measure terrain-less geometry preprocessing launched via RAS Commander (`native_worker_threads=1`); HEC-RAS also performs geometry work (process startup, connections, boundary lines, and property-table checks) that `fast-mesh` does not.*
+
+#### Thread scaling and peak memory (public eBFE corpus)
+
+Measured in a single quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published `ras-commander-fast-mesh 0.1.0` (`a46d6774`) across `FAST_MESH_THREADS` = `1, 2, 4, 6, 8` against HEC-RAS 7.0.1 terrain-less geometry preprocessing launched through `GeomPreprocessor.run_geometry_preprocessor` (`native_worker_threads=1`). All values are medians of `n = 5` interleaved runs after a discarded warm-up round; all 30 `(area, thread)` pairs verified **15/15 byte-identical** to HEC-RAS 7.0.1 and cross-thread byte-deterministic across `1–8` threads.
+
+![fast-mesh 0.1.0 thread scaling, speedup vs HEC-RAS 7.0.1, parallel efficiency, and peak memory on public eBFE models](assets/fast-mesh/fast-mesh-ebfe-thread-scaling.png)
+
+*Figure 5: Wall-clock time (log scale), speedup vs HEC-RAS 7.0.1 terrain-less preprocessing, parallel efficiency `T₁ / (p · Tₚ)`, and peak working set (GiB, `1 GiB = 1,024 MiB`) across `1–8` threads on five public Texas eBFE areas (`291k–1.51M` cells) plus `BaldEagle g01` (`87k` cells). Areas C and D include internal SA/2D bridge connections and use `--source-hdf` for 15/15 equivalence. HEC-RAS 7.0.1 also performs geometry work (process startup, connections, boundary lines, and property-table checks) that `fast-mesh` does not.*
+
+| Area (real cells) | HEC-RAS 7.0.1 (1w) | HEC Peak RAM | `fast-mesh` 1T | `fast-mesh` 2T | `fast-mesh` 4T | `fast-mesh` 6T | `fast-mesh` 8T | Speedup vs HEC (1T → 8T) | Efficiency (4T / 8T) | `fast-mesh` Peak RAM (1T → 8T) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BaldEagle g01 (87,039) | 13.99 s | 0.33 GiB | 0.727 s | 0.626 s | 0.494 s | 0.476 s | 0.482 s | 19.2× → 29.0× | 37% / 19% | 0.08 → 0.09 GiB |
+| Texas eBFE area A (291,423) | 48.22 s | 0.63 GiB | 4.177 s | 3.383 s | 2.461 s | 2.187 s | 2.105 s | 11.5× → 22.9× | 42% / 25% | 0.29 → 0.34 GiB |
+| Texas eBFE area B (403,801) | 70.67 s | 0.80 GiB | 6.101 s | 5.038 s | 3.661 s | 3.300 s | 3.140 s | 11.6× → 22.5× | 42% / 24% | 0.41 → 0.50 GiB |
+| Texas eBFE area C (440,086)* | 154.95 s | 1.03 GiB | 8.875 s | 7.357 s | 6.142 s | 5.752 s | 5.606 s | 17.5× → 27.6× | 36% / 20% | 1.19 → 1.19 GiB |
+| Texas eBFE area D (460,815)* | 180.18 s | 1.00 GiB | 8.240 s | 6.836 s | 5.463 s | 5.082 s | 4.992 s | 21.9× → 36.1× | 38% / 21% | 0.78 → 0.78 GiB |
+| Cummins2D eBFE (1,511,766) | 178.28 s | 1.98 GiB | 16.000 s | 12.566 s | 9.024 s | 7.991 s | 7.610 s | 11.1× → 23.4× | 44% / 26% | 1.16 → 1.37 GiB |
+
+*\*Areas C and D include internal SA/2D bridge connections and run with `--hdf standalone --source-hdf` to match all 15 HEC-RAS 7.0.1 tables. Peak memory reports Windows kernel `PeakWorkingSetSize` for `fast-mesh` and the simultaneous `Ras.exe` process-tree peak working set for HEC-RAS 7.0.1.*
+
+- **Default and recommended thread count (`min(4, logical CPUs)`):** **4 threads is typically the best balance of performance and efficiency** on hosts with 4 or more cores (use fewer threads on smaller hosts). From `ras-commander-fast-mesh 0.1.1`, `fast-mesh` defaults to `min(4, logical CPUs)` when `FAST_MESH_THREADS` is unset (in `0.1.0`, unset defaulted to all logical CPUs); pass `threads=N` to `GeomMeshEngine.build_mesh` (subprocess-only) or set `FAST_MESH_THREADS` to override it. This is typical rather than universal, measured on an 8-core Windows host: 4 threads deliver **`84%–98%`** of 8-thread speed (`19.3×–33.0×` vs HEC-RAS 7.0.1) at **`36%–44%`** parallel efficiency (`36.1%–44.3%`) versus **`19%–26%`** (`18.8%–26.3%`) at 8 threads, because triangulation and HDF5 library writes run on one thread (while HDF5 chunk precompression runs in parallel) and limit further gains. The 15 geometry HDF mesh tables are deterministic across thread counts (verified **byte-identical across `1, 2, 4, 6, 8` threads** on all six benchmarked areas; HDF5 container timestamps such as `Data Date` still vary per run).
+- **Scaling by area:** `Cummins2D 1.51M` reaches `2.10×` at 8 threads vs 1 thread (`44%` efficiency at 4T), text-only `291k–404k` eBFE areas reach `1.94×–1.98×`, `--source-hdf` `440k–461k` areas reach `1.58×–1.65×`, and `BaldEagle 87k` reaches `1.51×`.
+- **Peak memory:** `fast-mesh 0.1.0` uses **less peak memory than HEC-RAS 7.0.1 on 5 of 6 areas** (`1.37 GiB` vs `1.98 GiB` at `1.51M` cells, `-31%`; `0.09` vs `0.33 GiB` at `87k` cells, `-73%`), and `1.19` vs `1.03 GiB` (`+16%`) on Area C (`--source-hdf`). Peak memory steps up once from `1` to `2` threads on text-only models (overlapped pipeline buffers) and stays flat from `2` to `8` threads.
+- **HEC-RAS native thread check:** Repeating HEC-RAS 7.0.1 with `native_worker_threads=8` and `None` (default) on `87k`, `404k`, and `1.51M` cells (`n = 3`) changed wall time by only `-2.2%` to `-3.6%` (`172.8 s` / `172.2 s` vs `178.3 s` at `1.51M` cells) while raising HEC-RAS peak memory by `4%–14%` (`2.07` vs `1.98 GiB` at `1.51M` cells). The full raw protocol and per-run spreads are in the engine repository's [eBFE thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/benchmarks/2026-12-03-ebfe-thread-scaling.md).
+
+![fast-mesh 0.1.0 qualification summary and honest stated limits](assets/fast-mesh/fast-mesh-qualification-summary.png)
+
+*Figure 6: Qualification summary and documented residuals for `ras-commander-fast-mesh 0.1.0` across reference fixtures (93/93), the 34-area expanded corpus (32/34 at 15/15 stored-seed, with two documented areas below 15/15), RAS2025 face-centric parity controls (142/142), and RAS2025 native projects (129/134 bit-exact facepoints).*
+
+Stated limits in 0.1.0:
+
+- **Stored-seed corpus residuals:** one Texas eBFE area matches 13/15 native tables,
+  and one 1.05M-cell corpus area matches 11/15 (known gap `L701-21`).
+- **Curved RAS2025 channels (`FC-05`):** short, strongly curved RAS2025 channel regions
+  can fail to mesh on both quad paths.
+- **Non-Windows `--out-dir` publishing (`EXP-05`):** on Linux and other non-Windows hosts,
+  the directory rename is not race-free against an empty directory created at the
+  destination after the preflight check.
+- **Platform helper (`netpow32.exe`):** the deterministic x86 `Math.Pow` helper runs on
+  Windows only. Linux builds cannot invoke it and withhold the `official_equivalent` label
+  when x86 helper calls are needed.
+- **Out of scope for 0.1.0:** `hec701-fast`, `ras2025-fast`, and `rascmdr-7x` profiles.
+  See the engine's [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/known-gaps.md)
+  register for the full list. The `--repair` path, generated seeds, and larger models
+  should still be validated on your project before relying on the engine.
+
+### Installation and discovery {#mesh-installation}
+
+!!! note "Published on PyPI and crates.io"
+    The current release of `ras-commander-fast-mesh` is **0.1.1** (MIT license):
+    [PyPI](https://pypi.org/project/ras-commander-fast-mesh/),
+    [crates.io](https://crates.io/crates/ras-commander-fast-mesh), and
+    [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)
+    ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/CHANGELOG.md)).
+
+The engine ships as a Python wheel that installs the `ras-commander-fast-mesh` executable
+(plus the verified `netpow32.exe` helper on Windows), and as a Rust crate on crates.io.
+RAS Commander drives the executable as a subprocess; this does not launch HEC-RAS.
+
+Install with `pip` through the `fast-mesh` extra (pins `ras-commander-fast-mesh>=0.1.1,<0.2`)
+or directly from PyPI:
+
+```bash
+pip install "ras-commander[fast-mesh]"
+# or install the standalone engine wheel directly:
+pip install ras-commander-fast-mesh
+```
+
+Or install/use the Rust crate from crates.io:
+
+```bash
+cargo install ras-commander-fast-mesh --features hdf5
+# or add it as a Rust dependency:
+cargo add ras-commander-fast-mesh
+```
+
+Wheels are published for Windows x64 (`win_amd64`) and Linux x86_64
+(`manylinux_2_28_x86_64`, glibc 2.28+). The `fast-mesh`, `full`, and `all` extras use
+an OS/architecture environment marker so macOS and non-x86_64 hosts skip the dependency;
+Linux x86_64 hosts using musl or glibc older than 2.28 still match the marker and cannot
+use the `manylinux_2_28_x86_64` wheel (use `pip install --only-binary :all:` or install
+without the `fast-mesh` extra on those hosts). HEC-RAS (`engine="native"`) remains the
+default mesh engine even when the wheel is installed.
+
+The executable is found in this order:
+1. an explicit `engine_path=`;
+2. the `RAS_COMMANDER_FAST_MESH_EXE` environment variable;
+3. the installed `ras-commander-fast-mesh` wheel;
+4. `PATH`.
+
+`GeomMeshEngine.get_engine_info()` reports the version, commit and capabilities.
+Logs record the executable path at DEBUG only.
+
+### Other engines
+
+`RasEngineQualification` keeps a registry of engines, so later engines can register
+an equivalence check and a fingerprint function without changing the approval store:
+`register_engine(EngineSpec(...))`. The other engines are registered without checks
+(`registered_engines()`), and their behavior is unchanged:
+- the HDF engine remains the platform default;
+- mapping still runs only through explicit `RasFim` calls;
+- `java` remains the default DSS backend.
+
+fast-preprocess is registered with status `optional` (released, opt-in) and fast-unsteady
+with status `experimental`. Neither has a check registered here: qualify fast-preprocess
+with `GeomPreprocessor.validate_rust_equivalence` and fast-unsteady with
+`RasValidate.compare_engines`. HEC-RAS stays the default for both. See
+[Native engine compatibility](engine-compatibility.md) for what each engine supports.
+
+<a id="preprocess-engine"></a>
+
+## Geometry preprocessing engine (fast-preprocess, experimental)
+
+!!! warning "Experimental, independent of HEC, not for regulatory use"
+    `ras-commander-fast-preprocess` (`ras-preprocess`) is an open-source (MIT) Rust geometry
+    preprocessor. It is independent of HEC, is not official HEC software or endorsed by HEC/USACE,
+    and labels itself experimental and **not for regulatory use**. HEC-RAS (`engine="native"`)
+    remains the default geometry preprocessor. Qualify each model with
+    `GeomPreprocessor.validate_rust_equivalence()` before relying on it.
+
+`fast-preprocess` computes the hydraulic property tables that HEC-RAS 7.0.1 and 7.0.2 write into
+a geometry HDF (`.g##.hdf`): all four 2D property-table stages (face profiles, classification
+layers, face area-elevation tables, cell elevation-volume tables) with terrain modifications, plus
+1D cross-section tables, solver connectivity, and pipe-network tables for HEC-RAS 7.0.2. Any
+unqualified component (such as mixed 1D/2D geometry, 1D bridges/culverts/inline structures, or
+SA/2D connections) is refused before anything is written. See
+[Experimental Rust Geometry Preprocessing](user-guide/experimental-rust-geometry-preprocessing.md)
+for the complete workflow, scope guard, currency rules, and write-back verification, and
+[Native engine compatibility](engine-compatibility.md) for cross-engine stage coverage.
+
+<a id="preprocess-thread-scaling"></a>
+
+### Thread scaling, per-stage breakdown, and peak memory
+
+Measured in one quiet-host session (2026-12-04 EST / 2026-12-05 UTC) on an 8-core Windows 11
+workstation (Intel Xeon W-1370P, 8C/8T @ 3.60 GHz, 24 GiB RAM) comparing published PyPI
+`ras-commander-fast-preprocess 0.1.0` (`ras-preprocess.exe`, SHA-256 `48f6052c...`) across
+`--threads` = `1, 2, 4, 6, 8` against:
+
+- **HEC-RAS 7.0.1** full terrain-backed 2D property-table preprocessing (`RasMap.recompute_property_tables`, `native_worker_threads=1`) on **8 public 2D models (`18k–1.51M` real cells)**; and
+- **HEC-RAS 7.0.2** native preprocessing on **2 release-gate models** (`latweir_1d` 1D + storage area + lateral weir, and `davis_pipes` 2D + pipe network).
+
+All values are medians of `n = 5` interleaved rounds after a discarded warm-up (`n = 7` adaptive on
+`be_g09`/`cummins1m`, `n = 3` native on `dmf3_g01`/`dmf2_g01`, `n = 1` completed native on
+`cummins1m`).
+
+All **50 `(model, thread)` pairs** tested in this 10-model benchmark were verified **100% cross-thread byte-deterministic** across the tested thread counts `1, 2, 4, 6, 8` (`10/10` models identical bundle digest). Nine of ten models matched native HEC-RAS
+**100% bitwise (`0` differing values)** on CLB-04; the tenth (`dmf2_g01`) matched CLB01 native
+HEC-RAS 7.0.1 **100% bitwise (`17/17` datasets, `979,858/979,858` faces)** while CLB-04's native
+7.0.1 run shifted `1` of `979,858` faces (`2` of `188.6M` profile floats, `2.4e-4 ft` max diff,
+consistent with HEC-RAS's documented N-2 binary32 station-tie behavior).
+
+![fast-preprocess 0.1.0 thread scaling, speedup vs HEC-RAS 7.0.1, parallel efficiency, and peak memory on 8 public 2D models](assets/fast-preprocess/fast-preprocess-thread-scaling.png)
+
+*Wall-clock time (log scale), speedup vs native HEC-RAS 7.0.1 (1 worker), parallel efficiency `T₁ / (p · Tₚ)`, and peak working set (GiB, `1 GiB = 1,024 MiB`) across `1–8` threads on 8 public 2D models (`18k–1.51M` cells, full terrain). Regenerate (requires `matplotlib`, `numpy`, `pillow`) with `python scripts/generate_fast_preprocess_scaling_figure.py` for the embedded CLB-04 dataset, or pass `--summary <path>/summary.json --records <path>/records.jsonl` for raw evidence.*
+
+| Model (real cells) | HEC-RAS 7.0.1 (1w) | HEC Peak RAM | `fp` 1T | `fp` 2T | `fp` 4T | `fp` 6T | `fp` 8T | Speedup vs HEC (`1T → 6T → 8T`) | Efficiency (`4T / 6T / 8T`) | `fp` Peak RAM (`1T → 8T`) | Write-back (`n=3`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| BaldEagle g09 (18,066) | 18.08 s | 0.32 GiB | 2.874 s (`2.706`*) | 1.670 s (`1.540`*) | 1.064 s (`0.896`*) | 0.763 s (`0.722`*) | 0.728 s (`0.581`*) | `6.3× → 23.7× → 24.8×` | `76% / 63% / 58%`* | `0.19 → 0.19 GiB` (`-41%`) | 0.38 s |
+| Cummins2D 10m (191,810) | 124.41 s | 1.05 GiB | 22.201 s | 11.943 s | 6.667 s | 4.884 s | 4.243 s | `5.6× → 25.5× → 29.3×` | `83% / 76% / 65%` | `0.74 → 0.74 GiB` (`-29%`) | 3.02 s |
+| Up. Guadalupe 3 (292,677, 806 mods) | 468.08 s | 3.71 GiB | 123.065 s | 91.233 s | 75.098 s | 69.148 s | 66.435 s | `3.8× → 6.8× → 7.0×` | `41% / 30% / 23%` | `2.20 → 2.20 GiB` (`-41%`) | 11.07 s |
+| Texas eBFE C / DMF3 (440,086) | 722.67 s | 6.68 GiB | 220.591 s | 124.567 s | 74.477 s | 60.481 s | 55.965 s | `3.3× → 11.9× → 12.9×` | `74% / 61% / 49%` | `2.48 → 2.72 GiB` (`-59%`) | 18.89 s |
+| Texas eBFE D / DMF2 (460,815) | 907.95 s | 5.06 GiB | 120.189 s | 66.347 s | 39.058 s | 29.719 s | 26.720 s | `7.6× → 30.6× → 34.0×` | `77% / 67% / 56%` | `2.82 → 2.85 GiB` (`-44%`) | 18.33 s |
+| Tickfaw eBFE (508,891) | 659.11 s | 4.74 GiB | 106.893 s | 58.937 s | 33.304 s | 24.332 s | 20.798 s | `6.2× → 27.1× → 31.7×` | `80% / 73% / 64%` | `2.01 → 2.03 GiB` (`-57%`) | 12.56 s |
+| Lake Maurepas (593,581) | 363.82 s | 2.56 GiB | 63.406 s | 35.542 s | 19.089 s | 13.705 s | 11.233 s | `5.7× → 26.5× → 32.4×` | `83% / 77% / 71%` | `1.81 → 1.80 GiB` (`-30%`) | 6.14 s |
+| Cummins2D 1m (1,511,766) | 2,478.71 s | 13.66 GiB | 389.241 s | 220.158 s | 131.356 s | 102.896 s | 95.403 s | `6.4× → 24.1× → 26.0×` | `74% / 63% / 51%` | `5.14 → 5.55 GiB` (`-59%`) | 48.98 s |
+
+*\*Speedups compare `ras-preprocess all` compute wall time against native HEC-RAS 7.0.1 and exclude the separately measured HDF write-back column (e.g., on `DMF2` at 6T, `29.72 s` compute gives `30.6×`, or `18.9×` including `18.33 s` write-back; on `Cummins2D 1m` at 6T, `102.9 s` compute gives `24.1×`, or `16.3×` including `48.98 s` write-back). On sub-second cases (`BaldEagle g09`, plus 7.0.2 `latweir_1d` and `davis_pipes`), the harness process sampler polled at `0.15 s` intervals, quantizing external `wall_s` to `~0.15 s` multiples; exact microsecond Rust internal times (`total_internal_s`) are shown in parentheses and used for `BaldEagle g09` efficiency.*
+
+On the two HEC-RAS 7.0.2 release-gate models, `latweir_1d` (57 XS, 1 SA, 1 lateral weir, compiled connectivity; `72/72` 1D + `47/47` connectivity bitwise) ran in `0.023 s` internal (`0.156 s` wall, single-threaded, `0.012 GiB` vs `0.205 GiB`, `-94%`) versus `8.72 s` natively; `davis_pipes` (`2,847` cells + `Davis` pipe network, `24/24` 2D + pipes bitwise) ran in `0.159–0.364 s` internal (`0.308–0.458 s` wall, `0.040 GiB` vs `0.121 GiB`, `-67%`) versus `6.55 s` natively.
+
+![Per-stage wall-time breakdown and scaling bottlenecks for fast-preprocess 0.1.0 vs native HEC-RAS 7.0.1](assets/fast-preprocess/fast-preprocess-stage-breakdown.png)
+
+*Left: On the six plotted large models (`293k–1.51M`), native HEC-RAS 7.0.1 spends `61%–75%` of wall time in Stage 4 cell tables; `fast-preprocess 0.1.0` fuses Stage 1 and the terrain half of Stage 4 into one shared-tile sweep. Right: Per-stage parallel scaling (`T₁ / Tₚ`) showing what scales (`stage3` `6.47×`, fused sweep `4.29×–6.29×`) versus what stays serial (`geometry_read`, `write`, `upgu3` uninstrumented post-stage `38.8 s`).*
+
+- **Recommended typical thread count (`--threads 6` single-job; `--threads 4` concurrent batches, small, or modification-heavy models):**
+  Pass `threads=6` to `GeomPreprocessor.compute_rust_experimental()` / `validate_rust_equivalence()` (or `--threads 6` directly on the CLI) on 8+ core hosts (scale down on smaller hosts). This guidance is **typical, not universal**, reflecting measurements on this 8-core Windows host:
+  - Across the six standard 2D eBFE models (`Cummins2D 10m`, `DMF3`, `DMF2`, `Tickfaw`, `Lake Maurepas`, `Cummins2D 1m`; `192k–1.51M`), `4T → 6T` cuts wall time by **`18.8%–28.2%`** while retaining **`61%–77%`** parallel efficiency (`63%` on `1.51M` `Cummins2D 1m`, `77%` on `594k` `Lake Maurepas`) and capturing **`82%–93%`** of 8-thread speed (`93%` on `Cummins2D 1m`, `93%` on `DMF3`; separately, modification-heavy `UPGU3` captures `96%`), while leaving 2 cores for OS/storage I/O. Going `6T → 8T` adds `+33%` cores while reducing wall time by **`3.9%–18.0%`** across all 8 2D models (`7.3%` wall-time reduction / `7.9%` faster on `Cummins2D 1m`; `18.0%` wall-time reduction / `22.0%` faster on `Lake Maurepas`).
+  - Use **`--threads 4`** for concurrent multi-model batches, small (`< 50k`-cell) models, or modification/region-heavy models like `UPGU3` (`74%–83%` efficiency on the six standard 2D eBFE models with `33%` fewer cores per job).
+- **Peak memory:** `fast-preprocess 0.1.0` uses **`29%–60%` less peak working set** than native HEC-RAS 7.0.1 across all 8 2D models (`5.52 GiB` at 6T / `5.55 GiB` at 8T vs `13.66 GiB` on `Cummins2D 1m`) and stays nearly flat from `2T → 8T` (`< 0.07 GiB` spread across all 8 models; `<= 0.022 GiB` on the six models other than `Cummins2D 1m` and `DMF3`) thanks to a shared bounded 1 GiB terrain tile cache.
+- **What limits scaling beyond 6 threads:** (1) terrain tile-cache eviction/decode contention on multi-GB DEMs (`Cummins2D 1m`: `~91k` evictions; cumulative tile-load time jumps `195.5 s → 285.9 s` from `6T → 8T`), (2) fixed serial I/O (`geometry_read`, `terrain_open`, `write`: `~8.7 s` on `Cummins2D 1m`), (3) serial uninstrumented post-stage internal time (`38.8 s`, primarily post-area calibration regions per code inspection of `all.rs`, not separately timed in `0.1.0`) + Stage 2 raster load (`11.8 s`) on `UPGU3` (`78%` serial at 8T), and (4) large Stage 2 classification rasters on `DMF3` (`33.9 s` at 6T, `56%` of total time).
+- **Native HEC-RAS worker check & HDF write-back:** Enabling `native_worker_threads=8` or `None` in HEC-RAS 7.0.1 (`n = 3`, `0` diffs vs `1w`) was **`6.5%–8.4%` slower** than `native_worker_threads=1` on `Cummins2D 10m` (`132.5 s` vs `124.4 s`) and `Lake Maurepas` (`394.2 s` vs `363.8 s`), confirming RAS Commander's `1`-worker default. Standalone HDF write-back (`scripts/hdf_writeback.py`, `n = 3`) adds `0.38–48.98 s`; even including full write-back, `6T` `fast-preprocess` remains **`16.3×` faster** than native HEC-RAS 7.0.1 on `Cummins2D 1m` (`151.9 s` vs `2,478.7 s`).
+- **Case-set note (`8 + 2` models):** Includes the 6 core 2D preprocessing models, **Texas eBFE C (`DMF3 g01`) and D (`DMF2 g01`)** pulled from public FEMA S3 for cross-engine consistency with `fast-mesh`, plus 2 HEC-RAS 7.0.2 release-gate models (`latweir_1d`, `davis_pipes`). Texas eBFE A (`LBSG_505 g06`) and B (`LBSG_504 g05`) are in scope (`refused: null`) but excluded from this `0.1.0` benchmark because FEMA's `12070205` archive omits the original terrain and 3 modification layers and diagnostic 3-TIFF mosaic testing exposed a Stage 4 seam gap (`stitch_tin_masked_nodata`, [issue #1](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/1)). `BaldEagle g01` is refused for its mixed storage area + SA/2D connection ([issue #2](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/2)) and replaced by `BaldEagle g09`. Full tables, raw protocol, and quiet-host audit receipts are in the engine repository's [2026-12-04 thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
+
+### Installation {#preprocess-installation}
+
+`ras-commander-fast-preprocess` **0.1.0** (MIT license) is published on
+[PyPI](https://pypi.org/project/ras-commander-fast-preprocess/),
+[crates.io](https://crates.io/crates/ras-commander-fast-preprocess), and
+[gpt-cmdr/ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess)
+(not installed automatically with RAS Commander):
+
+```bash
+pip install ras-commander-fast-preprocess
+# or from crates.io:
+cargo install ras-commander-fast-preprocess-cli
+```
+
+Wheels are published for Windows x64 (`win_amd64`) and Linux x86_64 (`manylinux_2_28_x86_64`). See
+[Get the engine](user-guide/experimental-rust-geometry-preprocessing.md#get-the-engine) for
+executable discovery order and `scripts/` write-back setup.
+
+<a id="unsteady-engine"></a>
+
+## Experimental unsteady engine (fast-unsteady)
+
+!!! warning "Experimental, independent of HEC, not for regulatory use"
+    fast-unsteady (`ras-commander-fast-unsteady`) is an experimental Rust unsteady-flow engine. It
+    is not HEC-RAS, it is independent of HEC, and it is not official HEC software or endorsed by
+    HEC. It is not for regulatory use. HEC-RAS stays the default unsteady solver; run the Rust
+    engine per call and validate each plan against HEC-RAS before relying on it.
+
+fast-unsteady reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes and writes a
+`Results/Unsteady` tree in the plan HDF layout, so the `Hdf*` readers open it like a native run. It
+routes each plan by its content: 1D finite difference, 1D finite volume, 2D diffusion wave, 2D
+SWE-ELM, and a 1D finite-difference reach coupled to one 2D diffusion-wave area. A plan with any
+feature it cannot reproduce (for example a breach or gridded meteorology) is refused before any
+output is written. [Run a plan with it and compare engines](user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
+
+### Evidence and limits (0.1.1-exp)
+
+- **Parity.** The qualified plan classes are listed in the engine repository's equivalence record.
+  With the default oneMKL solver most qualified plans reproduce one-core HEC-RAS 7.0.2 results bit
+  for bit (L1), and the rest are within 0.01 ft (L2). The opt-in faer solver reaches L2 on the
+  qualified 2D diffusion-wave plans and is not qualified on every SWE-ELM plan.
+- **Model size.** The largest qualified 2D model is 5,391 cells. Larger meshes (LWI and eBFE
+  scale) are not yet qualified.
+- **Platforms.** Windows x86-64 is the qualified platform. Linux builds are experimental.
+
+### How it relates to preprocessing and pre-compute {#unsteady-preprocessing}
+
+HEC-RAS runs an unsteady plan in three stages:
+
+1. **Geometry preprocessing** computes the hydraulic property tables for cross sections and for 2D
+   cells and faces, and the structure rating tables, and stores them with the geometry.
+2. **Plan pre-compute** ("Completing Geometry, Flow and Plan") writes the *pre-solve bundle*: the
+   plan HDF `<project>.p##.tmp.hdf` (geometry, plan settings, boundary and initial conditions), the
+   boundary file `.b##` and the execution file `.x##`.
+3. **The unsteady solver** (RasUnsteady) reads that bundle and writes the results.
+
+fast-unsteady replaces **stage 3 only**. It reads the same bundle RasUnsteady reads, so it uses the
+geometry property tables, the compiled network topology, the structure rating tables and the
+boundary-condition series exactly as stages 1 and 2 prepared them. It computes everything after
+that itself: the initial conditions (a computed startup), the time stepping, every hydraulic
+calculation including structure flows and the 1D–2D exchange, and the results, summary and volume
+accounting.
+
+- **RAS Commander:** `compute_plan(engine="rust")` runs native HEC-RAS 7.0.2 for stages 1 and 2 on
+  a copy of the project, then fast-unsteady. HEC-RAS 7.0.2 is therefore required.
+- **fast-preprocess** ([experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md))
+  is an alternative for stage 1 that writes the same tables into the geometry HDF; HEC-RAS stage 2
+  then builds the bundle. fast-unsteady reads whichever tables the bundle carries and does not call
+  fast-preprocess. That chain is not part of fast-unsteady's qualification.
+- **Rust pre-compute** (stage 2) is a separate experimental engine still in development and not
+  released. In a check on ten HEC-RAS example plans, bundles it wrote gave fast-unsteady results
+  bitwise identical to those from the HEC-RAS bundles. fast-unsteady 0.1.1-exp does not include it.
+
+### Supported and refused inputs {#unsteady-supported-inputs}
+
+The engine refuses any plan feature it does not reproduce, **before any output is written**:
+`fast-unsteady capabilities <plan HDF>` lists every feature with a stable key, and a refused plan
+exits with code 3. RAS Commander reports the refusal and does not fall back to HEC-RAS. The policy
+is default-deny: an unrecognised plan, event or geometry group is refused.
+
+| Input | Status in 0.1.1-exp | Scope-guard behaviour |
+|---|---|---|
+| 1D cross sections and junctions, finite difference | **Supported** for the qualified plan classes (31 HEC example plans and 12 USGS ScienceBase plans, L1) | `plan.1d_finite_difference`, `geometry.cross_sections`, `geometry.junctions` |
+| 1D finite volume | **Supported**: river reaches, junctions, rated river crossings (oneMKL), a level-pool lateral weir | `plan.1d_finite_volume`; FV with 2D areas refused (`plan.2d_with_fv1d`) |
+| 1D methods and options outside the qualified set (theta, windows, friction-slope methods, warm-up output) | **Refused** | `plan.1d_methodology`, `plan.theta`, `plan.window`, `plan.friction_slope_method`, `plan.hdf_write_warmup` |
+| 2D diffusion wave | **Supported**: one 2D area; or two areas joined only by the qualified SA/2D Dam connection | `engine.2d_diffusion_wave`; others `geometry.2d_multiple_areas`, `route.model_rejected` |
+| 2D SWE-ELM | **Supported** in 2D-only plans (one area, structure-free or level-pool) | `engine.2d_swe_elm`; with 1D reaches `plan.2d_equation_set` |
+| 2D SWE-EM and other or mixed equation sets | **Refused** | `plan.2d_equation_set` |
+| 2D mesh authoring (breaklines, refinement regions) | **Supported**: the preprocessed mesh already contains them | handled by the 2D path (`geometry.2d_mesh_authoring`) |
+| 2D time step | Fixed step **supported**; Courant-adaptive step **refused** | `plan.2d_adaptive_time_step` |
+| 2D matrix solver | PARDISO **supported**; iterative solvers **refused** | `plan.2d_matrix_solver` |
+| 1D–2D coupling | **Supported**: one finite-difference reach to one diffusion-wave area through the qualified lateral-weir form | `structure.lateral_to_2d` for other forms or active breach |
+| Storage areas | **Supported** in qualified 1D forms (storage-area connections, lateral and gated pools) and the 2D level-pool form | `geometry.storage_areas`, `structure.storage_*` for other forms |
+| SA/2D connections | Only the qualified Dam form between two diffusion-wave areas **supported**; same-mesh connections (levees, dams inside one area) **refused** | `geometry.sa_2d_connections`, `route.model_rejected` |
+| Inline structures (weirs, gates, elevation-controlled and overflow gates) | **Supported** in qualified 1D forms | `geometry.inline_structure`, `structure.*` for other forms |
+| Lateral structures (weirs, culverts, gates) | **Supported** in qualified 1D forms; to 2D only the qualified lateral weir | `structure.lateral_*`, `structure.lateral_to_2d` |
+| Bridges and culverts | **Supported** in 1D (finite difference, and finite-volume river crossings) using the preprocessed rating tables; 2D bridges and culverts **refused** | `geometry.structures`, `geometry.river_crossings`, `route.model_rejected` |
+| Pump stations | **Supported** in qualified 1D forms | `geometry.pump_station` |
+| Pipe networks | **Refused** (out of scope) | `geometry.pipe_networks` |
+| Rain-on-grid and precipitation (gridded meteorology, precipitation hydrographs) | **Refused**; not yet qualified | `event.meteorology`; `bc.unsupported_type` (Precipitation Hydrographs) |
+| Infiltration and percent impervious | **Refused** | `geometry.2d_infiltration` |
+| Dam and levee breach | **Refused** when active; plans with breach data disabled may run | `plan.breach` |
+| Boundary conditions | Flow and stage hydrographs and normal depth **supported** (1D and 2D); rating curves and lateral and uniform lateral inflow hydrographs **supported** on 1D finite-difference plans; internal stage and flow, gate openings, elevation-controlled gates, navigation dams and rule operations **supported** in qualified 1D forms; other types and forms **refused** | `bc.*`, `bc.unsupported_type` |
+| Initial conditions | Computed startup **supported** (fast-unsteady computes it); 1D restart files **supported** in qualified forms; 2D IC points and other startup modes **refused** | `ic.computed`, `ic.restart_file`, `ic.2d_startup_mode`, `geometry.2d_ic_points`, `ic.*` |
+| 2D ineffective flow areas | **Refused** | `geometry.2d_ineffective_areas` |
+| 2D reference lines and points | **Refused** | `geometry.2d_reference_output` |
+| Units | US Customary **supported**; SI **refused** | `units.other` |
+| Sediment, water quality and other unrecognised groups | **Refused** (default-deny) | `*.unknown_group` |
+| Model size | No coded limit; qualified up to 5,391 cells | — |
+
+#### eBFE models (assessment, 2026-12-04)
+
+None of the FEMA eBFE anchor models used by the other engines runs in 0.1.1-exp. Every one
+applies rainfall to the 2D area:
+
+| Model | Cells | Engine | Refused for |
+|---|---:|---|---|
+| Cummins2D (12090301) | 1,511,766 | 2D DW | gridded rainfall (`event.meteorology`); adaptive time step |
+| LBSG_505 (12070205) | 291,423 | 2D DW | precipitation hydrograph; reference lines; infiltration layer (association to be confirmed) |
+| LBSG_504 (12070205) | 403,801 | 2D DW | precipitation hydrograph; reference lines; infiltration layer (association to be confirmed) |
+| DMF3 (12050004) | 440,086 | 2D DW | gridded rainfall; adaptive time step; same-mesh SA/2D connection; reference lines |
+| DMF2 (12050004) | 460,815 | 2D DW | gridded rainfall; adaptive time step; four same-mesh SA/2D connections |
+| Upper Guadalupe 3 (12100201) | 292,677 | 2D DW | gridded rainfall; adaptive time step; reference lines |
+| Tickfaw (08070203) | about 510,000 | 2D DW | precipitation hydrograph; four same-mesh SA/2D connections |
+| Lake Maurepas (08070204) | 593,581 | 2D DW | precipitation hydrograph |
+
+Rain-on-grid support (precipitation hydrographs, then gridded rainfall), the Courant-adaptive
+time step and same-mesh connections are the gaps that matter for eBFE models.
+
+<a id="unsteady-thread-scaling"></a>
+
+#### Thread scaling and peak memory (qualified parity cases)
+
+Measured in one quiet-host session on an 8-core Windows 11 workstation (Intel Xeon W-1370P, 24 GB
+RAM): fast-unsteady 0.1.1-exp at `--threads` 1, 2, 4, 6 and 8 with `--solver mkl` (default) and
+`--solver faer`, against HEC-RAS 7.0.2 unsteady computation run through `RasCmdr.compute_plan` at its
+default core setting (All Available) and at matched core counts. Medians of `n = 5` interleaved runs
+after a discarded warm-up. **These are small cases** (12 cross sections to 5,391 cells), and
+**`--threads` acts only on SWE-ELM**; the other routes run one worker.
+
+![fast-unsteady 0.1.1-exp thread scaling, speedup over HEC-RAS 7.0.2, parallel efficiency and peak memory on the qualified parity cases](assets/fast-unsteady/fast-unsteady-thread-scaling.png)
+
+*fast-unsteady time is the whole `solve` process (read the bundle, run, write the HDF). HEC-RAS time
+is the "Unsteady Flow Computations" time HEC-RAS records, which excludes its start-up,
+preprocessing and post-processing. Memory: kernel `PeakWorkingSetSize` for fast-unsteady, the
+Ras.exe process-tree peak for HEC-RAS.*
+
+| Case | Engine | Size | HEC-RAS unsteady, 1 core / default | fast-unsteady mkl | fast-unsteady faer | Peak memory, fast-unsteady mkl / HEC-RAS |
+|---|---|---|---:|---:|---:|---:|
+| JunctionHydraulics p04 | 1D FD | 12 XS | 0.44 / 0.38 s | 0.025 s | — | 9 / 292 MiB |
+| Canal p01 | 1D FD | 775 XS | 3.70 / 3.84 s | 0.40 s | — | 133 / 722 MiB |
+| MixedFlow p02 | 1D FV | 153 XS | 7.72 / 30.23 s | 3.77 s | — | 26 / 295 MiB |
+| Chippewa p02 | 2D DW | 354 cells | 12.73 / 34.69 s | 10.30 s | 3.00 s | 38 / 271 MiB |
+| Chippewa p02 | 2D SWE-ELM | 354 cells | 21.09 / 54.36 s | 16.66 s | 7.93 s | 48 / 273 MiB |
+| BaldEagle p19 | 2D DW | 3,439 cells | 73.94 / 62.05 s | 62.15 s | 20.55 s | 150 / 427 MiB |
+| BaldEagle p19 | 2D SWE-ELM | 3,439 cells | 142.41 / 151.27 s | 110.96 s | 53.80 s | 122 / 434 MiB |
+| BaldEagle p18 (2 areas) | 2D DW | 4,425 cells | 95.11 / 98.41 s | 81.55 s | 27.02 s | 226 / 445 MiB |
+| Muncie p03 | 1D FD + 2D DW | 5,391 cells + 61 XS | 31.50 / 23.88 s | 27.19 s | 12.69 s | 190 / 475 MiB |
+
+- **Speed.** 1D plans solve 2–15× faster than HEC-RAS's recorded unsteady time (at its best
+  measured core count and at its default). 2D plans run at 0.6–3.4× HEC-RAS speed with oneMKL and
+  1.3–11.6× with faer, depending on HEC-RAS's core setting.
+- **Threads.** On both SWE-ELM plans, every `--threads` value above 1 was slower than one thread,
+  with both solvers (1.1–1.9× slower at 2 threads; 6–10% parallel efficiency at 8). Results were
+  bitwise identical at every thread count, and peak memory did not change.
+- **Recommended setting: one thread** (the CLI default, which `compute_plan(engine="rust")` uses).
+  Keep `--threads` for experiments; larger SWE-ELM meshes are not yet qualified or measured.
+- **HEC-RAS cores.** HEC-RAS's default (All Available) was slower than one core on Chippewa and
+  MixedFlow, and its multi-core results differ from its one-core results (up to 0.136 ft WSE on
+  Chippewa SWE-ELM). Validate engines at one core, as `RasValidate.compare_engines(num_cores=1)` does.
+- **Correctness.** Every fast-unsteady configuration kept its qualified level against the one-core
+  HEC-RAS reference (110 comparisons, including thread invariance and run-to-run repeatability).
+
+The full protocol, per-step times, spreads and every configuration are in the engine repository's
+[thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
+
+### Installation {#unsteady-installation}
+
+Download the Windows archive from the
+[GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases): it holds
+`fast-unsteady.exe` and the oneMKL runtime it needs. Keep the files together and pass the
+executable as `rust_executable=` (or put the folder on `PATH`). A pure-Rust build (faer only) is
+available from crates.io:
+
+```powershell
+cargo install ras-commander-fast-unsteady-cli --version 0.1.1-exp --features faer
+```
+
+## DSS engine
+
+FAST-DSS is RAS Commander's native HEC-DSS engine, written in Rust. It reads and
+writes DSS6 and DSS7 files without Java: no JVM is started and HEC Monolith is
+not downloaded. For DSS files it is not a separate API. It is a backend of the
+existing `RasDss` methods, which keep their signatures and return types. The same
+package also carries a gridded importer and grid tools that replace HEC-Vortex
+for precipitation and other gridded data, with no Java, Jython or GDAL.
+
+!!! info "Short version"
+    - The engine package is `ras-commander-fast-dss` (import name
+      `ras_commander_fast_dss`). It is optional; see [Installation](#dss-installation).
+    - `java` (HEC Monolith through pyjnius) remains the default `RasDss` backend,
+      and HEC-Vortex remains the default gridded-import route. Nothing switches
+      until you choose `native` or `shadow`.
+    - `native` uses FAST-DSS only. `shadow` runs both and logs every difference.
+    - Native data matches the Java path. The differences are intended changes and
+      corrections of Java-path defects, each listed with its evidence in
+      [DSS Read and Write Backends](user-guide/dss-native-backend.md).
+
+### Backends and how to choose one
+
+| Backend | Reads and writes through | Returns | Use it to |
+|---|---|---|---|
+| `java` (default) | HEC Monolith via pyjnius; needs Java 8+ | Java result, unchanged behavior | Keep the current behavior |
+| `native` | FAST-DSS; no JVM | Native result | Work without Java |
+| `shadow` | Both | Reads: the native result (grids: Java's). Writes: the Java write, repeated natively on a temporary copy for comparison | Check `native` against your own files before switching |
+
+Set `RasDss.backend`, or the environment variable `RAS_COMMANDER_DSS_BACKEND`,
+which overrides the attribute:
+
+```python
+from ras_commander import RasDss
+
+RasDss.backend = "native"            # "java" (default) | "native" | "shadow"
+print(RasDss.get_backend())          # backend the next call will use
+caps = RasDss.get_capabilities()     # support matrix per operation
+print(caps.attrs)                    # native_installed, native_grid_qualified, native_writes_available
+```
+
+```powershell
+$env:RAS_COMMANDER_DSS_BACKEND = "native"
+```
+
+Under `native`, a missing engine raises `ImportError`, and an operation the
+installed engine does not support raises `DssCapabilityError`. `native` never
+falls back to Java. Under `shadow` without the engine, `RasDss` uses Java and
+logs one warning. The Java backend never imports the engine, so a missing or
+broken wheel cannot affect it.
+
+**Choosing.** Start with `shadow` on your own files: it returns the Java result
+for writes and grids, and logs each comparison as `identical`, `expected` (an
+intended difference, named) or `unexpected`. Move to `native` when the shadow log
+shows no `unexpected` outcome for your workflow, or when Java is not available.
+Stay on `java` where a workflow depends on a Java-path behavior listed under
+[intended differences](#dss-intended-differences).
+
+### Reads and writes
+
+| Area | `RasDss` methods | Native coverage |
+|---|---|---|
+| Catalog and file version | `get_catalog`, `get_info`, `get_file_version` | DSS6 and DSS7 |
+| Time series | `read_timeseries`, `read_multiple_timeseries`, `extract_boundary_timeseries` | Regular and irregular series, `start_date`/`end_date` windows, base dates and sub-minute intervals |
+| Paired data | `read_paired_data` | Every curve, labels, units, types and stored precision |
+| Grids | `read_grid` | HRAP, Albers (SHG) and specified grids; native once the engine advertises the `grid_srs_monolith_parity` feature (current builds do) |
+| Validation | `check_pathname_exists`, `check_data_availability`, `check_pathname`, `is_pathname_available` | Through the catalog and time-series reads above |
+| Writes | `write_timeseries`, `write_timeseries_from_dataframe`, `write_paired_data`, `write_grid_timeseries`, `copy_grid_with_zero_tail`, `write_precip_grid_arrays` | DSS6 and DSS7, regular and irregular series, paired data and grids; needs an engine build with writers (`attrs["native_writes_available"]`) |
+
+Native writes keep the existing file's DSS version (new files are DSS7 unless
+`dss_version=6`). Java reads native-written records equal to Java-written ones.
+
+### Gridded import and tools (HEC-Vortex replacement) {#gridded-import-and-tools}
+
+`ras_commander_fast_dss.gridded` imports gridded data to DSS grids in the calling
+process; in RAS Commander, `RasDssGrid` wraps it (see
+[Engine-only operations](user-guide/dss-native-backend.md#engine-only-operations)).
+It reads GRIB2, NCEP Stage IV GRIB1 (2002 to July 2020), NetCDF (classic and
+NetCDF-4), HDF5, GeoTIFF (with an optional `.aux.xml` that sets only nodata) and
+ASCII grids, PRISM BIL files and packages, SNODAS daily files, local Zarr v2
+stores, and NumPy arrays; reprojects to SHG, HRAP or a WKT
+target with `near`, `bilinear` or `average` resampling; and writes DSS6 or DSS7
+through the same writer as `RasDss`. Each run is planned before a cell is read:
+every pathname, window and unit is decided first, so a refusal leaves the output
+file untouched. It follows HEC-Vortex's importer rules for products, C parts,
+units and time windows. From 0.1.2 an import uses every core by default
+(`threads=None`). The records it writes have the same pathnames, grid values and
+metadata as with `threads=1`; the file bytes can differ, because DSS stores write
+timestamps.
+
+SNODAS times come from the checked NOHRSC header by default
+(`snodas_times="header"`): a daily total is `PER-CUM` over the 24 hours ending at
+06:00 UTC of the file's date. `snodas_times="vortex"` gives HEC-Vortex 1.1.0's
+timing and types for compatibility (Vortex puts each daily total one day later and
+types it `PER-AVER`). Products without a qualified interpretation (snowpack average
+temperature, historical melt and sublimation variants) are refused unless one of
+those options is named. Clip SNODAS to the model envelope: the whole grid exceeds
+the per-record cell limit.
+
+| Task | Function | HEC-Vortex tool it replaces |
+|---|---|---|
+| Import files or arrays to DSS grids | `import_gridded`, `import_arrays`, `import_zarr`, `list_variables` | Importer |
+| Grid to point or basin time series; zone masks and statistics | `grid_to_point`, `zonal_statistics`, `zone_masks` | Grid-to-point converter |
+| Shift times; resample to another time step | `shift_times`, `resample_times` | Time shifter, time-step resampler |
+| Arithmetic with a constant or another raster; clean, rescale and clip grids | `calculate`, `calculate_raster`, `sanitize`, `normalize`, `clip` | Calculator, sanitizer, normalizer, clipper |
+| Read a window, the nearest grid, or min/max over a grid series | `read_window`, `read_nearest`, `read_min_max`, `series_info` | (inspection) |
+
+RAS Commander routes that use the importer:
+
+- **MRMS QPE.** `PrecipMrms.to_dss(..., backend="native")` (or `"shadow"`, or the
+  `RAS_COMMANDER_MRMS_BACKEND` environment variable). The default stays HEC-Vortex.
+  See [MRMS hourly QPE](user-guide/gridded-precipitation.md#mrms-hourly-qpe).
+- **Atlas 14 design storms.** Notebook 731 sets `DSS_EXPORT_ROUTE = "native"` to
+  project its Float32 interval NetCDF to SHG DSS without Vortex, onto a stated
+  envelope, and checks the grids against a warp of the complete NOAA grid.
+- **WPC QPF.** The importer reads WPC's published GRIB2 directly; see
+  [WPC QPF](user-guide/gridded-precipitation.md#wpc-qpf-to-dss-with-fast-dss).
+
+```python
+from ras_commander import RasDssGrid
+
+result = RasDssGrid.import_gridded(
+    grib_files, "forcing.dss",
+    product="total_precipitation",              # or variable="..." from list_variables()
+    envelope=(1494000, 2120000, 1564000, 2188000),  # SHG metres: west, south, east, north
+    target_crs="SHG", cell_size=2000, method="bilinear",
+    parts={"A": "SHG", "B": "MY_BASIN", "F": "WPC-QPF"},
+)
+print(len(result.records), result.records[0]["pathname"])
+```
+
+**Agreement with HEC-Vortex.** The engine was qualified against HEC-Vortex 0.13.3
+and 1.1.0 on 115 GRIB2, GeoTIFF and ASCII grid cases (including MRMS, Stage IV and
+AORC) and 252 NetCDF cases. In DSS7, every case that both sides wrote has identical
+cell bits, masks and record metadata, with no tolerance, apart from the listed
+differences below; the remaining cases are the refusals in that list. The warp
+kernels matched both Vortex versions on MRMS, HRRR, Stage IV and WPC samples. These
+are measurements on those inputs, not a proof over all inputs. In a run of notebook
+731 on the public NewOrleansMetro example with NOAA's Volume 9 100-year 24-hour
+grid, the native (with `align="vortex"`) and HEC-Vortex 0.13.3 routes wrote the same
+144 records, equal cell for cell; the stored null value was the only difference (label
+W2 below). Equal here means both behaved the same way, in two separate steps. The warp
+onto GDAL's unsnapped rectangular extent left 7 corner cells outside the reprojected
+crop, so they were missing. Rounding the declared origin to whole cells on write then
+moved the whole array, missing cells included, which displaced the stored totals by up
+to 0.05 in from a warp of the complete NOAA grid. The notebook now states an envelope instead; see the
+[notebook qualification report](development/dss-native-notebook-qualification.md).
+
+### Intended differences {#dss-intended-differences}
+
+**`RasDss` reads and writes.** Under `native`, missing values are `NaN` instead of
+HEC's numeric marker, `start_date` and `end_date` are honored, errors are typed,
+and several datasets that the Java path misreads are read correctly. The native
+writer refuses some input that the Java path truncates or stores as an unreadable
+record, and DSS7 SHG grids store a null value of -FLT_MAX where Monolith stores
+0.0 (label W2; cells are equal). Each difference, with its evidence, is listed in
+[DSS Read and Write Backends](user-guide/dss-native-backend.md#differences-from-the-java-backend)
+(reads) and in its [Writes section](user-guide/dss-native-backend.md#intended-differences)
+(writes).
+
+**Confirmed engine behaviors.** Three native-writer behaviors are intended and
+are kept:
+
+- **DSS6 compressed blocks.** A native merge into a DSS6 block that HEC stored with
+  delta compression leaves the values outside the written window exactly as stored,
+  and stores the block uncompressed. HEC's library re-quantizes the whole block. See
+  the engine's
+  [DSS6 format notes, section 9.4](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/docs/format/dss6.md#94-regular-merge-and-extend-into-existing-blocks).
+- **Pathnames outside printable ASCII** are refused for writing.
+- **DSS6 irregular-pattern writes** (an `IR-` E part with a `TS-` D part) need the
+  engine's explicit opt-in `allow_unconfirmed_dss6_irregular_pattern=True`. No RasDss
+  writer passes it; see [What 0.1.2 changes](#dss-0-1-2).
+
+**Gridded import.** HEC-Vortex behaviors that move or relabel data are refused by
+default, each with an opt-in argument that reproduces Vortex where one exists:
+
+| HEC-Vortex behavior | Native default | Opt-in for Vortex's result |
+|---|---|---|
+| Rounds an origin that is not on whole cells, moving the grid | Refused, naming the corner | `align="vortex"`, or state an `envelope` and `cell_size` |
+| Stores precipitation at an instant as `INST-VAL` with a D part only (HEC-HMS has read this as no rain) | Refused | `data_type="INST-VAL"` |
+| Gives a file name's window to a record that states another (e.g. a 24-hour file renamed `01H`) | Refused, naming both windows | `window_rule="vortex"` |
+| Writes one pathname twice in a run, keeping the last | Refused | `duplicates="last"` |
+| Stores PER-CUM DSS6 grids as PRECIP_2_BYTE, rounding cells to 0.01 (Vortex 0.13.3) | ZLIB, keeping each cell's bits | none |
+
+### Notebook qualification
+
+Every example notebook that reads or writes DSS was run on the `java`, `native`
+and `shadow` backends, and its outputs, DSS files and HEC-RAS results were compared.
+No notebook behaves differently on `native`; every shadow comparison was
+`identical` or `expected`; every HEC-RAS physical-cell result was bit-identical
+across backends. Results per notebook are in the
+[DSS native backend notebook qualification](development/dss-native-notebook-qualification.md).
+
+Notebooks that teach the native engine directly:
+
+- [322: Native DSS Records, Backends, and Copy-Out Recovery](notebooks/322_native_dss_records_and_recovery.md):
+  DSS6/DSS7 round trips and merges, `sync=` policies, a backend comparison, paired data,
+  locations and `RasDss.repair`, on public HEC data.
+- [732: Native Gridded Import and Grid Tools on Real Precipitation](notebooks/732_native_gridded_import_and_grid_tools.md):
+  `RasDssGrid` on AORC Zarr/NetCDF, IMERG HDF5, Stage IV GRIB1/GRIB2 and MRMS GRIB2, every grid tool
+  and the zonal statistics.
+- [731](notebooks/731_atlas14_shared_temporal_existing_model.md) (Atlas 14 export through
+  `RasDssGrid` or HEC-Vortex), [916](notebooks/916_hrrr_precipitation_forecast.md) (HEC-RAS
+  runs driven by native hourly HRRR forcing, validated against a full-source warp) and [917](notebooks/917_mrms_precipitation_qpe.md) (MRMS
+  accumulation windows, overlaps, shapefile clipping and threads).
+
+### HEC-RAS acceptance
+
+`tests/test_rasdss_hecras_acceptance.py` runs public example plans through
+`RasCmdr.compute_plan` on grids and boundary series written by each backend:
+
+- boundary time series rewritten by either backend, as DSS6 or DSS7, gave results
+  identical to the original example file;
+- period grids (`PER-CUM`) are applied evenly over the period ending at part E;
+  moving the period one hour moved the results one hour;
+- zero-length grids (D = E), which the Java path can write and the native writer
+  refuses, gave the same HEC-RAS results as one-hour periods in the tested runs.
+
+Details are under
+[HEC-RAS acceptance of written files](user-guide/dss-native-backend.md#hec-ras-acceptance-of-written-files).
+HEC-RAS is run only through RAS Commander's APIs.
+
+### Installation {#dss-installation}
+
+!!! note "Published on PyPI"
+    The current release of `ras-commander-fast-dss` is **0.1.2**:
+    [pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/)
+    ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)).
+    The source is the public repository
+    [gpt-cmdr/ras-commander-fast-dss](https://github.com/gpt-cmdr/ras-commander-fast-dss)
+    (licence MIT AND BSD-3-Clause).
+
+```bash
+pip install ras-commander-fast-dss
+```
+
+or install it with the DSS extras, which request
+`ras-commander-fast-dss>=0.1.2,<0.2`:
+
+```bash
+pip install "ras-commander[dss]"          # pyjnius (java backend) + FAST-DSS
+pip install "ras-commander[dss-native]"   # pydsstools + FAST-DSS
+```
+
+Wheels (abi3, CPython 3.10 and later) are published for Windows x64 and for
+Linux x86_64 and aarch64 (manylinux and musllinux). The extras request the
+engine only on those platforms. There are no macOS wheels: on macOS, and on any
+other platform, `pip install ras-commander-fast-dss` builds it from the source
+distribution, which needs a Rust toolchain. The extras do not request it there,
+so `pip install "ras-commander[dss]"` never starts a Rust build.
+
+Then select the backend as shown above. `ras-commander` itself does not require
+the package; `import ras_commander` and the `java` backend work without it. Check
+the installed engine with:
+
+```python
+import importlib.metadata
+import ras_commander_fast_dss as fast_dss
+
+print(importlib.metadata.version("ras-commander-fast-dss"))   # the package has no __version__
+print(sorted(fast_dss.FEATURES))   # e.g. grid_srs_monolith_parity, gridded_import
+```
+
+Test for a capability with its `FEATURES` flag, not with a version number.
+
+Existing [DSS operations](user-guide/dss-operations.md) work unchanged on the
+default `java` backend.
+
+### What 0.1.2 changes for RAS Commander {#dss-0-1-2}
+
+- **`sync=` names three flush policies.** See [below](#dss-repair). `True` now
+  means one flush per write call; code that wants the 0.1.1 per-step behaviour
+  passes `sync="step"`.
+- **A `ras_commander_fast_dss.DssFile` session holds one native handle** after its
+  first write, until it is closed. Close the session before renaming, replacing or
+  deleting its file; on Windows, `os.replace` onto a file that a session holds
+  fails. RasDss opens its own sessions for reading only, and closes them before it
+  publishes a file. See [Sessions and file replacement](#dss-sessions).
+- **New gridded sources:** NCEP Stage IV GRIB1, PRISM BIL and its zipped and 2025
+  packages, SNODAS (header timing by default), and a loose GeoTIFF with an
+  `.aux.xml` that sets only nodata. `RasDssGrid.get_features()` reports their
+  flags (`gridded_grib1_stage4`, `gridded_prism_bil`, `gridded_snodas`).
+- **Gridded import uses every core by default.** Pathnames, grid values and
+  metadata equal those of `threads=1`; file bytes can differ by write timestamps. Kilometre-to-metre axis conversion now matches HEC-Vortex exactly.
+- **DSS6.** Regular time-series merge and extend into existing records is now
+  qualified against HEC's libraries. Writing a DSS6 *irregular pattern* (an `IR-`
+  E part with a `TS-` D part) needs the engine's explicit opt-in
+  `allow_unconfirmed_dss6_irregular_pattern=True`, because no HEC reader has
+  confirmed such records. No RasDss writer passes that opt-in, so `RasDss` refuses
+  those writes with `DssUnsupportedRecordError` and leaves no new file behind.
+  Ordinary DSS6 irregular series are unaffected. Pathnames that are not printable
+  ASCII are refused for writing (as in 0.1.1; now documented).
+
+### Interrupted writes, `sync=` and `repair` {#dss-repair}
+
+The scope is the engine's, and RAS Commander does not widen it:
+
+- **Interrupted writes.** The engine's guarantee covers **process death**: the
+  writing process killed at any point. The next native write reconciles the
+  interrupted one when the file was consistent before it. It is not a power-loss
+  or operating-system-crash guarantee, and a normal write never repairs damage it
+  did not cause.
+- **`sync=` (flush policy).** Every public writer of the engine accepts `sync=`,
+  and the RasDss writers (`write_timeseries`, `write_timeseries_from_dataframe`,
+  `write_paired_data`, `write_grid_timeseries`, `copy_grid_with_zero_tail`,
+  `write_precip_grid_arrays`, `write_profile`, `write_location`), `RasDss.repair`
+  and the `RasDssGrid` methods that write pass it through unchanged. In
+  ras-commander-fast-dss 0.1.2:
+
+    | `sync=` | Flushing |
+    |---|---|
+    | `"end"` (engine default; `True` means the same) | One `fsync` at the end of each write call. A call that stores several records (gridded import, grid tools, grid-to-point) flushes once, after its last record |
+    | `"step"` | An `fsync` at every flush point of the transaction (the 0.1.1 meaning of `True`) |
+    | `"none"` (`False` means the same) | No flush; the operating system writes the data later |
+
+    The three policies make the same writes in the same order, so the
+    process-death behaviour is the same in each. No policy is a power-loss
+    guarantee: after a power loss or an operating-system crash, writes that were
+    not flushed may be missing or torn. Use `"none"` only for scratch or
+    regenerable files:
+
+    ```python
+    from ras_commander import RasDss
+
+    RasDss.backend = "native"
+    RasDss.write_timeseries("scratch.dss", "/A/B/FLOW//1HOUR/RUN/", times, values,
+                            units="CFS", data_type="INST-VAL", sync="none")
+    ```
+
+    Left unstated (`sync=None`), RasDss sends nothing and the installed engine's
+    own default applies; that default belongs to the engine, so state a value when
+    a workflow depends on one. The `java` backend does not use `sync` (HEC's
+    library manages its own flushing), and `shadow` applies it to the native repeat
+    only. `RasDss.get_capabilities().attrs` reports
+    `native_write_sync_available` (`FEATURES` flag `write_sync_policy`) and
+    `native_write_sync_modes_available` (`write_sync_modes`); stating `sync` under
+    `native` without the first raises `DssCapabilityError`. An unknown value is
+    the engine's `ValueError`, raised before anything is written.
+
+- **`repair(src, dest)`** is the recovery path for a damaged DSS7 file. It opens
+  `src` read-only, copies the readable records that its documented discovery
+  procedure reaches into a new file `dest`, verifies every copied record against
+  its source, and reports what it did not copy. Bytes that no pointer reaches are
+  out of scope. **A partial recovery is still published**, so always check
+  `complete` and `not_copied`. A complete copy is not an integrity certificate
+  for `src`, and copying a healthy file shows the mechanics, not salvage of a
+  damaged one. `dest` must not exist. `repair` is for DSS7 files only. A DSS6
+  file is not repaired by a copy: the next native write to it reconciles an
+  interrupted write in place. In RAS Commander, `RasDss.repair` calls it on
+  every backend (there is no Java equivalent):
+
+    ```python
+    from ras_commander import RasDss
+
+    result = RasDss.repair("damaged.dss", "recovered.dss")
+    if not result["complete"]:
+        for pathname, reason in result["not_copied"]:
+            print(pathname, reason)
+    ```
+
+    `ras_commander_fast_dss.repair(src, dest)` returns the same `dict`. The engine
+    builds `dest` under a temporary name that no reader sees until it is
+    published; `sync="end"` and `"step"` flush it once before it is verified and
+    published, and `"none"` does not flush it.
+    `RasDss.get_capabilities().attrs["native_repair_available"]` reports
+    whether the installed engine has it (`FEATURES` flag `repair_copy_out`).
+
+The engine's README section "Interrupted writes, `sync=` and `repair`" and its
+DSS7 format notes give the full crash model and known limitations.
+
+### Sessions and file replacement {#dss-sessions}
+
+Code that uses the engine directly can keep a file open across calls with
+`ras_commander_fast_dss.open(path)`, which returns a `DssFile`. From 0.1.2, the
+first write through a `DssFile` opens one read+write handle, which the session
+keeps until `close()` or the end of its `with` block. Every write still takes and
+releases HEC's lock, so other programs see the file unlocked between writes.
+
+**Coordination rule: close the `DssFile` before renaming, replacing or deleting
+its file.** On Windows, `os.replace` onto a held file fails. RAS Commander's own
+publish steps (`copy_grid_with_zero_tail(overwrite=True)`,
+`write_precip_grid_arrays(overwrite=True)`) write to a temporary file, close every
+handle they opened and only then replace the destination. If a caller's session
+still holds the destination, the replace raises `PermissionError` naming this
+rule, and the destination is left unchanged.
+
+```python
+import ras_commander_fast_dss as fast_dss
+
+with fast_dss.open("forcing.dss") as session:
+    session.write_timeseries(pathname, values, times=times, units="MM",
+                             data_type="PER-CUM", sync="none")
+# The session is closed here, so RasDss may now replace forcing.dss.
+```
+
+### Performance {#dss-performance}
+
+**Which engine your calls use.** `RasDss` calls run on the default `java` backend
+(HEC Monolith through pyjnius) unless you select `native` or `shadow`, and
+`PrecipMrms.to_dss` runs HEC-Vortex unless you pass `backend="native"`.
+`RasDssGrid`, `repair` and the profile and location methods always run on the
+native engine. The statements below describe the native engine,
+`ras-commander-fast-dss` 0.1.2. Under `shadow` each call runs both paths, so it
+is for qualification rather than speed.
+
+Performance of the native engine is qualified internally against HEC's DSS C
+library, pydsstools, hecdss, HEC Monolith and HEC-Vortex on a private corpus of
+production model files; those files and the detailed results are not published.
+The statements below summarize those evaluations. To measure on your own machine,
+run `benchmarks/bench_public.py` from the
+[engine repository](https://github.com/gpt-cmdr/ras-commander-fast-dss), which
+generates its own data and checks every result. Absolute times depend on storage,
+antivirus scanning and file layout.
+
+- **Reads and catalogs** are on par with HEC's C library and pydsstools. On very
+  large DSS7 catalogs pydsstools is somewhat faster, because FAST-DSS validates
+  and normalizes every pathname it returns.
+- **Compared with the Java path (HEC Monolith, RAS Commander's default `java`
+  backend) and hecdss,** whole-dataset reads are many times faster on the
+  `native` backend, because FAST-DSS decodes records directly into NumPy arrays
+  without a per-record Python or Java crossing. The `native` backend also starts
+  no JVM.
+- **Gridded import** (`RasDssGrid.import_gridded`,
+  `PrecipMrms.to_dss(backend="native")`) is on par with HEC-Vortex for
+  continental grids and faster for smaller imports, with no JVM start-up. The
+  grid tools and grid-to-point are slower than Vortex, because each output record
+  is written separately.
+- **Writes are durable by default and therefore slower.** By default the engine
+  flushes to disk at the end of every write call (`sync="end"`), so that a killed
+  process leaves a file HEC can read. The other tools, including the `java`
+  backend, leave flushing to the operating system. For bulk loads of regenerable
+  output, write inside a `DssFile` session with `sync="none"` (or pass
+  `sync="none"` to the RasDss writers). Bulk series writes are then on par with
+  the C-based tools. Writing many small records or paired-data records one call
+  at a time remains noticeably slower than the C libraries, because of per-call
+  overhead; reducing it is planned in the engine.
+
+### Attributions and acknowledgments {#dss-attributions}
+
+FAST-DSS is an independent, pure-Rust implementation of the HEC-DSS file format,
+versions 6 and 7. It was written from HEC's published, MIT-licensed `hec-dss` C
+and Fortran source; each format rule in the engine cites the HEC source file and
+routine it follows. No HEC code is copied into the engine, and no HEC library is
+linked or bundled.
+
+HEC's software was the reference throughout development: the HEC-DSS C library
+(through HEC's `hecdss` Python package) for DSS7, HEC Monolith for DSS6, paired
+data, grids and Java-path parity, HEC-Vortex 1.1.0 and 0.13.3 (with their bundled
+PROJ and GDAL) for the gridded importer, and public HEC-DSSVue, HEC-RAS and
+HEC-HMS example data for the test fixtures. HEC-RAS runs through RAS Commander
+confirmed that HEC-RAS reads the files the engine writes.
+
+As a final independent check, the engine's output was compared with
+[pydsstools](https://github.com/gyanz/pydsstools) 3.1.0 (MIT), a widely used
+third-party Python library for HEC-DSS. The comparison covered 4,727 records
+(21.6 million values) in 122 DSS6 and DSS7 files: 4,080 records were identical
+bit for bit, 182 more were identical under a documented rule, and 183 of the 196
+records that differed differed only in metadata. pydsstools could not read 209
+of the records. HEC Monolith was used to break ties.
+
+Thanks to the HEC developers for publishing `hec-dss`, HEC-Vortex and their
+example data as open source, and to the pydsstools maintainers. The full
+statement is in the engine README's
+[Attributions and acknowledgments](https://github.com/gpt-cmdr/ras-commander-fast-dss#attributions-and-acknowledgments).
+FAST-DSS is an independent open-source project, not affiliated with, endorsed by
+or supported by HEC or USACE.

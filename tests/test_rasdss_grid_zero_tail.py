@@ -20,6 +20,13 @@ import pytest
 
 from ras_commander import RasDss, RasUtils
 
+
+@pytest.fixture(autouse=True)
+def _java_backend(monkeypatch):
+    """These tests stub the Java writer internals; they test the java backend."""
+    monkeypatch.delenv("RAS_COMMANDER_DSS_BACKEND", raising=False)
+    monkeypatch.setattr(RasDss, "backend", "java")
+
 FAMILY = "/SHG/TEST/PRECIPITATION///C04-SOURCE/"
 RECORDS = [
     "/SHG/TEST/PRECIPITATION/01JAN2020:0000/01JAN2020:0100/C04-SOURCE/",
@@ -109,10 +116,10 @@ def _install_fake_family(
     )
     monkeypatch.setattr(
         RasDss,
-        "read_grid",
+        "_read_grid_java",
         staticmethod(lambda _path, pathname: by_path[pathname]),
     )
-    monkeypatch.setattr(RasDss, "get_file_version", staticmethod(lambda _path: 7))
+    monkeypatch.setattr(RasDss, "_get_file_version_java", staticmethod(lambda _path: 7))
     monkeypatch.setattr(RasDss, "_close_dss_file", staticmethod(lambda _path: None))
 
 
@@ -253,8 +260,8 @@ def _install_fake_derivative_pipeline(
         return override(returned_path) if override is not None else [returned_path]
 
     monkeypatch.setattr(RasDss, "get_catalog", staticmethod(fake_catalog))
-    monkeypatch.setattr(RasDss, "read_grid", staticmethod(fake_read))
-    monkeypatch.setattr(RasDss, "get_file_version", staticmethod(fake_version))
+    monkeypatch.setattr(RasDss, "_read_grid_java", staticmethod(fake_read))
+    monkeypatch.setattr(RasDss, "_get_file_version_java", staticmethod(fake_version))
     monkeypatch.setattr(RasDss, "_create_empty_dss", staticmethod(fake_create))
     monkeypatch.setattr(RasDss, "_close_dss_file", staticmethod(fake_close))
     monkeypatch.setattr(
@@ -278,6 +285,7 @@ def test_public_signature_is_additive_and_keyword_scoped() -> None:
         "x_shift",
         "y_shift",
         "overwrite",
+        "sync",
     ]
     for name in (
         "time_shift_minutes",
@@ -285,6 +293,7 @@ def test_public_signature_is_additive_and_keyword_scoped() -> None:
         "x_shift",
         "y_shift",
         "overwrite",
+        "sync",
     ):
         assert signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
 
@@ -419,7 +428,7 @@ def test_family_selection_rejects_zero_ambiguous_and_bad_timing(
     )
     monkeypatch.setattr(
         RasDss,
-        "read_grid",
+        "_read_grid_java",
         staticmethod(lambda *_args: pytest.fail("bad families must not be read")),
     )
     monkeypatch.setattr(RasDss, "_close_dss_file", staticmethod(lambda _path: None))
@@ -530,7 +539,7 @@ def test_writer_failure_cleans_temp_and_preserves_existing_output(
         ),
     ]
     _install_fake_family(monkeypatch, source, grids)
-    monkeypatch.setattr(RasDss, "get_file_version", staticmethod(lambda _path: 7))
+    monkeypatch.setattr(RasDss, "_get_file_version_java", staticmethod(lambda _path: 7))
     monkeypatch.setattr(
         RasDss,
         "_create_empty_dss",
@@ -1054,9 +1063,11 @@ def test_invalid_family_selector_fails_before_catalog(
 
 
 def _run_bridge_script(script: str, *args: object) -> subprocess.CompletedProcess[str]:
+    # Java bridge checks cover the Java path whatever backend the caller selected.
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script), *(str(arg) for arg in args)],
         check=False,
+        env={k: v for k, v in os.environ.items() if k != "RAS_COMMANDER_DSS_BACKEND"},
         capture_output=True,
         text=True,
     )

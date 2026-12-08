@@ -757,6 +757,13 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
 
 ### RasUnsteady
 
+`RasUnsteady.set_boundary_inline_hydrograph(..., max_decimals=6)` retains
+fractional flow or stage ordinates using the existing eight-character field
+formatter. The keyword-only setting accepts integers from zero through six;
+precision is reduced where a value needs more room. Omitting it retains the
+two-decimal default. Invalid settings fail before changing the unsteady file.
+Native preprocessing and result readback remain separate validation steps.
+
 `RasUnsteady.set_constant_precipitation(path, value=0.01, units="in/hr", ratio=1.0)`
 sets a uniform rate without an inherited rainfall reduction multiplier. The
 keyword-only `ratio` is dimensionless and must round to a positive finite
@@ -764,6 +771,10 @@ native Single. That rounded value is written consistently to the text and
 existing HDF sidecar. Overflow and underflow to zero fail before either write.
 Omit `ratio` to preserve existing ratio records. Rates may use `in/hr` or
 `mm/hr`; native preprocessing and readback remain separate checks.
+Like the gridded setters, it completes absent or blank
+`Met BC=Evapotranspiration|Mode`, `Met BC=Air Density|Mode`, and
+`Met BC=Air Pressure|Mode` records with the HEC-RAS defaults. Without them,
+HEC-RAS 7.0 reports `Error processing event conditions` and writes no results.
 
 `disable_meteorology(..., remove_source_references=True)` prepares an owned
 boundary-only child without inherited gridded or point meteorological sources.
@@ -943,6 +954,7 @@ Compatibility aliases: `create` → `create_flow_file`, `known_ws` → `known_wa
         - is_windows_reserved_name
         - normalize_ras_number
         - perform_kdtree_query
+        - relocate_project_reference
         - remove_prj_entry
         - remove_with_retry
         - rename_prj_entry
@@ -979,6 +991,7 @@ Compatibility aliases: `create` → `create_flow_file`, `known_ws` → `known_wa
 | `get_next_number(folder, prefix)` | Find next available plan/geom number |
 | `update_plan_file(path, key, value)` | Update single key in plan file |
 | `update_project_file(prj_path, updates)` | Batch update .prj file |
+| `relocate_project_reference(prj, "Plan", old, "pNN", expected_target_sha256=...)` | Rewrite one delivered `Plan File=` path to canonical `pNN` on a project copy; byte-preserving, hash-gated, atomic, with backup |
 
 ##### Data Conversion
 
@@ -1359,3 +1372,60 @@ results = RasProcess.store_maps(
     used instead, with an absolute `OutputBaseFilename` that bypasses the
     ShortID prefix via C#'s `Path.Combine()` behavior. Relative paths are
     resolved against the project folder.
+
+
+## Mapping
+
+::: ras_commander.fim.RasFim.RasFim
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._capabilities.FimCapabilities
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._capabilities.FimMethodSupport
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._scope.FimModelScope
+    options:
+        show_root_heading: true
+        heading_level: 3
+        show_source: false
+
+::: ras_commander.fim._aoi.FimAoi
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._prepare.FimPreparedProfile
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim.FimPreparedSlopingModel
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._one_d.FimPreparedOneDModel
+    options:
+      show_root_heading: true
+      heading_level: 3
+      show_source: false
+
+::: ras_commander.fim._coupled.FimPreparedCoupledModel
+    options:
+      show_root_heading: true
+      heading_level: 3
+      show_source: false
