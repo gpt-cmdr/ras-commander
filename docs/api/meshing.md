@@ -25,7 +25,7 @@ native preprocessing success.
 | Check domain | `audit_domain_containment` | Selected 2D area and cell spacing → `DomainContainmentResult` |
 | Regenerate mesh | `generate`, `generate_all` | Current compiled HDF, domain, breaklines/refinements and spacing -> `MeshResult` records and updated computation points |
 | Build properties | `compute_property_tables` | Mesh and terrain/classification associations → native property tables; Boolean result |
-| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`; repair can modify HDF |
+| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`. `fix_bc_conflicts` reads and writes only the old per-area `Geometry/2D Flow Areas/<area>/BC Lines` layout, so on HEC-RAS 6.x/7.x geometry HDFs whose `Geometry/Boundary Condition Lines` holds BC lines it raises `NotImplementedError` (also in dry-run mode) and leaves the file unchanged; use `detect_bc_conflicts` for detection |
 
 `write_computation_points` preserves UTF-8 or legacy CP1252 encoding, including
 non-ASCII area names. Undecodable text is refused before backup or replacement.
@@ -49,6 +49,123 @@ the authored perimeter. HEC-RAS preprocessing then builds the full mesh.
 returns successfully; it is documented below only for compatibility.
 RASMapper completion of an existing HDF is not text-to-HDF compilation.
 
+## Retain an exact subset of parent cells
+
+Use `GeomMesh.plan_cell_subset()` when a child domain is the union of explicit
+physical parent cells and must retain their faces and vertices. The parent must
+be a geometry-only HDF with complete native topology; a plan/results HDF is
+rejected. Prepare an owned child text/HDF pair with one matching area, consistent
+CRS, and the selected union as its perimeter. Cell IDs are zero-based physical
+IDs from `HdfMesh`; ghost cells, duplicate IDs, holes, disconnected components,
+and boundary pinch points are rejected. The API never expands the selection.
+Native completion can stamp the owned geometry target `HEC-RAS Results`.
+Planning accepts that target only if its sole root group is `Geometry`.
+The parent source follows the same rule: `HEC-RAS Geometry`, or a natively
+compiled `HEC-RAS Results` stamp whose sole root group is `Geometry`. Plan HDFs
+and any file holding result data are rejected.
+
+```python
+from ras_commander.geom import GeomMesh, GeomPreprocessor
+from ras_commander import RasPreprocess
+
+subset = GeomMesh.plan_cell_subset(
+    "source/Model.g01.hdf", "review-copy/Model.g02",
+    parent_cell_ids=selected_ids, mesh_name="Area",
+)
+review_record = subset.to_dict()  # ras-mesh-cell-subset/v1; no writes
+# Review the IDs, source hashes, CRS and counts before applying.
+# review_project is initialized for the owned copy and selected HEC-RAS 6.6;
+# plan 08 references g02. Reuse that exact runtime for both native phases.
+written = GeomMesh.apply_cell_subset(subset, ras_object=review_project)
+assert written.ok and written.operation == "cell_subset"
+
+geometry = GeomPreprocessor.run_geometry_preprocessor(
+    "08", ras_object=review_project, require_complete_products=True,
+)
+assert geometry.success
+assert GeomMesh.validate_cell_subset(subset)["topology_exact"]
+event = RasPreprocess.preprocess_plan(
+    "08", ras_object=review_project, clear_existing=True,
+)
+assert event.success
+assert GeomMesh.validate_cell_subset(subset)["topology_exact"]
+```
+
+Planning binds source HDF, child text and child HDF hashes. Applying refuses stale
+inputs, preserves physical cell coordinates and face polylines, reindexes native
+incidence tables, and creates one ghost cell per new perimeter face. HEC-RAS 6.6
+or 6.4.1 serializes the mesh in an isolated worker. The text perimeter is written from
+the exact native ring with the existing 16-character formatter. Completion
+checks can bind the full-precision ring only when that formatter reproduces
+the authored polygon exactly; the bound ring must remain unchanged and all
+mesh segments must remain inside it. This adds no containment tolerance.
+
+With `ras_object`, application uses that project's exact `ras_exe_path`.
+An optional `hecras_dir` must identify the same installation; conflicting paths
+are rejected. Without an explicit project, the active global project's runtime
+is retained. The declared `hecras_version="6.6"` is discovered only when neither
+project selects a runtime. The caller controls serialization `timeout` in seconds
+(default 1800); an expired worker raises `RuntimeError` and preserves the inputs.
+The native worker verifies the selected executable's file version: 6.6, or
+exactly 6.4.1 (file version 6.4.0.1; 6.4.0 is refused). 6.4.1 was qualified on
+the FEMA eBFE Salt Draw delivery, a 6.4.1 model: a 2,592-cell cut of the
+delivered mesh serialized, preprocessed and ran in 6.4.1, and reproduced the
+parent's maximum WSE to 0.017 ft at the 95th percentile. Cutting in the model's
+own version avoids re-meshing a delivered mesh that a newer version rejects.
+Returned
+`cell_subset.native_serialization` records the install directory, executable file
+version, executable SHA-256, and RasMapperLib DLL SHA-256.
+
+Native staging resolves associated sidecars against the original geometry
+folder, retains calibration overrides, then restores the original relative
+association spelling. Inherited hydraulic property tables are invalidated for
+fresh native computation. Two unique sibling backups support exception rollback
+if either file replacement fails. Exclusive access is required: the text/HDF
+pair is not crash atomic. Restore both backups after an interrupted replacement.
+
+`MeshResult.ok` here means topology writing completed. Retain the strict geometry
+receipt, fresh Event Conditions completion, independent `HdfMesh` cell/face
+readback, boundary attachments, and spatial review before accepting a child for
+simulation. The library does not produce an engineering approval or a review map.
+
+For an already planned breakout, pass `parent_cell_ids=selected_ids` to
+`RasBreakout2D.prepare_cloned_geometry()` with `refresh_method="rasexe"`,
+`remesh=False`, and `require_complete_products=True`. This applies the exact
+subset before the first native completion pass and validates source-bound face
+coordinates, endpoints, cell ownership, counts and reciprocal incidence again
+after preprocessing. Evidence is retained in
+`cell_subset.post_preprocess_validation`. Native remeshing from the same seeds
+and perimeter cannot pass this gate if it changes the exact topology.
+It cannot be combined with
+`computation_points` or grid anchoring.
+
+`validate_cell_subset()` returns `ras-mesh-cell-subset-validation/v1` evidence
+only on success; failed identity, array, count or incidence checks raise
+`RuntimeError`. Both source and child hashes must remain stable across the read.
+Cell vertices may rotate/reverse or change padding only when their edges still
+follow the same incident faces. Packed cell/face memberships may reorder when
+their sets and orientations remain reciprocal. Face coordinates, endpoints,
+cell ownership, polylines, normals/lengths and perimeter flags remain unchanged.
+
+| Validation field | Type | Meaning |
+|---|---|---|
+| `schema`, `status` | string | `ras-mesh-cell-subset-validation/v1`, `pass` |
+| `source_sha256` | string | Immutable planned parent geometry identity |
+| `geometry_hdf_sha256` | string | Stable child HDF bytes inspected by this validation |
+| `physical_cells`, `total_cells` | integer | Physical and physical-plus-boundary-ghost counts |
+| `faces`, `facepoints` | integer | Exact selected face and vertex counts |
+| `topology_exact` | boolean | Always true in returned evidence; failed checks raise |
+| `hydraulic_acceptance` | string | Always `not_established` |
+
+The opt-in `tests/test_mesh_cell_subset_native.py` test copies a prepared real
+project and checks strict Geometry, Event completion and topology after each
+native phase. It skips cleanly without Windows/Wine, HEC-RAS 6.6, pythonnet, or
+the explicitly configured `RAS_EXACT_SUBSET_NATIVE_CASE` fixture.
+
+::: ras_commander.geom.GeomMeshDataclasses.MeshCellSubsetPlan
+    options:
+      heading_level: 3
+
 ## Diagnose before repairing
 
 | Symptom or question | Inspection | Supported next step |
@@ -56,7 +173,7 @@ RASMapper completion of an existing HDF is not text-to-HDF compilation.
 | Missing mesh arrays or older HDF layout | `HdfMesh.diagnose_mesh_layout()` | Inspect capability status and source paths; preprocess a copy when topology is absent. A recovered perimeter does not supply face connectivity. |
 | Omitted or ambiguous cell polygons | `HdfMesh.diagnose_mesh_cell_polygons()`; `get_mesh_cell_polygons(strict=True)` | Review native cell/face IDs. The reader does not repair topology or substitute a convex hull. |
 | Breakline or structure outside the domain; invalid refinement polygon | `GeomMesh.audit_domain_containment()` | Correct the source controls or perimeter and recompile through ras-commander before regeneration. |
-| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. |
+| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. `detect_bc_conflicts()` reads `Geometry/Boundary Condition Lines` and the ghost-cell perimeter faces HEC-RAS writes; `fix_bc_conflicts()` still reads per-area `BC Lines` groups, which HEC-RAS does not write, and raises `NotImplementedError` on HEC-RAS output instead of reporting no conflicts. |
 | Native generation fails | `GeomMesh.generate()` result or raised exception | Review the bounded retry/repair evidence below; persisted perimeter changes have a separate failure contract. |
 | Extreme areas, aspect ratios, or face velocities | `RasCheck.check_mesh_quality(plan_hdf, geom_hdf)` | Inspect messages and source outputs; these checks do not select an acceptable mesh resolution. |
 | Unusual subgrid sampling settings | `RasCheck.check_subgrid_sampling(geom_file)` | Review geometry-text settings against terrain resolution and the intended study. |
@@ -91,8 +208,12 @@ print(polygon_issues)
 # Set spacing from this model's geometry, in project length units.
 cell_size = 100.0
 conflicts = GeomMesh.detect_bc_conflicts(geom_hdf, cell_size)
-preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
-print(preview.conflicts_found, preview.modified_hdf)
+try:
+    preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
+    print(preview.conflicts_found, preview.modified_hdf)
+except NotImplementedError as exc:
+    # BC lines stored in Geometry/Boundary Condition Lines (HEC-RAS output).
+    print(len(conflicts), exc)
 ```
 
 The dry run reports candidates without computing a repair: `conflicts_fixed`
@@ -571,6 +692,24 @@ matching mesh generation. Replace checks for the old `"success"` string with
 violations. `BCFixResult.ok` means no unresolved conflicts in that result; these
 are operation-specific states, not hydraulic acceptance criteria.
 
+`GeomMesh.generate()` and `generate_all()` apply the pre-mesh containment audit
+before meshing. `premesh_policy="strict"` (the default) returns an error for an
+area with violations. `premesh_policy="warn"` logs each violation as a warning,
+records it in `MeshResult.premesh_warnings` (each entry is a
+`DomainContainmentViolation.to_dict()` plus the `stage`, `initial` or
+`after_perimeter_repair`), and continues meshing. `allow_boundary_connections`
+is applied first, so SA/2D connections it admits are not warnings. HEC-RAS
+preprocessing still decides whether the mesh is accepted; run
+`GeomPreprocessor.run_geometry_preprocessor()` and check its result.
+
+```python
+result = GeomMesh.generate(
+    "02", ras_object=ras, allow_boundary_connections=True, premesh_policy="warn"
+)
+for warning in result.premesh_warnings:
+    print(warning["feature_type"], warning["feature_name"], warning["reason"])
+```
+
 ::: ras_commander.geom.GeomMeshDataclasses.MeshResult
     options:
       heading_level: 3
@@ -592,5 +731,39 @@ are operation-specific states, not hydraulic acceptance criteria.
       heading_level: 3
 
 ::: ras_commander.geom.GeomMeshDataclasses.BCFixResult
+    options:
+      heading_level: 3
+
+## Mesh engine selection and qualification (fast-mesh, opt-in)
+
+HEC-RAS is the default mesh engine. `GeomMeshEngine.build_mesh` writes a meshed
+project copy with `engine="native"` (default), `"fast-mesh"` (explicit
+opt-in; released, not HEC software) or `"auto"`. `"auto"` uses fast-mesh only with a valid
+approval from `RasEngineQualification`. Run `RasEngineQualification.validate_mesh` on
+your project before relying on fast-mesh, and report any gap with
+`write_gap_report`. See the [Mesh Engine guide](../native-engine.md#mesh-engine) and
+the [validation how-to](../user-guide/fast-mesh-validation.md).
+
+::: ras_commander.geom.GeomMeshEngine.GeomMeshEngine
+    options:
+      heading_level: 3
+
+::: ras_commander.geom.GeomMeshEngine.MeshBuildResult
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.RasEngineQualification
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineQualificationReport
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineSpec
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineApprovalStatus
     options:
       heading_level: 3

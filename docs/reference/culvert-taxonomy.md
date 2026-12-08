@@ -63,9 +63,10 @@ Multiple Barrel Culv={shape},{span},{rise},{length},{mannings_n},{entrance_loss}
 ```
 
 `Multiple Barrel Culv=` is followed by fixed-width upstream/downstream station
-pairs. The current `GeomCulvert` API preserves historical field names
-`InletType` and `OutletType`; the taxonomy maps them to the GUI labels
-`Chart #` and `Scale#` so validation errors can use HEC-RAS nomenclature.
+pairs. `GeomCulvert` names fields 7 and 8 `ChartID` and `ScaleID`, and the
+taxonomy maps them to the GUI labels `Chart #` and `Scale#` so validation
+errors use HEC-RAS nomenclature. The earlier names `InletType` and
+`OutletType` remain as deprecated aliases.
 
 Optional detail records are:
 

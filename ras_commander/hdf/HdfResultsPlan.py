@@ -40,6 +40,7 @@ import pandas as pd
 from ..Decorators import standardize_input, log_call
 from .HdfUtils import HdfUtils
 from ..LoggingConfig import get_logger
+from ..fast_hdf import read_attrs, read_typed, reraise_required
 import numpy as np
 from datetime import datetime
 
@@ -93,7 +94,7 @@ class HdfResultsPlan:
                 
                 # Create dictionary from attributes and decode byte strings
                 attrs_dict = {}
-                for key, value in dict(hdf_file["Results/Unsteady"].attrs).items():
+                for key, value in read_attrs(hdf_file["Results/Unsteady"]).items():
                     if isinstance(value, bytes):
                         attrs_dict[key] = value.decode('utf-8')
                     else:
@@ -108,6 +109,7 @@ class HdfResultsPlan:
                 f"See: https://rascommander.info/ras/user-guide/hdf-data-extraction/"
             )
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading unsteady attributes: {str(e)}")
         
     @staticmethod
@@ -138,7 +140,7 @@ class HdfResultsPlan:
                 
                 # Create dictionary from attributes and decode byte strings
                 attrs_dict = {}
-                for key, value in dict(hdf_file["Results/Unsteady/Summary"].attrs).items():
+                for key, value in read_attrs(hdf_file["Results/Unsteady/Summary"]).items():
                     if isinstance(value, bytes):
                         attrs_dict[key] = value.decode('utf-8')
                     else:
@@ -153,6 +155,7 @@ class HdfResultsPlan:
                 f"See: https://rascommander.info/ras/user-guide/hdf-data-extraction/"
             )
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading unsteady summary attributes: {str(e)}")
         
     @staticmethod
@@ -183,7 +186,7 @@ class HdfResultsPlan:
                 
                 # Get attributes and decode byte strings
                 attrs_dict = {}
-                for key, value in dict(hdf_file["Results/Unsteady/Summary/Volume Accounting"].attrs).items():
+                for key, value in read_attrs(hdf_file["Results/Unsteady/Summary/Volume Accounting"]).items():
                     if isinstance(value, bytes):
                         attrs_dict[key] = value.decode('utf-8')
                     else:
@@ -197,6 +200,7 @@ class HdfResultsPlan:
                 f"See: https://rascommander.info/ras/user-guide/hdf-data-extraction/"
             )
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading volume accounting attributes: {str(e)}")
 
     @staticmethod
@@ -238,9 +242,10 @@ class HdfResultsPlan:
                     return None
 
                 # Extract plan information
-                plan_name = HdfUtils.convert_ras_string(plan_info.attrs.get('Plan Name', 'Unknown'))
-                start_time_str = HdfUtils.convert_ras_string(plan_info.attrs.get('Simulation Start Time', 'Unknown'))
-                end_time_str = HdfUtils.convert_ras_string(plan_info.attrs.get('Simulation End Time', 'Unknown'))
+                plan_attrs = read_attrs(plan_info)
+                plan_name = HdfUtils.convert_ras_string(plan_attrs.get('Plan Name', 'Unknown'))
+                start_time_str = HdfUtils.convert_ras_string(plan_attrs.get('Simulation Start Time', 'Unknown'))
+                end_time_str = HdfUtils.convert_ras_string(plan_attrs.get('Simulation End Time', 'Unknown'))
 
                 try:
                     # Check if times are already datetime objects
@@ -274,9 +279,11 @@ class HdfResultsPlan:
                     return None
 
                 # Process compute times
-                process_names = [HdfUtils.convert_ras_string(name) for name in compute_processes['Process'][:]]
-                filenames = [HdfUtils.convert_ras_string(filename) for filename in compute_processes['Filename'][:]]
-                completion_times = compute_processes['Compute Time (ms)'][:]
+                # One typed read of the whole table (plan_metadata family), then fields.
+                compute_table = read_typed(compute_processes, slice(None))
+                process_names = [HdfUtils.convert_ras_string(name) for name in compute_table['Process']]
+                filenames = [HdfUtils.convert_ras_string(filename) for filename in compute_table['Filename']]
+                completion_times = compute_table['Compute Time (ms)']
 
                 compute_processes_df = pd.DataFrame({
                     'Process': process_names,
@@ -329,6 +336,7 @@ class HdfResultsPlan:
                 return pd.DataFrame(compute_processes_summary)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error in get_runtime_data: {str(e)}")
             return None
 
@@ -378,6 +386,7 @@ class HdfResultsPlan:
             return dataset.to_dataframe().reset_index()
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading reference {reftype} timeseries: {str(e)}")
             return pd.DataFrame()
 
@@ -386,7 +395,30 @@ class HdfResultsPlan:
     @standardize_input(file_type='plan_hdf')
     def get_reference_summary(hdf_path: Path, reftype: str) -> pd.DataFrame:
         """
-        Get reference line or point summary output from HDF file.
+        Summarize reference line or point results from their stored time series.
+
+        HEC-RAS writes no reference summary table: ``Base Output/Summary
+        Output`` holds only groups such as ``2D Flow Areas``, ``Cross
+        Sections``, ``Storage Areas`` and ``Pipe Networks``, and no
+        ``Reference Lines``/``Reference Points`` group (checked on 6.3.1, 6.6,
+        7.0 and 7.0.1 plans). Reference results are stored only as time series
+        under ``Base Output/Unsteady Time Series/Reference Lines|Points``
+        (``Name`` = ``"<name>|<2D area>"`` plus one ``(time, feature)`` dataset
+        per variable). The per-area copies under ``2D Flow Areas/<area>/
+        Reference Lines|Points`` hold a subset of the same variables with
+        identical values, so they are not read.
+
+        This method derives the summary from exactly the series
+        :meth:`get_reference_timeseries` returns (the same native-capable
+        reader, Base Output time axis and variable selection: numeric
+        ``(time, feature)`` datasets except names containing ``Unit``,
+        ``Index`` or ``String``, so e.g. ``Depth Unit`` is omitted). For every
+        reference feature and variable it reports the largest stored value
+        (``Statistic='Maximum'``) and the smallest (``'Minimum'``), each with
+        the stored timestamp of its first occurrence. Values are stored
+        samples, never interpolated; a peak between output times is not
+        represented. Non-finite samples are ignored; a series with no finite
+        sample gets NaN and NaT.
 
         Note:
             The input decorator accepts keyword-only ``ras_object`` for
@@ -397,35 +429,87 @@ class HdfResultsPlan:
             reftype (str): Type of reference data ('lines' or 'points')
 
         Returns:
-            pd.DataFrame: DataFrame containing reference summary data
+            pd.DataFrame: One row per feature, variable and statistic, in
+                stored feature order, then stored variable order, then
+                Maximum before Minimum, with columns:
+
+                - Reference: feature name (text before ``|``)
+                - Mesh Name: 2D flow area name (text after ``|``; ``''`` if absent)
+                - Variable: stored dataset name (e.g. Flow, Water Surface)
+                - Statistic: ``'Maximum'`` or ``'Minimum'``
+                - Value: the stored extreme value (float64)
+                - Time: stored timestamp of its first occurrence
+                - Units: the dataset's stored ``Units`` attribute (``''`` if absent)
+
+                Returns an empty DataFrame when the plan has no global
+                reference time-series group of that type, or when an error is
+                caught (including an invalid reftype); inspect log diagnostics.
         """
         try:
-            with h5py.File(hdf_path, 'r') as hdf_file:
-                base_path = "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output"
-                ref_path = f"{base_path}/Reference {reftype.capitalize()}"
-                
-                if ref_path not in hdf_file:
-                    logger.debug(f"Reference {reftype} summary data not found in HDF file")
-                    return pd.DataFrame()
+            from .HdfResultsXsec import HdfResultsXsec
 
-                ref_group = hdf_file[ref_path]
-                dfs = []
-                
-                for ref_name in ref_group.keys():
-                    ref_data = ref_group[ref_name][:]
-                    if ref_data.ndim == 2:
-                        df = pd.DataFrame(ref_data.T, columns=['Value', 'Time'])
-                    else:
-                        df = pd.DataFrame({'Value': ref_data})
-                    df['Reference'] = ref_name
-                    dfs.append(df)
+            normalized = str(reftype).strip().lower()
+            if normalized == "lines":
+                dataset = HdfResultsXsec.get_ref_lines_timeseries(hdf_path)
+                prefix = "refln"
+            elif normalized == "points":
+                dataset = HdfResultsXsec.get_ref_points_timeseries(hdf_path)
+                prefix = "refpt"
+            else:
+                raise ValueError("reftype must be 'lines' or 'points'")
 
-                if not dfs:
-                    return pd.DataFrame()
+            if not dataset.data_vars:
+                logger.debug(
+                    "Reference %s summary not derived: no stored reference %s "
+                    "time series in %s",
+                    normalized,
+                    normalized,
+                    Path(hdf_path).name,
+                )
+                return pd.DataFrame()
 
-                return pd.concat(dfs, ignore_index=True)
+            names = [str(v) for v in dataset[f"{prefix}_name"].values]
+            meshes = [str(v) for v in dataset["mesh_name"].values]
+            times = pd.DatetimeIndex(dataset["time"].values)
+            variables = list(dataset.data_vars)
+            stats = {}
+            for var in variables:
+                values = np.asarray(dataset[var].values, dtype=np.float64)
+                finite = np.isfinite(values)
+                has_value = finite.any(axis=0)
+                for label, pick, fill in (
+                    ("Maximum", np.argmax, -np.inf),
+                    ("Minimum", np.argmin, np.inf),
+                ):
+                    idx = pick(np.where(finite, values, fill), axis=0)
+                    picked = values[idx, np.arange(values.shape[1])]
+                    stats[(var, label)] = (
+                        np.where(has_value, picked, np.nan),
+                        times[idx].where(has_value, pd.NaT),
+                    )
+
+            records = []
+            for feature, (name, mesh) in enumerate(zip(names, meshes)):
+                for var in variables:
+                    units = str(dataset[var].attrs.get("units", ""))
+                    for label in ("Maximum", "Minimum"):
+                        values, value_times = stats[(var, label)]
+                        records.append({
+                            "Reference": name,
+                            "Mesh Name": mesh,
+                            "Variable": var,
+                            "Statistic": label,
+                            "Value": values[feature],
+                            "Time": value_times[feature],
+                            "Units": units,
+                        })
+            df = pd.DataFrame(records)
+            df["Value"] = df["Value"].astype("float64")
+            df["Time"] = pd.to_datetime(df["Time"])
+            return df
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading reference {reftype} summary: {str(e)}")
             return pd.DataFrame()
 
@@ -502,7 +586,7 @@ class HdfResultsPlan:
 
                 # Read profile names dataset
                 profile_names_ds = hdf_file[profile_names_path]
-                profile_names_raw = profile_names_ds[()]
+                profile_names_raw = read_typed(profile_names_ds)
 
                 # Decode byte strings to regular strings
                 profile_names = []
@@ -523,6 +607,7 @@ class HdfResultsPlan:
         except KeyError as e:
             raise KeyError(f"Error accessing steady state profile names: {str(e)}")
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading steady state profile names: {str(e)}")
 
     @staticmethod
@@ -544,7 +629,7 @@ class HdfResultsPlan:
             if attribute_path not in hdf_file:
                 continue
 
-            attributes = hdf_file[attribute_path][()]
+            attributes = read_typed(hdf_file[attribute_path])
             field_names = attributes.dtype.names or ()
             field_lookup = {name.lower(): name for name in field_names}
             station_field = field_lookup.get("station") or field_lookup.get("rs")
@@ -591,7 +676,7 @@ class HdfResultsPlan:
         if geometry_path not in hdf_file:
             return np.full(len(result_attributes), np.nan, dtype=float)
 
-        geometry_attributes = hdf_file[geometry_path][()]
+        geometry_attributes = read_typed(hdf_file[geometry_path])
         field_names = geometry_attributes.dtype.names or ()
         field_lookup = {name.strip().lower(): name for name in field_names}
         geometry_fields = {
@@ -691,7 +776,7 @@ class HdfResultsPlan:
                     dataset = hdf[path]
                     if not isinstance(dataset, h5py.Dataset):
                         raise ValueError(f'expected a dataset at {path}')
-                    return np.asarray(dataset[()])
+                    return np.asarray(read_typed(dataset))
 
                 def validate_stations(values, path):
                     if values.dtype.kind not in 'fiu':
@@ -842,7 +927,7 @@ class HdfResultsPlan:
                     raise KeyError(f"WSE data not found at: {wse_path}")
                 # Get WSE dataset (shape: num_profiles × num_cross_sections)
                 wse_ds = hdf_file[wse_path]
-                wse_data = wse_ds[()]
+                wse_data = read_typed(wse_ds)
                 num_profiles, num_xs = wse_data.shape
 
                 # Get profile names
@@ -938,6 +1023,7 @@ class HdfResultsPlan:
         except KeyError as e:
             raise KeyError(f"Error accessing steady state WSE data: {str(e)}")
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading steady state WSE data: {str(e)}")
 
     @staticmethod
@@ -985,7 +1071,7 @@ class HdfResultsPlan:
                 output_path = "Results/Steady/Output"
                 if output_path in hdf_file:
                     output_group = hdf_file[output_path]
-                    for key, value in output_group.attrs.items():
+                    for key, value in read_attrs(output_group).items():
                         if isinstance(value, bytes):
                             attrs_dict[key] = value.decode('utf-8')
                         else:
@@ -995,7 +1081,7 @@ class HdfResultsPlan:
                 summary_path = "Results/Steady/Summary"
                 if summary_path in hdf_file:
                     summary_group = hdf_file[summary_path]
-                    for key, value in summary_group.attrs.items():
+                    for key, value in read_attrs(summary_group).items():
                         if isinstance(value, bytes):
                             attrs_dict[key] = value.decode('utf-8')
                         else:
@@ -1004,10 +1090,10 @@ class HdfResultsPlan:
                 # Add flow file information from Plan Data
                 plan_info_path = "Plan Data/Plan Information"
                 if plan_info_path in hdf_file:
-                    plan_info = hdf_file[plan_info_path]
+                    plan_info = read_attrs(hdf_file[plan_info_path])
                     for key in ['Flow Filename', 'Flow Title']:
-                        if key in plan_info.attrs:
-                            value = plan_info.attrs[key]
+                        if key in plan_info:
+                            value = plan_info[key]
                             if isinstance(value, bytes):
                                 attrs_dict[key] = value.decode('utf-8')
                             else:
@@ -1028,6 +1114,7 @@ class HdfResultsPlan:
         except KeyError as e:
             raise KeyError(f"Error accessing steady state info: {str(e)}")
         except Exception as e:
+            reraise_required(e)
             raise RuntimeError(f"Error reading steady state info: {str(e)}")
 
     @staticmethod
@@ -1101,7 +1188,7 @@ class HdfResultsPlan:
                 # Read dataset from HDF
                 logger.debug(f"Reading computation messages from HDF: {hdf_path.name}")
                 dataset = hdf_file[compute_msgs_path]
-                data = dataset[()]
+                data = read_typed(dataset)
 
                 # Decode byte string to UTF-8
                 if isinstance(data, bytes):
@@ -1137,6 +1224,7 @@ class HdfResultsPlan:
             return ""
 
         except Exception as e:
+            reraise_required(e)
             logger.debug(f"Error reading computation messages from HDF: {str(e)}")
 
             # Try .txt fallback on any HDF error
@@ -1192,7 +1280,7 @@ class HdfResultsPlan:
                 if compute_msgs_path in hdf_file:
                     logger.debug(f"Reading computation messages from HDF: {hdf_path.name}")
                     dataset = hdf_file[compute_msgs_path]
-                    data = dataset[()]
+                    data = read_typed(dataset)
 
                     # Decode byte string to UTF-8
                     if isinstance(data, bytes):
@@ -1216,6 +1304,7 @@ class HdfResultsPlan:
         except FileNotFoundError:
             logger.debug(f"HDF file not found: {hdf_path}")
         except Exception as e:
+            reraise_required(e)
             logger.debug(f"Error reading computation messages from HDF: {str(e)}")
 
         # Attempt 2: Read .computeMsgs.txt file (HEC-RAS 6.x+)
@@ -1390,7 +1479,7 @@ class HdfResultsPlan:
 
                 # Get profile names
                 if profile_names_path in hdf_file:
-                    profile_names_raw = hdf_file[profile_names_path][()]
+                    profile_names_raw = read_typed(hdf_file[profile_names_path])
                     profile_names = [
                         name.decode('utf-8').strip() if isinstance(name, bytes) else str(name).strip()
                         for name in profile_names_raw
@@ -1400,9 +1489,9 @@ class HdfResultsPlan:
 
                 # Get main variables (WSE, Flow)
                 wse_data = np.asarray(
-                    hdf_file[f"{xs_path}/Water Surface"][()]
+                    read_typed(hdf_file[f"{xs_path}/Water Surface"])
                 )
-                flow_data = np.asarray(hdf_file[f"{xs_path}/Flow"][()])
+                flow_data = np.asarray(read_typed(hdf_file[f"{xs_path}/Flow"]))
                 if wse_data.ndim != 2:
                     raise ValueError(
                         "Steady Water Surface dataset must be a 2D "
@@ -1440,10 +1529,21 @@ class HdfResultsPlan:
                     optional_paths[column] = paths
                     column_sources[column] = None
                     for path in paths:
+                        # Absence and shape are metadata; only a present,
+                        # correctly shaped dataset is read (natively when
+                        # selected). A malformed present dataset raises here in
+                        # every backend mode and is never replaced by a
+                        # fallback path; a native refusal propagates unchanged.
                         if path not in hdf_file:
                             continue
-                        values = np.asarray(hdf_file[path][()])
+                        dataset = hdf_file[path]
                         expected_shape = (num_profiles, num_xs)
+                        if dataset.shape != expected_shape:
+                            raise ValueError(
+                                f"Steady variable {var_name!r} has shape "
+                                f"{dataset.shape}; expected {expected_shape}"
+                            )
+                        values = np.asarray(read_typed(dataset))
                         if values.shape != expected_shape:
                             raise ValueError(
                                 f"Steady variable {var_name!r} has shape "

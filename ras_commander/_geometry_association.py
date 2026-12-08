@@ -1,8 +1,8 @@
 """Shared helpers for HEC-RAS geometry HDF layer associations.
 
-HEC-RAS stores terrain, land-cover, infiltration, and sediment bed-material
-links as attributes on the ``/Geometry`` group.  This module keeps the
-attribute names, RasProcess argument names, and comparison logic in one place
+HEC-RAS stores terrain, land-cover, infiltration, percent-impervious and
+sediment bed-material links as attributes on the ``/Geometry`` group. This
+module keeps attribute names, RasProcess arguments and comparison logic together
 so the Python-native RasMap workflow and the RasProcess reference validator do
 not drift apart.
 """
@@ -65,6 +65,22 @@ GEOMETRY_ASSOCIATION_FIELDS: Dict[str, Dict[str, Any]] = {
         "date_key": "sediment_soils_file_date",
         "layer_kind": "sediment_soils",
     },
+    # RasMapperLib's SetGeometryAssociationCommand (HEC-RAS 6.6 through 7.0.2)
+    # has no % Impervious slot, and RasProcess.exe accepts no argument for it.
+    # The native setter is RASGeometry.PercentImperviousLayer, which writes
+    # every /Geometry association through RASGeometry.WriteParameters().
+    "percent_impervious_hdf_path": {
+        "cli_arg": None,
+        "command_property": None,
+        "geometry_property": "PercentImperviousLayer",
+        "filename_attr": "Percent Impervious Filename",
+        "layer_attr": "Percent Impervious Layername",
+        "date_attr": "Percent Impervious File Date",
+        "date_key": "percent_impervious_file_date",
+        "extra_date_attrs": ("Percent Impervious Date Last Modified",),
+        "extra_date_keys": ("percent_impervious_date_last_modified",),
+        "layer_kind": "landcover",
+    },
 }
 
 FIELD_ORDER = tuple(GEOMETRY_ASSOCIATION_FIELDS)
@@ -100,7 +116,7 @@ def _unredirected_path(path: PathLike) -> Path:
     resolved = _strip_extended_prefix(str(Path(os.fspath(path)).resolve(strict=True)))
     if os.path.normcase(resolved) != os.path.normcase(supplied):
         raise ValueError(
-            "infiltration clearing refuses a redirected path "
+            "geometry association clearing refuses a redirected path "
             f"(supplied {supplied}, resolves to {resolved})"
         )
     return Path(resolved)
@@ -204,6 +220,8 @@ def validate_geometry_extents_for_2d_classification(hdf_path: PathLike) -> None:
     """
     import h5py
 
+    from .fast_hdf import read_attr
+
     hdf_path = safe_resolve_path(hdf_path)
     with h5py.File(str(hdf_path), "r") as hdf_file:
         geometry = hdf_file.get("Geometry")
@@ -213,7 +231,7 @@ def validate_geometry_extents_for_2d_classification(hdf_path: PathLike) -> None:
 
         area_extents: list[np.ndarray] = []
         for area in flow_areas.values():
-            values = np.asarray(area.attrs.get("Extents", []), dtype=float)
+            values = np.asarray(read_attr(area, "Extents", []), dtype=float)
             if (
                 values.shape == (4,)
                 and np.isfinite(values).all()
@@ -233,7 +251,7 @@ def validate_geometry_extents_for_2d_classification(hdf_path: PathLike) -> None:
             ],
             dtype=float,
         )
-        global_extents = np.asarray(geometry.attrs.get("Extents", []), dtype=float)
+        global_extents = np.asarray(read_attr(geometry, "Extents", []), dtype=float)
 
     invalid = (
         global_extents.shape != (4,)
@@ -295,12 +313,14 @@ def read_geometry_association(
     hdf_path = safe_resolve_path(hdf_path)
     ensure_geometry_group(hdf_path)
 
+    from .fast_hdf import read_attr
+
     association: dict[str, Any] = {}
     with h5py.File(str(hdf_path), "r") as hdf_file:
-        attrs = hdf_file["Geometry"].attrs
+        geometry = hdf_file["Geometry"]
         raw_attrs = {}
         for attr_name in _field_attr_names():
-            attr_value = decode_hdf_attr(attrs.get(attr_name))
+            attr_value = decode_hdf_attr(read_attr(geometry, attr_name, None))
             if attr_value is not None:
                 raw_attrs[attr_name] = attr_value
 
@@ -342,6 +362,8 @@ def read_geometry_association(
 def _read_two_d_area_terrain_associations(hdf_file, hdf_path: Path, resolve_paths: bool):
     import h5py
 
+    from .fast_hdf import read_attr
+
     area_records = []
     flow_areas = hdf_file.get("Geometry/2D Flow Areas")
     if flow_areas is None:
@@ -355,15 +377,15 @@ def _read_two_d_area_terrain_associations(hdf_file, hdf_path: Path, resolve_path
         # terrain-association attributes have not yet been populated.
         if not isinstance(area_group, h5py.Group):
             continue
-        raw_filename = decode_hdf_attr(area_group.attrs.get("Terrain Filename"))
+        raw_filename = decode_hdf_attr(read_attr(area_group, "Terrain Filename", None))
         record = {
             "flow_area": area_name,
             "terrain_raw_filename": raw_filename,
             "terrain_layer_name": decode_hdf_attr(
-                area_group.attrs.get("Terrain Layername")
+                read_attr(area_group, "Terrain Layername", None)
             ),
             "terrain_file_date": decode_hdf_attr(
-                area_group.attrs.get("Terrain File Date")
+                read_attr(area_group, "Terrain File Date", None)
             ),
         }
         if raw_filename:
@@ -605,6 +627,12 @@ def build_set_geometry_association_args(
         if path_value is None:
             continue
         field = GEOMETRY_ASSOCIATION_FIELDS[key]
+        if not field.get("cli_arg"):
+            raise ValueError(
+                f"RasProcess.exe SetGeometryAssociation has no argument for {key}. "
+                "Use RasMap.set_geometry_association(), which calls the native "
+                "RasMapperLib setter."
+            )
         args.append(f"{field['cli_arg']}={formatter(safe_resolve_path(path_value))}")
     return args
 
@@ -681,6 +709,9 @@ def landcover_association_diagnostic(hdf_path: PathLike) -> Optional[str]:
     try:
         association = read_geometry_association(hdf_path, resolve_paths=True)
     except Exception as exc:
+        from .fast_hdf import reraise_required
+
+        reraise_required(exc)
         return (
             f"Could not inspect the land-cover association on {hdf_path.name}: "
             f"{exc}. Property-table completion alone does not prove that "
@@ -801,34 +832,40 @@ def _protect_windows_backup_acl(source: Path, backup: Path) -> None:
 
 
 def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
-    """Remove infiltration association from an attempt-owned geometry HDF.
+    """Remove infiltration association metadata from a cloned geometry HDF."""
+    record = _clear_geometry_layer_association(hdf_path, "infiltration_hdf_path")
+    return record["geometry_hdf"]
 
-    Mutates only the supplied .gNN.hdf; rejects plan/result HDFs. Removes the
-    native infiltration filename, layer name and date attributes from
-    ``/Geometry`` and from every compiled ``/Geometry/2D Flow Areas/<area>``
-    group (which keeps its own copy, read first by the strict preprocessing
-    snapshot). Other area attributes, such as an override table hash, stay.
-    Every traversed member must be a hard link owned by the supplied file; a
-    soft or external link is rejected before any write, and so is a file
-    with more than one filesystem hard link (its bytes are shared) or a path
-    whose fully resolved form differs from the supplied absolute path (any
-    link, junction, SUBST drive or mapped alias). Existing
-    property tables remain stale until the caller rebuilds them. Terrain and
-    roughness associations, coordinates, CRS and units are unchanged.
-    Requires a directly linked /Geometry group owned by the supplied HDF.
-    Backs up the original bytes, edits and validates in place, and restores
-    those bytes on failure without replacing the original file object.
-    Returns the edited geometry path; an absent association is a byte-preserving
-    no-op. A process crash leaves .<stem>-infiltration-backup-*.hdf.bak beside
-    the geometry for recovery. Exclusive access by the caller is required.
+
+def clear_geometry_percent_impervious(hdf_path: PathLike) -> dict:
+    """Remove percent-impervious association metadata from a cloned geometry HDF."""
+    return _clear_geometry_layer_association(hdf_path, "percent_impervious_hdf_path")
+
+
+def _clear_association_attr_names(association_key: str) -> tuple[str, str]:
+    """Return the HDF attribute family and names cleared for one association.
+
+    The names come from ``GEOMETRY_ASSOCIATION_FIELDS``, the same table the
+    setters and readers use, plus the ``<family> Date Last Modified`` copy
+    that RAS Mapper writes on compiled 2D-area groups for every family.
     """
+    field = GEOMETRY_ASSOCIATION_FIELDS[association_key]
+    family = field["filename_attr"].removesuffix(" Filename")
+    names = [field["filename_attr"], field["layer_attr"], field["date_attr"]]
+    names.extend(field.get("extra_date_attrs", ()))
+    names.append(f"{family} Date Last Modified")
+    return family, tuple(dict.fromkeys(names))
+
+
+def _clear_geometry_layer_association(hdf_path: PathLike, association_key: str) -> dict:
+    """Clear one association's attributes with an in-place backup and byte rollback."""
     import h5py
 
-    if not re.search(r"\.g\d{2}\.hdf$", Path(os.fspath(hdf_path)).name, re.IGNORECASE):
-        raise ValueError("infiltration clearing requires a .gNN.hdf geometry")
-    # Gates KU/KZ: any redirection (symbolic link, junction at any depth, SUBST
-    # drive, mapped alias) could send the edit to another geometry. Require the
-    # resolved path to be the supplied path, then edit only that path.
+    family, attr_names = _clear_association_attr_names(association_key)
+    label = family.lower()
+    backup_label = label.replace(" ", "-")
+    if not re.search(r"\.g\d{2}\.hdf$", Path(hdf_path).name, re.IGNORECASE):
+        raise ValueError(f"{label} clearing requires a .gNN.hdf geometry")
     path = _unredirected_path(hdf_path)
 
     def owned_geometry(handle):
@@ -846,12 +883,6 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
             raise ValueError("/Geometry must be a directly linked, file-owned HDF group")
         return geometry
 
-    field = GEOMETRY_ASSOCIATION_FIELDS["infiltration_hdf_path"]
-    attr_names = tuple(field[key] for key in ("filename_attr", "layer_attr", "date_attr"))
-    # Compiled 2D areas carry their own copy of the association; the strict
-    # preprocessing snapshot reads the area copy first, so clear both levels.
-    area_attr_names = (*attr_names, "Infiltration Date Last Modified")
-
     def owned_member(group, name):
         # Inspect each link before dereferencing it: a soft or external link
         # could point into another file, which must never be read for editing.
@@ -868,23 +899,41 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
             )
         return member
 
-    def area_groups(geometry):
+    def association_groups(handle):
+        geometry = owned_geometry(handle)
+        yield geometry
         if geometry.get("2D Flow Areas", getlink=True) is None:
-            return []
+            return
         areas = owned_member(geometry, "2D Flow Areas")
         if not isinstance(areas, h5py.Group):
-            return []
-        members = [owned_member(areas, name) for name in areas]
-        return [member for member in members if isinstance(member, h5py.Group)]
+            return
+        for name in areas:
+            area = owned_member(areas, name)
+            if not isinstance(area, h5py.Group):
+                continue
+            yield area
+            if area.get(family, getlink=True) is not None:
+                layer = owned_member(area, family)
+                if isinstance(layer, h5py.Group):
+                    yield layer
 
-    def associated(geometry):
-        return any(name in geometry.attrs for name in attr_names) or any(
-            name in area.attrs for area in area_groups(geometry) for name in area_attr_names
-        )
+    def snapshot(handle):
+        records = {}
+        for group in association_groups(handle):
+            attrs = {
+                name: decode_hdf_attr(group.attrs[name])
+                for name in attr_names
+                if name in group.attrs
+            }
+            if attrs:
+                records[group.name] = attrs
+        return records
 
     with h5py.File(path, "r") as handle:
-        if not associated(owned_geometry(handle)):
-            return path
+        before = snapshot(handle)
+    record = {"geometry_hdf": path, "before": before, "after": {}}
+    if not before:
+        return record
 
     # Retain a handle to the original object for byte restoration; neither
     # success nor rollback renames, replaces, or changes its security metadata.
@@ -895,7 +944,7 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
         # delivered source geometry); editing it would edit that file too.
         if original_stat.st_nlink > 1:
             raise ValueError(
-                "infiltration clearing refuses a geometry with other hard links; "
+                f"{label} clearing refuses a geometry with other hard links; "
                 "clear an independent copy"
             )
         # POSIX writes can clear set-ID bits. Refuse before writing if this
@@ -928,7 +977,7 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
             os.fsync(original.fileno())
 
         descriptor, backup_name = tempfile.mkstemp(
-            prefix=f".{path.stem}-infiltration-backup-",
+            prefix=f".{path.stem}-{backup_label}-backup-",
             suffix=".hdf.bak",
             dir=path.parent,
         )
@@ -946,20 +995,14 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
                 os.fsync(backup.fileno())
                 mutated = True  # Opening r+ can itself change HDF bytes.
                 with h5py.File(path, "r+") as handle:
-                    geometry = owned_geometry(handle)
-                    for name in attr_names:
-                        if name in geometry.attrs:
-                            del geometry.attrs[name]
-                    for area in area_groups(geometry):
-                        for name in area_attr_names:
-                            if name in area.attrs:
-                                del area.attrs[name]
+                    for group in association_groups(handle):
+                        for name in attr_names:
+                            if name in group.attrs:
+                                del group.attrs[name]
                 with h5py.File(path, "r") as handle:
-                    if associated(owned_geometry(handle)):
-                        raise RuntimeError("infiltration association remained after clearing")
-                observed = read_geometry_association(path)
-                if observed.get("infiltration_hdf_path"):
-                    raise RuntimeError("infiltration association remained after clearing")
+                    record["after"] = snapshot(handle)
+                if record["after"] or read_geometry_association(path).get(association_key):
+                    raise RuntimeError(f"{label} association remained after clearing")
                 flush_original()
             backup_path.unlink()
         except BaseException:
@@ -979,4 +1022,4 @@ def clear_geometry_infiltration(hdf_path: PathLike) -> Path:
         finally:
             if not retain_backup:
                 backup_path.unlink(missing_ok=True)
-    return path
+    return record

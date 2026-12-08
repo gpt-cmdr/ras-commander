@@ -26,6 +26,7 @@ Example:
     cal = HdfLandCover.get_mannings_calibration_table("project.g01.hdf")
 """
 
+import os
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
@@ -43,6 +44,7 @@ from ..Decorators import log_call, standardize_input
 from ..LoggingConfig import get_logger
 from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
+from ..fast_hdf import read_attr, read_typed, reraise_required
 
 logger = get_logger(__name__)
 
@@ -174,10 +176,8 @@ class HdfLandCover:
             if areas_path not in hdf:
                 raise RuntimeError(f"No 2D flow areas in {hdf_path.name}.")
             geometry = hdf.get("Geometry")
-            attributes = geometry.attrs if geometry is not None else {}
-
             def decode_attribute(name: str) -> Optional[str]:
-                value = attributes.get(name)
+                value = read_attr(geometry, name, None) if geometry is not None else None
                 if value is None:
                     return None
                 if isinstance(value, (bytes, np.bytes_)):
@@ -200,12 +200,12 @@ class HdfLandCover:
                 ):
                     face_values = np.array([], dtype=np.float64)
                 else:
-                    face_values = np.asarray(face_dataset[:, 3], dtype=np.float64)
+                    face_values = np.asarray(read_typed(face_dataset, (slice(None), 3)), dtype=np.float64)
                 face_distinct = _materially_distinct(face_values, tolerance)
 
                 cell_dataset = area.get("Cells Center Manning's n")
                 cell_values = (
-                    np.asarray(cell_dataset[()], dtype=np.float64)
+                    np.asarray(read_typed(cell_dataset), dtype=np.float64)
                     if cell_dataset is not None
                     else np.array([], dtype=np.float64)
                 )
@@ -361,7 +361,7 @@ class HdfLandCover:
                         logger.debug(f"No Manning's n data for mesh '{area_name}'")
                         continue
 
-                    n_values = area[mann_path][()]
+                    n_values = read_typed(area[mann_path])
                     n_cells = len(n_values)
 
                     area_df = pd.DataFrame({
@@ -372,6 +372,7 @@ class HdfLandCover:
                     results.append(area_df)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading preprocessed Manning's n from {hdf_path}: {e}")
             return pd.DataFrame(columns=['mesh_name', 'cell_id', 'mannings_n'])
 
@@ -414,7 +415,7 @@ class HdfLandCover:
                     logger.debug(f"No Manning's n calibration table in {hdf_path}")
                     return None
 
-                data = hdf_file[table_path][()]
+                data = read_typed(hdf_file[table_path])
 
                 df_dict = {}
                 for field_name in data.dtype.names:
@@ -426,6 +427,7 @@ class HdfLandCover:
                 return pd.DataFrame(df_dict)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading calibration table from {hdf_path}: {e}")
             return None
 
@@ -460,9 +462,9 @@ class HdfLandCover:
         nodata_threshold = np.finfo(np.float32).max * 0.5
 
         with h5py.File(landcover_hdf_path, "r") as hdf_file:
-            ids = hdf_file["IDs"][()]
-            names = hdf_file["Names"][()]
-            mannings_n = hdf_file["ManningsN"][()]
+            ids = read_typed(hdf_file["IDs"])
+            names = read_typed(hdf_file["Names"])
+            mannings_n = read_typed(hdf_file["ManningsN"])
 
         for pixel_value, raw_name, base_n in zip(ids, names, mannings_n):
             class_name = str(HdfUtils.convert_ras_hdf_value(raw_name)).strip()
@@ -535,7 +537,7 @@ class HdfLandCover:
                 if missing:
                     raise ValueError(f"Missing polygon datasets: {missing}")
 
-                attrs = lc_group["Attributes"][()]
+                attrs = read_typed(lc_group["Attributes"])
                 names = [HdfUtils.convert_ras_string(name) for name in attrs["Name"]]
 
                 area_names = None
@@ -543,9 +545,9 @@ class HdfLandCover:
                     area_names = [HdfUtils.convert_ras_string(name) for name in attrs["2D Area Name"]]
 
                 geoms = []
-                for pnt_start, pnt_cnt, part_start, part_cnt in lc_group["Polygon Info"][()]:
+                for pnt_start, pnt_cnt, part_start, part_cnt in read_typed(lc_group["Polygon Info"]):
                     points = HdfBase.plan_vertex_ordinates(
-                        lc_group["Polygon Points"][()][pnt_start:pnt_start + pnt_cnt]
+                        read_typed(lc_group["Polygon Points"])[pnt_start:pnt_start + pnt_cnt]
                     )
                     if pnt_start < 0 or pnt_cnt < 3 or len(points) != pnt_cnt:
                         raise ValueError("Invalid region polygon point range")
@@ -554,7 +556,7 @@ class HdfLandCover:
                     elif "Polygon Parts" not in lc_group:
                         raise ValueError("Multipart Manning's region is missing Polygon Parts")
                     else:
-                        parts = lc_group["Polygon Parts"][()][part_start:part_start + part_cnt]
+                        parts = read_typed(lc_group["Polygon Parts"])[part_start:part_start + part_cnt]
                         rings = [points[ps:ps + pc] for ps, pc in parts]
                         if len(rings) == 1:
                             geoms.append(Polygon(rings[0]))
@@ -577,6 +579,7 @@ class HdfLandCover:
                 )
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading Manning's region polygons from {hdf_path} (Geometry/Land Cover (Manning's n)): {e}")
             raise
 
@@ -608,13 +611,14 @@ class HdfLandCover:
                 if cells_path not in hdf_file:
                     return None
 
-                data = hdf_file[cells_path][()]
+                data = read_typed(hdf_file[cells_path])
                 return pd.DataFrame({
                     'region_id': data['Region ID'],
                     'cell_index': data['Cell Index'],
                 })
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading region cell mapping from {hdf_path}: {e}")
             return None
 
@@ -631,6 +635,12 @@ class HdfLandCover:
         and their associated Manning's n values.
 
         Reads ``//Raster Map`` and ``//Variables`` from the land cover HDF.
+        Legacy RAS Mapper layers (still shipped in the HEC-RAS 7.0 example
+        projects, e.g. Muncie and Weise_2D) have no ``Raster Map``; they store
+        the classes as parallel ``IDs``, ``Names`` and ``ManningsN`` arrays,
+        where the stored ID is the class's pixel value. Those are read as
+        stored (Manning's n unconverted, including no-data values); arrays of
+        different lengths are refused (None).
 
         Args:
             landcover_hdf_path: Path to land cover HDF file
@@ -657,6 +667,8 @@ class HdfLandCover:
                         rmap_path = candidate
                         break
                 if rmap_path is None:
+                    if all(name in hdf_file for name in ("IDs", "Names", "ManningsN")):
+                        return HdfLandCover._legacy_raster_map(hdf_file, landcover_hdf_path)
                     logger.warning(
                         "No Raster Map dataset found in land cover sidecar "
                         f"{_path_name(landcover_hdf_path)}"
@@ -664,7 +676,7 @@ class HdfLandCover:
                     logger.debug(f"Land cover sidecar missing Raster Map: {landcover_hdf_path}")
                     return None
 
-                rmap_data = hdf_file[rmap_path][()]
+                rmap_data = read_typed(hdf_file[rmap_path])
                 class_names = [HdfUtils.convert_ras_string(n) for n in rmap_data['Name']]
                 pixel_ids = rmap_data['ID'].tolist()
 
@@ -682,7 +694,7 @@ class HdfLandCover:
                     logger.debug(f"Land cover sidecar missing Variables: {landcover_hdf_path}")
                     return None
 
-                vars_data = hdf_file[vars_path][()]
+                vars_data = read_typed(hdf_file[vars_path])
                 var_names = [HdfUtils.convert_ras_string(n) for n in vars_data['Name']]
 
                 mannings_n = {}
@@ -702,8 +714,43 @@ class HdfLandCover:
                 return pd.DataFrame(rows)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading land cover raster map from {landcover_hdf_path}: {e}")
             return None
+
+    # Stored Manning's n values that mean "no roughness": legacy layers write
+    # float32 max (e.g. the NoData class, and every class of a combined layer);
+    # current layers write -9999.
+    _NO_DATA_N_MIN = float(np.finfo(np.float32).max) * 0.5
+    _NO_DATA_N_MAX = -9999.0
+
+    @staticmethod
+    def _base_n_or_no_data(value) -> float:
+        """A class's stored Manning's n, or 0.0 (no data) for NaN and the stored no-data values."""
+        value = float(value)
+        if (not np.isfinite(value) or value >= HdfLandCover._NO_DATA_N_MIN
+                or value <= HdfLandCover._NO_DATA_N_MAX):
+            return 0.0
+        return value
+
+    @staticmethod
+    def _legacy_raster_map(hdf_file, landcover_hdf_path) -> Optional[pd.DataFrame]:
+        """pixel_value/class_name/mannings_n from legacy parallel IDs/Names/ManningsN arrays."""
+        ids = read_typed(hdf_file["IDs"])
+        names = read_typed(hdf_file["Names"])
+        mannings_n = read_typed(hdf_file["ManningsN"])
+        if not (np.ndim(ids) == np.ndim(names) == np.ndim(mannings_n) == 1
+                and len(ids) == len(names) == len(mannings_n)):
+            logger.warning(
+                "Legacy land cover arrays IDs/Names/ManningsN differ in shape in "
+                f"{_path_name(landcover_hdf_path)}; raster map not read"
+            )
+            return None
+        return pd.DataFrame({
+            'pixel_value': [int(v) for v in ids],
+            'class_name': [str(HdfUtils.convert_ras_hdf_value(n)).strip() for n in names],
+            'mannings_n': np.asarray(mannings_n, dtype=np.float64),
+        })
 
     @staticmethod
     @log_call
@@ -737,7 +784,9 @@ class HdfLandCover:
 
         Direct h5py edits of ``Variables``/``ManningsN`` are intentionally not
         supported: HEC-RAS owns the sidecar schema and may maintain additional
-        state when the classification table is saved.
+        state when the classification table is saved. The edit runs in a
+        separate Python process that loads the HEC-RAS ``bin64`` HDF5 runtime,
+        so an HDF5 library already loaded by h5py does not affect it.
 
         HEC-RAS 5.x does not expose a native sidecar table writer.  For 5.x,
         use :meth:`GeomLandCover.set_base_mannings_n` or rebuild the native
@@ -998,7 +1047,7 @@ class HdfLandCover:
                 if geom_group is None:
                     return None
 
-                lc_attr = geom_group.attrs.get('Land Cover Filename')
+                lc_attr = read_attr(geom_group, 'Land Cover Filename', None)
                 if lc_attr is None:
                     return None
 
@@ -1021,6 +1070,7 @@ class HdfLandCover:
                     return None
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading land cover association from {hdf_path}: {e}")
             return None
 
@@ -1081,6 +1131,11 @@ class HdfLandCover:
 
         Returns:
             2D numpy array of final Manning's n values (same shape as land cover raster).
+            0.0 marks no data: pixels whose class is not in the raster map, and
+            classes whose stored Manning's n is a no-data value (NaN, -9999 in
+            current layers, float32 max in legacy layers such as the NoData
+            class or every class of a legacy combined layer). The written
+            GeoTIFF stores those pixels as its nodata value, -9999.
             None if inputs cannot be resolved.
 
         Example:
@@ -1139,7 +1194,7 @@ class HdfLandCover:
         pixel_to_class_name = {}
         for _, row in raster_map.iterrows():
             pv = int(row['pixel_value'])
-            pixel_to_base_n[pv] = float(row['mannings_n']) if not np.isnan(row['mannings_n']) else 0.0
+            pixel_to_base_n[pv] = HdfLandCover._base_n_or_no_data(row['mannings_n'])
             pixel_to_class_name[pv] = row['class_name']
 
         # Step 2: Read calibration table
@@ -1180,7 +1235,7 @@ class HdfLandCover:
                 # Try 2D flow area perimeter first (tightest bounds)
                 perim_pts_path = "Geometry/2D Flow Areas/Polygon Points"
                 if perim_pts_path in hf:
-                    pts = hf[perim_pts_path][()]
+                    pts = read_typed(hf[perim_pts_path])
                     buffer = 500.0  # 500 ft buffer around perimeter
                     clip_bounds = (
                         float(pts[:, 0].min()) - buffer,
@@ -1191,7 +1246,7 @@ class HdfLandCover:
                     logger.debug(f"Clipping to 2D flow area perimeter (+ {buffer:.0f} ft buffer)")
                 else:
                     # Fall back to full geometry extents
-                    extents = hf['Geometry'].attrs.get('Extents')
+                    extents = read_attr(hf['Geometry'], 'Extents', None)
                     if extents is not None:
                         clip_bounds = (
                             float(extents[0]), float(extents[2]),
@@ -1199,6 +1254,7 @@ class HdfLandCover:
                         )
                         logger.debug("Clipping to geometry extent (no 2D perimeter found)")
         except Exception as e:
+            reraise_required(e)
             logger.debug(f"Could not read clip bounds from geometry HDF: {e}")
 
         # Step 5: Read land cover TIF (clipped to geometry extent) and compute
@@ -1295,3 +1351,174 @@ class HdfLandCover:
                 logger.debug(f"Wrote final Manning's n raster to {output_tif_path}")
 
         return final_raster
+
+    # ---- RAS Mapper "Final n Values" raster (native engine) ----
+
+    @staticmethod
+    def rasmapper_final_mannings_available() -> bool:
+        """Whether :meth:`export_final_mannings_raster` can run.
+
+        It needs a compatible ``ras-commander-fast-hdf`` extension that provides
+        ``FinalManningsModel`` (fast-hdf with the land-cover engine). HEC-RAS is
+        not needed.
+        """
+        from .. import fast_hdf
+
+        module, _failure, _exc = fast_hdf._load_native()
+        return module is not None and hasattr(module, "FinalManningsModel")
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def export_final_mannings_raster(
+        hdf_path: Path,
+        output_tif_path: Union[str, Path],
+        landcover_hdf_path: Optional[Union[str, Path]] = None,
+        ras_object: Any = None,
+        *,
+        rasmapper_tile_corner: bool = True,
+        compress: str = "DEFLATE",
+        writer: str = "auto",
+    ) -> Path:
+        """Write RAS Mapper's "Final n Values" raster without HEC-RAS.
+
+        Reproduces RAS Mapper 7.0.1's *Export Raster* of the geometry's
+        "Final n Values" layer with its default options (original extent = the
+        geometry extent, cell size = the land-cover TIFF cell size): 2D flow
+        area default n, then the land-cover class n (calibration-table base
+        values replace the land-cover values when valid), then calibration
+        region overrides, with RAS Mapper's nearest-pixel class sampling and
+        polygon rules. Pixel-identical to RAS Mapper 7.0.1 on the qualified
+        models; see the fast-hdf documentation for the evidence.
+
+        Pure 2D geometries only: geometries with cross sections, river
+        centerlines or pipe networks, virtual (merged) land-cover layers and
+        multi-part polygons raise ``UnsupportedError`` (from the engine) rather
+        than produce a different raster. ``estimate_final_mannings_raster``
+        remains available as the older estimate.
+
+        Args:
+            hdf_path: Geometry HDF path, plan number or geometry number.
+            output_tif_path: GeoTIFF to write (float32, nodata -9999, 256 x 256
+                tiles, the land-cover TIFF's CRS).
+            landcover_hdf_path: Land-cover HDF; default: the geometry's
+                ``Land Cover Filename`` association.
+            ras_object: Optional RasPrj object for path resolution.
+            rasmapper_tile_corner: ``True`` (default) reproduces RAS Mapper,
+                which leaves the last pixel of every 256 x 256 export tile at
+                its 2D-area default (or no data). ``False`` evaluates it too.
+            compress: GeoTIFF compression (``DEFLATE``, ``LZW``, ``NONE``).
+            writer: ``"auto"`` (terrio when installed, else rasterio),
+                ``"terrio"`` or ``"rasterio"``. Both write the same pixels.
+
+        Returns:
+            The output path.
+        """
+        if not HdfLandCover.rasmapper_final_mannings_available():
+            raise RuntimeError(
+                "export_final_mannings_raster needs ras-commander-fast-hdf with "
+                "FinalManningsModel"
+            )
+        import ras_commander_fast_hdf as fh
+
+        model = fh.FinalManningsModel(
+            str(hdf_path),
+            None if landcover_hdf_path is None else str(landcover_hdf_path),
+        )
+        tif = Path(model.land_cover_tif)
+        if not tif.exists():
+            raise FileNotFoundError(f"Land cover TIFF not found: {tif.name}")
+        if writer not in ("auto", "terrio", "rasterio"):
+            raise ValueError("writer must be 'auto', 'terrio' or 'rasterio'")
+        use_terrio = writer == "terrio"
+        if writer == "auto":
+            try:
+                import terrio  # noqa: F401
+                use_terrio = hasattr(terrio, "GeoTiffWriter")
+            except ImportError:
+                use_terrio = False
+
+        output_tif_path = Path(output_tif_path)
+        output_tif_path.parent.mkdir(parents=True, exist_ok=True)
+        # A failed export must not leave a partial raster or destroy a previous good one.
+        partial = output_tif_path.with_name(f".{output_tif_path.name}.{os.getpid()}.partial.tif")
+        if use_terrio:
+            import terrio
+
+            src = terrio.open_raster(str(tif), lazy=True)
+            gt = src.transform
+            if gt[2] != 0.0 or gt[4] != 0.0 or gt[5] >= 0:
+                raise ValueError("land cover TIFF must be north-up")
+            source = (gt[0], gt[3], min(abs(gt[1]), abs(gt[5])), src.height, src.width)
+            crs = src.crs_wkt
+
+            def read_window(r0, c0, h, w):
+                return np.asarray(src.read(1, window=(c0, r0, w, h)), dtype=np.int32)
+        else:
+            import rasterio
+            from rasterio.windows import Window
+
+            src = rasterio.open(tif)
+            t = src.transform
+            if t.b != 0.0 or t.d != 0.0 or t.e >= 0:
+                raise ValueError("land cover TIFF must be north-up")
+            source = (t.c, t.f, min(abs(t.a), abs(t.e)), src.height, src.width)
+            crs = src.crs
+
+            def read_window(r0, c0, h, w):
+                return src.read(1, window=Window(c0, r0, w, h)).astype(np.int32, copy=False)
+
+        try:
+            grid = model.export_grid(source[2])
+            min_x, max_y, cell, rows, cols = grid
+            transform = (min_x, cell, 0.0, max_y, 0.0, -cell)
+
+            def tiles():
+                for tile_row in range(fh.FinalManningsModel.tile_rows(grid)):
+                    window = fh.FinalManningsModel.class_window(grid, tile_row, source)
+                    if window is None:
+                        yield model.render_tile_row(
+                            grid, tile_row, rasmapper_tile_corner=rasmapper_tile_corner
+                        )
+                        continue
+                    r0, c0, h, w = window
+                    yield model.render_tile_row(
+                        grid, tile_row, read_window(r0, c0, h, w), r0, c0, source,
+                        rasmapper_tile_corner=rasmapper_tile_corner,
+                    )
+
+            if use_terrio:
+                out = terrio.GeoTiffWriter(
+                    str(partial), cols, rows, 1, "float32", transform,
+                    crs=crs, nodata=-9999.0, compress=compress.upper(), tile_size=256,
+                )
+                try:
+                    for block in tiles():
+                        out.write(block)
+                finally:
+                    out.close()
+            else:
+                import rasterio
+                from rasterio.transform import Affine
+                from rasterio.windows import Window
+
+                profile = dict(
+                    driver="GTiff", width=cols, height=rows, count=1,
+                    dtype="float32", nodata=-9999.0, crs=crs,
+                    transform=Affine(cell, 0.0, min_x, 0.0, -cell, max_y),
+                    tiled=True, blockxsize=256, blockysize=256,
+                    compress=compress.lower(),
+                )
+                with rasterio.open(partial, "w", **profile) as dst:
+                    for tile_row, block in enumerate(tiles()):
+                        dst.write(block, 1, window=Window(0, tile_row * 256, cols, block.shape[0]))
+            os.replace(partial, output_tif_path)
+        finally:
+            if not use_terrio:
+                src.close()
+            partial.unlink(missing_ok=True)
+        logger.info(
+            f"Wrote RAS Mapper Final n Values raster: {output_tif_path.name} "
+            f"({cols} x {rows})"
+        )
+        return output_tif_path

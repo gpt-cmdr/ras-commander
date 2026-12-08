@@ -22,6 +22,7 @@ import pandas as pd
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from ._ras_text import _write_ras_text
+from .fast_hdf import release_native_sessions
 
 
 logger = get_logger(__name__)
@@ -434,6 +435,9 @@ class RasPermutation:
                 if values.notna().any():
                     return float(values.max())
         except Exception as exc:
+            from .fast_hdf import reraise_required
+
+            reraise_required(exc)
             logger.debug(
                 "1D max WSE extraction failed for %s: %s",
                 hdf_path,
@@ -441,7 +445,7 @@ class RasPermutation:
             )
 
         try:
-            mesh_gdf = HdfResultsMesh.get_mesh_max_ws(hdf_path)
+            mesh_gdf = HdfResultsMesh.get_mesh_max_ws(hdf_path, include_geometry=False)
             if (
                 not mesh_gdf.empty
                 and "maximum_water_surface" in mesh_gdf.columns
@@ -453,6 +457,9 @@ class RasPermutation:
                 if values.notna().any():
                     return float(values.max())
         except Exception as exc:
+            from .fast_hdf import reraise_required
+
+            reraise_required(exc)
             logger.debug(
                 "2D max WSE extraction failed for %s: %s",
                 hdf_path,
@@ -594,6 +601,7 @@ class RasPermutation:
                     raise FileExistsError(
                         "Batch folder resolves to the source project folder"
                     )
+                release_native_sessions(batch_folder)
                 shutil.rmtree(batch_folder)
 
             shutil.copytree(
