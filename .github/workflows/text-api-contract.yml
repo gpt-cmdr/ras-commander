@@ -106,6 +106,10 @@ jobs:
           python -m pytest tests/test_usgs_waterdata_migration.py
           tests/test_usgs_study.py tests/test_usgs_catalog_logging.py
           tests/test_usgs_spatial.py -q
+      - name: Check Alabama BLE and flood source adapters without live HTTP
+        run: >-
+          python -m pytest tests/test_alabama_ble_models.py
+          tests/test_alabama_flood_models.py -m "not integration" -q
       - name: Check DSS read contracts without optional runtimes
         run: >-
           python -m pytest tests/test_rasdss_java_read_fixes.py
