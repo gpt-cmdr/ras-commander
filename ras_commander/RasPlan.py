@@ -93,8 +93,9 @@ from datetime import datetime
 import logging
 import re
 from .LoggingConfig import get_logger
+from .fast_hdf import release_native_sessions
 from .Decorators import log_call
-from ._ras_text import _write_ras_text
+from ._ras_text import _replace_ras_bytes, _split_ras_records, _write_ras_text
 
 logger = get_logger(__name__)
 
@@ -770,6 +771,241 @@ class RasPlan:
             ras_obj.flow_df = ras_obj.get_flow_entries()
             ras_obj.unsteady_df = ras_obj.get_unsteady_entries()
 
+    # Values HEC-RAS 7.0.x writes for ``UNET 1D Methodology=``.
+    _1D_METHODOLOGIES = ("Finite Difference", "Finite Volume")
+    # ``Computation Reproducibility Mode=`` values, in GUI order.
+    _REPRODUCIBILITY_MODES = {
+        0: "Hydraulics Accurate (fastest)",
+        1: "More Reproducible (medium)",
+        2: "Most Reproducible (slowest)",
+    }
+
+    @staticmethod
+    def _set_default_scope_plan_key(lines, key: str, value_text: str):
+        """Set every ``key=`` line, or insert one before the first named 2D area.
+
+        Lines inside a description block are left alone. A missing key goes
+        before the first ``UNET D2 Name=`` section, so it applies to the plan
+        default rather than to one 2D area, or at the end of the file.
+        """
+        updated = list(lines)
+        found = False
+        insert_at = len(lines)
+        for index, line_key, _ in _iter_plan_key_lines(lines):
+            if line_key == "UNET D2 Name" and insert_at == len(lines):
+                insert_at = index
+            if line_key == key:
+                updated[index] = f"{key}={value_text}\n"
+                found = True
+        if not found:
+            if insert_at and not updated[insert_at - 1].endswith(("\n", "\r")):
+                updated[insert_at - 1] += "\n"
+            updated.insert(insert_at, f"{key}={value_text}\n")
+        return updated
+
+    @staticmethod
+    def _write_default_scope_plan_key(
+        plan_number: Union[str, Number, Path],
+        key: str,
+        value_text: str,
+        ras_object,
+        refresh_dataframes: bool,
+    ) -> None:
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if not plan_file_path:
+            raise FileNotFoundError(
+                f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
+                f"See: https://rascommander.info/ras/user-guide/plan-execution/"
+            )
+        try:
+            RasUtils.update_file(
+                plan_file_path,
+                RasPlan._set_default_scope_plan_key,
+                key,
+                value_text,
+            )
+        except Exception as e:
+            raise IOError(f"Failed to update '{key}' in plan file: {e}")
+        if refresh_dataframes:
+            ras_obj.plan_df = ras_obj.get_plan_entries()
+
+    @staticmethod
+    @log_call
+    def set_1d_methodology(
+        plan_number: Union[str, Number, Path],
+        methodology: str,
+        ras_object=None,
+        *,
+        refresh_dataframes: bool = True,
+    ) -> None:
+        """
+        Select the 1D unsteady solution method in a plan file.
+
+        Writes ``UNET 1D Methodology=Finite Difference`` or
+        ``UNET 1D Methodology=Finite Volume``, the values HEC-RAS 7.0 example
+        plans and the Unsteady Flow Analysis options use.
+
+        Parameters:
+        plan_number (Union[str, Number, Path]): Plan number (e.g., '02') or full path to the plan file
+        methodology (str): ``"Finite Difference"`` or ``"Finite Volume"`` (case-insensitive)
+        ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
+        refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+
+        Returns:
+        None
+
+        Raises:
+        ValueError: If ``methodology`` is not one of the two supported values.
+        FileNotFoundError: If the plan file cannot be found.
+
+        Notes:
+        HEC-RAS 7.0.2 rejects a finite volume plan whose upstream flow
+        hydrograph has no energy slope. It writes ``<project>.p##.data_errors.txt``
+        and computes nothing. Set the slope with
+        ``RasUnsteady.set_flow_hydrograph_slope()`` before computing.
+
+        Example:
+        >>> RasPlan.set_1d_methodology('04', 'Finite Volume')
+        """
+        if not isinstance(methodology, str):
+            raise ValueError(
+                f"methodology must be one of {RasPlan._1D_METHODOLOGIES}"
+            )
+        normalized = " ".join(methodology.split()).lower()
+        matches = [
+            value for value in RasPlan._1D_METHODOLOGIES
+            if value.lower() == normalized
+        ]
+        if not matches:
+            raise ValueError(
+                f"methodology must be one of {RasPlan._1D_METHODOLOGIES}, "
+                f"got {methodology!r}"
+            )
+        RasPlan._write_default_scope_plan_key(
+            plan_number,
+            "UNET 1D Methodology",
+            matches[0],
+            ras_object,
+            refresh_dataframes,
+        )
+
+    @staticmethod
+    @log_call
+    def set_computation_reproducibility_mode(
+        plan_number: Union[str, Number, Path],
+        mode: int,
+        ras_object=None,
+        *,
+        refresh_dataframes: bool = True,
+    ) -> None:
+        """
+        Set the plan's ``Computation Reproducibility Mode=`` option.
+
+        HEC-RAS 7.0.2 offers three choices, stored as 0, 1 and 2 in GUI order:
+
+        - ``0``: Hydraulics Accurate (fastest), the default
+        - ``1``: More Reproducible (medium)
+        - ``2``: Most Reproducible (slowest)
+
+        Parameters:
+        plan_number (Union[str, Number, Path]): Plan number (e.g., '02') or full path to the plan file
+        mode (int): 0, 1 or 2
+        ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
+        refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+
+        Returns:
+        None
+
+        Raises:
+        ValueError: If ``mode`` is not 0, 1 or 2.
+        FileNotFoundError: If the plan file cannot be found.
+
+        Notes:
+        With mode 2, HEC-RAS 7.0.2 logs "Conditional Numerical Reproducibility
+        mode enabled" and records ``Reproducibility Mode=2`` in the plan HDF
+        ``Plan Data/Plan Parameters`` attributes. The plan's core count still
+        applies; use ``set_num_cores()`` to fix it.
+
+        Example:
+        >>> RasPlan.set_computation_reproducibility_mode('19', 2)
+        """
+        if (
+            isinstance(mode, bool)
+            or not isinstance(mode, Integral)
+            or int(mode) not in RasPlan._REPRODUCIBILITY_MODES
+        ):
+            raise ValueError(
+                "mode must be 0 (Hydraulics Accurate), 1 (More Reproducible) "
+                f"or 2 (Most Reproducible), got {mode!r}"
+            )
+        RasPlan._write_default_scope_plan_key(
+            plan_number,
+            "Computation Reproducibility Mode",
+            str(int(mode)),
+            ras_object,
+            refresh_dataframes,
+        )
+
+    @staticmethod
+    @log_call
+    def get_use_existing_ib_tables(
+        plan_number_or_path: Union[str, Number, Path], ras_object=None,
+    ) -> Optional[bool]:
+        """Read the unsteady plan's internal-boundary rating-curve reuse setting.
+
+        Args:
+            plan_number_or_path: Plan number or path to a .p## file.
+            ras_object: Project used to resolve a plan number. Defaults to the active project.
+
+        Returns:
+            True if reuse is allowed, False to recompute all tables, or None
+            if the plan omits the setting.
+
+        Raises:
+            FileNotFoundError: The plan could not be resolved.
+            ValueError: The stored value is unrecognized.
+        """
+        path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        if path is None:
+            raise FileNotFoundError(f"Plan not found: {plan_number_or_path}")
+        lines = _split_ras_records(path.read_bytes().decode("latin-1"))
+        for _, key, raw in _iter_plan_key_lines(lines):
+            if key.strip() == "UNET Use Existing IB Tables":
+                value = raw.strip()
+                if value in {"-1", "1", "0"}:
+                    return value != "0"
+                raise ValueError(f"Invalid UNET Use Existing IB Tables value in {path.name}: {value!r}")
+        return None
+
+    @staticmethod
+    @log_call
+    def set_use_existing_ib_tables(
+        plan_number_or_path: Union[str, Number, Path], use_existing: bool, ras_object=None,
+    ) -> None:
+        """Write the unsteady plan's internal-boundary rating-curve reuse setting.
+
+        Adds the plan setting if it is absent.
+
+        Args:
+            plan_number_or_path: Plan number or path to a .p## file.
+            use_existing: True selects “Use existing internal boundary tables
+                when possible” (-1). False selects “Recompute at all internal
+                boundaries” (0).
+            ras_object: Project used to resolve a plan number. Defaults to the active project.
+
+        Raises:
+            FileNotFoundError: The plan could not be resolved.
+            TypeError: use_existing is not a boolean.
+        """
+        if not isinstance(use_existing, bool):
+            raise TypeError("use_existing must be a bool")
+        path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        if path is None:
+            raise FileNotFoundError(f"Plan not found: {plan_number_or_path}")
+        RasPlan._write_preprocessor_flags(path, {"UNET Use Existing IB Tables": -1 if use_existing else 0})
+
     @staticmethod
     @log_call
     def set_geom_preprocessor(file_path, run_htab, use_ib_tables, ras_object=None):
@@ -780,10 +1016,10 @@ class RasPlan:
         file_path (str): Path to the simulation plan file (.p06 or similar) that you want to modify.
         run_htab (int): Value for the `Run HTab` setting:
             - `0` : Do not run the geometry preprocessor, use existing geometry tables.
-            - `-1` : Run the geometry preprocessor, forcing a recomputation of the geometry tables.
+            - `-1`: Run the geometry preprocessor.
         use_ib_tables (int): Value for the `UNET Use Existing IB Tables` setting:
-            - `0` : Use existing interpolation/boundary (IB) tables without recomputing them.
-            - `-1` : Do not use existing IB tables, force a recomputation.
+            - `0`: Recompute at all internal boundaries.
+            - `-1`: Use existing internal boundary tables when possible.
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         
         Returns:
@@ -822,23 +1058,28 @@ class RasPlan:
         if use_ib_tables not in [-1, 0]:
             raise ValueError("Invalid value for `UNET Use Existing IB Tables`. Expected `0` or `-1`.")
         
-        def update_geom_preprocessor(lines, run_htab, use_ib_tables):
-            updated_lines = []
-            for line in lines:
-                if line.lstrip().startswith("Run HTab="):
-                    updated_lines.append(f"Run HTab= {run_htab} \n")
-                elif line.lstrip().startswith("UNET Use Existing IB Tables="):
-                    updated_lines.append(f"UNET Use Existing IB Tables= {use_ib_tables} \n")
-                else:
-                    updated_lines.append(line)
-            return updated_lines
-        
-        try:
-            RasUtils.update_file(file_path, update_geom_preprocessor, run_htab, use_ib_tables)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"The file '{file_path}' does not exist.")
-        except IOError as e:
-            raise IOError(f"An error occurred while reading or writing the file: {e}")
+        RasPlan._write_preprocessor_flags(
+            Path(file_path), {"Run HTab": run_htab, "UNET Use Existing IB Tables": use_ib_tables},
+        )
+
+    @staticmethod
+    def _write_preprocessor_flags(path: Path, settings: Dict[str, int]) -> None:
+        """Write top-level flags without decoding or rewriting unrelated records."""
+        original = path.read_bytes().decode("latin-1")
+        lines = _split_ras_records(original)
+        missing = settings.copy()
+        for i, key, raw in _iter_plan_key_lines(lines):
+            if key.strip() in settings:
+                value = settings[key.strip()]
+                ending = raw[len(raw.rstrip("\r\n")):]
+                lines[i] = f"{key}= {value} {ending}"
+                missing.pop(key.strip(), None)
+        if missing:
+            RasPlan._terminate_line_before(lines, len(lines))
+            lines.extend(f"{key}= {value} \r\n" for key, value in missing.items())
+        updated = "".join(lines)
+        if updated != original:
+            _replace_ras_bytes(path, updated.encode("latin-1"))
 
     @staticmethod
     @log_call
@@ -3660,11 +3901,24 @@ class RasPlan:
     ) -> Optional[Path]:
         """
         Resolve a plan number or explicit path to a plan file path.
+
+        An explicit path (a ``Path``, a string with a directory separator,
+        or a ``*.p##`` file name) that does not exist resolves to ``None``.
+        It is never reinterpreted as a plan number, which could select a
+        different project's plan with the same number.
         """
         if isinstance(plan_number_or_path, (str, Path)):
             plan_file_path = Path(plan_number_or_path)
             if plan_file_path.is_file():
                 return plan_file_path
+            text = str(plan_number_or_path)
+            if (
+                isinstance(plan_number_or_path, Path)
+                or "/" in text
+                or "\\" in text
+                or re.search(r"\.p\d{2}$", text, re.IGNORECASE)
+            ):
+                return None
 
         ras_obj = ras_object or ras
         return RasPlan.get_plan_path(plan_number_or_path, ras_obj)
@@ -5236,6 +5490,7 @@ class RasPlan:
 
         for old_path, new_path in rename_pairs:
             if old_path.exists():
+                release_native_sessions(old_path, new_path)
                 old_path.rename(new_path)
                 logger.debug(f"Renamed {old_path.name} -> {new_path.name}")
 
@@ -5455,6 +5710,7 @@ class RasPlan:
 
         for old_path, new_path in rename_pairs:
             if old_path.exists():
+                release_native_sessions(old_path, new_path)
                 old_path.rename(new_path)
                 logger.debug(f"Renamed {old_path.name} -> {new_path.name}")
 

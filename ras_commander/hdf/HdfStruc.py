@@ -13,28 +13,33 @@ All of the methods in this class are static and are designed to be used without 
 
 List of Functions in HdfStruc:
 - get_structures()
+- get_bridge_coefficients()
 - get_geom_structures_attrs()
 - get_culvert_hydraulics()
 - get_storage_area_polygons()
 """
+
+from __future__ import annotations
+
 from pathlib import Path
 from typing import List, Union
 
 import h5py
 import numpy as np
 import pandas as pd
-from geopandas import GeoDataFrame
-from shapely.geometry import (
-    LineString,
-    MultiLineString,
-    Polygon,
-)
 
+from .._optional_deps import optional_module
 from ..Decorators import log_call, standardize_input
 from ..LoggingConfig import get_logger
 from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
 from ._packed_parts import _nonnegative_index, resolve_feature_part_ranges
+from ..fast_hdf import read_attr, read_attrs, read_typed, reraise_required
+
+# GeoPandas/Shapely load on first use, so the tabular readers work on the core
+# h5py/numpy/pandas install.
+gpd = optional_module("geopandas", "Building geometry in HdfStruc")
+shapely_geometry = optional_module("shapely.geometry", "Building geometry in HdfStruc")
 
 logger = get_logger(__name__)
 
@@ -95,8 +100,8 @@ class HdfStruc:
             return (), (), (), "Native side datasets or active-cell topology absent"
         if any(not isinstance(hdf[path], h5py.Dataset) for path in required):
             return (), (), tuple(required), "Unsupported native dataset objects"
-        cells = hdf[cell_path][()]
-        points = hdf[point_path][()]
+        cells = read_typed(hdf[cell_path])
+        points = read_typed(hdf[point_path])
         if (
             cells.ndim != 1
             or points.ndim != 1
@@ -115,8 +120,8 @@ class HdfStruc:
                 tuple(required),
                 "Unsupported native active-cell or face-point layout",
             )
-        faces = hdf[f"{mesh_path}/Faces FacePoint Indexes"][()]
-        adjacency = hdf[f"{mesh_path}/Faces Cell Indexes"][()]
+        faces = read_typed(hdf[f"{mesh_path}/Faces FacePoint Indexes"])
+        adjacency = read_typed(hdf[f"{mesh_path}/Faces Cell Indexes"])
         point_count = len(coordinates)
         if (
             faces.ndim != 2
@@ -134,8 +139,11 @@ class HdfStruc:
             or np.any(cells >= len(surface))
         ):
             return (), (), tuple(required), "Invalid native cells or face topology"
+        # One routed read of the referenced (bounds-checked) cells only.
+        referenced = np.unique(cells.astype(np.int64))
+        areas = dict(zip(referenced.tolist(), read_typed(surface, referenced)))
         if any(
-            not np.isfinite(surface[int(cell)]) or surface[int(cell)] <= 0
+            not np.isfinite(areas[int(cell)]) or areas[int(cell)] <= 0
             for cell in cells
         ):
             return (
@@ -215,7 +223,7 @@ class HdfStruc:
             attrs_path = "Geometry/Structures/Attributes"
             if attrs_path in hdf:
                 attrs = HdfStruc._decode_bytes_columns(
-                    pd.DataFrame(hdf[attrs_path][()])
+                    pd.DataFrame(read_typed(hdf[attrs_path]))
                 )
                 required = {"Type", "Connection", "US SA/2D", "DS SA/2D"}
                 if required.issubset(attrs.columns):
@@ -233,8 +241,8 @@ class HdfStruc:
                 if connections_df is not None
                 else native
             )
-            version = HdfUtils.convert_ras_string(hdf.attrs.get("File Version", ""))
-            file_type = HdfUtils.convert_ras_string(hdf.attrs.get("File Type", ""))
+            version = HdfUtils.convert_ras_string(read_attr(hdf, "File Version", ""))
+            file_type = HdfUtils.convert_ras_string(read_attr(hdf, "File Type", ""))
             qualified = (
                 str(version).startswith("HEC-RAS 6.6 ")
                 and file_type == "HEC-RAS Results"
@@ -343,7 +351,7 @@ class HdfStruc:
     @staticmethod
     @log_call
     @standardize_input(file_type='geom_hdf')
-    def get_structures(hdf_path: Union[Path, str], datetime_to_str: bool = False) -> GeoDataFrame:
+    def get_structures(hdf_path: Union[Path, str], datetime_to_str: bool = False) -> gpd.GeoDataFrame:
         """
         Extracts structure data from a HEC-RAS geometry HDF5 file.
 
@@ -393,7 +401,12 @@ class HdfStruc:
         - CRS is preserved from the source file
         - Public Structure IDs remain one-based. Bridge coefficients are joined
           by their native zero-based Attributes row IDs, not the display IDs.
-          Duplicate or out-of-range coefficient IDs raise ValueError.
+          Out-of-range or non-integer coefficient IDs raise ValueError.
+        - A Multiple Opening structure may store several coefficient sets, one
+          per bridge opening; HEC-RAS applies the first set to openings without
+          their own. Its row carries the first stored set; use
+          get_bridge_coefficients for every set. Several sets on any other
+          structure type raise ValueError.
         """
         try:
             with h5py.File(hdf_path, 'r') as hdf:
@@ -402,7 +415,7 @@ class HdfStruc:
                         f"No Geometry/Structures group in {hdf_path.name}; "
                         "returning empty GeoDataFrame."
                     )
-                    return GeoDataFrame()
+                    return gpd.GeoDataFrame()
                 
                 # Native geometry may retain an empty Structures placeholder
                 # containing only an empty Property Tables group. This is not a
@@ -416,7 +429,7 @@ class HdfStruc:
                 )
                 if empty_placeholder:
                     logger.debug("Empty Geometry/Structures placeholder in %s", hdf_path.name)
-                    result = GeoDataFrame(
+                    result = gpd.GeoDataFrame(
                         {"Structure ID": pd.Series(dtype="int64")},
                         geometry=[], crs=HdfBase.get_projection(hdf),
                     )
@@ -462,7 +475,7 @@ class HdfStruc:
                         )
                         return pd.DataFrame()
                     
-                    data = hdf[path][()]
+                    data = read_typed(hdf[path])
                     
                     if data.dtype.names:
                         df = pd.DataFrame(data)
@@ -492,13 +505,13 @@ class HdfStruc:
                 # Check if 'Structure ID' was successfully assigned
                 if 'Structure ID' not in struct_attrs.columns:
                     logger.error("'Structure ID' column could not be assigned to Structures/Attributes.")
-                    return GeoDataFrame()
+                    return gpd.GeoDataFrame()
 
                 # Get centerline geometry
-                centerline_info = hdf["Geometry/Structures/Centerline Info"][()]
-                centerline_points = hdf["Geometry/Structures/Centerline Points"][()]
+                centerline_info = read_typed(hdf["Geometry/Structures/Centerline Info"])
+                centerline_points = read_typed(hdf["Geometry/Structures/Centerline Points"])
                 centerline_parts = (
-                    hdf["Geometry/Structures/Centerline Parts"][()]
+                    read_typed(hdf["Geometry/Structures/Centerline Parts"])
                     if "Centerline Parts" in structure_group
                     else None
                 )
@@ -550,14 +563,14 @@ class HdfStruc:
                     if start_idx < 0 or point_count < 2 or len(points) != point_count:
                         raise ValueError(f"Invalid centerline point range for structure {i}")
                     if part_count <= 1:
-                        geoms.append(LineString(points))
+                        geoms.append(shapely_geometry.LineString(points))
                         continue
-                    geoms.append(MultiLineString(
+                    geoms.append(shapely_geometry.MultiLineString(
                         [points[offset:offset + count] for offset, count in part_ranges]
                     ))
 
                 # Create base GeoDataFrame with Structures Attributes and geometries
-                struct_gdf = GeoDataFrame(
+                struct_gdf = gpd.GeoDataFrame(
                     struct_attrs,
                     geometry=geoms,
                     crs=HdfBase.get_projection(hdf_path)
@@ -566,17 +579,15 @@ class HdfStruc:
                 # Native coefficient IDs refer to zero-based Attributes rows;
                 # the public Structure ID column is a one-based display ID.
                 if not bridge_coef.empty and 'Structure ID' in bridge_coef.columns:
-                    native_ids = bridge_coef['Structure ID']
-                    if (not pd.api.types.is_integer_dtype(native_ids.dtype)
-                            or native_ids.duplicated().any()
-                            or (native_ids < 0).any()
-                            or (native_ids >= len(struct_attrs)).any()):
-                        raise ValueError(
-                            "Invalid native Structure ID in Bridge Coefficient Attributes: "
-                            "expected unique zero-based Structures/Attributes row IDs"
-                        )
+                    HdfStruc._check_bridge_coefficient_ids(bridge_coef, struct_attrs)
+                    # A Multiple Opening structure may store one coefficient set
+                    # per bridge opening. HEC-RAS applies the first set (Bridge
+                    # #1) to openings without their own, so the first stored set
+                    # is the structure's row here; get_bridge_coefficients
+                    # returns every set.
                     struct_gdf = struct_gdf.merge(
-                        bridge_coef.set_index('Structure ID'),
+                        bridge_coef.drop_duplicates('Structure ID', keep='first')
+                        .set_index('Structure ID'),
                         left_index=True,
                         right_index=True,
                         how='left',
@@ -672,8 +683,91 @@ class HdfStruc:
                 return struct_gdf
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading structures from {hdf_path} (Geometry/Structures): {str(e)}")
             raise
+
+    @staticmethod
+    def _check_bridge_coefficient_ids(bridge_coef: pd.DataFrame, struct_attrs: pd.DataFrame) -> None:
+        """Validate native Bridge Coefficient Attributes ``Structure ID`` keys.
+
+        Keys are integer, zero-based ``Structures/Attributes`` row indices. A key
+        may repeat only on a ``Multiple Opening`` structure (one coefficient set
+        per bridge opening). Raises ``ValueError`` otherwise. Reads nothing.
+        """
+        native_ids = bridge_coef['Structure ID']
+        if (not pd.api.types.is_integer_dtype(native_ids.dtype)
+                or (native_ids < 0).any()
+                or (native_ids >= len(struct_attrs)).any()):
+            raise ValueError(
+                "Invalid native Structure ID in Bridge Coefficient Attributes: "
+                "expected zero-based Structures/Attributes row IDs"
+            )
+        repeated = sorted(int(i) for i in native_ids[native_ids.duplicated()].unique())
+        if repeated:
+            types = (
+                struct_attrs['Type'].astype(str).str.strip()
+                if 'Type' in struct_attrs.columns else None
+            )
+            if types is None or any(types.iloc[i] != 'Multiple Opening' for i in repeated):
+                raise ValueError(
+                    "Invalid native Structure ID in Bridge Coefficient Attributes: "
+                    "only a Multiple Opening structure may store more than one "
+                    "coefficient set"
+                )
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def get_bridge_coefficients(hdf_path: Path | str) -> pd.DataFrame:
+        """
+        Return every stored bridge coefficient set, one row per set.
+
+        ``get_structures`` joins one set per structure. A Multiple Opening
+        structure may store one set per bridge opening, and HEC-RAS applies the
+        first set (Bridge #1) to openings without their own; this method returns
+        all of them. Read-only; values and units are as stored.
+
+        Parameters
+        ----------
+        hdf_path : Path or str
+            Path to the HEC-RAS geometry or plan HDF5 file
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``Structure ID`` (one-based, as in ``get_structures``),
+            ``Native Structure ID`` (zero-based Attributes row), ``Coefficient
+            Set`` (one-based, in stored order within the structure), ``Type``
+            (the structure type) and every Bridge Coefficient Attributes field.
+            Empty when the file stores no bridge coefficients.
+
+        Raises
+        ------
+        ValueError
+            When a coefficient key is not an integer Attributes row index, or
+            repeats on a structure that is not a Multiple Opening.
+        """
+        with h5py.File(hdf_path, 'r') as hdf:
+            path = "Geometry/Structures/Bridge Coefficient Attributes"
+            attrs_path = "Geometry/Structures/Attributes"
+            if path not in hdf or attrs_path not in hdf:
+                return pd.DataFrame()
+            coef = HdfStruc._decode_bytes_columns(pd.DataFrame(read_typed(hdf[path])))
+            attrs = HdfStruc._decode_bytes_columns(pd.DataFrame(read_typed(hdf[attrs_path])))
+        if coef.empty or 'Structure ID' not in coef.columns:
+            return pd.DataFrame()
+        HdfStruc._check_bridge_coefficient_ids(coef, attrs)
+        native = coef['Structure ID'].astype('int64')
+        result = coef.drop(columns=['Structure ID'])
+        result.insert(0, 'Type', (
+            attrs['Type'].astype(str).str.strip().iloc[native].to_numpy()
+            if 'Type' in attrs.columns else None
+        ))
+        result.insert(0, 'Coefficient Set', native.groupby(native).cumcount().to_numpy() + 1)
+        result.insert(0, 'Native Structure ID', native.to_numpy())
+        result.insert(0, 'Structure ID', native.to_numpy() + 1)
+        return result.reset_index(drop=True)
 
     @staticmethod
     @log_call
@@ -706,7 +800,7 @@ class HdfStruc:
                 
                 # Get attributes and decode byte strings
                 attrs_dict = {}
-                for key, value in dict(hdf_file["Geometry/Structures"].attrs).items():
+                for key, value in read_attrs(hdf_file["Geometry/Structures"]).items():
                     if isinstance(value, bytes):
                         attrs_dict[key] = value.decode('utf-8')
                     else:
@@ -716,6 +810,7 @@ class HdfStruc:
                 return pd.DataFrame(attrs_dict, index=[0])
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading geometry structures attributes from {hdf_path}: {str(e)}")
             return pd.DataFrame()
 
@@ -763,7 +858,7 @@ class HdfStruc:
                     logger.debug(f"No structure attributes found: {hdf_path}")
                     return pd.DataFrame()
 
-                struct_attrs = hdf_file["Geometry/Structures/Attributes"][()]
+                struct_attrs = read_typed(hdf_file["Geometry/Structures/Attributes"])
                 struct_df = pd.DataFrame(struct_attrs)
                 struct_df = HdfStruc._decode_bytes_columns(struct_df)
 
@@ -791,7 +886,7 @@ class HdfStruc:
                 # Extract culvert-specific data if available
                 culvert_data_path = "Geometry/Structures/Culvert Data"
                 if culvert_data_path in hdf_file:
-                    culvert_data = hdf_file[culvert_data_path][()]
+                    culvert_data = read_typed(hdf_file[culvert_data_path])
                     culvert_data_df = pd.DataFrame(culvert_data)
                     culvert_data_df = HdfStruc._decode_bytes_columns(culvert_data_df)
 
@@ -839,6 +934,7 @@ class HdfStruc:
                 return result_df
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading culvert hydraulics from {hdf_path}: {str(e)}")
             return pd.DataFrame()
 
@@ -882,6 +978,7 @@ class HdfStruc:
                 return HdfStruc._list_sa2d_connections_from_hdf(hdf_file, hdf_path)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error listing SA/2D connection structures: {e}")
             return []
 
@@ -944,20 +1041,20 @@ class HdfStruc:
                         info['has_breach'] = True
 
                         # Extract breach metadata from attributes
-                        breach_dataset = hdf_file[breach_var_path]
-                        if 'Breach at' in breach_dataset.attrs:
-                            breach_at = breach_dataset.attrs['Breach at']
+                        breach_dataset = read_attrs(hdf_file[breach_var_path])
+                        if 'Breach at' in breach_dataset:
+                            breach_at = breach_dataset['Breach at']
                             info['breach_at_date'] = breach_at.decode('utf-8') if isinstance(breach_at, bytes) else breach_at
                         else:
                             info['breach_at_date'] = None
 
-                        if 'Breach at Time (Days)' in breach_dataset.attrs:
-                            info['breach_at_time'] = float(breach_dataset.attrs['Breach at Time (Days)'])
+                        if 'Breach at Time (Days)' in breach_dataset:
+                            info['breach_at_time'] = float(breach_dataset['Breach at Time (Days)'])
                         else:
                             info['breach_at_time'] = None
 
-                        if 'Centerline Breach' in breach_dataset.attrs:
-                            info['centerline_breach'] = float(breach_dataset.attrs['Centerline Breach'])
+                        if 'Centerline Breach' in breach_dataset:
+                            info['centerline_breach'] = float(breach_dataset['Centerline Breach'])
                         else:
                             info['centerline_breach'] = None
                     else:
@@ -971,13 +1068,14 @@ class HdfStruc:
                 return pd.DataFrame(info_list)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting SA/2D breach info: {e}")
             raise
 
     @staticmethod
     @log_call
     @standardize_input(file_type='geom_hdf')
-    def get_storage_area_polygons(hdf_path: Path, *, ras_object=None) -> GeoDataFrame:
+    def get_storage_area_polygons(hdf_path: Path, *, ras_object=None) -> gpd.GeoDataFrame:
         """
         Extract storage area polygon geometry from HEC-RAS HDF file.
 
@@ -1013,7 +1111,7 @@ class HdfStruc:
         The available project CRS is attached without transforming coordinates;
         the CRS remains unset when no projection can be resolved.
         """
-        _empty = GeoDataFrame(
+        _empty = gpd.GeoDataFrame(
             columns=['Name', 'geometry', 'avg_area', 'min_elev', 'mode'],
             geometry='geometry'
         )
@@ -1031,18 +1129,18 @@ class HdfStruc:
                     )
                     return _empty
 
-                polygon_points = sa_group['Polygon Points'][:]   # (total_pts, 2) float64
-                polygon_info   = sa_group['Polygon Info'][:]     # (num_sa, 4) int32
+                polygon_points = read_typed(sa_group['Polygon Points'], slice(None))   # (total_pts, 2) float64
+                polygon_info   = read_typed(sa_group['Polygon Info'], slice(None))     # (num_sa, 4) int32
 
                 # Polygon Parts for multi-ring (holes) support
                 polygon_parts = None
                 if 'Polygon Parts' in sa_group:
-                    polygon_parts = sa_group['Polygon Parts'][:]  # (total_parts, 2) int32
+                    polygon_parts = read_typed(sa_group['Polygon Parts'], slice(None))  # (total_parts, 2) int32
 
                 # Attributes: Name S16, Mode S16, Avg Area f4, Min Elev f4, ...
                 attrs = None
                 if 'Attributes' in sa_group:
-                    attrs = sa_group['Attributes'][:]
+                    attrs = read_typed(sa_group['Attributes'], slice(None))
 
                 num_sa = len(polygon_info)
                 records = []
@@ -1064,11 +1162,11 @@ class HdfStruc:
                             ring_count   = int(sa_parts[p, 1])
                             rings.append(sa_points[local_offset: local_offset + ring_count])
                         if len(rings) == 1:
-                            polygon = Polygon(rings[0])
+                            polygon = shapely_geometry.Polygon(rings[0])
                         else:
-                            polygon = Polygon(rings[0], rings[1:])
+                            polygon = shapely_geometry.Polygon(rings[0], rings[1:])
                     else:
-                        polygon = Polygon(sa_points)
+                        polygon = shapely_geometry.Polygon(sa_points)
 
                     # Extract attributes from structured array
                     sa_name  = f"SA_{i}"
@@ -1110,7 +1208,7 @@ class HdfStruc:
                 if not records:
                     return _empty
 
-                gdf = GeoDataFrame(
+                gdf = gpd.GeoDataFrame(
                     records, geometry='geometry', crs=HdfBase.get_projection(hdf)
                 )
                 logger.debug(
@@ -1119,5 +1217,6 @@ class HdfStruc:
                 return gdf
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading storage area polygons from {hdf_path}: {str(e)}")
             raise

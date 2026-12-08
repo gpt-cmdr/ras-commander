@@ -68,6 +68,7 @@ from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
 from ..Decorators import standardize_input, log_call
 from ..LoggingConfig import get_logger
+from ..fast_hdf import read_typed, reraise_required
 from .._rasmap_schema import rasmap_dataframe_is_usable
 
 if TYPE_CHECKING:
@@ -326,7 +327,7 @@ class HdfInfiltration:
                         logger.debug(f"No '{variable}' data for mesh '{area_name}'")
                         continue
 
-                    values = area[var_path][()]
+                    values = read_typed(area[var_path])
                     n_cells = len(values)
 
                     area_df = pd.DataFrame({
@@ -337,6 +338,7 @@ class HdfInfiltration:
                     results.append(area_df)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading preprocessed infiltration from {hdf_path}: {e}")
             return pd.DataFrame(columns=['mesh_name', 'cell_id', 'value'])
 
@@ -420,7 +422,7 @@ class HdfInfiltration:
                     return None
                     
                 # Read data
-                data = hdf_file[table_path][()]
+                data = read_typed(hdf_file[table_path])
                 
                 # Convert to DataFrame
                 df_dict = {}
@@ -434,6 +436,7 @@ class HdfInfiltration:
                 return pd.DataFrame(df_dict)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading infiltration data from {hdf_path}: {str(e)}")
             return None
         
@@ -468,11 +471,12 @@ class HdfInfiltration:
                     logger.debug(f"No infiltration attributes found in {hdf_path}")
                     return None
 
-                data = hdf_file[attrs_path][()]
+                data = read_typed(hdf_file[attrs_path])
                 names = list(np.vectorize(HdfUtils.convert_ras_string)(data['Name']))
                 return names
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading infiltration region names from {hdf_path}: {str(e)}")
             return None
 
@@ -511,14 +515,14 @@ class HdfInfiltration:
                     return None
 
                 # Read region names
-                attrs_data = hdf_file[attrs_path][()]
+                attrs_data = read_typed(hdf_file[attrs_path])
                 region_names = list(np.vectorize(HdfUtils.convert_ras_string)(attrs_data['Name']))
 
                 result = {}
                 variables_group = hdf_file[variables_path]
 
                 for ds_name in variables_group:
-                    data = variables_group[ds_name][()]
+                    data = read_typed(variables_group[ds_name])
                     df_dict = {}
                     for field_name in data.dtype.names:
                         values = data[field_name]
@@ -534,6 +538,7 @@ class HdfInfiltration:
                 return result
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading infiltration calibration regions from {hdf_path}: {str(e)}")
             return None
 
@@ -580,13 +585,13 @@ class HdfInfiltration:
                 if missing:
                     raise ValueError(f"Missing polygon datasets: {missing}")
 
-                region_ids = range(infil_data["Attributes"][()].shape[0])
-                names = [HdfUtils.convert_ras_string(name) for name in infil_data["Attributes"][()]["Name"]]
+                region_ids = range(read_typed(infil_data["Attributes"]).shape[0])
+                names = [HdfUtils.convert_ras_string(name) for name in read_typed(infil_data["Attributes"])["Name"]]
 
                 geoms = []
-                for pnt_start, pnt_cnt, part_start, part_cnt in infil_data["Polygon Info"][()]:
+                for pnt_start, pnt_cnt, part_start, part_cnt in read_typed(infil_data["Polygon Info"]):
                     points = HdfBase.plan_vertex_ordinates(
-                        infil_data["Polygon Points"][()][
+                        read_typed(infil_data["Polygon Points"])[
                             pnt_start : pnt_start + pnt_cnt
                         ]
                     )
@@ -600,7 +605,7 @@ class HdfInfiltration:
                     if "Polygon Parts" not in infil_data:
                         raise ValueError("Multipart infiltration region is missing Polygon Parts")
 
-                    parts = infil_data["Polygon Parts"][()][
+                    parts = read_typed(infil_data["Polygon Parts"])[
                         part_start : part_start + part_cnt
                     ]
                     rings = [
@@ -622,6 +627,7 @@ class HdfInfiltration:
                 )
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading infiltration region polygons from {hdf_path} (Geometry/Infiltration): {str(e)}")
             raise
 
@@ -823,7 +829,7 @@ class HdfInfiltration:
                     return None
                 
                 # Read data from Variables dataset
-                data = hdf_file[variables_path][()]
+                data = read_typed(hdf_file[variables_path])
                 
                 # Convert to DataFrame
                 df_dict = {}
@@ -837,6 +843,7 @@ class HdfInfiltration:
                 return pd.DataFrame(df_dict)
 
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading infiltration layer data from {hdf_path}: {str(e)}")
             return None
 
@@ -897,6 +904,12 @@ class HdfInfiltration:
         metadata, classification IDs, and RASMapper save semantics. The
         returned DataFrame exposes ``classification_hdf_path``,
         ``backup_path``, and ``recompute_required`` in ``.attrs``.
+
+        The edit runs in a separate Python process that loads the HEC-RAS
+        ``bin64`` HDF5 runtime, so an HDF5 library already loaded by h5py
+        does not affect it. A failed edit restores the original sidecar
+        before the error propagates. Native failures raise ``RuntimeError``
+        with the failing call and the end of the worker's stderr.
         """
         if ras_object is None:
             from ..RasPrj import ras as ras_object
@@ -1225,6 +1238,7 @@ class HdfInfiltration:
                 logger.error(f"No infiltration map found in {soil_hdf_path}")
                 return pd.DataFrame()
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting infiltration map: {str(e)}")
             return pd.DataFrame()
         
@@ -1310,6 +1324,7 @@ class HdfInfiltration:
                             'area_sqmiles': area_sqm * HdfInfiltration.SQM_TO_SQMILE
                         })
                 except Exception as e:
+                    reraise_required(e)
                     mesh_errors.append(mesh_name)
                     logger.debug(
                         f"Error calculating soil statistics for mesh {mesh_name}: {str(e)}",
@@ -1433,9 +1448,10 @@ class HdfInfiltration:
                     logger.error(f"No Raster Map found in {landcover_hdf_path}")
                     return pd.DataFrame()
                 
-                landcover_map_data = hdf['//Raster Map'][()]
+                landcover_map_data = read_typed(hdf['//Raster Map'])
                 landcover_map = {int(item[0]): item[1].decode('utf-8').strip() for item in landcover_map_data}
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading land cover data from HDF: {str(e)}")
             return pd.DataFrame()
         
@@ -1446,6 +1462,7 @@ class HdfInfiltration:
                 logger.error(f"No soil map found in {soil_hdf_path}")
                 return pd.DataFrame()
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting soil map: {str(e)}")
             return pd.DataFrame()
         
@@ -1456,6 +1473,7 @@ class HdfInfiltration:
                 logger.warning(f"No infiltration parameters found in {soil_hdf_path}")
                 infiltration_params = pd.DataFrame(columns=['Name', 'Curve Number', 'Abstraction Ratio', 'Minimum Infiltration Rate'])
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting infiltration parameters: {str(e)}")
             infiltration_params = pd.DataFrame(columns=['Name', 'Curve Number', 'Abstraction Ratio', 'Minimum Infiltration Rate'])
         
@@ -1576,6 +1594,7 @@ class HdfInfiltration:
                                     'min_infiltration_rate': min_infiltration_rate
                                 })
                     except Exception as e:
+                        reraise_required(e)
                         mesh_errors.append(mesh_name)
                         logger.debug(
                             f"Error calculating land cover/soil statistics for mesh {mesh_name}: {str(e)}",
@@ -1590,6 +1609,7 @@ class HdfInfiltration:
                     mesh_errors,
                 )
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error opening raster files: {str(e)}")
             return pd.DataFrame()
         
@@ -1701,9 +1721,10 @@ class HdfInfiltration:
                     logger.error(f"No Raster Map found in {landcover_hdf_path}")
                     return pd.DataFrame()
                 
-                landcover_map_data = hdf['//Raster Map'][()]
+                landcover_map_data = read_typed(hdf['//Raster Map'])
                 landcover_map = {int(item[0]): item[1].decode('utf-8').strip() for item in landcover_map_data}
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading land cover data from HDF: {str(e)}")
             return pd.DataFrame()
         
@@ -1714,6 +1735,7 @@ class HdfInfiltration:
                 logger.error(f"No soil map found in {soil_hdf_path}")
                 return pd.DataFrame()
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting soil map: {str(e)}")
             return pd.DataFrame()
         
@@ -1724,6 +1746,7 @@ class HdfInfiltration:
                 logger.warning(f"No infiltration parameters found in {soil_hdf_path}")
                 infiltration_params = pd.DataFrame(columns=['Name', 'Curve Number', 'Abstraction Ratio', 'Minimum Infiltration Rate'])
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error getting infiltration parameters: {str(e)}")
             infiltration_params = pd.DataFrame(columns=['Name', 'Curve Number', 'Abstraction Ratio', 'Minimum Infiltration Rate'])
         
@@ -1844,6 +1867,7 @@ class HdfInfiltration:
                                     'min_infiltration_rate': min_infiltration_rate
                                 })
                     except Exception as e:
+                        reraise_required(e)
                         mesh_errors.append(mesh_name)
                         logger.debug(
                             f"Error calculating land cover/soil statistics for mesh {mesh_name}: {str(e)}",
@@ -1858,6 +1882,7 @@ class HdfInfiltration:
                     mesh_errors,
                 )
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error opening raster files: {str(e)}")
             return pd.DataFrame()
         
@@ -1912,7 +1937,7 @@ class HdfInfiltration:
         )
             
         with h5py.File(hdf_path, 'r') as hdf:
-            raster_map_data = hdf['Raster Map'][:]
+            raster_map_data = read_typed(hdf['Raster Map'], slice(None))
             return {int(item[0]): item[1].decode('utf-8') for item in raster_map_data}
 
     @staticmethod
@@ -2026,73 +2051,218 @@ class HdfInfiltration:
     @log_call
     @standardize_input(file_type='geom_hdf')
     def get_infiltration_parameters(hdf_path: Path = None, mukey: str = None, ras_object: Any = None) -> Optional[Dict[str, float]]:
-        """Get infiltration parameters for a specific mukey from HDF file
+        """Get the infiltration parameters stored for one class of an infiltration layer.
+
+        Reads the ``Variables`` table of a RASMapper infiltration layer HDF
+        (the file referenced by the project's ``.rasmap``; for example
+        ``Soils Data/Infiltration.hdf``). HEC-RAS keys that table by the class
+        ``Name`` column: one row per class with one float column per parameter.
+        The row whose ``Name`` equals ``mukey`` exactly is returned.
+
+        What ``mukey`` must be depends on how the layer was built:
+
+        * Layers that depend on a soils layer only (one column in
+          ``Dependency Classifications``) and legacy layers that carry their
+          own ``Raster Map`` key rows by the soil class name, e.g. ``"167"`` or
+          ``"329910_Docena"`` (the ``Name`` of the soils/infiltration
+          ``Raster Map``).
+        * Layers that depend on a land cover *and* a soils layer key rows by
+          the combined class, e.g. ``"Mixed Forest : B"``. Parameters then vary
+          by land cover, so a bare soil (or land cover) class does not identify
+          one row and a ``ValueError`` is raised; pass the combined name (the
+          ``Name`` values are listed by :meth:`get_infiltration_layer_data`).
+
+        The returned keys depend on the infiltration method (``LC Type`` of
+        the layer):
+
+        * Deficit and Constant: ``Maximum Deficit``, ``Initial Deficit``,
+          ``Potential Percolation Rate``.
+        * Green-Ampt: ``Wetting Front Suction``,
+          ``Saturated Hydraulic Conductivity``, ``Initial Soil Water Content``,
+          ``Saturated Soil Water Content``, ``Residual Soil Water Content``,
+          ``Pore Size Distribution Index`` (column order as stored).
+        * SCS Curve Number: ``Curve Number``, ``Abstraction Ratio``,
+          ``Minimum Infiltration Rate``.
+
+        Values are returned exactly as stored, in the project's unit system
+        (the layer does not record units), including the ``-9999.0`` that
+        HEC-RAS 7.0.1 Green-Ampt layers store in ``Residual Soil Water
+        Content`` and ``Pore Size Distribution Index``. Layer-wide
+        ``Properties`` (e.g. ``SCS Initial Loss Reset Time``) are not per-class
+        parameters and are not included.
+
+        The keys returned by earlier versions (``Initial Loss (in)``,
+        ``Constant Loss Rate (in/hr)``, ``Impervious Area (%)``) cannot be
+        filled: HEC-RAS infiltration layers do not store them (impervious
+        percentage belongs to the land cover layer's ``Percent Impervious``),
+        so they are not returned.
 
         Args:
-            hdf_path: Optional path to the HDF file. If not provided, uses first infiltration_hdf_path from rasmap_df
-            mukey: Mukey identifier
-            ras_object (RasPrj, optional): Optional RAS object. If not provided, uses global ras instance
+            hdf_path: Optional path to the infiltration layer HDF. If not
+                provided, uses the first ``infiltration_hdf_path`` from
+                ``rasmap_df``.
+            mukey: Class name to look up (``Variables`` ``Name`` value).
+            ras_object (RasPrj, optional): Optional RAS object. If not provided,
+                uses global ras instance.
 
         Returns:
-            Optional[Dict[str, float]]: Dictionary of infiltration parameters, or None if mukey not found
+            Optional[Dict[str, float]]: The parameter columns of the matching
+            ``Variables`` row keyed by their HEC-RAS names (see above), or
+            ``None`` if no row has that name.
 
         Raises:
+            KeyError: If the HDF has no ``Variables`` table.
             ValueError: If ``hdf_path`` is omitted and no usable infiltration
-                layer can be resolved from ``rasmap_df``.
+                layer can be resolved from ``rasmap_df``; if ``mukey`` matches
+                more than one row; or if ``mukey`` is a single dependency class
+                of a combined (land cover and soils) layer.
         """
         hdf_path = HdfInfiltration._resolve_rasmap_hdf_path(
             hdf_path,
             "infiltration_hdf_path",
             ras_object,
         )
-            
+
         with h5py.File(hdf_path, 'r') as hdf:
-            if 'Infiltration Parameters' not in hdf:
-                raise KeyError("No infiltration parameters found in HDF file")
-                
-            params = hdf['Infiltration Parameters'][:]
-            for row in params:
-                if row[0].decode('utf-8') == mukey:
-                    return {
-                        'Initial Loss (in)': float(row[1]),
-                        'Constant Loss Rate (in/hr)': float(row[2]),
-                        'Impervious Area (%)': float(row[3])
-                    }
+            if 'Variables' not in hdf:
+                raise KeyError(
+                    f"No Variables table found in infiltration layer {hdf_path}"
+                )
+            variables = read_typed(hdf['Variables'], slice(None))
+            dependency_classes = (
+                read_typed(hdf['Dependency Classifications'], slice(None))
+                if 'Dependency Classifications' in hdf
+                else None
+            )
+
+        fields = variables.dtype.names or ()
+        if 'Name' not in fields:
+            raise KeyError(
+                f"Variables table in {hdf_path} has no Name column"
+            )
+        names = [HdfInfiltration._decode_class_name(v) for v in variables['Name']]
+        matches = [i for i, name in enumerate(names) if name == mukey]
+        if len(matches) > 1:
+            raise ValueError(
+                f"Class {mukey!r} occurs {len(matches)} times in the Variables "
+                f"table of {hdf_path}; the parameters are ambiguous."
+            )
+        if matches:
+            row = variables[matches[0]]
+            return {
+                field: float(row[field])
+                for field in fields
+                if field != 'Name' and variables.dtype[field].kind in 'fiu'
+            }
+
+        dependency_columns = (
+            dependency_classes.dtype.names
+            if dependency_classes is not None and dependency_classes.dtype.names
+            else ()
+        )
+        if len(dependency_columns) > 1:
+            for column in dependency_columns:
+                classes = {
+                    HdfInfiltration._decode_class_name(v)
+                    for v in dependency_classes[column]
+                }
+                if mukey in classes:
+                    raise ValueError(
+                        f"{mukey!r} is a {column!r} class, but {hdf_path} keys "
+                        f"its parameters by the combined classes of "
+                        f"{', '.join(repr(c) for c in dependency_columns)} "
+                        "(e.g. 'Land Cover : Soil'). Pass a Variables Name; "
+                        "get_infiltration_layer_data() lists them."
+                    )
         return None
+
+    @staticmethod
+    def _decode_class_name(value: Any) -> str:
+        """Decode one fixed-length class-name cell exactly as stored."""
+        if isinstance(value, (bytes, np.bytes_)):
+            return value.decode('utf-8')
+        return str(value)
 
     @staticmethod
     @log_call
     def calculate_weighted_parameters(soil_stats: pd.DataFrame, 
                                    infiltration_params: dict) -> dict:
         """Calculate weighted infiltration parameters based on soil statistics
-        
+
         Args:
             soil_stats: DataFrame with soil statistics
-            infiltration_params: Dictionary of infiltration parameters by mukey
-            
+            infiltration_params: Dictionary of infiltration parameters by mukey,
+                e.g. ``{mukey: get_infiltration_parameters(path, mukey)}``.
+
         Returns:
-            Dictionary of weighted average infiltration parameters
+            Dictionary of weighted average infiltration parameters, keyed like
+            the first entry of ``infiltration_params``. A contributing class is
+            a ``soil_stats`` mukey present in ``infiltration_params``; weights
+            are its ``Percentage`` over the total ``Percentage``. A parameter
+            is left out of the result (and a warning names it) when any
+            contributing class does not have it: the key is missing, the value
+            is NaN, or it is ``-9999.0``. HEC-RAS layers mark unset parameters
+            with ``-9999.0`` (for example ``Residual Soil Water Content`` and
+            ``Pore Size Distribution Index`` in 7.0.1 Green-Ampt layers); no
+            attribute declares it, and it is the only negative value they
+            store. When no class contributes (``infiltration_params`` is
+            empty, no mukey matches, or the total ``Percentage`` is not
+            positive) the result is an empty dict and a warning is logged:
+            no value is supplied that the layer does not hold.
         """
-        total_weight = soil_stats['Percentage'].sum()
-        
-        weighted_params = {
-            'Initial Loss (in)': 0.0,
-            'Constant Loss Rate (in/hr)': 0.0,
-            'Impervious Area (%)': 0.0
-        }
-        
-        for _, row in soil_stats.iterrows():
-            mukey = row['mukey']
-            weight = row['Percentage'] / total_weight
-            
-            if mukey in infiltration_params:
-                for param in weighted_params:
-                    weighted_params[param] += (
-                        infiltration_params[mukey][param] * weight
-                    )
-        
-        return weighted_params
-    
+        total_weight = float(soil_stats['Percentage'].sum()) if len(soil_stats) else 0.0
+        contributing = [
+            (row['mukey'], row['Percentage'])
+            for _, row in soil_stats.iterrows()
+            if row['mukey'] in infiltration_params
+        ]
+        if not infiltration_params or not contributing or not (
+            np.isfinite(total_weight) and total_weight > 0
+        ):
+            logger.warning(
+                "Weighted infiltration parameters are empty: no contributing class "
+                "(%d parameter set(s), %d soil row(s) matched, total Percentage %s)",
+                len(infiltration_params or {}), len(contributing), total_weight,
+            )
+            return {}
+
+        first = next(iter(infiltration_params.values()))
+        weighted_params = {param: 0.0 for param in first}
+        unavailable = set()
+        for mukey, percentage in contributing:
+            weight = percentage / total_weight
+            class_params = infiltration_params[mukey]
+            for param in weighted_params:
+                if param in unavailable:
+                    continue
+                value = class_params.get(param)
+                if not HdfInfiltration._is_available_parameter(value):
+                    unavailable.add(param)
+                    continue
+                weighted_params[param] += float(value) * weight
+
+        if unavailable:
+            logger.warning(
+                "Weighted infiltration parameters omit %s: not available "
+                "(missing, NaN or -9999) for at least one contributing class",
+                ", ".join(sorted(unavailable)),
+            )
+        return {k: v for k, v in weighted_params.items() if k not in unavailable}
+
+    # HEC-RAS layer tables store -9999.0 for a parameter that is not set.
+    _UNSET_PARAMETER_VALUE = -9999.0
+
+    @staticmethod
+    def _is_available_parameter(value: Any) -> bool:
+        """True for a finite value other than the HEC-RAS unset marker."""
+        if value is None:
+            return False
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False
+        return bool(np.isfinite(number)) and number != HdfInfiltration._UNSET_PARAMETER_VALUE
+
 
     @staticmethod
     def _get_table_info(hdf_file: h5py.File, table_path: str) -> Tuple[List[str], List[str], List[str]]:
@@ -2200,13 +2370,13 @@ class HdfInfiltration:
                     logger.error(f"No Raster Map found in {landcover_hdf_path}")
                     return pd.DataFrame()
                 
-                raster_map_data = hdf['//Raster Map'][()]
+                raster_map_data = read_typed(hdf['//Raster Map'])
                 raster_map = {int(item[0]): item[1].decode('utf-8').strip() for item in raster_map_data}
                 
                 # Get land cover variables (mannings_n and percent_impervious)
                 variables = {}
                 if '//Variables' in hdf:
-                    var_data = hdf['//Variables'][()]
+                    var_data = read_typed(hdf['//Variables'])
                     for row in var_data:
                         name = row[0].decode('utf-8').strip()
                         mannings_n = float(row[1])
@@ -2216,6 +2386,7 @@ class HdfInfiltration:
                             'percent_impervious': percent_impervious
                         }
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error reading land cover data from HDF: {str(e)}")
             return pd.DataFrame()
         
@@ -2304,6 +2475,7 @@ class HdfInfiltration:
                                     'percent_impervious': percent_impervious
                                 })
                             except Exception as e:
+                                reraise_required(e)
                                 value_errors.append(f"{mesh_name}/{raster_val}")
                                 logger.debug(
                                     f"Error processing land cover raster value {raster_val} "
@@ -2312,6 +2484,7 @@ class HdfInfiltration:
                                 )
                                 continue
                     except Exception as e:
+                        reraise_required(e)
                         mesh_errors.append(mesh_name)
                         logger.debug(
                             f"Error calculating land cover statistics for mesh {mesh_name}: {str(e)}",
@@ -2333,6 +2506,7 @@ class HdfInfiltration:
         except ValueError:
             raise
         except Exception as e:
+            reraise_required(e)
             logger.error(f"Error opening raster file {tif_path}: {str(e)}")
             return pd.DataFrame()
         

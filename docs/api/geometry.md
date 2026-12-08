@@ -2,6 +2,53 @@
 
 Classes for parsing and modifying HEC-RAS geometry files.
 
+## Removing a Manning's n calibration region
+
+`GeomLandCover.remove_mannings_region(geom_file, region_name)` deletes one
+`LCMann Region Name=` block from a `.g##` file: the name record, its
+`LCMann Region Table=` override rows and its `LCMann Region Polygon=` block.
+Other regions, the base `LCMann Table` and all other records keep their exact
+bytes and line endings. The `LCMann Region Time=` stamp is set to the current
+time, as the other region setters do. A missing or duplicated region name raises
+`ValueError`, and `create_backup=True` (the default) writes a `.bak` copy first.
+
+```python
+from ras_commander import GeomLandCover, RasMap
+
+GeomLandCover.remove_mannings_region("study.g01", "Calibration Area")
+RasMap.recompute_property_tables("study.prj", "study.g01", hecras_version="7.0")
+```
+
+The edit changes only the text geometry. The compiled `.g##.hdf` keeps the old
+region polygon and calibration row until HEC-RAS preprocesses the geometry
+again, so rebuild it before computing. Then confirm the region is gone with
+`HdfLandCover.get_mannings_region_polygons()` and
+`HdfLandCover.get_mannings_calibration_table()`.
+
+## Clearing a percent-impervious association
+
+Use [`RasMap.clear_geometry_percent_impervious()`](rasmapper/index.md#ras_commander.RasMap.RasMap.clear_geometry_percent_impervious)
+on an independent copy of a compiled geometry HDF. RAS Mapper stores the
+percent-impervious and Manning's n associations separately, even when both
+refer to the same land-cover layer. See the [HEC-RAS 7.0 2D User's Manual](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/developing-a-terrain-model-and-geospatial-layers/creating-land-cover-mannings-n-values-and-impervious-layers).
+
+```python
+from ras_commander import RasMap
+
+geometry = "Child.g09.hdf"
+RasMap.clear_geometry_infiltration(geometry)
+cleared = RasMap.clear_geometry_percent_impervious(geometry)
+print(cleared["before"])
+```
+
+`RasMap.set_geometry_association(..., percent_impervious_hdf_path=...)` sets
+the same association; after the clear, `get_geometry_association()` reports no
+`percent_impervious_hdf_path`.
+The return value lists the removed attributes by HDF group in `before`.
+An empty `after` confirms that the percent-impervious association was cleared.
+The existing property tables still contain values from the previous associations.
+Rebuild the native property tables before using the edited geometry.
+
 ## Native property tables and regional mapping recovery
 
 Use `RasMap.recompute_property_tables(project, geometry, hecras_version="6.6")`
@@ -14,7 +61,7 @@ share reference-count changes with that exact DLL; version and thread-safety
 checks also run before computation. Installation, geometry, and recovery-source
 paths become absolute in the caller before the worker changes directories;
 mapped drive letters are preserved.
-The call raises on a native process failure or a 1,800-second timeout, then
+The call raises on a native process failure (it has no time limit), then
 checks the existing complete-geometry and nonempty table-pair postconditions.
 It preserves the geometry's source CRS and units and does not establish
 hydraulic acceptance. The HEC-RAS 5.x route is unchanged.
@@ -426,14 +473,21 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomBridge.get_approach_sections(geom, river, reach, station)` - Get approach sections
 - `GeomBridge.get_coefficients(geom, river, reach, station)` - Get coefficients
 - `GeomBridge.get_hydraulic_methods(geom, river, reach, station)` - Get bridge low-flow/high-flow method selections from `Bridge Culvert-`, `Deck Dist Width WeirC`, `BR Coef=`, and `WSPro=` records
-- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=...)` - Set bridge modeling approach method selections and related coefficients
+- `GeomBridge.set_hydraulic_methods(geom, river, reach, station, low_flow_method=..., high_flow_method=..., weir_coefficient=..., wspro=...)` - Set bridge modeling approach method selections, related coefficients, and named WSPRO inputs
 - `GeomBridge.get_htab(geom, river, reach, station)` - Get HTAB settings
 
-Accepted `low_flow_method` values are `energy`, `momentum`, `yarnell`, and `wspro`.
+Accepted `low_flow_method` values are `highest_energy`, `energy`, `yarnell`, `wspro`, and `momentum`. They are stored in `BR Coef=` field 11 as 0, 1, 2, 3, and 6. HEC-RAS 7.0.2 computes momentum only for code 6, and code 0 keeps the highest energy answer among the computed methods. `get_hydraulic_methods()` decodes with the same table; any other code returns `low_flow_method=None`, keeps the integer in `low_flow_method_code`, and is preserved when other fields are written.
 Accepted `high_flow_method` values are `energy` and `pressure_weir`.
 Optional compute flags are `use_energy`, `use_momentum`, `use_yarnell`, and `use_wspro`.
 Optional coefficient fields include `momentum_cd`, `yarnell_k`, `pressure_flow_submerged_inlet_cd`, `pressure_flow_submerged_inlet_outlet_cd`, and positive `weir_coefficient`.
-Unsupported combinations, such as disabling the selected low-flow method or selecting Momentum/Yarnell without an existing or supplied coefficient, raise `ValueError`.
+Optional `wspro` is a dictionary of named WSPRO inputs, using the keys that `get_hydraulic_methods()` returns under `wspro`; it is merged into the opening's existing `WSPro=` record.
+Unsupported combinations, such as disabling the selected low-flow method, raise `ValueError`. HEC-RAS checks the inputs of every computed low-flow method, so the setter applies these checks when a call selects or enables a method:
+
+- Momentum requires `momentum_cd`, and Yarnell requires `yarnell_k`, from the call or the existing record.
+- WSPRO requires the left and right embankment top elevations, the left and right abutment toe elevations, the embankment top width (`bridge_opening_width`), and an abutment type from 1 to 4.
+- WSPRO abutment type 3 also requires `abutment_slope`. Angular wing walls require length (`wing_wall_width`) and angle; rounded wing walls require length and radius. Straight guide banks require length, offset, and skew (`guide_bank_angle`); elliptical guide banks require length and offset.
+
+The refusal names each missing input. The checks follow the WSPRO data description in the HEC-RAS 6.1 User's Manual ([Entering and Editing Bridge Data](https://www.hec.usace.army.mil/confluence/rasdocs/rasum/6.1/entering-and-editing-geometric-data/bridges-and-culverts/entering-and-editing-bridge-data)) and the data errors that HEC-RAS 7.0.2 geometry preprocessing reported for the Bridge Hydraulics example. No WSPRO value is defaulted, because the inputs describe the physical bridge. `validate=False` skips the checks.
 
 ### Culvert Methods
 
@@ -444,7 +498,7 @@ Unsupported combinations, such as disabling the selected low-flow method or sele
 - `GeomCulvert.get_adjacent_cross_sections(geom, river, reach, station)` - Find the nearest upstream and downstream cross sections around a structure
 - `GeomCulvert.set_adjacent_ineffective_flow(geom, river, reach, station, upstream_ineffective=None, downstream_ineffective=None, ...)` - Coordinate ineffective-flow writes on adjacent cross sections
 
-`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. The API preserves legacy field names `InletType` and `OutletType` for HEC-RAS `Chart #` and `Scale#`; `ChartID` and `ScaleID` aliases are also accepted. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
+`set_culverts()` accepts a DataFrame, list of dictionaries, or one dictionary. Shape can be supplied as `Shape` code or `ShapeName` for any taxonomy-backed HEC-RAS culvert shape: Circular, Box, Pipe Arch, Ellipse, Arch, Semi-Circle, Low Profile Arch, High Profile Arch, or Con Span. Required fields are validated against `culvert_taxonomy.json`, including shape-specific dimensions, positive/nonnegative numeric ranges, `Chart #`/`Scale#` combinations, a maximum of 10 culvert groups per crossing, and a maximum of 25 identical barrels per group. HEC-RAS `Chart #` and `Scale#` are the `ChartID` and `ScaleID` fields (RASMapper's names). `InletType` and `OutletType` are deprecated aliases: `get_culverts()` still returns them as duplicate columns, and authoring with only those names raises a `DeprecationWarning`. Single-barrel records require `UpstreamStation` and `DownstreamStation`. Multi-barrel records require `NumBarrels` and matching `BarrelStations` pairs.
 
 ```python
 from ras_commander.geom.GeomCulvert import GeomCulvert
@@ -462,8 +516,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.013,
             "EntranceLoss": 0.5,
             "ExitLoss": 1.0,
-            "InletType": 1,
-            "OutletType": 1,
+            "ChartID": 1,
+            "ScaleID": 1,
             "UpstreamInvert": 25.1,
             "UpstreamStation": 996,
             "DownstreamInvert": 25.0,
@@ -494,8 +548,8 @@ GeomCulvert.set_culverts(
             "ManningsN": 0.015,
             "EntranceLoss": 0.3,
             "ExitLoss": 1.0,
-            "InletType": 8,
-            "OutletType": 1,
+            "ChartID": 8,
+            "ScaleID": 1,
             "UpstreamInvert": 27.5,
             "DownstreamInvert": 27.0,
             "NumBarrels": 2,
@@ -518,6 +572,111 @@ Cross-section authoring and blocked-obstruction management.
 
 See the [Cross Section Builder](#cross-section-builder) section above for resolution order and fallback behavior.
 
+### Vertical faces
+
+`set_station_elevation()` accepts two consecutive points at the same station,
+which is how HEC-RAS represents a vertical face such as a wall or a vertical
+channel bank. The two points are written in the order given, so the order
+defines whether the face rises or falls. Stations must otherwise be
+non-decreasing in the order supplied: a decreasing station, or a third point at
+one station, raises `ValueError` before the file changes. When a bank station
+snaps to a vertical face, both points move with it.
+
+```python
+from ras_commander import GeomCrossSection
+
+sta_elev = GeomCrossSection.get_station_elevation(geom, river, reach, rs)
+# Wall at the left bank: 3 ft vertical drop into the channel.
+left_bank, _ = GeomCrossSection.get_bank_stations(geom, river, reach, rs)
+i = sta_elev.index[sta_elev["Station"] == left_bank][0]
+top = {"Station": left_bank, "Elevation": sta_elev.loc[i, "Elevation"] + 3.0}
+walled = pd.concat(
+    [sta_elev.iloc[:i], pd.DataFrame([top]), sta_elev.iloc[i:]], ignore_index=True
+)
+GeomCrossSection.set_station_elevation(geom, river, reach, rs, walled)
+```
+
+### Ineffective flow areas
+
+`get_ineffective_flow()` and `set_ineffective_flow()` read and write the
+`#XS Ineff=` record. When a cross section has no record, `set_ineffective_flow()`
+creates one in the layout HEC-RAS writes: the header (`#XS Ineff= 2 , 0` for
+normal mode, `#XS Ineff= 1 ,-1` for blocked mode), 8-character fixed-width
+`left right elevation` triplets, and `Permanent Ineff=` with one `T`/`F` per row.
+The record goes directly after the `#Mann=` data (after `Levee=` when present)
+and before `Bank Sta=`. Values use the shortest text that fits each field
+(`210`, `81.9`, `952.5518`).
+
+- Normal mode (`fmt_flag=0`): exactly two rows. Row 0 is the left area, with the
+  left activation station in `right_station`; row 1 is the right area, with the
+  right activation station in `left_station`. Use NaN for the unbounded outer
+  endpoint, and NaN station and elevation for an undefined side.
+- Blocked mode (`fmt_flag=-1`): one row per block, with
+  `left_station < right_station`, in ascending, non-overlapping order.
+
+```python
+blocks = pd.DataFrame({
+    "left_station": [0.0, 1190.25],
+    "right_station": [412.5, 1700.0],
+    "elevation": [952.55, 951.0],
+})
+GeomCrossSection.set_ineffective_flow(
+    geom, "White", "Muncie", "15696.24", blocks,
+    fmt_flag=-1, permanent_flags=[False, True],
+)
+```
+
+## GeomNetwork
+
+Author 1D river network topology: reaches (`River Reach=` blocks with their
+centerline and cross sections) and junctions (`Junct Name=` blocks).
+
+### Methods
+
+- `get_junctions(geom_file)` - Read junctions as a DataFrame: `name`,
+  `description`, `junction_flags`, `x`, `y`, `text_x`, `text_y`, `upstream`,
+  `downstream`, `lengths`, `angles`
+- `add_reach(geom_file, river, reach, centerline, cross_sections=None, text_xy=None, reverse_text=False, create_backup=True)` -
+  Append a reach after the last existing reach. `centerline` is ordered upstream
+  to downstream. `cross_sections` holds `build_cross_section()` results or native
+  node blocks (text or lines starting with `Type RM Length L Ch R =`) in
+  descending river-station order. A `User Specified Reach Order=` list, when
+  present, gains the new reach.
+- `add_junction(geom_file, name, upstream, downstream, lengths, angles=None, location=None, text_location=None, description="", junction_flags=(0, 0, -1, 0), create_backup=True)` -
+  Connect existing reaches. A junction is a confluence (several upstream
+  reaches, one downstream) or a flow split (one upstream, several downstream).
+  `lengths` holds one value per reach on the multi-reach side. The default flags
+  are those HEC-RAS 6.5 writes for a new energy junction. The first flag is `-1`
+  for the momentum method, and the last is `-1` to turn on unsteady junction
+  hydraulics.
+
+The text layout matches the HEC-RAS 6.30 and 6.50 example geometries byte for
+byte: removing a reach and its junction from `JunctionHydraulics.g02` or
+`Manning'snCalibra.g01` and adding them back with these methods reproduces the
+original file. Text authoring does not establish hydraulic validity; run
+`GeomPreprocessor.run_geometry_preprocessor()` or a plan to confirm that HEC-RAS
+accepts the network.
+
+```python
+from ras_commander import GeomCrossSection, GeomNetwork
+
+xs = [
+    GeomCrossSection.build_cross_section(
+        river="Trib", reach="Lower", rs=rs, station_elevation=profile,
+        bank_left=40, bank_right=60, n_lob=0.06, n_channel=0.035, n_rob=0.06,
+        length_left=200, length_channel=200, length_right=200,
+    )
+    for rs in ("0.5", "0.3")
+]
+GeomNetwork.add_reach(geom, "Trib", "Lower", [(0.45, 0.5), (0.40, 0.47)], cross_sections=xs)
+GeomNetwork.add_junction(
+    geom, "Confluence",
+    upstream=[("Main", "Upper"), ("Trib", "Lower")],
+    downstream=[("Main", "Lower")],
+    lengths=[100, 120],
+)
+```
+
 ## GeomBridge
 
 Bridge geometry authoring (deck profiles, piers, abutments, approach sections).
@@ -530,7 +689,29 @@ Bridge geometry authoring (deck profiles, piers, abutments, approach sections).
 
 ## GeomBcLines
 
-2D boundary condition line geometry authoring.
+Read and author boundary condition line geometry.
+
+`GeomBcLines.get_bc_lines(geom_file)` reads a plain-text `.g##` file into a
+DataFrame with `name`, `storage_area`, `coordinates`, and `coordinate_count`
+columns, in file order. Each `coordinates` value is a list of `(x, y)` tuples
+in the source coordinate system and units. The reader preserves stored
+precision, strips surrounding name padding, and rejects missing headers,
+invalid arc counts, truncated or non-finite coordinates, and missing
+text-position terminators. A file without BC lines returns an empty frame
+with the same columns. The call leaves the file unchanged and requires no
+initialized project, geometry HDF, or HEC-RAS installation.
+Start, middle, end, and text-position records must be present; their display
+position values are ignored. Returned vertices come only from the arc payload.
+
+```python
+from ras_commander import GeomBcLines
+
+bc_lines = GeomBcLines.get_bc_lines("child.g01")
+outlets = bc_lines.loc[bc_lines["storage_area"] == "Perimeter 1"]
+```
+
+Use `HdfBndry.get_bc_lines()` to read compiled geometry HDF lines instead.
+The text reader does not establish mesh attachment or boundary forcing.
 
 `replace_bc_lines(geom_file, unsteady_files, *, area_2d, lines, ras_object=None)`
 replaces the complete named-area line set and its forcing in one staged
@@ -570,6 +751,7 @@ targets `fim-hecras-wine:6.6-clb-v8`.
 
 ### Methods
 
+- `get_bc_lines(geom_file)` - Read BC line identities and vertices from geometry text
 - `add_bc_lines(geom_file, lines, replace_existing=False)` - Add or upsert named geometry lines
 - `delete_bc_line(geom_file, name)` - Delete a named geometry line
 - `rename_bc_line(geom_file, old_name, new_name)` - Rename a geometry line
@@ -710,6 +892,14 @@ Lateral structure parsing and modification.
 
 - `get_lateral_structures(geom_file)` - List lateral structures
 - `get_lateral_weir_profile(geom_file, name)` - Get weir profile data
+- `delete_lateral_structures(geom_file, river, reach, stations)` - Remove Type 6
+  lateral weir blocks at the exact station identifiers in one reach. Pass a
+  sequence of station strings. The method validates every station before it
+  replaces the geometry file and returns the backup path. It raises when a
+  removed block contains a record outside lateral-structure grammar, or when an
+  unsteady flow file used with this geometry has a boundary condition at a
+  removed lateral. After the geometry write, it removes plan breach blocks at
+  the removed stations and leaves a unique `.bak` backup of each edited plan.
 
 ## GeomStorage
 
@@ -718,6 +908,13 @@ Storage area and 2D flow area geometry parsing and writing.
 ### Methods
 
 - `get_storage_areas(geom_file)` - List storage areas with elevation-volume data
+- `delete_storage_areas(geom_file, names)` - Remove named storage area blocks
+  after removing their geometry references. Each area must have an explicit
+  non-2D flag. The method rejects references from lateral weirs, reach ends,
+  SA/2D connections, and associated geometry lines and points. Geometries with
+  pump stations are outside its scope. The method returns the backup path.
+  Update affected plan and unsteady flow references, including initial storage
+  elevations, before preprocessing.
 - `get_2d_flow_areas(geom_file)` - List 2D flow areas with settings
 - `get_2d_flow_area_settings(geom_file)` - Read 2D flow area computation settings
 - `set_2d_flow_area_settings(geom_file, area_name, **settings)` - Write 2D flow area settings (subgrid sampling, composite classification)
@@ -989,6 +1186,50 @@ constitute hydraulic acceptance.
         - clear_geompre_hdf
         - invalidate_legacy_geometry_hdf_preprocessor_cache
         - run_geometry_preprocessor
+        - compute_rust_experimental
+        - validate_rust_equivalence
+
+### Experimental Rust geometry preprocessing
+
+!!! warning "Experimental"
+    `compute_rust_experimental()` and `validate_rust_equivalence()` drive the
+    external, non-public `ras-preprocess` engine. Neither is a drop-in
+    replacement for native preprocessing: qualify the engine on your own
+    model with `validate_rust_equivalence()` before any production use. See
+    [Experimental Rust geometry preprocessing](../user-guide/experimental-rust-geometry-preprocessing.md)
+    for the qualification workflow, the supported and refused inputs and the
+    native defect register.
+
+The engine path comes from `engine_exe`, then `RAS_COMMANDER_PREPROCESS_ENGINE`
+(the earlier `RAS_COMMANDER_PREPROCESS_EXE` is still read after it), then
+`ras-preprocess` on `PATH`. Both methods emit `ExperimentalWarning`. The engine
+is experimental and not for regulatory use.
+
+`run_geometry_preprocessor(engine="native" | "rust" | "auto")` and
+`RasCmdr.compute_plan(preprocess_engine=...)` select the engine for a plan's
+geometry (default `"native"`). The selection record is
+`GeometryPreprocessResult.preprocess_engine` and
+`ComputeResult.execution_details["preprocess_engine"]`; see
+[Select the engine](../user-guide/experimental-rust-geometry-preprocessing.md#select-the-engine-for-preprocessing-and-plan-runs).
+`RustEquivalenceReport.to_dataframe()` follows the
+`rust_preprocess_equivalence` schema in `ras_commander/schemas.py`.
+`compute_rust_experimental()` and `validate_rust_equivalence()` are documented
+with the other `GeomPreprocessor` methods above.
+
+::: ras_commander.geom._rust_preprocess
+    options:
+      show_root_heading: false
+      heading_level: 4
+      show_source: false
+      members:
+        - RustPreprocessResult
+        - RustEquivalenceReport
+        - RustDatasetComparison
+        - RustEngineInfo
+        - ExperimentalWarning
+        - RustPreprocessError
+        - RustPreprocessNotFoundError
+        - RustPreprocessRefusedError
 
 ### GeomLandCover source reference
 
@@ -1001,6 +1242,7 @@ constitute hydraulic acceptance.
         - get_base_mannings_n
         - get_region_mannings_n
         - override_2d_mannings_n
+        - remove_mannings_region
         - replace_base_mannings_n
         - set_base_mannings_n
         - set_mannings_region_polygons
@@ -1103,6 +1345,7 @@ constitute hydraulic acceptance.
       show_source: false
       members:
         - clip_2d_flow_area
+        - delete_storage_areas
         - get_2d_flow_area_settings
         - get_elevation_volume
         - get_storage_area_polygons
@@ -1137,6 +1380,7 @@ constitute hydraulic acceptance.
         - get_connection_gate_lines
         - remap_connection_areas
         - delete_connection
+        - delete_lateral_structures
         - get_bridge_approach_xs
         - get_bridge_data
         - get_bridge_deck
@@ -1434,6 +1678,130 @@ establish software geometry completion, not hydraulic acceptance.
 
 
 ## Recorded refinement and generated-point repairs
+
+### Supplied parent-seed repair
+
+Use `GeomMesh.plan_computation_point_repair` when a child should start with its
+parent's computation points, allowing recorded native repairs at the cut edge.
+The default `write_computation_points` path still writes supplied points without
+repair. Coordinates and spacing use the geometry's horizontal CRS and units.
+
+```python
+from ras_commander.geom import GeomMesh
+
+plan = GeomMesh.plan_computation_point_repair(
+    child_geometry, parent_points, mesh_name="ChildArea", ras_object=child_project,
+)
+evidence = plan.to_dict()  # inspect seed additions, exclusions and removed vertices
+result = GeomMesh.apply_computation_point_repair(plan)
+readback = GeomMesh.validate_computation_point_repair(plan)
+```
+
+Planning performs native previews without changing the target text or compiled
+HDF. It follows the supplied-seed recipe retained in the Salt Draw subdomain
+assembly research: up to seven MaxFaces repairs at face-length ratios 0.0025,
+0.05 and 0.1, and up to six perimeter-connection repairs. MaxFaces is checked
+again after each perimeter change, sharing the same seven-repair budget. New
+midpoints are rounded to three decimal places before being moved inside, then
+deduplicated by exact equality. It removes perimeter vertices nearest native
+error locations and records seeds excluded by the repaired perimeter. Final previews must
+complete at all three ratios, both before and after native text serialization.
+Breakline and connection-line constraints participate in the native previews.
+Kept breaklines and complete connection footprints must remain contained, and
+boundary-condition line ends must still touch the repaired perimeter (within
+1e-6 model unit for text serialization). Breakout also audits compiled feature
+containment and connection/BC geometry after native preprocessing.
+
+#### Seed-only mode
+
+Pass `seed_only=True` when only computation points may change, for example to let
+HEC-RAS 7.0.x regenerate a mesh authored in an earlier version. It previews at
+the area's own face-length ratio (`2D Face Min Length Ratio` in the geometry
+text, or 0.05 when the text sets none). It never edits the perimeter.
+
+- **MaxFaces:** repairs add midpoint seeds as in the default mode.
+- **Perimeter connection:** a `FacePerimeterConnectionError` removes the supplied
+  seeds that native RasMapper reports in `BadIndexes`, and fails when it reports
+  none.
+- **Evidence:** removed seeds count toward `max_parent_seed_loss_fraction`. The
+  evidence records `mode`, `validation_ratios`, `ratio_source` and each round's
+  `removed_seeds`.
+- **Containment audit:** because the perimeter is unchanged, the breakline and
+  connection audit is recorded as skipped. A breakline that already crosses the
+  authored perimeter does not block the repair.
+
+```python
+plan = GeomMesh.plan_computation_point_repair(
+    geometry, existing_points, mesh_name="Area", ras_object=project, seed_only=True,
+)
+```
+
+The single-ratio validation is narrower than the default three-ratio ladder. It
+establishes that the selected runtime builds the mesh at the area's setting, not
+that the mesh is robust to other ratios.
+
+The default loss limits are 0.001 of supplied parent seeds and 0.001 of the
+original perimeter area. Set `max_parent_seed_loss_fraction` and
+`max_area_loss_fraction` explicitly when planning if the reviewed workflow needs
+different limits. Loss uses the original polygon's excluded area, not net area
+change. Exceeding either limit raises with a `repair_evidence` dictionary; no
+successful plan or target mutation occurs. Failure or exhausted repair budgets
+also leave the target unchanged.
+
+Application requires unchanged input bytes, preserves a numbered backup and
+atomically replaces only the geometry text. The explicitly supplied project's runtime must
+agree with the actual loaded RasMapperLib assembly; use a fresh worker to switch
+runtimes. Without `ras_object`, supply explicit geometry and installation paths;
+the global project is never selected. A project's unresolved `Ras.exe` fallback
+accepts an explicit installation instead of resolving against the working folder.
+Successful readback establishes that the text matches the plan. It
+does not establish identical parent face topology or hydraulic equivalence.
+Run native Geometry and Event Conditions preprocessing and review the resulting
+compiled mesh and hydraulics separately.
+
+For breakout authoring, opt in with
+`RasBreakout2D.prepare_cloned_geometry(computation_points=parent_points,
+repair_computation_points=True, refresh_method="rasexe", remesh=False, ...)`.
+The returned `computation_points_result.seed_repair` retains the plan and
+application readback. Omitting the repair flag preserves existing behavior.
+
+The recipe was adapted from FIM Commander's retained
+`pipelines/rog/subdomain_assembly/author_piece.py` at commit `2384719e`.
+It uses GeomMesh's existing native repair helpers; no optimesh dependency is
+required.
+
+### Synchronize cloned area association caches
+
+After relocating a clone's terrain or classification sidecars, compiled 2D areas
+may retain filenames from the parent even when `/Geometry` has current links.
+Inspect and synchronize those caches through RasMap:
+
+```python
+plan = RasMap.plan_geometry_area_association_sync(child_hdf, ["ChildArea"])
+# Review plan["changes"] before application.
+receipt = RasMap.apply_geometry_area_association_sync(plan)
+```
+
+Planning requires existing current geometry-wide sidecars and records every
+selected area's filename/layer change. Application rejects changed input or a
+modified plan, verifies staged readback, preserves a numbered backup and replaces
+the HDF atomically. Area-only associations are preserved when no geometry-wide
+filename is declared. A stale area layer name is removed when the current
+geometry filename has no corresponding layer name.
+
+Absent optional area layer names remain absent; current filename links are still
+synchronized. In a HEC-RAS 6.6 geometry-refresh readback, the native save retained
+the child terrain filename but omitted the area `Terrain Layername` even though
+the canonical geometry association named the layer. The API preserves that
+cache representation instead of introducing a label that native save removes.
+An existing area layer name is still updated or removed to match the canonical
+association.
+
+Only the selected cached association attributes change. Calibration overrides,
+mesh datasets, other area attributes and canonical geometry links remain intact.
+An already synchronized plan preserves the file bytes and creates no backup.
+These APIs do not execute HEC-RAS or establish native/hydraulic acceptance;
+preprocess and review the child afterwards.
 
 `GeomMesh.clip_refinement_regions(..., invalid_regions="repair")` reads delivered
 geometry without changing the source HDF. GEOS `make_valid` supplies valid

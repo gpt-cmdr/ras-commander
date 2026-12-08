@@ -1197,7 +1197,7 @@ class RasMonteCarlo:
         """Extract sorted cell-level maximum WSE values from one HDF."""
         from .hdf import HdfResultsMesh
 
-        mesh_df = HdfResultsMesh.get_mesh_max_ws(hdf_path)
+        mesh_df = HdfResultsMesh.get_mesh_max_ws(hdf_path, include_geometry=False)
         if mesh_df.empty:
             raise ValueError(f"No mesh max WSE rows found in {hdf_path}")
 
@@ -1400,15 +1400,15 @@ class RasMonteCarlo:
 
         # Physical cells only, matching the other full-domain extractors.
         cell_points = HdfMesh.get_mesh_cell_points(
-            geom_hdf_path, include_ghost_cells=False
+            geom_hdf_path, include_ghost_cells=False, include_geometry=False
         )
         if cell_points.empty:
             raise ValueError(f"No mesh cell points found in {geom_hdf_path}")
 
         query_points = np.column_stack(
             (
-                cell_points.geometry.x.to_numpy(dtype=float),
-                cell_points.geometry.y.to_numpy(dtype=float),
+                cell_points["x"].to_numpy(dtype=float),
+                cell_points["y"].to_numpy(dtype=float),
             )
         )
         queried = HdfResultsQuery.query_points(
@@ -1594,6 +1594,9 @@ class RasMonteCarlo:
                 sample_weights.append(float(sample_weight))
 
             except Exception as exc:
+                from .fast_hdf import reraise_required
+
+                reraise_required(exc)
                 logger.debug(
                     "Dropping sample %s during %s extraction from %s: %s",
                     sample_id,
@@ -2402,7 +2405,7 @@ class RasMonteCarlo:
         """Resolve target boundary names to exact ``Boundary Location=`` lines.
 
         H1: matches against ``ras.boundaries_df`` using exact field equality on
-        the river/reach, river station, 2D area, and BC line name fields. Each
+        the river, reach, 2D area, and BC line name fields. Each
         requested name must match exactly one boundary in the target unsteady
         file unless ``allow_multiple_matches=True`` is set for that name.
 
@@ -2435,9 +2438,9 @@ class RasMonteCarlo:
             # Exact match on any non-empty identity field.
             identity_fields = []
             if len(fields) > 0:
-                identity_fields.append(fields[0])  # river_reach_name
+                identity_fields.append(fields[0])  # river
             if len(fields) > 1:
-                identity_fields.append(fields[1])  # river_station
+                identity_fields.append(fields[1])  # reach
             if len(fields) > 5:
                 identity_fields.append(fields[5])  # area_2d
             if len(fields) > 7:
@@ -2457,8 +2460,8 @@ class RasMonteCarlo:
                 id_cols = [
                     c
                     for c in (
-                        "river_reach_name",
-                        "river_station",
+                        "river",
+                        "reach",
                         "area_2d",
                         "bc_line_name",
                     )
@@ -2511,7 +2514,7 @@ class RasMonteCarlo:
 
         H1: ``bc_name`` may be a single boundary identifier or a list of
         identifiers. Each is resolved against ``ras.boundaries_df`` with exact
-        field matching (river/reach, river station, 2D area, BC line name) and
+        field matching (river, reach, 2D area, BC line name) and
         must match exactly one boundary unless ``allow_multiple_matches=True``.
 
         Args:

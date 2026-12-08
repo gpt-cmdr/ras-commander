@@ -218,7 +218,7 @@ The layers have different owners and evidence:
 |---|---|
 | Land-cover raster sidecar class values | `HdfLandCover.get_landcover_raster_map()` and native `set_landcover_mannings_n()` |
 | Geometry base overrides | `GeomLandCover.get_base_mannings_n()` / `set_base_mannings_n()`; the setter requires the existing class-name set |
-| Geometry regional overrides and polygons | `GeomLandCover.get_region_mannings_n()` / `set_region_mannings_n()` and `set_mannings_region_polygons()` |
+| Geometry regional overrides and polygons | `GeomLandCover.get_region_mannings_n()` / `set_region_mannings_n()`, `set_mannings_region_polygons()` and `remove_mannings_region()` |
 | Geometry-to-sidecar association | `RasMap.list_geometry_associations()` / `validate_geometry_associations()` |
 | Preprocessed cell/face values used by the solver | Recompute native property tables, then inspect with `HdfLandCover.audit_final_mannings_n()` |
 

@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.26"
+SCHEMA_VERSION = "1.39"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -60,6 +60,319 @@ _GEOMETRY_ASSOCIATION_COLUMNS = [
 ]
 
 DATAFRAME_SCHEMAS = {
+    "mesh_cell_property_batch": {
+        "description": (
+            "Frame in each (mesh_name, frame) cell-property iterator pair, in source "
+            "cell/point order. Values retain source elevation/volume units and vertical "
+            "datum; no coordinates or CRS transformation. Missing datasets yield an empty "
+            "three-column object frame; present tables with no rows yield no columns, "
+            "matching the original full-table getter. Dtypes below describe nonempty frames."
+        ),
+        "accessor": "HdfMesh.iter_mesh_cell_property_tables(hdf_path, mesh_name=None, batch_cells=65536)",
+        "source": "ras_commander.hdf.HdfMesh.HdfMesh.iter_mesh_cell_property_tables()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "Cell ID", "dtype": "int64", "description": "Zero-based source mesh-local cell ID, including stored ghost ranges."},
+            {"name": "Elevation", "dtype": "float64", "description": "Stored elevation in the source length units and vertical datum."},
+            {"name": "Volume", "dtype": "float64", "description": "Stored volume in the source volume units."},
+        ],
+    },
+    "geometry_breaklines": {
+        "description": "Authored geometry-text breaklines, source coordinates and units; CRS unset.",
+        "accessor": "GeomStorage.get_breaklines(geom_file)",
+        "source": "ras_commander.geom.GeomStorage.GeomStorage.get_breaklines()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {
+                "name": "Name",
+                "dtype": "str",
+                "description": "Unpadded authored name, in file order."
+            },
+            {
+                "name": "cell_size_min",
+                "dtype": "float | None",
+                "description": "Stored minimum cell spacing; None for a blank field."
+            },
+            {
+                "name": "cell_size_max",
+                "dtype": "float | None",
+                "description": "Stored maximum cell spacing; None for a blank field."
+            },
+            {
+                "name": "declared_points",
+                "dtype": "int",
+                "description": "Declared vertex count, validated against the packed payload."
+            },
+            {
+                "name": "geometry",
+                "dtype": "LineString",
+                "description": "Ordered authored vertices; degenerate blocks are named in attrs.skipped_degenerate."
+            }
+        ]
+    },
+    "geometry_2d_computation_points": {
+        "description": "Authored 2D seed points from geometry text, source coordinates and units; CRS unset.",
+        "accessor": "GeomStorage.get_2d_computation_points(geom_file)",
+        "source": "ras_commander.geom.GeomStorage.GeomStorage.get_2d_computation_points()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {
+                "name": "flow_area",
+                "dtype": "str",
+                "description": "Exact unpadded storage-area name."
+            },
+            {
+                "name": "point_index",
+                "dtype": "int",
+                "description": "Zero-based point index local to the area, in file order."
+            },
+            {
+                "name": "geometry",
+                "dtype": "Point",
+                "description": "Authored seed point; not a compiled mesh cell. All declarations are retained in attrs.declared_counts."
+            }
+        ]
+    },
+    "rust_preprocess_equivalence": {
+        "description": (
+            "EXPERIMENTAL. One row per 2D flow-area dataset compared between a native HEC-RAS "
+            "geometry HDF and the Rust preprocessor's geometry HDF, from the equivalence harness. "
+            "Values keep the datasets' own units; tolerances are absolute in those units."
+        ),
+        "accessor": "GeomPreprocessor.validate_rust_equivalence(project, geom, work_dir=...).to_dataframe()",
+        "source": "ras_commander.geom._rust_preprocess.RustEquivalenceReport.to_dataframe()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "area", "dtype": "str", "description": "2D flow area name, or the component group of a non-2D row: '1d', 'connectivity', 'pipes' or 'pumps'."},
+            {"name": "dataset", "dtype": "str", "description": "Dataset path below the area group for 2D rows (e.g. 'Faces Area Elevation Values' or 'Infiltration/Curve Number'); for component rows the full HDF path, or a group path ending in ' (attributes)' for a group-attribute comparison."},
+            {"name": "category", "dtype": "str", "description": "'product' (a preprocessing output), 'input' (topology and other datasets neither side should change) or 'carried' (a Stage 2 family dataset the engine does not compute; listed as not compared and outside the verdict)."},
+            {"name": "status", "dtype": "str", "description": "'bitwise', 'within_tolerance', 'matches_other_native_run', 'expected_difference' (explained by a known HEC-RAS defect the engine follows the fix of, such as V-1 against native 7.0.1), 'not_compared' (a carried dataset the engine does not write; coverage evidence outside the verdict), 'different', 'missing_native' or 'missing_rust'."},
+            {"name": "passed", "dtype": "bool", "description": "Whether the dataset counts as equivalent."},
+            {"name": "dtype", "dtype": "str", "description": "Stored dtype of the Rust dataset."},
+            {"name": "values", "dtype": "int64", "description": "Number of values compared."},
+            {"name": "n_different", "dtype": "int64", "description": "Values that are not bitwise equal."},
+            {"name": "max_abs_diff", "dtype": "float64", "description": "Largest absolute difference, in dataset units; inf for shape or row-count mismatches."},
+            {"name": "max_ulp", "dtype": "int64", "description": "Largest float32 units-in-the-last-place distance (0 for non-float32 datasets)."},
+            {"name": "id_kind", "dtype": "str", "description": "'cell', 'face', 'facepoint' or 'row': what ids_different indexes."},
+            {"name": "n_ids_different", "dtype": "int64", "description": "Cells, faces or face points with any difference (Info/Values tables are compared per owner)."},
+            {"name": "ids_different", "dtype": "list[int]", "description": "First differing IDs, up to max_ids."},
+            {"name": "tolerance", "dtype": "float64 | None", "description": "Absolute tolerance applied; None means bitwise."},
+            {"name": "labels", "dtype": "list[str]", "description": "Known native behaviours bearing on the dataset (D-4, D-5, L-1, N-1/N-2) and alternate-native-run matches."},
+        ],
+    },
+    "taudem_streams": {
+        "description": "TauDEM StreamNet stream links, one row per link, in the DEM CRS.",
+        "accessor": "RasTauDem.delineate(dem_path, dest_folder).streams",
+        "source": "ras_commander.terrain.RasTauDem.RasTauDem.delineate()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "LINKNO", "dtype": "int64", "description": "TauDEM link id."},
+            {"name": "DSLINKNO", "dtype": "int64", "description": "Downstream link id; -1 at an outlet."},
+            {"name": "USLINKNO1", "dtype": "int64", "description": "First upstream link id; -1 at a headwater."},
+            {"name": "USLINKNO2", "dtype": "int64", "description": "Second upstream link id; -1 when absent."},
+            {"name": "strmOrder", "dtype": "int64", "description": "Strahler order."},
+            {"name": "Length", "dtype": "float", "description": "Link length in DEM horizontal units."},
+            {"name": "Slope", "dtype": "float", "description": "Link drop over length (dimensionless)."},
+            {"name": "DSContArea", "dtype": "float", "description": "Contributing area at the link outlet, DEM horizontal units squared."},
+            {"name": "contributing_area_sqmi", "dtype": "float", "description": "DSContArea in square miles."},
+            {"name": "geometry", "dtype": "LineString", "description": "Link line; its first vertex is the link outlet."},
+        ],
+    },
+    "subdomain_breakout_checks": {
+        "description": "Checks of planned or authored subdomain breakouts; blocking rows stop apply_breakouts.",
+        "accessor": "RasSubdomain.plan_breakouts(...).checks / RasSubdomain.validate_breakouts(breakout_set)",
+        "source": "ras_commander.subdomain._breakouts",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "subdomain_id", "dtype": "str", "description": "Subdomain, or '*' for a plan-wide check."},
+            {"name": "check", "dtype": "str", "description": "Check name, for example breakout_preflight, preprocess, bc_line:<name>."},
+            {"name": "passed", "dtype": "bool", "description": "Whether the check passed."},
+            {"name": "blocking", "dtype": "bool", "description": "True when a failed check blocks authoring."},
+            {"name": "detail", "dtype": "str", "description": "Human-readable evidence."},
+        ],
+    },
+    "subdomain_compute_runs": {
+        "description": "One row per computed subdomain breakout.",
+        "accessor": "RasSubdomain.compute_subdomains(breakout_set)",
+        "source": "ras_commander.subdomain._breakouts.compute_subdomains()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "subdomain_id", "dtype": "str", "description": "Subdomain."},
+            {"name": "tier", "dtype": "int", "description": "Tier it ran in."},
+            {"name": "plan_number", "dtype": "str", "description": "Child plan in the working project."},
+            {"name": "success", "dtype": "bool", "description": "Plan computed."},
+            {"name": "tier_wall_clock_s", "dtype": "float", "description": "Wall clock of the tier's compute_parallel call, s."},
+            {"name": "plan_hdf_path", "dtype": "str", "description": "Child plan HDF."},
+        ],
+    },
+    "subdomain_parent_comparison": {
+        "description": "Per-subdomain comparison of a computed breakout with the parent on the same cells and outlet faces.",
+        "accessor": "RasSubdomain.compare_to_parent(breakout_set, parent_plan_hdf_path)",
+        "source": "ras_commander.subdomain._breakouts.compare_to_parent()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "subdomain_id", "dtype": "str", "description": "Subdomain."},
+            {"name": "status", "dtype": "str", "description": "compared or no results."},
+            {"name": "cells", "dtype": "int", "description": "Child cells."},
+            {"name": "cells_matched_to_parent", "dtype": "int", "description": "Child cells whose centre matches a parent cell."},
+            {"name": "wet_cells_compared", "dtype": "int", "description": "Cells wet above the depth threshold in both."},
+            {"name": "wse_diff_p50_ft", "dtype": "float", "description": "Median absolute maximum-WSE difference, ft."},
+            {"name": "wse_diff_p95_ft", "dtype": "float", "description": "95th percentile, ft."},
+            {"name": "wse_diff_p99_ft", "dtype": "float", "description": "99th percentile, ft."},
+            {"name": "wse_diff_max_ft", "dtype": "float", "description": "Largest absolute difference, ft."},
+            {"name": "wse_diff_mean_ft", "dtype": "float", "description": "Mean signed difference (child minus parent), ft."},
+            {"name": "wet_extent_iou", "dtype": "float", "description": "Intersection over union of the wet cells."},
+            {"name": "outlet_peak_parent_cfs", "dtype": "float", "description": "Parent peak flow across the outlet split line."},
+            {"name": "outlet_peak_child_cfs", "dtype": "float", "description": "Child outlet BC peak flow."},
+            {"name": "outlet_peak_diff_pct", "dtype": "float", "description": "Peak difference, percent."},
+            {"name": "outlet_peak_time_diff_h", "dtype": "float", "description": "Child minus parent peak time, h."},
+            {"name": "outlet_volume_diff_pct", "dtype": "float", "description": "Event volume difference, percent."},
+            {"name": "outlet_nse", "dtype": "float", "description": "Nash-Sutcliffe efficiency of the child outlet against the parent."},
+        ],
+    },
+    "subdomain_split_lines": {
+        "description": "Accepted normal-depth split lines, one per TauDEM pour point; per-event metrics carry an _<event> suffix.",
+        "accessor": "RasSubdomain.find_split_lines(...).split_lines",
+        "source": "ras_commander.subdomain.RasSubdomain.RasSubdomain.find_split_lines()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "split_line_id", "dtype": "int64", "description": "TauDEM LINKNO of the pour point."},
+            {"name": "also_link_ids", "dtype": "list[int]", "description": "Other pour points whose chosen line is the same set of faces."},
+            {"name": "walk_step", "dtype": "int", "description": "Walk-up step of the chosen line (0 at the link outlet)."},
+            {"name": "distance_up_ft", "dtype": "float", "description": "Distance up the link from its outlet, ft."},
+            {"name": "seed_face_id", "dtype": "int", "description": "Face the channel crosses where the line grew from."},
+            {"name": "face_ids", "dtype": "list[int]", "description": "Parent faces of the line, bank to bank."},
+            {"name": "face_signs", "dtype": "list[float]", "description": "+1 where the stored face normal points downstream, else -1."},
+            {"name": "line_length_ft", "dtype": "float", "description": "Sum of face lengths, ft."},
+            {"name": "downstream_x", "dtype": "float", "description": "Unit downstream direction, x."},
+            {"name": "downstream_y", "dtype": "float", "description": "Unit downstream direction, y."},
+            {"name": "link_slope", "dtype": "float", "description": "TauDEM link slope."},
+            {"name": "normal_depth_slope", "dtype": "float", "description": "Mean best-fit normal-depth friction slope over the events."},
+            {"name": "contributing_area_sqmi", "dtype": "float", "description": "Area of the link's upstream catchments, sq mi."},
+            {"name": "contributing_inside_fraction", "dtype": "float", "description": "Share of that area inside the parent mesh."},
+            {"name": "labels", "dtype": "list[str]", "description": "Information labels: SHARED_LINE, CONTRIBUTING_AREA_EXTENDS_PAST_MESH."},
+            {"name": "geometry", "dtype": "LineString", "description": "Line along the parent faces, parent CRS."},
+        ],
+    },
+    "subdomain_split_candidates": {
+        "description": "Every scored walk-up step and event of the split-line search, with the criteria it failed.",
+        "accessor": "RasSubdomain.find_split_lines(...).candidates",
+        "source": "ras_commander.subdomain.RasSubdomain.RasSubdomain.find_split_lines()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "split_line_id", "dtype": "int64", "description": "TauDEM LINKNO of the pour point."},
+            {"name": "event", "dtype": "str", "description": "Event label (plan ShortID)."},
+            {"name": "walk_step", "dtype": "int", "description": "Walk-up step."},
+            {"name": "distance_up_ft", "dtype": "float", "description": "Distance up the link, ft."},
+            {"name": "seed_face_id", "dtype": "int", "description": "Seed face."},
+            {"name": "face_count", "dtype": "int", "description": "Faces in the line."},
+            {"name": "line_length_ft", "dtype": "float", "description": "Line length, ft."},
+            {"name": "closed", "dtype": "bool", "description": "Both banks closed on the wet edge."},
+            {"name": "link_slope", "dtype": "float", "description": "TauDEM link slope."},
+            {"name": "peak_flow", "dtype": "float", "description": "Peak native flow across the line, ft3/s."},
+            {"name": "line_volume", "dtype": "float", "description": "Net event volume across the line, ft3."},
+            {"name": "reverse_fraction", "dtype": "float | None", "description": "Upstream share of gross volume."},
+            {"name": "best_slope", "dtype": "float | None", "description": "Best single normal-depth slope."},
+            {"name": "rmse_ft", "dtype": "float | None", "description": "Stage RMSE at the best slope, ft."},
+            {"name": "peak_error_ft", "dtype": "float | None", "description": "Stage error at the flow peak, ft."},
+            {"name": "loop_ft", "dtype": "float | None", "description": "Rising minus falling mean error, ft."},
+            {"name": "rmse_bed_slope_ft", "dtype": "float | None", "description": "Stage RMSE at the link slope, ft."},
+            {"name": "contributing_outflow", "dtype": "float", "description": "Outward event volume of the contributing area, ft3."},
+            {"name": "outflow_share", "dtype": "float | None", "description": "line_volume over contributing_outflow."},
+            {"name": "failed_criteria", "dtype": "list[str]", "description": "LINE_OPEN, REVERSE_FLOW, NORMAL_DEPTH_RMSE, NORMAL_DEPTH_PEAK, NORMAL_DEPTH_LOOP, SLOPE_RATIO, OUTFLOW_SHARE, NO_FLOW."},
+            {"name": "passes", "dtype": "bool", "description": "No failed criteria in this event."},
+            {"name": "chosen", "dtype": "bool", "description": "The accepted step of an accepted split line."},
+        ],
+    },
+    "subdomain_partition": {
+        "description": "Nested subdomains of a parent plus the remainder; per-event exchange volumes carry an _<event> suffix.",
+        "accessor": "RasSubdomain.build_subdomains(search).subdomains",
+        "source": "ras_commander.subdomain.RasSubdomain.RasSubdomain.build_subdomains()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "subdomain_id", "dtype": "str", "description": "Split-line id as text, or 'remainder'."},
+            {"name": "split_line_id", "dtype": "int64 | None", "description": "Outlet split line; None for the remainder."},
+            {"name": "tier", "dtype": "int", "description": "1 for headwater subdomains; upstream tiers run first."},
+            {"name": "role", "dtype": "str", "description": "headwater, downstream or remainder."},
+            {"name": "upstream_subdomain_ids", "dtype": "list[str]", "description": "Subdomains whose outlets flow into this one."},
+            {"name": "cell_count", "dtype": "int", "description": "Parent cells owned."},
+            {"name": "area_sqmi", "dtype": "float", "description": "Area of the owned cells, sq mi."},
+            {"name": "footprint_cell_count", "dtype": "int", "description": "Cells of the full traced footprint."},
+            {"name": "dropped_area_sqmi", "dtype": "float", "description": "Footprint parts dropped as detached, sq mi."},
+            {"name": "labels", "dtype": "list[str]", "description": "CLOSED_EDGE_LEAKAGE, FOOTPRINT_OVERLAP, FOOTPRINT_PARTS_DROPPED, MULTIPART, STRUCTURE_ON_SPLIT_LINE, INTERIOR_SUBDOMAIN, HOLES."},
+            {"name": "geometry", "dtype": "Polygon | MultiPolygon", "description": "Union of the owned cells, parent CRS."},
+        ],
+    },
+    "subdomain_cell_owner": {
+        "description": "Owning subdomain of every physical parent cell.",
+        "accessor": "RasSubdomain.build_subdomains(search).cell_owner",
+        "source": "ras_commander.subdomain.RasSubdomain.RasSubdomain.build_subdomains()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "cell_id", "dtype": "int64", "description": "Parent physical cell id."},
+            {"name": "subdomain_id", "dtype": "str", "description": "Owning subdomain."},
+        ],
+    },
+    "taudem_catchments": {
+        "description": "Polygonized TauDEM StreamNet watershed grid, one row per link.",
+        "accessor": "RasTauDem.delineate(dem_path, dest_folder).catchments",
+        "source": "ras_commander.terrain.RasTauDem.RasTauDem.delineate()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "LINKNO", "dtype": "int64", "description": "Link whose local catchment this is."},
+            {"name": "DSLINKNO", "dtype": "int64", "description": "Downstream link id; -1 at an outlet."},
+            {"name": "strmOrder", "dtype": "int64", "description": "Strahler order of the link."},
+            {"name": "area", "dtype": "float", "description": "Catchment area, DEM horizontal units squared."},
+            {"name": "area_sqmi", "dtype": "float", "description": "Catchment area in square miles."},
+            {"name": "geometry", "dtype": "Polygon | MultiPolygon", "description": "Catchment polygon in the DEM CRS."},
+        ],
+    },
+    "geometry_bc_lines": {
+        "description": "Authored BC line identities and ordered vertices from plain-text geometry, in file order.",
+        "accessor": "GeomBcLines.get_bc_lines(geom_file)",
+        "source": "ras_commander.geom.GeomBcLines.GeomBcLines.get_bc_lines()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "name", "dtype": "str", "description": "BC line name with surrounding whitespace removed."},
+            {"name": "storage_area", "dtype": "str", "description": "Associated storage-area name with surrounding whitespace removed."},
+            {"name": "coordinates", "dtype": "list[tuple[float, float]]", "description": "Ordered (x, y) vertices in source coordinates and units, without CRS inference or rounding."},
+            {"name": "coordinate_count", "dtype": "int", "description": "Declared vertex count, validated against the coordinate payload."},
+        ],
+    },
+    "geometry_junctions": {
+        "description": "1D junction blocks (Junct Name=) from plain-text geometry, in file order.",
+        "accessor": "GeomNetwork.get_junctions(geom_file)",
+        "source": "ras_commander.geom.GeomNetwork.GeomNetwork.get_junctions()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "name", "dtype": "str", "description": "Junction name with surrounding whitespace removed."},
+            {"name": "description", "dtype": "str", "description": "Junct Desc text before the trailing integer flags."},
+            {"name": "junction_flags", "dtype": "list[int]", "description": "Up to four trailing Junct Desc integer tokens, in file order, as read (not restricted to 0 and -1); empty when the block has no Junct Desc= record. The writer accepts 0 or -1. In a complete four-flag record the first is -1 for momentum and the last is -1 for unsteady junction hydraulics."},
+            {"name": "x", "dtype": "float", "description": "Junction X in source coordinates."},
+            {"name": "y", "dtype": "float", "description": "Junction Y in source coordinates."},
+            {"name": "text_x", "dtype": "float", "description": "Label X in source coordinates."},
+            {"name": "text_y", "dtype": "float", "description": "Label Y in source coordinates."},
+            {"name": "upstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing into the junction."},
+            {"name": "downstream", "dtype": "list[tuple[str, str]]", "description": "(river, reach) of reaches flowing out of the junction."},
+            {"name": "lengths", "dtype": "list[float]", "description": "Junc L&A lengths across the junction, in file order."},
+            {"name": "angles", "dtype": "list[float | None]", "description": "Junc L&A angles in degrees; None when blank."},
+        ],
+    },
     "mesh_geometry_inventory": {
         "description": "Read-only exact identities of native 2D geometry datasets; no hydraulic acceptance.",
         "accessor": "HdfMesh.get_mesh_geometry_inventory(hdf_path, dataset_paths=None)",
@@ -857,6 +1170,30 @@ DATAFRAME_SCHEMAS = {
             {"name": "encr_sta_r", "dtype": "float64", "description": "Stored right encroachment station in native model length units; NaN remains unavailable."},
         ],
     },
+    "bridge_coefficient_sets": {
+        "description": (
+            "Every stored Bridge Coefficient Attributes set, one row per set in stored "
+            "order. A Multiple Opening structure may store one set per bridge opening; "
+            "HEC-RAS applies the first set to openings without their own. Read-only; "
+            "values and units are as stored. Empty with no columns when the file stores "
+            "no bridge coefficients."
+        ),
+        "accessor": "HdfStruc.get_bridge_coefficients(hdf_path)",
+        "source": "ras_commander.hdf.HdfStruc.HdfStruc.get_bridge_coefficients()",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [
+            {"name": "Structure ID", "dtype": "int64", "description": "One-based structure display ID, matching get_structures()."},
+            {"name": "Native Structure ID", "dtype": "int64", "description": "Zero-based Geometry/Structures/Attributes row index stored in the HDF."},
+            {"name": "Coefficient Set", "dtype": "int64", "description": "One-based coefficient-set ordinal within the structure, in stored order."},
+            {"name": "Type", "dtype": "str", "description": "Structure type from Geometry/Structures/Attributes (for example Bridge or Multiple Opening)."},
+        ],
+        "note": (
+            "After the four leading columns, every remaining Bridge Coefficient "
+            "Attributes field is passed through with its stored name and value; "
+            "the field set depends on the HEC-RAS version that wrote the file."
+        ),
+    },
     "steady_profile_stored_maps": {
         "description": (
             "One row per logical steady-profile stored-map product generated "
@@ -1084,12 +1421,16 @@ DATAFRAME_SCHEMAS = {
         "columns": [
             {"name": "unsteady_number", "dtype": "str", "description": "Unsteady-flow file number the BC belongs to."},
             {"name": "boundary_condition_number", "dtype": "int", "description": "1-based index of the BC within its unsteady file."},
-            {"name": "river_reach_name", "dtype": "str", "description": "River/reach the BC is attached to (1D), if any."},
-            {"name": "river_station", "dtype": "str", "description": "River station of the BC (1D), if any."},
-            {"name": "storage_area_name", "dtype": "str", "description": "Storage area the BC is attached to, if any."},
-            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to, if any."},
-            {"name": "area_2d", "dtype": "str", "description": "2D flow area the BC is attached to, if any."},
-            {"name": "bc_line_name", "dtype": "str", "description": "Named BC line (2D external boundary), if any."},
+            {"name": "river_reach_name", "dtype": "str", "description": "Compatibility alias of `river` (Boundary Location field 1). Prefer `river` and `reach`."},
+            {"name": "river", "dtype": "str", "description": "River name of a 1D BC (Boundary Location field 1); empty otherwise."},
+            {"name": "reach", "dtype": "str", "description": "Reach name of a 1D BC (Boundary Location field 2); empty otherwise."},
+            {"name": "river_station", "dtype": "str", "description": "River station of a 1D BC (Boundary Location field 3); empty otherwise. Through 0.124.0 this column held the reach name."},
+            {"name": "downstream_river_station", "dtype": "str", "description": "Downstream river station for uniform lateral inflow and groundwater interflow BCs (Boundary Location field 4); empty otherwise."},
+            {"name": "structure_name", "dtype": "str", "description": "Structure or SA/2D connection name for gate and rule BCs (Boundary Location field 5); empty otherwise."},
+            {"name": "storage_area_name", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); the unsteady file uses one field for both. Through 0.124.0 this column held the 1D river station."},
+            {"name": "pump_station_name", "dtype": "str", "description": "Pump station the BC is attached to (Boundary Location field 7); empty otherwise. Through 0.124.0 this column held field 4."},
+            {"name": "area_2d", "dtype": "str", "description": "Storage area or 2D flow area named by the BC (Boundary Location field 6); same value as `storage_area_name`."},
+            {"name": "bc_line_name", "dtype": "str", "description": "Named 2D BC line (Boundary Location field 8), if any."},
             {"name": "bc_type", "dtype": "str", "description": "Boundary type, e.g. 'Flow Hydrograph', 'Stage Hydrograph', 'Rating Curve', 'Normal Depth', 'Lateral Inflow', 'Uniform Lateral Inflow', 'Gate Opening', 'T.S. Gate Openings', 'Unknown'."},
         ],
     },
@@ -1706,4 +2047,315 @@ DATAFRAME_SCHEMAS["terrain_modification_features"] = {
         {"name": "geometry", "dtype": "geometry", "description": "Complete LineString/MultiLineString, Polygon, or Point for a native single-vertex record, in the caller-declared terrain CRS."},
     ],
     "note": "Read-only. Unknown layouts or unavailable support fail. No terrain grid is loaded or CRS inferred. Empty frames retain the same columns and explicit CRS.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_cell_wsel_profiles"] = {
+    "description": "Caller-supplied complete cell WSEL profiles for native sloping reconstruction.",
+    "accessor": "RasFim.map_sloping_profiles(wsel_profiles=...) / prepare_sloping_model(wsel_profiles=...)",
+    "source": "Caller-owned DataFrame; identities bound to the supplied source HDF.",
+    "extra_columns": True,
+    "dynamic": True,
+    "columns": [
+        {"name": "mesh_name", "dtype": "str", "description": "Exact HDF mesh name; all source meshes required."},
+        {"name": "cell_id", "dtype": "int64", "description": "Zero-based mesh-local source cell ID, physical and ghost rows exactly once."},
+    ],
+    "note": "Every additional column is a safely named real numeric WSEL profile in model vertical units/datum. NaN explicitly means dry; infinities/float32 overflow refuse. IDs must cover the full HDF meshes, including ghosts, regardless of AOI. Optional attrs fim_source_hdf/crs must match. No automatic time aggregation, rounding policy, unit conversion or native parity claim.",
+}
+
+DATAFRAME_SCHEMAS["fim_product_manifest"] = {
+    "description": "One row per mapped WSE profile; the file manifest identifies the selected RasFim method.",
+    "accessor": "RasFim.map_profiles(...), RasFim.map_ras2fim_results(...), RasFim.map_horizontal_profiles(...), RasFim.map_sloping_profiles(...), RasFim.map_one_d_profiles(...), or RasFim.map_coupled_profiles(...)",
+    "source": "ras_commander.fim.RasFim.RasFim.map_profiles()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("profile", "str", "WSE profile column name; products use it in their file names."),
+            ("status", "str", "complete, no_flooded_pixels, empty_aoi, failed, or not_run."),
+            ("wet_cells", "int | None", "Wet cells (non-NaN WSE) in the prepared cell set for the selected method."),
+            ("samples", "int | None", "Interpolation samples: wet centres plus merged hull-exterior vertices; 0 for horizontal mapping."),
+            ("depth_tif", "str | None", "Product 09 depth GeoTIFF path (float32, NaN nodata)."),
+            ("wse_tif", "str | None", "Product 10 WSE GeoTIFF path (float32, NaN nodata)."),
+            ("floodplain_gpkg", "str | None", "Product 11 floodplain GeoPackage path; None when not written."),
+            ("col_off", "int | None", "Column offset on the full output grid; the derived delivery lattice for native-grid coupled mapping."),
+            ("row_off", "int | None", "Row offset on the full output grid; the derived delivery lattice for native-grid coupled mapping."),
+            ("width", "int | None", "Written raster width in pixels."),
+            ("height", "int | None", "Written raster height in pixels."),
+            ("transform", "tuple[float, ...] | None", "Affine (a, b, c, d, e, f) of the written raster."),
+            ("crs", "str | None", "Output CRS."),
+            ("depth_finite_pixels", "int | None", "Finite depth pixels in the written raster."),
+            ("flooded_pixels", "int | None", "Pixels with 0 < depth <= 10000, the floodplain polygon support."),
+            ("error", "str | None", "Failure diagnostic for failed or not_run rows."),
+            ("velocity_tif", "str | None", "Velocity magnitude GeoTIFF (float32, NaN nodata) from map_sloping_profiles(velocity=True); None otherwise."),
+            ("depth_x_velocity_tif", "str | None", "D x V GeoTIFF (float32, NaN nodata) from map_sloping_profiles(derived_products=...); None otherwise."),
+            ("depth_x_velocity_squared_tif", "str | None", "D x V^2 GeoTIFF (float32, NaN nodata) from map_sloping_profiles(derived_products=...); None otherwise."),
+            ("froude_tif", "str | None", "Froude number GeoTIFF (float32, NaN nodata) from map_sloping_profiles(derived_products=...); None otherwise."),
+            ("shear_stress_tif", "str | None", "Max shear stress GeoTIFF (float32, NaN nodata, lb/ft2 or N/m2) from map_sloping_profiles(shear_stress=True); None otherwise."),
+        )
+    ],
+    "note": "The same rows, engine method record, engine reports, options, AOI and input identities are written to fim_manifest.json. Native-grid coupled mapping additionally records grid_contract, source_geo_transform, output_geo_transform and options.grid_contract in JSON/attrs; its preparation receipt is ras-commander-coupled-preparation/2. Source/output geotransforms use GDAL order; row transform uses Affine order and col_off/row_off locate the delivered window on the full derived lattice. The option is limited to mixed preparation/path mapping; prepared mixed models inherit it without override. Standalone 1D/sloping and catalogs do not expose it. Sloping engine_returncode is the observed natural exit or null; live persistent success records engine_command_status=complete. engine_cleanup_termination_requested/engine_cleanup_returncode describe supervisory cleanup. Coupled reports include kind=engine_execution, component/profile_id, engine_returncode, bounded engine_stderr and execution status; final profile status also validates the products. Step05 prepares every wet cell before AOI selection; horizontal mapping prepares ownership and terrain for the constrained window. Sloping, horizontal and whole-simulation manifests (and the comparison report) add invalid_cells (also attrs['invalid_cells']): {schema: 'fim-invalid-cells/1', policy, count, cells: [{mesh, cell_id, reason, action (repaired|convex_hull|omitted|overlap_trimmed|overlap_consumed), original_area, fallback_area, pieces, overlap_with, intersects_aoi}]}; empty for valid meshes.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_catalog_manifest"] = {
+    "description": "One row per requested reach/timestep occurrence, in original job and timestep order.",
+    "accessor": "RasFim.map_catalog(jobs, output_folder)",
+    "source": "ras_commander.fim.RasFim.RasFim.map_catalog()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("job_id", "str", "Unique caller job identifier; also the output subfolder."),
+            ("reach_id", "str", "Caller reach identifier; defaults to job_id."),
+            ("request_ordinal", "int", "Zero-based position in this job's requested timestep list, including duplicates."),
+            ("timestep", "int | str", "Zero-based saved output index or Max selector."),
+        )
+    ] + DATAFRAME_SCHEMAS["fim_product_manifest"]["columns"],
+    "note": "Catalog statuses additionally include cancelled. Complete masks/value bits follow the selected existing mapping method. catalog_manifest.json records planned admission, CPU partitions, sampled worker memory and per-request evidence; these budgets are not hard RSS limits.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_whole_simulation_manifest"] = {
+    "description": "One row per whole-simulation product (arrival time, percent time inundated, optional duration).",
+    "accessor": "RasFim.map_whole_simulation(...)",
+    "source": "ras_commander.fim.RasFim.RasFim.map_whole_simulation()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("product", "str", "arrival_time, percent_inundated or duration."),
+            ("status", "str", "complete, empty_aoi, failed or not_run."),
+            ("tif", "str | None", "Product GeoTIFF path (float32, NaN where never wet)."),
+            ("units", "str", "hours (since simulation start for arrival_time) or percent."),
+            ("threshold", "float", "Wet depth threshold in model vertical units."),
+            ("output_times", "int", "Stored output times evaluated."),
+            ("wet_pixels", "int | None", "Pixels wet at least once."),
+            ("qualified", "bool", "True for arrival_time and percent_inundated; duration is unqualified."),
+            ("col_off", "int | None", "Column offset of the written window on the terrain grid."),
+            ("row_off", "int | None", "Row offset of the written window on the terrain grid."),
+            ("width", "int | None", "Written raster width in pixels."),
+            ("height", "int | None", "Written raster height in pixels."),
+            ("transform", "tuple[float, ...] | None", "Affine (a, b, c, d, e, f) of the written raster."),
+            ("crs", "str | None", "Output CRS."),
+            ("error", "str | None", "Failure diagnostic."),
+        )
+    ],
+    "note": "fim_manifest.json records the engine report, time reference, unqualified-case counts and input identities.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_comparison"] = {
+    "description": "One row per Rust horizontal/native horizontal stored-map comparison.",
+    "accessor": "RasFim.compare_with_rasmapper(...)",
+    "source": "ras_commander.fim.RasFim.RasFim.compare_with_rasmapper()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("profile", "str", "Candidate WSE column."),
+            ("native_profile", "str", "Exact native Max or timestamp selector."),
+            ("candidate_wet", "int", "Candidate valid depth pixels; positive optional cutoff excludes shallower pixels, zero preserves all valid depths."),
+            ("reference_wet", "int", "Native valid depth pixels; positive optional cutoff excludes shallower pixels, zero preserves all valid depths."),
+            ("common_wet", "int", "Pixels retained in both depth masks."),
+            ("extra_wet", "int", "Candidate-only retained depth pixels."),
+            ("missing_wet", "int", "Native-only retained depth pixels."),
+            ("csi", "float", "Intersection of retained depth masks divided by their union; 1 for an empty union."),
+            ("depth_exact_fraction", "float", "Bitwise float32 exact fraction on common retained depth pixels; NaN if none."),
+            ("depth_mae", "float", "Mean absolute depth difference on common wet pixels, model units."),
+            ("depth_max_abs", "float", "Maximum absolute depth difference on common wet pixels, model units."),
+            ("wse_pairs", "int", "Jointly finite WSE pairs on common wet pixels."),
+            ("wse_exact_fraction", "float", "Bitwise float32 exact fraction on finite WSE pairs; NaN if none."),
+            ("wse_mae", "float", "Mean absolute difference on finite WSE pairs, model units."),
+            ("wse_max_abs", "float", "Maximum absolute difference on finite WSE pairs, model units."),
+            ("reference_missing_wse", "int", "Native wet pixels with missing WSE."),
+            ("candidate_missing_wse", "int", "Candidate wet pixels with missing WSE."),
+            ("terrain_pairs", "int", "Native wet pixels with finite WSE, depth and exported terrain."),
+            ("terrain_mae", "float", "Mean absolute native WSE-minus-depth-minus-terrain residual, model units."),
+            ("terrain_max_abs", "float", "Maximum absolute native implied-terrain residual, model units."),
+            ("depth_tif", "str", "Candidate depth raster."),
+            ("reference_depth_tif", "str", "Native depth raster, retained unmodified."),
+            ("wse_tif", "str", "Candidate WSE raster."),
+            ("reference_wse_tif", "str", "Native WSE raster, retained unmodified."),
+            ("native_seconds", "float", "Native StoreMaps call wall time; not a controlled benchmark."),
+            ("native_postprocess_seconds", "float", "Independent strict depth-filter/LZW native delivery writing time; zero when disabled."),
+            ("native_total_seconds", "float", "Native stored-map generation plus delivery postprocessing."),
+            ("candidate_batch_seconds", "float", "Complete Rust batch call time, repeated for context; do not sum across rows."),
+            ("candidate_seconds", "float", "Complete candidate call time for a single-profile request; NaN for shared batches."),
+            ("comparison_seconds", "float", "Raster equality/metric scan time; excluded from mapping times."),
+            ("reference_filtered_depth_tif", "str", "Separately written thresholded native depth; None when disabled."),
+            ("reference_filtered_wse_tif", "str", "Separately written depth-masked native WSE; None when disabled."),
+        )
+    ],
+    "note": "2D-only model gate; same-lattice comparison inside selected cells/AOI, independently thresholded. Additional performance dictionary is in DataFrame attrs and comparison.json; ratios withheld for unmatched scopes. No per-profile allocation of shared Rust setup.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_boundary_manifest"] = {
+    "description": "One row per zero-depth contour product from the selected deterministic 2D or explicit native-order method.",
+    "accessor": "RasFim.map_inundation_boundaries(...)",
+    "source": "RasFim.map_inundation_boundaries()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("profile", "str", "Caller-defined safe profile name."),
+            ("selector", "str | int", "Max or source profile index admitted by canonical model preparation."),
+            ("status", "str", "complete or empty; failures write an aborted manifest and raise."),
+            ("boundary_geojson", "str | None", "Selected-method contour MultiPolygon with stored projected CRS."),
+            ("interpolation", "str", "horizontal or plain corner sloping for 2D; cross-section surfaces require sloping."),
+            ("polygons", "int", "Polygon part count."),
+            ("holes", "int", "Interior ring count."),
+            ("vertices", "int", "Closed-ring coordinate count."),
+            ("area", "float", "Polygon area in squared projected CRS units."),
+            ("crs", "str", "Stored terrain/model projected CRS."),
+            ("error", "str | None", "Failure diagnostic, if any."),
+        )
+    ],
+    "note": "Deterministic contours use the 2D single-source contract. Native_serial requires explicit unqualified opt-in and admits supported canonical cross-section, storage-area, mixed and original-source mosaic inputs. It preserves native source/tile/global-stitch ordering with bounded Rust workers. Full engine vectors are validated before native_serial applies any final unrounded GIS AOI intersection. Method, ordered original-source SHA256 identities, preparation/source receipts, exact AOI clipping receipt and timings are retained in attrs and boundary_manifest.json; support does not establish native vector parity. Explicit preserve_raw_geometry=True requires native_serial, allow_unqualified=True and full extent. A completed vector that fails topology validation may be retained with an aborted diagnostic receipt and FimGeometryError; it never becomes a complete product row. A kernel refusal before a complete vector exists supplies no raw vector.",
+}
+
+
+DATAFRAME_SCHEMAS["fim_boundary_comparison"] = {
+    "description": "Complete vector differences between selected-method Rust contours and native stored polygons.",
+    "accessor": "RasFim.compare_inundation_boundaries(...)",
+    "source": "RasFim.compare_inundation_boundaries()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("profile", "str", "Caller-defined candidate profile name."),
+            ("native_profile", "str | int", "Native profile/timestamp or retained-reference selector."),
+            ("status", "str", "Comparison completion status."),
+            ("interpolation", "str", "horizontal or plain corner sloping."),
+            ("candidate_polygons", "int", "Candidate polygon part count in comparison scope."),
+            ("reference_polygons", "int", "Reference polygon part count in comparison scope."),
+            ("candidate_holes", "int", "Candidate interior rings."),
+            ("reference_holes", "int", "Reference interior rings."),
+            ("candidate_vertices", "int", "Candidate closed-ring coordinate count."),
+            ("reference_vertices", "int", "Reference closed-ring coordinate count."),
+            ("candidate_area", "float", "Candidate area in squared projected CRS units."),
+            ("reference_area", "float", "Reference area in squared projected CRS units."),
+            ("extra_area", "float", "Candidate area outside the reference."),
+            ("missing_area", "float", "Reference area outside the candidate."),
+            ("symmetric_difference_area", "float", "Sum of extra and missing areas."),
+            ("intersection_over_union", "float", "Area intersection divided by area union."),
+            ("hausdorff_distance", "float | None", "Bounded discrete Hausdorff distance; null when excluded."),
+            ("geometry_equal", "bool", "Topological equality without coordinate rounding or tolerance."),
+            ("coordinates_equal", "bool", "Unrounded stored vertex equality, independent of ring start, orientation and part order; preserves collinear vertices."),
+            ("quantized_coordinates_equal", "bool", "Canonical ring-coordinate equality on the 0.001-unit lattice; diagnostic distinct from exact unrounded equality."),
+            ("candidate_path", "str", "Candidate contour GeoJSON."),
+            ("reference_path", "str", "Native stored polygon vector source."),
+            ("native_seconds", "float | None", "Native generation call time; null for retained references."),
+            ("candidate_batch_seconds", "float", "Shared Rust batch clock, repeated per row and counted once."),
+            ("comparison_seconds", "float", "Geometry scanning/metrics time for this row."),
+        )
+    ],
+    "note": "Difference metrics retain complete polygons, holes and collinear vertices. Coordinates_equal uses unrounded stored XY; topology and quantized equality are separate metrics. Native_serial requires explicit unqualified opt-in and serial native polygon generation when references are generated; retained references need matching source/profile/runtime/policy provenance. Generated serial references bind requested runtime labels and helper/library content identities before and after export. Native geometry admission reserves both complete inputs and comparison scratch together. Any AOI uses the same unrounded final GIS intersection, with exact candidate clipping identity verified before avoiding a second clip. Every original mosaic TIFF remains hash-bound through comparison. Shared timing/provenance and exclusions are recorded in attrs and boundary_comparison.json; no blanket native vector parity is implied. Explicit full-extent preserve_raw_geometry=True can record raw Float64 point/ring comparisons for completed topology-invalid inputs. Such diagnostics carry false qualification/parity flags and profile-coverage accounting in an aborted receipt, then raise FimGeometryError instead of returning this DataFrame. Invalid inputs receive no overlay, area, IoU or Hausdorff metrics.",
+}
+
+
+DATAFRAME_SCHEMAS["dss_grid_zonal_statistics"] = {
+    "description": "Zonal statistics of DSS (or other) grids by polygon zone, one row per grid frame and zone.",
+    "accessor": "RasDssGrid.zonal_statistics(grids, zones, zone_field, **kwargs)",
+    "source": "ras_commander.dss.RasDssGrid.RasDssGrid.zonal_statistics() -> ras_commander_fast_dss.gridded.zonal_statistics()",
+    "extra_columns": False,
+    "dynamic": False,
+    "index": "Default RangeIndex; rows are ordered by grid frame, then by zone in the zones file.",
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("zone", "str", "Value of zone_field for the zone (the B part grid_to_point writes)."),
+            ("variable", "str", "Grid variable: the C part of a DSS grid, or the source variable name."),
+            ("units", "str", "Units of the grid values as stored (for example MM); every statistic except the two percentages is in these units."),
+            ("start", "datetime64", "Start of the frame's period (naive, as stored; the unit, us or ns, follows pandas)."),
+            ("end", "datetime64", "End of the frame's period (naive, as stored)."),
+            ("average", "float64", "Mean of the zone's valid cells (area-weighted when area_weighted=True), in units."),
+            ("min", "float64", "Minimum of the zone's valid cells, in units."),
+            ("max", "float64", "Maximum of the zone's valid cells, in units."),
+            ("median", "float64", "Median of the zone's valid cells, in units."),
+            ("q1", "float64", "First quartile of the zone's valid cells, in units."),
+            ("q3", "float64", "Third quartile of the zone's valid cells, in units."),
+            ("pct_gt_0", "float64", "Percent (0-100) of the zone's valid cells above 0."),
+            ("pct_gt_q1", "float64", "Percent (0-100) of the zone's valid cells above q1."),
+        )
+    ],
+    "note": "The column set is fixed: zonal_statistics always returns all eight statistics, whatever grid_to_point's statistics argument would select. A statistic with no valid cell is NaN unless raw=True, which keeps the stored missing marker. The str columns are object dtype on pandas 2. The frame is the engine's result, returned unchanged; attrs are empty.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_mesh_qualification"] = {
+    "description": "One row per 2D area and mesh table: exact comparison of a candidate engine's mesh with the native HEC-RAS mesh.",
+    "accessor": "RasEngineQualification.validate_mesh(project, geometry).tables / RasEngineQualification.compare_mesh_tables(reference_hdf, candidate_hdf)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.compare_mesh_tables()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("area", "str", "2D flow area name from Geometry/2D Flow Areas/Attributes (reference areas first)."),
+            ("table", "str", "One of the 15 per-area mesh datasets (all HEC-RAS 7.0.1 mesh tables except Perimeter)."),
+            ("status", "str", "identical, value_mismatch, shape_mismatch, dtype_mismatch, missing_reference or missing_candidate."),
+            ("reference_shape", "str | None", "Reference dataset shape, as a tuple string."),
+            ("candidate_shape", "str | None", "Candidate dataset shape, as a tuple string."),
+            ("reference_dtype", "str | None", "Reference dataset dtype."),
+            ("candidate_dtype", "str | None", "Candidate dataset dtype."),
+            ("differing_elements", "int | None", "Elements whose bytes differ; None when shapes or dtypes differ."),
+            ("differing_rows", "int | None", "Rows with at least one differing element."),
+            ("first_differing_row", "int | None", "Zero-based index of the first differing row."),
+            ("max_abs_difference", "float | None", "Largest finite absolute numeric difference; None when not computable."),
+        )
+    ],
+    "note": "Byte equality: -0.0 and 0.0, or NaN payloads, differ. Values and coordinates are never copied into the frame. The report's checks, fingerprints and engine identity are on EngineQualificationReport and in qualification_report.json.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_approvals"] = {
+    "description": "One row per saved engine approval in <project>/.ras-commander/engine_approvals.json, with current validity.",
+    "accessor": "RasEngineQualification.list_approvals(project)",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.list_approvals()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Approved engine, for example fast-mesh."),
+            ("family", "str", "Engine family: mesh, hdf, map, dss, preprocess or unsteady."),
+            ("scope", "str", "Approved scope; for fast-mesh the geometry, for example g02."),
+            ("config", "str", "Sorted JSON of the approved configuration (fast-mesh: profile, repair, seeds)."),
+            ("engine_version", "str", "Engine version recorded at approval."),
+            ("hecras_version", "str | None", "HEC-RAS version of the native reference."),
+            ("approved_utc", "str", "ISO 8601 UTC approval time."),
+            ("approved_by", "str", "Recorded approver."),
+            ("valid", "bool", "True only while every input fingerprint and the installed engine version and commit still match."),
+            ("reasons", "str", "Semicolon-separated reasons the approval is invalid; empty when valid."),
+        )
+    ],
+    "note": "Invalid approvals are kept until revoked; engine='auto' ignores them and runs the native engine.",
+}
+
+
+DATAFRAME_SCHEMAS["engine_registry"] = {
+    "description": "Engines registered for qualification and default resolution.",
+    "accessor": "RasEngineQualification.registered_engines()",
+    "source": "ras_commander.RasEngineQualification.RasEngineQualification.registered_engines()",
+    "extra_columns": False,
+    "dynamic": False,
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("engine", "str", "Engine name."),
+            ("family", "str", "Engine family."),
+            ("platform_default", "bool", "True when the engine already runs by default; approvals are not consulted."),
+            ("status", "str", "experimental, default, optional or planned."),
+            ("has_equivalence_check", "bool", "Whether a per-project equivalence check is registered."),
+            ("description", "str", "One-line description."),
+        )
+    ],
 }
