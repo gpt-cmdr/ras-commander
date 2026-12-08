@@ -1520,14 +1520,16 @@ def _launch_rasmapper_worker(
     install = Path(install).absolute()
     # The worker inherits the HEC-RAS GDAL environment; this process keeps its
     # own, so GDAL/PROJ bindings imported here later still find their data.
-    original_sys_path = list(sys.path)
-    try:
-        with preserved_gdal_process_environment():
+    # sys.path is captured and restored under the same lock, so a concurrent
+    # load_clr() keeps the HEC-RAS entry pythonnet needs.
+    with preserved_gdal_process_environment():
+        original_sys_path = list(sys.path)
+        try:
             configure_rasmapper_gdal_bridge(install)
             # Match HEC-RAS's own .NET 4.5+ sort semantics (see helper).
             worker_env = rasmapper_host_environment(1)
-    finally:
-        sys.path[:] = original_sys_path
+        finally:
+            sys.path[:] = original_sys_path
     worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
     command = [sys.executable, "-I", str(worker), str(install), *arguments]
     # The wait has no time limit, so it must end exactly when the worker

@@ -821,13 +821,15 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
     install = _resolve_subset_install(hecras_version, hecras_dir, ras_object)
     # The worker inherits the HEC-RAS GDAL environment; this process keeps its
     # own, so GDAL/PROJ bindings imported here later still find their data.
-    original_sys_path = list(sys.path)
-    try:
-        with preserved_gdal_process_environment():
+    # sys.path is captured and restored under the same lock, so a concurrent
+    # load_clr() keeps the HEC-RAS entry pythonnet needs.
+    with preserved_gdal_process_environment():
+        original_sys_path = list(sys.path)
+        try:
             configure_rasmapper_gdal_bridge(install)
             subset_worker_env = worker_environment(1)
-    finally:
-        sys.path[:] = original_sys_path
+        finally:
+            sys.path[:] = original_sys_path
     with h5py.File(source, "r") as hdf:
         _, subset = _selection(
             hdf["Geometry/2D Flow Areas/" + plan.mesh_name], plan.parent_cell_ids
