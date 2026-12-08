@@ -1921,16 +1921,23 @@ class RasPreprocess:
 
         Raises ``TimeoutError`` once ``deadline`` (a ``time.monotonic()`` value;
         ``math.inf`` means unlimited) has passed and ``InterruptedError`` when
-        ``cancelled()`` reports true. Both are checked before every chunk, so an
-        explicit time limit is overrun by at most one chunk read.
+        ``cancelled()`` reports true. Both are checked before the file is opened
+        and before every chunk, so an explicit time limit is overrun by at most
+        one open or one chunk read.
         """
+        def check():
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Solver handoff hashing was cancelled")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Preprocessing timed out while hashing the solver handoff")
+
         digest = hashlib.sha256()
+        # Check before opening too: an open on a slow drive must not start
+        # after cancellation or an expired deadline.
+        check()
         with Path(path).open("rb") as handle:
             while True:
-                if cancelled is not None and cancelled():
-                    raise InterruptedError("Solver handoff hashing was cancelled")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Preprocessing timed out while hashing the solver handoff")
+                check()
                 chunk = handle.read(chunk_size)
                 if not chunk:
                     return digest.hexdigest()

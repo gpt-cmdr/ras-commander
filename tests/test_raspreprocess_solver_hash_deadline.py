@@ -65,7 +65,8 @@ def test_bounded_hash_stops_between_chunks_when_cancelled(monkeypatch):
         RasPreprocess._file_sha256_bounded(
             Path("slow.hdf"), math.inf, lambda: next(cancelled), chunk_size=1024,
         )
-    assert readers[0].reads == 2
+    # One check before open, one before the single completed read, then cancel.
+    assert readers[0].reads == 1
 
 
 def test_handoff_hash_honors_deadline_between_files(tmp_path, monkeypatch):
@@ -103,3 +104,21 @@ def test_handoff_hash_returns_promptly_when_cancelled(tmp_path, monkeypatch):
     # Cancellation stops the 10 s quiescence wait and every hash read at once.
     assert time.monotonic() - started < 1.0
     assert all(reader.reads == 0 for reader in readers)
+
+
+@pytest.mark.parametrize("stop", ["cancelled", "deadline"])
+def test_bounded_hash_never_opens_after_stop(monkeypatch, stop):
+    opened = []
+
+    def fake_open(self, *args, **kwargs):
+        opened.append(self)
+        raise AssertionError("opened a file after cancellation or deadline")
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    if stop == "cancelled":
+        expected, deadline, cancelled = InterruptedError, math.inf, (lambda: True)
+    else:
+        expected, deadline, cancelled = TimeoutError, time.monotonic() - 1, None
+    with pytest.raises(expected):
+        RasPreprocess._file_sha256_bounded(Path("slow.hdf"), deadline, cancelled)
+    assert opened == []
