@@ -9,6 +9,22 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A geometry HDF rebuild that drops the land-cover association now warns.**
+  When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
+  HEC-RAS can write a new geometry HDF without `Land Cover Filename` and
+  `Land Cover Layername`, and Manning's n falls back to the 2D flow area
+  defaults without an error. `RasCmdr.compute_plan()`,
+  `RasPreprocess.preprocess_plan()`, and native
+  `GeomPreprocessor.run_geometry_preprocessor()` now record the association
+  before launch (from the geometry HDF, or from the land-cover layers in the
+  `.rasmap` when the geometry HDF is missing). When the file HEC-RAS leaves
+  has none, they log a warning that names the geometry HDF and the layer. The
+  check is recorded in `execution_details["landcover_association"]` and in the
+  new `PreprocessResult.landcover_association` and
+  `GeometryPreprocessResult.landcover_association` fields. Runs are not
+  stopped. `HdfLandCover.capture_landcover_association()` and
+  `HdfLandCover.check_landcover_association_retained()` expose the check.
+
 - **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
   HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
   `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.

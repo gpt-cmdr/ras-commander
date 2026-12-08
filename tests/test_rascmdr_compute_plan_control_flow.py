@@ -1261,6 +1261,53 @@ def test_execution_end_stamp_precedes_terminal_checks_and_cleanup(
     assert ended - started < 0.4
 
 
+def test_compute_plan_reports_land_cover_association_lost_by_the_run(
+    monkeypatch, tmp_path, caplog
+):
+    """A run that rebuilds the geometry HDF without its land-cover link warns.
+
+    HEC-RAS can compile a geometry whose HDF was deleted into a new file with
+    no ``Land Cover Filename``; Manning's n then falls back to defaults.
+    """
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    geom_hdf = tmp_path / "TestProject.g01.hdf"
+    geom_hdf.unlink()
+    with h5py.File(geom_hdf, "w") as handle:
+        geometry = handle.create_group("Geometry")
+        geometry.attrs["Land Cover Filename"] = rb".\Land Classification\LandCover.hdf"
+        geometry.attrs["Land Cover Layername"] = b"LandCover"
+
+    class RebuildingPopen:
+        pid = 7655
+
+        def __init__(self, argv, **kwargs):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            geom_hdf.unlink()
+            with h5py.File(geom_hdf, "w") as handle:
+                handle.create_group("Geometry")
+            _write_synthetic_plan_result(ras_obj, "01")
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "Popen", RebuildingPopen)
+
+    with caplog.at_level(logging.WARNING):
+        result = RasCmdr.compute_plan(
+            "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+        )
+
+    assert result.success is True
+    record = result.execution_details["landcover_association"]
+    assert record["retained"] is False
+    assert record["geometry_hdf"] == "TestProject.g01.hdf"
+    assert record["landcover_layer"] == "LandCover"
+    assert "Land-cover association lost" in caplog.text
+
+
 def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
     monkeypatch,
     tmp_path,

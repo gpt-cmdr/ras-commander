@@ -1076,6 +1076,66 @@ class HdfLandCover:
 
     @staticmethod
     @log_call
+    def capture_landcover_association(
+        hdf_path: Union[str, Path],
+        rasmap_path: Optional[Union[str, Path]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Record the land-cover association a geometry HDF rebuild should keep.
+
+        Call this before an operation that can build ``<project>.g##.hdf``,
+        then pass the result to :meth:`check_landcover_association_retained`.
+        ``RasCmdr.compute_plan``, ``RasPreprocess.preprocess_plan`` and native
+        ``GeomPreprocessor.run_geometry_preprocessor`` already do this.
+
+        Args:
+            hdf_path: Geometry HDF path. The file may be missing.
+            rasmap_path: Project ``.rasmap``, read only when the geometry HDF
+                is missing. Defaults to the ``.rasmap`` beside ``hdf_path``.
+
+        Returns:
+            None when there is nothing to keep: the geometry HDF exists without
+            ``Land Cover Filename``, or it is missing and the ``.rasmap``
+            registers no land-cover layer. Otherwise a JSON-safe dictionary
+            with ``geometry_hdf``, ``geometry_hdf_existed``, ``source``
+            (``"geometry_hdf"`` or ``"rasmap"``), ``landcover_filename`` and
+            ``landcover_layer``.
+        """
+        from .._landcover_association_guard import capture_landcover_association
+
+        return capture_landcover_association(hdf_path, rasmap_path)
+
+    @staticmethod
+    @log_call
+    def check_landcover_association_retained(
+        before: Optional[Dict[str, Any]],
+        hdf_path: Union[str, Path],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Report whether a rebuilt geometry HDF kept its land-cover association.
+
+        When a geometry is compiled headlessly after its geometry HDF was
+        deleted, HEC-RAS can write a new file without ``Land Cover Filename``
+        and ``Land Cover Layername``. Preprocessing still succeeds, and the 2D
+        cells use the flow area's default Manning's n. This method logs a
+        warning in that case; it does not raise.
+
+        Args:
+            before: Result of :meth:`capture_landcover_association`.
+            hdf_path: Geometry HDF path after the operation.
+
+        Returns:
+            None when ``before`` is None or the geometry HDF is missing or
+            unreadable. Otherwise ``before`` with ``retained``,
+            ``observed_landcover_filename`` and ``observed_landcover_layer``;
+            ``warning`` is added when the association was lost.
+        """
+        from .._landcover_association_guard import check_landcover_association
+
+        return check_landcover_association(before, hdf_path)
+
+    @staticmethod
+    @log_call
     @standardize_input(file_type='geom_hdf')
     def compute_final_mannings_raster(
         hdf_path: Path,

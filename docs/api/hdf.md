@@ -983,6 +983,8 @@ Land-cover sidecar and final Manning's n extraction.
 - `audit_final_mannings_n(hdf_path, ...)` - Strictly audit solver-owned final cell/face Manning arrays
 - `estimate_final_mannings_raster(hdf_path, ...)` - Build a non-authoritative visualization estimate
 - `export_final_mannings_raster(hdf_path, output_tif_path, ...)` - Write RAS Mapper's Final n Values raster without HEC-RAS (fast-hdf engine; pure 2D geometries, other layouts are refused)
+- `capture_landcover_association(hdf_path, rasmap_path=None)` - Record a geometry's land-cover association before an operation that can rebuild its geometry HDF. A missing geometry HDF falls back to land-cover layers registered in the `.rasmap`
+- `check_landcover_association_retained(before, hdf_path)` - Compare the rebuilt geometry HDF with that record; logs a warning, without raising, when `Land Cover Filename` was dropped
 
 Compatibility mappings are retained through v1.1.x and will not be removed
 before v1.2.0:

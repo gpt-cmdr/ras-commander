@@ -4036,6 +4036,15 @@ class RasCmdr:
             ``max_runtime`` budget spans both launches: the first launch's
             execution and the recovery count against it, and the relaunch
             receives only what remains (no relaunch once it is spent).
+
+            Land-cover association: HEC-RAS can rebuild a deleted geometry
+            HDF without ``Land Cover Filename``, so Manning's n falls back to
+            the 2D flow area defaults. ``compute_plan`` records the
+            association before launch (from the geometry HDF, or from the
+            ``.rasmap`` land-cover layers when the geometry HDF is missing)
+            and logs a warning when the run leaves none.
+            ``execution_details["landcover_association"]`` records the check;
+            the result's ``success`` is unchanged.
         """
         attempt_kwargs = dict(
             dest_folder=dest_folder,
@@ -4499,6 +4508,7 @@ class RasCmdr:
         _original_preprocessor_plan = None
         _original_preprocessor_plan_stat = None
         _preprocess_selection = None
+        _landcover_before = None
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -4744,6 +4754,11 @@ class RasCmdr:
             )
             if _bridge_blocker:
                 raise RuntimeError(_bridge_blocker)
+
+            # Record the geometry's land-cover association before anything can
+            # rebuild the geometry HDF; it is checked after the run.
+            from ._landcover_association_guard import capture_for_plan
+            _landcover_before = capture_for_plan(plan_number, compute_ras)
 
             # Plan-file execution settings are mutations. Apply them only
             # after every skip path has committed to an actual run.
@@ -6118,6 +6133,16 @@ class RasCmdr:
                     "post-launch solver quiescence was not confirmed",
                     plan_number,
                 )
+
+        if _landcover_before and _launch_observed:
+            # HEC-RAS can rebuild a deleted geometry HDF without its land-cover
+            # association; warn instead of silently using default Manning's n.
+            from ._landcover_association_guard import check_for_plan
+            _landcover_record = check_for_plan(
+                _landcover_before, operation=f"computing plan {plan_number}"
+            )
+            if _landcover_record is not None:
+                _execution_details["landcover_association"] = _landcover_record
 
         return ComputeResult(
             success=_success,

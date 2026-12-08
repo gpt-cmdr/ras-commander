@@ -362,10 +362,17 @@ class RasPreprocess:
                 "the bridge-reprocess notice is answered by the preprocessing "
                 "dialog watchdog"
             )
+        from ._landcover_association_guard import capture_for_plan, check_for_plan
+
+        # Preprocessing can rebuild the geometry HDF; record its land-cover
+        # association first and check it once every owned process has stopped.
+        landcover_before = capture_for_plan(
+            plan_number, ras_object if ras_object is not None else ras
+        )
         lifecycle = SinglePlanLaunchLifecycle()
         with ExitStack() as cleanup:
             try:
-                return RasPreprocess._preprocess_plan_lifecycle(
+                result = RasPreprocess._preprocess_plan_lifecycle(
                     plan_number,
                     ras_object,
                     max_wait,
@@ -386,6 +393,10 @@ class RasPreprocess:
             finally:
                 if lifecycle.pending:
                     lifecycle.finish()
+        landcover_record = check_for_plan(landcover_before, operation="preprocessing")
+        if landcover_record is not None:
+            result.landcover_association = landcover_record
+        return result
 
     @staticmethod
     def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
