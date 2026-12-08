@@ -178,7 +178,7 @@ class RasExamples:
     """
     base_url = 'https://github.com/HydrologicEngineeringCenter/hec-downloads/releases/download/'
     valid_versions = [
-            "7.0", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
+            "7.0.2", "7.0", "6.6", "6.5", "6.4.1", "6.3.1", "6.3", "6.2", "6.1", "6.0",
             "5.0.7", "5.0.6", "5.0.5", "5.0.4", "5.0.3", "5.0.1", "5.0",
             "4.1", "4.0", "3.1.3", "3.1.2", "3.1.1", "3.0", "2.2"
         ]
@@ -195,6 +195,9 @@ class RasExamples:
         "6.5": ("1.0.31", "Example_Projects_6_5.zip"),
         "6.6": ("1.0.33", "Example_Projects_6_6.zip"),
         "7.0": ("1.0.45", "Example_Projects_7_0.zip"),
+        # Release 1.0.48 asset digest (GitHub):
+        # sha256:5f6da1e2b718cb86cca35a18bc7ddd9f77be775ad6f706d4456fdf9db22411d0
+        "7.0.2": ("1.0.48", "Example_Projects_7_0_2.zip"),
     }
 
     # User data directory for ZIP files and CSV cache (writable without admin)
@@ -368,8 +371,10 @@ class RasExamples:
 
             try:
                 with zipfile.ZipFile(cls._zip_file_path, 'r') as zip_ref:
-                    for file in zip_ref.namelist():
-                        parts = Path(file).parts
+                    names = zip_ref.namelist()
+                    offset = cls._archive_root_offset(names)
+                    for file in names:
+                        parts = Path(file).parts[offset:]
                         if len(parts) > 1 and parts[1] == project_name:
                             # Build path relative to the original project name
                             original_relative = Path(*parts[1:])
@@ -542,6 +547,22 @@ class RasExamples:
         ):
             cls._save_to_csv()
 
+    @staticmethod
+    def _archive_root_offset(names: List[str]) -> int:
+        """Return 1 when the archive wraps its categories in one folder, else 0.
+
+        HEC archives through 7.0 put category folders at the root, so project
+        files sit at ``Category/Project/file``. The 7.0.2 archive wraps them in
+        ``7.0.2 Examples/``, so every file is at least four levels deep.
+        """
+        roots = {Path(name).parts[0] for name in names if Path(name).parts}
+        if len(roots) != 1:
+            return 0
+        file_depths = [
+            len(Path(name).parts) for name in names if not name.endswith("/")
+        ]
+        return 1 if file_depths and min(file_depths) >= 4 else 0
+
     @classmethod
     def _extract_folder_structure(cls):
         """
@@ -552,8 +573,10 @@ class RasExamples:
         folder_data = []
         try:
             with zipfile.ZipFile(cls._zip_file_path, 'r') as zip_ref:
-                for file in zip_ref.namelist():
-                    parts = Path(file).parts
+                names = zip_ref.namelist()
+                offset = cls._archive_root_offset(names)
+                for file in names:
+                    parts = Path(file).parts[offset:]
                     if len(parts) > 1:
                         folder_data.append({
                             'Category': parts[0],

@@ -51,6 +51,7 @@ theme:
 # Link-preview (Open Graph) tags for pages with social_image front matter.
 hooks:
   - scripts/mkdocs_social_meta.py
+  - scripts/mkdocs_mapping_redirect.py
 
 plugins:
   - search
@@ -88,8 +89,11 @@ plugins:
           - user-guide/plan-output-intervals-hdf-compression.md
           - user-guide/workflows-and-patterns.md
           - user-guide/hdf-data-extraction.md
+          - native-mapping-engine.md
           - user-guide/2d-profile-and-reference-workflows.md
           - user-guide/geometry-operations.md
+          - user-guide/experimental-rust-geometry-preprocessing.md
+          - user-guide/fast-mesh-validation.md
           - user-guide/boundary-conditions.md
         API Reference:
           - api/index.md
@@ -103,7 +107,6 @@ plugins:
           - api/breakout-2d.md
           - api/hydraulic-subdomains.md
           - api/benefits.md
-          - api/fim.md
           - api/hdf.md
           - api/geometry.md
           - api/terrain.md
@@ -150,6 +153,7 @@ plugins:
       type: date
   - redirects:
       redirect_maps:
+        api/fim.md: native-mapping-engine.md
         notebooks/223_steady_floodway_encroachment.md: user-guide/quality-assurance/floodway-check.md
         notebooks/311_2d_floodway_encroachment.md: user-guide/quality-assurance/floodway-check.md
         notebooks/610_fluvial_pluvial_delineation.md: notebooks/610_generate_fluvial_pluvial_delineations_max_wse_arrival_time.md
@@ -217,19 +221,41 @@ nav:
   - Agent Plugin and MCPs: agent-plugin.md
   - Native Rust Engines:
     - Overview: native-engine.md
+    - Native Engine Compatibility: engine-compatibility.md
+    - Engine Parity by Model: engine-parity.md
+    - Reproduce a 2D Mesh Across Runs: mesh-reproducibility.md
+    - Reproduce an HEC-RAS Unsteady Solve: hec-ras-reproducibility.md
     - HDF Engine:
       - Guide: https://rascommander.info/ras/native-engine/#hdf-engine
       - Performance: https://rascommander.info/fasthdf/performance/
       - Architecture: https://rascommander.info/fasthdf/architecture/
       - Developer Documentation: https://rascommander.info/fasthdf/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-hdf
+    - Experimental Geometry Preprocessor: user-guide/experimental-rust-geometry-preprocessing.md
     - Mapping Engine:
       - Guide: native-mapping-engine.md
-      - API: https://rascommander.info/ras/api/fim/
       - Performance and Qualification: https://rascommander.info/ras/development/fim-mapping-performance/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-map
       - Rust API (docs.rs): https://docs.rs/ras-commander-fast-map
-    - DSS Engine (Coming Soon): https://rascommander.info/ras/native-engine/#dss-engine-coming-soon
+    - Mesh Engine:
+      - Guide: https://rascommander.info/ras/native-engine/#mesh-engine
+      - Installation: https://rascommander.info/ras/native-engine/#mesh-installation
+      - Validate, Approve and Report Gaps: user-guide/fast-mesh-validation.md
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-mesh
+      - Crate (crates.io): https://crates.io/crates/ras-commander-fast-mesh
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-mesh/
+    - DSS Engine:
+      - Guide: https://rascommander.info/ras/native-engine/#dss-engine
+      - Installation: https://rascommander.info/ras/native-engine/#dss-installation
+      - Read and Write Backends: https://rascommander.info/ras/user-guide/dss-native-backend/
+      - Gridded Import and Tools: https://rascommander.info/ras/native-engine/#gridded-import-and-tools
+      - Interrupted Writes and Repair: https://rascommander.info/ras/native-engine/#dss-repair
+      - Intended Differences: https://rascommander.info/ras/native-engine/#dss-intended-differences
+      - Performance: https://rascommander.info/ras/native-engine/#dss-performance
+      - Notebook Qualification: https://rascommander.info/ras/development/dss-native-notebook-qualification/
+      - HMS Commander Backends: https://rascommander.info/hms/user_guide/dss_native_backend/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-dss
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-dss/
   - User Guide:
     - Running Plans:
       - Plan Execution: user-guide/plan-execution.md
@@ -253,6 +279,7 @@ nav:
       - Container HPC Design: user-guide/container-hpc-design.md
     - Geometry & Spatial:
       - Geometry Operations: user-guide/geometry-operations.md
+      - Experimental Rust Geometry Preprocessing: user-guide/experimental-rust-geometry-preprocessing.md
       - Spatial Data & RASMapper: user-guide/spatial-data.md
       - Flowline Refinement Regions: user-guide/flowline-refinement-regions.md
     - Flow & Boundary Conditions:
@@ -260,7 +287,7 @@ nav:
       - Steady Flow Analysis: user-guide/steady-flow-analysis.md
       - Dam Breach Analysis: user-guide/dam-breach-analysis.md
       - DSS Operations: user-guide/dss-operations.md
-      - DSS Read Backends: user-guide/dss-native-backend.md
+      - DSS Read and Write Backends: user-guide/dss-native-backend.md
     - External Data Sources:
       - USGS Gauge Data Retrieval: user-guide/usgs-gauge-data.md
       - Gridded Historic Precipitation: user-guide/gridded-precipitation.md
@@ -283,10 +310,174 @@ nav:
     - eBFE Models:
       - Working with eBFE Models: ebfe_models.md
       - eBFE Delivery Validation: user-guide/ebfe-delivery-validation.md
+    - Louisiana LWI EnDMC: user-guide/louisiana-endmc.md
   - Example Notebooks:
     - Overview: examples/index.md
     - Example Projects: examples/example-projects.md
-    - Example Project Viewer: examples/example-project-viewer.md
+    - Muncie Map Viewer: examples/example-project-viewer.md
+    - "100s - Initialization & Execution":
+      - "100 - Using RasExamples": notebooks/100_using_ras_examples.md
+      - "101 - Project Initialization": notebooks/101_project_initialization.md
+      - "102 - Multiple Project Operations": notebooks/102_multiple_project_operations.md
+      - "103 - Plan and Geometry Operations": notebooks/103_plan_and_geometry_operations.md
+      - "104 - Plan Parameter Operations": notebooks/104_plan_parameter_operations.md
+      - "110 - Single Plan Execution": notebooks/110_single_plan_execution.md
+      - "111 - Executing Plan Sets": notebooks/111_executing_plan_sets.md
+      - "112 - Sequential Plan Execution": notebooks/112_sequential_plan_execution.md
+      - "113 - Parallel Execution": notebooks/113_parallel_execution.md
+      - "114 - Parameter Permutation Sweeps with RasPermutation": notebooks/114_parameter_permutation.md
+      - "115 - Real-Time Execution Monitoring with Callbacks": notebooks/115_real_time_execution_monitoring.md
+      - "116 - HDF Output Options Read Benchmark": notebooks/116_hdf_output_options_benchmark.md
+      - "117 - Monte Carlo Preparation and Ensemble Workflow": notebooks/117_monte_carlo_uncertainty.md
+      - "120 - Win32COM Automation": notebooks/120_automating_ras_with_win32com.md
+      - "121 - HECRASController Profiles": notebooks/121_legacy_hecrascontroller_and_rascontrol.md
+      - "122 - RASMapper Spatial Review": notebooks/122_rasmapper_spatial_review.md
+      - "123 - RASMapper Geometry Layer Updates": notebooks/123_rasmapper_geometry_layer_updates.md
+      - "124 - RASMapper Bank Lines": notebooks/124_rasmapper_bank_lines.md
+      - "125 - RASMapper Stored Maps: Arrival Time, Duration, and Percent Time Inundated": notebooks/125_rasmapper_stored_maps_arrival_duration.md
+      - "150 - Using results_df for Plan Results Summary": notebooks/150_results_dataframe.md
+    - "200s - Geometry & Calibration":
+      - "201 - 1D Geometry File Parsing": notebooks/201_1d_plaintext_geometry.md
+      - "202 - 2D Geometry File Parsing": notebooks/202_2d_plaintext_geometry.md
+      - "203 - HTAB Parameter Optimization for Model Stability": notebooks/203_htab_parameter_optimization.md
+      - "204 - Culvert GIS Reconstruction and Hydraulic-Validity Checks (1D)": notebooks/204_culvert_gis_validation.md
+      - "205 - Extract Cross Section XYZ Coordinates from Plain Text Geometry": notebooks/205_extract_xs_xyz_from_geometry.md
+      - "206 - Structures and Metadata from Geometry Files": notebooks/206_structures_and_metadata.md
+      - "207 - Reference Lines and Points for 2D Calibration": notebooks/207_reference_lines_and_points.md
+      - "208 - Bridge Method Comparison": notebooks/208_bridge_method_comparison.md
+      - "209 - Culvert Authoring": notebooks/209_culvert_authoring.md
+      - "210 - Cross-Section Interpolation Settings": notebooks/210_xs_interpolation_settings.md
+      - "211 - Final Manning's N and Infiltration Analysis": notebooks/211_final_mannings_and_infiltration.md
+      - "212 - Native NLCD Land-Cover Authoring and Controlled Manning Verification": notebooks/212_landcover_mannings_n_write.md
+      - "213 - Native Land-Cover Classification Polygon CRUD": notebooks/213_land_classification_polygon_authoring.md
+      - "214 - SA/2D Connection Authoring": notebooks/214_connection_authoring.md
+      - "215 - SA/2D Bridge Connection Authoring": notebooks/215_sa2d_bridge_connection_authoring.md
+      - "216 - 1D Bridge Authoring": notebooks/216_1d_bridge_authoring.md
+      - "217 - 1D Cross-Section Levee Authoring": notebooks/217_1d_levee_authoring.md
+      - "218 - Native Infiltration Base and Region Override Authoring": notebooks/218_infiltration_base_override_authoring.md
+      - "219 - 1D Bridge Cross-Section Plotting with Deck/Pier Overlay": notebooks/219_1d_bridge_xs_plotting.md
+      - "220 - Kalamazoo River Calibration Workflow": notebooks/220_calibration_workflow.md
+      - "221 - 1D Manning's N Calibration Workflow": notebooks/221_calibration_1d_workflow.md
+      - "222 - Steady Flow Calibration": notebooks/222_steady_flow_calibration.md
+      - "224 - Steady Flow Authoring": notebooks/224_steady_flow_authoring.md
+      - "225 - Fixing Blocked Obstruction Overlaps with RasFixit": notebooks/225_fixit_blocked_obstructions.md
+      - "226 - 2D Connection Culvert Invert Validation (Terrain Cell Minimum)": notebooks/226_2d_connection_culvert_invert_validation.md
+      - "227 - Authoring a 2D Connection Culvert (`Connection Culv=`)": notebooks/227_2d_connection_culvert_authoring.md
+      - "228 - Manning's n from NLCD Validation": notebooks/228_mannings_n_from_nlcd.md
+      - "229 - Model Extent Polygons (1D, 2D, and Overall Footprints)": notebooks/229_model_extent_polygons.md
+      - "230 - 2D Mesh Cell-Size Sensitivity for Sediment Transport": notebooks/230_mesh_sensitivity_analysis.md
+      - "231 - Headless Mesh Generation: Pipe Networks and Refinement Regions": notebooks/231_pipe_network_mesh_generation.md
+      - "232 - 2D Mesh Cell-Size Sensitivity for Sediment Transport - Second Case: Weise Flume": notebooks/232_weise_2d_sediment_mesh_sensitivity.md
+      - "233 - Manning's n Region Polygon Authoring and Solver Validation": notebooks/233_mannings_region_polygon_authoring.md
+      - "234 - Headless RASMapper Geometry Completion (Edge Lines, Interpolation Surface, Flow Paths)": notebooks/234_rasmapper_geometry_completion.md
+      - "235 - Clip a Texas FEMA eBFE model to one NWM reach": notebooks/235_1d_breakout_model.md
+      - "236 - Build a Texas FEMA eBFE Breakout from Adjacent Main-Stem Models": notebooks/236_multi_model_1d_breakout_planning.md
+      - "237 - Hydraulic subdomains: split a rain-on-grid parent at normal-depth locations": notebooks/237_hydraulic_subdomain_breakout.md
+    - "300s - Unsteady Flow & DSS":
+      - "300 - Unsteady Flow Operations": notebooks/300_unsteady_flow_operations.md
+      - "301 - Flow Hydrograph Optimization": notebooks/301_flow_hydrograph_optimization.md
+      - "310 - DSS Boundary Extraction": notebooks/310_dss_boundary_extraction.md
+      - "312 - Boundary DataFrame Enhancement: QMult, QMin, and DSS Path Parsing": notebooks/312_boundary_df_qmult_dss_paths.md
+      - "313 - HMS-to-RAS Boundary Condition Matching": notebooks/313_hms_to_ras_boundary_matching.md
+      - "314 - Breakline-Derived Reference Lines And USGS Gauge Points": notebooks/314_reference_line_generation.md
+      - "315 - 2D Computation Options": notebooks/315_2d_computation_options.md
+      - "316 - Terrain Modifications: High-Ground and Polygon Writer Validation": notebooks/316_terrain_modifications.md
+      - "317 - Restart File Output and Warm-Start Settings": notebooks/317_restart_file_settings.md
+      - "318 - Validating DSS File Paths and Data Availability": notebooks/318_validating_dss_paths.md
+      - "319 - Post-fire debris-flow 2D modeling, built from scratch (non-Newtonian)": notebooks/319_post_fire_debris_flow_nonnewtonian.md
+      - "320 - 1D Boundary Condition Visualization": notebooks/320_1d_boundary_condition_visualization.md
+      - "321 - Terrain Modification Layer Writers: Write, Read Back, Verify in RAS Mapper": notebooks/321_terrain_modification_layer_writers.md
+      - "322 - Native DSS Records, Backends, and Copy-Out Recovery": notebooks/322_native_dss_records_and_recovery.md
+    - "400s - HDF Results Extraction":
+      - "400 - 1D HDF Data Extraction": notebooks/400_1d_hdf_data_extraction.md
+      - "401 - Steady Flow Analysis": notebooks/401_steady_flow_analysis.md
+      - "410 - 2D HDF Data Extraction": notebooks/410_2d_hdf_data_extraction.md
+      - "411 - Pipes and Pumps": notebooks/411_2d_hdf_pipes_and_pumps.md
+      - "412 - 2D Face Data Extraction": notebooks/412_2d_detail_face_data_extraction.md
+      - "413 - Profile Line Flow Extraction": notebooks/413_profile_line_flow_extraction.md
+      - "414 - Controlled Depth-Varying Manning's n for HEC-RAS 2D Linux Solves": notebooks/414_depth_varying_mannings_n.md
+      - "415 - 2D Spatial Result Queries with HdfResultsQuery": notebooks/415_2d_spatial_result_queries.md
+      - "416 - 2D Velocity Profile Line Extraction": notebooks/416_2d_velocity_profile_line.md
+      - "417 - Inspecting Results and Generating Hydraulic Product Packages": notebooks/417_inspect_results_and_generate_hydraulic_products.md
+      - "420 - Dam Breach Results": notebooks/420_breach_results_extraction.md
+      - "430 - 1D Channel Capacity Analysis": notebooks/430_1d_channel_capacity_analysis.md
+    - "500s - Remote Execution":
+      - "500 - Remote Parallel Execution with PsExec": notebooks/500_remote_execution_psexec.md
+      - "510 - Linux HEC-RAS Execution": notebooks/510_linux_execution.md
+      - "511 - Headless Linux/Wine/Ras2Cng Setup and Qualification": notebooks/511_headless_linux_wine_ras2cng.md
+      - "512 - Docker Precompute and Native Linux Compute": notebooks/512_docker_precompute_and_linux_compute.md
+      - "560 - Modified Puls Routing Extraction from HEC-RAS 2D Models": notebooks/560_modpuls_routing_extraction.md
+    - "600s - Floodplain Mapping":
+      - "600 - Floodplain Mapping via GUI Automation": notebooks/600_floodplain_mapping_gui.md
+      - "601 - Headless Stored Map Generation Using RasMapper": notebooks/601_headless_stored_map_generation_rasmapper.md
+      - "602 - Compare Rust 2D horizontal mapping with RAS Mapper": notebooks/602_rust_horizontal_mapping_comparison.md
+      - "610 - Generate Fluvial Pluvial Delineations using Max WSE Arrival Time": notebooks/610_generate_fluvial_pluvial_delineations_max_wse_arrival_time.md
+      - "611 - Validating RAS Mapper Layers and Terrain Files": notebooks/611_validating_map_layers.md
+      - "612 - Benefit-area mapping for storm-system alternatives": notebooks/612_benefit_area_analysis.md
+    - "700s - Sensitivity & Precipitation":
+      - "700 - Core Sensitivity Testing with results_df": notebooks/700_core_sensitivity.md
+      - "701 - Version Benchmarking and Core Scaling (HEC-RAS 5.0.5, 6.0, 6.3.1, 6.6, 7.0)": notebooks/701_benchmarking_versions_6.1_to_6.6.md
+      - "710 - Manning's n Bulk Sensitivity Analysis": notebooks/710_mannings_sensitivity_bulk_analysis.md
+      - "711 - One-at-a-Time (OAT) Manning's n Sensitivity Analysis": notebooks/711_mannings_sensitivity_multi_interval.md
+      - "720 - Precipitation Hyetograph Generation - Complete Method Comparison": notebooks/720_precipitation_methods_comprehensive.md
+      - "721 - Precipitation Hyetograph Comparison": notebooks/721_precipitation_hyetograph_comparison.md
+      - "722 - Atlas 14 Gridded Precipitation: Compatibility and Forcing QA": notebooks/722_gridded_precipitation_atlas14.md
+      - "723 - StormGenerator Alternating Block Method - Independent Textbook Validation": notebooks/723_storm_generator_abm_validation.md
+      - "725 - Atlas 14 Spatial Variance Analysis": notebooks/725_atlas14_spatial_variance.md
+      - "726 - Gridded ABM Hyetograph Generation": notebooks/726_abm_hyetograph_grid.md
+      - "727 - Atlas 14 Gridded Design Storm Rain-on-Grid in HEC-RAS": notebooks/727_atlas14_gridded_rain_on_grid_hecras.md
+      - "728 - Extending Gridded DSS Forcing Through the Simulation Window": notebooks/728_extend_gridded_dss_forcing_window.md
+      - "729 - Direct GeoTIFF Gridded Rain-on-Grid": notebooks/729_direct_geotiff_gridded_rain_on_grid.md
+      - "730 - Raster Processing Performance Profiling": notebooks/730_raster_processing_performance_profiling.md
+      - "731 - Atlas 14 Shared Temporal Pattern for an Existing Model": notebooks/731_atlas14_shared_temporal_existing_model.md
+      - "732 - Native Gridded Import and Grid Tools on Real Precipitation": notebooks/732_native_gridded_import_and_grid_tools.md
+    - "800s - Quality Assurance":
+      - "800 - Quality Assurance with RasCheck": notebooks/800_quality_assurance_rascheck.md
+      - "801 - Advanced Structure Validation with RasCheck": notebooks/801_advanced_structure_validation.md
+    - "900s - AORC & Gridded Precipitation":
+      - "900 - NOAA AORC rain-on-grid: catalog, author, compute, and verify": notebooks/900_aorc_precipitation.md
+      - "901 - AORC annual storm catalog and batch plan authoring": notebooks/901_aorc_precipitation_catalog.md
+    - "900s - Data Integration & Forecasting":
+      - "932 - Louisiana LWI EnDMC: Public Catalog, Cloud Raster Reads, and Selective Download": notebooks/932_louisiana_endmc_public_models.md
+    - "910s - Gauge Data & Validation":
+      - "910 - Example 910: USGS Gauge Catalog Generation": notebooks/910_usgs_gauge_catalog.md
+      - "911 - USGS Gauge Data Integration for HEC-RAS": notebooks/911_usgs_gauge_data_integration.md
+      - "912 - USGS Real-Time Gauge Monitoring": notebooks/912_usgs_real_time_monitoring.md
+      - "913 - Boundary Condition Generation from Live USGS Gauge Data": notebooks/913_bc_generation_from_live_gauge.md
+      - "914 - Historical AORC Event Diagnostic Comparison with USGS Stage": notebooks/914_historical_event_validation.md
+      - "921 - USGS Study Package From Primitives": notebooks/921_usgs_study_package_from_primitives.md
+      - "922 - Model Comparison with USGS Gauge Data": notebooks/922_model_validation_with_usgs.md
+    - "915s - Operational Forecast Sequence":
+      - "915 - Operational Forecast Orchestration and Readiness": notebooks/915_realtime_forecast_workflow.md
+      - "918 - HMS-RAS Coupled Forecast Execution": notebooks/918_hms_ras_coupled_forecast.md
+      - "919 - Operational Forecast Cycling": notebooks/919_operational_forecast_cycling.md
+    - "916s - Forecast Inputs":
+      - "916 — HRRR Forecast to HEC-RAS: Executed Rain-on-Grid Qualification": notebooks/916_hrrr_precipitation_forecast.md
+      - "917 - MRMS QPE Boundary-Hyetograph Hydraulic Comparison": notebooks/917_mrms_precipitation_qpe.md
+      - "923 - STOFS-3D Coastal Boundary Integration": notebooks/923_stofs3d_coastal_boundary.md
+      - "924 - MRMS NetCDF Rain-on-Grid Validation": notebooks/924_mrms_netcdf_rain_on_grid.md
+      - "926 - WPC QPF DSS-to-HEC-RAS Rain-on-Grid Qualification": notebooks/926_wpc_qpf_precipitation_forecast.md
+    - "920s - Terrain & Surfaces":
+      - "920 - RAS Terrain Creation": notebooks/920_terrain_creation.md
+      - "925 - Cross-Section Interpolation Surface": notebooks/925_xs_interpolation_surface.md
+      - "930 - Terrain Modification Analysis": notebooks/930_terrain_modification_analysis.md
+      - "931 - Native RAS Mapper Terrain Export": notebooks/931_native_rasmapper_terrain_export.md
+    - "950s - eBFE Delivery":
+      - "950 - Using eBFE Models: Spring Creek 2D Analysis": notebooks/950_ebfe_spring_creek.md
+      - "951 - Using eBFE Models: North Galveston Bay HMS + RAS Integration": notebooks/951_ebfe_north_galveston_bay.md
+      - "952 - Using eBFE Models: Upper Guadalupe Cascaded Watersheds": notebooks/952_ebfe_upper_guadalupe_cascade.md
+      - "953 - Using eBFE Models: Rio Hondo 1D Steady Collection": notebooks/953_ebfe_rio_hondo_steady_collection.md
+      - "954 - Using eBFE Models: Lake Maurepas Validation": notebooks/954_ebfe_lake_maurepas_validation.md
+      - "955 - Using eBFE Models: Tickfaw Results-Ready Validation": notebooks/955_ebfe_tickfaw_validation.md
+      - "956 - NextGen Hydrofabric Conflation Visual QA — Texas eBFE Shiloh Branch": notebooks/956_hydrofabric_conflation_visual_qa.md
+      - "957 - Using eBFE Models: Spring River Validation": notebooks/957_ebfe_spring_river_validation.md
+      - "958 - Model Sources: Unified Discovery, Download & Visualization": notebooks/958_model_sources_showcase.md
+      - "959 - Austin Bayou SH 35: 2D breakout, NextGen conflation, boundary authoring, and validation": notebooks/959_ebfe_2d_breakout_geometry_preparation.md
+    - "960s - Cloud-Native Export":
+      - "960 - Cloud-Native Geometry Export with ras2cng": notebooks/960_cloud_native_geometry_export.md
+      - "961 - Cloud-Native Results Export with ras2cng": notebooks/961_cloud_native_results_export.md
+      - "962 - Cloud Optimized GeoTIFF Results Export with ras2cng": notebooks/962_cloud_native_cog_results_export.md
+      - "963 - Froude and shear-stress maps at selected timesteps": notebooks/963_froude_shear_timestep_maps.md
   - API Reference:
     - Overview: api/index.md
     - Core Classes: api/core.md
@@ -311,8 +502,6 @@ nav:
       - Remote Modules: api/remote.md
       - Model Source Utilities: api/model-sources.md
     - Benefits Analysis: api/benefits.md
-    - ras2fim-2D FIM Mapping (Optional): api/fim.md
-    - FIM Engine Comparison: development/fim-mapping-performance.md
     - DataFrame Reference: reference/dataframe-reference.md
   - RAS Data Formats:
     - Overview: reference/file-formats.md
@@ -331,6 +520,8 @@ nav:
   - Development:
     - LLM Forward Development: development/llm-development.md
     - Cognitive Infrastructure: cognitive-infrastructure/index.md
+    - HEC Planning References: development/hec-planning-references.md
+    - Capability Agent Roadmap: development/capability-agent-roadmap.md
     - LLM Agent Guide: development/llm-agents.md
     - Agent Infrastructure: development/agent-infrastructure.md
     - Multi-Harness Agent Contract: development/multi-harness-agent-contract.md
@@ -341,6 +532,7 @@ nav:
       - HDF Results Query Architecture: development/hdf-results-query-architecture.md
       - HEC-RAS 6.3.0.2 Wine Compute Qualification: development/hec-ras-6302-wine-compute-plan-qualification.md
       - Gridded Precipitation Version Matrix: development/gridded-precipitation-version-matrix.md
+      - DSS Native Backend Notebook Qualification: development/dss-native-notebook-qualification.md
   - About:
     - Cite and Support RAS Commander: cite.md
     - Command Line is All You Need: about/command-line-is-all-you-need.md

@@ -11,11 +11,57 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 
 - Parsing utilities: `GeomParser`
 - Cross sections: `GeomCrossSection`
+- 1D network topology (reaches, junctions): `GeomNetwork`
 - Storage and 2D areas: `GeomStorage`, `GeomLandCover`
 - Structures: `GeomLateral`, `GeomInlineWeir`, `GeomBridge`, `GeomCulvert`, `GeomCulvertGIS`
 - HTAB logic: `GeomHtab`, `GeomHtabUtils`
 - Metadata and reference features: `GeomMetadata`, `GeomReferenceFeatures`
 - Preprocessor helpers: `GeomPreprocessor`
+- Mesh engine selection: `GeomMeshEngine` (native HEC-RAS default; opt-in fast-mesh adapter in `_fast_mesh_engine.py`)
+
+## Mesh Engine Selection (`GeomMeshEngine`)
+
+- `GeomMeshEngine.build_mesh(geometry, dest_folder, engine=...)` always writes a new
+  project copy; the source project is never meshed in place.
+  - `native` (default): copy, optionally run `GeomMesh.generate_all` (`seeds="generated"`),
+    then `GeomPreprocessor.run_geometry_preprocessor`.
+  - `fast-mesh`: explicit opt-in (released engine). It runs `ras-commander-fast-mesh mesh ... --out-dir`
+    as a subprocess, which is allowed because it is not `Ras.exe`. It emits
+    `ExperimentalEngineWarning`.
+  - `auto`: fast-mesh only with a valid approval from `RasEngineQualification`, else native.
+- Executable discovery: `engine_path`, then `RAS_COMMANDER_FAST_MESH_EXE`, the installed wheel,
+  then `PATH`. Never build, download or install the engine at runtime. Log its path at DEBUG
+  only.
+- Branch on `FastMeshEngineError.code` (from `fast-mesh-error/v1`), never on the message.
+  Return the run manifest unchanged.
+- Equivalence is byte equality of the 15 per-area mesh tables
+  (`RasEngineQualification.MESH_TABLES`). Only `hec701-exact` is qualifiable here, and
+  `auto` never selects `ras2025-exact`.
+- Thread count (`threads=` / `FAST_MESH_THREADS`): from `ras-commander-fast-mesh 0.1.1`,
+  fast-mesh defaults to `min(4, logical CPUs)` when `FAST_MESH_THREADS` is unset. Pass
+  `threads=N` to `GeomMeshEngine.build_mesh` (fast-mesh engine only; sets `FAST_MESH_THREADS`
+  for the subprocess only without mutating `os.environ`) or set `FAST_MESH_THREADS` to override
+  it (on `0.1.0`, set `FAST_MESH_THREADS=4` on hosts with 4 or more cores, fewer on smaller
+  hosts). Four threads is typically the best balance of performance and efficiency (typical,
+  not universal; measured on an 8-core Windows host: `84%–98%` of 8-thread speed, `36%–44%`
+  parallel efficiency vs `19%–26%` at 8 threads, because triangulation and HDF5 library writes
+  are serialized while HDF5 chunk precompression runs in parallel). The 15 geometry HDF mesh
+  tables are deterministic across thread counts (verified byte-identical across 1, 2, 4, 6,
+  and 8 threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
+- Agents recommend `RasEngineQualification.validate_mesh` before relying on fast-mesh,
+  keep native as the default unless an approval exists, and suggest an issue or PR, with
+  the gap report, for any gap (see the root `AGENTS.md`, "Experimental Engines").
+
+## Experimental Geometry Preprocessor (`ras-preprocess` / `fast-preprocess`)
+
+- Native HEC-RAS remains the default geometry preprocessor (`engine="native"`). Qualify
+  each model with `GeomPreprocessor.validate_rust_equivalence()` before relying on
+  `ras-preprocess` (`compute_rust_experimental` or `engine="rust"|"auto"`).
+- Thread count (`threads=` / `--threads N` — supported by `compute_rust_experimental()` and
+  `validate_rust_equivalence()`, not `run_geometry_preprocessor(engine="rust"|"auto")`):
+  follow the canonical policy in the root `AGENTS.md` ("Experimental Engines") — typically
+  `threads=6` single-job on 8+ core hosts, or `threads=4` for concurrent batches, small
+  (`< 50k`-cell), or modification-heavy models (`docs/native-engine.md#preprocess-thread-scaling`).
 
 ## Critical Geometry Rules
 
@@ -32,6 +78,22 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Use existing parser and formatter helpers rather than hand-rolling string slicing.
 - Keep bank stations explicit when writing cross-section geometry.
 - When changing HTAB or geometry settings, preserve nearby formatting conventions and required terminators.
+- Write only record keys HEC-RAS reads; check the release's `Ras.exe` keyword table
+  or a native geometry before adding one. HEC-RAS 7.0.2 facts verified by native runs:
+  - Cross-section HTAB is one record, `XS HTab Starting El and Incr=start,incr, count `,
+    after `XS Rating Curve=`. `HTAB Starting El and Incr=` / `HTAB Number of Points=`
+    are not HEC-RAS keys and are ignored; `set_xs_htab_params` migrates them.
+  - Structure HTab records, in order: `BC HTab FreeFlow Pts=`, `BC HTab Sub Flow Curves=`,
+    `BC HTab Sub Flow Pts=` (curve-point counts), `BC HTab HWMax=`, `BC HTab TWMax=`,
+    `BC HTab MaxFlow=`, then `BC Use User HTab Curves=` and `BC User HTab FreeFlow(D)=` /
+    `BC User HTab Sub Curve(D)=`, which describe user-entered rating curves, not counts.
+    `BC Use User HTab Curves=-1` without a user free-flow curve of 2+ points is rejected.
+  - Culvert record fields 7 and 8 are `Chart #` and `Scale#` (`ChartID`/`ScaleID`;
+    `InletType`/`OutletType` are deprecated aliases).
+  - A blank fixed-width field (for example an unset culvert-deck low chord) is a missing
+    value, not an absent one: read it as NaN and write it back as blanks.
+  - `Structures/Attributes` has one row per bridge/culvert, inline, lateral (type 6
+    section) and connection; `Structures/Property Tables` exist for bridges and culverts only.
 - Prefer geometry-specific helper classes over direct text surgery when an existing helper already handles the section.
 
 ## Common Use Cases
@@ -43,6 +105,36 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Structure geometry and metadata: `GeomBridge`, `GeomInlineWeir`, `GeomCulvert`
 - Culvert GIS reconstruction / hydraulic-validity checks: `GeomCulvertGIS`
 - HTAB optimization from results: `GeomHtab`
+
+## 1D authoring: vertical faces, ineffective records, reaches, junctions
+
+- `GeomCrossSection.set_station_elevation` accepts two consecutive points at one
+  station (a vertical face) and writes them in the given order. Stations must be
+  non-decreasing as supplied; decreases and a third point at one station raise
+  before writing. Input is not re-sorted. A bank snap moves both face points.
+- `GeomCrossSection.set_ineffective_flow` creates a missing `#XS Ineff=` record
+  directly after the `#Mann=` data (after `Levee=` when present), before
+  `Bank Sta=`. Header: `#XS Ineff= 2 , 0` (normal, exactly two rows) or
+  `#XS Ineff= N ,-1` (blocked, finite ascending non-overlapping rows), then
+  8-character triplets and `Permanent Ineff=` with right-aligned `T`/`F`.
+  Fields use the shortest text that fits (`210`, `81.9`, `952.5518`), as HEC-RAS
+  writes them. Recreating a removed native record is byte-exact.
+- `GeomNetwork.add_reach` appends `River Reach=<river:16>,<reach:16>`,
+  `Reach XY= n` (16-character fields, two points per line), `Rch Text X Y=`,
+  `Reverse River Text= 0`, a blank line, then node blocks each followed by a
+  blank line. It inserts after the last reach, before `Storage Area=`,
+  `Connection=`, `LCMann` or the global settings records, and appends to an
+  existing `User Specified Reach Order=` list.
+- `GeomNetwork.add_junction` writes `Junct Name=<name:16>`,
+  `Junct Desc=<text>, f1 , f2 , f3 ,f4`, `Junct X Y & Text X Y=`, `Up River,Reach=`
+  / `Dn River,Reach=` (`<river:16>,<reach>` unpadded), and one `Junc L&A=len,angle`
+  per reach on the multi-reach side, before all reach blocks. Only confluences
+  and flow splits are accepted. `get_junctions` reads the blocks back.
+- Removing a reach and junction from `JunctionHydraulics.g02` (6.30) or
+  `Manning'snCalibra.g01` (6.50) and re-adding them reproduces the file byte for
+  byte. HEC-RAS 7.0.2 geometry preprocessing accepted authored vertical faces,
+  created ineffective records and a re-authored reach plus junction
+  (`tests/test_geom_1d_authoring.py`, opt-in integration test).
 
 ## Packed refinement-region audits
 

@@ -27,7 +27,14 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
     metadata = _setup_metadata(monkeypatch)
 
     assert metadata["install_requires"][:3] == ["h5py", "numpy", "pandas"]
-    assert len(metadata["install_requires"]) == 4
+    # The other two are platform-marked binary engines: fast-hdf and taudem-fast
+    # (the RasTauDem default engine; its wheels carry only the executable).
+    assert len(metadata["install_requires"]) == 5
+    assert metadata["install_requires"][3].startswith("ras-commander-fast-hdf>=")
+    assert metadata["install_requires"][4] == (
+        'taudem-fast>=0.1.1,<0.2; (platform_system == "Windows" and platform_machine == "AMD64")'
+        ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+    )
     expected = [
         "psutil>=5.6.6",
         'pywin32>=227; sys_platform == "win32"',
@@ -58,7 +65,7 @@ def test_native_hdf_engine_is_a_core_dependency_on_wheel_platforms(monkeypatch):
               if spec.startswith("ras-commander-fast-hdf")]
     assert len(native) == 1
     requirement = native[0]
-    assert str(requirement.specifier) == "<0.4,>=0.3.0"
+    assert str(requirement.specifier) == "<0.6,>=0.5.0"
     assert requirement.marker is not None
 
     def environment(system, machine, implementation="CPython"):
@@ -78,7 +85,7 @@ def test_native_hdf_engine_is_a_core_dependency_on_wheel_platforms(monkeypatch):
     # The former opt-in extras still resolve (no marker: they request a source
     # build on platforms without wheels).
     for extra in ("fast", "fast-hdf"):
-        assert metadata["extras_require"][extra] == ["ras-commander-fast-hdf>=0.3.0,<0.4"]
+        assert metadata["extras_require"][extra] == ["ras-commander-fast-hdf>=0.5.0,<0.6"]
 
 
 def test_compute_facade_imports_without_full_feature_stack():
@@ -155,6 +162,66 @@ print(json.dumps({
     assert payload["initializer_callable"] is True
 
 
+def test_terrain_and_taudem_import_on_the_core_install():
+    """Issue #942: the core install has neither psutil nor the full stack."""
+    script = r'''
+import importlib.abc
+import json
+import sys
+
+forbidden = {
+    "psutil", "win32api", "win32con", "win32gui", "win32process",
+    "pythoncom", "pywintypes", "clr", "pythonnet",
+    "geopandas", "rasterio", "matplotlib", "scipy", "xarray", "shapely",
+    "pyarrow", "pyproj", "rasterstats", "rtree", "requests", "tqdm",
+    "hms_commander",
+}
+
+class Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".", 1)[0] in forbidden:
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+from ras_commander.terrain import RasTauDem, RasTerrain
+from ras_commander.RasterPerformance import (
+    GeoTiffWriteOptions,
+    ProcessTreeProfiler,
+    get_system_memory_snapshot,
+)
+from ras_commander._optional_deps import OptionalDependencyError
+
+assert "psutil" not in sys.modules
+errors = []
+for call in (get_system_memory_snapshot, ProcessTreeProfiler):
+    try:
+        call()
+    except OptionalDependencyError as exc:
+        errors.append(str(exc))
+print(json.dumps({
+    "classes": [RasTauDem.__name__, RasTerrain.__name__],
+    "options": GeoTiffWriteOptions().compression,
+    "errors": errors,
+}))
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert payload["classes"] == ["RasTauDem", "RasTerrain"]
+    assert payload["options"] == "LZW"
+    assert len(payload["errors"]) == 2
+    for message in payload["errors"]:
+        assert "'psutil'" in message
+        assert 'pip install "ras-commander[compute]"' in message
+
+
 def test_representative_top_level_exports_remain_available():
     from ras_commander import (
         BenefitAreaConfig,
@@ -209,3 +276,99 @@ assert HdfMesh.__name__ == "HdfMesh"
         text=True,
         check=True,
     )
+
+
+def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
+    from packaging.requirements import Requirement
+
+    metadata = _setup_metadata(monkeypatch)
+    assert not any(spec.startswith("ras-commander-fast-dss")
+                   for spec in metadata["install_requires"])
+    extras = metadata["extras_require"]
+    for extra in ("dss", "dss-native", "all"):
+        native = [Requirement(spec) for spec in extras[extra]
+                  if spec.startswith("ras-commander-fast-dss")]
+        assert len(native) == 1, extra
+        requirement = native[0]
+        assert str(requirement.specifier) == "<0.2,>=0.1.2"
+        for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64"),
+                                ("Linux", "aarch64")):
+            assert requirement.marker.evaluate({
+                "platform_python_implementation": "CPython",
+                "platform_system": system,
+                "platform_machine": machine,
+            }), (extra, system, machine)
+        for env in ({"platform_python_implementation": "PyPy",
+                     "platform_system": "Linux", "platform_machine": "x86_64"},
+                    {"platform_python_implementation": "CPython",
+                     "platform_system": "Windows", "platform_machine": "ARM64"},
+                    {"platform_python_implementation": "CPython",
+                     "platform_system": "Linux", "platform_machine": "ppc64le"},
+                    # 0.1.2 publishes no macOS wheels; the optional extra must
+                    # not force an sdist (Rust) build there.
+                    {"platform_python_implementation": "CPython",
+                     "platform_system": "Darwin", "platform_machine": "arm64"},
+                    {"platform_python_implementation": "CPython",
+                     "platform_system": "Darwin", "platform_machine": "x86_64"}):
+            assert not requirement.marker.evaluate(env), (extra, env)
+    # pydsstools stays in dss-native for write_precip_grid_arrays on "java".
+    assert "pydsstools>=3.1.0,<4" in extras["dss-native"]
+    assert "pyjnius" in extras["dss"]
+
+
+def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
+    """The opt-in fast-mesh engine is published on PyPI as Windows x64 and
+    Linux x86_64 wheels, stays out of core install_requires, and is included in
+    ``fast-mesh``, ``full``, and ``all`` with a platform marker."""
+    from packaging.requirements import Requirement
+
+    metadata = _setup_metadata(monkeypatch)
+    extras = metadata["extras_require"]
+    (spec,) = extras["fast-mesh"]
+    requirement = Requirement(spec)
+    assert requirement.name == "ras-commander-fast-mesh"
+    assert str(requirement.specifier) == "<0.2,>=0.1.1"
+    assert requirement.marker is not None
+    assert not any(dep.startswith("ras-commander-fast-mesh") for dep in metadata["install_requires"])
+
+    for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64")):
+        assert requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+    for system, machine in (("Darwin", "arm64"), ("Darwin", "x86_64"),
+                            ("Windows", "ARM64"), ("Linux", "aarch64")):
+        assert not requirement.marker.evaluate({
+            "platform_system": system,
+            "platform_machine": machine,
+        }), (system, machine)
+
+    namespace = runpy.run_path(str(REPO_ROOT / "setup.py"), run_name="setup_inspection")
+    assert namespace["FAST_MESH_PUBLISHED"] is True
+    for name in ("full", "all"):
+        matching = [Requirement(dep) for dep in extras[name]
+                    if dep.startswith("ras-commander-fast-mesh")]
+        assert len(matching) == 1, name
+        assert str(matching[0].specifier) == "<0.2,>=0.1.1"
+        assert matching[0].marker == requirement.marker
+
+
+def test_fast_mesh_published_install_hint_and_repository_status(monkeypatch):
+    """Install errors and gap-report repository metadata reflect the published release."""
+    import pytest
+
+    from ras_commander.geom import _fast_mesh_engine as fm
+
+    assert "pending" not in fm.REPOSITORY_STATUS.lower()
+    assert "until it exists" not in fm.REPOSITORY_STATUS.lower()
+    assert fm.REPOSITORY_URL in fm.REPOSITORY_STATUS
+
+    monkeypatch.delenv(fm.ENV_VAR, raising=False)
+    monkeypatch.setattr(fm, "_installed_executable", lambda: None)
+    monkeypatch.setattr(fm.shutil, "which", lambda _name: None)
+    with pytest.raises(fm.FastMeshNotFoundError) as exc_info:
+        fm.find_executable()
+    message = str(exc_info.value)
+    assert 'pip install "ras-commander[fast-mesh]"' in message
+    assert "pip install ras-commander-fast-mesh" in message
+    assert "once ras-commander-fast-mesh is published" not in message.lower()
