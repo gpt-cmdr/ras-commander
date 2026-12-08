@@ -390,7 +390,7 @@ class GeomCulvertGIS:
                           f"(global XS min {ds_global_min:.2f}, tol {invert_tol} ft)",
             })
 
-            label = GeomCulvertGIS._scale_label(c.get("InletType"), c.get("OutletType"))
+            label = GeomCulvertGIS._scale_label(c.get("ChartID"), c.get("ScaleID"))
             rec_ke = GeomCulvertGIS._recommended_ke(label)
             if rec_ke is None:
                 ke_status, ref = "N/A", "no HDS-5 mapping for inlet"

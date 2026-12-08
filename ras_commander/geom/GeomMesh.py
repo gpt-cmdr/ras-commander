@@ -83,6 +83,7 @@ from ..fast_hdf import release_native_sessions
 from .._gdal_runtime import (
     configure_hecras_gdal_runtime,
     configure_rasmapper_gdal_bridge,
+    preserved_gdal_process_environment,
 )
 from .._geometry_association import (
     GEOMETRY_ASSOCIATION_FIELDS,
@@ -92,6 +93,7 @@ from .._geometry_association import (
     landcover_association_diagnostic,
     read_geometry_association,
     resolve_association_attr_path as _shared_resolve_association_attr_path,
+    validate_geometry_extents_for_2d_classification,
 )
 from ..LoggingConfig import get_logger
 from ._breakline_controls import _protection_radius_flag
@@ -188,26 +190,60 @@ def _load_dlls(hecras_dir: Optional[str | Path] = None) -> None:
         hecras_dir = _find_hecras_dir()
     hecras_dir = str(hecras_dir)
 
-    if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
-        raise RuntimeError(
-            "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
-            "could not be initialized."
-        )
+    # HEC-RAS GDAL environment is needed only while the assemblies load;
+    # restore it so later GDAL/PROJ bindings keep their own PROJ data.
+    with preserved_gdal_process_environment():
+        if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
+            raise RuntimeError(
+                "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
+                "could not be initialized."
+            )
 
-    if hecras_dir not in sys.path:
-        sys.path.insert(0, hecras_dir)
+        if hecras_dir not in sys.path:
+            sys.path.insert(0, hecras_dir)
 
-    for dep in _DEPS:
-        dll = os.path.join(hecras_dir, f"{dep}.dll")
-        try:
-            clr.AddReference(dll)
-        except Exception as exc:
-            if dep == "RasMapperLib":
-                raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
-            logger.warning(f"Could not load {dep}.dll: {exc}")
+        for dep in _DEPS:
+            dll = os.path.join(hecras_dir, f"{dep}.dll")
+            try:
+                clr.AddReference(dll)
+            except Exception as exc:
+                if dep == "RasMapperLib":
+                    raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
+                logger.warning(f"Could not load {dep}.dll: {exc}")
 
     _dlls_loaded = True
     logger.debug("RasMapperLib DLLs loaded")
+
+
+def _run_geometry_association_command(
+    hdf_path: Path,
+    command_paths: dict[str, Path],
+    hecras_dir: str | Path | None = None,
+) -> None:
+    """Run ``SetGeometryAssociationCommand`` in the isolated RASMapper worker.
+
+    ``command_paths`` maps command property names, such as
+    ``TerrainFilename``, to existing artifact paths. The worker process loads
+    HEC-RAS's own HDF5 runtime, not the HDF5 build bundled with h5py.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("GeomMesh requires Windows (RasMapperLib is Windows-only)")
+    from .._landcover_native import run_rasmapper_request
+
+    install = Path(hecras_dir) if hecras_dir is not None else _find_hecras_dir()
+    hdf_path = Path(hdf_path).absolute()
+    run_rasmapper_request(
+        install,
+        "set_geometry_association",
+        {
+            "geometry_hdf_path": str(hdf_path),
+            "properties": {
+                name: str(Path(path).absolute())
+                for name, path in command_paths.items()
+            },
+        },
+        cwd=hdf_path.parent,
+    )
 
 
 def _imports():
@@ -1247,7 +1283,8 @@ def _iter_bc_flow_area_groups(hf):
     Used only by :meth:`GeomMesh.fix_bc_conflicts`. HEC-RAS does not write
     per-area ``BC Lines`` groups (it keeps 2D BC lines in
     ``Geometry/Boundary Condition Lines``, read by
-    :meth:`GeomMesh.detect_bc_conflicts`), so real files yield nothing here.
+    :meth:`GeomMesh.detect_bc_conflicts`); ``fix_bc_conflicts`` rejects files
+    whose global table holds BC lines before calling this helper.
     """
     root_key = "Geometry/2D Flow Areas"
     if root_key not in hf:
@@ -1336,6 +1373,17 @@ def _read_bc_lines_by_area(hf) -> dict[str, list]:
             }
         )
     return by_area
+
+
+def _global_bc_line_count(hf) -> int:
+    """Number of BC lines in ``Geometry/Boundary Condition Lines`` (0 if absent)."""
+    if _BC_LINES_GROUP not in hf:
+        return 0
+    group = hf[_BC_LINES_GROUP]
+    if "Attributes" not in group:
+        return 0
+    shape = group["Attributes"].shape
+    return int(shape[0]) if shape else 0
 
 
 def _read_normal_depth_bc_lines(hf) -> set:
@@ -1851,10 +1899,18 @@ def _decode_hdf_text(value: Any) -> str:
 def _read_mesh_metadata_from_text(
     geom_text_path: Path,
 ) -> dict[str, dict[str, float | int | None]]:
-    """Read per-2D-area mesh seed count and spacing from geometry text."""
+    """Read per-2D-area mesh seed count and spacing from geometry text.
+
+    Only 2D flow areas are returned. A 1D storage area (``Storage Area
+    Is2D=0``) can keep point-generation data and computation points from an
+    earlier 2D definition; HEC-RAS never compiles it into
+    ``Geometry/2D Flow Areas``, so it is excluded. Blocks without an ``Is2D``
+    record keep the previous behavior.
+    """
     text = geom_text_path.read_text(encoding="utf-8", errors="replace")
     metadata: dict[str, dict[str, float | int | None]] = {}
     current_area: str | None = None
+    not_2d: set[str] = set()
 
     for line in text.splitlines():
         if line.startswith("Storage Area="):
@@ -1870,6 +1926,17 @@ def _read_mesh_metadata_from_text(
             continue
 
         if current_area is None:
+            continue
+
+        if line.startswith("Storage Area Is2D="):
+            try:
+                is_2d = int(line.split("=", 1)[1].strip()) == -1
+            except ValueError:
+                is_2d = False
+            if is_2d:
+                not_2d.discard(current_area)
+            else:
+                not_2d.add(current_area)
             continue
 
         if line.startswith("Storage Area Point Generation Data="):
@@ -1888,7 +1955,7 @@ def _read_mesh_metadata_from_text(
             except (IndexError, ValueError):
                 metadata[current_area]["seed_count"] = None
 
-    return metadata
+    return {name: area for name, area in metadata.items() if name not in not_2d}
 
 
 def _read_mesh_metadata_from_hdf(
@@ -3002,6 +3069,7 @@ def _audit_domain_containment_hdf(
     mesh_name: str,
     base_cell_spacing: float,
     strict_refinement_containment: bool = False,
+    allow_boundary_connections: bool = False,
 ) -> DomainContainmentResult:
     """Audit mesh-owned features against a one-cell inward domain buffer."""
     import h5py
@@ -3014,6 +3082,7 @@ def _audit_domain_containment_hdf(
     if perimeter.is_empty or not perimeter.is_valid or perimeter.area <= 0:
         raise RuntimeError(f"2D flow area {mesh_name!r} has an invalid HDF perimeter")
     admissible = perimeter.buffer(-spacing)
+    boundary_band = perimeter.buffer(spacing)
     if admissible.is_empty or not admissible.is_valid or admissible.area <= 0:
         raise RuntimeError(
             f"Inward buffer of {spacing:g} project units empties or invalidates "
@@ -3022,12 +3091,19 @@ def _audit_domain_containment_hdf(
 
     collections: list[tuple[str, list[dict[str, Any]]]] = []
     with h5py.File(str(hdf_path), "r") as hdf:
-        collections.append(
-            (
-                "breakline",
-                _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines"),
-            )
-        )
+        # Breaklines form one geometry-wide collection with no area column.
+        # A breakline disjoint from this perimeter belongs to another 2D area
+        # and is not a feature of this mesh; unreadable rows still fail closed.
+        breaklines = [
+            feature
+            for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")
+            if feature["geometry"] is None
+            or feature["parse_error"]
+            or feature["geometry"].is_empty
+            or not feature["geometry"].is_valid
+            or feature["geometry"].intersects(perimeter)
+        ]
+        collections.append(("breakline", breaklines))
         collections.append(
             (
                 "refinement_region",
@@ -3062,6 +3138,15 @@ def _audit_domain_containment_hdf(
             if geometry is not None and not reason:
                 if geometry.is_empty or not geometry.is_valid:
                     reason = "invalid_or_empty_geometry"
+                elif (
+                    allow_boundary_connections
+                    and feature_type == "structure"
+                    and "connection" in str(feature["structure_type"]).lower()
+                ):
+                    # SA/2D connections are authored on the perimeter. When
+                    # allowed, they need only lie within one cell of the area.
+                    if not boundary_band.covers(geometry):
+                        reason = "outside_one_cell_boundary_band"
                 elif (
                     (feature_type != "refinement_region" or strict_refinement_containment)
                     and not admissible.covers(geometry)
@@ -3461,6 +3546,41 @@ def _validate_omitted_geometry_associations(
                 f"on {hdf_path}: {field['filename_attr']} was {before_pair!r} "
                 f"and became {after_pair!r}."
             )
+
+
+def _set_rasgeometry_associations(
+    hdf_path: Path,
+    resolved_paths: Mapping[str, Path],
+    hecras_dir: str | Path | None = None,
+) -> None:
+    """Set associations that only RasMapperLib's ``RASGeometry`` exposes.
+
+    Runs in the isolated RASMapper worker, like
+    ``_run_geometry_association_command``: the worker opens ``RASGeometry``
+    on the geometry HDF and assigns a ``LandCoverLayer`` built from each
+    path. The setter's ``WriteParameters()`` reports write errors only to the
+    RAS Mapper status bar, so the caller must read the attributes back.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("GeomMesh requires Windows (RasMapperLib is Windows-only)")
+    from .._landcover_native import run_rasmapper_request
+
+    install = Path(hecras_dir) if hecras_dir is not None else _find_hecras_dir()
+    hdf_path = Path(hdf_path).absolute()
+    run_rasmapper_request(
+        install,
+        "set_geometry_layers",
+        {
+            "geometry_hdf_path": str(hdf_path),
+            "layers": {
+                _GEOMETRY_ASSOCIATION_FIELDS[key]["geometry_property"]: str(
+                    Path(path).absolute()
+                )
+                for key, path in resolved_paths.items()
+            },
+        },
+        cwd=hdf_path.parent,
+    )
 
 
 def _normalise_polygon_coords(polygon) -> "numpy.ndarray":
@@ -3958,6 +4078,46 @@ def _validated_computation_points(computation_points, perimeter):
     return points
 
 
+_PREMESH_POLICIES = ("strict", "warn")
+
+
+def _check_premesh_policy(premesh_policy: str) -> str:
+    """Validate a pre-mesh containment policy name."""
+    if premesh_policy not in _PREMESH_POLICIES:
+        raise ValueError(
+            f"premesh_policy must be one of {_PREMESH_POLICIES}, got {premesh_policy!r}"
+        )
+    return premesh_policy
+
+
+def _apply_premesh_policy(containment, premesh_policy: str, result, stage: str) -> bool:
+    """Return True when meshing may continue after a containment audit.
+
+    ``"strict"`` continues only on a passing audit. ``"warn"`` logs each
+    violation as a warning, records it on ``result.premesh_warnings`` and
+    continues; HEC-RAS preprocessing remains the authority on the mesh.
+    """
+    if containment:
+        return True
+    if premesh_policy != "warn":
+        return False
+    logger.warning(
+        "[%s] premesh_policy='warn': continuing past %d pre-mesh containment "
+        "violation(s) at %s",
+        containment.mesh_name, len(containment.violations), stage,
+    )
+    for violation in containment.violations:
+        record = dict(violation.to_dict(), stage=stage)
+        result.premesh_warnings.append(record)
+        logger.warning(
+            "[%s] pre-mesh %s %s (index %s): %s",
+            containment.mesh_name, violation.feature_type,
+            violation.feature_name or "<unnamed>", violation.feature_index,
+            violation.reason,
+        )
+    return True
+
+
 class GeomMesh:
     """
     Headless 2D mesh generation, repair, and BC conflict resolution.
@@ -4026,6 +4186,7 @@ class GeomMesh:
         recompile_via_rasexe: bool = False,
         strict_refinement_containment: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
     ) -> DomainContainmentResult:
         """Audit mesh features before point generation.
 
@@ -4043,6 +4204,12 @@ class GeomMesh:
         ``generate()`` removes native points outside the 2D area. Set
         ``strict_refinement_containment=True`` to apply the earlier one-cell
         inward margin to regions as well.
+
+        Breaklines are a geometry-wide collection; only those that intersect
+        the selected perimeter are audited, so another 2D area's breaklines do
+        not fail this area. ``allow_boundary_connections=True`` admits SA/2D
+        connection centerlines authored on the perimeter: they must then lie
+        within one base cell of the 2D area instead of one cell inside it.
 
         This read-only check is cross-platform and does not load RasMapperLib.
         A missing, stale, malformed, or ambiguous geometry HDF fails closed.
@@ -4100,6 +4267,7 @@ class GeomMesh:
             mesh_name,
             cell_size,
             strict_refinement_containment=strict_refinement_containment,
+            allow_boundary_connections=allow_boundary_connections,
         )
 
     @staticmethod
@@ -5436,8 +5604,9 @@ class GeomMesh:
 
         Returns:
             Dict with keys ``terrain_hdf_path``, ``landcover_hdf_path``,
-            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``, matching
-            ``*_layer_name`` keys, and ``si_units``.
+            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``,
+            ``percent_impervious_hdf_path``, matching ``*_layer_name`` keys,
+            and ``si_units``.
         """
         hdf_path = _resolve_geom_hdf_path(
             geom_number,
@@ -5458,13 +5627,25 @@ class GeomMesh:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers to an existing geometry HDF.
 
         This wraps RasMapperLib's ``SetGeometryAssociationCommand`` and writes
         attributes under ``/Geometry`` in the compiled ``.g##.hdf``. It does
-        not create or refresh a missing geometry HDF.
+        not create or refresh a missing geometry HDF. The command runs in a
+        separate Python process that loads the HDF5 runtime from the HEC-RAS
+        ``bin64`` folder, so an HDF5 library already loaded by h5py in the
+        calling process does not affect it.
+
+        ``SetGeometryAssociationCommand`` has no % Impervious slot, so
+        ``percent_impervious_hdf_path`` is set through RasMapperLib's
+        ``RASGeometry.PercentImperviousLayer``, the property that holds RAS
+        Mapper's % Impervious association. Its setter saves every
+        ``/Geometry`` association; with ``validate=True`` the read-back
+        confirms the supplied path and that omitted associations are
+        unchanged.
 
         Args:
             geom_number: Geometry number, .g## text path, or .g##.hdf path.
@@ -5479,6 +5660,13 @@ class GeomMesh:
             ras_object (RasPrj, optional): Optional RasPrj instance for geometry-number lookup.
             validate: Re-read ``/Geometry`` attributes after execution and
                 verify supplied paths were persisted.
+            percent_impervious_hdf_path: Land-cover HDF whose
+                ``Percent Impervious`` variable supplies per-cell impervious
+                percentages. It may be the same file as
+                ``landcover_hdf_path``. HEC-RAS writes the per-cell values to
+                ``/Geometry/2D Flow Areas/<area>/Percent Impervious`` when
+                property tables are next recomputed, for example with
+                ``RasMap.recompute_property_tables()``.
 
         Returns:
             Path to the existing geometry HDF that was updated.
@@ -5494,6 +5682,7 @@ class GeomMesh:
             "landcover_hdf_path": landcover_hdf_path,
             "infiltration_hdf_path": infiltration_hdf_path,
             "sediment_soils_hdf_path": sediment_soils_hdf_path,
+            "percent_impervious_hdf_path": percent_impervious_hdf_path,
         }
         if all(path is None for path in supplied.values()):
             raise ValueError("Provide at least one geometry association path.")
@@ -5522,21 +5711,33 @@ class GeomMesh:
             resolve_paths=False,
         )
 
-        _load_dlls(hecras_dir)
-        from RasMapperLib.Scripting import SetGeometryAssociationCommand  # type: ignore
+        command_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
+        }
+        geometry_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if key not in command_paths
+        }
+        if geometry_paths:
+            # HEC-RAS prepares per-cell impervious values from the global
+            # /Geometry extents. Check them before anything is written, so a
+            # rejected request leaves every association unchanged.
+            validate_geometry_extents_for_2d_classification(hdf_path)
 
-        cmd = SetGeometryAssociationCommand()
-        cmd.GeometryFilename = str(hdf_path)
-        for key, resolved_path in resolved_paths.items():
-            command_property = _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
-            setattr(cmd, command_property, str(resolved_path))
-
-        try:
-            cmd.Execute(None)
-        except Exception as exc:
-            raise RuntimeError(
-                f"SetGeometryAssociationCommand failed for {hdf_path.name}: {exc}"
-            ) from exc
+        if command_paths:
+            _run_geometry_association_command(
+                hdf_path,
+                {
+                    _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]: path
+                    for key, path in command_paths.items()
+                },
+                hecras_dir,
+            )
+        if geometry_paths:
+            _set_rasgeometry_associations(hdf_path, geometry_paths, hecras_dir)
 
         if validate:
             _validate_geometry_association(hdf_path, resolved_paths)
@@ -5792,6 +5993,7 @@ class GeomMesh:
         max_parent_seed_loss_fraction: float = 0.001,
         max_area_loss_fraction: float = 0.001,
         allow_extended_connection_support: bool = False,
+        seed_only: bool = False,
     ) -> ComputationPointRepairPlan:
         """Preview bounded native repair of supplied seeds without changing text.
 
@@ -5819,6 +6021,15 @@ class GeomMesh:
                 repair, between zero and one; default 0.001 (0.1 percent).
             allow_extended_connection_support: Audit verified extended connection
                 footprints as supported by GeomLateral.classify_connections.
+            seed_only: Edit seeds only and validate at the area's own face-length
+                ratio. The perimeter is never changed. MaxFaces repairs add midpoint
+                seeds as in the default mode. A FacePerimeterConnectionError removes
+                the supplied seeds that native ``BadIndexes`` names, within
+                ``max_parent_seed_loss_fraction``. The repair fails when native
+                reports none. The ratio is the area's ``2D Face Min Length Ratio``,
+                or 0.05, the HEC-RAS default, when the text sets none.
+                ``evidence["ratio_source"]`` records the source. Default False: the
+                three-ratio ladder and perimeter repairs are unchanged.
 
         Returns:
             Identity-bound plan with original/final seeds, removed vertices,
@@ -5837,6 +6048,7 @@ class GeomMesh:
         return _plan(
             geom_number, computation_points, mesh_name, mesh_index, hecras_dir, ras_object,
             max_parent_seed_loss_fraction, max_area_loss_fraction, allow_extended_connection_support,
+            seed_only=seed_only,
         )
 
     @staticmethod
@@ -6066,6 +6278,9 @@ class GeomMesh:
         robustness_screening: bool = False,
         require_complete_products: bool = False,
         grid_anchor: Optional[Union[GridAnchor, Tuple[float, float]]] = None,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
+        premesh_policy: str = "strict",
     ) -> MeshResult:
         """
         Generate or regenerate a 2D mesh headlessly via text-first workflow.
@@ -6117,6 +6332,10 @@ class GeomMesh:
                 ratio is written to geometry text and the Mapper workspace.
                 Native geometry preprocessing remains the validation step.
             max_iterations: Maximum fix-and-retry attempts.
+            max_midpoint_attempts: Nonnegative integer limit on successful
+                midpoint insertion rounds across the repair loop (default 5).
+                Zero skips midpoint repair. No-point rounds can escalate the
+                ratio immediately. The overall max_iterations limit still applies.
             hecras_dir: HEC-RAS installation whose RasMapperLib to load
                 (6.0 or later). Defaults to the newest installed release
                 found, regardless of the project's version.
@@ -6141,6 +6360,18 @@ class GeomMesh:
             strict_refinement_containment: If True, retain the earlier one-cell
                 inward margin for regions. False permits valid region extents
                 across or outside the perimeter, as RAS Mapper does.
+            allow_boundary_connections: If True, SA/2D connection centerlines
+                authored on the perimeter pass the containment gate when they
+                lie within one base cell of the 2D area (default False keeps
+                the one-cell inward margin).
+            premesh_policy: What to do with features that fail the pre-mesh
+                containment gate after ``allow_boundary_connections`` is
+                applied. ``"strict"`` (default) refuses the area. ``"warn"``
+                logs every violation as a warning, records it in
+                ``MeshResult.premesh_warnings`` and continues, leaving HEC-RAS
+                to accept or reject the mesh during preprocessing. Use it for
+                geometries HEC-RAS accepts with breaklines or structures near
+                the perimeter, or with 1-point breaklines.
             robustness_screening: Opt-in ras-commander optimization (default False).
                 Screen requested/accepted ratios, 0.05 and 0.1 with saved-point,
                 region-edge and unconstrained variants. Retain region seeds and
@@ -6172,20 +6403,32 @@ class GeomMesh:
             supply an initialized project with a referencing plan.
 
         Raises:
-            ValueError: The face-length ratio is not positive and finite.
-            TypeError: ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
+            ValueError: The face-length ratio is not positive and finite, or
+            ValueError: The face-length ratio is not positive and finite,
+                max_midpoint_attempts is negative, or ``premesh_policy``
+                is not ``"strict"`` or ``"warn"``.
+            TypeError: max_midpoint_attempts is not an integer (booleans excluded),
+                or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
                 returns ``status="exception"`` with the reason.)
             RuntimeError: A perimeter repair handoff or subsequent mesh retry
                 fails, chained to the original mesh repair reason. Retries
                 share the existing ``max_iterations`` bound.
         """
+        _check_premesh_policy(premesh_policy)
+        if isinstance(max_midpoint_attempts, bool) or not isinstance(max_midpoint_attempts, int):
+            raise TypeError("max_midpoint_attempts must be a nonnegative integer")
+        if max_midpoint_attempts < 0:
+            raise ValueError("max_midpoint_attempts must be nonnegative")
+
         geom_path = _resolve_geom_text_path(geom_number, ras_object)
 
         result = MeshResult(
             mesh_name=mesh_name or f"<index {mesh_index}>",
             status="error",
             geom_text_path=str(geom_path),
+            max_midpoint_attempts=max_midpoint_attempts,
+            premesh_policy=premesh_policy,
         )
 
         min_face_length_ratio = _normalize_positive_value(
@@ -6282,12 +6525,15 @@ class GeomMesh:
                 or list(_read_mesh_metadata_from_hdf(hdf_path))[mesh_index],
                 float(cell_size),
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
             )
             result.domain_containment = domain_containment
             result.mesh_name = domain_containment.mesh_name
             mesh_name = domain_containment.mesh_name
             result.geom_hdf_path = str(hdf_path)
-            if not domain_containment:
+            if not _apply_premesh_policy(
+                domain_containment, premesh_policy, result, "initial"
+            ):
                 preview = ", ".join(
                     f"{item.feature_type}:{item.feature_name or item.feature_index}"
                     for item in domain_containment.violations[:5]
@@ -6465,9 +6711,12 @@ class GeomMesh:
                 containment = _audit_domain_containment_hdf(
                     hdf_path, mesh_name, float(cell_size),
                     strict_refinement_containment=strict_refinement_containment,
+                    allow_boundary_connections=allow_boundary_connections,
                 )
                 result.domain_containment = containment
-                if not containment:
+                if not _apply_premesh_policy(
+                    containment, premesh_policy, result, "after_perimeter_repair"
+                ):
                     raise RuntimeError("Repaired perimeter failed mesh-feature containment")
                 # Every object loaded from the old HDF must be replaced before
                 # computing or saving another mesh; candidate-only retries are stale.
@@ -6524,7 +6773,6 @@ class GeomMesh:
             ratio_idx = 0
             tier4_count = 0
             midpoint_attempts = 0
-            MAX_MIDPOINT_ATTEMPTS = 5
             duplicate_tolerances = [
                 max(cell_size * 1e-8, 1e-6),
                 max(cell_size * 1e-6, 1e-4),
@@ -6750,7 +6998,7 @@ class GeomMesh:
                 # MaxFaces → add midpoint seeds at current ratio
                 if (
                     state_val == max_faces_val
-                    and midpoint_attempts < MAX_MIDPOINT_ATTEMPTS
+                    and midpoint_attempts < max_midpoint_attempts
                 ):
                     seeds_list = [
                         current_seeds_pm[i]
@@ -6878,6 +7126,9 @@ class GeomMesh:
         strict_refinement_containment: bool = False,
         robustness_screening: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
+        premesh_policy: str = "strict",
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
 
@@ -6907,12 +7158,25 @@ class GeomMesh:
                 constraints (RAS Mapper compatibility); defaults to False.
             strict_refinement_containment: Apply the old inward region margin;
                 defaults to False.
+            allow_boundary_connections: Forward the boundary-connection
+                allowance described by generate(); defaults to False.
+            premesh_policy: Forward the pre-mesh containment policy described
+                by generate(): ``"strict"`` (default) or ``"warn"``.
             robustness_screening: Forward the opt-in screening described by
                 generate(). Currently requires a single 2D flow area.
+            max_midpoint_attempts: Forward the midpoint repair budget
+                described by generate() to every 2D flow area (default 5).
 
         Returns:
             List of MeshResult, one per 2D flow area.
+
+        Raises:
+            ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``.
+                Checked before native libraries load or the compiled
+                geometry HDF is refreshed, and even when the geometry has
+                no 2D flow areas.
         """
+        _check_premesh_policy(premesh_policy)
         text_path = _resolve_geom_text_path(geom_number, ras_object=ras_object)
         _load_dlls(hecras_dir)
         ns = _imports()
@@ -6946,6 +7210,9 @@ class GeomMesh:
                 recompile_via_rasexe=recompile_via_rasexe,
                 refinement_region_constraints=refinement_region_constraints,
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
+                max_midpoint_attempts=max_midpoint_attempts,
+                premesh_policy=premesh_policy,
                 robustness_screening=robustness_screening,
                 _require_current_hdf=False,
                 require_complete_products=require_complete_products,
@@ -7042,12 +7309,14 @@ class GeomMesh:
         Detect and fix BC conflicts by trimming overlapping BC endpoints.
 
         .. warning::
-            This method reads and writes the old per-area
+            This method reads and writes only the old per-area
             ``Geometry/2D Flow Areas/<area>/BC Lines`` layout. HEC-RAS 6.x and
             7.x geometry HDFs store 2D boundary condition lines in
-            ``Geometry/Boundary Condition Lines`` instead, so on those files it
-            finds no conflicts and changes nothing (an empty ``BCFixResult``).
-            Use :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
+            ``Geometry/Boundary Condition Lines`` instead. When that table
+            holds any BC line, this method raises ``NotImplementedError``
+            before reading or writing anything, in dry-run mode too, rather
+            than return a misleading empty ``BCFixResult``. Use
+            :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
             6.x/7.x geometry.
 
         Prefers trimming Normal Depth BCs (least sensitive to endpoint placement).
@@ -7064,6 +7333,11 @@ class GeomMesh:
 
         Returns:
             BCFixResult with conflicts_found, conflicts_fixed, unresolvable.
+
+        Raises:
+            NotImplementedError: ``Geometry/Boundary Condition Lines`` holds
+                one or more BC lines (the layout HEC-RAS writes). The file is
+                left unchanged; use :meth:`detect_bc_conflicts` for detection.
         """
         import h5py
         from math import hypot
@@ -7075,6 +7349,18 @@ class GeomMesh:
         geom_hdf_path = str(geom_hdf_path)
         area_results = []
         with h5py.File(geom_hdf_path, "r") as hf:
+            global_count = _global_bc_line_count(hf)
+            if global_count:
+                raise NotImplementedError(
+                    f"fix_bc_conflicts cannot repair {geom_hdf_path}: its "
+                    f"{global_count} BC line(s) are stored in "
+                    f"'{_BC_LINES_GROUP}', the layout HEC-RAS writes, and this "
+                    "method only reads and writes per-area "
+                    "'Geometry/2D Flow Areas/<area>/BC Lines' groups. No "
+                    "conflict assessment or repair was performed and the file "
+                    "is unchanged. Use GeomMesh.detect_bc_conflicts() to "
+                    "detect conflicts in this layout."
+                )
             for area_group in _iter_bc_flow_area_groups(hf):
                 bcs = _read_bc_features(area_group, ShapelyLine)
                 if not bcs:
