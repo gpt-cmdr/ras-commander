@@ -215,7 +215,10 @@ def test_malformed_present_data(data_file, monkeypatch, damage):
     "method", [HdfBndry.get_initial_condition_points, HdfXsec.get_blocked_obstructions]
 )
 def test_required_new_capability_or_explicit_refusal(data_file, monkeypatch, method):
-    import ras_commander_fast_hdf as native
+    try:
+        import ras_commander_fast_hdf as native
+    except ImportError:  # no wheel for this platform: required mode must refuse
+        native = None
 
     monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "h5py")
     expected = method(data_file)
@@ -233,6 +236,7 @@ def test_required_new_capability_or_explicit_refusal(data_file, monkeypatch, met
 
 
 def test_required_existing_observation_and_steady_routes(data_file, monkeypatch):
+    pytest.importorskip("ras_commander_fast_hdf")
     for method, args in [
         (HdfResultsPlan.get_observed_timeseries, ()),
         (
