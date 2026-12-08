@@ -3288,12 +3288,15 @@ def get_ras_exe(ras_version=None):
 AVAILABLE_TEMPLATE_VERSIONS = ("6.6", "7.0")
 
 
+@log_call
 def create_project_from_template(
     dest_dir: Union[str, Path],
     project_name: str = "Project",
     version: str = "7.0",
     target_crs: Optional[Any] = None,
     overwrite: bool = False,
+    *,
+    include_unsteady_plan: bool = False,
 ) -> Path:
     """
     Create a new HEC-RAS project from a bundled, terrain-stripped seed template.
@@ -3329,6 +3332,9 @@ def create_project_from_template(
             the template default.
         overwrite: If False (default) and ``{project_name}.prj`` already exists in
             ``dest_dir``, raise ``FileExistsError``.
+        include_unsteady_plan: Include plan 01 with an empty unsteady-flow
+            file for geometry 01. Available for the 7.0 template. Set the
+            simulation dates, intervals, and boundary conditions for your run.
 
     Returns:
         Path to the created HEC-RAS project (``.prj``) file.
@@ -3354,6 +3360,9 @@ def create_project_from_template(
             f"Bundled template directory not found: {template_dir}"
         )
 
+    if include_unsteady_plan and version != "7.0":
+        raise ValueError("The unsteady plan seed requires template version 7.0")
+
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3363,6 +3372,12 @@ def create_project_from_template(
             f"Project '{project_name}.prj' already exists in {dest_dir}. "
             f"Pass overwrite=True to replace it."
         )
+
+    if include_unsteady_plan and not overwrite:
+        for suffix in ("p01", "u01"):
+            destination = new_prj.with_suffix(f".{suffix}")
+            if destination.exists():
+                raise FileExistsError(f"Unsteady seed destination exists: {destination}")
 
     # 1. Copy + rename the TEMPLATE.* component files (.prj/.g01/.g01.hdf/.rasmap).
     #    HEC-RAS references components by extension (g01, p01), so a shared
@@ -3392,6 +3407,19 @@ def create_project_from_template(
     if hec_prj and hec_prj.exists():
         txt = hec_prj.read_text(encoding="utf-8", errors="replace")
         txt = txt.replace("Proj Title=TEMPLATE", f"Proj Title={project_name}", 1)
+        if include_unsteady_plan:
+            for suffix in ("p01", "u01"):
+                source = template_dir / f"UNSTEADY.{suffix}"
+                _write_ras_text(
+                    dest_dir / f"{project_name}.{suffix}",
+                    source.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            txt = txt.replace(
+                "Geom File=g01\n",
+                "Current Plan=p01\nGeom File=g01\nUnsteady File=u01\nPlan File=p01\n",
+                1,
+            )
         _write_ras_text(hec_prj, txt, encoding="utf-8")
 
     # 4. Rewrite the .rasmap geometry filename references so RASMapper resolves

@@ -107,6 +107,7 @@ jobs:
           tests/test_ras_terrain_create_hdf.py
           tests/test_rasbco_logging.py
           tests/test_geom_text_footprint.py
+          tests/test_create_project_from_template.py
           tests/terrain_export_host_test.py
           tests/test_hdf_stored_data_readers.py -q
       - name: Check USGS Water Data translation without live HTTP

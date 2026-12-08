@@ -9,7 +9,7 @@ See [Example Projects](example-projects.md) for the CRS-valid source catalog and
 !!! tip "New here? Start with the 100s."
     Run **100 → 101 → 110** for the core initialize → inspect → execute loop, then branch into the series that matches your work: **200s** geometry & calibration, **300s** unsteady & DSS, **400s** HDF results, **900s** data integration & forecasting.
 
-*146 notebooks indexed - 135 with runtime data, 11 without.*
+*147 notebooks indexed - 136 with runtime data, 11 without.*
 
 ## Selected Workflow Contracts
 
@@ -368,6 +368,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [235 - Clip a Texas FEMA eBFE Model to One NWM Reach](../notebooks/235_1d_breakout_model.md)<br>Classify real NOAA NWM v3 reaches against the Shiloh Branch eBFE footprint, retain 10% upstream and 25% downstream hydraulic buffers around feature 5790868, rasterize a stricter one-cross-section-overlap export domain, and compare the independent breakout to the source model. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/235_1d_breakout_model.ipynb) | N/A |
 | [236 - Build a Texas FEMA eBFE Breakout from Adjacent Main-Stem Models](../notebooks/236_multi_model_1d_breakout_planning.md)<br>Catalog and join two adjacent Walnut Creek FEMA eBFE main-stem projects for NOAA NWM feature 5790954, write an independent restationed HEC-RAS project, retain source-block provenance, and visually verify the centerline seam, computational/export domains, two-pass flow-path finalization, inherited geometry diagnostics, and retained-section hydraulic response against both original plans. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/236_multi_model_1d_breakout_planning.ipynb) | 42 s |
 | [237 - Hydraulic subdomains: split a rain-on-grid parent at normal-depth locations](../notebooks/237_hydraulic_subdomain_breakout.md)<br>In the delivered HEC-RAS 6.4.1, delineate TauDEM stream links on the FEMA eBFE Salt Draw terrain, find normal-depth split lines that hold in both the 1% and 0.2% AEP parent runs across the whole HUC, nest them into tiered hydraulic subdomains, then cut, author, validate and run a headwater and a larger main-stem subdomain as exact-cell breakouts and compare them with the parent; compare walled closed edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and compare runtime with the parent at 2 cores. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/237_hydraulic_subdomain_breakout.ipynb) | 54.6 min |
+| [238 - Build and run BLE-style 2D meshes with TauDEM-fast](../notebooks/238_taudem_fast_ble_mesh.md)<br>Delineate a public Bald Eagle Creek headwater with TauDEM-fast, build both fast-mesh profiles from one perimeter and stream breakline, and compare locked-mesh retention, volume accounting, and maximum cell depths in HEC-RAS 7.0.2. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/238_taudem_fast_ble_mesh.ipynb) | 7.1 min |
 
 ## 300s - Unsteady Flow & DSS
 

@@ -1883,6 +1883,57 @@ notebooks:
   excluded: false
   code_cells: 27
   executed_cells: 27
+- id: 238_taudem_fast_ble_mesh
+  filename: 238_taudem_fast_ble_mesh.ipynb
+  title: Build and run BLE-style 2D meshes with TauDEM-fast
+  series: 200
+  series_name: Geometry & Calibration
+  summary: Delineate a public Bald Eagle Creek headwater with TauDEM-fast, build both fast-mesh profiles
+    from one perimeter and stream breakline, and compare locked-mesh retention, volume accounting, and
+    maximum cell depths in HEC-RAS 7.0.2.
+  tags:
+  - 2d
+  - taudem
+  - fast-mesh
+  - breaklines
+  - rain-on-grid
+  - atlas14
+  difficulty: advanced
+  est_runtime: 1-2 min (cached example archive)
+  data_project: BaldEagleCrkMulti2D
+  functions_used:
+  - GeomBcLines.add_bc_lines
+  - GeomMeshEngine.build_mesh
+  - GeomMeshEngine.is_fast_mesh_available
+  - GeomStorage.replace_breaklines
+  - GeomStorage.set_2d_flow_area_perimeter
+  - HdfMesh.get_mesh_cell_polygons
+  - HdfResultsMesh.get_mesh_max_depth
+  - HdfResultsPlan.get_compute_messages
+  - HdfResultsPlan.get_runtime_data
+  - HdfResultsPlan.get_volume_accounting
+  - RasCmdr.compute_plan
+  - RasEngineQualification.compare_mesh_tables
+  - RasExamples.extract_project
+  - RasMap.add_terrain_layer
+  - RasMap.ensure_results_plan_layer
+  - RasMap.set_current_view
+  - RasMap.set_geometry_layer_visibility
+  - RasMap.set_terrain_layer_visibility
+  - RasPlan.update_plan_intervals
+  - RasTauDem.delineate
+  - RasTauDem.get_taudem_info
+  - RasTcu.status
+  - RasTerrain.create_terrain_from_rasters
+  - RasUnsteady.ensure_2d_boundary_location
+  - RasUnsteady.ensure_2d_precipitation_boundary
+  - RasUnsteady.set_normal_depth_boundary
+  - RasUnsteady.set_precipitation_hyetograph
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 10
+  executed_cells: 10
 - id: 300_unsteady_flow_operations
   filename: 300_unsteady_flow_operations.ipynb
   title: Unsteady Flow Operations
