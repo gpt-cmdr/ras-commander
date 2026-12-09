@@ -25,6 +25,13 @@ alone does not identify a development checkout.
   stopped. `HdfLandCover.capture_landcover_association()` and
   `HdfLandCover.check_landcover_association_retained()` expose the check.
 
+### 0.126.0 — 2026-12-08
+
+New features since 0.125.1. Read the preprocessing and solver wait default
+change (no time limit) and the `GeomMesh.fix_bc_conflicts` refusal before
+upgrading. Plans that request legacy bridge conversion now fail before launch in
+non-interactive sessions.
+
 - **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
   HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
   `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.
@@ -160,6 +167,52 @@ alone does not identify a development checkout.
   load without it. `get_system_memory_snapshot()` and `ProcessTreeProfiler`
   still need psutil; without it they raise `OptionalDependencyError` (an
   `ImportError`) that names `pip install "ras-commander[compute]"`.
+
+- **Session 0 launches without a dialog watchdog warn, and the watchdog can be
+  required.** `RasCmdr.compute_plan()`, `RasPreprocess.preprocess_plan()`, and
+  native `GeomPreprocessor.run_geometry_preprocessor()` log a warning before
+  they launch HEC-RAS in Windows session 0 without an active dialog watchdog.
+  `compute_plan()` previously warned for every session 0 launch. Each method
+  adds `require_dialog_watchdog` (default `False`). With `True`, the call raises
+  `RuntimeError` before launch when the watchdog is disabled or cannot start
+  (for example, without pywin32). `preprocess_plan()` starts its one owned
+  watchdog, including the `acknowledge_bridge_reprocess` handling, just before
+  launch and stops it on every exit path. `compute_plan(engine="rust")` passes
+  the option to its native preprocessing.
+- **Also in this release:**
+  - Geometry authoring: `GeomLateral.delete_lateral_structures` and
+    `GeomStorage.delete_storage_areas` (#972); `GeomLandCover.remove_mannings_region`
+    (#964); `GeomMesh` seed-only computation point repair (#960), a configurable
+    midpoint repair budget (#852), selected-area breakline audits with opt-in
+    boundary SA/2D connections (#882), and an opt-in warn-only pre-mesh
+    containment policy (#892).
+  - Results and HDF readers: `HdfResultsPlan.get_observed_timeseries`,
+    `HdfResultsPlan.get_steady_cross_section_results`, and
+    `HdfBndry.get_initial_condition_points` (#800); a mapping-only plan HDF cut
+    to an exact subset of parent cells, `HdfResultsMesh.write_cell_subset` (#637).
+  - Execution: `RasUnsteady.stage_restart_file` stages a restart file inside the
+    project (#968); preflight of HEC-RAS input paths and strict pre-solve capture
+    (#976); an experimental Windows preprocessing stop at solver creation,
+    `preprocess_plan(pre_solve_stop="solver_create")` (#985, #991); recognition
+    of unsteady warm-up termination (#984) and exact Mapper-bound preprocessing
+    processes (#810); 1D/2D flow residuals classified as warnings (#974);
+    `Complete Geometry=False` and `PROGRESS=-100` after CompleteGeometry rejected
+    (#981); inflow reconciliation skipped for Precipitation Hydrograph boundaries
+    (#936).
+  - Fixes: GEOM/FILE DESCRIPTION blocks preserved when cloning geometry and
+    unsteady files (#962); HDF seed tables replaced on mesh regeneration with
+    native area names kept (#886); 1D storage areas with leftover points no
+    longer treated as 2D areas (#890); zero-length replacement breaklines
+    rejected (#610) and native 1-point breaklines accepted (#893); a warning
+    when perimeter holes are dropped (#978); HEC-owned `Projection` attributes,
+    empty `Faces Perimeter Values`, and 1-ULP center rounding accepted in the
+    preprocess contract (#891, #881, #879); Multiple Opening bridge coefficient
+    sets read (#894); empty Manning calibration skeleton expansion allowed
+    (#825); RASMapperLib sidecar and association calls isolated from h5py's
+    HDF5 (#965) and the GDAL/PROJ environment restored after RasMapperLib loads
+    (#992); atomic `RasExamples` archive downloads (#934); a warning when a
+    folder contains multiple HEC-RAS projects (#977); Wine preprocessing runs
+    offline (#759); the Alabama BLE FeatureServer renumbering followed (#693).
 
 ### 0.125.1 — 2026-12-03
 

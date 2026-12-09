@@ -134,7 +134,7 @@ class GeomProjection:
                 f"{geom_path.stem}_reprojected{geom_path.suffix}"
             )
         )
-        same_file = RasUtils.safe_resolve(out_path) == RasUtils.safe_resolve(geom_path)
+        same_file = RasUtils._same_location(out_path, geom_path)
         if out_path.exists() and not same_file and not overwrite:
             raise FileExistsError(
                 f"Output geometry already exists: {out_path}. "
@@ -714,16 +714,19 @@ class GeomProjection:
     @staticmethod
     def _validate_destination_project(src_project: Path, dest_project: Path) -> None:
         """Reject destination folders that would overwrite or nest in the source."""
-        src_resolved = RasUtils.safe_resolve(src_project)
-        dest_resolved = RasUtils.safe_resolve(dest_project)
-        if dest_resolved == src_resolved:
+        # Identity and containment compare real locations. safe_resolve()
+        # keeps a mapped or subst drive letter, so it cannot tell that
+        # S:\Model and its backing folder are the same project.
+        if RasUtils._same_location(src_project, dest_project):
             raise ValueError(
                 "dest_folder must be different from the source project folder. "
                 "GeomProjection.reproject_model_geometry() copies the project "
                 "before transforming geometry."
             )
         try:
-            dest_resolved.relative_to(src_resolved)
+            Path(dest_project).resolve(strict=False).relative_to(
+                Path(src_project).resolve(strict=False)
+            )
         except ValueError:
             return
         raise ValueError(

@@ -65,7 +65,7 @@ CORE_DEPENDENCIES = [
 ]
 
 COMPUTE_DEPENDENCIES = [
-    'psutil>=5.6.6',  # Process supervision and the default dialog watchdog
+    'psutil>=5.7.0',  # Process supervision and the default dialog watchdog
     'pywin32>=227; sys_platform == "win32"',  # Windows dialog watchdog primitives
 ]
 
@@ -123,7 +123,7 @@ class CustomBuildPy(build_py):
 
 setup(
     name="ras-commander",
-    version="0.125.1",
+    version="0.126.0",
     packages=find_packages(include=['ras_commander', 'ras_commander.*']),
     include_package_data=True,
     package_data={
@@ -190,7 +190,7 @@ setup(
         # GUI automation and screenshot capture (Windows only)
         'gui': [
             'Pillow>=9.0',
-            'psutil>=5.6.6',
+            'psutil>=5.7.0',
             'comtypes>=1.4.0; sys_platform == "win32"',
         ],
         # Optional mapping engine and Python preparation/delivery stack.

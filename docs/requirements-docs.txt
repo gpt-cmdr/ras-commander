@@ -40,7 +40,7 @@ matplotlib
 shapely
 rasterstats
 rtree
-psutil>=5.6.6
+psutil>=5.7.0
 
 # Interactive Leaflet maps embedded in example-notebook outputs. folium emits a
 # self-contained <iframe srcdoc> that survives nbconvert -> MkDocs (ipyleaflet
