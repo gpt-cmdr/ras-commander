@@ -1554,6 +1554,26 @@ with the other `GeomPreprocessor` methods above.
         - set_conduit_dimensions
         - set_pump_group_hq_curve
 
+### GeomPump source reference
+
+`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks in HEC-RAS
+`.g##` geometry files, including standalone 2D-to-2D and 1D-cross-section-to-2D
+stations with 16-character fixed-width GIS centerlines
+(`Pump Station Group Pump Centerline=`) and 8-character fixed-width HQ curves
+(`Pump Station Group HQ=`). Methods operate on plain-text geometry records only;
+they do not invoke HEC-RAS or RAS Mapper and do not establish native preprocessing
+or hydraulic acceptance.
+
+::: ras_commander.geom.GeomPump.GeomPump
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+      members:
+        - get_pump_stations
+        - add_pump_station
+        - remove_pump_station
+
 
 ### RasGeometry source reference
 
