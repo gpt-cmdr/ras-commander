@@ -247,7 +247,9 @@ does not show that the association was retained. Re-associate the layer
 geometry. **Then re-run the affected plan.** When the warning fires after
 `compute_plan()`, that run computed with the 2D flow area's default Manning's n,
 so its results stay invalid until the plan is run again on the repaired
-geometry; re-associating and re-preprocessing alone does not correct them. To
+geometry; re-associating and re-preprocessing alone does not correct them.
+Call `RasCmdr.compute_plan(plan_number, force_rerun=True)` so the results
+currency check cannot skip the run. To
 check another workflow, call
 `HdfLandCover.capture_landcover_association()` before it and
 `HdfLandCover.check_landcover_association_retained()` after it.
