@@ -177,6 +177,9 @@ class MeshResult:
     premesh_policy: str = "strict"
     premesh_warnings: List[Dict[str, Any]] = field(default_factory=list)
 
+    # Per-iteration native seed identities and cumulative removal accounting.
+    native_seed_repairs: list[dict[str, Any]] = field(default_factory=list)
+
     @property
     def ok(self) -> bool:
         return self.status == "complete"

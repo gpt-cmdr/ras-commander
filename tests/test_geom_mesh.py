@@ -1305,16 +1305,17 @@ class TestDomainContainmentAudit:
 
         # New options are appended in order, so existing positional calls keep
         # their meaning: allow_boundary_connections, then max_midpoint_attempts
-        # (#852), then premesh_policy, then preprocess_timeout (#808).
+        # (#852), then premesh_policy, then preprocess_timeout (#808), then
+        # native_seed_removal_budget (#809).
         tails = {
             GeomMesh.audit_domain_containment: ["allow_boundary_connections"],
             GeomMesh.generate: [
                 "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
-                "preprocess_timeout",
+                "preprocess_timeout", "native_seed_removal_budget",
             ],
             GeomMesh.generate_all: [
                 "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
-                "preprocess_timeout",
+                "preprocess_timeout", "native_seed_removal_budget",
             ],
         }
         for fn, tail in tails.items():
