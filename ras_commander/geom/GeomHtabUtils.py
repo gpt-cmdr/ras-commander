@@ -316,7 +316,8 @@ class GeomHtabUtils:
                 - 'hw_max' (float): Maximum headwater elevation
                 - 'tw_max' (float): Maximum tailwater elevation
                 - 'max_flow' (float): Maximum flow
-                - 'use_user_curves' (int): Flag to use user-specified curves (-1)
+                - 'use_user_curves' (None): Leave the user-entered-curve flag
+                  unchanged; the curve counts below do not need it
                 - 'free_flow_points' (int): Points on free flow curve
                 - 'submerged_curves' (int): Number of submerged curves
                 - 'points_per_curve' (int): Points per submerged curve
@@ -425,7 +426,10 @@ class GeomHtabUtils:
             'hw_max': round(hw_max, 2),
             'tw_max': round(tw_max, 2),
             'max_flow': round(flow_max, 2),
-            'use_user_curves': -1,  # Enable user-specified curves
+            # Curve-point counts are their own records; leave the separate
+            # user-entered-curve switch unchanged (-1 without user curves is
+            # rejected by HEC-RAS).
+            'use_user_curves': None,
             'free_flow_points': free_flow_points,
             'submerged_curves': submerged_curves,
             'points_per_curve': points_per_curve,

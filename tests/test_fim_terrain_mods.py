@@ -244,6 +244,25 @@ def test_shape_z_with_boundary_elevations_carries_vertex_z(tmp_path):
     assert feature["rings"][0][1] == [10.0, 0.0]
 
 
+def test_writer_shape_z_requires_capability_and_explicit_xyz(tmp_path):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        g = _set_attr(_polygon(f["Modifications"], "Z", 0), "Use ShapeFile Z Elevations", 1)
+        ring = g["Polygon Points"][()]
+        del g["Polygon Points"]
+        points = g.create_dataset("Polygon Points", data=np.column_stack([ring, [3, 2, 1, 2, 3]]))
+        points.attrs["Column"] = [b"X", b"Y", b"Z"]
+    with pytest.raises(FimUnsupportedError, match="shapefile Z"):
+        _terrain_mods.read_layers(hdf)
+    feature = _terrain_mods.read_layers(hdf, can_use_shape_z=True)[0]["features"][0]
+    assert feature["vertex_z"] == [3.0, 2.0, 1.0, 2.0, 3.0]
+    assert feature["generate_boundary"] is False
+    with h5py.File(hdf, "a") as f:
+        del f["Modifications/Z/Polygon Points"].attrs["Column"]
+    with pytest.raises(FimUnsupportedError, match="shapefile Z"):
+        _terrain_mods.read_layers(hdf, can_use_shape_z=True)
+
+
 QUALIFIED_RELEASES = [
     # (label, Fast-Map 0.18.0 rule, rule with an engine advertising 6.7)
     ("6.6", "6.6", "6.6"), ("6.60", "6.6", "6.6"), ((6, 6, 0), "6.6", "6.6"),
@@ -342,6 +361,20 @@ def test_forms_the_engine_refuses_are_refused_first(tmp_path, build, reason, ver
         build(f["Modifications"])
     with pytest.raises(FimUnsupportedError, match=reason):
         _terrain_mods.read_layers(hdf, hecras_version=version)
+
+
+@pytest.mark.parametrize("version", ["6.6", "6.7", "7.0.1"])
+def test_opt_in_stages_terrain_sampled_boundary(tmp_path, version):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        polygon = _polygon(f["Modifications"], "Sampled", 0, gen=1)
+        _control_point_group(polygon, [[5.0, 5.0]], [41.0])
+    layer, = _terrain_mods.read_layers(
+        hdf, hecras_version=version, should_sample_terrain_boundaries=True,
+    )
+    assert layer["features"][0]["generate_boundary"] is True
+    assert layer["features"][0]["profile"] == []
+    assert layer["control_points"][0]["elevation"] == 41.0
 
 
 @pytest.mark.parametrize("version", ["6.6", "6.7", "7.0.1"])
@@ -621,7 +654,7 @@ def test_real_engine_accepts_every_staged_field(tmp_path, version):
     Release labels map to the rule the installed engine advertises (6.7: the
     6.7 rule, or 6.6 with Fast-Map 0.18.0; 7.0.2: 7.0.1)."""
     rasterio = pytest.importorskip("rasterio")
-    rule = _terrain_mods.hecras_version_for(version, RasFim._engine_hecras_versions())
+    rule = _terrain_mods.hecras_version_for(version, RasFim._engine_effective_terrain_record().get("hecras_versions"))
     hdf = _terrain(tmp_path, ["only"], priorities=[0])
     x0, y0 = 500000.0, 4000000.0
     with h5py.File(hdf, "a") as f:

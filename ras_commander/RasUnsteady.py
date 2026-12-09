@@ -2812,6 +2812,89 @@ class RasUnsteady:
 
     @staticmethod
     @log_call
+    def stage_restart_file(
+        unsteady_file: Union[str, Path],
+        restart_file: Union[str, Path],
+        ras_object: Optional[Any] = None,
+    ) -> Path:
+        """Copy a restart file beside an unsteady-flow file and enable its use.
+
+        HEC-RAS reads the restart basename from the unsteady-flow file. A
+        byte-identical file already in the project is reused. If a different
+        file occupies that name, this method raises FileExistsError before
+        changing the unsteady-flow settings.
+
+        Args:
+            unsteady_file: Unsteady-flow file path or unsteady number.
+            restart_file: Path to an existing native .rst file.
+            ras_object: Initialized project. Defaults to the global project.
+
+        Returns:
+            Absolute path to the project-local restart file.
+
+        Raises:
+            FileNotFoundError: The restart source is missing.
+            ValueError: The flow file cannot be resolved or the restart is invalid.
+            FileExistsError: A different restart file has the same project-local name.
+
+        Plans that share the unsteady-flow file share this setting.
+        """
+        from shutil import copyfileobj
+
+        from .RasUtils import RasUtils
+
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        flow = RasUnsteady._resolve_unsteady_file_path(unsteady_file, ras_obj)
+
+        source = Path(restart_file)
+        name = source.name
+        if (
+            source.suffix.lower() != ".rst"
+            or name != name.strip()
+            or any(ord(char) < 32 for char in name)
+        ):
+            raise ValueError("Expected a .rst file with a valid restart filename")
+        if not source.is_file():
+            raise FileNotFoundError(f"Restart file not found: {source}")
+        if source.stat().st_size == 0:
+            raise ValueError(f"Restart file is empty: {source}")
+
+        destination = RasUtils.safe_resolve(flow).with_name(name)
+        if not destination.exists():
+            temporary = None
+            try:
+                with source.open("rb") as incoming, tempfile.NamedTemporaryFile(
+                    dir=destination.parent, delete=False
+                ) as outgoing:
+                    temporary = Path(outgoing.name)
+                    copyfileobj(incoming, outgoing)
+                try:
+                    if os.name == "nt":
+                        temporary.rename(destination)
+                    else:
+                        os.link(temporary, destination)
+                except FileExistsError:
+                    # A concurrent caller published this basename first.
+                    pass
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+        if not source.samefile(destination):
+            with source.open("rb") as incoming, destination.open("rb") as existing:
+                chunks = iter(lambda: incoming.read(1024 * 1024), b"")
+                if any(existing.read(len(chunk)) != chunk for chunk in chunks) or existing.read(1):
+                    raise FileExistsError(f"A different restart file already exists: {destination}")
+
+        RasUnsteady.set_restart_settings(
+            flow, use_restart=True, restart_filename=destination.name, ras_object=ras_obj
+        )
+        return destination
+
+
+    @staticmethod
+    @log_call
     def get_restart_settings(unsteady_file: Union[str, Path], ras_object: Optional[Any] = None) -> Dict[str, Optional[Any]]:
         """
         Parse restart-file usage settings from an unsteady flow file.
@@ -3442,13 +3525,13 @@ class RasUnsteady:
     def _complete_gridded_meteorology_block(
         lines: List[str],
     ) -> Tuple[List[str], Tuple[str, ...]]:
-        """Complete and order the HEC-RAS gridded-meteorology text block.
+        """Complete and order the HEC-RAS meteorology text block.
 
         HEC-RAS 7.0 can exit successfully after ``Error processing event
-        conditions`` when gridded precipitation is enabled but one of the
-        baseline evapotranspiration, air-density, or air-pressure ``Mode``
-        records is absent.  RAS-authored gridded files make those modes
-        explicit.  Existing nonblank choices remain authoritative; only
+        conditions`` when gridded or constant precipitation is enabled but
+        one of the baseline evapotranspiration, air-density, or air-pressure
+        ``Mode`` records is absent.  RAS-authored gridded and constant files
+        make those modes explicit.  Existing nonblank choices remain authoritative; only
         absent or blank records receive the RAS defaults.
 
         HEC-RAS also expects every ``Met BC=`` record to remain contiguous and
@@ -3562,7 +3645,7 @@ class RasUnsteady:
         RasUnsteady._atomic_write_lines(unsteady_path, updated_lines)
         if completed_modes:
             logger.info(
-                "Completed required gridded meteorology modes in %s: %s",
+                "Completed required meteorology modes in %s: %s",
                 unsteady_path.name,
                 ", ".join(completed_modes),
             )
@@ -3613,9 +3696,13 @@ class RasUnsteady:
             + filtered_lines[insert_index:]
         )
         completed_modes: Tuple[str, ...] = ()
+        # Constant and Gridded precipitation share the HEC-RAS 7.0 event
+        # conditions requirement: without explicit evapotranspiration,
+        # air-density, and air-pressure modes, the plan stops with
+        # "Error processing event conditions" and writes no results.
         if any(
             key == "Met BC=Precipitation|Mode"
-            and str(value).strip().casefold() == "gridded"
+            and str(value).strip().casefold() in {"constant", "gridded"}
             for key, value in desired_entries
         ):
             updated_lines, completed_modes = (
@@ -3707,9 +3794,10 @@ class RasUnsteady:
         ``Met BC=Precipitation|...`` state as a single block, removing stale
         mode/source keys from prior Constant, Point, DSS, GDAL, or legacy GDAL
         Datasetname states. Unrecognized precipitation keys such as
-        ``Expanded View`` are preserved. Gridded mode also completes the
-        required evapotranspiration, air-density, and air-pressure mode
-        records without replacing explicit nonblank choices.
+        ``Expanded View`` are preserved. Constant and Gridded modes also
+        complete the required evapotranspiration, air-density, and
+        air-pressure mode records without replacing explicit nonblank
+        choices.
 
         Parameters
         ----------
@@ -5305,9 +5393,10 @@ class RasUnsteady:
                 if any(parts[index] for index in range(len(parts)) if index != 5):
                     raise ValueError(f"Conflicting area-wide location fields for {area_name!r}")
                 candidates.append(block)
+        from .RasUtils import RasUtils
         result = {
-            "unsteady_file": str(unsteady_path.resolve()),
-            "geometry_file": str(geometry_path.resolve()),
+            "unsteady_file": str(RasUtils.safe_resolve(unsteady_path)),
+            "geometry_file": str(RasUtils.safe_resolve(geometry_path)),
             "area_2d": area_name, "created": False,
             "boundaries_df_refreshed": False,
         }
@@ -5658,6 +5747,18 @@ class RasUnsteady:
         Writes the ``Precipitation Mode`` switch and the constant-mode
         ``Met BC=Precipitation|...`` keys, and updates the
         ``<unsteady_file>.hdf`` sidecar attributes when it exists.
+
+        HEC-RAS 7.0 stops with ``Error processing event conditions`` and
+        writes no results when constant precipitation is enabled without
+        explicit evapotranspiration, air-density, and air-pressure modes.
+        Files that never had meteorology, such as most 5.x/6.x example
+        unsteady files, lack those records. The method therefore completes
+        absent or blank records with the HEC-RAS defaults
+        (``Met BC=Evapotranspiration|Mode=None``,
+        ``Met BC=Air Density|Mode=Constant``,
+        ``Met BC=Air Pressure|Mode=Constant``) and keeps the ``Met BC=``
+        records contiguous after the meteorology headers. Existing nonblank
+        modes are preserved.
 
         Parameters
         ----------
@@ -9614,9 +9715,10 @@ class RasUnsteady:
         boundary_count_before = len(boundary_locations)
 
         if exact_locations:
+            from .RasUtils import RasUtils
             result = {
-                "unsteady_file": str(unsteady_path.resolve()),
-                "geometry_file": str(geometry_path.resolve()),
+                "unsteady_file": str(RasUtils.safe_resolve(unsteady_path)),
+                "geometry_file": str(RasUtils.safe_resolve(geometry_path)),
                 "area_2d": area_name,
                 "bc_line": line_name,
                 "created": False,
@@ -9671,9 +9773,10 @@ class RasUnsteady:
             area_name,
             line_name,
         )
+        from .RasUtils import RasUtils
         return {
-            "unsteady_file": str(unsteady_path.resolve()),
-            "geometry_file": str(geometry_path.resolve()),
+            "unsteady_file": str(RasUtils.safe_resolve(unsteady_path)),
+            "geometry_file": str(RasUtils.safe_resolve(geometry_path)),
             "area_2d": area_name,
             "bc_line": line_name,
             "created": True,
@@ -9940,9 +10043,10 @@ class RasUnsteady:
             len(inserted_locations),
             unsteady_path.name,
         )
+        from .RasUtils import RasUtils
         return {
-            "unsteady_file": str(unsteady_path.resolve()),
-            "geometry_file": str(geometry_path.resolve()),
+            "unsteady_file": str(RasUtils.safe_resolve(unsteady_path)),
+            "geometry_file": str(RasUtils.safe_resolve(geometry_path)),
             "removed_locations": removed_locations,
             "inserted_locations": inserted_locations,
             "preserved_non_2d_block_count": preserved_block_count,

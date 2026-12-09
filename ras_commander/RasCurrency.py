@@ -374,13 +374,19 @@ class RasCurrency:
                 f"Plan {plan_num} has no {output_format} results for the "
                 "selected HEC-RAS execution version",
             )
-        return RasCurrency._evaluate_result_currency(
+        current, reason = RasCurrency._evaluate_result_currency(
             plan_number,
             ras_object,
             result_file=result_file,
             result_format=output_format,
             check_complete=check_complete,
         )
+        if current and output_format == "hdf":
+            from .RasFastUnsteady import _published_by_rust
+
+            if _published_by_rust(result_file):
+                return False, f"Plan {plan_num} has fast-unsteady results; running native HEC-RAS"
+        return current, reason
 
     @staticmethod
     def _evaluate_result_currency(

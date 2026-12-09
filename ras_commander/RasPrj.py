@@ -1230,9 +1230,12 @@ class RasPrj:
                 if match:
                     unsteady_info[key] = match.group(1).strip()
 
-            # Extract description (case-insensitive, handles optional colon)
-            description_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-            unsteady_info['description'] = description_match.group(1).strip() if description_match else ''
+            # File-level description: BEGIN FILE DESCRIPTION:, or a legacy
+            # plain header block written by earlier ras-commander releases.
+            from .RasUtils import RasUtils
+            unsteady_info['description'] = RasUtils._description_from_text(
+                content, unsteady_file_path
+            ).strip()
 
         except Exception as e:
             logger.error(f"Error parsing unsteady file {unsteady_file_path}: {e}")
@@ -1330,10 +1333,12 @@ class RasPrj:
         return []
 
     def _resolve_candidate_path(self, path_value: Path) -> Path:
-        """Resolve project-relative paths without requiring the target to exist."""
+        """Resolve project-relative paths, keeping the caller's drive letter."""
+        from .RasUtils import RasUtils
+
         if path_value.is_absolute():
-            return path_value.resolve(strict=False)
-        return (self.project_folder / path_value).resolve(strict=False)
+            return RasUtils.safe_resolve(path_value)
+        return RasUtils.safe_resolve(self.project_folder / path_value)
 
     def _get_rasmap_scalar_path(self, column: str) -> Optional[Path]:
         if not rasmap_dataframe_is_usable(getattr(self, 'rasmap_df', None)):
@@ -1362,6 +1367,8 @@ class RasPrj:
         self,
         terrain_hdf_paths: List[Path],
     ) -> List[Path]:
+        from .RasUtils import RasUtils
+
         raster_paths = []
         seen = set()
 
@@ -1375,7 +1382,7 @@ class RasPrj:
                 terrain_hdf_path.with_suffix('.vrt'),
             ]
             for candidate in preferred_candidates:
-                resolved = candidate.resolve(strict=False)
+                resolved = RasUtils.safe_resolve(candidate)
                 candidate_key = str(resolved).lower()
                 if candidate_key in seen or not resolved.exists():
                     continue
@@ -1524,12 +1531,12 @@ class RasPrj:
     @log_call
     def find_ras_prj(folder_path):
         """
-        Find the appropriate HEC-RAS project file (.prj) in the given folder.
-        
-        This method uses several strategies to locate the correct project file:
-        1. If only one .prj file exists, it is selected
-        2. If multiple .prj files exist, it tries to match with .rasmap file names
-        3. As a last resort, it scans files for "Proj Title=" content
+        Select a HEC-RAS project file (.prj) in the given folder.
+
+        When multiple .prj files exist, prefer the file matching the stem of
+        the only .rasmap file. Otherwise, select the first file containing
+        "Proj Title=" in filesystem enumeration order. Log a warning with
+        the candidates and the selection outcome.
         
         Args:
             folder_path (str or Path): Path to the folder containing HEC-RAS files.
@@ -1549,23 +1556,41 @@ class RasPrj:
         from .RasUtils import RasUtils
         folder_path = Path(folder_path)
         prj_files = list(folder_path.glob("*.prj"))
-        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if not prj_files:
+            return None
         if len(prj_files) == 1:
             return RasUtils.safe_resolve(prj_files[0])
-        if len(prj_files) > 1:
-            if len(rasmap_files) == 1:
-                base_filename = rasmap_files[0].stem
-                prj_file = folder_path / f"{base_filename}.prj"
-                if prj_file.exists():
-                    return RasUtils.safe_resolve(prj_file)
+
+        selected_path = None
+        rasmap_files = list(folder_path.glob("*.rasmap"))
+        if len(rasmap_files) == 1:
+            rasmap_file = rasmap_files[0]
+            prj_file = folder_path / f"{rasmap_file.stem}.prj"
+            if prj_file.exists():
+                selected_path = RasUtils.safe_resolve(prj_file)
+                selection = f"Selected {prj_file.name} because it matches the only .rasmap file ({rasmap_file.name})."
+
+        if selected_path is None:
             for prj_file in prj_files:
                 try:
                     content, _ = read_file_with_fallback_encoding(prj_file)
                     if content and "Proj Title=" in content:
-                        return RasUtils.safe_resolve(prj_file)
+                        selected_path = RasUtils.safe_resolve(prj_file)
+                        selection = f'Selected {prj_file.name} as the first candidate containing "Proj Title=".'
+                        break
                 except Exception:
                     continue
-        return None
+            else:
+                selection = 'No candidate could be selected using the "Proj Title=" marker.'
+
+        logger.warning(
+            "Multiple .prj files in %s (%s). %s "
+            "Pass the intended .prj path explicitly to init_ras_project().",
+            folder_path,
+            ", ".join(sorted(prj_file.name for prj_file in prj_files)),
+            selection,
+        )
+        return selected_path
 
     @staticmethod
     def _matching_copied_prj_file(target_folder, source_prj_file):
@@ -1921,9 +1946,14 @@ class RasPrj:
                             title_match = re.search(r'Geom Title=(.+)', content)
                             if title_match:
                                 geom_df.at[idx, 'geom_title'] = title_match.group(1).strip()
-                            desc_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-                            if desc_match:
-                                geom_df.at[idx, 'description'] = desc_match.group(1).strip()
+                            # File-level description (BEGIN GEOM DESCRIPTION:);
+                            # plain blocks belong to cross sections/structures.
+                            from .RasUtils import RasUtils
+                            description = RasUtils._description_from_text(
+                                content, geom_path
+                            ).strip()
+                            if description:
+                                geom_df.at[idx, 'description'] = description
                 except Exception as e:
                     logger.debug(f"Failed to extract title/description for {row['geom_file']}: {e}")
 
@@ -2115,6 +2145,42 @@ class RasPrj:
         
         return merged_df
 
+    # Positional fields of an unsteady-file ``Boundary Location=`` line, as
+    # written by HEC-RAS:
+    #   0 river, 1 reach, 2 river station, 3 downstream river station
+    #   (uniform lateral inflow and groundwater interflow), 4 structure or
+    #   SA/2D connection (gate boundaries), 5 storage area or 2D flow area,
+    #   6 pump station, 7 2D boundary condition line.
+    _BOUNDARY_LOCATION_FIELDS = (
+        (0, 'river'),
+        (1, 'reach'),
+        (2, 'river_station'),
+        (3, 'downstream_river_station'),
+        (4, 'structure_name'),
+        (5, 'storage_area_name'),
+        (6, 'pump_station_name'),
+        (5, 'area_2d'),
+        (7, 'bc_line_name'),
+    )
+
+    @staticmethod
+    def _parse_boundary_location_fields(boundary_location: str) -> Dict[str, str]:
+        """Map the comma-separated ``Boundary Location=`` value to named columns.
+
+        Unused positions are padded with spaces (and, in some legacy files,
+        NUL bytes); both are stripped. ``river_reach_name`` is kept as a
+        compatibility alias of ``river``.
+        """
+        fields = [
+            field.replace('\x00', '').strip()
+            for field in boundary_location.rstrip('\r\n').split(',')
+        ]
+        located = {
+            name: fields[index] if len(fields) > index else ''
+            for index, name in RasPrj._BOUNDARY_LOCATION_FIELDS
+        }
+        return {'river_reach_name': located['river'], **located}
+
     def _parse_boundary_condition(self, block: str, unsteady_number: str, bc_number: int) -> Tuple[Dict, str]:
         lines = block.split('\n')
         bc_info = {
@@ -2125,16 +2191,7 @@ class RasPrj:
         parsed_lines = set()
         
         # Parse Boundary Location
-        boundary_location = lines[0].split('=')[1].strip()
-        fields = [field.strip() for field in boundary_location.split(',')]
-        bc_info.update({
-            'river_reach_name': fields[0] if len(fields) > 0 else '',
-            'river_station': fields[1] if len(fields) > 1 else '',
-            'storage_area_name': fields[2] if len(fields) > 2 else '',
-            'pump_station_name': fields[3] if len(fields) > 3 else '',
-            'area_2d': fields[5] if len(fields) > 5 else '',
-            'bc_line_name': fields[7] if len(fields) > 7 else ''
-        })
+        bc_info.update(self._parse_boundary_location_fields(lines[0].split('=', 1)[1]))
         parsed_lines.add(0)
         
         # Determine BC Type
@@ -2702,6 +2759,10 @@ def init_ras_project(
     5. Creates dataframes containing project components
     6. Loads HDF results summaries (if load_results_summary=True)
 
+    When a folder contains multiple .prj files, initialization warns and
+    reports the selection outcome. Pass the intended .prj file path to
+    select a specific project.
+
     Args:
         ras_project_folder (str or Path): Path to the RAS project folder OR direct path to a .prj file.
                                           If a .prj file is provided:
@@ -3231,12 +3292,15 @@ def get_ras_exe(ras_version=None):
 AVAILABLE_TEMPLATE_VERSIONS = ("6.6", "7.0")
 
 
+@log_call
 def create_project_from_template(
     dest_dir: Union[str, Path],
     project_name: str = "Project",
     version: str = "7.0",
     target_crs: Optional[Any] = None,
     overwrite: bool = False,
+    *,
+    include_unsteady_plan: bool = False,
 ) -> Path:
     """
     Create a new HEC-RAS project from a bundled, terrain-stripped seed template.
@@ -3272,6 +3336,9 @@ def create_project_from_template(
             the template default.
         overwrite: If False (default) and ``{project_name}.prj`` already exists in
             ``dest_dir``, raise ``FileExistsError``.
+        include_unsteady_plan: Include plan 01 with an empty unsteady-flow
+            file for geometry 01. Available for the 7.0 template. Set the
+            simulation dates, intervals, and boundary conditions for your run.
 
     Returns:
         Path to the created HEC-RAS project (``.prj``) file.
@@ -3297,6 +3364,9 @@ def create_project_from_template(
             f"Bundled template directory not found: {template_dir}"
         )
 
+    if include_unsteady_plan and version != "7.0":
+        raise ValueError("The unsteady plan seed requires template version 7.0")
+
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3306,6 +3376,12 @@ def create_project_from_template(
             f"Project '{project_name}.prj' already exists in {dest_dir}. "
             f"Pass overwrite=True to replace it."
         )
+
+    if include_unsteady_plan and not overwrite:
+        for suffix in ("p01", "u01"):
+            destination = new_prj.with_suffix(f".{suffix}")
+            if destination.exists():
+                raise FileExistsError(f"Unsteady seed destination exists: {destination}")
 
     # 1. Copy + rename the TEMPLATE.* component files (.prj/.g01/.g01.hdf/.rasmap).
     #    HEC-RAS references components by extension (g01, p01), so a shared
@@ -3335,6 +3411,19 @@ def create_project_from_template(
     if hec_prj and hec_prj.exists():
         txt = hec_prj.read_text(encoding="utf-8", errors="replace")
         txt = txt.replace("Proj Title=TEMPLATE", f"Proj Title={project_name}", 1)
+        if include_unsteady_plan:
+            for suffix in ("p01", "u01"):
+                source = template_dir / f"UNSTEADY.{suffix}"
+                _write_ras_text(
+                    dest_dir / f"{project_name}.{suffix}",
+                    source.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            txt = txt.replace(
+                "Geom File=g01\n",
+                "Current Plan=p01\nGeom File=g01\nUnsteady File=u01\nPlan File=p01\n",
+                1,
+            )
         _write_ras_text(hec_prj, txt, encoding="utf-8")
 
     # 4. Rewrite the .rasmap geometry filename references so RASMapper resolves

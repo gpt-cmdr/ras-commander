@@ -159,8 +159,9 @@ Required evidence:
 - Compute messages contain no `ERROR`, `FATAL`, `DSS path needs correction`,
   missing terrain, missing land cover, missing projection, or file-not-found messages.
 - For 2D projects, terrain and land cover load during preprocessing.
-- For large 2D projects, use a 7200-second timeout before treating a
-  preprocessor run as inconclusive.
+- Geometry preprocessing has no time limit by default. Large 2D projects can
+  take one to two hours; if you pass an explicit `max_wait`, allow at least
+  that long before treating a preprocessor run as inconclusive.
 - For 1D steady projects, manually verify terrain and land cover only if the
   project includes mapper layers; most 1D BLE reach models will not.
 

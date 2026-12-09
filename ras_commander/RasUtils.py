@@ -59,8 +59,8 @@ List of Functions in RasUtils:
 - rollback_geometry()        # Phase 2.1 - Restore from backup
 - validate_geometry_file_basic()  # Phase 2.1 - Basic validation
 - backup_files()             # Move files to timestamped Backup folder (safe deletion)
-- _read_description_block()  # Internal - Read BEGIN DESCRIPTION / END DESCRIPTION block
-- _write_description_block() # Internal - Write BEGIN DESCRIPTION / END DESCRIPTION block
+- _read_description_block()  # Internal - Read the file-level description block
+- _write_description_block() # Internal - Write the file-level description block
 
 """
 import os
@@ -120,62 +120,108 @@ class RasUtils:
         return path
 
     @staticmethod
-    def safe_resolve(path: Path) -> Path:
+    def safe_resolve(path: Union[str, Path]) -> Path:
         """
-        Resolve path while preserving Windows drive letters.
+        Return an absolute, normalized path that keeps the Windows drive letter.
 
-        On Windows with mapped network drives, Path.resolve() converts
-        drive letters (H:\\) to UNC paths (\\\\server\\share). HEC-RAS cannot
-        read from UNC paths, so we preserve the drive letter format.
+        On Windows, ``Path.resolve()`` converts a mapped network drive
+        (for example ``H:``) to its UNC target (``\\\\server\\share``) and a
+        ``subst`` drive to its backing folder. HEC-RAS 7.0.1 cannot open a
+        project from a UNC path: Ras.exe shows a hidden "Error loading project
+        data" dialog and stalls. Paths handed to HEC-RAS must therefore keep
+        the drive letter the caller used.
 
-        This function:
-        - On non-Windows: Uses standard resolve()
-        - On Windows with local drives: Uses standard resolve()
-        - On Windows with mapped drives: Falls back to absolute() to preserve drive letter
+        Behavior:
 
-        Parameters:
-            path (Path): Path to resolve
+        - Non-Windows: ``Path.resolve()``.
+        - Windows, when resolution keeps the same drive: ``Path.resolve()``.
+        - Windows, when resolution would change the drive (mapped network
+          drive, ``subst`` drive, or a relative path whose working directory
+          is on such a drive): ``os.path.normpath(Path.absolute())``. The
+          result is absolute and has no ``.`` or ``..`` segments, and the
+          drive is not resolved.
+
+        The result is a display and launch path, not an identity. ``H:\\Model``
+        and ``\\\\server\\share\\Model`` can name the same folder yet keep
+        different ``safe_resolve()`` results. Use ``RasUtils._same_location()``
+        to decide whether two paths refer to the same file or folder before
+        deleting, overwriting or copying.
+
+        Args:
+            path (Union[str, Path]): Path to make absolute.
 
         Returns:
-            Path: Resolved path with drive letter preserved if applicable
+            Path: Absolute path with the caller's drive letter preserved.
 
         Example:
             >>> from pathlib import Path
             >>> from ras_commander import RasUtils
             >>> # Local drive - normal resolution
             >>> resolved = RasUtils.safe_resolve(Path("C:/Projects/Model.prj"))
-            >>> # Mapped drive - preserves H: instead of converting to UNC
+            >>> # Mapped drive - keeps H: instead of converting to UNC
             >>> resolved = RasUtils.safe_resolve(Path("H:/Projects/Model.prj"))
         """
-        # Ensure we have a Path object
         path = Path(path)
 
-        # On non-Windows, use standard resolve
         if os.name != 'nt':
             return path.resolve()
 
-        original_str = str(path)
+        # ``Path.absolute()`` does not resolve the drive, but on Windows it can
+        # retain ``.`` and ``..`` segments. Normalize them lexically without a
+        # filesystem lookup that could convert the drive to UNC.
+        lexical = Path(os.path.normpath(str(path.absolute())))
         resolved = path.resolve()
 
-        # Check if original had drive letter but resolved became UNC path
-        # Drive letter format: "X:..." where X is a letter
-        # UNC format: "\\..." (starts with double backslash)
-        has_drive_letter = len(original_str) >= 2 and original_str[1] == ':'
-        is_unc = str(resolved).startswith('\\\\')
-
-        if has_drive_letter and is_unc:
-            # Mapped network drive detected - use absolute() to preserve drive letter
+        if lexical.drive and resolved.drive.lower() != lexical.drive.lower():
             logger.debug(
-                f"Mapped drive detected: {original_str} would resolve to UNC {resolved}. "
-                f"Using absolute() to preserve drive letter."
+                "Keeping drive letter for %s; resolve() would return %s.",
+                lexical,
+                resolved,
             )
-            # ``Path.absolute()`` intentionally avoids resolving the mapped
-            # drive, but on Windows it can retain ``.`` and ``..`` segments.
-            # Normalize those segments lexically without another filesystem
-            # lookup that could convert the drive back to UNC.
-            return Path(os.path.normpath(str(path.absolute())))
+            return lexical
 
         return resolved
+
+    @staticmethod
+    def _same_location(first: Union[str, Path], second: Union[str, Path]) -> bool:
+        """
+        Return True when two paths refer to the same file or folder on disk.
+
+        Use this for identity checks that guard deleting, overwriting or
+        copying. Unlike ``safe_resolve()``, it compares real locations, so a
+        mapped or ``subst`` drive and its UNC or backing path compare equal.
+        The paths match when ``Path.resolve()`` gives the same normalized,
+        case-folded path, or when both exist and ``os.stat`` reports the same
+        nonzero file ID on the same volume (``os.path.samefile``). A file
+        system that reports no file ID (``st_ino == 0``) falls back to the
+        ``resolve()`` comparison only.
+
+        Args:
+            first (Union[str, Path]): First path.
+            second (Union[str, Path]): Second path.
+
+        Returns:
+            bool: True when both paths name the same location.
+        """
+        def _real(value: Path) -> str:
+            try:
+                real = value.resolve(strict=False)
+            except (OSError, RuntimeError):
+                real = Path(os.path.abspath(value))
+            return os.path.normcase(os.path.normpath(str(real)))
+
+        first_path = Path(first)
+        second_path = Path(second)
+        if _real(first_path) == _real(second_path):
+            return True
+        try:
+            first_stat = os.stat(first_path)
+            second_stat = os.stat(second_path)
+        except (OSError, ValueError):
+            return False
+        if not first_stat.st_ino or not second_stat.st_ino:
+            return False
+        return os.path.samestat(first_stat, second_stat)
 
     # Windows reserved device names (case-insensitive, without extensions)
     _WINDOWS_RESERVED_NAMES = frozenset({
@@ -951,6 +997,249 @@ class RasUtils:
 
         if update_function:
             RasUtils.update_file(new_path, update_function, *args)
+
+    @staticmethod
+    @log_call
+    def relocate_project_reference(
+        prj_file: Union[str, Path],
+        entry_type: str,
+        old_reference: str,
+        new_reference: str,
+        *,
+        expected_target_sha256: str,
+        backup: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Relocate exactly one ``Plan File=`` reference in a project file.
+
+        Use this on a caller-owned writable copy of a delivered project whose
+        ``.prj`` points a plan at a nonstandard location (for example
+        ``Plan File=.\\delivered\\Model.p01``) after the plan file has been
+        placed beside the project as ``<project stem>.pNN``. The record is
+        rewritten to the canonical ``Plan File=pNN`` form. No initialized
+        ``RasPrj`` and no HEC-RAS installation are required, and the function
+        never searches for candidate files: every input is explicit.
+
+        Only the single matching project record changes. Every other project
+        byte, the text encoding, any BOM, and each original record terminator
+        (CRLF, LF or CR) are preserved. The plan file is never modified. The
+        new project bytes are staged beside the project, fsynced, read back,
+        and published with an atomic ``os.replace``.
+
+        Args:
+            prj_file: Path to the project ``.prj`` file (regular, non-symlink).
+            entry_type: Project record type. Only ``"Plan"`` is supported.
+            old_reference: Exact current record value after ``Plan File=``.
+                It must be relative, stay inside the project folder, and
+                name the same ``pNN`` identity as ``new_reference``.
+            new_reference: Canonical lowercase plan token, for example
+                ``"p01"``. The target file is ``<project stem>.<new_reference>``.
+            expected_target_sha256: SHA-256 of the target plan file. The
+                relocation is refused unless the target matches it before
+                and after publication.
+            backup: When True (default), write an exact byte copy of the
+                original project file to
+                ``<project folder>/Backup/<timestamp>_relocate_reference/``
+                before publication.
+
+        Returns:
+            Dict[str, Any]: JSON-compatible receipt with the project and target
+            paths, the before/after project SHA-256 values, the target
+            SHA-256, the detected encoding, and the backup path (or None).
+
+        Raises:
+            FileNotFoundError: If the project or target plan file is missing.
+            ValueError: For unsupported entry types, noncanonical or escaping
+                references, a target hash mismatch, a lossy encoding, a missing
+                or repeated old record, or a destination that is already
+                registered by another record.
+            RuntimeError: If the project or target changes during the
+                operation, or staged/published readback verification fails.
+
+        Example:
+            >>> import hashlib
+            >>> plan = Path("Model/Model.p01")
+            >>> sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            >>> receipt = RasUtils.relocate_project_reference(
+            ...     "Model/Model.prj", "Plan", r".\\delivered\\Model.p01", "p01",
+            ...     expected_target_sha256=sha,
+            ... )
+        """
+        import hashlib
+        import stat
+        import tempfile
+        from pathlib import PureWindowsPath
+
+        from ._ras_text import _split_ras_records
+        from .RasPrj import read_file_with_fallback_encoding
+
+        if entry_type != "Plan":
+            raise ValueError("Only explicit Plan reference relocation is supported")
+        if (
+            not isinstance(new_reference, str)
+            or re.fullmatch(r"p[0-9]{2}", new_reference) is None
+        ):
+            raise ValueError("New plan reference must be canonical lowercase pNN")
+        if (
+            not isinstance(old_reference, str)
+            or not old_reference
+            or any(char in old_reference for char in ("\r", "\n", "\x00"))
+        ):
+            raise ValueError("Old reference must be one explicit record value")
+        old_path = PureWindowsPath(old_reference)
+        if (
+            old_path.is_absolute()
+            or old_path.drive
+            or old_path.root
+            or ".." in old_path.parts
+        ):
+            raise ValueError(
+                f"Old reference escapes the project directory: {old_reference!r}"
+            )
+        old_token = old_path.name.lower()
+        if old_token == new_reference:
+            raise ValueError("Old reference is already the canonical new reference")
+        if not old_token.endswith("." + new_reference):
+            raise ValueError(
+                f"Relocation must preserve the plan identity {new_reference!r}; "
+                f"old reference names {old_path.name!r}"
+            )
+        if (
+            not isinstance(expected_target_sha256, str)
+            or re.fullmatch(r"[0-9a-fA-F]{64}", expected_target_sha256) is None
+        ):
+            raise ValueError(
+                "Expected target SHA-256 must contain 64 hexadecimal digits"
+            )
+
+        supplied = Path(prj_file)
+        if supplied.is_symlink() or not stat.S_ISREG(supplied.stat().st_mode):
+            raise ValueError(f"Project must be a regular non-symlink file: {supplied}")
+        project = supplied.resolve(strict=True)
+        if project.suffix.lower() != ".prj":
+            raise ValueError(f"Expected a project .prj file: {project}")
+        old_candidate = (project.parent / old_path.as_posix()).resolve(strict=False)
+        if not old_candidate.is_relative_to(project.parent):
+            raise ValueError("Old reference resolves outside the project directory")
+        target = project.with_suffix("." + new_reference)
+        if target.is_symlink() or not stat.S_ISREG(target.stat().st_mode):
+            raise ValueError(f"Target plan must be a regular non-symlink file: {target}")
+        if target.resolve(strict=True).parent != project.parent:
+            raise ValueError("Target plan escapes the project directory")
+
+        def _digest(path: Path) -> str:
+            result = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+                    result.update(block)
+            return result.hexdigest()
+
+        expected_hash = expected_target_sha256.lower()
+        actual_hash = _digest(target)
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"Target plan SHA-256 {actual_hash} differs from the expected "
+                f"{expected_hash}: {target}"
+            )
+
+        original = project.read_bytes()
+        _, encoding = read_file_with_fallback_encoding(project)
+        if encoding is None:
+            raise ValueError(f"Project encoding could not be detected: {project}")
+        text = original.decode(encoding, errors="strict")
+        if text.encode(encoding, errors="strict") != original:
+            raise ValueError(
+                f"Project encoding {encoding} does not round-trip the original bytes"
+            )
+
+        records = _split_ras_records(text)
+        prefix = entry_type + " File="
+        matches = [
+            index
+            for index, record in enumerate(records)
+            if record.rstrip("\r\n") == prefix + old_reference
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Old project reference must match exactly one complete record; "
+                f"found {len(matches)} for {prefix + old_reference!r}"
+            )
+        index = matches[0]
+        for other_index, record in enumerate(records):
+            content = record.rstrip("\r\n")
+            if other_index == index or not content.startswith(prefix):
+                continue
+            leaf = PureWindowsPath(content[len(prefix):].strip()).name.lower()
+            if leaf == new_reference or leaf.endswith("." + new_reference):
+                raise ValueError(
+                    f"New project reference {new_reference!r} is already "
+                    f"registered or ambiguous: {content!r}"
+                )
+
+        content = records[index].rstrip("\r\n")
+        terminator = records[index][len(content):]
+        updated = list(records)
+        updated[index] = prefix + new_reference + terminator
+        payload = "".join(updated).encode(encoding, errors="strict")
+
+        backup_path = None
+        if backup:
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+            backup_dir = project.parent / "Backup" / f"{timestamp}_relocate_reference"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / project.name
+            with backup_path.open("xb") as stream:
+                stream.write(original)
+            if backup_path.read_bytes() != original:
+                raise RuntimeError(f"Project backup readback failed: {backup_path}")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix="." + project.name + ".relocation-",
+            suffix=".tmp",
+            dir=project.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if temporary.read_bytes() != payload:
+                raise RuntimeError("Staged project readback differs from expected bytes")
+            shutil.copymode(project, temporary)
+            if project.read_bytes() != original or _digest(target) != expected_hash:
+                raise RuntimeError(
+                    "Project or target plan changed before relocation publication"
+                )
+            os.replace(temporary, project)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+        readback = project.read_bytes()
+        if readback != payload or _digest(target) != expected_hash:
+            raise RuntimeError("Published relocation or target plan readback failed")
+        logger.info(
+            f"Relocated {entry_type} reference {old_reference!r} -> "
+            f"{new_reference!r} in {project.name}"
+        )
+        return {
+            "schema": "ras-commander-project-reference-relocation/v1",
+            "project_file": str(project),
+            "entry_type": entry_type,
+            "old_reference": old_reference,
+            "new_reference": new_reference,
+            "target_file": str(target),
+            "target_sha256": expected_hash,
+            "project_before_sha256": hashlib.sha256(original).hexdigest(),
+            "project_after_sha256": hashlib.sha256(readback).hexdigest(),
+            "encoding": encoding,
+            "backup_file": str(backup_path) if backup_path else None,
+            "record_terminators_preserved": True,
+            "other_project_bytes_preserved": True,
+            "plan_bytes_unchanged": True,
+            "atomic_replace": True,
+        }
+
     @staticmethod
     @log_call
     def update_project_file(prj_file: Path, file_type: str, new_num: str, ras_object=None) -> None:
@@ -1808,13 +2097,156 @@ class RasUtils:
             logger.error(f"Error validating geometry file {geom_file}: {e}")
             return False
 
+    # File-level description markers HEC-RAS writes, by file type. Geometry
+    # files use ``BEGIN GEOM DESCRIPTION:`` and unsteady flow files use
+    # ``BEGIN FILE DESCRIPTION:``; a plain ``BEGIN DESCRIPTION:`` block in a
+    # geometry file belongs to a cross section or structure, not to the file.
+    _FILE_DESCRIPTION_MARKERS = (
+        (re.compile(r'^\.g\d{2}$', re.IGNORECASE), 'GEOM DESCRIPTION'),
+        (re.compile(r'^\.u\d{2}$', re.IGNORECASE), 'FILE DESCRIPTION'),
+    )
+    # Records that may precede the file-level description block.
+    _DESCRIPTION_HEADER_KEYS = (
+        'Geom Title=', 'Flow Title=', 'Plan Title=', 'Program Version=',
+        'Viewing Rectangle=',
+    )
+
+    @staticmethod
+    def _description_marker(file_path: Union[str, Path]) -> str:
+        """Return the file-level description marker for a HEC-RAS text file.
+
+        ``'GEOM DESCRIPTION'`` for geometry (.g##), ``'FILE DESCRIPTION'`` for
+        unsteady flow (.u##), and ``'DESCRIPTION'`` otherwise (plan files).
+        """
+        suffix = Path(file_path).suffix
+        for pattern, marker in RasUtils._FILE_DESCRIPTION_MARKERS:
+            if pattern.match(suffix):
+                return marker
+        return 'DESCRIPTION'
+
+    @staticmethod
+    def _is_description_line(line: str, word: str, marker: str) -> bool:
+        """True for ``<word> <marker>`` with or without the trailing colon."""
+        stripped_upper = line.strip().upper()
+        return stripped_upper in (f'{word} {marker}:', f'{word} {marker}')
+
+    @staticmethod
+    def _leading_header_end(lines: List[str], extra_keys: Tuple[str, ...] = ()) -> int:
+        """Index of the first line after the file's leading header records.
+
+        The leading header is the run of title / ``Program Version`` /
+        ``Viewing Rectangle`` records (and blank lines) at the top of the file.
+        Returns the index just after the last such record, or 0 if none.
+        """
+        keys = RasUtils._DESCRIPTION_HEADER_KEYS + tuple(extra_keys)
+        end = 0
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(keys):
+                end = i + 1
+                continue
+            break
+        return end
+
+    @staticmethod
+    def _find_description_blocks(
+        lines: List[str], marker: str
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """Locate the native and legacy file-level description blocks.
+
+        Returns ``(native, legacy)``, each a ``(begin_idx, end_idx)`` pair or
+        ``None``. For ``marker='DESCRIPTION'`` (plan files) ``native`` is the
+        first plain block and ``legacy`` is always ``None``.
+
+        For geometry and unsteady markers, ``native`` is the first
+        ``BEGIN <marker>:`` block, so the description of a cross section or
+        structure is never mistaken for the file's. ``legacy`` is a plain
+        ``BEGIN DESCRIPTION:`` block that is the first record after the
+        leading header. Earlier ras-commander releases wrote the file
+        description in that form, including into files that already held a
+        native block, so a file can contain both.
+        """
+        def _block_from(start: int, block_marker: str) -> Optional[Tuple[int, int]]:
+            for j in range(start + 1, len(lines)):
+                if RasUtils._is_description_line(lines[j], 'END', block_marker):
+                    return start, j
+            return None
+
+        native = None
+        in_component_block = False
+        for i, line in enumerate(lines):
+            if in_component_block:
+                # Free text of a cross section or structure description can
+                # contain a literal native marker; never match inside it.
+                if RasUtils._is_description_line(line, 'END', 'DESCRIPTION'):
+                    in_component_block = False
+                continue
+            if RasUtils._is_description_line(line, 'BEGIN', marker):
+                native = _block_from(i, marker)
+                break
+            if marker != 'DESCRIPTION' and RasUtils._is_description_line(
+                line, 'BEGIN', 'DESCRIPTION'
+            ):
+                in_component_block = True
+
+        legacy = None
+        if marker != 'DESCRIPTION':
+            header_end = RasUtils._leading_header_end(lines)
+            for i in range(header_end, len(lines)):
+                line = lines[i]
+                if not line.strip():
+                    continue
+                if RasUtils._is_description_line(line, 'BEGIN', 'DESCRIPTION'):
+                    legacy = _block_from(i, 'DESCRIPTION')
+                break
+
+        return native, legacy
+
+    @staticmethod
+    def _find_description_block(
+        lines: List[str], marker: str
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Locate the file-level description block to read.
+
+        Returns ``(begin_idx, end_idx)`` of the block, or ``(None, None)`` when
+        the file has none (or the block is not closed). When a geometry or
+        unsteady file holds both a legacy plain header block and a native
+        block, the legacy block is returned: earlier releases could only have
+        written it after the native block existed, so it holds the most
+        recent description (see :meth:`_find_description_blocks`).
+        """
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        block = legacy or native
+        if block is None:
+            return None, None
+        return block
+
+    @staticmethod
+    def _description_from_text(text: str, file_path: Union[str, Path]) -> str:
+        """Return the file-level description from already-read file text.
+
+        Uses the same rules as :meth:`_read_description_block`; ``file_path``
+        only selects the marker by extension.
+        """
+        lines = text.splitlines()
+        marker = RasUtils._description_marker(file_path)
+        begin_idx, end_idx = RasUtils._find_description_block(lines, marker)
+        if begin_idx is None:
+            return ""
+        return '\n'.join(line.strip() for line in lines[begin_idx + 1:end_idx])
+
     @staticmethod
     def _read_description_block(file_path: Union[str, Path]) -> str:
         """
-        Read the BEGIN DESCRIPTION / END DESCRIPTION block from any HEC-RAS text file.
+        Read the file-level description block from a HEC-RAS text file.
 
-        HEC-RAS uses the same description block format in plan (.p##), geometry (.g##),
-        unsteady (.u##), and steady flow (.f##) files.
+        The block markers depend on the file type: ``BEGIN GEOM DESCRIPTION:``
+        in geometry (.g##) files, ``BEGIN FILE DESCRIPTION:`` in unsteady flow
+        (.u##) files, and ``BEGIN DESCRIPTION:`` in plan (.p##) and other
+        files. In a geometry file a plain ``BEGIN DESCRIPTION:`` block is a
+        cross section's or structure's description and is not returned.
 
         Parameters:
             file_path (Union[str, Path]): Path to the HEC-RAS text file.
@@ -1834,18 +2266,12 @@ class RasUtils:
             logger.error(f"Error reading file {file_path}: {e}")
             return ""
 
-        description_lines = []
-        in_description = False
-        for line in lines:
-            stripped_upper = line.strip().upper()
-            if stripped_upper in ('BEGIN DESCRIPTION:', 'BEGIN DESCRIPTION'):
-                in_description = True
-            elif stripped_upper in ('END DESCRIPTION:', 'END DESCRIPTION'):
-                break
-            elif in_description:
-                description_lines.append(line.strip())
+        marker = RasUtils._description_marker(file_path)
+        begin_idx, end_idx = RasUtils._find_description_block(lines, marker)
+        if begin_idx is None:
+            return ""
 
-        return '\n'.join(description_lines)
+        return '\n'.join(line.strip() for line in lines[begin_idx + 1:end_idx])
 
     @staticmethod
     def _write_description_block(
@@ -1854,11 +2280,16 @@ class RasUtils:
         title_keyword: str
     ) -> bool:
         """
-        Write a BEGIN DESCRIPTION / END DESCRIPTION block into any HEC-RAS text file.
+        Write the file-level description block into a HEC-RAS text file.
 
-        If an existing description block is found, it is replaced in place.
-        If no description block exists, a new one is inserted after the title and
-        Program Version lines.
+        The block markers depend on the file type (see
+        :meth:`_read_description_block`). An existing file-level block is
+        replaced in place; descriptions of cross sections and structures are
+        never touched. A plain ``BEGIN DESCRIPTION:`` header block written by
+        earlier ras-commander releases into a geometry or unsteady file is
+        rewritten with the native marker. If the file has no description, a
+        new block is inserted after the leading header records (title,
+        ``Program Version`` and, in geometry files, ``Viewing Rectangle``).
 
         Parameters:
             file_path (Union[str, Path]): Path to the HEC-RAS text file.
@@ -1882,29 +2313,29 @@ class RasUtils:
             logger.error(f"Error reading file {file_path}: {e}")
             return False
 
-        # Find existing description block
-        desc_start_idx = None
-        desc_end_idx = None
-        for i, line in enumerate(lines):
-            stripped_upper = line.strip().upper()
-            if stripped_upper.startswith('BEGIN DESCRIPTION'):
-                desc_start_idx = i
-            elif stripped_upper.startswith('END DESCRIPTION'):
-                desc_end_idx = i
-                break
+        marker = RasUtils._description_marker(file_path)
+        native, legacy = RasUtils._find_description_blocks(lines, marker)
+        if native is not None and legacy is not None:
+            # Both a native block and a legacy plain header block written by
+            # an earlier release: drop the legacy block and replace the native
+            # one, so the file keeps a single, native description.
+            legacy_start, legacy_end = legacy
+            lines = lines[:legacy_start] + lines[legacy_end + 1:]
+            native, _ = RasUtils._find_description_blocks(lines, marker)
+        desc_start_idx, desc_end_idx = native or legacy or (None, None)
 
         # Prepare the new description block
         description_clean = description.rstrip()
         description_block = [
-            'BEGIN DESCRIPTION:\n',
+            f'BEGIN {marker}:\n',
             description_clean + '\n',
-            'END DESCRIPTION:\n'
+            f'END {marker}:\n'
         ]
 
         if desc_start_idx is not None and desc_end_idx is not None:
             # Replace existing description block in place
             new_lines = lines[:desc_start_idx] + description_block + lines[desc_end_idx + 1:]
-        else:
+        elif marker == 'DESCRIPTION':
             # Find insertion point: after title_keyword= and Program Version= lines
             last_header_idx = 0
             for i, line in enumerate(lines):
@@ -1912,6 +2343,13 @@ class RasUtils:
                 if stripped.startswith(f'{title_keyword}=') or stripped.startswith('Program Version='):
                     last_header_idx = max(last_header_idx, i)
             insertion_idx = last_header_idx + 1
+            new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
+        else:
+            # Insert after the leading header, past a blank separator line if
+            # there is one (HEC-RAS writes one before the geometry description).
+            insertion_idx = RasUtils._leading_header_end(lines, (f'{title_keyword}=',))
+            if insertion_idx < len(lines) and not lines[insertion_idx].strip():
+                insertion_idx += 1
             new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
 
         try:

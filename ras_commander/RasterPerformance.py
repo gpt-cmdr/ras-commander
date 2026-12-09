@@ -12,14 +12,21 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Tuple, Union
 
-import psutil
-
 from ._execution_types import (
     GdalThreadSetting,
     MemoryPolicy,
     StoreMapPerformanceOptions,
     _is_strict_int,
     _normalize_gdal_threads,
+)
+from ._optional_deps import optional_module
+
+# psutil ships in the ``compute`` extra. Bind it lazily so that the core
+# install can import this module (and ``ras_commander.terrain``) and use its
+# option and result types. Memory snapshots and process profiling raise an
+# ImportError that names the extra on first use.
+psutil = optional_module(
+    "psutil", "Raster memory snapshots and process-tree profiling"
 )
 
 

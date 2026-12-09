@@ -1,0 +1,14 @@
+Plan Title=Unsteady Flow
+Program Version=7.00
+Short Identifier=UNSTEADY
+Simulation Date=01JAN2000,0000,01JAN2000,0400
+Geom File=g01
+Flow File=u01
+Run HTab=-1
+Run UNet=-1
+Run Sed=0
+Run WQ=0
+Computation Interval=10SEC
+Output Interval=5MIN
+Instantaneous Interval=5MIN
+Mapping Interval=5MIN
