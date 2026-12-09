@@ -9,6 +9,24 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks.**
+  `GeomPump.get_pump_stations`, `GeomPump.add_pump_station`, and
+  `GeomPump.remove_pump_station` parse and author standalone 2D-to-2D,
+  1D-cross-section-to-2D, 1D-to-1D, and pipe-node pump stations in `.g##`
+  files, writing per-pump GIS centerlines (`Pump Station Group Pump Centerline=`)
+  in HEC-RAS's 16-character fixed-width XY format and head-discharge tables
+  (`Pump Station Group HQ=`) in the 8-character fixed-width format. Operations
+  edit plain-text geometry only without invoking HEC-RAS or RAS Mapper; native
+  preprocessing and hydraulic acceptance remain separate caller verification steps.
+  Edits encode the full CRLF payload before touching the file and publish it
+  atomically, use the geometry's UTF-8 or CP1252 encoding for lookup and
+  serialization (field widths checked in encoded bytes), preserve a missing final
+  newline, ignore `BEGIN DESCRIPTION` blocks, and reject malformed or oversized
+  HQ and centerline tables before any edit. Groups returned by
+  `get_pump_stations` can be passed back to `add_pump_station`; a `None` required
+  endpoint raises `ValueError`. `SCHEMA_VERSION` is `1.41` for the new
+  `geometry_pump_stations` contract.
+
 ### 0.126.0 — 2026-12-08
 
 New features since 0.125.1. Read the preprocessing and solver wait default

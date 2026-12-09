@@ -326,7 +326,7 @@ _LAZY_EXPORTS = {
             'CrossSectionReachLengths', 'GeomStorage', 'GeomProjection',
             'GeomLateral', 'GeomInlineWeir', 'GeomBridge', 'GeomCulvert',
             'GeomCulvertGIS', 'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork',
-            'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'MeshResult', 'BCConflict',
+            'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'GeomPump', 'MeshResult', 'BCConflict',
             'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
             'FastMeshEngineError', 'FastMeshNotFoundError',
             'BCFixResult', 'DomainContainmentResult',
@@ -542,7 +542,7 @@ __all__ = [
     'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork', 'GeomMesh', 'GeomMeshRepair',
     'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
     'FastMeshEngineError', 'FastMeshNotFoundError',
-    'GeomPipeNetwork',
+    'GeomPipeNetwork', 'GeomPump',
     'MeshResult', 'BCConflict', 'BCFixResult', 'DomainContainmentResult',
     'DomainContainmentViolation', 'GridAnchor',
 
