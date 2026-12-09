@@ -18,6 +18,14 @@ alone does not identify a development checkout.
   (`Pump Station Group HQ=`) in the 8-character fixed-width format. Operations
   edit plain-text geometry only without invoking HEC-RAS or RAS Mapper; native
   preprocessing and hydraulic acceptance remain separate caller verification steps.
+  Edits encode the full CRLF payload before touching the file and publish it
+  atomically, use the geometry's UTF-8 or CP1252 encoding for lookup and
+  serialization (field widths checked in encoded bytes), preserve a missing final
+  newline, ignore `BEGIN DESCRIPTION` blocks, and reject malformed or oversized
+  HQ and centerline tables before any edit. Groups returned by
+  `get_pump_stations` can be passed back to `add_pump_station`; a `None` required
+  endpoint raises `ValueError`. `SCHEMA_VERSION` is `1.41` for the new
+  `geometry_pump_stations` contract.
 
 ### 0.126.0 — 2026-12-08
 

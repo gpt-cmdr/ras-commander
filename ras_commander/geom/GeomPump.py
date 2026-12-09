@@ -11,12 +11,17 @@ All methods are static and designed to be used without instantiation.
 """
 
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
-from .._ras_text import _split_ras_records, _write_ras_text
+from .._ras_text import (
+    _normalize_ras_newlines,
+    _replace_ras_bytes,
+    _split_ras_records,
+)
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from .GeomParser import GeomParser
@@ -80,19 +85,132 @@ def _format_number(value: Optional[float]) -> str:
     return f"{num:.15g}"
 
 
-def _validate_fixed_text(value: str, field: str, max_len: int) -> str:
+_EOL = ("\r\n", "\n", "\r")
+_NUMERIC_ROW = re.compile(r"^[0-9eE+\-.\s]+$")
+
+
+def _read_geometry_text(path: Path) -> Tuple[str, str]:
+    """Return ``(text, encoding)`` using the geometry's own text encoding.
+
+    Follows the geometry editor's policy: strict UTF-8 first, then legacy
+    CP1252. Bytes CP1252 leaves undefined fall back to Latin-1, which maps
+    every byte, so the decode/encode round trip is always lossless.
+    """
+    raw = path.read_bytes()
+    for encoding in ("utf-8", "cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    raise AssertionError("latin-1 decodes every byte sequence")  # pragma: no cover
+
+
+def _encoded_width(text: str, field: str, encoding: str) -> int:
+    try:
+        return len(text.encode(encoding))
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field} {text!r} cannot be encoded in the geometry file's "
+            f"{encoding} encoding"
+        ) from exc
+
+
+def _pad(text: str, width: int, encoding: str) -> str:
+    """Left-justify ``text`` to ``width`` encoded bytes."""
+    return text + " " * max(width - len(text.encode(encoding)), 0)
+
+
+def _validate_fixed_text(
+    value: str, field: str, max_len: int, encoding: str = "latin-1"
+) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string, got {type(value).__name__}")
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field} must be non-empty")
-    if len(cleaned) > max_len:
-        raise ValueError(
-            f"{field} {cleaned!r} exceeds HEC-RAS {max_len}-character limit"
-        )
     if any(ch in cleaned for ch in (",", "\r", "\n")):
         raise ValueError(f"{field} {cleaned!r} cannot contain commas or newlines")
+    width = _encoded_width(cleaned, field, encoding)
+    if width > max_len:
+        raise ValueError(
+            f"{field} {cleaned!r} exceeds HEC-RAS {max_len}-character limit "
+            f"({width} encoded bytes in {encoding})"
+        )
     return cleaned
+
+
+def _description_mask(records: Sequence[str]) -> List[bool]:
+    """Mark records inside ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` blocks.
+
+    Description text is free-form. As in ``GeomCrossSection``, a BEGIN with no
+    END before the next BEGIN does not open a description, so an unterminated
+    block cannot hide the records that follow it.
+    """
+    mask = [False] * len(records)
+    n = len(records)
+    i = 0
+    while i < n:
+        if not records[i].startswith("BEGIN DESCRIPTION"):
+            i += 1
+            continue
+        end = None
+        for j in range(i + 1, n):
+            if records[j].startswith("END DESCRIPTION"):
+                end = j
+                break
+            if records[j].startswith("BEGIN DESCRIPTION"):
+                break
+        if end is None:
+            i += 1
+            continue
+        for k in range(i, end + 1):
+            mask[k] = True
+        i = end + 1
+    return mask
+
+
+def _read_table(
+    records: Sequence[str],
+    header_idx: int,
+    count: int,
+    *,
+    pairs_per_row: int,
+    column_width: int,
+    label: str,
+    station: str,
+) -> List[float]:
+    """Read the ``ceil(count / pairs_per_row)`` rows that follow a table header.
+
+    Every counted row must belong to the declared table: a missing row, a
+    header or any other record appearing early, or a row holding more or fewer
+    values than declared raises ``ValueError``.
+    """
+    n_rows = math.ceil(count / pairs_per_row)
+    rows = records[header_idx + 1 : header_idx + 1 + n_rows]
+    if len(rows) < n_rows:
+        raise ValueError(
+            f"Pump station {station!r}: {label} declares {count} pairs but the "
+            f"file ends after {len(rows)} of {n_rows} table rows"
+        )
+    values: List[float] = []
+    for row_no, record in enumerate(rows):
+        line = record.rstrip("\r\n")
+        if not line.strip() or not _NUMERIC_ROW.match(line):
+            raise ValueError(
+                f"Pump station {station!r}: {label} declares {count} pairs "
+                f"({n_rows} rows) but row {row_no + 1} is not table data: {line!r}"
+            )
+        expected = 2 * pairs_per_row
+        if row_no == n_rows - 1:
+            expected = 2 * count - 2 * pairs_per_row * (n_rows - 1)
+        row_values = GeomParser.parse_fixed_width(line, column_width=column_width)
+        if len(row_values) != expected:
+            raise ValueError(
+                f"Pump station {station!r}: {label} row {row_no + 1} holds "
+                f"{len(row_values)} values, expected {expected}"
+            )
+        values.extend(row_values)
+    return values
 
 
 def _parse_count_header(value_str: str, keyword: str) -> int:
@@ -125,8 +243,14 @@ def _format_endpoint_line(
     location: Optional[Mapping[str, Any]],
     *,
     require_target: bool,
+    encoding: str = "latin-1",
 ) -> str:
     if location is None:
+        if require_target:
+            raise ValueError(
+                f"{prefix} requires either (river, reach, rs), area, or pipe_node; "
+                "got None"
+            )
         return f"{prefix}{' ' * 16},{' ' * 16},{' ' * 8},{' ' * 16},"
 
     river = str(location.get("river", "") or "").strip()
@@ -156,24 +280,29 @@ def _format_endpoint_line(
         )
 
     if river:
-        river = _validate_fixed_text(river, f"{prefix} river", 16)
+        river = _validate_fixed_text(river, f"{prefix} river", 16, encoding)
     if reach:
-        reach = _validate_fixed_text(reach, f"{prefix} reach", 16)
+        reach = _validate_fixed_text(reach, f"{prefix} reach", 16, encoding)
     if rs:
-        rs = _validate_fixed_text(rs, f"{prefix} rs", 8)
+        rs = _validate_fixed_text(rs, f"{prefix} rs", 8, encoding)
     if area:
-        area = _validate_fixed_text(area, f"{prefix} area", 16)
+        area = _validate_fixed_text(area, f"{prefix} area", 16, encoding)
     if pipe_node:
-        pipe_node = _validate_fixed_text(pipe_node, f"{prefix} pipe_node", 32)
+        pipe_node = _validate_fixed_text(
+            pipe_node, f"{prefix} pipe_node", 32, encoding
+        )
     if any(ch in flag for ch in (",", "\r", "\n")):
         raise ValueError(f"{prefix} flag cannot contain commas or newlines")
 
     if has_1d and flag == "":
         flag = "0"
 
-    base = f"{prefix}{river:<16},{reach:<16},{rs:<8},{area:<16},{flag}"
+    base = (
+        f"{prefix}{_pad(river, 16, encoding)},{_pad(reach, 16, encoding)},"
+        f"{_pad(rs, 8, encoding)},{_pad(area, 16, encoding)},{flag}"
+    )
     if pipe_node:
-        return f"{base},{pipe_node:<32}"
+        return f"{base},{_pad(pipe_node, 32, encoding)}"
     return base
 
 
@@ -192,11 +321,12 @@ class GeomPump:
         separator line when present.
         """
         spans: List[Tuple[str, int, int]] = []
+        mask = _description_mask(records)
         i = 0
         n = len(records)
         while i < n:
             stripped = records[i].rstrip("\r\n")
-            if not stripped.startswith("Pump Station="):
+            if mask[i] or not stripped.startswith("Pump Station="):
                 i += 1
                 continue
 
@@ -212,12 +342,20 @@ class GeomPump:
                         line[len("Pump Station Group Pump Centerline=") :],
                         "Pump Station Group Pump Centerline=",
                     )
+                    _read_table(
+                        records, i, count, pairs_per_row=2, column_width=16,
+                        label="centerline", station=station_name,
+                    )
                     i += 1 + math.ceil(count / 2)
                     continue
                 if line.startswith("Pump Station Group HQ="):
                     count = _parse_count_header(
                         line[len("Pump Station Group HQ=") :],
                         "Pump Station Group HQ=",
+                    )
+                    _read_table(
+                        records, i, count, pairs_per_row=5, column_width=8,
+                        label="HQ curve", station=station_name,
                     )
                     i += 1 + math.ceil(count / 5)
                     continue
@@ -309,16 +447,10 @@ class GeomPump:
                     "Pump Station Group Pump Centerline=",
                 )
                 n_lines = math.ceil(count / 2)
-                raw_vals: List[float] = []
-                for data_line in records[i + 1 : i + 1 + n_lines]:
-                    raw_vals.extend(
-                        GeomParser.parse_fixed_width(data_line, column_width=16)
-                    )
-                if len(raw_vals) < count * 2:
-                    raise ValueError(
-                        f"Pump station {name!r}: expected {count} centerline pairs, "
-                        f"parsed {len(raw_vals) // 2}"
-                    )
+                raw_vals = _read_table(
+                    records, i, count, pairs_per_row=2, column_width=16,
+                    label="centerline", station=name,
+                )
                 coords = [
                     (raw_vals[2 * idx], raw_vals[2 * idx + 1]) for idx in range(count)
                 ]
@@ -331,16 +463,10 @@ class GeomPump:
                     "Pump Station Group HQ=",
                 )
                 n_lines = math.ceil(count / 5)
-                raw_vals = []
-                for data_line in records[i + 1 : i + 1 + n_lines]:
-                    raw_vals.extend(
-                        GeomParser.parse_fixed_width(data_line, column_width=8)
-                    )
-                if len(raw_vals) < count * 2:
-                    raise ValueError(
-                        f"Pump station {name!r}: expected {count} HQ pairs, "
-                        f"parsed {len(raw_vals) // 2}"
-                    )
+                raw_vals = _read_table(
+                    records, i, count, pairs_per_row=5, column_width=8,
+                    label="HQ curve", station=name,
+                )
                 hq = [
                     (raw_vals[2 * idx], raw_vals[2 * idx + 1]) for idx in range(count)
                 ]
@@ -386,20 +512,23 @@ class GeomPump:
         label_xy: Optional[Tuple[float, float]] = None,
         reference: Optional[Mapping[str, Any]] = None,
         tw_min: Optional[float] = None,
-        newline: str = "\r\n",
+        encoding: str = "latin-1",
     ) -> List[str]:
-        station_name = _validate_fixed_text(name, "Pump station name", 16)
+        station_name = _validate_fixed_text(name, "Pump station name", 16, encoding)
         if not groups:
             raise ValueError("groups must contain at least one pump group")
 
         from_line = _format_endpoint_line(
-            "Pump Station From=", from_location, require_target=True
+            "Pump Station From=", from_location, require_target=True,
+            encoding=encoding,
         )
         to_line = _format_endpoint_line(
-            "Pump Station To=", to_location, require_target=True
+            "Pump Station To=", to_location, require_target=True,
+            encoding=encoding,
         )
         ref_line = _format_endpoint_line(
-            "Pump Station Reference=", reference, require_target=False
+            "Pump Station Reference=", reference, require_target=False,
+            encoding=encoding,
         )
 
         # Resolve station XY: explicit xy, else first centerline point if present.
@@ -408,7 +537,7 @@ class GeomPump:
             for grp in groups:
                 for pump in grp.get("pumps", ()):
                     cl = pump.get("centerline")
-                    if cl:
+                    if cl is not None and len(cl) > 0:
                         resolved_xy = (float(cl[0][0]), float(cl[0][1]))
                         break
                 if resolved_xy is not None:
@@ -433,7 +562,7 @@ class GeomPump:
             lx, ly = "", ""
 
         lines: List[str] = [
-            f"Pump Station={station_name:<16},{sx},{sy},,,{lx},{ly}",
+            f"Pump Station={_pad(station_name, 16, encoding)},{sx},{sy},,,{lx},{ly}",
             from_line,
             to_line,
             ref_line,
@@ -443,7 +572,7 @@ class GeomPump:
 
         for group in groups:
             gname = _validate_fixed_text(
-                group.get("name", ""), "Pump group name", 16
+                group.get("name", ""), "Pump group name", 16, encoding
             )
             use_advanced = "True" if bool(group.get("use_advanced", False)) else "False"
             inlet_width_raw = group.get("inlet_width")
@@ -470,11 +599,13 @@ class GeomPump:
                         f"Pump group {gname!r} width must be finite and positive, got {width!r}"
                     )
                 lines.append(
-                    f"Pump Station Group={gname:<16},{use_advanced},{inlet_w},{outlet_w},{_format_number(width_val)}"
+                    f"Pump Station Group={_pad(gname, 16, encoding)},{use_advanced},"
+                    f"{inlet_w},{outlet_w},{_format_number(width_val)}"
                 )
             else:
                 lines.append(
-                    f"Pump Station Group={gname:<16},{use_advanced},{inlet_w},{outlet_w}"
+                    f"Pump Station Group={_pad(gname, 16, encoding)},{use_advanced},"
+                    f"{inlet_w},{outlet_w}"
                 )
 
             pumps = group.get("pumps")
@@ -484,7 +615,7 @@ class GeomPump:
                 )
             for pump in pumps:
                 pname = _validate_fixed_text(
-                    pump.get("name", ""), "Pump name", 16
+                    pump.get("name", ""), "Pump name", 16, encoding
                 )
                 if "on_elev" not in pump or "off_elev" not in pump:
                     raise ValueError(
@@ -492,11 +623,16 @@ class GeomPump:
                     )
                 on_str = _format_number(pump["on_elev"])
                 off_str = _format_number(pump["off_elev"])
-                lines.append(f"Pump Station Group Pump={pname:<16},{on_str},{off_str}")
+                lines.append(
+                    f"Pump Station Group Pump={_pad(pname, 16, encoding)},"
+                    f"{on_str},{off_str}"
+                )
 
+                # An empty centerline means "no stored GIS line", which is how
+                # get_pump_stations reports pumps without one.
                 centerline = pump.get("centerline")
-                if centerline is not None:
-                    pts = list(centerline)
+                pts = list(centerline) if centerline is not None else []
+                if pts:
                     if len(pts) < 2:
                         raise ValueError(
                             f"Pump {pname!r} centerline requires at least 2 (x, y) pairs"
@@ -549,7 +685,7 @@ class GeomPump:
                 lines.append(formatted.rstrip("\r\n"))
 
         lines.append("")
-        return [f"{line}{newline}" for line in lines]
+        return [f"{line}\r\n" for line in lines]
 
     @staticmethod
     def _find_insert_index(
@@ -557,11 +693,24 @@ class GeomPump:
     ) -> int:
         if spans:
             return spans[-1][2]
+        mask = _description_mask(records)
         for idx, rec in enumerate(records):
+            if mask[idx]:
+                continue
             stripped = rec.rstrip("\r\n")
             if any(stripped.startswith(prefix) for prefix in _INSERT_BEFORE_PREFIXES):
                 return idx
         return len(records)
+
+    @staticmethod
+    def _encode_payload(records: Sequence[str], encoding: str, path: Path) -> bytes:
+        """CRLF-normalize and encode the full file before any write begins."""
+        try:
+            return _normalize_ras_newlines("".join(records)).encode(encoding)
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"{path.name} cannot be encoded as {encoding}; no changes were written"
+            ) from exc
 
     @staticmethod
     @log_call
@@ -587,7 +736,7 @@ class GeomPump:
         if not path.exists():
             raise FileNotFoundError(f"Geometry file not found: {path}")
 
-        text = path.read_bytes().decode("latin-1")
+        text, _ = _read_geometry_text(path)
         records = _split_ras_records(text, keepends=True)
         spans = GeomPump._scan_station_spans(records)
         if not spans:
@@ -659,13 +808,11 @@ class GeomPump:
         if not path.exists():
             raise FileNotFoundError(f"Geometry file not found: {path}")
 
-        raw_bytes = path.read_bytes()
-        newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
-        text = raw_bytes.decode("latin-1")
+        text, encoding = _read_geometry_text(path)
         records = _split_ras_records(text, keepends=True)
         spans = GeomPump._scan_station_spans(records)
 
-        cleaned_name = _validate_fixed_text(name, "Pump station name", 16)
+        cleaned_name = _validate_fixed_text(name, "Pump station name", 16, encoding)
         if any(existing.lower() == cleaned_name.lower() for existing, _, _ in spans):
             raise ValueError(
                 f"Pump station {cleaned_name!r} already exists in {path.name}"
@@ -680,20 +827,28 @@ class GeomPump:
             label_xy=label_xy,
             reference=reference,
             tw_min=tw_min,
-            newline=newline,
+            encoding=encoding,
         )
 
         insert_at = GeomPump._find_insert_index(records, spans)
-        # Ensure the preceding record ends with a newline before appending at EOF.
+        # Appending after an unterminated final record needs a separator, but
+        # the file's terminal-newline state (none) is preserved: the new block
+        # carries no trailing blank separator or final line ending.
         if (
             insert_at > 0
-            and not records[insert_at - 1].endswith(("\r\n", "\n", "\r"))
+            and insert_at == len(records)
+            and not records[insert_at - 1].endswith(_EOL)
         ):
-            records[insert_at - 1] = f"{records[insert_at - 1]}{newline}"
+            records[insert_at - 1] = f"{records[insert_at - 1]}\r\n"
+            block_records = block_records[:-1]
+            block_records[-1] = block_records[-1].rstrip("\r\n")
 
         updated = list(records[:insert_at]) + block_records + list(records[insert_at:])
+        # Normalize and encode the complete payload before touching the file, so
+        # a failure leaves the geometry unchanged; then publish atomically.
+        payload = GeomPump._encode_payload(updated, encoding, path)
         backup_path = GeomParser.create_backup(path) if create_backup else None
-        _write_ras_text(path, "".join(updated), encoding="latin-1")
+        _replace_ras_bytes(path, payload)
         logger.info(f"Added pump station '{cleaned_name}' to {path.name}")
         return backup_path
 
@@ -728,7 +883,7 @@ class GeomPump:
         if not target:
             raise ValueError("Pump station name must be non-empty")
 
-        text = path.read_bytes().decode("latin-1")
+        text, encoding = _read_geometry_text(path)
         records = _split_ras_records(text, keepends=True)
         spans = GeomPump._scan_station_spans(records)
 
@@ -745,7 +900,16 @@ class GeomPump:
 
         _, start, end = match
         updated = list(records[:start]) + list(records[end:])
+        # A block that ends the file without a final line ending was appended to
+        # an unterminated file: restore that terminal-newline state.
+        if (
+            start > 0
+            and end == len(records)
+            and not records[end - 1].endswith(_EOL)
+        ):
+            updated[-1] = updated[-1].rstrip("\r\n")
+        payload = GeomPump._encode_payload(updated, encoding, path)
         backup_path = GeomParser.create_backup(path) if create_backup else None
-        _write_ras_text(path, "".join(updated), encoding="latin-1")
+        _replace_ras_bytes(path, payload)
         logger.info(f"Removed pump station '{target}' from {path.name}")
         return backup_path

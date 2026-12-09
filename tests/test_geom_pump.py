@@ -6,6 +6,7 @@ to verify parsing, standalone 1D-XS-to-2D and 2D-to-2D authoring with 16-char
 fixed-width GIS centerlines, and byte-identical add/remove round trips.
 """
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -16,12 +17,22 @@ from ras_commander.geom import GeomPump as SubpkgGeomPump
 
 
 def _extract_example(project_name: str, ras_version: str, output_path: Path) -> Path:
-    """Extract a RasExamples project for a specific version without leaking global state."""
+    """Extract a RasExamples project for a specific version without leaking global state.
+
+    Skips cleanly when the official example archive is neither cached nor
+    downloadable (offline machine, blocked network, missing ``requests``).
+    """
     previous_zip = RasExamples._zip_file_path
     previous_folders = RasExamples._folder_df
     try:
-        RasExamples.get_example_projects(ras_version)
-        return RasExamples.extract_project(project_name, output_path=output_path)
+        try:
+            RasExamples.get_example_projects(ras_version)
+            return RasExamples.extract_project(project_name, output_path=output_path)
+        except Exception as exc:  # pragma: no cover - offline/no cache
+            pytest.skip(
+                f"HEC-RAS {ras_version} example project {project_name!r} "
+                f"unavailable: {exc}"
+            )
     finally:
         RasExamples._zip_file_path = previous_zip
         RasExamples._folder_df = previous_folders
@@ -44,6 +55,8 @@ def test_pumps_g01_read_add_reread_remove_byte_identical(tmp_path):
     """Read Pumps.g01, add an XS-to-2D pump with 16-char centerline, re-read, and remove byte-identically."""
     project_path = _extract_example("Pumping Station", "6.6", tmp_path / "pumps_66")
     geom_file = project_path / "Pumps.g01"
+    if not geom_file.exists():
+        pytest.skip(f"Pumps.g01 missing from extracted example: {project_path}")
     assert geom_file.exists()
     original_bytes = geom_file.read_bytes()
 
@@ -144,6 +157,8 @@ def test_davis_g02_read_add_2d_to_2d_reread_remove_byte_identical(tmp_path):
     """Read DavisStormSystem.g02 (with 16-char centerline), add a 2D-to-2D station, re-read, and remove byte-identically."""
     project_path = _extract_example("Davis", "7.0", tmp_path / "davis_70")
     geom_file = project_path / "DavisStormSystem.g02"
+    if not geom_file.exists():
+        pytest.skip(f"DavisStormSystem.g02 missing from extracted example: {project_path}")
     assert geom_file.exists()
     original_bytes = geom_file.read_bytes()
 
@@ -323,4 +338,330 @@ def test_geom_pump_validation_and_empty_file_guards(tmp_path):
 
     # Remove restores original pump-free file byte-for-byte
     GeomPump.remove_pump_station(geom_file, "Solo", create_backup=False)
+    assert geom_file.read_bytes() == original
+
+
+# ---------------------------------------------------------------------------
+# Review-hardening regression tests (synthetic text fixtures exercise malformed
+# or unusual geometry that the shipped examples do not contain).
+# ---------------------------------------------------------------------------
+
+_PUMP_MODULE = "ras_commander.geom.GeomPump"
+
+_BASE_GEOM = (
+    "Geom Title=Pump Free\r\n"
+    "Program Version=7.02\r\n"
+    "\r\n"
+    "Chan Stop Cuts=-1 \r\n"
+).encode("latin-1")
+
+
+def _groups(
+    centerline=((100.0, 200.0), (110.0, 200.0)),
+    hq=((0.0, 20.0), (5.0, 10.0), (10.0, 0.0)),
+):
+    return [
+        {
+            "name": "G1",
+            "width": 5.0,
+            "pumps": [
+                {
+                    "name": "P1",
+                    "on_elev": 10.0,
+                    "off_elev": 8.0,
+                    "centerline": list(centerline),
+                }
+            ],
+            "hq_curve": list(hq),
+        }
+    ]
+
+
+def _add(geom_file, name, groups=None, **kwargs):
+    kwargs.setdefault("create_backup", False)
+    return GeomPump.add_pump_station(
+        geom_file,
+        name=name,
+        from_location=kwargs.pop("from_location", {"area": "Area A"}),
+        to_location=kwargs.pop("to_location", {"area": "Area B"}),
+        groups=groups if groups is not None else _groups(),
+        **kwargs,
+    )
+
+
+def test_unencodable_name_raises_before_the_file_is_opened(tmp_path):
+    """A name outside the geometry's encoding must fail with the file untouched."""
+    geom_file = tmp_path / "legacy.g01"
+    # Lone 0xE9 is invalid UTF-8, so the file is read as legacy CP1252.
+    original = b"Geom Title=Caf\xe9 Model\r\nProgram Version=7.02\r\n"
+    geom_file.write_bytes(original)
+
+    with pytest.raises(ValueError, match="cannot be encoded"):
+        _add(geom_file, "泵站", create_backup=True)
+
+    assert geom_file.read_bytes() == original
+    assert not list(tmp_path.glob("*.bak*"))
+
+
+def test_edits_publish_through_replace_ras_bytes(tmp_path, monkeypatch):
+    """The CRLF payload is staged and published atomically, never via a 'w' open."""
+    geom_file = tmp_path / "atomic.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    module = importlib.import_module(_PUMP_MODULE)
+    published = []
+    real_replace = module._replace_ras_bytes
+
+    def recording_replace(path, data):
+        published.append(bytes(data))
+        return real_replace(path, data)
+
+    monkeypatch.setattr(module, "_replace_ras_bytes", recording_replace)
+    _add(geom_file, "Solo")
+    assert len(published) == 1
+    assert published[0] == geom_file.read_bytes()
+    assert b"\n" not in published[0].replace(b"\r\n", b"")
+
+    GeomPump.remove_pump_station(geom_file, "Solo", create_backup=False)
+    assert len(published) == 2
+    assert geom_file.read_bytes() == _BASE_GEOM
+
+
+def test_failed_publish_leaves_geometry_unchanged(tmp_path, monkeypatch):
+    geom_file = tmp_path / "failed.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    module = importlib.import_module(_PUMP_MODULE)
+
+    def failing_replace(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module, "_replace_ras_bytes", failing_replace)
+    with pytest.raises(OSError, match="disk full"):
+        _add(geom_file, "Solo")
+    assert geom_file.read_bytes() == _BASE_GEOM
+
+
+def test_utf8_geometry_uses_utf8_for_lookup_and_serialization(tmp_path):
+    geom_file = tmp_path / "utf8.g01"
+    original = (
+        "Geom Title=Café Model\r\n"
+        "Storage Area=Café           ,100,200\r\n"
+        "Chan Stop Cuts=-1 \r\n"
+    ).encode("utf-8")
+    geom_file.write_bytes(original)
+
+    _add(
+        geom_file,
+        "Pümp",
+        from_location={"area": "Café"},
+        to_location={"area": "Area B"},
+    )
+    data = geom_file.read_bytes()
+    assert b",Caf\xc3\xa9" in data  # area field, same bytes as the area record
+    assert b"\xe9" not in data.replace("é".encode("utf-8"), b"")
+
+    stations = GeomPump.get_pump_stations(geom_file)
+    assert list(stations["Name"]) == ["Pümp"]
+    assert stations.iloc[0]["FromArea"] == "Café"
+
+    GeomPump.remove_pump_station(geom_file, "Pümp", create_backup=False)
+    assert geom_file.read_bytes() == original
+
+
+def test_legacy_cp1252_geometry_round_trips_and_validates_encoded_width(tmp_path):
+    geom_file = tmp_path / "cp1252.g01"
+    original = b"Geom Title=Caf\xe9 Model\r\nChan Stop Cuts=-1 \r\n"
+    geom_file.write_bytes(original)
+
+    _add(geom_file, "Café Pump", from_location={"area": "Café"})
+    data = geom_file.read_bytes()
+    assert b"Pump Station=Caf\xe9 Pump" in data
+    assert b",Caf\xe9" in data
+    assert list(GeomPump.get_pump_stations(geom_file)["Name"]) == ["Café Pump"]
+    GeomPump.remove_pump_station(geom_file, "Café Pump", create_backup=False)
+    assert geom_file.read_bytes() == original
+
+    # Nine accented characters are nine bytes in CP1252, so they fit 16 ...
+    _add(geom_file, "é" * 9)
+    GeomPump.remove_pump_station(geom_file, "é" * 9, create_backup=False)
+    assert geom_file.read_bytes() == original
+
+    # ... but eighteen bytes in UTF-8, so the same name must be refused there.
+    utf8_file = tmp_path / "utf8_width.g01"
+    utf8_original = "Geom Title=Café\r\n".encode("utf-8")
+    utf8_file.write_bytes(utf8_original)
+    with pytest.raises(ValueError, match="16-character"):
+        _add(utf8_file, "é" * 9)
+    assert utf8_file.read_bytes() == utf8_original
+
+
+def test_short_hq_table_does_not_consume_the_next_station_header(tmp_path):
+    geom_file = tmp_path / "tables.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    five_pairs = [(float(i), float(50 - 10 * i)) for i in range(5)]
+    _add(geom_file, "A", groups=_groups(hq=five_pairs))
+    _add(geom_file, "B")
+    text = geom_file.read_bytes().decode("latin-1")
+    # Station A now declares 6 pairs (2 rows) but holds one full row; drop the
+    # blank separator so the next record is B's header.
+    text = text.replace("Pump Station Group HQ= 5 ", "Pump Station Group HQ= 6 ", 1)
+    text = text.replace("\r\n\r\nPump Station=B", "\r\nPump Station=B", 1)
+    corrupted = text.encode("latin-1")
+    geom_file.write_bytes(corrupted)
+
+    with pytest.raises(ValueError, match="not table data"):
+        GeomPump.get_pump_stations(geom_file)
+    with pytest.raises(ValueError, match="not table data"):
+        GeomPump.remove_pump_station(geom_file, "B", create_backup=False)
+    with pytest.raises(ValueError, match="not table data"):
+        _add(geom_file, "C")
+    assert geom_file.read_bytes() == corrupted
+
+
+def test_short_centerline_table_is_rejected_before_editing(tmp_path):
+    geom_file = tmp_path / "short_cl.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    four_pairs = [(1.0, 2.0), (3.0, 4.0), (5.0, 6.0), (7.0, 8.0)]
+    _add(geom_file, "A", groups=_groups(centerline=four_pairs))
+    text = geom_file.read_bytes().decode("latin-1")
+    # 4 pairs = 2 full rows; declare 6 pairs = 3 rows, so the third row is the
+    # HQ header.
+    text = text.replace(
+        "Pump Station Group Pump Centerline= 4 ",
+        "Pump Station Group Pump Centerline= 6 ",
+    )
+    corrupted = text.encode("latin-1")
+    geom_file.write_bytes(corrupted)
+    with pytest.raises(ValueError, match="not table data"):
+        GeomPump.remove_pump_station(geom_file, "A", create_backup=False)
+    assert geom_file.read_bytes() == corrupted
+
+
+def test_extra_values_in_declared_tables_are_rejected(tmp_path):
+    geom_file = tmp_path / "extra.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    _add(geom_file, "A")
+    good = geom_file.read_bytes()
+    text = good.decode("latin-1")
+
+    # HQ header declares 2 pairs but the row holds 3.
+    hq_extra = text.replace("Pump Station Group HQ= 3 ", "Pump Station Group HQ= 2 ")
+    geom_file.write_bytes(hq_extra.encode("latin-1"))
+    with pytest.raises(ValueError, match="expected 4"):
+        GeomPump.get_pump_stations(geom_file)
+
+    # Centerline header declares 1 pair but the row holds 2.
+    cl_extra = text.replace(
+        "Pump Station Group Pump Centerline= 2 ",
+        "Pump Station Group Pump Centerline= 1 ",
+    )
+    geom_file.write_bytes(cl_extra.encode("latin-1"))
+    with pytest.raises(ValueError, match="expected 2"):
+        GeomPump.get_pump_stations(geom_file)
+
+    # Correctly sized rows still parse.
+    geom_file.write_bytes(good)
+    curve = GeomPump.get_pump_stations(geom_file).iloc[0]["Groups"][0]["hq_curve"]
+    assert curve[2] == (10.0, 0.0)
+
+
+def test_description_blocks_are_ignored_by_both_scans(tmp_path):
+    geom_file = tmp_path / "described.g01"
+    original = (
+        "Geom Title=Described\r\n"
+        "BEGIN DESCRIPTION:\r\n"
+        "Pump Station=Example,1,2\r\n"
+        "Chan Stop Cuts=-1\r\n"
+        "END DESCRIPTION:\r\n"
+        "Program Version=7.02\r\n"
+    ).encode("latin-1")
+    geom_file.write_bytes(original)
+
+    assert GeomPump.get_pump_stations(geom_file).empty
+    with pytest.raises(KeyError):
+        GeomPump.remove_pump_station(geom_file, "Example", create_backup=False)
+
+    _add(geom_file, "Solo")
+    text = geom_file.read_bytes().decode("latin-1")
+    # The trailer key inside the description must not move the insertion point.
+    assert text.index("Pump Station=Solo") > text.index("END DESCRIPTION:")
+    assert list(GeomPump.get_pump_stations(geom_file)["Name"]) == ["Solo"]
+
+    GeomPump.remove_pump_station(geom_file, "Solo", create_backup=False)
+    assert geom_file.read_bytes() == original
+
+
+def test_missing_final_newline_state_is_preserved(tmp_path):
+    geom_file = tmp_path / "no_eol.g01"
+    original = b"Geom Title=No Trailer\r\nProgram Version=7.02"
+    geom_file.write_bytes(original)
+
+    _add(geom_file, "Solo")
+    data = geom_file.read_bytes()
+    assert not data.endswith((b"\r", b"\n"))
+    assert list(GeomPump.get_pump_stations(geom_file)["Name"]) == ["Solo"]
+
+    GeomPump.remove_pump_station(geom_file, "Solo", create_backup=False)
+    assert geom_file.read_bytes() == original
+
+
+@pytest.mark.parametrize("which", ["from_location", "to_location"])
+def test_none_required_endpoint_is_rejected(tmp_path, which):
+    geom_file = tmp_path / "none_endpoint.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    with pytest.raises(ValueError, match="requires"):
+        _add(geom_file, "Solo", **{which: None})
+    assert geom_file.read_bytes() == _BASE_GEOM
+
+    # reference=None is still the supported blank record.
+    _add(geom_file, "Solo", reference=None)
+    assert "Pump Station Reference=" in geom_file.read_bytes().decode("latin-1")
+
+
+def test_empty_centerline_is_treated_as_absent(tmp_path):
+    geom_file = tmp_path / "empty_cl.g01"
+    geom_file.write_bytes(_BASE_GEOM)
+    _add(geom_file, "NoCL", groups=_groups(centerline=[]))
+    text = geom_file.read_bytes().decode("latin-1")
+    assert "Pump Station Group Pump Centerline=" not in text
+    row = GeomPump.get_pump_stations(geom_file).iloc[0]
+    assert row["Groups"][0]["pumps"][0]["centerline"] == []
+
+    # Groups returned by the reader can be passed straight back to the writer.
+    _add(geom_file, "Copy", groups=row["Groups"])
+    copy = GeomPump.get_pump_stations(geom_file).iloc[1]
+    assert copy["Groups"][0]["pumps"][0]["centerline"] == []
+    assert copy["Groups"][0]["hq_curve"] == row["Groups"][0]["hq_curve"]
+
+
+def test_pumps_g01_groups_round_trip_into_add_pump_station(tmp_path):
+    """Real Pumps.g01 reports centerline=[]; those groups must be reusable."""
+    project_path = _extract_example("Pumping Station", "6.6", tmp_path / "pumps_copy")
+    geom_file = project_path / "Pumps.g01"
+    if not geom_file.exists():
+        pytest.skip(f"Pumps.g01 missing from extracted example: {project_path}")
+    original = geom_file.read_bytes()
+    row = GeomPump.get_pump_stations(geom_file).iloc[0]
+
+    def location(prefix):
+        return {
+            "river": row[f"{prefix}River"],
+            "reach": row[f"{prefix}Reach"],
+            "rs": row[f"{prefix}RS"],
+            "area": row[f"{prefix}Area"],
+            "pipe_node": row[f"{prefix}PipeNode"],
+        }
+
+    GeomPump.add_pump_station(
+        geom_file,
+        "Pumps Copy",
+        location("From"),
+        location("To"),
+        row["Groups"],
+        tw_min=row["TWMin"],
+        create_backup=False,
+    )
+    copy = GeomPump.get_pump_stations(geom_file).iloc[1]
+    assert copy["NumPumps"] == row["NumPumps"]
+    assert copy["Groups"][0]["hq_curve"] == row["Groups"][0]["hq_curve"]
+    GeomPump.remove_pump_station(geom_file, "Pumps Copy", create_backup=False)
     assert geom_file.read_bytes() == original
