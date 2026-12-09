@@ -33,6 +33,7 @@ Example Usage:
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -128,8 +129,10 @@ class _NativeExitHandle:
     _WAIT_TIMEOUT = 0x00000102
     _ERROR_INVALID_PARAMETER = 87
     _STILL_ACTIVE = 259
-    # psutil reports Windows creation times from the same FILETIME; allow its
-    # float rounding but not a different process.
+    _INFINITE = 0xFFFFFFFF
+    # psutil (>= 5.7.0, the declared floor) reports Windows creation times from
+    # the same FILETIME at 1 microsecond precision; allow its float rounding but
+    # not a different process. psutil < 5.7.0 truncated to whole seconds.
     _CREATE_TIME_TOLERANCE = 0.01
 
     def __init__(self, kernel32, handle):
@@ -171,8 +174,12 @@ class _NativeExitHandle:
             raise psutil.NoSuchProcess(pid, msg="PID now belongs to a different process")
         return cls(kernel32, handle)
 
-    def wait(self, timeout: float) -> tuple:
-        """Return ``(exit_code, timed_out)`` after waiting up to ``timeout`` seconds."""
+    def wait(self, timeout: Optional[float]) -> tuple:
+        """Return ``(exit_code, timed_out)`` after waiting up to ``timeout`` seconds.
+
+        ``None`` (no time limit, see ``_time_budget.wait_timeout``) or an
+        infinite value waits with ``INFINITE``.
+        """
         import ctypes
         from ctypes import wintypes
 
@@ -181,7 +188,11 @@ class _NativeExitHandle:
         self._kernel32.GetExitCodeProcess.argtypes = (
             wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
         )
-        milliseconds = min(int(timeout * 1000), 0xFFFFFFFE)
+        if timeout is None or math.isinf(timeout):
+            milliseconds = self._INFINITE
+        else:
+            # Finite waits stay strictly below INFINITE.
+            milliseconds = min(int(max(0.0, float(timeout)) * 1000), self._INFINITE - 1)
         result = self._kernel32.WaitForSingleObject(self._handle, milliseconds)
         if result == self._WAIT_TIMEOUT:
             return None, True
@@ -1816,7 +1827,8 @@ class GeomPreprocessor:
 
             def wait_native():
                 try:
-                    code, timed_out = handle.wait(max(0, deadline - time.monotonic()))
+                    # An infinite deadline (no time limit) waits with INFINITE.
+                    code, timed_out = handle.wait(wait_timeout(deadline, time.monotonic()))
                     if timed_out:
                         record["timed_out"] = True
                         record["error"] = (
@@ -1824,13 +1836,21 @@ class GeomPreprocessor:
                         )
                     else:
                         record["exit_code"] = code
-                except OSError as exc:
-                    record["error"] = "preprocessing child wait failed: " + str(exc)
+                except Exception as exc:
+                    # Any failure is an observed error, never a silent
+                    # ``exit_code=None``.
+                    record["error"] = (
+                        f"preprocessing child wait failed: {type(exc).__name__}: {exc}"
+                    )
                 finally:
                     handle.close()
                     record["finished"] = True
 
-            threading.Thread(target=wait_native, daemon=True).start()
+            try:
+                threading.Thread(target=wait_native, daemon=True).start()
+            except BaseException:
+                handle.close()
+                raise
             return record
 
         def wait():
