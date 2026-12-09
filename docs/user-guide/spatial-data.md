@@ -227,6 +227,33 @@ The validator reads each `.g##.hdf` directly. A land-cover layer visible in
 `.rasmap` does not satisfy the gate unless the geometry HDF contains a valid
 `Land Cover Filename` association.
 
+When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
+HEC-RAS can write a new geometry HDF without `Land Cover Filename` and
+`Land Cover Layername`. Preprocessing still succeeds, and the 2D cells use the
+flow area's default Manning's n. `RasCmdr.compute_plan()`,
+`RasPreprocess.preprocess_plan()`, and native
+`GeomPreprocessor.run_geometry_preprocessor()` record the association before
+they launch HEC-RAS. If the geometry HDF had one, or was missing while the
+`.rasmap` registers a land-cover layer, and the file HEC-RAS leaves has none,
+they log a warning that names the geometry HDF and the layer. The check is
+recorded in `execution_details["landcover_association"]` or in the
+`landcover_association` field of `PreprocessResult` and
+`GeometryPreprocessResult`. The run is not stopped. The check reads only
+whether `Land Cover Filename` is nonempty; it does not compare the filename
+or layer name with the captured association. When the geometry HDF is
+unreadable, the guard returns None and stores no record, so a missing record
+does not show that the association was retained. Re-associate the layer
+(for example with `RasMap.associate_geometry_layers()`) and recompute the
+geometry. **Then re-run the affected plan.** When the warning fires after
+`compute_plan()`, that run computed with the 2D flow area's default Manning's n,
+so its results stay invalid until the plan is run again on the repaired
+geometry; re-associating and re-preprocessing alone does not correct them.
+Call `RasCmdr.compute_plan(plan_number, force_rerun=True)` so the results
+currency check cannot skip the run. To
+check another workflow, call
+`HdfLandCover.capture_landcover_association()` before it and
+`HdfLandCover.check_landcover_association_retained()` after it.
+
 Use `RasMap.get_hdf_geometry_association()` for read-only QA/QC:
 
 ```python

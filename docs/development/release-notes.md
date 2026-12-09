@@ -9,6 +9,27 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A geometry HDF rebuild that drops the land-cover association now warns.**
+  When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
+  HEC-RAS can write a new geometry HDF without `Land Cover Filename` and
+  `Land Cover Layername`, and Manning's n falls back to the 2D flow area
+  defaults without an error. `RasCmdr.compute_plan()`,
+  `RasPreprocess.preprocess_plan()`, and native
+  `GeomPreprocessor.run_geometry_preprocessor()` now record the association
+  before launch (from the geometry HDF, or from the land-cover layers in the
+  `.rasmap` when the geometry HDF is missing). When the file HEC-RAS leaves
+  has none, they log a warning that names the geometry HDF and the layer. The
+  check is recorded in `execution_details["landcover_association"]` and in the
+  new `PreprocessResult.landcover_association` and
+  `GeometryPreprocessResult.landcover_association` fields. Runs are not
+  stopped. `HdfLandCover.capture_landcover_association()` and
+  `HdfLandCover.check_landcover_association_retained()` expose the check.
+  The guard reads the two attributes with h5py, releases any native HDF session
+  before returning, and never raises (including in required-native mode). When
+  the warning follows `compute_plan()`, re-run the affected plan after
+  re-associating the layer (`force_rerun=True`): that run used the default
+  Manning's n.
+
 - **`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks.**
   `GeomPump.get_pump_stations`, `GeomPump.add_pump_station`, and
   `GeomPump.remove_pump_station` parse and author standalone 2D-to-2D,

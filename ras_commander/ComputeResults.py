@@ -838,6 +838,10 @@ class PreprocessResult:
         solver_created_at: ISO 8601 UTC time when the debug event was received.
         artifact_sha256: SHA-256 by filename for the temporary HDF, boundary
             and geometry files at the creation stop, before line-ending conversion.
+        landcover_association: Land-cover association check of the plan's
+            geometry HDF. Empty when the geometry had no association to keep.
+            Otherwise ``retained`` is ``False`` and ``warning`` is set when
+            HEC-RAS wrote the geometry HDF without ``Land Cover Filename``.
 
     Examples:
         # Simple usage (bool-compatible):
@@ -869,6 +873,7 @@ class PreprocessResult:
     solver_pid: Optional[int] = None
     solver_created_at: Optional[str] = None
     artifact_sha256: Dict[str, str] = field(default_factory=dict)
+    landcover_association: Dict[str, Any] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return self.success
@@ -930,6 +935,9 @@ class GeometryPreprocessResult:
     # requested and used engine, fallback reason, refused components and the
     # Rust engine provenance. Empty for results not produced by that method.
     preprocess_engine: dict = field(default_factory=dict)
+    # Native land-cover association check (see PreprocessResult). Empty when
+    # the geometry had no association to keep.
+    landcover_association: dict = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return self.success

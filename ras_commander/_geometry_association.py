@@ -763,6 +763,15 @@ def _resolve_rasmap_filename(
 
 
 def _get_selected_parameter(layer_elem: ET.Element) -> Optional[str]:
+    # RASMapper stores the surface-fill parameter as an attribute or a child
+    # element named ``SelectedParameterForSurfaceFillLabel``; this matches
+    # ``_land_classification_helper.get_selected_parameter``.
+    parameter = layer_elem.attrib.get("SelectedParameterForSurfaceFillLabel")
+    if parameter and parameter.strip():
+        return parameter.strip()
+    parameter_elem = layer_elem.find("SelectedParameterForSurfaceFillLabel")
+    if parameter_elem is not None and (parameter_elem.text or "").strip():
+        return parameter_elem.text.strip()
     for child in layer_elem.iter():
         if child.tag == "Selected Parameter":
             text = (child.text or "").strip()

@@ -513,6 +513,32 @@ class GeomPreprocessor:
         plan_number: Union[str, int, float, Path],
         ras_object=None,
         max_wait: Optional[float] = None,
+        **kwargs,
+    ) -> GeometryPreprocessResult:
+        """Run native preprocessing and check the land-cover association.
+
+        HEC-RAS can rebuild a deleted geometry HDF without its land-cover
+        association. A lost association is logged as a warning and recorded in
+        ``GeometryPreprocessResult.landcover_association``.
+        """
+        from .._landcover_association_guard import capture_for_plan, check_for_plan
+
+        landcover_before = capture_for_plan(
+            plan_number, ras_object if ras_object is not None else ras
+        )
+        result = GeomPreprocessor._run_native_geometry_preprocessor_impl(
+            plan_number, ras_object=ras_object, max_wait=max_wait, **kwargs
+        )
+        record = check_for_plan(landcover_before, operation="geometry preprocessing")
+        if record is not None:
+            result.landcover_association = record
+        return result
+
+    @staticmethod
+    def _run_native_geometry_preprocessor_impl(
+        plan_number: Union[str, int, float, Path],
+        ras_object=None,
+        max_wait: Optional[float] = None,
         force: bool = True,
         clear_messages: bool = True,
         clear_geompre: bool = False,
