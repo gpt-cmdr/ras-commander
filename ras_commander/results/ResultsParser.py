@@ -124,6 +124,19 @@ class ResultsParser:
         r"\d+(?:\.\d+)?(?:[xX]|(?i:\s*sec(?:ond)?s?))?))?\s*$"
     )
 
+    # HEC-RAS opens the compute messages by echoing the user-supplied plan
+    # title and the plan file name, for example
+    # ``Plan: 'Automatic Calibration - Squared Error' (Manning'snCalibra.p03)``.
+    # That record is not a diagnostic, so its text is not scanned for error or
+    # warning keywords. The title may itself contain quotes or parentheses;
+    # the record must still end with a single parenthesized identifier.
+    _PLAN_HEADER_LINE = re.compile(r"^Plan:\s*'.*'\s*\([^()\r\n]+\)$")
+
+    @staticmethod
+    def _is_plan_header_line(line: str) -> bool:
+        """Return whether one stripped line is the echoed plan-title header."""
+        return ResultsParser._PLAN_HEADER_LINE.fullmatch(line) is not None
+
     @staticmethod
     def _has_complete_process_record(messages: str) -> bool:
         """Return whether messages contain an exact completion record."""
@@ -163,6 +176,11 @@ class ResultsParser:
                   ``details`` list. Words such as "cannot" in that record do
                   not make it an error; an explicit native failure line, such
                   as ``Geometry Writer Failed``, still does.
+
+        The ``Plan: '<title>' (<plan file>)`` header that HEC-RAS echoes at
+        the start of the messages is user-supplied text. It is not scanned for
+        error or warning keywords, so a plan titled "... Squared Error" is not
+        reported as an error.
 
         Example:
             >>> result = ResultsParser.parse_compute_messages("Complete Process\\nWarning: High velocity")
@@ -210,6 +228,11 @@ class ResultsParser:
 
         for line_stripped, warning_block in iter_native_lines(messages):
             if not line_stripped:
+                continue
+
+            # The echoed plan title is user text, not a diagnostic: a title
+            # such as "Automatic Calibration - Squared Error" is not an error.
+            if ResultsParser._is_plan_header_line(line_stripped):
                 continue
 
             classified_error_code = next(
