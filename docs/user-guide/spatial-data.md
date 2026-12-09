@@ -244,7 +244,11 @@ or layer name with the captured association. When the geometry HDF is
 unreadable, the guard returns None and stores no record, so a missing record
 does not show that the association was retained. Re-associate the layer
 (for example with `RasMap.associate_geometry_layers()`) and recompute the
-geometry. To check another workflow, call
+geometry. **Then re-run the affected plan.** When the warning fires after
+`compute_plan()`, that run computed with the 2D flow area's default Manning's n,
+so its results stay invalid until the plan is run again on the repaired
+geometry; re-associating and re-preprocessing alone does not correct them. To
+check another workflow, call
 `HdfLandCover.capture_landcover_association()` before it and
 `HdfLandCover.check_landcover_association_retained()` after it.
 

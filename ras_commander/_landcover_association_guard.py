@@ -34,11 +34,19 @@ _REASSOCIATE_HINT = (
 
 
 def _read_geometry_landcover(hdf_path: Path) -> Optional[Dict[str, Optional[str]]]:
-    """Return the ``/Geometry`` land-cover attributes, or None if unreadable."""
+    """Return the ``/Geometry`` land-cover attributes, or None if unreadable.
+
+    This is a warn-only guard, so it never raises and never leaves the file
+    open: the two attributes are read with h5py (``backend="python"``, which
+    opens no native session and cannot raise ``FastHdfError`` even in
+    required-native mode or for a variable-length ``Land Cover Layername``),
+    and any cached native session for the path is released before returning
+    because HEC-RAS may rewrite the file next.
+    """
     import h5py
 
     from ._geometry_association import decode_hdf_attr
-    from .fast_hdf import read_attr
+    from .fast_hdf import read_attr, release_native_sessions
 
     try:
         with h5py.File(str(hdf_path), "r") as hdf_file:
@@ -46,15 +54,21 @@ def _read_geometry_landcover(hdf_path: Path) -> Optional[Dict[str, Optional[str]
             if geometry is None:
                 return {"filename": None, "layer_name": None}
             return {
-                "filename": decode_hdf_attr(read_attr(geometry, _FILENAME_ATTR, None)),
-                "layer_name": decode_hdf_attr(read_attr(geometry, _LAYER_ATTR, None)),
+                "filename": decode_hdf_attr(
+                    read_attr(geometry, _FILENAME_ATTR, None, backend="python")
+                ),
+                "layer_name": decode_hdf_attr(
+                    read_attr(geometry, _LAYER_ATTR, None, backend="python")
+                ),
             }
     except Exception as exc:  # unreadable or locked file: no evidence either way
-        from .fast_hdf import reraise_required
-
-        reraise_required(exc)
         logger.debug("Could not read land-cover attributes from %s: %s", hdf_path, exc)
         return None
+    finally:
+        try:
+            release_native_sessions(hdf_path)
+        except Exception as exc:  # releasing is best effort; never raise
+            logger.debug("Could not release native sessions for %s: %s", hdf_path, exc)
 
 
 _GEOMETRY_HDF_PATTERN = re.compile(r"^(?P<project>.+)\.g\d{2}\.hdf$", re.IGNORECASE)

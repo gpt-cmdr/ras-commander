@@ -24,6 +24,10 @@ alone does not identify a development checkout.
   `GeometryPreprocessResult.landcover_association` fields. Runs are not
   stopped. `HdfLandCover.capture_landcover_association()` and
   `HdfLandCover.check_landcover_association_retained()` expose the check.
+  The guard reads the two attributes with h5py, releases any native HDF session
+  before returning, and never raises (including in required-native mode). When
+  the warning follows `compute_plan()`, re-run the affected plan after
+  re-associating the layer: that run used the default Manning's n.
 
 - **`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks.**
   `GeomPump.get_pump_stations`, `GeomPump.add_pump_station`, and

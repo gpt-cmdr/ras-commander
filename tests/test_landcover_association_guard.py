@@ -259,3 +259,68 @@ def test_plan_capture_passes_the_project_rasmap(project, tmp_path):
     finally:
         (project / "AAA_unrelated.rasmap").unlink()
         shutil.move(saved, geometry)
+
+
+# --- native-session release and warn-only behaviour --------------------------
+
+def _write_vlen_geometry_hdf(path: Path, layer: str = "VlenLayer") -> None:
+    """A geometry HDF whose layer name is a variable-length string attribute."""
+    with h5py.File(path, "w") as handle:
+        geometry = handle.create_group("Geometry")
+        geometry.attrs["Land Cover Filename"] = r".\Land Classification\LandCover.hdf"
+        geometry.attrs.create(
+            "Land Cover Layername", layer, dtype=h5py.string_dtype(encoding="utf-8")
+        )
+
+
+def test_required_native_mode_variable_length_layer_name_does_not_raise(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "required")
+    geometry = tmp_path / "Vlen.g01.hdf"
+    _write_vlen_geometry_hdf(geometry)
+
+    before = HdfLandCover.capture_landcover_association(geometry)
+    assert before["source"] == "geometry_hdf"
+    assert before["landcover_layer"] == "VlenLayer"
+    record = HdfLandCover.check_landcover_association_retained(before, geometry)
+    assert record["retained"] is True
+
+
+def test_native_refusal_degrades_to_none_instead_of_raising(tmp_path, monkeypatch):
+    from ras_commander import fast_hdf
+
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "required")
+    geometry = tmp_path / "Refuse.g01.hdf"
+    _write_vlen_geometry_hdf(geometry)
+
+    def refuse(*args, **kwargs):
+        raise fast_hdf.FastHdfError("native refused")
+
+    monkeypatch.setattr(fast_hdf, "read_attr", refuse)
+    assert HdfLandCover.capture_landcover_association(geometry) is None
+    assert HdfLandCover.check_landcover_association_retained({"geometry_hdf": "x"}, geometry) is None
+
+
+def test_geometry_hdf_is_released_after_capture_and_check(project, monkeypatch):
+    """HEC-RAS may rewrite the file next: no handle or native session may remain."""
+    from ras_commander import fast_hdf
+
+    released = []
+    real_release = fast_hdf.release_native_sessions
+    monkeypatch.setattr(
+        fast_hdf, "release_native_sessions",
+        lambda *paths: (released.append(paths), real_release(*paths))[1],
+    )
+    geometry = project / _GEOMETRY
+    before = HdfLandCover.capture_landcover_association(geometry)
+    record = HdfLandCover.check_landcover_association_retained(before, geometry)
+    assert record["retained"] is True
+    assert len(released) == 2 and all(Path(p[0]) == geometry for p in released)
+
+    # The file can be reopened for write and replaced (Windows refuses if mapped).
+    with h5py.File(geometry, "r+"):
+        pass
+    replacement = geometry.with_name(geometry.name + ".new")
+    shutil.copy2(geometry, replacement)
+    replacement.replace(geometry)
+    with h5py.File(geometry, "r+") as handle:
+        assert "Land Cover Filename" in handle["Geometry"].attrs
