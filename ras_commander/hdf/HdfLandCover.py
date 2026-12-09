@@ -1091,7 +1091,10 @@ class HdfLandCover:
         Args:
             hdf_path: Geometry HDF path. The file may be missing.
             rasmap_path: Project ``.rasmap``, read only when the geometry HDF
-                is missing. Defaults to the ``.rasmap`` beside ``hdf_path``.
+                is missing. Defaults to ``<project>.rasmap`` beside
+                ``hdf_path`` (the name with only its ``.g##.hdf`` suffix
+                removed). No other ``.rasmap`` is used; when that file is
+                absent the result is None.
 
         Returns:
             None when there is nothing to keep: the geometry HDF exists without
@@ -1118,7 +1121,9 @@ class HdfLandCover:
         deleted, HEC-RAS can write a new file without ``Land Cover Filename``
         and ``Land Cover Layername``. Preprocessing still succeeds, and the 2D
         cells use the flow area's default Manning's n. This method logs a
-        warning in that case; it does not raise.
+        warning in that case; it does not raise. It checks only that
+        ``Land Cover Filename`` is nonempty; it does not compare the filename or
+        layer name with the captured association.
 
         Args:
             before: Result of :meth:`capture_landcover_association`.

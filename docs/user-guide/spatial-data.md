@@ -238,7 +238,11 @@ they launch HEC-RAS. If the geometry HDF had one, or was missing while the
 they log a warning that names the geometry HDF and the layer. The check is
 recorded in `execution_details["landcover_association"]` or in the
 `landcover_association` field of `PreprocessResult` and
-`GeometryPreprocessResult`. The run is not stopped. Re-associate the layer
+`GeometryPreprocessResult`. The run is not stopped. The check reads only
+whether `Land Cover Filename` is nonempty; it does not compare the filename
+or layer name with the captured association. When the geometry HDF is
+unreadable, the guard returns None and stores no record, so a missing record
+does not show that the association was retained. Re-associate the layer
 (for example with `RasMap.associate_geometry_layers()`) and recompute the
 geometry. To check another workflow, call
 `HdfLandCover.capture_landcover_association()` before it and

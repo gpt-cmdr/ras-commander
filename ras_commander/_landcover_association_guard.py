@@ -57,6 +57,25 @@ def _read_geometry_landcover(hdf_path: Path) -> Optional[Dict[str, Optional[str]
         return None
 
 
+_GEOMETRY_HDF_PATTERN = re.compile(r"^(?P<project>.+)\.g\d{2}\.hdf$", re.IGNORECASE)
+
+
+def _rasmap_named_for_geometry_hdf(hdf_path: Path) -> Optional[Path]:
+    """Return the ``<project>.rasmap`` beside a geometry HDF, or None.
+
+    Only the ``.g##.hdf`` suffix is removed, so ``Muncie.Creek.g01.hdf`` maps to
+    ``Muncie.Creek.rasmap``. No other ``.rasmap`` is ever substituted.
+    """
+    match = _GEOMETRY_HDF_PATTERN.match(hdf_path.name)
+    if match is None:
+        return None
+    project = match.group("project").lower()
+    for candidate in sorted(hdf_path.parent.glob("*.rasmap")):
+        if candidate.stem.lower() == project:
+            return candidate
+    return None
+
+
 def _registered_landcover_layers(project_folder: Path, rasmap_path: Optional[Path]) -> list:
     """Return land-cover layers registered in the project ``.rasmap``."""
     from ._geometry_association import list_registered_rasmap_layers
@@ -81,8 +100,10 @@ def capture_landcover_association(
 
     Returns None when there is nothing to protect: the geometry HDF exists
     without a land-cover association, or it is missing and the project
-    ``.rasmap`` registers no land-cover layer. Otherwise returns a JSON-safe
-    dictionary whose ``source`` is ``"geometry_hdf"`` (the existing file holds
+    ``.rasmap`` registers no land-cover layer. When ``rasmap_path`` is omitted,
+    only ``<project>.rasmap`` (the geometry HDF name without its ``.g##.hdf``
+    suffix) is read; if it is absent the result is None. Otherwise returns a
+    JSON-safe dictionary whose ``source`` is ``"geometry_hdf"`` (the existing file holds
     the association) or ``"rasmap"`` (the file is missing, so HEC-RAS will
     build it, and the project registers a land-cover layer).
     """
@@ -103,13 +124,10 @@ def capture_landcover_association(
         return state
 
     if rasmap_path is None:
-        candidates = sorted(hdf_path.parent.glob("*.rasmap"))
-        stem = hdf_path.name.split(".")[0].lower()
-        named = [path for path in candidates if path.stem.lower() == stem]
-        rasmap_path = (named or candidates or [None])[0]
-    layers = _registered_landcover_layers(
-        hdf_path.parent, Path(rasmap_path) if rasmap_path is not None else None
-    )
+        rasmap_path = _rasmap_named_for_geometry_hdf(hdf_path)
+        if rasmap_path is None:
+            return None
+    layers = _registered_landcover_layers(hdf_path.parent, Path(rasmap_path))
     if not layers:
         return None
     state.update(
@@ -188,13 +206,29 @@ def plan_geometry_hdf(plan_number: Any, ras_object: Any) -> Optional[Path]:
         return None
 
 
+def project_rasmap_path(ras_object: Any) -> Optional[Path]:
+    """Return the initialized project's ``.rasmap`` path (it may not exist)."""
+    try:
+        rasmap_df = getattr(ras_object, "rasmap_df", None)
+        if rasmap_df is not None and not rasmap_df.empty and "rasmap_path" in rasmap_df.columns:
+            value = rasmap_df.iloc[0].get("rasmap_path")
+            if value is not None and str(value).strip() and str(value) != "nan":
+                return Path(str(value))
+        from ._rasmap_schema import expected_rasmap_path
+
+        return expected_rasmap_path(ras_object.project_folder, ras_object.project_name)
+    except Exception as exc:
+        logger.debug("Could not resolve the project .rasmap: %s", exc)
+        return None
+
+
 def capture_for_plan(plan_number: Any, ras_object: Any) -> Optional[Dict[str, Any]]:
     """Capture the land-cover association of a plan's geometry HDF."""
     hdf_path = plan_geometry_hdf(plan_number, ras_object)
     if hdf_path is None:
         return None
     try:
-        state = capture_landcover_association(hdf_path)
+        state = capture_landcover_association(hdf_path, project_rasmap_path(ras_object))
     except Exception as exc:
         logger.debug("Could not capture the land-cover association for %s: %s", hdf_path, exc)
         return None
