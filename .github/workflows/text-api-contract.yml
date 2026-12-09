@@ -114,7 +114,8 @@ jobs:
           tests/terrain_export_host_test.py
           tests/test_hdf_stored_data_readers.py
           tests/test_safe_resolve_mapped_drive.py
-          tests/test_dest_folder_identity.py -q
+          tests/test_dest_folder_identity.py
+          tests/test_geom_preprocessor_child_exit.py -q
       - name: Check USGS Water Data translation without live HTTP
         run: >-
           python -m pytest tests/test_usgs_waterdata_migration.py
