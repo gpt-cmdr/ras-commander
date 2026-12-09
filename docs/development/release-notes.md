@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks.**
+  `GeomPump.get_pump_stations`, `GeomPump.add_pump_station`, and
+  `GeomPump.remove_pump_station` parse and author standalone 2D-to-2D,
+  1D-cross-section-to-2D, 1D-to-1D, and pipe-node pump stations in `.g##`
+  files, writing per-pump GIS centerlines (`Pump Station Group Pump Centerline=`)
+  in HEC-RAS's 16-character fixed-width XY format and head-discharge tables
+  (`Pump Station Group HQ=`) in the 8-character fixed-width format. Operations
+  edit plain-text geometry only without invoking HEC-RAS or RAS Mapper; native
+  preprocessing and hydraulic acceptance remain separate caller verification steps.
+
 - **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
   HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
   `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.
