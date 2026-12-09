@@ -356,6 +356,23 @@ notebook [732](../notebooks/732_native_gridded_import_and_grid_tools.md).
       heading_level: 3
       show_source: false
 
+## RasDssPlanExport
+
+Host-side export of plan HDF results into the plan's DSS file, written through
+ras-commander-fast-dss `write_batch`. It is opt-in, writes only into an existing
+run-folder copy, replaces by pathname for the plan's own F part (the plan Short
+Identifier), never prunes other records, and refuses a locked file. This release derives
+1D cross-section `STAGE` and `FLOW` hydrograph series; `compare_native` reports every
+other native record (`FLOW-CUM`, profile paired data, structure and area series) as
+`not_derived`. The column contracts are `dss_plan_export_comparison` and
+`dss_plan_export_report` in `ras_commander.schemas`.
+
+::: ras_commander.dss.RasDssPlanExport.RasDssPlanExport
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
 ## Usage
 
 ```python
