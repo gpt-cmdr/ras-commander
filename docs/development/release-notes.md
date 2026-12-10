@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Unsteady inflow reconciliation is reported per boundary and no longer
+  counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every
+  `Boundary Location=` block in `inflow_reconciliation["boundaries"]` as
+  `checked`, `not_checked` (with reasons), or `no_inflow`. Inflow it cannot
+  compute (DSS series, stage-driven or groundwater boundaries, precipitation
+  hydrographs, fixed start times, `Flow Hydrograph QMult=`, an active
+  `Flow Hydrograph QMin=`, or a block of an unrecognized type) is not checked
+  instead of being integrated as zero, which had produced a false
+  `UNSTEADY_INFLOW_MISMATCH`. When other boundaries are checked, their volume
+  is a lower bound on the reported inflow: the new `partial` status passes,
+  and a checked volume above the reported total still fails. Inline
+  `Uniform Lateral Inflow Hydrograph=` tables are now integrated, and
+  `RasUnsteady.get_inline_hydrograph_boundaries()` returns them.
+
 - **A geometry HDF rebuild that drops the land-cover association now warns.**
   When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
   HEC-RAS can write a new geometry HDF without `Land Cover Filename` and
