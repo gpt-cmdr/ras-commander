@@ -1074,3 +1074,212 @@ def test_pre_option_submission_handle_and_batch_remain_valid(tmp_path):
     module._validate_submission_files(restored)
     with pytest.raises(ValueError, match="site does not match"):
         module._validate_submission_files(replace(restored, site=_site(stage_bundles_to_node_scratch=True)))
+
+
+# --- scheduling policy is fixed at submit; executables may be absolute --------
+
+_POLICY = dict(
+    partition="hydraulics",
+    account="flood-ops",
+    qos="normal",
+    cluster="east",
+    exclude="node04,gpu[1-2]",
+    nice=1000,
+    time_limit="22:00:00",
+)
+
+
+def _fake_sbatch(calls, stdout="4242;east\n"):
+    def run(command, **kwargs):
+        calls.append((tuple(command), kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    return run
+
+
+def test_slurm_submit_argv_uses_absolute_sbatch_and_script_carries_policy(
+    tmp_path, monkeypatch
+):
+    """A site sbatch wrapper is accepted, and every scheduling option is in
+    force when the job is submitted rather than applied afterwards."""
+    wrapper = "/opt/slurm/site/bin/sbatch-wrapper"
+    rendered = RasSlurm.render_submission(
+        [_request(tmp_path / "inputs", "job-a")],
+        tmp_path / "submission",
+        site=_site(sbatch_executable=wrapper, **_POLICY),
+        submission_id="policy-run",
+    )
+    calls = []
+    module = importlib.import_module("ras_commander.RasSlurm")
+    monkeypatch.setattr(module.subprocess, "run", _fake_sbatch(calls))
+
+    submitted = RasSlurm.submit(RasSlurm.stage(rendered, SlurmTransportConfig()))
+
+    assert submitted.job_id == "4242"
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command == (
+        wrapper,
+        "--clusters=east",
+        "--parsable",
+        str(rendered.submission_directory / "submit.sbatch"),
+    )
+    assert kwargs["shell"] is False
+    assert kwargs["cwd"] == rendered.submission_directory
+    script = (rendered.submission_directory / "submit.sbatch").read_text()
+    header = [line for line in script.splitlines() if line.startswith("#SBATCH")]
+    for directive in (
+        "#SBATCH --time=22:00:00",
+        "#SBATCH --partition=hydraulics",
+        "#SBATCH --account=flood-ops",
+        "#SBATCH --qos=normal",
+        "#SBATCH --clusters=east",
+        "#SBATCH --exclude=node04,gpu[1-2]",
+        "#SBATCH --nice=1000",
+    ):
+        assert directive in header
+    # sbatch ignores directives that follow the first command.
+    assert script.index("#SBATCH --nice=1000") < script.index("set -euo pipefail")
+
+
+def test_slurm_ssh_submit_argv_uses_absolute_sbatch(tmp_path, monkeypatch):
+    wrapper = "/mnt/shared/bin/sbatch-site"
+    rendered = RasSlurm.render_submission(
+        [_request(tmp_path / "inputs", "job-a")],
+        tmp_path / "submission",
+        site=_site(sbatch_executable=wrapper, exclude="node04", nice=10),
+        submission_id="ssh-policy",
+    )
+    transport = SlurmTransportConfig(
+        mode="ssh",
+        hostname="head",
+        username="runner",
+        remote_scratch="/scratch/rc",
+        port=2222,
+    )
+    calls = []
+    module = importlib.import_module("ras_commander.RasSlurm")
+    monkeypatch.setattr(module.subprocess, "run", _fake_sbatch(calls, "77\n"))
+
+    staged = RasSlurm.stage(rendered, transport)
+    calls.clear()
+    submitted = RasSlurm.submit(staged)
+
+    assert submitted.job_id == "77"
+    assert [command for command, _ in calls] == [
+        (
+            "ssh", "-p", "2222", "runner@head",
+            wrapper,
+            "--chdir=/scratch/rc/ssh-policy",
+            "--parsable",
+            "/scratch/rc/ssh-policy/submit.sbatch",
+        )
+    ]
+
+
+def test_slurm_windows_sbatch_path_is_local_only(tmp_path, monkeypatch):
+    windows = r"C:\Program Files\Slurm\bin\sbatch.exe"
+    site = _site(sbatch_executable=windows)
+    rendered = RasSlurm.render_submission(
+        [_request(tmp_path / "inputs", "job-a")], tmp_path / "submission", site=site
+    )
+    calls = []
+    module = importlib.import_module("ras_commander.RasSlurm")
+    monkeypatch.setattr(module.subprocess, "run", _fake_sbatch(calls, "5\n"))
+
+    RasSlurm.submit(RasSlurm.stage(rendered, SlurmTransportConfig()))
+    assert calls[0][0][0] == windows
+
+    remote = SlurmTransportConfig(
+        mode="ssh", hostname="head", username="runner", remote_scratch="/scratch/rc"
+    )
+    staged = RasSlurm.stage(
+        RasSlurm.render_submission(
+            [_request(tmp_path / "inputs2", "job-b")], tmp_path / "sub2", site=site
+        ),
+        remote,
+    )
+    with pytest.raises(ValueError, match="SSH transport"):
+        RasSlurm.submit(staged)
+
+
+def test_slurm_status_and_cancel_target_the_configured_cluster(tmp_path, monkeypatch):
+    rendered = RasSlurm.render_submission(
+        [_request(tmp_path / "inputs", "job-a")],
+        tmp_path / "submission",
+        site=_site(cluster="east", sacct_executable="/usr/local/bin/sacct"),
+    )
+    calls = []
+    module = importlib.import_module("ras_commander.RasSlurm")
+    monkeypatch.setattr(module.subprocess, "run", _fake_sbatch(calls, "9;east\n"))
+    submitted = RasSlurm.submit(RasSlurm.stage(rendered, SlurmTransportConfig()))
+    calls.clear()
+
+    RasSlurm.status(submitted)
+    RasSlurm.cancel(submitted)
+
+    sacct = next(command for command, _ in calls if command[0] == "/usr/local/bin/sacct")
+    scancel = next(command for command, _ in calls if command[0] == "scancel")
+    assert sacct[1] == "--clusters=east"
+    assert scancel == ("scancel", "--clusters=east", "9")
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"sbatch_executable": "/opt/../bin/sbatch"}, "sbatch_executable"),
+        ({"sbatch_executable": "/opt/bin/sbatch;id"}, "sbatch_executable"),
+        ({"sbatch_executable": "bin/../../sbatch"}, "sbatch_executable"),
+        ({"sbatch_executable": "C:\\Slurm\\..\\sbatch.exe"}, "sbatch_executable"),
+        ({"srun_executable": "C:\\Slurm\\srun.exe"}, "srun_executable"),
+        ({"srun_executable": "C:/Slurm/srun.exe"}, "srun_executable"),
+        ({"cluster": "ALL"}, "cluster"),
+        ({"launcher_python_executable": "/usr/bin/python3 -c x"}, "launcher_python"),
+        ({"exclude": "node1;reboot"}, "exclude"),
+        ({"exclude": ""}, "exclude"),
+        ({"nice": "1000"}, "nice"),
+        ({"nice": True}, "nice"),
+        ({"nice": 2**31}, "nice"),
+        ({"cluster": "east west"}, "cluster"),
+    ],
+)
+def test_slurm_site_rejects_unsafe_executables_and_policy(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _site(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "executable",
+    ["sbatch", "/usr/bin/sbatch", "/mnt/nas/bin/sbatch-er", "C:/Slurm/bin/sbatch.exe"],
+)
+def test_slurm_site_accepts_command_names_and_absolute_paths(executable):
+    assert _site(sbatch_executable=executable).sbatch_executable == executable
+
+
+def test_pre_policy_submission_handle_and_batch_remain_valid(tmp_path):
+    request = _request(tmp_path, "legacy-policy")
+    submission = RasSlurm.render_submission([request], tmp_path / "submission", site=_site())
+    batch_path = submission.submission_directory / "slurm_batch.json"
+    batch = json.loads(batch_path.read_text())
+    handle = submission.to_dict()
+    for name in ("cluster", "exclude", "nice"):
+        del batch["site"][name]
+        del handle["site"][name]
+    batch_path.write_text(json.dumps(batch))
+    handle["batch_sha256"] = sha256_file(batch_path)
+
+    restored = SlurmSubmission.from_dict(handle)
+
+    importlib.import_module("ras_commander.RasSlurm")._validate_submission_files(restored)
+    assert (restored.site.cluster, restored.site.exclude, restored.site.nice) == (None,) * 3
+
+
+def test_slurm_site_positional_construction_is_unchanged():
+    """New fields are appended, so a positional ``modules`` still means modules."""
+    site = SlurmSiteConfig(
+        "clb12", "/opt/images/hecras.sif", SIF_SHA, OCI,
+        8, None, "02:00:00", "pool", None, "/tmp", None, None, None,
+        ("apptainer/1.3",),
+    )
+    assert site.modules == ("apptainer/1.3",)
+    assert (site.cluster, site.exclude, site.nice) == (None, None, None)
