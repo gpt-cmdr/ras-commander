@@ -44,7 +44,7 @@ from ras_commander.dss import RasDss
 catalog = RasDss.get_catalog(dss_file)  # Bridge loads here
 
 # Subsequent calls use loaded bridge
-data = RasDss.get_timeseries(dss_file, pathname)
+data = RasDss.read_timeseries(dss_file, pathname)
 ```
 
 **Benefits**:
@@ -78,7 +78,7 @@ catalog = RasDss.get_catalog(dss_file)
 exists = RasDss.is_pathname_available(dss_file, pathname)
 
 # Extract time series
-df = RasDss.get_timeseries(dss_file, pathname, start_date, end_date)
+df = RasDss.read_timeseries(dss_file, pathname, start_date, end_date)
 
 # Comprehensive validation
 report = RasDss.check_pathname(dss_file, pathname)
