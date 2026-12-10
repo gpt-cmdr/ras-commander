@@ -17,6 +17,15 @@ import pytest
 
 from ras_commander import RasExamples, RasPlan, RasPrj
 
+try:
+    import requests
+except ImportError:  # downloads need the optional 'requests' package
+    ARCHIVE_UNAVAILABLE: tuple = (ImportError,)
+else:
+    # Only a missing download dependency or a failed download means the
+    # example archive is unavailable; any other error must fail the test.
+    ARCHIVE_UNAVAILABLE = (ImportError, requests.exceptions.RequestException)
+
 PROJECT = "Example 24 - Mannings-n-Calibration"
 PLAN_FILE = "Manning'snCalibra.p03"
 CORE_KEYS = ("UNET D1 Cores", "UNET D2 Cores", "PS Cores")
@@ -27,7 +36,7 @@ def example_plan(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("mnc_plan")
     try:
         folder = RasExamples.extract_project(PROJECT, output_path=root)
-    except Exception as exc:  # example archive unavailable offline
+    except ARCHIVE_UNAVAILABLE as exc:  # example archive unavailable offline
         pytest.skip(f"{PROJECT} could not be extracted: {exc}")
     if isinstance(folder, list):
         folder = folder[0]

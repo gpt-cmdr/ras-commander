@@ -22,6 +22,15 @@ import pytest
 from ras_commander import RasCmdr, RasExamples, RasPlan, RasPrj, init_ras_project
 from ras_commander.results.ResultsParser import ResultsParser
 
+try:
+    import requests
+except ImportError:  # downloads need the optional 'requests' package
+    ARCHIVE_UNAVAILABLE: tuple = (ImportError,)
+else:
+    # Only a missing download dependency or a failed download means the
+    # example archive is unavailable; any other error must fail the test.
+    ARCHIVE_UNAVAILABLE = (ImportError, requests.exceptions.RequestException)
+
 PROJECT = "Example 24 - Mannings-n-Calibration"
 PLAN_FILE = "Manning'snCalibra.p03"
 PLAN_TITLE = "Automatic Calibration - Squared Error"
@@ -61,7 +70,7 @@ def example_plan_title(tmp_path_factory) -> str:
     root = tmp_path_factory.mktemp("mnc")
     try:
         folder = RasExamples.extract_project(PROJECT, output_path=root)
-    except Exception as exc:  # example archive unavailable offline
+    except ARCHIVE_UNAVAILABLE as exc:  # example archive unavailable offline
         pytest.skip(f"{PROJECT} could not be extracted: {exc}")
     if isinstance(folder, list):
         folder = folder[0]
