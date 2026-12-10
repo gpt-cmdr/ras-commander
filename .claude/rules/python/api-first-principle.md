@@ -32,7 +32,7 @@ paths: ras_commander/**
 | Mesh data | `HdfMesh.get_mesh_cell_points()` | `Grep` HDF paths |
 | Geometry parsing | `GeomCrossSection.get_station_elevation()` | Manual fixed-width parsing |
 | Cross sections | `RasGeometry.get_cross_sections()` | `Read` + regex on .g## |
-| DSS data | `RasDss.get_timeseries()` | Manual DSS parsing |
+| DSS data | `RasDss.read_timeseries()` | Manual DSS parsing |
 | Compute messages | `HdfResultsPlan.get_compute_messages()` | Parsing .computeMsgs.txt |
 
 ### Rule 3: Exploration Tools Are for Understanding, Not Extraction

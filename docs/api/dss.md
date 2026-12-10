@@ -471,6 +471,7 @@ source immutability is required. These APIs do not guarantee read-only file acce
         - check_pathname_format
         - copy_grid_with_zero_tail
         - extract_boundary_timeseries
+        - find_matching_pathnames
         - get_catalog
         - get_file_version
         - get_info
