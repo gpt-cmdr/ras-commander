@@ -26,17 +26,78 @@ def _github_hosted_route(workflow, name, job, route):
     if allowed is None:
         return False
     text = workflow.read_text(encoding="utf-8")
-    assert not re.search(r"\$\{\{[^}]*\bsecrets\.", text), (workflow.name, "uses a secret")
+    assert not re.search(r"\$\{\{[^}]*\bsecrets\b", text), (workflow.name, "uses a secret")
+    assert not re.search(r"(?m)^\s*secrets:\s*inherit\b", text), (workflow.name, "inherits secrets")
+    assert "pull_request_target" not in text, (workflow.name, "pull_request_target")
     assert re.search(r"(?m)^permissions:\n  contents: read\n", text), workflow.name
+    assert len(re.findall(r"(?m)^\s*permissions:", text)) == 1, (
+        workflow.name,
+        "permissions overridden below the workflow level",
+    )
     assert "self-hosted" not in job, (workflow.name, name)
     if route == "${{ matrix.os }}":
         matrix = re.search(r"(?m)^        os: \[(.+)\]$", job)
         assert matrix, (workflow.name, name)
+        assert not re.search(r"(?m)^\s+include:", job), (workflow.name, name, "matrix include")
         labels = {value.strip(" \"'") for value in matrix[1].split(",")}
     else:
         labels = {route}
     assert labels and labels <= allowed, (workflow.name, name, labels)
     return True
+
+
+_HOSTED_FIXTURE = """name: Offline tests
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - run: echo ok
+"""
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        ("  pull_request:\n", "  pull_request_target:\n"),
+        ("    runs-on:", "    permissions:\n      contents: write\n    runs-on:"),
+        ("      - run: echo ok\n", "      - run: echo ok\n    secrets: inherit\n"),
+        ("echo ok", "echo ${{ secrets['TOKEN'] }}"),
+        ("echo ok", "echo ${{ secrets.TOKEN }}"),
+        ("echo ok", "echo ${{ toJSON(secrets) }}"),
+        (
+            "        os: [ubuntu-latest, windows-latest]\n",
+            "        os: [ubuntu-latest, windows-latest]\n        include:\n"
+            "          - os: [self, hosted]\n",
+        ),
+    ],
+    ids=[
+        "pull_request_target",
+        "job_permissions",
+        "secrets_inherit",
+        "secrets_index",
+        "secrets_attr",
+        "secrets_context",
+        "matrix_include",
+    ],
+)
+def test_github_hosted_exemption_rejects_widening(tmp_path, mutation):
+    workflow = tmp_path / "tests-hosted.yml"
+    workflow.write_text(_HOSTED_FIXTURE, encoding="utf-8")
+    name, job = next(_jobs(_HOSTED_FIXTURE))
+    assert _github_hosted_route(workflow, name, job, "${{ matrix.os }}")
+    mutated = _HOSTED_FIXTURE.replace(*mutation)
+    assert mutated != _HOSTED_FIXTURE
+    workflow.write_text(mutated, encoding="utf-8")
+    name, job = next(_jobs(mutated))
+    with pytest.raises(AssertionError):
+        _github_hosted_route(workflow, name, job, "${{ matrix.os }}")
 
 
 def _jobs(text):

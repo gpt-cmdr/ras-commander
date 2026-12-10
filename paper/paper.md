@@ -10,7 +10,7 @@ tags:
   - high-performance computing
 authors:
   - name: William M. Katzenmeyer
-    orcid: 0009-0003-2907-1906
+    orcid: 0009-0009-3288-8204
     corresponding: true
     affiliation: 1
 affiliations:
@@ -121,7 +121,10 @@ NOAA Atlas 14 precipitation, and catalogs of federal, state, and county models.
 
 The public API uses static methods and DataFrame contracts, so each operation
 names its inputs explicitly and its state can be inspected. The native engines
-are separate MIT-licensed packages installed as versioned dependencies. In the
+are separate, permissively licensed packages (MIT; `ras-commander-fast-map` and
+`ras-commander-fast-dss` also include BSD-licensed components, and
+`ras-commander-fast-map` a BSL-1.0 component) installed as versioned
+dependencies. In the
 default `auto` mode, `ras-commander-fast-hdf` serves HDF5 reads and passes any
 read it refuses to the h5py reference implementation [@h5py]. Its public
 methods matched that implementation on 201 method cases across 137 HEC-RAS
@@ -202,7 +205,7 @@ informed the DSS and results-query designs, David Tarboton created TauDEM, and
 Glenn Heistand's work informed the Linux execution patterns. The U.S. Army
 Corps of Engineers Hydrologic Engineering Center makes HEC-RAS, its
 documentation, and example projects publicly available. The design approach,
-LLM Forward Civil Engineering (https://engineeringwithllms.info/), was
+LLM Forward Civil Engineering (https://clbengineering.com/llm-forward), was
 developed by William M. Katzenmeyer, P.E., C.F.M. No external research grant
 funded this work.
 

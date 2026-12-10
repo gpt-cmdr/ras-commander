@@ -32,12 +32,17 @@ Linux x64 and macOS arm64; no extra and no code changes are needed.
   implementation. On Windows and Linux this was checked on 201 public method
   cases across 137 HEC-RAS 5.x–7.x files (3,800 method × file pairs).
 - **Faster on large models.** Against ras-commander 0.106.1 (before the
-  engine), ras-commander 0.110.1 is 46× faster at building 2D cell polygons,
-  10–16× faster at per-cell and per-face summaries, 7–8× faster at mesh time
-  series on the largest test models, and over 700× faster at the
-  fluvial-pluvial boundary on an 18,066-cell mesh; small calls stay within a few milliseconds
-  ([Performance](https://rascommander.info/fasthdf/performance/)). This makes it practical to extract results from many
-  large 2D models for flood science, research and new kinds of analysis.
+  engine), ras-commander 0.112.0 with ras-commander-fast-hdf 0.2.5 is 41.8×
+  faster at building 2D cell polygons on a 582,931-cell mesh, 10–16× faster at
+  per-cell and per-face summaries, 7–8× faster at mesh time series on the
+  largest test models, and 690× faster at the fluvial-pluvial boundary on an
+  18,066-cell mesh; small calls stay within a few milliseconds. The method,
+  software versions, commits, machine and full tables are in the
+  [release benchmark](https://rascommander.info/ras/native-engine/#release-benchmark-public-methods)
+  (source: [`docs/native-engine.md`](docs/native-engine.md#release-benchmark-public-methods))
+  and on the [Performance](https://rascommander.info/fasthdf/performance/) page.
+  This makes it practical to extract results from many large 2D models for
+  flood science, research and new kinds of analysis.
 - **h5py fallback.** In the default `auto` mode, any read the engine refuses,
   and any method not yet proven on the test corpus, uses h5py. Set
   `RAS_COMMANDER_FAST_HDF=h5py` to turn the engine off. On platforms without
@@ -129,7 +134,7 @@ See [LLM Forward Development](https://rascommander.info/ras/development/llm-deve
 
 ## Repository Author
 
-**[William Katzenmeyer, P.E., C.F.M.](https://engineeringwithllms.info)**
+**[William Katzenmeyer, P.E., C.F.M.](https://clbengineering.com/llm-forward)**
 Owner & Vice President, [CLB Engineering Corporation](https://clbengineering.com/)
 
 This library demonstrates the **LLM Forward** approach to engineering software development -- a framework emphasizing professional responsibility first while leveraging large language models to accelerate insight and automation.
@@ -764,7 +769,7 @@ RAS Commander is based on the HEC-Commander project's "Command Line is All You N
 
 Additionally, we would like to acknowledge the following notable contributions and attributions for open source projects which significantly influenced the development of RAS Commander:
 
-1. Contributions: Sean Micek's [`funkshuns`](https://github.com/openSourcerer9000/funkshuns), [`TXTure`](https://github.com/openSourcerer9000/TXTure), and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to 
+1. Contributions: Sean Micek's `funkshuns`, `TXTure`, and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to:
 
 - Development of additional HDF functions for detailed analysis and mapping of HEC-RAS results within the RasHdf class.
 - Development of the prototype `RasCmdr` class for executing HEC-RAS simulations.
@@ -803,9 +808,9 @@ Youtube Tutorials for HEC-Commander Tools and RAS-Commander: [GPT-Commander on Y
 
 ## Partner with CLB Engineering
 
-**For Agencies & Government Organizations:** Looking to modernize your HEC-RAS workflows? CLB Engineering Corporation created ras-commander and pioneered LLM Forward engineering. As early LLM pioneers in civil engineering, CLB delivers extraordinary value in compressed timeframes. [Contact CLB](https://clbengineering.com/) to bring this expertise to your organization's toughest H&H challenges.
+**For Agencies & Government Organizations:** CLB Engineering Corporation created ras-commander and developed the LLM Forward approach. [Contact CLB](https://clbengineering.com/) about HEC-RAS workflow automation for your organization.
 
-**For Engineering Firms:** Need a technology partner for your next H&H proposal or joint venture? CLB Engineering brings hands-on HEC-RAS automation experience. With the ras-commander and hms-commander libraries, CLB can dramatically accelerate model development, calibration, and QA/QC workflows. Partner with the engineers who wrote the automation.
+**For Engineering Firms:** CLB Engineering partners on H&H proposals and joint ventures, using the ras-commander and hms-commander libraries for model development, calibration, and QA/QC workflows.
 
 **Building on RAS Commander?** Please consider acknowledging the library in
 products and workflows, citing it in published work, or mentioning it when
@@ -830,7 +835,8 @@ executable only as a separate subprocess; RAS Commander never imports, links,
 or vendors its code. Run `pip uninstall taudem-fast` if you do not want it;
 only TauDEM-based delineation (`RasTauDem`) depends on it. The native engines
 (`ras-commander-fast-*`) are separate MIT-licensed packages; `ras-commander-fast-map`
-and `ras-commander-fast-dss` also include BSD-licensed components. Adapted code
+and `ras-commander-fast-dss` also include BSD-licensed components, and
+`ras-commander-fast-map` a BSL-1.0 component. Adapted code
 from `rashdf` and `pyHMT2D` (MIT) and design influences from `rivia`
 (Apache-2.0), `pydsstools`, and `dssrip2` are credited in
 [Acknowledgments](#acknowledgments). See

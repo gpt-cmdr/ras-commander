@@ -32,10 +32,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # paper/architecture.png is committed. `python -B paper/architecture.py
-      # --check` verifies it byte-for-byte, but font rasterization differs
-      # between operating systems and Matplotlib releases, so that check runs
-      # locally in the environment that produced the figure, not here.
+      # paper/architecture.png is committed. `--check` verifies that it is a
+      # valid PNG of the expected size rendered from the figure description in
+      # paper/architecture.py; it does not compare raster bytes, which differ
+      # between operating systems and Matplotlib releases (see TESTING.md).
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the architecture figure
+        run: |
+          python -m pip install matplotlib
+          python -B paper/architecture.py --check
+
       - name: Build draft PDF
         uses: openjournals/openjournals-draft-action@master
         with:
