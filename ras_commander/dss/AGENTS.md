@@ -192,7 +192,8 @@ pdf = RasDss.read_paired_data("file.dss", "/A/B/STAGE-FLOW///F/")  # every curve
 RasDss.get_file_version("file.dss")   # 6 or 7, selected backend
 g = RasDss.read_grid("file.dss", grid_path)   # Java; native gated (allow_unqualified_native=True)
 RasDss.get_capabilities()             # support matrix
-RasDss.check_pathname("file.dss", path); RasDss.is_pathname_available("file.dss", path)
+RasDss.check_pathname("file.dss", path); RasDss.is_pathname_available("file.dss", path)  # HEC-compatible D part; strict_d_part=True for exact
+RasDss.find_matching_pathnames(path, catalog["pathname"])  # records a reference selects; blank D = any block
 RasDss.write_timeseries(...)          # selected backend (native: ras-commander-fast-dss writers)
 RasDss.write_paired_data("out.dss", "/A/B/STAGE-FLOW///F/", pdf)    # frame from read_paired_data, or x, y arrays
 RasDss.get_capabilities().attrs["native_writes_available"]
