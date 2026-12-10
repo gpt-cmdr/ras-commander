@@ -50,6 +50,49 @@ _CONTAINER_IDENTITY = re.compile(
     r"(?:/[A-Za-z0-9._-]+)+@sha256:[0-9a-f]{64})\Z"
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# Windows drive-absolute executable (local transport on a Windows client only).
+_WINDOWS_ABSOLUTE = re.compile(
+    r"[A-Za-z]:[\\/](?:[A-Za-z0-9 ._()+-]+[\\/])*[A-Za-z0-9 ._()+-]+\Z"
+)
+# Slurm node list or host-list expression, for example ``n01,gpu[1-4]``.
+_NODE_LIST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._,\[\]-]{0,1023}\Z")
+_NICE_LIMIT = 2147483645
+# Commands run on the submitting client (locally or through SSH).
+_CLIENT_EXECUTABLES = (
+    "sbatch_executable",
+    "sacct_executable",
+    "squeue_executable",
+    "scancel_executable",
+)
+# Commands run on the compute node, inside the batch script or launcher.
+_NODE_EXECUTABLES = (
+    "srun_executable",
+    "apptainer_executable",
+    "python_executable",
+    "launcher_python_executable",
+)
+
+
+def _safe_posix_absolute(value: str) -> bool:
+    return bool(_REMOTE_PATH.fullmatch(value)) and not any(
+        part in {".", ".."} for part in value.split("/")
+    )
+
+
+def _windows_absolute(value: str) -> bool:
+    return bool(_WINDOWS_ABSOLUTE.fullmatch(value)) and not any(
+        part.strip() in {".", ".."} for part in re.split(r"[\\/]", value[3:])
+    )
+
+
+def _valid_executable(value: str, *, allow_windows: bool) -> bool:
+    """A bare command name, a safe absolute POSIX path, or (client only) a
+    drive-absolute Windows path."""
+    if _safe_posix_absolute(value):
+        return True
+    if allow_windows and _windows_absolute(value):
+        return True
+    return bool(_MODULE.fullmatch(value)) and ".." not in value.split("/")
 
 
 def _allocation_memory(per_task: str, slots: int) -> str:
@@ -79,6 +122,17 @@ class SlurmSiteConfig:
     stays there; verified byte copies of outputs are published back afterward.
     Scratch is retained if publication fails. The default preserves shared
     runtime-project placement.
+
+    Scheduling policy is fixed at submission: ``partition``, ``account``,
+    ``qos``, ``cluster``, ``exclude``, ``nice``, and ``time_limit`` are all
+    written as ``#SBATCH`` directives in the submitted script, so none has to
+    be applied to a job that may already be running. ``cluster`` is also
+    passed to ``sacct``, ``squeue``, and ``scancel``.
+
+    Executables may be bare command names or safe absolute POSIX paths, such
+    as a site ``sbatch`` wrapper. The client-side scheduler commands
+    (``sbatch``, ``sacct``, ``squeue``, ``scancel``) may also be drive-absolute
+    Windows paths, which are accepted only with the local transport.
     """
 
     site_name: str
@@ -94,6 +148,9 @@ class SlurmSiteConfig:
     partition: Optional[str] = None
     account: Optional[str] = None
     qos: Optional[str] = None
+    cluster: Optional[str] = None
+    exclude: Optional[str] = None
+    nice: Optional[int] = None
     modules: tuple[str, ...] = ()
     environment: Mapping[str, str] = field(default_factory=dict)
     sbatch_executable: str = "sbatch"
@@ -116,9 +173,18 @@ class SlurmSiteConfig:
             ("partition", self.partition),
             ("account", self.account),
             ("qos", self.qos),
+            ("cluster", self.cluster),
         ):
             if value is not None and not _TOKEN.fullmatch(value):
                 raise ValueError(f"{name} contains unsupported Slurm characters")
+        if self.exclude is not None and not (
+            isinstance(self.exclude, str) and _NODE_LIST.fullmatch(self.exclude)
+        ):
+            raise ValueError("exclude must be a Slurm node list such as 'n01,gpu[1-4]'")
+        if self.nice is not None and (
+            type(self.nice) is not int or not -_NICE_LIMIT <= self.nice <= _NICE_LIMIT
+        ):
+            raise ValueError("nice must be omitted or an integer Slurm nice value")
         if not 1 <= self.slots_per_node <= 256:
             raise ValueError("slots_per_node must be from 1 through 256")
         if self.execution_mode not in {"pool", "array"}:
@@ -152,19 +218,18 @@ class SlurmSiteConfig:
         for name, value in self.environment.items():
             if not _ENV_NAME.fullmatch(name) or "\x00" in str(value):
                 raise ValueError("Invalid environment name or value")
-        for name in (
-            "sbatch_executable",
-            "sacct_executable",
-            "squeue_executable",
-            "scancel_executable",
-            "srun_executable",
-            "apptainer_executable",
-            "python_executable",
-            "launcher_python_executable",
+        for names, allow_windows in (
+            (_CLIENT_EXECUTABLES, True),
+            (_NODE_EXECUTABLES, False),
         ):
-            value = str(getattr(self, name))
-            if not _MODULE.fullmatch(value):
-                raise ValueError(f"{name} contains unsupported shell characters")
+            for name in names:
+                value = getattr(self, name)
+                if not isinstance(value, str) or not _valid_executable(
+                    value, allow_windows=allow_windows
+                ):
+                    raise ValueError(
+                        f"{name} must be a command name or a safe absolute path"
+                    )
 
 
 @dataclass(frozen=True)
@@ -492,6 +557,8 @@ def _validate_submission_files(submission: SlurmSubmission) -> None:
         # Pre-option v2 handles and batch manifests imply the default False.
         # Keep every existing digest and all other site comparisons exact.
         recorded_site.setdefault("stage_bundles_to_node_scratch", False)
+        for name in ("cluster", "exclude", "nice"):
+            recorded_site.setdefault(name, None)
     if recorded_site != normalized_site:
         raise ValueError("Slurm batch site does not match handle")
     if payload.get("launcher") != {
@@ -683,9 +750,13 @@ class RasSlurm:
             ("partition", site.partition),
             ("account", site.account),
             ("qos", site.qos),
+            ("clusters", site.cluster),
+            ("exclude", site.exclude),
         ):
             if value:
                 directives.append(f"#SBATCH --{option}={value}")
+        if site.nice is not None:
+            directives.append(f"#SBATCH --nice={site.nice}")
         directives.append("set -euo pipefail")
         if site.modules:
             directives.append("module load " + " ".join(site.modules))
@@ -841,7 +912,16 @@ class RasSlurm:
     ) -> tuple[str, ...]:
         if submission.transport.mode == "local":
             return (executable, *arguments)
+        if _windows_absolute(executable):
+            raise ValueError(
+                "A Windows executable path cannot be run through the SSH transport"
+            )
         return tuple((*_ssh_base(submission.transport), executable, *arguments))
+
+    @staticmethod
+    def _cluster_arguments(submission: SlurmSubmission) -> tuple[str, ...]:
+        cluster = submission.site.cluster
+        return (f"--clusters={cluster}",) if cluster else ()
 
     @staticmethod
     @log_call
@@ -967,6 +1047,7 @@ class RasSlurm:
         command = RasSlurm._scheduler_command(
             submission,
             submission.site.sacct_executable,
+            *RasSlurm._cluster_arguments(submission),
             "--jobs",
             submission.job_id,
             "--noheader",
@@ -985,6 +1066,7 @@ class RasSlurm:
                 RasSlurm._scheduler_command(
                     submission,
                     submission.site.squeue_executable,
+                    *RasSlurm._cluster_arguments(submission),
                     "--jobs",
                     submission.job_id,
                     "--noheader",
@@ -1031,6 +1113,7 @@ class RasSlurm:
                 RasSlurm._scheduler_command(
                     submission,
                     submission.site.squeue_executable,
+                    *RasSlurm._cluster_arguments(submission),
                     "--jobs",
                     submission.job_id,
                     "--noheader",
@@ -1063,7 +1146,10 @@ class RasSlurm:
             return False
         completed = subprocess.run(
             RasSlurm._scheduler_command(
-                submission, submission.site.scancel_executable, submission.job_id
+                submission,
+                submission.site.scancel_executable,
+                *RasSlurm._cluster_arguments(submission),
+                submission.job_id,
             ),
             capture_output=True,
             text=True,

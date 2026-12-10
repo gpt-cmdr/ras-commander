@@ -104,13 +104,24 @@ site = SlurmSiteConfig(
     slurm_memory="3G",  # Per-request step limit; pool mode reserves this times slots.
     time_limit="02:00:00",
     node_scratch_root="/scratch",  # Node-local disk for each step's private /tmp.
-    # Add account, partition, qos, and modules required by your site.
+    # Add account, partition, qos, cluster, exclude, nice, and modules
+    # required by your site.
 )
 submission = RasSlurm.render_submission(
     [request_path], "submissions/reach-001", site=site,
 )
 print(submission.submission_directory)
 ```
+
+Scheduling policy is fixed when the job is submitted. `partition`, `account`,
+`qos`, `cluster`, `exclude` (a Slurm node list such as `n04,gpu[1-2]`), `nice`,
+and `time_limit` are written as `#SBATCH` directives in `submit.sbatch`, so
+none of them has to be applied to a job that may already be running. When
+`cluster` is set, status and cancel calls pass `--clusters` as well.
+`sbatch_executable` and the other scheduler commands accept a command name or a
+safe absolute POSIX path, such as a site `sbatch` wrapper. The client-side
+commands (`sbatch`, `sacct`, `squeue`, `scancel`) also accept a drive-absolute
+Windows path with the local transport.
 
 Rendering creates self-contained `bundles/`, `slurm_batch.json`,
 `portable_slurm_launcher.py`, `submit.sbatch`, and `slurm_submission.json`.
