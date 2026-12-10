@@ -671,3 +671,138 @@ class TestChippewa2DRealProject:
         text = g_file.read_text(encoding="utf-8", errors="ignore")
         assert "BC Line Name=Upstream" not in text
         assert "BC Line Name=Downstream" in text
+
+
+# ---------------------------------------------------------------------------
+# Middle Position convention and in-place replacement
+# ---------------------------------------------------------------------------
+
+_TWO_LINES = _SKELETON.replace(
+    "LCMann Time=",
+    "BC Line Name=Second                                  \n"
+    "BC Line Storage Area=Perimeter 1     \n"
+    "BC Line Start Position= 300 , 300 \n"
+    "BC Line Middle Position= 350 , 300 \n"
+    "BC Line End Position= 400 , 300 \n"
+    "BC Line Arc= 2 \n"
+    "             300             300             400             300\n"
+    "BC Line Text Position= 1.79769313486232E+308 , 1.79769313486232E+308 \n"
+    "LCMann Time=",
+    1,
+)
+
+
+def _middle_position(text: str, name: str) -> tuple:
+    lines = text.splitlines()
+    i = next(k for k, line in enumerate(lines) if line.rstrip() == f"BC Line Name={name}")
+    x, y = lines[i + 3].split("=", 1)[1].split(",")
+    return float(x), float(y)
+
+
+class TestBcLineMiddlePosition:
+    @pytest.mark.parametrize(
+        "coords,expected",
+        [
+            ([(0, 0), (200, 0)], (100.0, 0.0)),  # 2 points: midpoint, not the end point
+            ([(0, 0), (10, 0), (100, 0)], (50.0, 0.0)),  # uneven vertices: arc-length midpoint
+            ([(0, 0), (0, 30), (40, 30)], (5.0, 30.0)),  # bend: half of the 70-unit length
+        ],
+    )
+    def test_middle_position_is_arc_length_midpoint(self, skeleton_geom, coords, expected):
+        from ras_commander import GeomBcLines
+
+        GeomBcLines.add_bc_lines(
+            skeleton_geom,
+            lines=[{"name": "Mid", "storage_area": "Perimeter 1", "coordinates": coords}],
+        )
+        got = _middle_position(skeleton_geom.read_text(encoding="utf-8"), "Mid")
+        assert got == pytest.approx(expected)
+
+
+class TestAddBcLinesReplaceInPlace:
+    def test_replace_existing_keeps_block_position(self, tmp_path):
+        from ras_commander import GeomBcLines
+
+        geom = _write_geom(tmp_path / "project.g01", _TWO_LINES)
+        before = geom.read_text(encoding="utf-8").splitlines()
+        result = GeomBcLines.add_bc_lines(
+            geom,
+            lines=[{
+                "name": "Existing",
+                "storage_area": "Perimeter 1",
+                "coordinates": [(110, 110), (210, 110)],
+            }],
+            replace_existing=True,
+        )
+        after = geom.read_text(encoding="utf-8").splitlines()
+        names = [line.rstrip() for line in after if line.startswith("BC Line Name=")]
+        assert names == ["BC Line Name=Existing", "BC Line Name=Second"]
+        start = before.index(next(line for line in before if line.startswith("BC Line Name=Existing")))
+        assert result["insert_index"] == start
+        assert after[start].startswith("BC Line Name=Existing")
+        # Everything outside the replaced block is byte-identical.
+        assert after[:start] == before[:start]
+        assert after[start + 8:] == before[start + 8:]
+        assert after[start + 2] == "BC Line Start Position= 110.0 , 110.0 "
+
+    def test_replace_and_insert_in_one_call(self, tmp_path):
+        from ras_commander import GeomBcLines
+
+        geom = _write_geom(tmp_path / "project.g01", _TWO_LINES)
+        result = GeomBcLines.add_bc_lines(
+            geom,
+            lines=[
+                {"name": "New", "storage_area": "Perimeter 1", "coordinates": [(0, 500), (10, 500)]},
+                {"name": "Existing", "storage_area": "Perimeter 1", "coordinates": [(1, 1), (2, 2)]},
+            ],
+            replace_existing=True,
+        )
+        assert result["replaced"] == ["Existing"]
+        assert result["inserted"] == ["New"]
+        names = [
+            line.split("=", 1)[1].strip()
+            for line in geom.read_text(encoding="utf-8").splitlines()
+            if line.startswith("BC Line Name=")
+        ]
+        assert names == ["Existing", "Second", "New"]
+
+
+class TestBaldEagleMiddlePositionRoundTrip:
+    @pytest.mark.slow
+    def test_rewriting_shipped_lines_keeps_order_and_middle_positions(self, tmp_path):
+        """Re-write every shipped BC line of BaldEagleCrkMulti2D in place.
+
+        HEC-RAS writes ``BC Line Middle Position`` as the arc-length midpoint.
+        Rewriting each line with its own vertices must reproduce that value and
+        keep the BC line order.
+        """
+        try:
+            from ras_commander import GeomBcLines, RasExamples
+
+            project = RasExamples.extract_project("BaldEagleCrkMulti2D", output_path=tmp_path)
+        except Exception as exc:  # pragma: no cover - network/cache dependent
+            pytest.skip(f"BaldEagleCrkMulti2D example not available: {exc}")
+        checked = 0
+        for geom in sorted(Path(project).glob("*.g[0-9][0-9]")):
+            text = geom.read_text(encoding="latin-1")
+            lines_df = GeomBcLines.get_bc_lines(geom)
+            if lines_df.empty:
+                continue
+            original_mid = {n: _middle_position(text, n) for n in lines_df["name"]}
+            original_order = list(lines_df["name"])
+            for row in lines_df.itertuples():
+                GeomBcLines.add_bc_lines(
+                    geom,
+                    lines=[{
+                        "name": row.name,
+                        "storage_area": row.storage_area,
+                        "coordinates": row.coordinates,
+                    }],
+                    replace_existing=True,
+                )
+            new_text = geom.read_text(encoding="latin-1")
+            assert list(GeomBcLines.get_bc_lines(geom)["name"]) == original_order
+            for n, mid in original_mid.items():
+                assert _middle_position(new_text, n) == pytest.approx(mid, abs=1e-3)
+                checked += 1
+        assert checked > 0

@@ -23,6 +23,15 @@ alone does not identify a development checkout.
   `Uniform Lateral Inflow Hydrograph=` tables are now integrated, and
   `RasUnsteady.get_inline_hydrograph_boundaries()` returns them.
 
+- **`SlurmSiteConfig` accepts absolute scheduler paths and sets placement at
+  submit.** `sbatch_executable` and the other scheduler commands now accept a
+  safe absolute POSIX path, such as a site `sbatch` wrapper; the client-side
+  commands also accept a drive-absolute Windows path with the local transport.
+  New `cluster`, `exclude`, and `nice` fields join `partition`, `account`,
+  `qos`, and `time_limit` as `#SBATCH` directives in the submitted script, so
+  node exclusion and priority are in force before the job can start. Existing
+  submission handles remain valid.
+
 - **A geometry HDF rebuild that drops the land-cover association now warns.**
   When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
   HEC-RAS can write a new geometry HDF without `Land Cover Filename` and

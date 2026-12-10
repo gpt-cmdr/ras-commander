@@ -684,7 +684,8 @@ class RasPlan:
         num_cores (int): Maximum number of cores to use
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh project dataframes after updating the plan.
-            Defaults to True. Set to False when modifying an isolated plan copy.
+            Defaults to True. Set to False when modifying an isolated plan copy: with
+            an explicit plan path, no initialized project is then required.
         
         Returns:
         None
@@ -725,9 +726,12 @@ class RasPlan:
         num_cores = int(num_cores)
 
         ras_obj = ras_object or ras
-        ras_obj.check_initialized()
-        
-        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if refresh_dataframes:
+            ras_obj.check_initialized()
+
+        # An explicit plan path needs no initialized project; a plan number
+        # is resolved against the project.
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number, ras_obj)
         if not plan_file_path:
             raise FileNotFoundError(
                 f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
@@ -812,8 +816,11 @@ class RasPlan:
         refresh_dataframes: bool,
     ) -> None:
         ras_obj = ras_object or ras
-        ras_obj.check_initialized()
-        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if refresh_dataframes:
+            ras_obj.check_initialized()
+        # An explicit plan path needs no initialized project; a plan number
+        # is resolved against the project.
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number, ras_obj)
         if not plan_file_path:
             raise FileNotFoundError(
                 f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
@@ -852,6 +859,7 @@ class RasPlan:
         methodology (str): ``"Finite Difference"`` or ``"Finite Volume"`` (case-insensitive)
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+            With False and an explicit plan path, no initialized project is required.
 
         Returns:
         None
@@ -914,6 +922,7 @@ class RasPlan:
         mode (int): 0, 1 or 2
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+            With False and an explicit plan path, no initialized project is required.
 
         Returns:
         None

@@ -895,7 +895,22 @@ class RasPreprocess:
 
             # The bridge-reprocess acknowledgement, when requested, is handled
             # by the single launch watchdog started above.
-            signal_detected = monitor.monitor_until_signal(process)
+            try:
+                signal_detected = monitor.monitor_until_signal(process)
+            except BaseException:
+                # BcoMonitor re-raises probe programming errors (and an
+                # interrupt can arrive here). Stop the owned launch before the
+                # exception leaves, so a failed probe never orphans HEC-RAS.
+                try:
+                    _owned_launch_quiescent()
+                except Exception as cleanup_exc:
+                    logger.error(
+                        "Could not stop the owned HEC-RAS launch for plan %s "
+                        "after a monitoring failure: %s",
+                        plan_num,
+                        cleanup_exc,
+                    )
+                raise
             blocked_reason = getattr(monitor, "blocked_reason", None)
             monitor_source = getattr(monitor, "signal_source", None)
             signal_source = (
