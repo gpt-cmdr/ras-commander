@@ -48,6 +48,9 @@ def _unsteady_text(dss_file: str, dss_path: str, use_dss: str = "True") -> str:
 @pytest.fixture
 def native_dss(monkeypatch):
     pytest.importorskip("ras_commander_fast_dss")
+    # The CI shadow job sets RAS_COMMANDER_DSS_BACKEND, which overrides
+    # RasDss.backend and would start the JVM for these native-only writes.
+    monkeypatch.delenv("RAS_COMMANDER_DSS_BACKEND", raising=False)
     monkeypatch.setattr(RasDss, "backend", "native")
 
 
@@ -177,7 +180,9 @@ def test_reference_that_reads_no_records_may_still_be_remapped(tmp_path, native_
     assert "DSS File=.\\Model.dss\n" in u01.read_text(encoding="utf-8")
 
 
-def test_unreadable_candidate_is_not_accepted_as_verified(tmp_path, caplog):
+def test_unreadable_candidate_is_not_accepted_as_verified(
+    tmp_path, caplog, native_dss
+):
     ras_folder = tmp_path / "RAS Model"
     project = ras_folder / "Model"
     project.mkdir(parents=True)
@@ -192,6 +197,26 @@ def test_unreadable_candidate_is_not_accepted_as_verified(tmp_path, caplog):
     assert f"DSS File={MISSING_REFERENCE}" in u01.read_text(encoding="utf-8")
     assert len(issues) == 1
     assert "could not read the catalog" in issues[0]["error"]
+
+
+def test_unreadable_reference_outside_the_model_is_reported(tmp_path, native_dss):
+    ras_folder = tmp_path / "RAS Model"
+    project = ras_folder / "Model"
+    project.mkdir(parents=True)
+    damaged = tmp_path / "elsewhere" / "inputs.dss"
+    damaged.parent.mkdir()
+    damaged.write_bytes(b"not a dss file" * 64)
+    (project / "Model.u01").write_text(
+        _unsteady_text(str(damaged), FLOW_REFERENCE), encoding="utf-8"
+    )
+
+    issues = RasEbfeModels._audit_dss_references(ras_folder)
+
+    assert len(issues) == 1
+    assert issues[0]["referenced_by"] == "Model.u01"
+    assert issues[0]["model_blocking"] is True and issues[0]["valid"] is False
+    assert issues[0]["missing_pathnames"] == [FLOW_REFERENCE]
+    assert "Could not read the catalog" in issues[0]["error"]
 
 
 def test_record_reference_parser_pairs_files_paths_and_usage():

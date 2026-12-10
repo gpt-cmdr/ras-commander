@@ -119,6 +119,9 @@ def test_strict_d_part_keeps_exact_matching():
 @pytest.fixture
 def hourly_dss(tmp_path, monkeypatch):
     pytest.importorskip("ras_commander_fast_dss")
+    # The CI shadow job sets RAS_COMMANDER_DSS_BACKEND, which overrides
+    # RasDss.backend and would start the JVM for these native-only writes.
+    monkeypatch.delenv("RAS_COMMANDER_DSS_BACKEND", raising=False)
     monkeypatch.setattr(RasDss, "backend", "native")
     dss_file = tmp_path / "synthetic.dss"
     times = pd.date_range("2019-05-30", periods=72, freq="h")

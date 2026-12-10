@@ -11939,10 +11939,11 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
             for group in grouped.values():
                 reference = group["file"]
                 required = group["required"]
-                windows_value = reference.replace("/", "\\")
-                target = Path(windows_value)
-                if not target.is_absolute():
-                    target = text_file.parent / windows_value
+                # Resolve with Windows separators on every host: a
+                # ".\\Model.dss" reference must find Model.dss on Linux too.
+                target = RasEbfeModels._resolve_model_reference(
+                    text_file.parent, reference
+                )
                 base = {
                     "file": RasEbfeModels._path_basename(reference),
                     "kind": "reference",
@@ -11973,6 +11974,16 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
                         target.name,
                         exc,
                     )
+                    # An unreadable input cannot supply its records: report it
+                    # as model-blocking rather than dropping the reference.
+                    issues.append({
+                        **base,
+                        "missing_pathnames": list(required),
+                        "error": (
+                            f"Could not read the catalog of {target.name}: {exc}; "
+                            f"{len(required)} referenced record(s) unverified"
+                        ),
+                    })
                     continue
                 if missing:
                     issues.append({
