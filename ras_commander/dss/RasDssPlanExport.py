@@ -94,6 +94,11 @@ def _fast_dss():
 
 
 def _unsupported_record_error():
+    """The engine's unsupported-record error, resolved at call time.
+
+    Importing it at module load would import ras-commander-fast-dss whenever
+    ``ras_commander.dss`` is imported, including on the Java path.
+    """
     try:
         from ras_commander_fast_dss.exceptions import DssUnsupportedRecordError
 
@@ -101,8 +106,6 @@ def _unsupported_record_error():
     except ImportError:  # pragma: no cover - engine absent; callers fail earlier
         return ValueError
 
-
-_UNSUPPORTED = _unsupported_record_error()
 
 
 def _text(value: Any) -> str:
@@ -370,6 +373,7 @@ class RasDssPlanExport:
                 groups = {tuple(k.split("/")[1:4] + [k.split("/")[5]]) for k in derived_paths}
                 stale = set()
                 if pre_run_dss is not None:
+                    unsupported = _unsupported_record_error()
                     with dc.open(str(pre_run_dss)) as before:
                         for pre_path in before.catalog()["pathname"]:
                             key = pre_path.upper()
@@ -378,7 +382,7 @@ class RasDssPlanExport:
                             try:
                                 a = before.read_record_arrays(pre_path)
                                 b = native.read_record_arrays(native_paths[key])
-                            except _UNSUPPORTED:  # paired data: not part of this release
+                            except unsupported:  # paired data: not part of this release
                                 continue
                             if (np.array_equal(a["times"], b["times"])
                                     and a["values"].shape == b["values"].shape
