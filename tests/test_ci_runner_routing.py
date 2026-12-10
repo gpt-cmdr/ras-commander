@@ -11,6 +11,32 @@ TRUSTED = (
     "github.event_name != 'pull_request' || "
     "github.event.pull_request.head.repo.full_name == github.repository"
 )
+# Reviewer-reproducible jobs that run only on GitHub-hosted runners. They never
+# reach a local runner, so they may run fork pull requests, but they must stay
+# read-only and secret-free.
+GITHUB_HOSTED = {
+    ("tests-hosted.yml", "offline"): {"ubuntu-latest", "windows-latest"},
+    ("draft-pdf.yml", "paper"): {"ubuntu-latest"},
+}
+
+
+def _github_hosted_route(workflow, name, job, route):
+    """Return True when the job is an allowed GitHub-hosted, secret-free route."""
+    allowed = GITHUB_HOSTED.get((workflow.name, name))
+    if allowed is None:
+        return False
+    text = workflow.read_text(encoding="utf-8")
+    assert not re.search(r"\$\{\{[^}]*\bsecrets\.", text), (workflow.name, "uses a secret")
+    assert re.search(r"(?m)^permissions:\n  contents: read\n", text), workflow.name
+    assert "self-hosted" not in job, (workflow.name, name)
+    if route == "${{ matrix.os }}":
+        matrix = re.search(r"(?m)^        os: \[(.+)\]$", job)
+        assert matrix, (workflow.name, name)
+        labels = {value.strip(" \"'") for value in matrix[1].split(",")}
+    else:
+        labels = {route}
+    assert labels and labels <= allowed, (workflow.name, name, labels)
+    return True
 
 
 def _jobs(text):
@@ -31,6 +57,8 @@ def test_jobs_use_local_runners_or_existing_protected_manual_routes(workflow):
         match = re.search(r"(?m)^    runs-on: (.+)$", job)
         assert match, (workflow.name, name)
         route = match[1]
+        if _github_hosted_route(workflow, name, job, route):
+            continue
         if workflow.name == "fast-hdf-macos.yml":
             assert name == "native-macos" and route == "macos-15"
             assert (
@@ -70,6 +98,9 @@ def test_pull_request_jobs_do_not_execute_fork_code_locally(workflow):
         return
     for name, job in _jobs(text):
         condition = re.search(r"(?m)^    if: (.+)$", job)
+        route = re.search(r"(?m)^    runs-on: (.+)$", job)
+        if route and _github_hosted_route(workflow, name, job, route[1]):
+            continue
         # Packaging's build/validate inherit the fork guard via needs: plan.
         if workflow.name == "packaging-dry-run.yml" and name in {"build", "validate"}:
             assert re.search(r"(?m)^    needs:.*plan", job)

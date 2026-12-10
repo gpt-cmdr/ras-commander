@@ -12,7 +12,7 @@
 
 ---
 
-RAS Commander is a Python library for automating HEC-RAS operations, providing a set of tools to interact with HEC-RAS project files, execute simulations, and manage project data. Within two years, CLB Engineering built the **most robust and feature-complete HEC-RAS and HEC-HMS automation solution on the open internet** using LLM Forward approaches -- proving that licensed professional engineers working alongside Large Language Models can create extraordinary value in compressed timeframes.
+RAS Commander is a Python library for automating HEC-RAS operations, providing a set of tools to interact with HEC-RAS project files, execute simulations, and manage project data. CLB Engineering has developed it in public since 2024 using the LLM Forward approach, in which licensed professional engineers work with Large Language Models while remaining in responsible charge of the results.
 
 This library was initially conceptualized in the Australian Water School course "AI Tools for Modelling Innovation", and subsequently expanded to cover much of the basic functionality of the HECRASController COM32 interface using open-source python libraries and extend python tooling to the 6.x series of HEC-RAS. This library uses a Test Driven Development strategy, leveraging the publicly-available HEC-RAS Example projects to create repeatable demonstration examples. The "Commander" moniker is inspired by the "Command Line is All You Need" approach to HEC-RAS automation that was first implemented in the HEC-Commander Tools repository.
 
@@ -755,6 +755,7 @@ contributors and help sustain continued open-source development.
 
 - [Citation, acknowledgment, and sharing guidance](https://rascommander.info/ras/cite/)
 - [Structured citation metadata](CITATION.cff)
+- [Release notes](docs/development/release-notes.md) (also summarized in [CHANGELOG.md](CHANGELOG.md))
 - [Contribute reusable improvements upstream](CONTRIBUTING.md)
 
 ## Acknowledgments
@@ -763,7 +764,7 @@ RAS Commander is based on the HEC-Commander project's "Command Line is All You N
 
 Additionally, we would like to acknowledge the following notable contributions and attributions for open source projects which significantly influenced the development of RAS Commander:
 
-1. Contributions: Sean Micek's [`funkshuns`](https://github.com/openSourcerer9000/funkshuns), [`TXTure`](https://github.com/openSourcerer9000/TXTure), and [`RASmatazz`](https://github.com/openSourcerer9000/RASmatazz) libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to 
+1. Contributions: Sean Micek's [`funkshuns`](https://github.com/openSourcerer9000/funkshuns), [`TXTure`](https://github.com/openSourcerer9000/TXTure), and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to 
 
 - Development of additional HDF functions for detailed analysis and mapping of HEC-RAS results within the RasHdf class.
 - Development of the prototype `RasCmdr` class for executing HEC-RAS simulations.
@@ -781,7 +782,7 @@ These acknowledgments recognize the contributions and inspirations that have hel
 
 5. [HEC-Commander Tools](https://github.com/gpt-cmdr/HEC-Commander) - Inspiration and initial code base for the development of RAS Commander.
 
-6. Attribution: Glenn Heistand's [`ras-agent`](https://github.com/gheistand/ras-agent) (CHAMP -- Illinois State Water Survey) -- an automated HEC-RAS pipeline that converts pour points into flood maps. The ras-agent pipeline's Linux execution patterns (`runner.py`), HDF results extraction (`results.py`), and Cloud-Optimized GeoTIFF rasterization directly informed the development of several ras-commander methods including `RasCmdr.compute_plan_linux()`, `HdfResultsMesh.get_mesh_max_depth()`, `HdfResultsMesh.export_max_depth_raster()`, `RasUtils.dos2unix()`, and `HdfBase.strip_results()`.
+6. Attribution: Glenn Heistand's `ras-agent` (CHAMP -- Illinois State Water Survey) -- an automated HEC-RAS pipeline that converts pour points into flood maps. The ras-agent pipeline's Linux execution patterns (`runner.py`), HDF results extraction (`results.py`), and Cloud-Optimized GeoTIFF rasterization directly informed the development of several ras-commander methods including `RasCmdr.compute_plan_linux()`, `HdfResultsMesh.get_mesh_max_depth()`, `HdfResultsMesh.export_max_depth_raster()`, `RasUtils.dos2unix()`, and `HdfBase.strip_results()`.
 
 7. Attribution and Contribution: Gyan Basyal's [`pydsstools`](https://github.com/gyanz/pydsstools) and [`rivia`](https://github.com/gyanz/rivia) packages. Gyan's pydsstools was particularly influential in ras-commander's DSS handling approach -- its cross-version DSS6/DSS7 support philosophy, HEC epoch time conversion pattern, catalog-based lazy loading design, and TimeSeriesContainer wrapping informed the architecture of ras-commander's `RasDss` module. Gyan's rivia package is the source of the StoreAllMaps approach implemented in the ras-commander RasProcess module. Rivia's elegant spatial, profile, velocity, and flow query functions also provided the conceptual basis for `HdfResultsQuery`. We gratefully acknowledge Gyan and WEST Consultants, Inc., credited by Rivia's license. See [Related Hydraulic Python Libraries](https://rascommander.info/ras/about/related-libraries/) for comparisons and companion-library examples.
 
@@ -804,7 +805,7 @@ Youtube Tutorials for HEC-Commander Tools and RAS-Commander: [GPT-Commander on Y
 
 **For Agencies & Government Organizations:** Looking to modernize your HEC-RAS workflows? CLB Engineering Corporation created ras-commander and pioneered LLM Forward engineering. As early LLM pioneers in civil engineering, CLB delivers extraordinary value in compressed timeframes. [Contact CLB](https://clbengineering.com/) to bring this expertise to your organization's toughest H&H challenges.
 
-**For Engineering Firms:** Need a technology partner for your next H&H proposal or joint venture? CLB Engineering brings unmatched HEC-RAS automation expertise. With the ras-commander and hms-commander libraries, CLB can dramatically accelerate model development, calibration, and QA/QC workflows. Partner with the engineers who wrote the automation.
+**For Engineering Firms:** Need a technology partner for your next H&H proposal or joint venture? CLB Engineering brings hands-on HEC-RAS automation experience. With the ras-commander and hms-commander libraries, CLB can dramatically accelerate model development, calibration, and QA/QC workflows. Partner with the engineers who wrote the automation.
 
 **Building on RAS Commander?** Please consider acknowledging the library in
 products and workflows, citing it in published work, or mentioning it when
@@ -819,6 +820,22 @@ We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) f
 ## LICENSE
 
 This software is released under the MIT license. RAS Commander is a free and open-source project of [CLB Engineering Corporation](https://clbengineering.com/).
+
+### License and third-party dependencies
+
+RAS Commander's own code is MIT-licensed. On Windows x64 and Linux x86_64, the
+default installation also installs [`taudem-fast`](https://github.com/gpt-cmdr/TauDEM-fast),
+which is licensed **GPL-3.0-only**. `RasTauDem` runs the `taudem-fast`
+executable only as a separate subprocess; RAS Commander never imports, links,
+or vendors its code. Run `pip uninstall taudem-fast` if you do not want it;
+only TauDEM-based delineation (`RasTauDem`) depends on it. The native engines
+(`ras-commander-fast-*`) are separate MIT-licensed packages; `ras-commander-fast-map`
+and `ras-commander-fast-dss` also include BSD-licensed components. Adapted code
+from `rashdf` and `pyHMT2D` (MIT) and design influences from `rivia`
+(Apache-2.0), `pydsstools`, and `dssrip2` are credited in
+[Acknowledgments](#acknowledgments). See
+[Third-Party Licenses](https://rascommander.info/ras/development/third_party_licenses/)
+for the full list.
 
 ## Contact
 

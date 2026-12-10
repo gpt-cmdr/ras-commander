@@ -23,11 +23,12 @@ COLORS = {
     "author": "#D5F5E3",
     "data": "#FCF3CF",
     "engine": "#FADBD8",
+    "gate": "#E8DAEF",
     "white": "#FFFFFF",
 }
 
 
-def add_box(ax, x, y, width, height, title, lines, color):
+def add_box(ax, x, y, width, height, title, lines, color, *, title_size=9.5, body_size=7.8):
     """Draw a square-cornered layer box with a compact heading and body."""
     ax.add_patch(
         Rectangle(
@@ -46,7 +47,7 @@ def add_box(ax, x, y, width, height, title, lines, color):
         title,
         ha="left",
         va="top",
-        fontsize=9.5,
+        fontsize=title_size,
         fontweight="bold",
         color=COLORS["ink"],
         zorder=3,
@@ -57,7 +58,7 @@ def add_box(ax, x, y, width, height, title, lines, color):
         lines,
         ha="left",
         va="top",
-        fontsize=7.8,
+        fontsize=body_size,
         linespacing=1.35,
         color=COLORS["ink"],
         zorder=3,
@@ -81,7 +82,7 @@ def add_arrow(ax, start, end, *, double=False):
 
 
 def render(output_path):
-    """Build the architecture diagram at a fixed size and resolution."""
+    """Build the five-layer architecture diagram at a fixed size and resolution."""
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -91,14 +92,15 @@ def render(output_path):
         }
     )
 
-    fig, ax = plt.subplots(figsize=(10.0, 6.2))
+    fig, ax = plt.subplots(figsize=(10.0, 7.6))
+    fig.subplots_adjust(left=0.02, right=0.98, bottom=0.02, top=0.98)
     ax.set_xlim(0, 10)
-    ax.set_ylim(0, 7)
+    ax.set_ylim(0, 8.3)
     ax.axis("off")
 
     ax.text(
         5,
-        6.68,
+        8.02,
         "ras-commander architecture",
         ha="center",
         va="center",
@@ -108,97 +110,143 @@ def render(output_path):
     )
     ax.text(
         5,
-        6.34,
-        "Python orchestration around native, reviewable HEC-RAS projects",
+        7.68,
+        "Five Python layers around native, reviewable HEC-RAS projects, "
+        "with optional native engines behind a qualification gate",
         ha="center",
         va="center",
         fontsize=8.5,
         color=COLORS["muted"],
     )
 
+    # Layer 1: project state, shared by every other layer.
     add_box(
         ax,
-        1.0,
-        5.10,
-        8.0,
+        0.30,
+        6.45,
+        9.40,
         0.95,
-        "Public workflow API",
-        "init_ras_project()  |  project DataFrames  |  static Ras* and Hdf* methods\n"
-        "structured return values  |  concise operational logging",
+        "1  Project state",
+        "RasPrj and init_ras_project()  |  plan, geometry, flow, boundary and map DataFrames\n"
+        "static Ras* and Hdf* methods  |  structured return values and operational logging",
         COLORS["api"],
     )
 
+    # Layers 2-5 side by side.
+    column_x = (0.30, 2.67, 5.04, 7.41)
+    column_w = 2.29
+    layer_y, layer_h = 3.70, 2.35
     add_box(
         ax,
-        0.35,
-        2.35,
-        2.85,
-        1.73,
-        "Authoring and validation",
-        "Plans and boundary conditions\nGeometry, land cover, and terrain\nRASMapper configuration\nModel checks and repair helpers",
+        column_x[0],
+        layer_y,
+        column_w,
+        layer_h,
+        "2  Authoring",
+        "RasPlan, RasGeometry\nRasUnsteady, RasSteady\nGeometry and land cover\n"
+        "RasMap and terrain\nRasFixit repairs",
         COLORS["author"],
+        title_size=8.8,
+        body_size=7.5,
     )
     add_box(
         ax,
-        3.58,
-        2.35,
-        2.84,
-        1.73,
-        "Execution and monitoring",
-        "Compute and preprocessors\nLocal parallel execution\nPsExec and container workers\nCallbacks and execution summaries",
+        column_x[1],
+        layer_y,
+        column_w,
+        layer_h,
+        "3  Execution",
+        "RasCmdr and RasPreprocess\nLocal parallel runs\nRasDocker (Wine + Linux)\n"
+        "RasSlurm, RasApptainer\nRasRestart, RasControl (COM)",
         COLORS["api"],
+        title_size=8.8,
+        body_size=7.5,
     )
     add_box(
         ax,
-        6.80,
-        2.35,
-        2.85,
-        1.73,
-        "Data access and analysis",
-        "HDF geometry and hydraulic results\nDSS time series and precipitation\nUSGS observations\nPandas / GeoPandas / xarray",
+        column_x[2],
+        layer_y,
+        column_w,
+        layer_h,
+        "4  Results and analysis",
+        "Hdf* results, RasDss\nRasFim inundation mapping\nRasCheck model checks\n"
+        "HdfFluvialPluvial, benefits\nRasSubdomain\nRasBreakout1D, RasBreakout2D\n"
+        "RasMonteCarlo, RasCalibrate",
         COLORS["data"],
+        title_size=8.8,
+        body_size=7.5,
     )
-
-    add_arrow(ax, (3.30, 5.10), (1.78, 4.08), double=True)
-    add_arrow(ax, (5.00, 5.10), (5.00, 4.08), double=True)
-    add_arrow(ax, (6.70, 5.10), (8.22, 4.08), double=True)
-
     add_box(
         ax,
-        0.58,
-        0.35,
-        2.55,
+        column_x[3],
+        layer_y,
+        column_w,
+        layer_h,
+        "5  Data sources",
+        "USGS observations\nAORC, MRMS, HRRR\nNOAA Atlas 14 storms\n"
+        "Federal, state and county\nmodel catalogs",
+        COLORS["data"],
+        title_size=8.8,
+        body_size=7.5,
+    )
+
+    for x in column_x:
+        add_arrow(ax, (x + column_w / 2, 6.45), (x + column_w / 2, 6.05), double=True)
+
+    # Optional native engines behind the qualification gate.
+    add_box(
+        ax,
+        0.30,
+        1.85,
+        9.40,
+        1.62,
+        "Optional native Rust engines (separate MIT packages) behind a qualification gate",
+        "fast-hdf (HDF5 reads), fast-dss (DSS6/DSS7 without Java), fast-map (2D depth and WSE rasters), "
+        "fast-mesh (opt-in mesher)\n"
+        "auto mode: a read the engine refuses falls back to h5py, Java or HEC-RAS\n"
+        "RasEngineQualification compares engine output with HEC-RAS on the user's project "
+        "before automatic use\n"
+        "Experimental research engines, not for regulatory use and not HEC software: "
+        "fast-preprocess, fast-unsteady",
+        COLORS["gate"],
+    )
+    add_arrow(ax, (column_x[1] + column_w / 2, 3.70), (column_x[1] + column_w / 2, 3.47), double=True)
+    add_arrow(ax, (column_x[2] + column_w / 2, 3.70), (column_x[2] + column_w / 2, 3.47), double=True)
+
+    # Reference solver, project record, and external services.
+    add_box(
+        ax,
+        0.30,
+        0.15,
+        3.00,
         1.40,
-        "HEC-RAS engines",
-        "Ras.exe and preprocessors\nLegacy HECRASController COM\nRasMapperLib where supported",
+        "HEC-RAS (reference solver)",
+        "Ras.exe and preprocessors\nLinux and container images\nHECRASController COM, RasMapperLib",
         COLORS["engine"],
     )
     add_box(
         ax,
-        3.73,
-        0.35,
-        2.55,
+        3.50,
+        0.15,
+        3.00,
         1.40,
         "Native project record",
-        ".prj, .p##, .g##, .u##, .f##\nHDF5, HEC-DSS, and .rasmap\nTerrain and spatial resources",
+        ".prj, .p##, .g##, .u##, .f##\nHDF5, HEC-DSS and .rasmap\nTerrain and spatial resources",
         COLORS["engine"],
     )
     add_box(
         ax,
-        6.88,
-        0.35,
-        2.55,
+        6.70,
+        0.15,
+        3.00,
         1.40,
         "External data services",
-        "USGS water data\nNOAA precipitation products\nPublic model and terrain sources",
+        "USGS water data\nNOAA precipitation products\nPublished model archives",
         COLORS["engine"],
     )
-
-    add_arrow(ax, (2.70, 2.35), (1.85, 1.75), double=True)
-    add_arrow(ax, (4.60, 2.35), (4.95, 1.75), double=True)
-    add_arrow(ax, (5.55, 2.35), (2.78, 1.75), double=True)
-    add_arrow(ax, (7.28, 2.35), (5.95, 1.75), double=True)
-    add_arrow(ax, (8.15, 2.35), (8.15, 1.75), double=True)
+    add_arrow(ax, (1.80, 1.85), (1.80, 1.55), double=True)
+    add_arrow(ax, (5.00, 1.85), (5.00, 1.55), double=True)
+    add_arrow(ax, (8.20, 1.85), (8.20, 1.55), double=True)
 
     fig.savefig(
         output_path,

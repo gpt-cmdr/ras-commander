@@ -1,0 +1,49 @@
+name: JOSS paper draft PDF
+
+# Builds the Journal of Open Source Software draft PDF from paper/paper.md and
+# paper/paper.bib with the Open Journals toolchain, so reviewers and the author
+# can check the rendered manuscript and its references on every paper change.
+# The job runs on a GitHub-hosted runner and needs no secrets.
+on:
+  pull_request:
+    paths:
+      - 'paper/**'
+      - '.github/workflows/draft-pdf.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'paper/**'
+      - '.github/workflows/draft-pdf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-pdf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    name: Paper draft
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # paper/architecture.png is committed. `python -B paper/architecture.py
+      # --check` verifies it byte-for-byte, but font rasterization differs
+      # between operating systems and Matplotlib releases, so that check runs
+      # locally in the environment that produced the figure, not here.
+      - name: Build draft PDF
+        uses: openjournals/openjournals-draft-action@master
+        with:
+          journal: joss
+          paper-path: paper/paper.md
+
+      - name: Upload draft PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper
+          path: paper/paper.pdf
