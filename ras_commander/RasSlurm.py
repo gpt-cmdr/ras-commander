@@ -90,8 +90,8 @@ def _valid_executable(value: str, *, allow_windows: bool) -> bool:
     drive-absolute Windows path."""
     if _safe_posix_absolute(value):
         return True
-    if allow_windows and _windows_absolute(value):
-        return True
+    if _windows_absolute(value) or re.match(r"[A-Za-z]:[\\/]", value):
+        return allow_windows and _windows_absolute(value)
     return bool(_MODULE.fullmatch(value)) and ".." not in value.split("/")
 
 
@@ -126,8 +126,10 @@ class SlurmSiteConfig:
     Scheduling policy is fixed at submission: ``partition``, ``account``,
     ``qos``, ``cluster``, ``exclude``, ``nice``, and ``time_limit`` are all
     written as ``#SBATCH`` directives in the submitted script, so none has to
-    be applied to a job that may already be running. ``cluster`` is also
-    passed to ``sacct``, ``squeue``, and ``scancel``.
+    be applied to a job that may already be running. ``cluster`` names one
+    cluster (not ``all``) and is also passed on the ``sbatch`` command line,
+    where it overrides an inherited ``SBATCH_CLUSTERS``, and to ``sacct``,
+    ``squeue``, and ``scancel``.
 
     Executables may be bare command names or safe absolute POSIX paths, such
     as a site ``sbatch`` wrapper. The client-side scheduler commands
@@ -148,9 +150,6 @@ class SlurmSiteConfig:
     partition: Optional[str] = None
     account: Optional[str] = None
     qos: Optional[str] = None
-    cluster: Optional[str] = None
-    exclude: Optional[str] = None
-    nice: Optional[int] = None
     modules: tuple[str, ...] = ()
     environment: Mapping[str, str] = field(default_factory=dict)
     sbatch_executable: str = "sbatch"
@@ -162,6 +161,10 @@ class SlurmSiteConfig:
     python_executable: str = "python"
     launcher_python_executable: str = "python3"
     stage_bundles_to_node_scratch: bool = False
+    # Appended last so existing positional construction keeps its meaning.
+    cluster: Optional[str] = None
+    exclude: Optional[str] = None
+    nice: Optional[int] = None
 
     def __post_init__(self) -> None:
         if type(self.stage_bundles_to_node_scratch) is not bool:
@@ -177,6 +180,10 @@ class SlurmSiteConfig:
         ):
             if value is not None and not _TOKEN.fullmatch(value):
                 raise ValueError(f"{name} contains unsupported Slurm characters")
+        if self.cluster is not None and self.cluster.lower() == "all":
+            # 'all' selects every cluster; a cancel by numeric ID could then
+            # reach a different job on another cluster.
+            raise ValueError("cluster must name one cluster, not 'all'")
         if self.exclude is not None and not (
             isinstance(self.exclude, str) and _NODE_LIST.fullmatch(self.exclude)
         ):
@@ -950,6 +957,7 @@ class RasSlurm:
             command = RasSlurm._scheduler_command(
                 submission,
                 submission.site.sbatch_executable,
+                *RasSlurm._cluster_arguments(submission),
                 f"--chdir={submission.remote_directory}",
                 "--parsable",
                 script,
@@ -959,6 +967,7 @@ class RasSlurm:
             command = RasSlurm._scheduler_command(
                 submission,
                 submission.site.sbatch_executable,
+                *RasSlurm._cluster_arguments(submission),
                 "--parsable",
                 str(submission.submission_directory / "submit.sbatch"),
             )

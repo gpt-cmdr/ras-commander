@@ -116,8 +116,9 @@ print(submission.submission_directory)
 Scheduling policy is fixed when the job is submitted. `partition`, `account`,
 `qos`, `cluster`, `exclude` (a Slurm node list such as `n04,gpu[1-2]`), `nice`,
 and `time_limit` are written as `#SBATCH` directives in `submit.sbatch`, so
-none of them has to be applied to a job that may already be running. When
-`cluster` is set, status and cancel calls pass `--clusters` as well.
+none of them has to be applied to a job that may already be running.
+`cluster` names one cluster (not `all`); it is also passed to `sbatch`,
+`sacct`, `squeue`, and `scancel` as `--clusters`.
 `sbatch_executable` and the other scheduler commands accept a command name or a
 safe absolute POSIX path, such as a site `sbatch` wrapper. The client-side
 commands (`sbatch`, `sacct`, `squeue`, `scancel`) also accept a drive-absolute

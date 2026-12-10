@@ -1120,6 +1120,7 @@ def test_slurm_submit_argv_uses_absolute_sbatch_and_script_carries_policy(
     command, kwargs = calls[0]
     assert command == (
         wrapper,
+        "--clusters=east",
         "--parsable",
         str(rendered.submission_directory / "submit.sbatch"),
     )
@@ -1231,6 +1232,8 @@ def test_slurm_status_and_cancel_target_the_configured_cluster(tmp_path, monkeyp
         ({"sbatch_executable": "bin/../../sbatch"}, "sbatch_executable"),
         ({"sbatch_executable": "C:\\Slurm\\..\\sbatch.exe"}, "sbatch_executable"),
         ({"srun_executable": "C:\\Slurm\\srun.exe"}, "srun_executable"),
+        ({"srun_executable": "C:/Slurm/srun.exe"}, "srun_executable"),
+        ({"cluster": "ALL"}, "cluster"),
         ({"launcher_python_executable": "/usr/bin/python3 -c x"}, "launcher_python"),
         ({"exclude": "node1;reboot"}, "exclude"),
         ({"exclude": ""}, "exclude"),
@@ -1269,3 +1272,14 @@ def test_pre_policy_submission_handle_and_batch_remain_valid(tmp_path):
 
     importlib.import_module("ras_commander.RasSlurm")._validate_submission_files(restored)
     assert (restored.site.cluster, restored.site.exclude, restored.site.nice) == (None,) * 3
+
+
+def test_slurm_site_positional_construction_is_unchanged():
+    """New fields are appended, so a positional ``modules`` still means modules."""
+    site = SlurmSiteConfig(
+        "clb12", "/opt/images/hecras.sif", SIF_SHA, OCI,
+        8, None, "02:00:00", "pool", None, "/tmp", None, None, None,
+        ("apptainer/1.3",),
+    )
+    assert site.modules == ("apptainer/1.3",)
+    assert (site.cluster, site.exclude, site.nice) == (None, None, None)
