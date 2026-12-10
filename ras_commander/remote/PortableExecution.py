@@ -533,9 +533,28 @@ _INFLOW_HYDROGRAPH_KEYS = (
     "Flow Hydrograph=",
     "Lateral Inflow Hydrograph=",
     "Uniform Lateral Inflow Hydrograph=",
+    "Uniform Lateral Inflow=",
 )
-_STAGE_DRIVEN_KEYS = ("Stage Hydrograph=", "Stage and Flow Hydrograph=")
+_STAGE_DRIVEN_KEYS = (
+    "Stage Hydrograph=",
+    "Stage and Flow Hydrograph=",
+    "Observed Stage and Flow Hydrograph=",
+)
 _PRECIPITATION_HYDROGRAPH_KEY = "Precipitation Hydrograph="
+_GROUNDWATER_INTERFLOW_KEY = "Ground Water Interflow="
+_NUMERIC_ROW = re.compile(r"[0-9.+\-Ee ]+")
+_FLOW_MULTIPLIER_KEY = "Flow Hydrograph QMult="
+_FLOW_MINIMUM_KEY = "Flow Hydrograph QMin="
+# Boundary types that put no water into the model through an authored series:
+# outflow conditions and structure operations.
+_NO_INFLOW_KEYS = (
+    "Rating Curve=",
+    "Friction Slope=",
+    "Gate Name=",
+    "Elev Controlled Gate=",
+    "Navigation Dam=",
+    "Rule Operation=",
+)
 
 
 def _plan_flow_type(flow_path: Path) -> str | None:
@@ -588,42 +607,139 @@ def _simulation_seconds(plan_path: Path) -> float | None:
     return None
 
 
-def _inflow_not_determinable(flow_text: str) -> list[str]:
-    """Reasons the boundary inflow cannot be predicted from inline ordinates."""
-    reasons: set[str] = set()
+def _count_value(line: str) -> str:
+    return line.split("=", 1)[1].strip()
+
+
+def _positive_count(count: str) -> bool:
+    return not count.isdigit() or int(count) > 0
+
+
+def _number(text: str) -> float | None:
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _classify_boundaries(flow_text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Classify each ``Boundary Location=`` block for inflow reconciliation.
+
+    Returns ``(model_reasons, boundaries)``. ``model_reasons`` name inflow that
+    is not tied to one boundary block. Each boundary carries ``line`` (1-based,
+    the ``Boundary Location=`` line), ``location``, ``type``, ``status``, and
+    ``reasons``. ``status`` is ``"integrate"`` for an inline inflow series the
+    validator can integrate, ``"no_inflow"`` for a boundary that adds no
+    authored inflow, and ``"not_checked"`` for any inflow it cannot compute.
+    A block of an unrecognized type that carries data rows or a DSS link is
+    ``not_checked``; it is never counted as zero inflow. A bare location
+    with no series is ``no_inflow``.
+    """
+    model_reasons: set[str] = set()
+    lines = flow_text.splitlines()
     if any(
         line.strip().replace(" ", "").lower() == "precipitationmode=enable"
-        for line in flow_text.splitlines()
+        for line in lines
     ):
-        reasons.add("UNSTEADY_INFLOW_PRECIPITATION_ENABLED")
+        model_reasons.add("UNSTEADY_INFLOW_PRECIPITATION_ENABLED")
 
-    blocks: list[list[str]] = []
-    for line in flow_text.splitlines():
+    blocks: list[tuple[int, str, list[str]]] = []
+    for number, line in enumerate(lines, start=1):
         if line.startswith("Boundary Location="):
-            blocks.append([])
+            parts = [part.strip() for part in line.split("=", 1)[1].split(",")]
+            blocks.append((number, ",".join(part for part in parts if part), []))
         elif blocks:
-            blocks[-1].append(line.strip())
-    for block in blocks:
+            blocks[-1][2].append(line.strip())
+
+    boundaries: list[dict[str, Any]] = []
+    for number, location, block in blocks:
         uses_dss = any(line.replace(" ", "").lower() == "usedss=true" for line in block)
         fixed_start = any(
             line.replace(" ", "").lower() == "usefixedstarttime=true" for line in block
         )
-        is_inflow = any(line.startswith(_INFLOW_HYDROGRAPH_KEYS) for line in block)
+        entry: dict[str, Any] = {
+            "line": number,
+            "location": location,
+            "type": None,
+            "status": "not_checked",
+            "reasons": [],
+        }
+        reasons: list[str] = entry["reasons"]
         for line in block:
+            if line.startswith(_INFLOW_HYDROGRAPH_KEYS):
+                entry["type"] = line.split("=", 1)[0]
+                if uses_dss:
+                    reasons.append("UNSTEADY_INFLOW_FROM_DSS")
+                elif not _positive_count(_count_value(line)):
+                    entry["status"] = "no_inflow"
+                else:
+                    entry["status"] = "integrate"
+                if fixed_start and entry["status"] != "no_inflow":
+                    reasons.append("UNSTEADY_INFLOW_FIXED_START_TIME")
+                break
             if line.startswith(_STAGE_DRIVEN_KEYS):
-                count = line.split("=", 1)[1].strip()
-                if uses_dss or (count.isdigit() and int(count) > 0):
-                    reasons.add("UNSTEADY_INFLOW_STAGE_DRIVEN_BOUNDARY")
-            elif line.startswith(_PRECIPITATION_HYDROGRAPH_KEY):
+                entry["type"] = line.split("=", 1)[0]
+                if uses_dss or _positive_count(_count_value(line)):
+                    reasons.append("UNSTEADY_INFLOW_STAGE_DRIVEN_BOUNDARY")
+                else:
+                    entry["status"] = "no_inflow"
+                break
+            if line.startswith(_PRECIPITATION_HYDROGRAPH_KEY):
                 # Rain on a 2D area is boundary inflow whatever the Precipitation
                 # Mode; its volume needs the area, which is not read here.
-                count = line.split("=", 1)[1].strip()
-                if uses_dss or not count.isdigit() or int(count) > 0:
-                    reasons.add("UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH")
-        if is_inflow and uses_dss:
-            reasons.add("UNSTEADY_INFLOW_FROM_DSS")
-        if is_inflow and fixed_start:
-            reasons.add("UNSTEADY_INFLOW_FIXED_START_TIME")
+                entry["type"] = "Precipitation Hydrograph"
+                if uses_dss or _positive_count(_count_value(line)):
+                    reasons.append("UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH")
+                else:
+                    entry["status"] = "no_inflow"
+                break
+            if line.startswith(_GROUNDWATER_INTERFLOW_KEY):
+                entry["type"] = "Ground Water Interflow"
+                if uses_dss or _positive_count(_count_value(line)):
+                    reasons.append("UNSTEADY_INFLOW_GROUNDWATER_INTERFLOW")
+                else:
+                    entry["status"] = "no_inflow"
+                break
+            if line.startswith(_NO_INFLOW_KEYS):
+                entry["type"] = line.split("=", 1)[0]
+                entry["status"] = "no_inflow"
+                break
+        if entry["type"] is None:
+            # HEC-RAS also writes bare locations with no series assigned; only
+            # a block that carries data or a DSS link can add inflow.
+            has_data = any(
+                line and _NUMERIC_ROW.fullmatch(line) for line in block
+            )
+            if uses_dss or has_data:
+                reasons.append("UNSTEADY_INFLOW_UNRECOGNIZED_BOUNDARY")
+            else:
+                entry["status"] = "no_inflow"
+        if entry["status"] == "integrate":
+            for line in block:
+                if line.startswith(_FLOW_MULTIPLIER_KEY):
+                    value = _count_value(line)
+                    if value and _number(value) != 1.0:
+                        reasons.append("UNSTEADY_INFLOW_FLOW_MULTIPLIER")
+                elif line.startswith(_FLOW_MINIMUM_KEY):
+                    value = _count_value(line)
+                    if value:
+                        minimum = _number(value)
+                        if minimum is None:
+                            reasons.append("UNSTEADY_INFLOW_MINIMUM_FLOW")
+                        else:
+                            entry["minimum_flow"] = minimum
+        if reasons:
+            entry["status"] = "not_checked"
+        boundaries.append(entry)
+    return sorted(model_reasons), boundaries
+
+
+def _inflow_not_determinable(flow_text: str) -> list[str]:
+    """Every reason some boundary inflow cannot be predicted from inline ordinates."""
+    model_reasons, boundaries = _classify_boundaries(flow_text)
+    reasons = set(model_reasons)
+    for boundary in boundaries:
+        reasons.update(boundary["reasons"])
     return sorted(reasons)
 
 
@@ -702,13 +818,25 @@ def validate_unsteady_results(
     finite, and the absolute volume error is within
     ``volume_error_percent_limit``.
 
-    When every inflow is an inline hydrograph -- no DSS-sourced inflow, no
-    stage-driven boundary, no fixed start time, precipitation disabled, and no
-    ``Precipitation Hydrograph=`` boundary --
-    the authored inflow volume is integrated over the simulation window and
-    must match HEC-RAS's ``Total Boundary Flux of Water In`` within
-    ``inflow_relative_tolerance``. Otherwise that reconciliation is recorded as
-    ``not_applicable`` with its reasons; it is never assumed to pass.
+    Inflow is reconciled boundary by boundary. Each inline flow, lateral
+    inflow, or uniform lateral inflow hydrograph is integrated over the
+    simulation window. A boundary whose inflow cannot be computed here -- a
+    DSS-sourced series, a stage-driven or groundwater boundary, a
+    ``Precipitation Hydrograph=``, a fixed start time, a flow multiplier, an
+    active minimum flow, or an unrecognized boundary type -- is listed as
+    ``not_checked`` with its reasons; it is never counted as zero inflow.
+
+    - When every inflow boundary is integrated and precipitation is disabled,
+      the authored volume must match HEC-RAS's ``Total Boundary Flux of Water
+      In`` within ``inflow_relative_tolerance`` (status ``passed`` or
+      ``failed``).
+    - When some boundaries are integrated and others are not checked, the
+      integrated volume is a lower bound: it fails only if it exceeds the
+      reported inflow by more than the tolerance (status ``partial`` or
+      ``failed``).
+    - When nothing can be integrated, or the accounting itself is not
+      comparable (units, simulation window, HEC-RAS 5.x net exchange terms),
+      the status is ``not_applicable``.
 
     The function never raises for unreadable or inconsistent inputs; it fails
     closed with ``passed=False`` and one or more reason codes.
@@ -727,7 +855,10 @@ def validate_unsteady_results(
     Returns:
         dict[str, Any]: ``passed``, ``reason_codes``, ``flow_type``,
         ``volume_units``, the volume-accounting values, the limit, and an
-        ``inflow_reconciliation`` section. Reason codes:
+        ``inflow_reconciliation`` section with a ``boundaries`` list (one
+        entry per ``Boundary Location=`` block: ``location``, ``type``,
+        ``status`` of ``checked``, ``not_checked``, or ``no_inflow``,
+        ``reasons``, and ``authored_inflow_volume`` when checked). Reason codes:
         ``UNSTEADY_RESULTS_UNREADABLE``, ``UNSTEADY_VOLUME_ACCOUNTING_MISSING``,
         ``UNSTEADY_NONFINITE_VOLUME``, ``UNSTEADY_VOLUME_ERROR_EXCEEDED``,
         ``UNSTEADY_INFLOW_MISMATCH``.
@@ -747,6 +878,8 @@ def validate_unsteady_results(
         "relative_difference": None,
         "tolerance": inflow_relative_tolerance,
         "hydrographs_integrated": 0,
+        "boundaries_not_checked": 0,
+        "boundaries": [],
     }
     summary: dict[str, Any] = {
         "passed": False,
@@ -803,53 +936,85 @@ def validate_unsteady_results(
     if abs(values["volume_error_percent"]) > volume_error_percent_limit:
         reason_codes.append("UNSTEADY_VOLUME_ERROR_EXCEEDED")
 
-    # --- inflow reconciliation, only when the inflow is fully determinable ----
-    not_determinable: list[str] = list(legacy_net_terms)
+    # --- inflow reconciliation, boundary by boundary ---------------------------
+    # Reasons that make the reported accounting itself not comparable.
+    blocking: list[str] = list(legacy_net_terms)
+    model_reasons: list[str] = []
+    boundaries: list[dict[str, Any]] = []
     try:
         flow_text = Path(flow_path).read_text(encoding="utf-8", errors="replace")
-        not_determinable.extend(_inflow_not_determinable(flow_text))
+        model_reasons, boundaries = _classify_boundaries(flow_text)
     except OSError:
-        not_determinable.append("UNSTEADY_INFLOW_FLOW_FILE_UNREADABLE")
+        blocking.append("UNSTEADY_INFLOW_FLOW_FILE_UNREADABLE")
     if (summary["volume_units"] or "").lower() != "acre feet":
-        not_determinable.append("UNSTEADY_INFLOW_UNITS_UNSUPPORTED")
+        blocking.append("UNSTEADY_INFLOW_UNITS_UNSUPPORTED")
     window = _simulation_seconds(Path(plan_path))
     if window is None:
-        not_determinable.append("UNSTEADY_INFLOW_SIMULATION_WINDOW_UNREADABLE")
+        blocking.append("UNSTEADY_INFLOW_SIMULATION_WINDOW_UNREADABLE")
 
     authored_cubic_feet = 0.0
-    if not not_determinable:
+    pending = {b["line"]: b for b in boundaries if b["status"] == "integrate"}
+    if not blocking and pending:
         from ..RasUnsteady import RasUnsteady
 
         try:
             hydrographs = RasUnsteady.get_inline_hydrograph_boundaries(Path(flow_path))
-        except Exception:  # noqa: BLE001
-            hydrographs = None
-            not_determinable.append("UNSTEADY_INFLOW_HYDROGRAPHS_UNREADABLE")
-        if hydrographs is not None:
+            rows = {
+                int(getattr(row, "line_number")): row
+                for row in hydrographs.itertuples(index=False)
+            } if len(hydrographs) else {}
+        except Exception as exc:  # noqa: BLE001 - the validator never raises
+            reconciliation["error"] = f"{type(exc).__name__}: {exc}"
+            blocking.append("UNSTEADY_INFLOW_HYDROGRAPHS_UNREADABLE")
+            rows = {}
+        for line, boundary in ([] if blocking else sorted(pending.items())):
+            reasons = boundary["reasons"]
             try:
-                for row in hydrographs.itertuples(index=False):
-                    step = _interval_seconds(getattr(row, "interval", None))
-                    # ``values`` is a NumPy array: test it for None, never for truth.
-                    raw = getattr(row, "values", None)
-                    ordinates = [] if raw is None else [float(v) for v in list(raw)]
-                    if step is None:
-                        not_determinable.append("UNSTEADY_INFLOW_INTERVAL_UNSUPPORTED")
-                        break
-                    if any(not _finite(v) for v in ordinates):
-                        not_determinable.append("UNSTEADY_INFLOW_NONFINITE_ORDINATE")
-                        break
+                row = rows.get(line)
+                # ``values`` is a NumPy array: test it for None, never for truth.
+                raw = None if row is None else getattr(row, "values", None)
+                step = None if row is None else _interval_seconds(getattr(row, "interval", None))
+                ordinates = [] if raw is None else [float(v) for v in list(raw)]
+                if row is None or not ordinates:
+                    reasons.append("UNSTEADY_INFLOW_HYDROGRAPHS_UNREADABLE")
+                elif step is None:
+                    reasons.append("UNSTEADY_INFLOW_INTERVAL_UNSUPPORTED")
+                elif any(not _finite(v) for v in ordinates):
+                    reasons.append("UNSTEADY_INFLOW_NONFINITE_ORDINATE")
+                elif boundary.get("minimum_flow", 0.0) > min(ordinates):
+                    # HEC-RAS raises flows below the minimum; not reproduced here.
+                    reasons.append("UNSTEADY_INFLOW_MINIMUM_FLOW")
+                else:
                     volume = _integrate_hydrograph(ordinates, step, window)
                     if volume is None:
-                        not_determinable.append("UNSTEADY_INFLOW_HYDROGRAPH_SHORTER_THAN_RUN")
-                        break
-                    authored_cubic_feet += volume
-                    reconciliation["hydrographs_integrated"] += 1
+                        reasons.append("UNSTEADY_INFLOW_HYDROGRAPH_SHORTER_THAN_RUN")
+                    else:
+                        boundary["status"] = "checked"
+                        boundary["authored_inflow_volume"] = (
+                            volume / _CUBIC_FEET_PER_ACRE_FOOT
+                        )
+                        authored_cubic_feet += volume
+                        reconciliation["hydrographs_integrated"] += 1
             except Exception as exc:  # noqa: BLE001 - the validator never raises
                 reconciliation["error"] = f"{type(exc).__name__}: {exc}"
-                not_determinable.append("UNSTEADY_INFLOW_HYDROGRAPHS_UNREADABLE")
+                reasons.append("UNSTEADY_INFLOW_HYDROGRAPHS_UNREADABLE")
+            if boundary["status"] != "checked":
+                boundary["status"] = "not_checked"
+    for boundary in boundaries:
+        boundary.pop("minimum_flow", None)
+        if boundary["status"] == "integrate":  # not reached: accounting blocked
+            boundary["status"] = "not_checked"
+    reconciliation["boundaries"] = boundaries
 
-    if not_determinable:
-        reconciliation["reasons"] = sorted(set(not_determinable))
+    unchecked = [b for b in boundaries if b["status"] == "not_checked"]
+    reconciliation["boundaries_not_checked"] = len(unchecked)
+    not_determinable = set(blocking) | set(model_reasons)
+    for boundary in unchecked:
+        not_determinable.update(boundary["reasons"])
+    checked = reconciliation["hydrographs_integrated"]
+
+    if blocking or (not_determinable and not checked):
+        reconciliation["reasons"] = sorted(not_determinable)
     else:
         authored = authored_cubic_feet / _CUBIC_FEET_PER_ACRE_FOOT
         reported = values["boundary_inflow_volume"]
@@ -860,10 +1025,16 @@ def validate_unsteady_results(
             reported_inflow_volume=reported,
             relative_difference=difference,
         )
-        if difference <= inflow_relative_tolerance:
-            reconciliation["status"] = "passed"
+        if not not_determinable:
+            mismatch = difference > inflow_relative_tolerance
+            reconciliation["status"] = "failed" if mismatch else "passed"
         else:
-            reconciliation["status"] = "failed"
+            # Unchecked inflow only adds to the reported total, so the checked
+            # boundaries alone must not exceed it.
+            reconciliation["reasons"] = sorted(not_determinable)
+            mismatch = authored > reported and difference > inflow_relative_tolerance
+            reconciliation["status"] = "failed" if mismatch else "partial"
+        if mismatch:
             reason_codes.append("UNSTEADY_INFLOW_MISMATCH")
 
     summary["passed"] = not reason_codes

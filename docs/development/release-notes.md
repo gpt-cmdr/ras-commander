@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Unsteady inflow reconciliation is reported per boundary and no longer
+  counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every
+  `Boundary Location=` block in `inflow_reconciliation["boundaries"]` as
+  `checked`, `not_checked` (with reasons), or `no_inflow`. Inflow it cannot
+  compute (DSS series, stage-driven or groundwater boundaries, precipitation
+  hydrographs, fixed start times, `Flow Hydrograph QMult=`, an active
+  `Flow Hydrograph QMin=`, or a block of an unrecognized type) is not checked
+  instead of being integrated as zero, which had produced a false
+  `UNSTEADY_INFLOW_MISMATCH`. When other boundaries are checked, their volume
+  is a lower bound on the reported inflow: the new `partial` status passes,
+  and a checked volume above the reported total still fails. Inline
+  `Uniform Lateral Inflow Hydrograph=` tables are now integrated, and
+  `RasUnsteady.get_inline_hydrograph_boundaries()` returns them.
+
 - **`SlurmSiteConfig` accepts absolute scheduler paths and sets placement at
   submit.** `sbatch_executable` and the other scheduler commands now accept a
   safe absolute POSIX path, such as a site `sbatch` wrapper; the client-side

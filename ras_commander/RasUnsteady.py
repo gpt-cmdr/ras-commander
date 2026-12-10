@@ -8895,8 +8895,8 @@ class RasUnsteady:
         Extract all inline hydrograph boundary conditions from an unsteady flow file.
 
         This function parses .u## files and extracts boundary conditions that have
-        inline time series data (Use DSS=False with Flow Hydrograph or Lateral Inflow
-        tables). These are the manually-entered hydrographs that need to be matched
+        inline time series data (Use DSS=False with Flow Hydrograph, Lateral Inflow
+        Hydrograph, or Uniform Lateral Inflow Hydrograph tables). These are the manually-entered hydrographs that need to be matched
         to HMS subbasins for DSS conversion.
 
         Parameters
@@ -9022,6 +9022,20 @@ class RasUnsteady:
                 bc['bc_type'] = 'Lateral Inflow Hydrograph'
                 try:
                     expected_count = int(line.replace('Lateral Inflow Hydrograph=', '').strip())
+                    bc['data_count'] = expected_count
+                    if expected_count > 0:
+                        bc['has_inline_table'] = True
+                        table_start = i + 1
+                except:
+                    pass
+            elif line.startswith('Uniform Lateral Inflow Hydrograph='):
+                # The header HEC-RAS writes; 'Uniform Lateral Inflow=' below is
+                # an older spelling.
+                bc['bc_type'] = 'Uniform Lateral Inflow Hydrograph'
+                try:
+                    expected_count = int(
+                        line.replace('Uniform Lateral Inflow Hydrograph=', '').strip()
+                    )
                     bc['data_count'] = expected_count
                     if expected_count > 0:
                         bc['has_inline_table'] = True
