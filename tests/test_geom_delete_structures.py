@@ -580,6 +580,30 @@ def test_delete_2d_flow_areas_ignores_record_text_in_descriptions(bald_eagle_pro
     assert record_text in files["g06"].read_bytes()
 
 
+def test_delete_2d_flow_areas_ignores_record_text_in_file_description(bald_eagle_project, tmp_path):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_to_delete_193_194(files)
+    original = files["g06"].read_bytes()
+    description = [b"BEGIN GEOM DESCRIPTION:\r\n", b"Storage Area=193,0,0\r\n", b"END GEOM DESCRIPTION:\r\n"]
+
+    def with_description(data: bytes, block) -> bytes:
+        lines = data.splitlines(keepends=True)
+        assert lines[0].startswith(b"Geom Title=")
+        return b"".join(lines[:1] + block + lines[1:])
+
+    # Without its end marker the description has no known extent: refuse before writing.
+    unterminated = with_description(original, description[:2])
+    files["g06"].write_bytes(unterminated)
+    with pytest.raises(ValueError, match="line 2: BEGIN GEOM DESCRIPTION has no END GEOM DESCRIPTION"):
+        GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+    assert files["g06"].read_bytes() == unterminated
+
+    files["g06"].write_bytes(with_description(original, description))
+    GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+    expected = with_description(_without_areas(original, ["193", "194"]), description)
+    assert files["g06"].read_bytes() == expected
+
+
 def test_delete_rejects_a_geometry_write_that_differs(bald_eagle_project, tmp_path, monkeypatch):
     from ras_commander.geom.GeomParser import GeomParser
 

@@ -19,37 +19,41 @@ logger = get_logger(__name__)
 
 _STATION_KEY = "Type RM Length L Ch R"
 _STATION_PREFIX = f"{_STATION_KEY} ="
+# Node, storage area and connection descriptions, and the file's own description.
+_DESCRIPTION_MARKERS = ("DESCRIPTION", "GEOM DESCRIPTION")
 
 
 def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
     """Return ``lines`` with description text replaced by blank lines.
 
-    Everything from ``BEGIN DESCRIPTION`` through ``END DESCRIPTION`` is
-    free text: a line such as ``River Reach=...`` inside it must neither
-    locate nor end a block. Line indices are kept, so ranges found in the
-    result apply to ``lines``. A ``BEGIN DESCRIPTION`` without an
-    ``END DESCRIPTION`` before the next ``BEGIN DESCRIPTION`` or the end of
-    the file raises ``ValueError``, because the text's extent is unknown.
+    Everything from ``BEGIN DESCRIPTION`` through ``END DESCRIPTION``, or from
+    ``BEGIN GEOM DESCRIPTION`` through ``END GEOM DESCRIPTION`` (the geometry
+    file's own description), is free text: a line such as ``River Reach=...``
+    inside it must neither locate nor end a block. Line indices are kept, so
+    ranges found in the result apply to ``lines``. A description that is not
+    closed by its own end marker before the next description or the end of the
+    file raises ``ValueError``, because the text's extent is unknown.
     """
     label = Path(source).name
     visible = list(lines)
-    begin = None
+    begin, marker = None, ""
     for index, line in enumerate(lines):
+        opened = next((m for m in _DESCRIPTION_MARKERS if line.startswith(f"BEGIN {m}")), None)
         if begin is None:
-            if not line.startswith("BEGIN DESCRIPTION"):
+            if opened is None:
                 continue
-            begin = index
-        elif line.startswith("BEGIN DESCRIPTION"):
+            begin, marker = index, opened
+        elif opened is not None:
             raise ValueError(
-                f"{label} line {begin + 1}: BEGIN DESCRIPTION has no END DESCRIPTION before "
+                f"{label} line {begin + 1}: BEGIN {marker} has no END {marker} before "
                 f"line {index + 1}; refusing to locate records"
             )
-        elif line.startswith("END DESCRIPTION"):
+        elif line.startswith(f"END {marker}"):
             begin = None
         visible[index] = "\n"
     if begin is not None:
         raise ValueError(
-            f"{label} line {begin + 1}: BEGIN DESCRIPTION has no END DESCRIPTION; "
+            f"{label} line {begin + 1}: BEGIN {marker} has no END {marker}; "
             "refusing to locate records"
         )
     return visible
