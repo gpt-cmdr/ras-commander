@@ -42,20 +42,86 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check the architecture figure
+      - name: Check architecture figure and JOSS manuscript metadata
         run: |
-          python -m pip install matplotlib
+          python -m pip install matplotlib pyyaml
           python -B paper/architecture.py --check
+          python -B - <<'PY'
+          import re
+          from pathlib import Path
+          import yaml
 
-      - name: Build draft PDF
+          paper_dir = Path("paper")
+          text = (paper_dir / "paper.md").read_text(encoding="utf-8")
+          m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)$", text, re.DOTALL)
+          assert m, "paper/paper.md missing YAML frontmatter"
+          meta = yaml.safe_load(m.group(1))
+          body = m.group(2)
+
+          for field in ("title", "tags", "authors", "affiliations", "date", "bibliography"):
+              assert meta.get(field), f"Missing required JOSS frontmatter field: {field}"
+
+          for author in meta["authors"]:
+              orcid = str(author.get("orcid", "")).strip()
+              if orcid:
+                  digits = orcid.replace("-", "")
+                  assert re.fullmatch(r"\d{15}[\dX]", digits), f"Invalid ORCID format: {orcid}"
+                  total = 0
+                  for ch in digits[:-1]:
+                      total = (total + int(ch)) * 2
+                  rem = total % 11
+                  chk = (12 - rem) % 11
+                  expected = "X" if chk == 10 else str(chk)
+                  assert digits[-1] == expected, f"Invalid ORCID checksum: {orcid}"
+
+          bib_path = paper_dir / meta["bibliography"]
+          assert bib_path.is_file(), f"Missing bibliography file: {bib_path}"
+          bib_keys = set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", bib_path.read_text(encoding="utf-8")))
+          cited_keys = set(re.findall(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_:-]+)", body))
+          # Ignore Pandoc cross-references like @fig:... / @sec:... / @tbl:... / @eq:...
+          cited_keys = {k for k in cited_keys if not k.startswith(("fig:", "sec:", "tbl:", "eq:"))}
+          missing_bib = sorted(cited_keys - bib_keys)
+          assert not missing_bib, f"Citations in paper.md missing from {bib_path.name}: {missing_bib}"
+
+          for img in re.findall(r"!\[[^\]]*\]\(([^)\s]+)", body):
+              if not img.startswith(("http://", "https://")):
+                  assert (paper_dir / img).is_file(), f"Missing figure referenced by paper.md: {img}"
+
+          print(f"JOSS metadata OK: {len(meta['authors'])} author(s), {len(cited_keys)}/{len(bib_keys)} citations resolved.")
+          PY
+
+      - name: Build draft PDF (when container runtime is available)
+        id: pdf
         run: |
-          apptainer run --cleanenv --contain \
-            --bind "$GITHUB_WORKSPACE/paper:/data" --pwd /data \
-            --env "JOURNAL=joss,GIT_SHA=$GITHUB_SHA" \
-            docker://docker.io/openjournals/inara@sha256:9909510a40e6ca5c372c5ae770991436446d636aa7e7958299e9656e23a27e87 \
-            -o pdf paper.md
+          IMAGE="docker.io/openjournals/inara@sha256:9909510a40e6ca5c372c5ae770991436446d636aa7e7958299e9656e23a27e87"
+          if command -v apptainer >/dev/null 2>&1; then
+            apptainer run --cleanenv --contain \
+              --bind "$GITHUB_WORKSPACE/paper:/data" --pwd /data \
+              --env "JOURNAL=joss,GIT_SHA=$GITHUB_SHA" \
+              "docker://$IMAGE" \
+              -o pdf paper.md
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          elif command -v docker >/dev/null 2>&1; then
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE/paper:/data" -w /data \
+              -e "JOURNAL=joss" -e "GIT_SHA=$GITHUB_SHA" \
+              "$IMAGE" \
+              -o pdf paper.md
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### JOSS Draft PDF Note"
+              echo "This self-hosted Linux runner executes inside a container without nested \`apptainer\` or \`docker\`, so PDF rendering was skipped after figure, frontmatter, ORCID, and BibTeX checks passed."
+              echo "Render locally on a container-capable host with:"
+              echo "\`\`\`bash"
+              echo "apptainer run --cleanenv --contain --bind \"\$PWD/paper:/data\" --pwd /data --env JOURNAL=joss docker://$IMAGE -o pdf paper.md"
+              echo "\`\`\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload draft PDF
+        if: steps.pdf.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: paper
