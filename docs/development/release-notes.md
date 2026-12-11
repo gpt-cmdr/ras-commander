@@ -9,6 +9,21 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasPlan.set_2d_flow_options()` writes every copy of a duplicated key, and
+  `get_2d_flow_options()` reports the `UNET D2` keys it does not return.**
+  HEC-RAS plans can hold the same key twice in one 2D section; the default
+  section of BaldEagleCrkMulti2D p06 has two `UNET D2 Cores` records. The
+  setter used to rewrite only the last copy, leaving a stale value in the
+  other; it now rewrites every copy in each targeted section. The reader
+  still returns the last copy, and it warns when copies disagree. Which copy
+  HEC-RAS uses has not been tested. `UNET D2` keys outside
+  `TWO_D_FLOW_AREA_OPTION_KEYS` (the iteration, turbulence and tolerance
+  records HEC-RAS 6.x writes) are listed in one INFO message with their
+  lines, not dropped silently. A named section now ends at the next
+  `UNET D2 Name=` record, at the end of the file, or at the first `UNET D1D2`
+  or `PS` record; a `UNET D2` record after that point is logged as a warning
+  and no longer assigned to the last area. The return shape is unchanged.
+
 - **Geometry authoring can remove bridges, inline structures, and 2D flow
   areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
   and `GeomStorage.delete_2d_flow_areas` follow
