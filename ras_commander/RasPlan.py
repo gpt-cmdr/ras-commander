@@ -331,12 +331,28 @@ class RasPlan:
         *HDF_OUTPUT_VARIABLE_MIN_VERSIONS,
     ]
 
-    # HEC-RAS silently drops these short tokens; write their full UI labels.
+    # Short tokens that the default (normalizing) path rewrites as their full
+    # UI labels, with a warning.
     HDF_OUTPUT_VARIABLE_ALIASES = {
         "Cell Flow Balance": "Cell Flow Balance (inflows - outflows)",
         "Cell Invert Depth": "Cell Invert Depth (WSE - Cell Min Elev)",
         "Face Tangential Velocity": "Face Tangential Velocity (Both sides of each face)",
         "Cell Cumulative Precipitation": "Cell Cumulative Precipitation Depth",
+    }
+
+    # Short forms that HEC-RAS example plan files store in place of a full
+    # label, mapped to that label. Only ``literal=True`` writes them as given.
+    # Source: a scan of every plan file in the HEC-RAS 6.6 and 7.0 example
+    # project archives. The key appears only in
+    # 2D Unsteady Flow Hydraulics/BaldEagleCrkMulti2D/BaldEagleDamBrk.p06
+    # (lines 142-150 in both releases); these four of its nine names are short.
+    # This table records what plan files hold; which form HEC-RAS honours when
+    # writing output is not established here.
+    HDF_OUTPUT_VARIABLE_SHORT_FORMS = {
+        "Cell Invert Depth": "Cell Invert Depth (WSE - Cell Min Elev)",
+        "Cell Flow Balance": "Cell Flow Balance (inflows - outflows)",
+        "Face Tangential Velocity": "Face Tangential Velocity (Both sides of each face)",
+        "Face Point (Node) Velocities": "Face Point (Node) Velocities*",
     }
 
     # Observed label -> one/many dataset basenames in Base Output/Unsteady Time
@@ -3871,6 +3887,57 @@ class RasPlan:
         return list(RasPlan.HDF_ADDITIONAL_OUTPUT_VARIABLES)
 
     @staticmethod
+    def _literal_hdf_output_variable(variable: str) -> Tuple[str, str]:
+        """Validate a name for ``literal=True``; return ``(as_given, catalogue_label)``.
+
+        Accepted: a catalogue label or baseline result name, written as is, or a
+        short form in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``, written as given.
+        The name is not trimmed: leading or trailing whitespace is refused.
+        Anything else raises ``ValueError`` before any write.
+        """
+        if not isinstance(variable, str):
+            raise ValueError("HDF output variable must be a string")
+        if variable != variable.strip():
+            raise ValueError(
+                f"HDF output variable {variable!r} has leading or trailing "
+                "whitespace; literal=True writes names exactly as given and does "
+                "not trim them"
+            )
+        if variable in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
+            return variable, RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[variable]
+        if (variable in RasPlan.HDF_ADDITIONAL_OUTPUT_VARIABLES
+                or variable in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES):
+            return variable, variable
+        known = ", ".join(repr(name) for name in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS)
+        raise ValueError(
+            f"HDF output variable {variable!r} is neither a full label from "
+            "RasPlan.list_available_hdf_output_variables() nor a short form found in "
+            f"HEC-RAS plan files ({known}); refusing to write it literally"
+        )
+
+    @staticmethod
+    def _hdf_output_line_label(raw_value: str) -> str:
+        """Catalogue label that a stored plan value stands for.
+
+        Stored short forms (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``) and default
+        aliases (``HDF_OUTPUT_VARIABLE_ALIASES``) both resolve to their full
+        label whatever mode is writing, so a line is found in any spelling.
+        """
+        value = raw_value.strip()
+        if value in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
+            return RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[value]
+        return RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(value, value)
+
+    @staticmethod
+    def _warn_unresolved_node_velocity_label(label: str) -> None:
+        """Warn when the resolved label is the node-velocity token with no pilot output."""
+        if label == 'Face Point (Node) Velocities*':
+            logger.warning(
+                "HDF output label %r produced no node velocity datasets in the "
+                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", label
+            )
+
+    @staticmethod
     def _normalize_hdf_output_variable(variable: str) -> str:
         """Validate an additional-output label or recognized baseline result name."""
         if not isinstance(variable, str):
@@ -3885,11 +3952,7 @@ class RasPlan:
                 f"Unknown HDF output variable {variable!r}; use a full label from "
                 "RasPlan.list_available_hdf_output_variables()"
             )
-        if canonical == 'Face Point (Node) Velocities*':
-            logger.warning(
-                "HDF output label %r produced no node velocity datasets in the "
-                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", canonical
-            )
+        RasPlan._warn_unresolved_node_velocity_label(canonical)
         return canonical
 
     # A versioned HEC-RAS install folder name, e.g. "6.6", "7.0.1", "6.7 Beta 5".
@@ -4883,13 +4946,15 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Enable or disable one additional HDF output variable in a plan file.
 
         Enabling follows ``add_hdf_output_variable`` label/version validation
-        (including ``target_ras_version``); disabling follows
-        ``remove_hdf_output_variable`` legacy-token cleanup and ignores it.
+        (including ``target_ras_version`` and the ``literal`` opt-in); disabling
+        follows ``remove_hdf_output_variable`` legacy-token cleanup and ignores
+        both.
         """
         if enabled:
             return RasPlan.add_hdf_output_variable(
@@ -4897,6 +4962,7 @@ class RasPlan:
                 variable,
                 ras_object=ras_object,
                 target_ras_version=target_ras_version,
+                literal=literal,
             )
         return RasPlan.remove_hdf_output_variable(
             plan_number_or_path,
@@ -4950,6 +5016,7 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Enable or disable multiple additional HDF output variables in a plan file.
@@ -4967,12 +5034,37 @@ class RasPlan:
         ``Ras.exe`` path) to gate on the version that will actually run.
         Disabling ignores ``target_ras_version``.
 
+        Literal names (opt-in): by default, short tokens such as
+        ``Cell Invert Depth`` are rewritten as their full labels. Pass
+        ``literal=True`` to write each name exactly as given. Each name must be
+        a catalogue label or one of the short forms in
+        ``HDF_OUTPUT_VARIABLE_SHORT_FORMS`` (``Cell Invert Depth``,
+        ``Cell Flow Balance``, ``Face Tangential Velocity`` and
+        ``Face Point (Node) Velocities``), which are the short forms found in
+        the HEC-RAS 6.6 and 7.0 example plan
+        ``BaldEagleCrkMulti2D/BaldEagleDamBrk.p06``. Any other name, and any
+        name with leading or trailing whitespace (names are not trimmed),
+        raises ValueError before any write. An existing line for the same label, in
+        short or full form, is replaced at its position, so writing a plan's
+        own names back leaves the file unchanged. Disabling ignores ``literal``.
+        The version gate uses the full label a short form stands for. Writing
+        a short name does not mean HEC-RAS will produce that output; the
+        default full label is the safe choice unless an existing plan must be
+        kept as is.
+
         Example:
             >>> RasPlan.set_hdf_output_variables(
             ...     "03", ["Cell Vorticity"], target_ras_version="7.0.1")
+            >>> RasPlan.set_hdf_output_variables(
+            ...     "06", ["Cell Invert Depth", "Face Flow"], literal=True)
         """
         if enabled:
-            variables = [RasPlan._normalize_hdf_output_variable(v) for v in variables]
+            if literal:
+                labels = [RasPlan._literal_hdf_output_variable(v)[1] for v in variables]
+            else:
+                variables = labels = [
+                    RasPlan._normalize_hdf_output_variable(v) for v in variables
+                ]
             if variables:
                 ras_obj = ras_object or ras
                 ras_obj.check_initialized()
@@ -4985,7 +5077,7 @@ class RasPlan:
                     logger.error("Error reading HDF output plan %s: %s", plan_path, exc)
                     return False
                 RasPlan._check_hdf_output_versions(
-                    variables, lines, target_ras_version=target_ras_version
+                    labels, lines, target_ras_version=target_ras_version
                 )
         success = True
         for variable in variables:
@@ -4996,6 +5088,7 @@ class RasPlan:
                     enabled=enabled,
                     ras_object=ras_object,
                     target_ras_version=target_ras_version if enabled else None,
+                    literal=literal and enabled,
                 )
                 and success
             )
@@ -5009,6 +5102,7 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Add an HDF output variable to a HEC-RAS plan file.
@@ -5026,6 +5120,17 @@ class RasPlan:
                 declared Program Version for the version-limited labels in
                 ``HDF_OUTPUT_VARIABLE_MIN_VERSIONS``. None (default) keeps the
                 declared-version gate.
+            literal (bool): Opt-in, default False. Write ``variable`` exactly as
+                given instead of normalizing it. Accepted names are catalogue
+                labels and the short forms in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``,
+                which were found in HEC-RAS example plan files; anything else
+                raises ValueError before writing. Names are not trimmed: a name
+                with leading or trailing whitespace raises ValueError. An
+                existing line for the same label, in either form, is replaced
+                at its position. Writing a
+                short name does not mean HEC-RAS will produce that output; the
+                default full label is the safe choice unless an existing plan
+                must be kept as is.
 
         Returns:
             bool: True if added, already present, or an always-written default;
@@ -5060,7 +5165,11 @@ class RasPlan:
             >>> RasCmdr.compute_plan('02')
         """
         logger = get_logger(__name__)
-        variable = RasPlan._normalize_hdf_output_variable(variable)
+        if literal:
+            variable, label = RasPlan._literal_hdf_output_variable(variable)
+            RasPlan._warn_unresolved_node_velocity_label(label)
+        else:
+            variable = label = RasPlan._normalize_hdf_output_variable(variable)
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
 
@@ -5069,7 +5178,7 @@ class RasPlan:
             logger.error(f"Plan file not found: {plan_number_or_path}")
             return False
 
-        if variable in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES:
+        if label in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES:
             logger.info(
                 "Default 2D HDF result %r is always written for computed 2D results; "
                 "leaving the plan unchanged", variable
@@ -5082,17 +5191,18 @@ class RasPlan:
                 lines = file.readlines()
 
             RasPlan._check_hdf_output_versions(
-                [variable], lines, target_ras_version=target_ras_version
+                [label], lines, target_ras_version=target_ras_version
             )
 
             # Check only real plan keys; a Description block may contain an
-            # illustrative HDF Additional Output Variable line.
+            # illustrative HDF Additional Output Variable line. Any stored form
+            # of the same label is replaced in place by the requested text.
             target_key = "HDF Additional Output Variable"
             target_line = f"{target_key}={variable}"
             matches = [
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(raw_value.strip(), raw_value.strip()) == variable
+                and RasPlan._hdf_output_line_label(raw_value) == label
             ]
             if len(matches) == 1 and lines[matches[0]].strip() == target_line:
                 logger.debug("HDF output variable %r already exists in plan", variable)
@@ -5241,8 +5351,10 @@ class RasPlan:
         """
         Remove an HDF output variable from a HEC-RAS plan file.
 
-        Known short aliases and their full labels remove either stored form.
-        Unknown literal labels remain removable without catalogue/version checks.
+        Known short aliases and short forms found in plan files
+        (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``), and their full labels, remove
+        either stored form. Unknown literal labels remain removable without
+        catalogue/version checks.
 
         Args:
             plan_number_or_path (Union[str, Number, Path]): The plan number or path to the plan file.
@@ -5257,7 +5369,9 @@ class RasPlan:
         """
         logger = get_logger(__name__)
         # Cleanup must remain possible for unknown/obsolete literal tokens.
-        variable = RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        variable = RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS.get(
+            variable, RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        )
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
 
@@ -5276,7 +5390,7 @@ class RasPlan:
             remove_indices = {
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(raw_value.strip(), raw_value.strip()) == variable
+                and RasPlan._hdf_output_line_label(raw_value) == variable
             }
             removed = bool(remove_indices)
             new_lines = [line for i, line in enumerate(lines) if i not in remove_indices]
