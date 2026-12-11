@@ -463,6 +463,14 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomInlineWeir.get_weirs(geom, river=None, reach=None)` - List inline weirs
 - `GeomInlineWeir.get_profile(geom, river, reach, station)` - Get weir profile
 - `GeomInlineWeir.get_gates(geom, river, reach, station)` - Get gate data
+- `GeomInlineWeir.delete_inline_structures(geom, river, reach, stations)` -
+  Remove Type 5 inline structure nodes (weir, gates, culverts) at exact station
+  strings in one reach. It raises before writing when a block contains a record
+  outside inline-structure grammar, or when an unsteady flow record (for example
+  a gate-opening boundary condition) or a non-breach plan record used with this
+  geometry names a removed station. After the geometry write, it removes plan
+  breach blocks at those stations and leaves a unique `.bak` of each edited
+  plan. `Initial RRR Elev=` records name a cross section and are not edited.
 
 ### Bridge Methods
 
@@ -686,6 +694,12 @@ Bridge geometry authoring (deck profiles, piers, abutments, approach sections).
 - `get_bridges(geom_file, river=None, reach=None)` - List bridges
 - `get_deck(geom_file, river, reach, rs)` - Read bridge deck profile
 - `set_deck(geom_file, river, reach, rs, deck_data, ...)` - Write bridge deck profile
+- `delete_bridges(geom_file, river, reach, stations)` - Remove Type 3
+  bridge/culvert nodes at exact station strings in one reach; the bounding
+  cross sections stay. It raises before writing when a block contains a record
+  outside bridge/culvert grammar or when any record of a plan or unsteady flow
+  file used with this geometry names a removed station. Plan and unsteady files
+  are not edited. Returns the geometry backup path.
 
 ## GeomBcLines
 
@@ -915,6 +929,15 @@ Storage area and 2D flow area geometry parsing and writing.
   pump stations are outside its scope. The method returns the backup path.
   Update affected plan and unsteady flow references, including initial storage
   elevations, before preprocessing.
+- `delete_2d_flow_areas(geom_file, names, *, delete_breaklines=False)` - Remove
+  2D flow area blocks (`Storage Area Is2D=-1`: perimeter, computation points,
+  2D settings). It raises before writing on the same geometry references as
+  `delete_storage_areas`, on an unsteady `Boundary Location=` or
+  `Initial Storage Elev=` that names an area, and on breaklines that intersect a
+  removed perimeter unless `delete_breaklines=True`. A breakline that also
+  intersects a remaining 2D area is always refused. After the geometry write, it
+  removes the areas' `UNET D2 Name=` option sections from plans that use the
+  geometry and leaves a unique `.bak` of each edited plan.
 - `get_2d_flow_areas(geom_file)` - List 2D flow areas with settings
 - `get_2d_flow_area_settings(geom_file)` - Read 2D flow area computation settings
 - `set_2d_flow_area_settings(geom_file, area_name, **settings)` - Write 2D flow area settings (subgrid sampling, composite classification)
@@ -1345,6 +1368,7 @@ with the other `GeomPreprocessor` methods above.
       show_source: false
       members:
         - clip_2d_flow_area
+        - delete_2d_flow_areas
         - delete_storage_areas
         - get_2d_flow_area_settings
         - get_elevation_volume
@@ -1414,6 +1438,7 @@ with the other `GeomPreprocessor` methods above.
       heading_level: 3
       show_source: false
       members:
+        - delete_inline_structures
         - get_gates
         - get_profile
         - get_weirs
@@ -1426,6 +1451,7 @@ with the other `GeomPreprocessor` methods above.
       heading_level: 3
       show_source: false
       members:
+        - delete_bridges
         - get_abutment
         - get_approach_sections
         - get_bridge_opening_xs

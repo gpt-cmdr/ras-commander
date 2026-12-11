@@ -23,6 +23,7 @@ List of Functions:
 - set_abutments() - Create/replace/remove bridge abutment blocks
 - set_approach_sections() - Create/replace/remove BR U/BR D approach blocks
 - set_coefficients() - Create/replace BR Coef, WSPro, and BC Design lines
+- delete_bridges() - Remove Type 3 bridge/culvert nodes from a reach
 
 Example Usage:
     >>> from ras_commander import GeomBridge
@@ -1039,6 +1040,69 @@ class GeomBridge:
                     return idx
 
         return bridge_end_idx
+
+    # Keyed records and table headers that belong to a Type 3 bridge/culvert node.
+    BRIDGE_RECORD_PREFIXES = (
+        "Node ", "Bridge Culvert-", "Deck Dist Width WeirC", "Pier ", "Abutment ",
+        "BR ", "BC ", "WSPro=", "Culvert=", "Culvert Bottom ", "Multiple Barrel Culv=",
+    )
+
+    @staticmethod
+    @log_call
+    def delete_bridges(
+        geom_file: Union[str, Path],
+        river: str,
+        reach: str,
+        stations: List[str],
+    ) -> Path:
+        """Remove Type 3 bridge/culvert node blocks from one river reach.
+
+        A Type 3 node holds the bridge deck, piers, abutments, internal
+        sections, coefficients, HTab records and any culverts at that station;
+        the whole node is removed. The bounding cross sections stay.
+
+        Every line between a removed node header and the next node, reach, or
+        top-level geometry record must be bridge/culvert grammar. Otherwise the
+        method raises without writing.
+
+        The method reads the plan files beside the geometry that share its
+        project name and use this geometry, and the unsteady flow files those
+        plans reference. It refuses the deletion when any of their records
+        names a removed station in this reach (for example a boundary
+        condition); remove that record first. Plan and unsteady files are never
+        edited.
+
+        Reinitialize any loaded project to refresh its geometry metadata, and
+        preprocess the geometry again before computing: the geometry HDF still
+        holds the removed bridges' property tables.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            river: Exact river name.
+            reach: Exact reach name.
+            stations: Unique river station identifiers as strings.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: A station is missing, is not a single Type 3 node,
+                lacks a ``Bridge Culvert-`` record, contains an unrecognized
+                record, or is named by a plan or unsteady flow record.
+
+        Example:
+            >>> GeomBridge.delete_bridges(
+            ...     "BaldEagleDamBrk.g10", "Bald Eagle Cr.", "Lock Haven",
+            ...     ["36737", "23906"],
+            ... )
+        """
+        from ._node_delete import delete_reach_nodes
+
+        return delete_reach_nodes(
+            geom_file, river, reach, stations,
+            type_code="3", label="Bridge", required_prefix="Bridge Culvert-",
+            record_prefixes=GeomBridge.BRIDGE_RECORD_PREFIXES,
+        )
 
     @staticmethod
     @log_call

@@ -10,6 +10,7 @@ List of Functions:
 - get_weirs() - List all inline weirs with metadata
 - get_profile() - Read station/elevation profile for weir crest
 - get_gates() - Read gate parameters and opening definitions
+- delete_inline_structures() - Remove Type 5 inline structure nodes from a reach
 
 Example Usage:
     >>> from ras_commander import GeomInlineWeir
@@ -123,6 +124,72 @@ class GeomInlineWeir:
                 col2_data.append(values[j + 1])
 
         return pd.DataFrame({col1_name: col1_data, col2_name: col2_data})
+
+    # Keyed records and table headers that belong to a Type 5 inline structure node.
+    INLINE_RECORD_PREFIXES = ("Node ", "IW ", "Inline Weir ", "#Inline Weir SE=")
+
+    @staticmethod
+    @log_call
+    def delete_inline_structures(
+        geom_file: Union[str, Path],
+        river: str,
+        reach: str,
+        stations: List[str],
+    ) -> Path:
+        """Remove Type 5 inline structure (inline weir and gate) blocks from one reach.
+
+        Every line between a removed node header and the next node, reach, or
+        top-level geometry record must be inline-structure grammar (weir
+        profile, gate groups, culverts, outlet rating curve). Otherwise the
+        method raises without writing.
+
+        The method reads the plan files beside the geometry that share its
+        project name and use this geometry, and the unsteady flow files those
+        plans reference. It refuses the deletion when an unsteady record (for
+        example a gate-opening boundary condition) or a plan record other than
+        a breach block names a removed station; remove that record first. After
+        the geometry write succeeds and is rechecked, the method removes plan
+        breach blocks at the removed stations, as
+        :meth:`GeomLateral.delete_lateral_structures` does. Plan bytes outside
+        those blocks are preserved, and each edited plan receives a unique
+        ``.bak`` backup.
+
+        ``Initial RRR Elev=`` records name a cross section, not the structure,
+        and are not edited. Review them with
+        :meth:`RasUnsteady.get_initial_conditions` after removing a dam.
+
+        Reinitialize any loaded project to refresh its geometry metadata, and
+        preprocess the geometry again before computing.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            river: Exact river name.
+            reach: Exact reach name.
+            stations: Unique river station identifiers as strings.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: A station is missing, is not a single Type 5 node,
+                lacks an ``#Inline Weir SE=`` record, contains an unrecognized
+                record, or is named by an unsteady flow record or a non-breach
+                plan record.
+
+        Example:
+            >>> GeomInlineWeir.delete_inline_structures(
+            ...     "BaldEagleDamBrk.g06", "Bald Eagle Cr.", "Lock Haven", ["81454"],
+            ... )
+        """
+        from ._node_delete import delete_reach_nodes
+
+        return delete_reach_nodes(
+            geom_file, river, reach, stations,
+            type_code="5", label="Inline structure", required_prefix="#Inline Weir SE=",
+            record_prefixes=GeomInlineWeir.INLINE_RECORD_PREFIXES,
+            table_header_prefix="IW Gate Name",
+            remove_plan_breaches=True,
+        )
 
     @staticmethod
     @log_call
