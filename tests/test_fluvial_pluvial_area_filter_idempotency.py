@@ -14,6 +14,8 @@ These tests verify that small-polygon area filtering in ``HdfFluvialPluvial``:
 """
 from __future__ import annotations
 
+import tracemalloc
+
 import geopandas as gpd
 import h5py
 import numpy as np
@@ -408,7 +410,17 @@ def test_long_alternating_chain_with_large_untouched_ring_bounded_memory():
         .reset_index()
     )
 
-    once = HdfFluvialPluvial._swap_small_polygons(frame, min_polygon_area_acres=1.0)
+    ring_wkb_bytes = len(geoms[-1].wkb)
+    tracemalloc.start()
+    try:
+        once = HdfFluvialPluvial._swap_small_polygons(frame, min_polygon_area_acres=1.0)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # 32 absorption passes: retaining per-pass WKB snapshots would exceed 32 * ring_wkb_bytes (~4 MB).
+    assert peak_bytes < 4 * ring_wkb_bytes, (
+        f"Expected O(1) memory across passes, got {peak_bytes:,} B vs ring WKB {ring_wkb_bytes:,} B"
+    )
     twice = HdfFluvialPluvial._swap_small_polygons(once, min_polygon_area_acres=1.0)
     _assert_frames_equal(twice, once)
     out_map = _regions(once)
