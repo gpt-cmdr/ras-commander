@@ -21,6 +21,10 @@ _STATION_KEY = "Type RM Length L Ch R"
 _STATION_PREFIX = f"{_STATION_KEY} ="
 # Node, storage area and connection descriptions, and the file's own description.
 _DESCRIPTION_MARKERS = ("DESCRIPTION", "GEOM DESCRIPTION")
+# Plan, unsteady flow file and boundary condition descriptions.
+_MODEL_DESCRIPTION_BEGINS = (
+    "BEGIN DESCRIPTION", "BEGIN FILE DESCRIPTION", "BEGIN BOUNDARY DESCRIPTION",
+)
 
 
 def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
@@ -59,20 +63,56 @@ def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
     return visible
 
 
-def write_geometry_exactly(path: Path, lines: List[str]) -> Path:
+def visible_model_texts(texts: List[str], source: Union[str, Path]) -> List[str]:
+    """Return plan or unsteady flow lines with description text replaced by ``""``.
+
+    HEC-RAS writes free text between ``BEGIN DESCRIPTION:`` and
+    ``END DESCRIPTION:`` in plans, and between the ``FILE DESCRIPTION`` and
+    ``BOUNDARY DESCRIPTION`` markers in unsteady flow files. Only a whole-line
+    marker opens or closes a description. Line indices are kept. A description
+    without its own end marker raises ``ValueError``.
+    """
+    label = Path(source).name
+    visible = list(texts)
+    begin, marker = None, ""
+    for index, text in enumerate(texts):
+        word = text.strip().rstrip(":").rstrip().upper()
+        if begin is None:
+            if word not in _MODEL_DESCRIPTION_BEGINS:
+                continue
+            begin, marker = index, word[len("BEGIN "):]
+        elif word == f"BEGIN {marker}":
+            break
+        elif word == f"END {marker}":
+            begin = None
+        visible[index] = ""
+    if begin is not None:
+        raise ValueError(
+            f"{label} line {begin + 1}: BEGIN {marker} has no END {marker}; "
+            "refusing to read its records"
+        )
+    return visible
+
+
+def write_geometry_exactly(
+    path: Path, lines: List[str], *, create_backup: bool = True
+) -> Optional[Path]:
     """Write ``lines`` atomically and prove the whole file equals them.
 
     The file is written with :meth:`GeomParser.safe_write_geometry`, which
     ends every line with CRLF. Unless the result equals ``lines`` with CRLF
-    endings byte for byte, the original is restored from the backup and
-    ``IOError`` is raised. Returns the backup path.
+    endings byte for byte, the original bytes are put back and ``IOError``
+    is raised. Returns the backup path, or None without ``create_backup``.
     """
     expected = _normalize_ras_newlines("".join(lines)).encode("utf-8", "surrogateescape")
-    backup = GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+    original = path.read_bytes()
+    backup = GeomParser.safe_write_geometry(
+        path, lines, create_backup=create_backup, errors="surrogateescape"
+    )
     if path.read_bytes() != expected:
-        GeomParser.rollback_geometry(path, backup)
+        _replace_ras_bytes(path, original)
         raise IOError(
-            f"Written {path.name} differs from the expected content; restored it from {backup.name}"
+            f"Written {path.name} differs from the expected content; restored the original"
         )
     return backup
 
