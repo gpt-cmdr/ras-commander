@@ -207,6 +207,8 @@ Reconstruct and validate culvert placement from geometry; complements `GeomCulve
 - `BEGIN DESCRIPTION` ... `END DESCRIPTION` text is never read as records by the bridge,
   inline-structure, lateral, connection, storage-area and 2D-area deletes; an unterminated
   description is refused.
+- Plan and unsteady file descriptions (plain, `FILE` and `BOUNDARY`) are also read as text by
+  every delete; an unterminated one is refused.
 - Flow-file references refused: storage and 2D areas in unsteady `Boundary Location=` (field 6),
   `Initial Storage Elev=` and `Elev Controlled Gate Stage Diff=`; connections in unsteady
   `Boundary Location=` (field 5) and plan `Breach Loc=`.

@@ -1386,13 +1386,19 @@ class GeomLateral:
 
     @staticmethod
     def _read_model_lines(path: Path) -> Tuple[List[bytes], List[str]]:
-        """Return exact byte lines and their lossless text for a plan or flow file."""
+        """Return exact byte lines and their record text for a plan or flow file.
+
+        Text is lossless except that description lines are blank, so free text
+        is never read as a record. Both lists share line indices.
+        """
+        from ._node_delete import visible_model_texts
+
         raw_lines = path.read_bytes().splitlines(keepends=True)
         texts = [
             line.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
             for line in raw_lines
         ]
-        return raw_lines, texts
+        return raw_lines, visible_model_texts(texts, path)
 
     @staticmethod
     def _plans_for_geometry(geom_file: Path) -> List[Tuple[Path, Optional[Path]]]:

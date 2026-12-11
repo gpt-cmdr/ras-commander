@@ -21,6 +21,10 @@ _STATION_KEY = "Type RM Length L Ch R"
 _STATION_PREFIX = f"{_STATION_KEY} ="
 # Node, storage area and connection descriptions, and the file's own description.
 _DESCRIPTION_MARKERS = ("DESCRIPTION", "GEOM DESCRIPTION")
+# Plan, unsteady flow file and boundary condition descriptions.
+_MODEL_DESCRIPTION_BEGINS = (
+    "BEGIN DESCRIPTION", "BEGIN FILE DESCRIPTION", "BEGIN BOUNDARY DESCRIPTION",
+)
 
 
 def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
@@ -55,6 +59,37 @@ def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
         raise ValueError(
             f"{label} line {begin + 1}: BEGIN {marker} has no END {marker}; "
             "refusing to locate records"
+        )
+    return visible
+
+
+def visible_model_texts(texts: List[str], source: Union[str, Path]) -> List[str]:
+    """Return plan or unsteady flow lines with description text replaced by ``""``.
+
+    HEC-RAS writes free text between ``BEGIN DESCRIPTION:`` and
+    ``END DESCRIPTION:`` in plans, and between the ``FILE DESCRIPTION`` and
+    ``BOUNDARY DESCRIPTION`` markers in unsteady flow files. Only a whole-line
+    marker opens or closes a description. Line indices are kept. A description
+    without its own end marker raises ``ValueError``.
+    """
+    label = Path(source).name
+    visible = list(texts)
+    begin, marker = None, ""
+    for index, text in enumerate(texts):
+        word = text.strip().rstrip(":").rstrip().upper()
+        if begin is None:
+            if word not in _MODEL_DESCRIPTION_BEGINS:
+                continue
+            begin, marker = index, word[len("BEGIN "):]
+        elif word == f"BEGIN {marker}":
+            break
+        elif word == f"END {marker}":
+            begin = None
+        visible[index] = ""
+    if begin is not None:
+        raise ValueError(
+            f"{label} line {begin + 1}: BEGIN {marker} has no END {marker}; "
+            "refusing to read its records"
         )
     return visible
 

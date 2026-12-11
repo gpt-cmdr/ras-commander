@@ -39,6 +39,9 @@ alone does not identify a development checkout.
   Callers that relied on these records being left behind must remove them
   first. All three compare the written geometry in full with the expected
   result; `delete_connection` now keeps bytes that are not UTF-8.
+  Every structure and area delete also treats the description text of the
+  plan and unsteady flow files it reads as text: a note is not a reference,
+  is not removed as a breach block, and is refused when unterminated.
 
 - **Unsteady inflow reconciliation is reported per boundary and no longer
   counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every

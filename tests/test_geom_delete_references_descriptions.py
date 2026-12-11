@@ -206,3 +206,58 @@ def test_delete_connection_ignores_record_text_in_descriptions(bald_eagle_projec
         GeomLateral.delete_connection(target, "Dam")
     assert target.read_bytes() == unterminated
     assert not _backups(target.parent)
+
+
+# --- Plan and unsteady flow descriptions -------------------------------------
+
+AREA_REFERENCE = b"Initial Storage Elev=190             ,10"
+AREA_BOUNDARY = (b"Boundary Location=" + b",".join([b" " * 16, b" " * 16, b" " * 8, b" " * 8, b" " * 16])
+                 + b",195             ")
+
+
+@pytest.mark.parametrize("marker", [b"DESCRIPTION", b"FILE DESCRIPTION", b"BOUNDARY DESCRIPTION"])
+def test_delete_storage_areas_ignores_unsteady_description_text(bald_eagle_project, tmp_path, marker):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_for_storage_delete(files)
+    names = ["190", "195", "255"]
+    initial = RasUnsteady.get_initial_conditions(files["u07"])
+    keep = initial[~((initial["type"] == "storage") & initial["area_name"].isin(names))]
+    RasUnsteady.set_initial_conditions(files["u07"], keep, auto_set_method=False)
+    notes = [b"BEGIN " + marker + b":", AREA_REFERENCE, AREA_BOUNDARY, b"END " + marker + b":"]
+    cleared = files["u07"].read_bytes()
+    geometry = files["g06"].read_bytes()
+
+    # Without its end marker the description has no known extent.
+    unterminated = _insert(cleared, 2, [line + b"\r\n" for line in notes[:-1]])
+    files["u07"].write_bytes(unterminated)
+    with pytest.raises(ValueError, match=rf"u07 line 3: BEGIN {marker.decode()} has no END"):
+        GeomStorage.delete_storage_areas(files["g06"], names)
+    assert files["g06"].read_bytes() == geometry
+
+    # A real record after the description is still a reference.
+    described = _insert(cleared, 2, [line + b"\r\n" for line in notes])
+    files["u07"].write_bytes(described + AREA_REFERENCE + b"\r\n")
+    with pytest.raises(ValueError, match="Initial Storage Elev") as caught:
+        GeomStorage.delete_storage_areas(files["g06"], names)
+    assert "Boundary Location" not in str(caught.value)
+
+    files["u07"].write_bytes(described)
+    GeomStorage.delete_storage_areas(files["g06"], names)
+    assert files["u07"].read_bytes() == described
+
+
+def test_plan_description_text_is_neither_a_reference_nor_removed(bald_eagle_project, tmp_path):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13"))
+    plan = files["p13"].read_bytes()
+    breach = f"Breach Loc={RIVER:<16},{REACH:<16},{'35300':<8},True,{'':<16}".encode()
+    dam = b"Breach Loc=" + b",".join([b" " * 16, b" " * 16, b" " * 8, b"True", b"LockhavenTo190  "])
+    described = _insert(plan, 1, _description(b"Geom File=g99", breach, dam))
+    files["p13"].write_bytes(described)
+
+    # The note's Geom File= does not unbind the plan, and its breach text stays.
+    assert GeomLateral._plans_for_geometry(files["g06"])[0][0] == files["p13"]
+    GeomLateral.delete_lateral_structures(files["g06"], RIVER, REACH, ["35300"])
+    GeomLateral.delete_connection(files["g06"], "LockhavenTo190")
+    assert files["p13"].read_bytes().startswith(
+        b"".join(described.splitlines(keepends=True)[:6])
+    )
