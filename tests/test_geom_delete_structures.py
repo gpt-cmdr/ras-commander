@@ -68,7 +68,9 @@ def _without_areas(data: bytes, names) -> bytes:
 
 def _connections(geom_file: Path) -> pd.DataFrame:
     """Connection inventory without its file line positions."""
-    return GeomLateral.get_connections(geom_file).drop(columns=["StartLine", "EndLine"])
+    return GeomLateral.get_connections(geom_file).drop(
+        columns=["StartLine", "EndLine"], errors="ignore"
+    )
 
 
 def _single_removed_run(before: bytes, after: bytes) -> bytes:
@@ -287,9 +289,10 @@ def test_single_reach_lateral_2d_shape_from_g06(bald_eagle_project, tmp_path):
     references require: boundary condition and initial conditions first, then
     laterals and the connection, then the areas and the dam.
     """
+    pytest.importorskip("pyarrow", reason="stage_project inventories need pyarrow")
     from ras_commander import stage_project
 
-    stage = stage_project(bald_eagle_project, tmp_path / "derived")
+    stage =stage_project(bald_eagle_project, tmp_path / "derived")
     root = Path(stage.destination_root)
     geom_file, plan, flow = (root / f"BaldEagleDamBrk.{ext}" for ext in ("g06", "p13", "u07"))
     original = geom_file.read_bytes()
