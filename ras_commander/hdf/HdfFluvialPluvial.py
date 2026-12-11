@@ -499,8 +499,15 @@ class HdfFluvialPluvial:
         once to the order-invariant rule; see the release notes.
 
         Optionally, for polygons classified as fluvial or pluvial, if their area is less than
-        min_polygon_area_acres, they are reclassified to the opposite type and merged with
-        adjacent polygons of that type. Ambiguous polygons are exempt from this logic.
+        ``min_polygon_area_acres``, they are absorbed into an adjacent qualifying
+        (``>= min_polygon_area_acres``) opposite-class polygon within the same mesh when they
+        share a 1D boundary edge, iterating to a fixed point until no further qualifying
+        absorptions exist. Sub-threshold polygons with no qualifying opposite-class edge
+        neighbor (including adjacent sub-threshold pairs, isolated polygons, polygons touching
+        only ambiguous polygons, or corner-only contacts) retain their original classification
+        so labels are never blind-swapped or inverted and filtering is strictly idempotent
+        (``F(F(R)) == F(R)``). Ambiguous polygons are exempt from this logic (neither
+        reclassified nor absorbing).
         Acreage uses the projected CRS axis units converted to square meters.
         Missing or geographic CRS skips filtering with a warning. Unresolved
         projected units or other processing failures log a contextual ERROR with
@@ -514,10 +521,13 @@ class HdfFluvialPluvial:
             temporal_tolerance_hours (float): The maximum time difference (in hours) for a cell
                                               to be considered part of an expanding region. 
                                               Default is 1.0.
-            min_polygon_area_acres (float, optional): Minimum polygon area (in acres). For fluvial or pluvial
-                                                      polygons smaller than this, reclassify to the opposite
-                                                      type and merge with adjacent polygons of that type.
-                                                      Ambiguous polygons are not affected.
+            min_polygon_area_acres (float, optional): Minimum polygon area (in acres). Fluvial or pluvial
+                                                      polygons smaller than this are absorbed into a
+                                                      qualifying (>= threshold) opposite-class polygon
+                                                      sharing a 1D edge within the same mesh, iterated to
+                                                      an idempotent fixed point. Sub-threshold polygons
+                                                      without a qualifying opposite-class edge neighbor
+                                                      keep their label. Ambiguous polygons are not affected.
             engine (str): "auto" (default): the native Rust graph and threshold kernels when
                           they reproduce the reference result, otherwise the reference
                           implementation; which one ran is recorded in
@@ -724,8 +734,80 @@ class HdfFluvialPluvial:
         return classified_gdf.dissolve(by=['mesh_name', 'classification'], aggfunc='first').reset_index()
 
     @staticmethod
+    def _find_reclassifiable_small_polygons(exploded, min_polygon_area_acres):
+        """Return boolean masks of sub-threshold fluvial/pluvial parts to absorb.
+
+        Within each mesh independently, a sub-threshold ``fluvial`` (or
+        ``pluvial``) component (``area_acres < min_polygon_area_acres``) is
+        marked for reclassification to the opposite class iff it shares a 1D
+        boundary segment (DE-9IM ``****1****``) with at least one qualifying
+        (``area_acres >= min_polygon_area_acres``) component of that opposite
+        class. Ambiguous components are never reclassified and never absorb.
+        """
+        n = len(exploded)
+        reclass_fluvial = np.zeros(n, dtype=bool)
+        reclass_pluvial = np.zeros(n, dtype=bool)
+        if n == 0 or min_polygon_area_acres <= 0:
+            return reclass_fluvial, reclass_pluvial
+
+        geoms = exploded.geometry.values
+        classes = exploded['classification'].values
+        areas = exploded['area_acres'].values
+
+        for _, mesh_frame in exploded.groupby('mesh_name', sort=True):
+            mesh_idx = mesh_frame.index.to_numpy()
+            mesh_cls = classes[mesh_idx]
+            mesh_areas = areas[mesh_idx]
+
+            for source_cls, target_cls, target_mask in (
+                ('fluvial', 'pluvial', reclass_fluvial),
+                ('pluvial', 'fluvial', reclass_pluvial),
+            ):
+                small_idx = mesh_idx[(mesh_cls == source_cls) & (mesh_areas < min_polygon_area_acres)]
+                qual_idx = mesh_idx[(mesh_cls == target_cls) & (mesh_areas >= min_polygon_area_acres)]
+                if len(small_idx) == 0 or len(qual_idx) == 0:
+                    continue
+
+                small_geoms = geoms[small_idx]
+                qual_geoms = geoms[qual_idx]
+                tree = shapely.STRtree(qual_geoms)
+                s_pos, q_pos = tree.query(small_geoms, predicate='intersects')
+                if len(s_pos) == 0:
+                    continue
+
+                try:
+                    shares_edge = shapely.relate_pattern(
+                        small_geoms[s_pos], qual_geoms[q_pos], '****1****'
+                    )
+                except shapely.errors.GEOSException:
+                    shares_edge = np.array(
+                        [
+                            small_geoms[si].boundary.intersection(qual_geoms[qi].boundary).length > 0
+                            for si, qi in zip(s_pos, q_pos)
+                        ],
+                        dtype=bool,
+                    )
+                if shares_edge.any():
+                    target_mask[small_idx[s_pos[shares_edge]]] = True
+
+        return reclass_fluvial, reclass_pluvial
+
+    @staticmethod
     def _swap_small_polygons(final_regions_gdf, min_polygon_area_acres):
-        """Minimum-area class swap within each mesh, shared unchanged by every engine.
+        """Idempotent minimum-area polygon absorption within each mesh, shared by every engine.
+
+        Invariants:
+        - Qualifying-edge absorption: a sub-threshold ``fluvial`` or ``pluvial``
+          polygon (``area_acres < min_polygon_area_acres``) is reclassified to
+          the opposite class only when it shares a 1D boundary segment with a
+          qualifying (``>= min_polygon_area_acres``) opposite-class polygon in
+          the same mesh. Isolated polygons, adjacent sub-threshold pairs,
+          ambiguous-only neighbors, and corner-only contacts are never inverted.
+        - Fixed-point convergence & strict idempotence: re-dissolves iteratively
+          until no qualifying absorption remains, so ``F(F(R)) == F(R)`` holds
+          exactly for every valid planar partition (including alternating chains).
+        - Ambiguous exemption, total area conservation, mesh isolation, and
+          canonical normalized output order are preserved.
 
         Acreage uses the projected CRS axis units converted to square meters;
         unresolved projected units raise ValueError.
@@ -754,28 +836,75 @@ class HdfFluvialPluvial:
                 square_metres_per_native_area = (
                     axes[0].unit_conversion_factor * axes[1].unit_conversion_factor
                 )
-                # Explode to individual polygons for area filtering
-                exploded = final_regions_gdf.explode(index_parts=False, ignore_index=True)
-                exploded['area_acres'] = (
-                    exploded.geometry.area * square_metres_per_native_area / 4046.8564224
+
+                # Canonicalize dissolved geometry once before the first eligibility check so
+                # ring normalization cannot alter floating-point component areas after convergence.
+                final_regions_gdf = final_regions_gdf.set_geometry(
+                    shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
+                )
+                final_regions_gdf = final_regions_gdf.dissolve(
+                    by=['mesh_name', 'classification'], aggfunc='first'
+                ).reset_index()
+                final_regions_gdf = final_regions_gdf.set_geometry(
+                    shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
                 )
 
-                # Only consider fluvial and pluvial polygons for area filtering
-                mask_fluvial = (exploded['classification'] == 'fluvial') & (exploded['area_acres'] < min_polygon_area_acres)
-                mask_pluvial = (exploded['classification'] == 'pluvial') & (exploded['area_acres'] < min_polygon_area_acres)
+                prev_components = None
+                total_fluvial = 0
+                total_pluvial = 0
+                passes = 0
 
-                n_fluvial = mask_fluvial.sum()
-                n_pluvial = mask_pluvial.sum()
-                logger.debug(f"Found {n_fluvial} small fluvial and {n_pluvial} small pluvial polygons to reclassify.")
+                while True:
+                    # Explode to canonical normalized individual polygons before measuring area
+                    exploded = final_regions_gdf.explode(index_parts=False, ignore_index=True)
+                    exploded = exploded.set_geometry(
+                        shapely.normalize(exploded.geometry.values), crs=exploded.crs
+                    )
+                    curr_components = len(exploded)
+                    if prev_components is not None and curr_components >= prev_components:
+                        raise RuntimeError(
+                            "Area-filter absorption invariant violated: polygon component count "
+                            f"did not strictly decrease on pass {passes} "
+                            f"({prev_components} -> {curr_components})."
+                        )
 
-                # Reclassify small fluvial polygons as pluvial, and small pluvial polygons as fluvial
-                exploded.loc[mask_fluvial, 'classification'] = 'pluvial'
-                exploded.loc[mask_pluvial, 'classification'] = 'fluvial'
-                # Ambiguous polygons are not changed
+                    exploded['area_acres'] = (
+                        exploded.geometry.area * square_metres_per_native_area / 4046.8564224
+                    )
 
-                # Redissolve by classification to merge with adjacent polygons of the same type
-                final_regions_gdf = exploded.dissolve(by=['mesh_name', 'classification'], aggfunc='first').reset_index()
-                logger.debug("Redissolved polygons after reclassification of small areas.")
+                    mask_fluvial, mask_pluvial = HdfFluvialPluvial._find_reclassifiable_small_polygons(
+                        exploded, min_polygon_area_acres
+                    )
+                    n_fluvial = int(mask_fluvial.sum())
+                    n_pluvial = int(mask_pluvial.sum())
+
+                    if n_fluvial == 0 and n_pluvial == 0:
+                        break
+
+                    prev_components = curr_components
+                    passes += 1
+                    total_fluvial += n_fluvial
+                    total_pluvial += n_pluvial
+
+                    # Reclassify only sub-threshold polygons sharing a 1D edge with a qualifying opposite-class polygon
+                    exploded.loc[mask_fluvial, 'classification'] = 'pluvial'
+                    exploded.loc[mask_pluvial, 'classification'] = 'fluvial'
+                    # Ambiguous polygons are not changed
+
+                    final_regions_gdf = exploded.dissolve(
+                        by=['mesh_name', 'classification'], aggfunc='first'
+                    ).reset_index()
+                    final_regions_gdf = final_regions_gdf.set_geometry(
+                        shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
+                    )
+
+                final_regions_gdf['area_acres'] = (
+                    final_regions_gdf.geometry.area * square_metres_per_native_area / 4046.8564224
+                )
+                logger.debug(
+                    f"Reclassified {total_fluvial} small fluvial and {total_pluvial} small pluvial "
+                    f"polygon(s) across {passes} pass(es) and redissolved."
+                )
         return final_regions_gdf
 
     @staticmethod

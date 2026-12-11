@@ -1,0 +1,97 @@
+name: Offline tests
+
+# Reviewer-reproducible offline test tier on CLB's self-hosted Windows runner.
+# Some offline tests exercise Windows paths and qualification behavior.
+# Maintainers can run checks for fork contributions from a branch in this repo.
+#
+# The marker expression excludes the opt-in tiers declared in pyproject.toml
+# (integration, real_ras, transport, slow, network), which need HEC-RAS,
+# remote workers, or public internet endpoints. tests/rust_first_tier_exports
+# needs a Cargo-built harness and local fixture root (see its README), so it is
+# not part of this tier.
+#
+# The install deliberately omits the `mesh` (pythonnet) and `dss` (pyjnius)
+# extras: RASMapper .NET interop needs an installed HEC-RAS, and the Java DSS
+# backend needs a JVM, so tests for those paths skip or are deselected here.
+# Deselected tests: nine load RasMapperLib from an installed HEC-RAS without
+# an opt-in marker, and two exercise the live qualification supervisor's
+# parent/child authorization handshake, which no workflow runs and which times
+# out outside the qualification host. Each needs an opt-in marker follow-up.
+# Two load-sensitive modules are deselected from the parallel pass and run in
+# their own serial step, so they keep full coverage without xdist contention:
+# tests/test_owned_process_scope.py spawns real process trees and scans
+# host-wide interpreter processes, and tests/test_rust_preprocess_review_fixes.py
+# includes a real 0.4 s wall-clock deadline test.
+# pytest is held below 9 because several tests compare sequences of
+# coordinate tuples with pytest.approx, which pytest 9 rejects.
+# TESTING.md documents the tiers and how to run each one.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-offline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    name: Offline tests (Windows, Python 3.12)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    timeout-minutes: 90
+    env:
+      CI: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: setup.py
+
+      - name: Install ras-commander, the offline-test extras, and the test runner
+        run: python -m pip install -e ".[full,precip,usgs,remote-all,gui]" setuptools h5netcdf nbconvert "pytest>=8,<9" pytest-xdist
+
+      - name: Run offline test tier (parallel)
+        run: >-
+          python -B -m pytest tests
+          -m "not integration and not real_ras and not transport and not slow and not network"
+          --ignore=tests/rust_first_tier_exports
+          --deselect tests/test_geometry_association.py::test_rasmap_associate_geometry_layers_writes_hdf_attrs_with_layer_names
+          --deselect tests/test_geometry_association.py::test_soil_layer_path_does_not_write_sediment_soils_attr
+          --deselect tests/test_hdf_profile_line_flow.py::test_profile_line_flow_timeseries_matches_validation_csv
+          --deselect tests/test_hdf_profile_line_flow.py::test_profile_line_peak_flow_matches_validation_csv
+          --deselect tests/test_hdf_profile_line_flow.py::test_profile_line_signed_direction_matches_rasmapper_fixture
+          --deselect tests/test_hdf_profile_line_flow.py::test_profile_line_plan_number_preserves_ras_object
+          --deselect tests/test_hdf_profile_line_flow.py::test_profile_line_uses_native_reference_faces_when_present
+          --deselect tests/test_rasmap_land_classification.py::TestLayerCreation::test_add_landcover_layer_creates_outputs_and_registers_rasmap
+          --deselect tests/test_rasmap_land_classification.py::TestLayerCreation::test_add_soils_layer_creates_outputs_and_registers_rasmap
+          --deselect tests/qualification/test_live_supervisor.py::test_real_python_subprocess_authorization_accepts_exact_windows_venv_child
+          --deselect tests/qualification/test_live_supervisor.py::test_real_cancel_subprocess_requires_parent_authorization_before_action
+          --deselect tests/test_owned_process_scope.py
+          --deselect tests/test_rust_preprocess_review_fixes.py
+          -p no:cacheprovider
+          -n auto
+          -q
+          -rfE
+
+      - name: Run load-sensitive tests serially
+        if: ${{ !cancelled() }}
+        run: >-
+          python -B -m pytest
+          tests/test_owned_process_scope.py
+          tests/test_rust_preprocess_review_fixes.py
+          -m "not integration and not real_ras and not transport and not slow and not network"
+          -p no:cacheprovider
+          -p no:xdist
+          -q
+          -rfE

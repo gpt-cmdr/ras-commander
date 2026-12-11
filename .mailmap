@@ -1,0 +1,21 @@
+# Map each author's historical commit identities to one canonical identity so
+# that `git shortlog -sne` and contribution summaries count each person once.
+# Format: Canonical Name <canonical@email> Commit Name <commit@email>
+
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M. <heccommander@gmail.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M <heccommander@gmail.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M. <bill@clbengineering.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M <bill@clbengineering.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer <bill@clbengineering.com>
+William M. Katzenmeyer <heccommander@gmail.com> Bill Katzenmeyer <bill@clbengineering.com>
+William M. Katzenmeyer <heccommander@gmail.com> gpt-cmdr <125500944+gpt-cmdr@users.noreply.github.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M. <125500944+gpt-cmdr@users.noreply.github.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M <125500944+gpt-cmdr@users.noreply.github.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M. <125500944+billk-FM@users.noreply.github.com>
+William M. Katzenmeyer <heccommander@gmail.com> billkatzen <billkatzen@gmail.com>
+William M. Katzenmeyer <heccommander@gmail.com> William Mark Katzenmeyer, P.E., C.F.M. <billk@fenstermaker.com>
+William M. Katzenmeyer <heccommander@gmail.com> Bill Katzenmeyer <billk@fenstermaker.com>
+William M. Katzenmeyer <heccommander@gmail.com> William M. Katzenmeyer, P.E., C.F.M. <heccommander@gmail.com>
+
+Jacob Beatty <jacob@clbengineering.com> Jacob <jacob@clbengineering.com>
+Mallory Rodrigue <157730666+MalRodrigue@users.noreply.github.com> MalRodrigue <157730666+MalRodrigue@users.noreply.github.com>

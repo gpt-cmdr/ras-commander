@@ -528,6 +528,8 @@ nav:
     - Contributing: development/contributing.md
     - Architecture: development/architecture.md
     - Release Notes: development/release-notes.md
+    - Third-Party Licenses: development/third_party_licenses.md
+    - Testing Guide: https://github.com/gpt-cmdr/ras-commander/blob/main/TESTING.md
     - Engineering Notes:
       - HDF Results Query Architecture: development/hdf-results-query-architecture.md
       - HEC-RAS 6.3.0.2 Wine Compute Qualification: development/hec-ras-6302-wine-compute-plan-qualification.md

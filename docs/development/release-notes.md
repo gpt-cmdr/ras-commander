@@ -9,15 +9,11 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
-- **Non-Newtonian settings are no longer dropped or misread without notice.**
-  The `RasUnsteady.set_non_newtonian_*()` methods changed nothing when the
-  `.u##` file had no Non-Newtonian block, and most still logged success. They
-  now add the block with HEC-RAS defaults, and insert any line an existing block
-  lacks. The getters read a method selector saved by the HEC-RAS GUI as `1 ,` as
-  0, for example "Do Not Bulk" for a bulked file; they now return the stored
-  selector. `set_non_newtonian_concentration()` raises `ValueError` outside 0 to
-  less than 100 percent. It logs a warning with both bulking factors for a value
-  between 0 and 1, which is usually a fraction: `cv=0.70` means 0.70 percent.
+- **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
+  without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
+  `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
+  success. They now log a warning. Call
+  `set_non_newtonian_method(..., create_if_missing=True)` first to add the block.
 
 - **Unsteady inflow reconciliation is reported per boundary and no longer
   counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every

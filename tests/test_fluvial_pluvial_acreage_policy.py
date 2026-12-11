@@ -8,6 +8,7 @@ import geopandas as gpd
 import h5py
 import pandas as pd
 import pytest
+import shapely
 from pyproj import CRS
 from shapely.geometry import box
 
@@ -28,7 +29,7 @@ def cells_and_results(tmp_path, monkeypatch):
         pass
     cells = gpd.GeoDataFrame(
         {"mesh_name": ["mesh"] * 3, "cell_id": [0, 1, 2]},
-        geometry=[box(0, 0, 100, 100), box(100, 0, 200, 100), box(500, 0, 600, 100)],
+        geometry=[box(0, 0, 100, 100), box(100, 0, 1000, 100), box(1500, 0, 1600, 100)],
         crs=2271,
     )
     results = pd.DataFrame({
@@ -40,8 +41,8 @@ def cells_and_results(tmp_path, monkeypatch):
     return path, cells
 
 
-@pytest.mark.parametrize("crs,flip", [(2271, True), (3857, False)])
-def test_feet_and_metres_change_actual_classification(cells_and_results, monkeypatch, crs, flip):
+@pytest.mark.parametrize("crs,absorb", [(2271, True), (3857, False)])
+def test_feet_and_metres_change_actual_classification(cells_and_results, monkeypatch, crs, absorb):
     path, cells = cells_and_results
     cells = cells.set_crs(crs, allow_override=True)
     monkeypatch.setattr(HdfMesh, "get_mesh_cell_polygons", lambda *a, **k: cells.copy())
@@ -49,9 +50,20 @@ def test_feet_and_metres_change_actual_classification(cells_and_results, monkeyp
     assert not out.empty
     assert out.crs == cells.crs
     assert {"classification", "mesh_name", "cell_id", "geometry"} <= set(out.columns)
-    expected = {"fluvial": cells.geometry.iloc[0 if flip else 1],
-                "pluvial": cells.geometry.iloc[1 if flip else 0],
-                "ambiguous": cells.geometry.iloc[2]}
+    if absorb:
+        # In EPSG:2271 (feet), cell 0 (0.23 ac pluvial) shares an edge with qualifying
+        # cell 1 (2.07 ac fluvial) and is absorbed into fluvial.
+        expected = {
+            "fluvial": shapely.union_all([cells.geometry.iloc[0], cells.geometry.iloc[1]]),
+            "ambiguous": cells.geometry.iloc[2],
+        }
+    else:
+        # In EPSG:3857 (metres), both cell 0 (2.47 ac) and cell 1 (22.24 ac) are >= 1 ac.
+        expected = {
+            "fluvial": cells.geometry.iloc[1],
+            "pluvial": cells.geometry.iloc[0],
+            "ambiguous": cells.geometry.iloc[2],
+        }
     assert set(out.classification) == set(expected)
     for row in out.itertuples():
         assert row.geometry.equals(expected[row.classification])
@@ -136,15 +148,30 @@ def test_real_single_mesh_acreage_matches_independent_unit_control(monkeypatch):
     monkeypatch.setattr(HdfResultsMesh, "get_mesh_max_ws", lambda *a, **k: results.copy())
     raw = HdfFluvialPluvial.generate_fluvial_pluvial_polygons(path, **REFERENCE)
     assert not raw.empty
-    expected = raw.explode(index_parts=False, ignore_index=True)
     axis = raw.crs.coordinate_system.to_json_dict()["axis"][0]["unit"]
     factor = axis["conversion_factor"] if isinstance(axis, dict) else 1
-    small = expected.geometry.area * factor ** 2 / 4046.8564224 < 5
-    old = expected.classification.copy()
-    expected.loc[small & (old == "fluvial"), "classification"] = "pluvial"
-    expected.loc[small & (old == "pluvial"), "classification"] = "fluvial"
-    assert (old != expected.classification).sum() == 3
-    expected = expected.dissolve(by="classification")
+    expected = raw.copy()
+    total_reclassified = 0
+    while True:
+        exploded = expected.explode(index_parts=False, ignore_index=True)
+        areas = exploded.geometry.area * factor ** 2 / 4046.8564224
+        old = exploded.classification.copy()
+        changed = False
+        for idx, row in exploded.iterrows():
+            cls = old.iloc[idx]
+            if cls not in ("fluvial", "pluvial") or areas.iloc[idx] >= 5:
+                continue
+            opp = "pluvial" if cls == "fluvial" else "fluvial"
+            qual = exploded[(old == opp) & (areas >= 5)]
+            if any(row.geometry.boundary.intersection(g.boundary).length > 0 for g in qual.geometry):
+                exploded.loc[idx, "classification"] = opp
+                total_reclassified += 1
+                changed = True
+        expected = exploded.dissolve(by="classification").reset_index()
+        if not changed:
+            break
+    assert total_reclassified > 0
+    expected = expected.set_index("classification")
     out = HdfFluvialPluvial.generate_fluvial_pluvial_polygons(path, min_polygon_area_acres=5, **REFERENCE)
     assert not out.empty and out.crs == raw.crs
     assert set(out.classification) == set(expected.index)
