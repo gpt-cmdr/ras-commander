@@ -126,3 +126,52 @@ def test_create_ic_line_uses_hec_ras_widths(kwargs, expected):
 def test_station_that_does_not_fit_is_refused():
     with pytest.raises(ValueError, match="needs 9 characters; the initial condition station field is 8"):
         InitialConditions.create_ic_line("flow", river="R", reach="R", station=123456.78, value=1)
+
+
+# HEC-RAS examples whose station field is not a number: interpolated stations
+# in the canal model and a blank station in the 2D-only model.
+@pytest.mark.parametrize(
+    "project, name, stations",
+    [("Rule Operations", "Canal.u01", ["601322.*", "600877.*"]), ("Chippewa_2D", "Chippewa_2D.u04", [""])],
+)
+def test_text_stations_read_and_write_back_unchanged(tmp_path, project, name, stations):
+    path = Path(RasExamples.extract_project(project, output_path=tmp_path)) / name
+    original = path.read_bytes()
+    frame = RasUnsteady.get_initial_conditions(path)
+    assert [s for s in frame["station"] if isinstance(s, str)] == stations
+
+    RasUnsteady.set_initial_conditions(path, frame, auto_set_method=False)
+    assert _ic_lines(path.read_bytes()) == _ic_lines(original)
+
+
+def test_written_starred_station_reads_back(examples, tmp_path):
+    path = _copy(examples, "Muncie", "Muncie.u01", tmp_path)
+    entry = dict(type="flow", river="White", reach="Muncie", station="1234.5*", value=10.0)
+    InitialConditions.write_initial_conditions(path, [entry])
+    frame = RasUnsteady.get_initial_conditions(path)
+    assert (frame.loc[0, "station"], frame.loc[0, "value"]) == ("1234.5*", 10.0)
+
+
+@pytest.mark.parametrize(
+    "header, method, kwargs, added",
+    [
+        (b"Use Restart=-1", "restart_file", {"restart_filename": "x.rst"}, [b"Restart Filename=x.rst"]),
+        (b"Use Restart= 0", "prior_ws", {"prior_ws_filename": "M.p01", "prior_ws_profile": "PF 1"},
+         [b"Prior WS Filename=M.p01", b"Prior WS Profile=PF 1"]),
+        (b"Program Version=6.60", "initial_flow_distribution", {}, [b"Use Restart=0"]),
+    ],
+)
+def test_records_added_after_an_unterminated_line_stay_separate(tmp_path, header, method, kwargs, added):
+    path = tmp_path / "M.u01"
+    path.write_bytes(b"Flow Title=t\r\n" + header)
+    RasUnsteady.set_initial_flow_method(path, method, **kwargs)
+    assert path.read_bytes().splitlines() == [b"Flow Title=t", header, *added]
+
+
+def test_ic_lines_added_after_an_unterminated_flag_stay_separate(tmp_path):
+    path = tmp_path / "M.u01"
+    path.write_bytes(b"Flow Title=t\r\nUse Restart= 0")
+    InitialConditions.write_initial_conditions(path, [dict(type="storage", area_name="Pool", value=5.0)])
+    assert path.read_bytes().splitlines() == [
+        b"Flow Title=t", b"Use Restart= 0", b"Initial Storage Elev=Pool            ,5"
+    ]

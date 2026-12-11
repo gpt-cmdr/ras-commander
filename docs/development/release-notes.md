@@ -16,7 +16,10 @@ alone does not identify a development checkout.
   without rounding: Muncie's 15696.24 had been written as 15696, which names a
   different station. Whole-number values and stations are written without `.0`;
   a station that does not fit in 8 characters raises `ValueError`; a string
-  station is written as given. Rewritten entries go where the first existing
+  station is written as given, and the reader returns a station that is not a
+  plain number, such as `601322.*`, as text (it raised `ValueError`). Records
+  added after an unterminated last line start on their own line.
+  Rewritten entries go where the first existing
   entry was, and `set_initial_flow_method()` keeps a `Use Restart=` line whose
   value already matches. Reading then writing the same entries now reproduces
   the file for BaldEagleCrkMulti2D u07 and Muncie u01.

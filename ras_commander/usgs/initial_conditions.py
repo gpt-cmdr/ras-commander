@@ -59,7 +59,8 @@ class InitialConditions:
             - type: 'flow', 'storage', or 'rrr'
             - river: River name (for flow and rrr types)
             - reach: Reach name (for flow and rrr types)
-            - station: River station (for flow and rrr types)
+            - station: River station (for flow and rrr types). A station that is
+              not a plain number, such as ``601322.*``, is returned as text.
             - value: Flow value (cfs/cms) or elevation (ft/m)
             - area_name: Storage/2D area name or ID (for storage type)
 
@@ -96,7 +97,7 @@ class InitialConditions:
                                 'type': 'flow',
                                 'river': parts[0],
                                 'reach': parts[1],
-                                'station': float(parts[2]),
+                                'station': InitialConditions._parse_ic_station(parts[2]),
                                 'value': float(parts[3]),
                                 'area_name': None
                             })
@@ -126,7 +127,7 @@ class InitialConditions:
                                 'type': 'rrr',
                                 'river': parts[0],
                                 'reach': parts[1],
-                                'station': float(parts[2]),
+                                'station': InitialConditions._parse_ic_station(parts[2]),
                                 'value': float(parts[3]),
                                 'area_name': None
                             })
@@ -249,6 +250,14 @@ class InitialConditions:
     # Field widths HEC-RAS uses in initial condition lines.
     _NAME_WIDTH = 16
     _STATION_WIDTH = 8
+
+    @staticmethod
+    def _parse_ic_station(text: str) -> Union[float, str]:
+        """Return a station as a number, or its own text when it is not one."""
+        try:
+            return float(text)
+        except ValueError:
+            return text
 
     @staticmethod
     def _format_ic_number(number: Any) -> str:
@@ -381,7 +390,9 @@ class InitialConditions:
                 )
                 ic_lines.append(ic_line + '\n')
 
-            # Insert IC lines at correct position
+            # Insert IC lines at correct position, never onto an unterminated line
+            if ic_lines and header_end_idx and not new_lines[header_end_idx - 1].endswith('\n'):
+                new_lines[header_end_idx - 1] += '\n'
             final_lines = new_lines[:header_end_idx] + ic_lines + new_lines[header_end_idx:]
 
             # Write modified file
