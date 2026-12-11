@@ -3222,7 +3222,11 @@ class RasUnsteady:
                 program_version_idx = len(retained)
             if line.startswith("Use Restart="):
                 use_restart_idx = len(retained)
-                retained.append(f"Use Restart={new_value}\n")
+                # Keep the file's own text when the value already matches.
+                if line.split("=", 1)[1].strip() == new_value:
+                    retained.append(line)
+                else:
+                    retained.append(f"Use Restart={new_value}\n")
             else:
                 retained.append(line)
 

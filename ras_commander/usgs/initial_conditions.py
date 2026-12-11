@@ -177,12 +177,16 @@ class InitialConditions:
         Returns
         -------
         str
-            Formatted IC line string ready to write to file
+            Formatted IC line string ready to write to file. Names are padded to
+            16 characters and the station to 8, as HEC-RAS writes them. The
+            station and value keep every decimal; whole numbers are written
+            without ``.0``. A string station or value is written as given.
 
         Raises
         ------
         ValueError
-            If required parameters are missing for the specified IC type
+            If required parameters are missing for the specified IC type, or the
+            station text is longer than the 8-character station field
 
         Examples
         --------
@@ -203,45 +207,65 @@ class InitialConditions:
         ... )
         >>> print(line)
         Initial Storage Elev=193             ,559.7
+
+        >>> InitialConditions.create_ic_line(
+        ...     ic_type='flow', river='White', reach='Muncie', station=15696.24, value=1000.0
+        ... )
+        'Initial Flow Loc=White           ,Muncie          ,15696.24,1000'
         """
         ic_type = ic_type.lower()
+        width = InitialConditions._NAME_WIDTH
 
-        if ic_type == 'flow':
+        if ic_type in ('flow', 'rrr'):
             if river is None or reach is None or station is None or value is None:
-                raise ValueError("flow IC requires river, reach, station, and value")
+                raise ValueError(f"{ic_type} IC requires river, reach, station, and value")
 
-            # Format with fixed-width fields (17 chars for strings, variable for numbers)
-            river_str = f"{river:<17}"
-            reach_str = f"{reach:<17}"
-            station_str = f"{station:<8.0f}"
-            value_str = str(value)
-
-            return f"Initial Flow Loc={river_str},{reach_str},{station_str},{value_str}"
+            # HEC-RAS writes 16-character names and an 8-character station field.
+            station_str = InitialConditions._format_ic_number(station)
+            if len(station_str) > InitialConditions._STATION_WIDTH:
+                raise ValueError(
+                    f"River station {station!r} needs {len(station_str)} characters; the "
+                    f"initial condition station field is {InitialConditions._STATION_WIDTH} wide"
+                )
+            key = "Initial Flow Loc" if ic_type == 'flow' else "Initial RRR Elev"
+            return (
+                f"{key}={river:<{width}},{reach:<{width}},"
+                f"{station_str:<{InitialConditions._STATION_WIDTH}},"
+                f"{InitialConditions._format_ic_number(value)}"
+            )
 
         elif ic_type == 'storage':
             if area_name is None or value is None:
                 raise ValueError("storage IC requires area_name and value")
 
-            # Format with fixed-width field for area name
-            area_str = f"{area_name:<17}"
-            value_str = str(value)
-
-            return f"Initial Storage Elev={area_str},{value_str}"
-
-        elif ic_type == 'rrr':
-            if river is None or reach is None or station is None or value is None:
-                raise ValueError("rrr IC requires river, reach, station, and value")
-
-            # Format with fixed-width fields
-            river_str = f"{river:<17}"
-            reach_str = f"{reach:<17}"
-            station_str = f"{station:<8.0f}"
-            value_str = str(value)
-
-            return f"Initial RRR Elev={river_str},{reach_str},{station_str},{value_str}"
+            return (
+                f"Initial Storage Elev={area_name:<{width}},"
+                f"{InitialConditions._format_ic_number(value)}"
+            )
 
         else:
             raise ValueError(f"Unknown IC type: {ic_type}. Must be 'flow', 'storage', or 'rrr'")
+
+    # Field widths HEC-RAS uses in initial condition lines.
+    _NAME_WIDTH = 16
+    _STATION_WIDTH = 8
+
+    @staticmethod
+    def _format_ic_number(number: Any) -> str:
+        """Write a station or value with every decimal kept and no trailing ``.0``.
+
+        Strings are written as given (stripped), so a caller can keep the exact
+        text, such as an interpolated station ``"1234.5*"``. Numbers use the
+        shortest text that reads back as the same float: 730.0 gives ``730``,
+        15696.24 gives ``15696.24``.
+        """
+        if isinstance(number, str):
+            return number.strip()
+        value = float(number)
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"Initial condition number must be finite, got {number!r}")
+        text = repr(value)
+        return text[:-2] if text.endswith(".0") else text
 
     @staticmethod
     @log_call
@@ -252,8 +276,12 @@ class InitialConditions:
         """
         Write or update initial condition entries in HEC-RAS unsteady flow file.
 
-        IC entries are inserted after file headers (Flow Title, Program Version, Use Restart)
-        and before Boundary Location entries. Existing IC entries are removed and replaced.
+        Existing IC entries are removed and the new ones are written where the
+        first existing entry was. A file without IC entries gets them after the
+        headers (Flow Title, Program Version, Use Restart), before Boundary
+        Location entries. Lines use HEC-RAS widths (see :meth:`create_ic_line`),
+        so writing back the entries read by :meth:`parse_initial_conditions`
+        reproduces lines whose station and value are plain numbers.
 
         Parameters
         ----------
@@ -324,15 +352,21 @@ class InitialConditions:
                 logger.error("Could not find insertion point for IC entries")
                 raise ValueError("Invalid unsteady file format: missing header lines")
 
-            # Remove existing IC lines
+            # Remove existing IC lines. New lines go where the first existing
+            # IC line was (HEC-RAS may write them after Restart Filename=),
+            # otherwise right after the headers.
+            ic_prefixes = ('Initial Flow Loc=', 'Initial Storage Elev=', 'Initial RRR Elev=')
             new_lines = []
+            first_ic_idx = None
             for i, line in enumerate(lines):
                 if i < header_end_idx:
                     new_lines.append(line)
-                elif not (line.startswith('Initial Flow Loc=') or
-                         line.startswith('Initial Storage Elev=') or
-                         line.startswith('Initial RRR Elev=')):
+                elif not line.startswith(ic_prefixes):
                     new_lines.append(line)
+                elif first_ic_idx is None:
+                    first_ic_idx = len(new_lines)
+            if first_ic_idx is not None:
+                header_end_idx = first_ic_idx
 
             # Generate new IC lines
             ic_lines = []

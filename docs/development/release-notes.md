@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Initial condition lines keep HEC-RAS widths and every station decimal.**
+  `InitialConditions.create_ic_line()` and `write_initial_conditions()`, used by
+  `RasUnsteady.set_initial_conditions()`, pad river, reach and area names to 16
+  characters (they used 17) and write the station in its 8-character field
+  without rounding: Muncie's 15696.24 had been written as 15696, which names a
+  different station. Whole-number values and stations are written without `.0`;
+  a station that does not fit in 8 characters raises `ValueError`; a string
+  station is written as given. Rewritten entries go where the first existing
+  entry was, and `set_initial_flow_method()` keeps a `Use Restart=` line whose
+  value already matches. Reading then writing the same entries now reproduces
+  the file for BaldEagleCrkMulti2D u07 and Muncie u01.
+
 - **Geometry authoring can remove bridges, inline structures, and 2D flow
   areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
   and `GeomStorage.delete_2d_flow_areas` follow
