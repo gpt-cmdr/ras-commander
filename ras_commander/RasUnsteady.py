@@ -1107,7 +1107,7 @@ class RasUnsteady:
         ValueError
             If the method is not a valid integer (0-4) or recognized name.
         """
-        if isinstance(method, int):
+        if isinstance(method, int) and not isinstance(method, bool):
             method_id = method
         elif isinstance(method, str):
             name_to_id = {v.lower(): k for k, v in RasUnsteady.NON_NEWTONIAN_METHODS.items()}
@@ -1154,8 +1154,7 @@ class RasUnsteady:
                 )
                 return
 
-            # Keep the 7.0 debris-flow example's record order and spelling.
-            # Voellmy X is also present in GUI-written Non-Newtonian blocks.
+            # Match the HEC-RAS 7.0 GUI-written Non-Newtonian block (excluding Lava records).
             block = (
                 method_record + b",",
                 b"Non-Newtonian Constant Vol Conc=0",
@@ -1176,7 +1175,6 @@ class RasUnsteady:
                 b"Non-Newtonian Max Cv=0",
                 b"Non-Newtonian Bulking Method= 0 ,",
                 b"Non-Newtonian High C Transport= 0 ,",
-                b"Viscosity=1000,,,",
             )
             prefix = _normalize_ras_newlines(original)
             if prefix and not prefix.endswith(b"\r\n"):

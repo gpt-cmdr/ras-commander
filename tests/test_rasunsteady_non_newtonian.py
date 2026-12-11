@@ -74,8 +74,8 @@ def test_initialize_and_configure_non_newtonian_flow(tmp_path, method, method_id
 
     RasUnsteady.set_non_newtonian_method(str(flow), method, create_if_missing=True)
 
-    # Record order, separators and spelling follow the 7.0 debris-flow example.
-    # The GUI fixture also supplies the Voellmy X record used by the clastic setter.
+    # Record order, separators and spelling match the HEC-RAS 7.0 GUI-written Non-Newtonian block
+    # (without unrelated Lava Activation / Viscosity records).
     expected_block = (
         f"Non-Newtonian Method= {method_id} ,\r\n"
         "Non-Newtonian Constant Vol Conc=0\r\n"
@@ -96,7 +96,6 @@ def test_initialize_and_configure_non_newtonian_flow(tmp_path, method, method_id
         "Non-Newtonian Max Cv=0\r\n"
         "Non-Newtonian Bulking Method= 0 ,\r\n"
         "Non-Newtonian High C Transport= 0 ,\r\n"
-        "Viscosity=1000,,,\r\n"
     ).encode("ascii")
     assert flow.read_bytes() == _GREENFIELD + b"\r\n" + expected_block
     assert RasUnsteady.get_non_newtonian_method(flow) == {
@@ -192,3 +191,19 @@ def test_non_real_and_bool_concentrations_rejected(existing_flow, param, bad_val
     with pytest.raises(ValueError, match=f"{param} must be a finite percent from 0 to 100"):
         RasUnsteady.set_non_newtonian_concentration(existing_flow, **{param: bad_value})
     assert existing_flow.read_bytes() == before
+
+
+def test_initialized_block_matches_gui_fixture_slice_and_rejects_bool_method(tmp_path):
+    fixture = Path(__file__).resolve().parents[1] / "research/fixtures/met_data/precip_02_constant_gui_davis.u01"
+    fixture_lines = fixture.read_bytes().replace(b"\r\n", b"\n").splitlines()
+    start = fixture_lines.index(b"Non-Newtonian Method= 0 ,")
+    end = fixture_lines.index(b"Non-Newtonian High C Transport= 0 ,")
+    expected_gui_block = b"\r\n".join(fixture_lines[start : end + 1]) + b"\r\n"
+
+    flow = tmp_path / "greenfield.u01"
+    flow.write_bytes(_GREENFIELD)
+    RasUnsteady.set_non_newtonian_method(flow, 0, create_if_missing=True)
+    assert flow.read_bytes() == _GREENFIELD + b"\r\n" + expected_gui_block
+
+    with pytest.raises(ValueError, match="method must be int or str"):
+        RasUnsteady.set_non_newtonian_method(flow, True)
