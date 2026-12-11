@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import shapely
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
 from ras_commander.hdf import HdfFluvialPluvial, HdfMesh, HdfResultsMesh
 
@@ -78,13 +78,11 @@ def _assert_frames_equal(actual: gpd.GeoDataFrame, expected: gpd.GeoDataFrame) -
     pd.testing.assert_frame_equal(
         pd.DataFrame(actual.drop(columns="geometry")),
         pd.DataFrame(expected.drop(columns="geometry")),
-        check_exact=False,
-        rtol=1e-12,
-        atol=1e-12,
+        check_exact=True,
     )
     assert len(actual) == len(expected)
     for a_geom, e_geom in zip(actual.geometry, expected.geometry):
-        assert a_geom.equals(e_geom)
+        assert a_geom.wkb == e_geom.wkb
 
 
 def test_adjacent_small_opposite_polygons_do_not_blind_swap_and_are_idempotent(empty_hdf, monkeypatch):
@@ -348,5 +346,42 @@ def test_area_filter_is_presentation_invariant_and_idempotent(empty_hdf, monkeyp
     _assert_frames_equal(twice, other)
     # Both 0.23 ac islands merged into their ~4.13 ac surrounding halves.
     out_map = _regions(other)
+    assert set(out_map) == {("M", "fluvial"), ("M", "pluvial")}
     assert len(getattr(out_map[("M", "fluvial")], "geoms", [out_map[("M", "fluvial")]])) == 1
     assert len(getattr(out_map[("M", "pluvial")], "geoms", [out_map[("M", "pluvial")]])) == 1
+
+
+def test_exact_acreage_threshold_normalization_idempotency(empty_hdf, monkeypatch):
+    """Audit 35 regression: ring normalization must not push a component across the exact
+    acreage threshold after the final eligibility check (byte-identical WKB idempotency)."""
+    x = 87.17928677525094
+    y = 32.16114551584361
+    z = 96.72938401962901
+    cells = gpd.GeoDataFrame(
+        {"mesh_name": ["M", "M", "M"], "cell_id": [0, 1, 2]},
+        geometry=[
+            box(0, -1, 1, 0),
+            Polygon([(0, 0), (1, 0), (x, 0), (x, y / 2), (x, y), (0, y)]),
+            box(x, 0, x + z, y / 2),
+        ],
+        crs=3857,
+    )
+    ws = pd.DataFrame(
+        {
+            "mesh_name": ["M", "M", "M"],
+            "cell_id": [0, 1, 2],
+            "maximum_water_surface_time": [
+                pd.Timestamp("2000-01-03"),
+                pd.Timestamp("2000-01-01"),
+                pd.Timestamp("2000-01-01"),
+            ],
+        }
+    )
+    threshold = 1.077194041620494
+    _patch(monkeypatch, cells, ws)
+    once = HdfFluvialPluvial.generate_fluvial_pluvial_polygons(
+        empty_hdf, delta_t=12, min_polygon_area_acres=threshold, engine="h5py"
+    )
+    twice = HdfFluvialPluvial._swap_small_polygons(once, threshold)
+    _assert_frames_equal(twice, once)
+    assert set(once["classification"]) == {"pluvial"}

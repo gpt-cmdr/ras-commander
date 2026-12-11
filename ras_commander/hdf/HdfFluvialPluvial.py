@@ -837,32 +837,35 @@ class HdfFluvialPluvial:
                     axes[0].unit_conversion_factor * axes[1].unit_conversion_factor
                 )
 
-                prev_small_count = None
+                # Canonicalize dissolved geometry once before the first eligibility check so
+                # ring normalization cannot alter floating-point component areas after convergence.
+                final_regions_gdf = final_regions_gdf.set_geometry(
+                    shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
+                )
+                final_regions_gdf = final_regions_gdf.dissolve(
+                    by=['mesh_name', 'classification'], aggfunc='first'
+                ).reset_index()
+                final_regions_gdf = final_regions_gdf.set_geometry(
+                    shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
+                )
+
+                seen_states = set()
+                max_passes = None
                 total_fluvial = 0
                 total_pluvial = 0
                 passes = 0
 
                 while True:
-                    # Explode to individual polygons for area filtering
+                    # Explode to canonical normalized individual polygons before measuring area
                     exploded = final_regions_gdf.explode(index_parts=False, ignore_index=True)
+                    exploded = exploded.set_geometry(
+                        shapely.normalize(exploded.geometry.values), crs=exploded.crs
+                    )
                     exploded['area_acres'] = (
                         exploded.geometry.area * square_metres_per_native_area / 4046.8564224
                     )
-
-                    current_small_count = int(
-                        (
-                            exploded['classification'].isin(('fluvial', 'pluvial'))
-                            & (exploded['area_acres'] < min_polygon_area_acres)
-                        ).sum()
-                    )
-                    if prev_small_count is not None and current_small_count >= prev_small_count:
-                        exploded = exploded.set_geometry(
-                            shapely.normalize(exploded.geometry.values), crs=exploded.crs
-                        )
-                        final_regions_gdf = exploded.dissolve(
-                            by=['mesh_name', 'classification'], aggfunc='first'
-                        ).reset_index()
-                        break
+                    if max_passes is None:
+                        max_passes = len(exploded) + 2
 
                     mask_fluvial, mask_pluvial = HdfFluvialPluvial._find_reclassifiable_small_polygons(
                         exploded, min_polygon_area_acres
@@ -871,34 +874,42 @@ class HdfFluvialPluvial:
                     n_pluvial = int(mask_pluvial.sum())
 
                     if n_fluvial == 0 and n_pluvial == 0:
-                        exploded = exploded.set_geometry(
-                            shapely.normalize(exploded.geometry.values), crs=exploded.crs
-                        )
-                        final_regions_gdf = exploded.dissolve(
-                            by=['mesh_name', 'classification'], aggfunc='first'
-                        ).reset_index()
                         break
+
+                    state_key = tuple(
+                        sorted(
+                            (
+                                str(mesh_name),
+                                str(cls),
+                                geom.wkb,
+                            )
+                            for mesh_name, cls, geom in zip(
+                                exploded['mesh_name'],
+                                exploded['classification'],
+                                exploded.geometry,
+                            )
+                        )
+                    )
+                    if state_key in seen_states or passes >= max_passes:
+                        break
+                    seen_states.add(state_key)
 
                     passes += 1
                     total_fluvial += n_fluvial
                     total_pluvial += n_pluvial
-                    prev_small_count = current_small_count
 
                     # Reclassify only sub-threshold polygons sharing a 1D edge with a qualifying opposite-class polygon
                     exploded.loc[mask_fluvial, 'classification'] = 'pluvial'
                     exploded.loc[mask_pluvial, 'classification'] = 'fluvial'
                     # Ambiguous polygons are not changed
 
-                    exploded = exploded.set_geometry(
-                        shapely.normalize(exploded.geometry.values), crs=exploded.crs
-                    )
                     final_regions_gdf = exploded.dissolve(
                         by=['mesh_name', 'classification'], aggfunc='first'
                     ).reset_index()
+                    final_regions_gdf = final_regions_gdf.set_geometry(
+                        shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
+                    )
 
-                final_regions_gdf = final_regions_gdf.set_geometry(
-                    shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
-                )
                 final_regions_gdf['area_acres'] = (
                     final_regions_gdf.geometry.area * square_metres_per_native_area / 4046.8564224
                 )
