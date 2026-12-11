@@ -15,10 +15,17 @@ alone does not identify a development checkout.
   `GeomLateral.delete_lateral_structures` and `GeomStorage.delete_storage_areas`:
   each proves the block extent from record grammar, refuses an absent or wrong
   object and any remaining geometry, plan or unsteady reference before writing,
-  keeps every other byte, and returns the geometry backup. Inline-structure
-  deletion removes plan breach blocks at the removed stations; 2D flow area
-  deletion removes the areas' plan `UNET D2 Name=` option sections and, with
-  `delete_breaklines=True`, breaklines that lie only in the removed areas.
+  and returns the geometry backup. Description text is never read as records,
+  and an unterminated description is refused. The geometry is rewritten with
+  CRLF line endings: every other line keeps its text, but an LF or
+  mixed-ending file comes back as CRLF throughout. The written file is
+  compared in full with the expected result and restored from the backup on
+  any difference. Inline-structure deletion removes plan breach blocks at the
+  removed stations; 2D flow area deletion removes the areas' plan
+  `UNET D2 Name=` option sections (refusing a section record it does not
+  recognise) and, with `delete_breaklines=True`, breaklines that lie only in
+  the removed areas. Edited plan files keep every byte outside the removed
+  blocks.
 
 - **Unsteady inflow reconciliation is reported per boundary and no longer
   counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every

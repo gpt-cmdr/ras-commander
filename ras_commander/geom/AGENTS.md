@@ -204,6 +204,10 @@ Reconstruct and validate culvert placement from geometry; complements `GeomCulve
   unknown record, an absent or wrong-type object, or a remaining reference. Never leave a dangling
   reference: delete referencing objects first (laterals and connections before areas, boundary
   conditions before structures).
+- `BEGIN DESCRIPTION` ... `END DESCRIPTION` text is never read as records by the bridge,
+  inline-structure and 2D-area deletes; an unterminated description is refused.
+- The geometry is rewritten with CRLF line endings (an LF or mixed-ending file comes back as CRLF)
+  and compared in full with the expected lines; plan edits keep every other byte.
 - Plan and unsteady files: bridge deletion edits neither; inline-structure deletion removes plan
   breach blocks; 2D flow area deletion removes plan `UNET D2 Name=` sections. Unsteady boundary
   conditions and initial storage elevations are refused, not edited: remove them with

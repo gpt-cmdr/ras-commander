@@ -471,6 +471,9 @@ Inline structures are exposed through the public `GeomInlineWeir`,
   geometry names a removed station. After the geometry write, it removes plan
   breach blocks at those stations and leaves a unique `.bak` of each edited
   plan. `Initial RRR Elev=` records name a cross section and are not edited.
+  The geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+  file comes back as CRLF; plan files keep every byte outside the removed
+  blocks.
 
 ### Bridge Methods
 
@@ -699,7 +702,8 @@ Bridge geometry authoring (deck profiles, piers, abutments, approach sections).
   cross sections stay. It raises before writing when a block contains a record
   outside bridge/culvert grammar or when any record of a plan or unsteady flow
   file used with this geometry names a removed station. Plan and unsteady files
-  are not edited. Returns the geometry backup path.
+  are not edited. Returns the geometry backup path. The geometry is rewritten
+  with CRLF line endings, so an LF or mixed-ending file comes back as CRLF.
 
 ## GeomBcLines
 
@@ -937,7 +941,11 @@ Storage area and 2D flow area geometry parsing and writing.
   removed perimeter unless `delete_breaklines=True`. A breakline that also
   intersects a remaining 2D area is always refused. After the geometry write, it
   removes the areas' `UNET D2 Name=` option sections from plans that use the
-  geometry and leaves a unique `.bak` of each edited plan.
+  geometry and leaves a unique `.bak` of each edited plan. A section runs over
+  every following `UNET D2` record; an unknown record there is refused with
+  its file and line. The geometry is rewritten with CRLF line endings, so an
+  LF or mixed-ending file comes back as CRLF; plan files keep every byte
+  outside the removed sections.
 - `get_2d_flow_areas(geom_file)` - List 2D flow areas with settings
 - `get_2d_flow_area_settings(geom_file)` - Read 2D flow area computation settings
 - `set_2d_flow_area_settings(geom_file, area_name, **settings)` - Write 2D flow area settings (subgrid sampling, composite classification)

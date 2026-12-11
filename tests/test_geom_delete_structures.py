@@ -356,3 +356,244 @@ def test_delete_2d_flow_area_refuses_g10_references(bald_eagle_project, tmp_path
         with pytest.raises(ValueError, match=message):
             GeomStorage.delete_2d_flow_areas(geom_file, names)
     assert geom_file.read_bytes() == original
+
+
+# --- Plan option sections, failed plan writes, descriptions, exact geometry writes ---
+
+PLAN_FIXTURE = Path(__file__).parent / "fixtures" / "plan_output_intervals" / "UPGU1.p01"
+
+
+def _ready_to_delete_193_194(files: dict) -> None:
+    """Remove the g06 laterals and u07 initial storage records that name 193 and 194."""
+    GeomLateral.delete_lateral_structures(files["g06"], RIVER, REACH, ["35300", "74000"])
+    initial = RasUnsteady.get_initial_conditions(files["u07"])
+    keep = initial[~((initial["type"] == "storage") & initial["area_name"].isin(["193", "194"]))]
+    RasUnsteady.set_initial_conditions(files["u07"], keep, auto_set_method=False)
+
+
+def _d2_sections(data: bytes):
+    """Split plan bytes into (head, {area: section lines}, tail) at the UNET D2 Name sections."""
+    lines = data.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.startswith(b"UNET D2 Name=")]
+    end = starts[-1] + 1
+    while end < len(lines) and lines[end].startswith(b"UNET D2 "):
+        end += 1
+    bounds = starts + [end]
+    sections = {
+        lines[a].split(b"=", 1)[1].strip().decode(): lines[a:b] for a, b in zip(bounds, bounds[1:])
+    }
+    return lines[:starts[0]], sections, lines[end:]
+
+
+def _new_backups(folder: Path, existing: set) -> dict:
+    """Map each source file name to its backup created since ``existing`` was taken."""
+    created = set(folder.glob("*.bak*")) - existing
+    return {path.name.split(".bak")[0]: path for path in created}
+
+
+def _fail_plan_writes(monkeypatch, module, failing_name: str, calls: list) -> None:
+    real = module._replace_ras_bytes
+
+    def replace(path, data):
+        calls.append(Path(path).name)
+        if Path(path).name == failing_name:
+            raise OSError(f"simulated write failure on {failing_name}")
+        real(path, data)
+
+    monkeypatch.setattr(module, "_replace_ras_bytes", replace)
+
+
+def test_plan_2d_section_spans_every_unet_d2_record():
+    # The fixture's section mixes table keys with records the option table does
+    # not model (turbulence, iterative solver) and ends at UNET D1D2 MaxIter.
+    _, texts = GeomLateral._read_model_lines(PLAN_FIXTURE)
+    (start,) = [i for i, text in enumerate(texts) if text.startswith("UNET D2 Name=")]
+    name = texts[start].split("=", 1)[1]
+    spans = GeomStorage._plan_2d_area_spans(texts, {name}, PLAN_FIXTURE)
+    assert spans == [(start, start + 26, name)]
+    section = texts[start:start + 26]
+    assert "UNET D2 Turbulence Formulation=None" in section
+    assert section[-1].startswith("UNET D2 Convergence Tolerance=")
+    assert texts[start + 26].startswith("UNET D1D2 MaxIter=")
+
+
+@pytest.mark.parametrize(
+    "order", [("193", "LockHaven", "194"), ("LockHaven", "193", "194")],
+    ids=["before_kept_area_and_last", "last_two"],
+)
+def test_delete_2d_flow_areas_removes_whole_plan_sections(bald_eagle_project, tmp_path, order):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_to_delete_193_194(files)
+    head, sections, tail = _d2_sections(files["p13"].read_bytes())
+    (fixture_section,) = _d2_sections(PLAN_FIXTURE.read_bytes())[1].values()
+    body = [line.rstrip(b"\r\n") + b"\r\n" for line in fixture_section[1:]]
+    assert any(line.startswith(b"UNET D2 Turbulence Formulation=") for line in body)
+    assert any(line.startswith(b"UNET D2 ILUT Tolerance=") for line in body)
+    for name in ("193", "194"):
+        sections[name] = sections[name][:1] + body
+    plan_bytes = b"".join(head + [line for name in order for line in sections[name]] + tail)
+    files["p13"].write_bytes(plan_bytes)
+    existing = set(tmp_path.glob("*.bak*"))
+
+    GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+
+    assert files["p13"].read_bytes() == b"".join(head + sections["LockHaven"] + tail)
+    assert _new_backups(tmp_path, existing)[files["p13"].name].read_bytes() == plan_bytes
+
+
+@pytest.mark.parametrize("extra, offset", [
+    (b"UNET D2 Future Option=1\r\n", 5),  # unknown per-area key inside the section
+    (b"Plan Note=1\r\n", 17),             # foreign record before the section ends
+])
+def test_delete_2d_flow_areas_refuses_unknown_plan_section_record(
+    bald_eagle_project, tmp_path, extra, offset
+):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_to_delete_193_194(files)
+    lines = files["p13"].read_bytes().splitlines(keepends=True)
+    index = lines.index(b"UNET D2 Name=194\r\n") + offset
+    lines.insert(index, extra)
+    files["p13"].write_bytes(b"".join(lines))
+    before = {path: path.read_bytes() for path in files.values()}
+    existing = set(tmp_path.glob("*.bak*"))
+
+    with pytest.raises(ValueError, match=rf"BaldEagleDamBrk\.p13 line {index + 1}: unrecognized record"):
+        GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+    assert {path: path.read_bytes() for path in files.values()} == before
+    assert not _new_backups(tmp_path, existing)
+
+
+def test_delete_inline_structure_restores_files_when_second_plan_write_fails(
+    bald_eagle_project, tmp_path, monkeypatch
+):
+    import ras_commander.geom._node_delete as node_delete
+
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    files["u07"].unlink()
+    second = tmp_path / "BaldEagleDamBrk.p14"
+    shutil.copy2(files["p13"], second)
+    model = [files["g06"], files["p13"], second]
+    before = {path.name: path.read_bytes() for path in model}
+    existing = set(tmp_path.glob("*.bak*"))
+    calls = []
+    _fail_plan_writes(monkeypatch, node_delete, second.name, calls)
+
+    with pytest.raises(OSError, match="simulated write failure"):
+        GeomInlineWeir.delete_inline_structures(files["g06"], RIVER, REACH, ["81454"])
+
+    assert calls == [files["p13"].name, second.name, files["p13"].name]
+    assert {path.name: path.read_bytes() for path in model} == before
+    backups = _new_backups(tmp_path, existing)
+    assert sorted(backups) == sorted(before)
+    assert {name: path.read_bytes() for name, path in backups.items()} == before
+
+
+def test_delete_2d_flow_areas_restores_files_when_second_plan_write_fails(
+    bald_eagle_project, tmp_path, monkeypatch
+):
+    import ras_commander._ras_text as ras_text
+
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_to_delete_193_194(files)
+    second = tmp_path / "BaldEagleDamBrk.p14"
+    shutil.copy2(files["p13"], second)
+    model = [files["g06"], files["p13"], second, files["u07"]]
+    before = {path.name: path.read_bytes() for path in model}
+    existing = set(tmp_path.glob("*.bak*"))
+    calls = []
+    _fail_plan_writes(monkeypatch, ras_text, second.name, calls)
+
+    with pytest.raises(OSError, match="simulated write failure"):
+        GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+
+    assert calls == [files["p13"].name, second.name, files["p13"].name]
+    assert {path.name: path.read_bytes() for path in model} == before
+    backups = _new_backups(tmp_path, existing)
+    assert sorted(backups) == sorted([files["g06"].name, files["p13"].name, second.name])
+    assert all(path.read_bytes() == before[name] for name, path in backups.items())
+
+
+def _two_reach_geometry(g10: bytes, station: str):
+    """Copy the g10 reach as a second reach and put a record-like description in one bridge.
+
+    Returns the lines and the ``[start, end)`` ranges of the bridge block at
+    ``station`` in each reach. The Lock Haven bridge gets a description whose
+    text is a ``River Reach=`` record naming the copied reach.
+    """
+    terminators = tuple(t.encode() for t in GeomLateral.LATERAL_BLOCK_TERMINATORS)
+    lines = g10.splitlines(keepends=True)
+    (reach,) = [i for i, line in enumerate(lines) if line.startswith(b"River Reach=")]
+    end = next(i for i in range(reach + 1, len(lines)) if lines[i].startswith(terminators))
+    other = f"River Reach={RIVER:<16},{'Other Reach':<16}\r\n".encode()
+    lines[end:end] = [other] + lines[reach + 1:end]
+
+    def block(first: int):
+        header = _node_header("3", station)
+        start = next(i for i in range(first, len(lines)) if lines[i].startswith(header))
+        stop = next(i for i in range(start + 1, len(lines))
+                    if lines[i].startswith((NODE_PREFIX, *terminators)))
+        return start, stop
+
+    start, stop = block(reach)
+    lines[start + 1:start + 1] = [b"BEGIN DESCRIPTION:\r\n", other, b"END DESCRIPTION:\r\n"]
+    return lines, (start, stop + 3), block(end + 3)
+
+
+def test_delete_bridges_ignores_record_text_in_descriptions(bald_eagle_project, tmp_path):
+    g10 = _copy(bald_eagle_project, tmp_path, ("g10",))["g10"].read_bytes()
+    lines, lock_haven, other = _two_reach_geometry(g10, "36737")
+    constructed = b"".join(lines)
+    assert lines[lock_haven[0] + 2].startswith(b"River Reach=")
+    assert other[0] > lock_haven[1]
+
+    for reach, (start, end) in ((REACH, lock_haven), ("Other Reach", other)):
+        geom_file = tmp_path / reach.replace(" ", "_") / "BaldEagleDamBrk.g10"
+        geom_file.parent.mkdir()
+        geom_file.write_bytes(constructed)
+        GeomBridge.delete_bridges(geom_file, RIVER, reach, ["36737"])
+        assert geom_file.read_bytes() == b"".join(lines[:start] + lines[end:])
+
+    # An unterminated description has no known extent: refuse before writing.
+    unterminated = tmp_path / "unterminated" / "BaldEagleDamBrk.g10"
+    unterminated.parent.mkdir()
+    unterminated.write_bytes(b"".join(lines[:lock_haven[0] + 3] + lines[lock_haven[0] + 4:]))
+    before = unterminated.read_bytes()
+    with pytest.raises(ValueError, match=rf"line {lock_haven[0] + 2}: BEGIN DESCRIPTION has no END"):
+        GeomBridge.delete_bridges(unterminated, RIVER, REACH, ["36737"])
+    assert unterminated.read_bytes() == before
+    assert not list(unterminated.parent.glob("*.bak*"))
+
+
+def test_delete_2d_flow_areas_ignores_record_text_in_descriptions(bald_eagle_project, tmp_path):
+    files = _copy(bald_eagle_project, tmp_path, ("g06", "p13", "u07"))
+    _ready_to_delete_193_194(files)
+    lines = files["g06"].read_bytes().splitlines(keepends=True)
+    (begin,) = [i for i, line in enumerate(lines) if line.startswith(b"BEGIN DESCRIPTION")]
+    record_text = b"Storage Area=193,0,0\r\n"
+    lines.insert(begin + 1, record_text)
+    with_description = b"".join(lines)
+    files["g06"].write_bytes(with_description)
+
+    GeomStorage.delete_2d_flow_areas(files["g06"], ["193", "194"])
+
+    assert files["g06"].read_bytes() == _without_areas(with_description, ["193", "194"])
+    assert record_text in files["g06"].read_bytes()
+
+
+def test_delete_rejects_a_geometry_write_that_differs(bald_eagle_project, tmp_path, monkeypatch):
+    from ras_commander.geom.GeomParser import GeomParser
+
+    geom_file = _copy(bald_eagle_project, tmp_path, ("g10",))["g10"]
+    original = geom_file.read_bytes()
+    real = GeomParser.safe_write_geometry
+
+    def write_then_corrupt(path, lines, *args, **kwargs):
+        backup = real(path, lines, *args, **kwargs)
+        data = Path(path).read_bytes()
+        Path(path).write_bytes(data.replace(b"Bridge Culvert-", b"Bridge Culvert+", 1))
+        return backup
+
+    monkeypatch.setattr(GeomParser, "safe_write_geometry", staticmethod(write_then_corrupt))
+    with pytest.raises(IOError, match="differs from the expected content"):
+        GeomBridge.delete_bridges(geom_file, RIVER, REACH, ["36737"])
+    assert geom_file.read_bytes() == original

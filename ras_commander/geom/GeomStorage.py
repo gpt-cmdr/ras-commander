@@ -390,26 +390,65 @@ class GeomStorage:
                 "refusing to infer the block extent"
             )
 
+    # Per-area records HEC-RAS writes inside a plan's ``UNET D2 Name=`` section
+    # that RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS does not model (iterative solver,
+    # turbulence and advanced convergence settings in the HEC-RAS example plans).
+    _PLAN_2D_AREA_EXTRA_KEYS = frozenset({
+        "UNET D2 Minimum Iterations",
+        "UNET D2 Maximum Iterations",
+        "UNET D2 Restart Number",
+        "UNET D2 Relaxation Coeff",
+        "UNET D2 SOR Precondition Iterations",
+        "UNET D2 ILUT Maximum Fill",
+        "UNET D2 ILUT Tolerance",
+        "UNET D2 Convergence Tolerance",
+        "UNET D2 Turbulence Formulation",
+        "UNET D2 Advanced Convergence",
+        "UNET D2 WS Max Tol",
+        "UNET D2 WS RMS Tol",
+        "UNET D2 WS Stall Tol",
+    })
+    # Plan-level records that may follow the last area's section.
+    _PLAN_2D_SECTION_FOLLOWERS = ("UNET D1D2 ", "PS ")
+
     @staticmethod
-    def _plan_2d_area_spans(texts: List[str], requested: set) -> List[tuple]:
+    def _plan_2d_area_spans(
+        texts: List[str], requested: set, source: Union[str, Path] = "plan file",
+    ) -> List[tuple]:
         """Return ``(start, end, name)`` for plan ``UNET D2 Name=`` sections of requested areas.
 
-        A section is the name line and the per-area option records that follow
-        it without interruption.
+        A section is the name line and every following ``UNET D2`` record up
+        to the next ``UNET D2 Name=`` line. It must end there, at the end of
+        the file, or at a ``UNET D1D2``/``PS`` plan record. A ``UNET D2`` key
+        outside the known per-area set, or any other record before the section
+        ends, raises ``ValueError`` naming ``source`` and the line, so no part
+        of a deleted section can be left behind.
         """
         from ..RasPlan import RasPlan
 
-        area_keys = {
+        known = {
             meta["plan_key"] for meta in RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS.values()
-        }
+        } | GeomStorage._PLAN_2D_AREA_EXTRA_KEYS
+        label = Path(source).name if isinstance(source, Path) else source
         spans = []
         for index, text in enumerate(texts):
             key, value = RasPlan._split_plan_key_value(text)
             if key != "UNET D2 Name" or value not in requested:
                 continue
             end = index + 1
-            while end < len(texts) and RasPlan._split_plan_key_value(texts[end])[0] in area_keys:
-                end += 1
+            while end < len(texts):
+                key = RasPlan._split_plan_key_value(texts[end])[0] or ""
+                if key == "UNET D2 Name":
+                    break
+                if key.startswith("UNET D2 ") and key in known:
+                    end += 1
+                    continue
+                if key.startswith(GeomStorage._PLAN_2D_SECTION_FOLLOWERS):
+                    break
+                raise ValueError(
+                    f"{label} line {end + 1}: unrecognized record {texts[end][:60]!r} in the "
+                    f"'UNET D2 Name={value}' section; refusing to infer the section extent"
+                )
             spans.append((index, end, value))
         return spans
 
@@ -472,9 +511,22 @@ class GeomStorage:
 
         After the geometry write succeeds and is rechecked, the method removes
         the per-area ``UNET D2 Name=`` option sections for the removed areas
-        from plans beside the geometry that use it. Plan bytes outside those
-        sections are preserved, and each edited plan receives a unique
-        ``.bak`` backup. The project file and ``.rasmap`` are not edited.
+        from plans beside the geometry that use it. A section runs from its
+        ``UNET D2 Name=`` line over every following ``UNET D2`` record to the
+        next area, the end of the file or a ``UNET D1D2``/``PS`` record. A
+        record there that is not a known per-area option raises, naming the
+        plan file and line, before anything is written. Plan bytes outside
+        those sections are preserved, and each edited plan receives a unique
+        ``.bak`` backup. If a plan write fails, every plan already written and
+        the geometry are restored from their backups, which are kept. The
+        project file and ``.rasmap`` are not edited.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text. The written
+        file must equal the expected lines exactly, or it is restored from
+        the backup and ``IOError`` is raised.
 
         Reinitialize any loaded project to refresh its geometry metadata, and
         preprocess the geometry again before computing: the geometry HDF still
@@ -491,13 +543,18 @@ class GeomStorage:
 
         Raises:
             ValueError: An area is missing, ambiguous, not 2D, malformed,
-                referenced, or has breaklines that are not removed.
+                referenced, or has breaklines that are not removed; a
+                description is unterminated; or a plan option section holds an
+                unrecognized record.
+            IOError: The written geometry differs from the expected lines (it
+                is restored from the backup).
 
         Example:
             >>> GeomStorage.delete_2d_flow_areas("BaldEagleDamBrk.g06", ["193", "194"])
         """
         from .GeomLateral import GeomLateral
         from .._ras_text import _replace_ras_bytes
+        from ._node_delete import visible_records, write_geometry_exactly
 
         if isinstance(names, str) or not names or any(
             not isinstance(name, str) or not name.strip() for name in names
@@ -536,15 +593,17 @@ class GeomStorage:
                 selected[name] = start, end
             return selected
 
-        selected = locate(lines)
+        # Description text is never read as records (it is blanked, indices kept).
+        visible = visible_records(lines, path)
+        selected = locate(visible)
         if missing := requested.difference(selected):
             raise ValueError(f"2D flow area(s) absent: {sorted(missing)}")
 
-        GeomStorage._raise_if_storage_areas_referenced(lines, path, requested)
+        GeomStorage._raise_if_storage_areas_referenced(visible, path, requested)
 
         # Breaklines name no area: assign them by intersection with perimeters.
         removed_ranges = list(selected.values())
-        breakline_records = GeomStorage._breakline_records(lines)
+        breakline_records = GeomStorage._breakline_records(visible)
         if breakline_records:
             import shapely
 
@@ -596,7 +655,7 @@ class GeomStorage:
         plan_edits = []
         for plan_path, _ in plans:
             raw_lines, texts = GeomLateral._read_model_lines(plan_path)
-            spans = GeomStorage._plan_2d_area_spans(texts, requested)
+            spans = GeomStorage._plan_2d_area_spans(texts, requested, plan_path)
             if spans:
                 for start, end, _ in sorted(spans, reverse=True):
                     del raw_lines[start:end]
@@ -604,10 +663,10 @@ class GeomStorage:
 
         for start, end in sorted(removed_ranges, reverse=True):
             del lines[start:end]
-        backup = GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+        backup = write_geometry_exactly(path, lines)
 
         with path.open(encoding="utf-8", errors="surrogateescape") as stream:
-            remaining = locate(stream.readlines())
+            remaining = locate(visible_records(stream.readlines(), path))
         if remaining:
             GeomParser.rollback_geometry(path, backup)
             raise IOError(f"Geometry write did not remove 2D flow area(s) {sorted(remaining)}")

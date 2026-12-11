@@ -1072,6 +1072,13 @@ class GeomBridge:
         condition); remove that record first. Plan and unsteady files are never
         edited.
 
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text. The written
+        file must equal the expected lines exactly, or it is restored from
+        the backup and ``IOError`` is raised.
+
         Reinitialize any loaded project to refresh its geometry metadata, and
         preprocess the geometry again before computing: the geometry HDF still
         holds the removed bridges' property tables.
@@ -1088,7 +1095,10 @@ class GeomBridge:
         Raises:
             ValueError: A station is missing, is not a single Type 3 node,
                 lacks a ``Bridge Culvert-`` record, contains an unrecognized
-                record, or is named by a plan or unsteady flow record.
+                record, is named by a plan or unsteady flow record, or a
+                description is unterminated.
+            IOError: The written geometry differs from the expected lines (it
+                is restored from the backup).
 
         Example:
             >>> GeomBridge.delete_bridges(

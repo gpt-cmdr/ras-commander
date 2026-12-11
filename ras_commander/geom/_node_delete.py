@@ -5,12 +5,13 @@ The public entry points are :meth:`GeomBridge.delete_bridges` and
 :meth:`GeomLateral.delete_lateral_structures`: the block extent is proven by
 record grammar before anything is written, every external reference is
 collected first, and the geometry write is rechecked before plan files change.
+Description text is never read as records.
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-from .._ras_text import _replace_ras_bytes
+from .._ras_text import _normalize_ras_newlines, _replace_ras_bytes
 from ..LoggingConfig import get_logger
 from .GeomParser import GeomParser
 
@@ -18,6 +19,58 @@ logger = get_logger(__name__)
 
 _STATION_KEY = "Type RM Length L Ch R"
 _STATION_PREFIX = f"{_STATION_KEY} ="
+
+
+def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
+    """Return ``lines`` with description text replaced by blank lines.
+
+    Everything from ``BEGIN DESCRIPTION`` through ``END DESCRIPTION`` is
+    free text: a line such as ``River Reach=...`` inside it must neither
+    locate nor end a block. Line indices are kept, so ranges found in the
+    result apply to ``lines``. A ``BEGIN DESCRIPTION`` without an
+    ``END DESCRIPTION`` before the next ``BEGIN DESCRIPTION`` or the end of
+    the file raises ``ValueError``, because the text's extent is unknown.
+    """
+    label = Path(source).name
+    visible = list(lines)
+    begin = None
+    for index, line in enumerate(lines):
+        if begin is None:
+            if not line.startswith("BEGIN DESCRIPTION"):
+                continue
+            begin = index
+        elif line.startswith("BEGIN DESCRIPTION"):
+            raise ValueError(
+                f"{label} line {begin + 1}: BEGIN DESCRIPTION has no END DESCRIPTION before "
+                f"line {index + 1}; refusing to locate records"
+            )
+        elif line.startswith("END DESCRIPTION"):
+            begin = None
+        visible[index] = "\n"
+    if begin is not None:
+        raise ValueError(
+            f"{label} line {begin + 1}: BEGIN DESCRIPTION has no END DESCRIPTION; "
+            "refusing to locate records"
+        )
+    return visible
+
+
+def write_geometry_exactly(path: Path, lines: List[str]) -> Path:
+    """Write ``lines`` atomically and prove the whole file equals them.
+
+    The file is written with :meth:`GeomParser.safe_write_geometry`, which
+    ends every line with CRLF. Unless the result equals ``lines`` with CRLF
+    endings byte for byte, the original is restored from the backup and
+    ``IOError`` is raised. Returns the backup path.
+    """
+    expected = _normalize_ras_newlines("".join(lines)).encode("utf-8", "surrogateescape")
+    backup = GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+    if path.read_bytes() != expected:
+        GeomParser.rollback_geometry(path, backup)
+        raise IOError(
+            f"Written {path.name} differs from the expected content; restored it from {backup.name}"
+        )
+    return backup
 
 
 def _validate_node_block(
@@ -72,7 +125,11 @@ def find_node_blocks(
     record_prefixes: Tuple[str, ...],
     table_header_prefix: Optional[str] = None,
 ) -> Dict[str, Tuple[int, int]]:
-    """Locate validated node blocks of one type for requested stations in one reach."""
+    """Locate validated node blocks of one type for requested stations in one reach.
+
+    Pass ``lines`` through :func:`visible_records` first, so description text
+    can neither switch the current reach nor end a block.
+    """
     from .GeomLateral import GeomLateral
 
     reach_terminators = GeomLateral.LATERAL_BLOCK_TERMINATORS
@@ -135,9 +192,12 @@ def delete_reach_nodes(
     """Delete validated node blocks and, optionally, plan breach blocks at them.
 
     Returns the geometry backup path. Raises ``ValueError`` before any write
-    when a station is absent or ambiguous, a block is malformed, or a plan or
-    unsteady flow file bound to this geometry still names a removed station
-    (other than plan breach blocks, when ``remove_plan_breaches`` is set).
+    when a station is absent or ambiguous, a block is malformed, a description
+    is unterminated, or a plan or unsteady flow file bound to this geometry
+    still names a removed station (other than plan breach blocks, when
+    ``remove_plan_breaches`` is set). The geometry is rewritten with CRLF line
+    endings and must equal the expected lines exactly; plan files keep every
+    byte outside the removed breach blocks.
     """
     from .GeomLateral import GeomLateral
     from ..RasBreach import RasBreach
@@ -157,7 +217,7 @@ def delete_reach_nodes(
     path = Path(geom_file)
     with path.open(encoding="utf-8", errors="surrogateescape") as stream:
         lines = stream.readlines()
-    found = find_node_blocks(lines, river, reach, requested, **finder)
+    found = find_node_blocks(visible_records(lines, path), river, reach, requested, **finder)
     if missing := requested.difference(found):
         raise ValueError(f"{label} station(s) absent in {river}/{reach}: {sorted(missing)}")
 
@@ -196,10 +256,11 @@ def delete_reach_nodes(
 
     for start, end in sorted(found.values(), reverse=True):
         del lines[start:end]
-    backup = GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+    backup = write_geometry_exactly(path, lines)
 
     with path.open(encoding="utf-8", errors="surrogateescape") as stream:
-        remaining = find_node_blocks(stream.readlines(), river, reach, requested, **finder)
+        written_lines = visible_records(stream.readlines(), path)
+    remaining = find_node_blocks(written_lines, river, reach, requested, **finder)
     if remaining:
         GeomParser.rollback_geometry(path, backup)
         raise IOError(f"Geometry write did not remove {label} station(s) {sorted(remaining)}")

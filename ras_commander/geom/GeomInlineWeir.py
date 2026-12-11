@@ -152,7 +152,15 @@ class GeomInlineWeir:
         breach blocks at the removed stations, as
         :meth:`GeomLateral.delete_lateral_structures` does. Plan bytes outside
         those blocks are preserved, and each edited plan receives a unique
-        ``.bak`` backup.
+        ``.bak`` backup. If a plan write fails, every plan already written and
+        the geometry are restored from their backups, which are kept.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text. The written
+        file must equal the expected lines exactly, or it is restored from
+        the backup and ``IOError`` is raised.
 
         ``Initial RRR Elev=`` records name a cross section, not the structure,
         and are not edited. Review them with
@@ -174,7 +182,9 @@ class GeomInlineWeir:
             ValueError: A station is missing, is not a single Type 5 node,
                 lacks an ``#Inline Weir SE=`` record, contains an unrecognized
                 record, or is named by an unsteady flow record or a non-breach
-                plan record.
+                plan record, or a description is unterminated.
+            IOError: The written geometry differs from the expected lines (it
+                is restored from the backup).
 
         Example:
             >>> GeomInlineWeir.delete_inline_structures(
