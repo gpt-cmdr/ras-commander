@@ -135,6 +135,13 @@ alone does not identify a development checkout.
   endpoint raises `ValueError`. `SCHEMA_VERSION` is `1.41` for the new
   `geometry_pump_stations` contract.
 
+- **Geometry failures under Wine report the HEC-RAS error.** When
+  `RasProcess.compute_geometry()` fails under Wine on Linux, the returned error
+  was the first `error:` line on stderr, which could be Wine's
+  `error: XDG_RUNTIME_DIR is invalid…` notice instead of HEC-RAS's own message.
+  That notice is no longer treated as a native failure line, so the HEC-RAS
+  failure that follows it is reported. Success detection is unchanged.
+
 ### 0.126.0 — 2026-12-08
 
 New features since 0.125.1. Read the preprocessing and solver wait default
