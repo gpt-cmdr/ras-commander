@@ -66,6 +66,11 @@ def _without_areas(data: bytes, names) -> bytes:
                     lambda line: line.startswith(AREA_END))
 
 
+def _connections(geom_file: Path) -> pd.DataFrame:
+    """Connection inventory without its file line positions."""
+    return GeomLateral.get_connections(geom_file).drop(columns=["StartLine", "EndLine"])
+
+
 def _single_removed_run(before: bytes, after: bytes) -> bytes:
     """Return the one contiguous line run that ``after`` lacks."""
     old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
@@ -103,8 +108,8 @@ def test_delete_all_bridges(bald_eagle_project, tmp_path, geom, plans):
         GeomStorage.get_storage_areas(geom_file, exclude_2d=False),
         GeomStorage.get_storage_areas(backup, exclude_2d=False),
     )
-    pd.testing.assert_frame_equal(GeomLateral.get_connections(geom_file),
-                                  GeomLateral.get_connections(backup))
+    pd.testing.assert_frame_equal(_connections(geom_file),
+                                  _connections(backup))
     for name in plans:
         assert files[name].read_bytes() == model_bytes[name]
 
@@ -172,7 +177,8 @@ def test_delete_inline_structure(bald_eagle_project, tmp_path):
     pd.testing.assert_frame_equal(GeomBridge.get_bridges(geom_file), GeomBridge.get_bridges(backup))
     removed = _single_removed_run(plan_bytes, plan.read_bytes())
     assert removed.startswith(b"Breach Loc=Bald Eagle Cr.  ,Lock Haven      ,81454   ,")
-    assert b"Breach Loc=" not in plan.read_bytes()
+    breaches = [line for line in plan.read_bytes().splitlines() if line.startswith(b"Breach Loc=")]
+    assert breaches == [b"Breach Loc=Bald Eagle Cr.  ,Lock Haven      ,21200   ,True,                "]
     assert Path(f"{plan}.bak").read_bytes() == plan_bytes
 
     deleted = geom_file.read_bytes()
@@ -206,7 +212,7 @@ def test_delete_2d_flow_areas_with_plan_sections(bald_eagle_project, tmp_path):
 
     original, plan_bytes = geom_file.read_bytes(), plan.read_bytes()
     points = GeomStorage.get_2d_computation_points(geom_file, "LockHaven")
-    connections = GeomLateral.get_connections(geom_file)
+    connections = _connections(geom_file)
 
     backup = GeomStorage.delete_2d_flow_areas(geom_file, ["193", "194"])
 
@@ -216,7 +222,7 @@ def test_delete_2d_flow_areas_with_plan_sections(bald_eagle_project, tmp_path):
     assert sorted(areas["Name"]) == ["190", "195", "255", "LockHaven"]
     assert areas.loc[areas["Is2D"], "Name"].tolist() == ["LockHaven"]
     pd.testing.assert_frame_equal(GeomStorage.get_2d_computation_points(geom_file, "LockHaven"), points)
-    pd.testing.assert_frame_equal(GeomLateral.get_connections(geom_file), connections)
+    pd.testing.assert_frame_equal(_connections(geom_file), connections)
     pd.testing.assert_frame_equal(GeomBridge.get_bridges(geom_file), GeomBridge.get_bridges(backup))
 
     removed = _single_removed_run(plan_bytes, plan.read_bytes())
@@ -272,6 +278,68 @@ def test_delete_2d_flow_area_breaklines(bald_eagle_project, tmp_path):
     assert geom_file.read_bytes() == expected
     assert GeomStorage.get_breaklines(geom_file).empty
     assert "193" not in set(GeomStorage.get_storage_areas(geom_file, exclude_2d=False)["Name"])
+
+
+def test_single_reach_lateral_2d_shape_from_g06(bald_eagle_project, tmp_path):
+    """Derive one reach, eight bridges and one laterally coupled 2D area from g06.
+
+    Every edit is a public API call on a staged copy, in the order the
+    references require: boundary condition and initial conditions first, then
+    laterals and the connection, then the areas and the dam.
+    """
+    from ras_commander import stage_project
+
+    stage = stage_project(bald_eagle_project, tmp_path / "derived")
+    root = Path(stage.destination_root)
+    geom_file, plan, flow = (root / f"BaldEagleDamBrk.{ext}" for ext in ("g06", "p13", "u07"))
+    original = geom_file.read_bytes()
+
+    inventory = RasUnsteady.inspect_boundary_blocks(stage, unsteady_number="07")
+    dam = inventory[(inventory["river_station"].astype(str).str.strip() == "81454")]
+    assert len(dam) == 1
+    row = dam.iloc[0]
+    RasUnsteady.delete_boundary(
+        stage, unsteady_number="07", boundary_id=str(row["boundary_id"]),
+        expected_source_sha256=str(row["owner_sha256"]),
+        expected_block_sha256=str(row["block_sha256"]),
+        expected_bc_type=str(row["bc_type"]),
+        expected_location_raw=str(row["boundary_location_raw"]),
+        dry_run=False,
+    )
+    initial = RasUnsteady.get_initial_conditions(flow)
+    keep = initial[(initial["type"] == "flow")]
+    RasUnsteady.set_initial_conditions(flow, keep, auto_set_method=False)
+
+    GeomLateral.delete_lateral_structures(
+        geom_file, RIVER, REACH, ["104700", "102900", "80300", "74000", "35300", "5999", "2700"]
+    )
+    GeomLateral.delete_connection(geom_file, "LockhavenTo190")
+    GeomStorage.delete_storage_areas(geom_file, ["190", "195", "255"])
+    GeomStorage.delete_2d_flow_areas(geom_file, ["193", "194"])
+    GeomInlineWeir.delete_inline_structures(geom_file, RIVER, REACH, ["81454"])
+
+    sections = GeomCrossSection.get_cross_sections(geom_file)
+    assert sections["Type"].value_counts().to_dict() == {1: 192, 3: 8, 6: 4}
+    assert set(sections.loc[sections.Type == 6, "RS"]) == {"23100", "21200", "14800", "11950"}
+    assert len(GeomBridge.get_bridges(geom_file)) == 8
+    assert GeomInlineWeir.get_weirs(geom_file).empty
+    assert GeomLateral.get_connections(geom_file).empty
+    areas = GeomStorage.get_storage_areas(geom_file, exclude_2d=False)
+    assert areas["Name"].tolist() == ["LockHaven"] and areas["Is2D"].tolist() == [True]
+    pd.testing.assert_frame_equal(
+        GeomStorage.get_2d_computation_points(geom_file, "LockHaven"),
+        GeomStorage.get_2d_computation_points(bald_eagle_project / "BaldEagleDamBrk.g06", "LockHaven"),
+    )
+    # The levee breach on the kept lateral RS 21200 stays; the dam breach is gone.
+    assert [line for line in plan.read_bytes().splitlines() if line.startswith(b"Breach Loc=")] == [
+        b"Breach Loc=Bald Eagle Cr.  ,Lock Haven      ,21200   ,True,                "
+    ]
+    assert plan.read_bytes().count(b"UNET D2 Name=") == 1
+    flow_text = flow.read_bytes()
+    assert b"81454" not in flow_text and b"Initial Storage Elev=" not in flow_text
+    # Every surviving geometry line is an original line, in the original order.
+    kept = iter(original.splitlines(keepends=True))
+    assert all(line in kept for line in geom_file.read_bytes().splitlines(keepends=True))
 
 
 def test_delete_2d_flow_area_refuses_g10_references(bald_eagle_project, tmp_path):
