@@ -183,3 +183,12 @@ def test_missing_block_requires_opt_in_and_valid_method(tmp_path, caplog):
     with pytest.raises(ValueError, match="Unknown Non-Newtonian method"):
         RasUnsteady.set_non_newtonian_method(flow, "invalid", create_if_missing=True)
     assert flow.read_bytes() == _GREENFIELD
+
+
+@pytest.mark.parametrize("bad_value", [True, False, "30", "0.7"])
+@pytest.mark.parametrize("param", ["cv", "max_cv"])
+def test_non_real_and_bool_concentrations_rejected(existing_flow, param, bad_value):
+    before = existing_flow.read_bytes()
+    with pytest.raises(ValueError, match=f"{param} must be a finite percent from 0 to 100"):
+        RasUnsteady.set_non_newtonian_concentration(existing_flow, **{param: bad_value})
+    assert existing_flow.read_bytes() == before

@@ -1290,7 +1290,12 @@ class RasUnsteady:
 
         concentrations = (("cv", cv), ("max_cv", max_cv))
         for name, value in concentrations:
-            if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)
+                or not 0 <= value <= 100
+            ):
                 raise ValueError(f"{name} must be a finite percent from 0 to 100. Got {value!r}.")
 
         if bulking_method is not None:
