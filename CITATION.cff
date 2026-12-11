@@ -2,19 +2,26 @@ cff-version: 1.2.0
 message: >-
   If you use RAS Commander, please consider citing the library. Citations
   recognize RAS Commander and its contributors and support continued
-  open-source development.
+  open-source development. RAS Commander was created by William M.
+  Katzenmeyer, P.E., C.F.M., and is developed with the LLM Forward Civil
+  Engineering approach (https://clbengineering.com/llm-forward): generalizable,
+  open-source, inspectable APIs that expose the underlying complexity of
+  HEC-RAS to power users, with a licensed engineer in responsible charge.
 title: RAS Commander
 type: software
 authors:
   - family-names: Katzenmeyer
     given-names: William M.
     affiliation: CLB Engineering Corporation
-    orcid: https://orcid.org/0009-0003-2907-1906
+    orcid: https://orcid.org/0009-0009-3288-8204
 abstract: >-
   RAS Commander is an open-source Python library for reproducible HEC-RAS
   automation, project inspection, execution, and results analysis.
 version: 0.126.0
+date-released: 2026-12-09
 license: MIT
+# After the GitHub-Zenodo integration mints the archive DOI for the
+# submission release, add:  doi: 10.5281/zenodo.NNNNNNN
 repository-code: https://github.com/gpt-cmdr/ras-commander
 url: https://rascommander.info/ras/
 keywords:
