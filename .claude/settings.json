@@ -6,7 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,subprocess,runpy,sys; root=subprocess.check_output(['git','rev-parse','--show-toplevel'], text=True).strip(); sys.argv=['hook_dispatch.py']+sys.argv[1:]; runpy.run_path(str(pathlib.Path(root,'scripts','agent_hooks','hook_dispatch.py')), run_name='__main__')\" SessionStart",
+            "command": "python",
+            "args": [
+              "-I",
+              "-S",
+              "${CLAUDE_PROJECT_DIR}/scripts/agent_hooks/hook_dispatch.py",
+              "SessionStart"
+            ],
             "timeout": 10
           }
         ]
@@ -14,11 +20,17 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "Bash|PowerShell|Edit|MultiEdit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,subprocess,runpy,sys; root=subprocess.check_output(['git','rev-parse','--show-toplevel'], text=True).strip(); sys.argv=['hook_dispatch.py']+sys.argv[1:]; runpy.run_path(str(pathlib.Path(root,'scripts','agent_hooks','hook_dispatch.py')), run_name='__main__')\" PreToolUse",
+            "command": "python",
+            "args": [
+              "-I",
+              "-S",
+              "${CLAUDE_PROJECT_DIR}/scripts/agent_hooks/hook_dispatch.py",
+              "PreToolUse"
+            ],
             "timeout": 10
           }
         ]
@@ -26,11 +38,17 @@
     ],
     "PermissionRequest": [
       {
-        "matcher": "*",
+        "matcher": "Bash|PowerShell|Edit|MultiEdit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,subprocess,runpy,sys; root=subprocess.check_output(['git','rev-parse','--show-toplevel'], text=True).strip(); sys.argv=['hook_dispatch.py']+sys.argv[1:]; runpy.run_path(str(pathlib.Path(root,'scripts','agent_hooks','hook_dispatch.py')), run_name='__main__')\" PermissionRequest",
+            "command": "python",
+            "args": [
+              "-I",
+              "-S",
+              "${CLAUDE_PROJECT_DIR}/scripts/agent_hooks/hook_dispatch.py",
+              "PermissionRequest"
+            ],
             "timeout": 10
           }
         ]
