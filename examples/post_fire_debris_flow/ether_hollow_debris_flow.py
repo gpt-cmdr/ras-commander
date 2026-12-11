@@ -248,9 +248,9 @@ def main() -> int:
                     help="HEC-RAS computation interval; small to keep Courant in "
                          "check on the steep 33 ft mesh (5SEC went unstable)")
     ap.add_argument("--equation-set", choices=["SWE-ELM", "DWE"], default="SWE-ELM",
-                    help="2D equation set. Full Momentum (SWE-ELM) is REQUIRED for "
-                         "non-Newtonian/mobile-bed debris flow — Diffusion Wave (DWE) "
-                         "drops the inertial terms and is not applicable here.")
+                    help="2D equation set. HEC-RAS applies the non-Newtonian rheology with "
+                         "either one; Diffusion Wave (DWE) omits the inertial terms that "
+                         "Full Momentum (SWE-ELM) keeps, so peak values differ.")
     ap.add_argument("--yields", default="700,2500",
                     help="comma list of Bingham yield stresses (Pa) to run as NN "
                          "variants, alongside a clear-water baseline")
@@ -679,8 +679,8 @@ def main() -> int:
                 f"Simulation Date=01JAN2000,0000,{end}\n"
                 f"Computation Interval={args.comp_interval}\nOutput Interval=1MIN\n"
                 "Instantaneous Interval=1MIN\nMapping Interval=1MIN\n"
-                # 2D equation set: 1 = SWE-ELM (Full Momentum), required for
-                # non-Newtonian debris flow; 0 = Diffusion Wave (not applicable).
+                # 2D equation set: 1 = SWE-ELM (Full Momentum);
+                # 0 = Diffusion Wave, which omits the inertial terms.
                 f"UNET D2 Equation= {1 if args.equation_set == 'SWE-ELM' else 0} \n",
                 encoding="utf-8")
             print(f"\n[run] === variant {vname} (nn={nn}) ===")
