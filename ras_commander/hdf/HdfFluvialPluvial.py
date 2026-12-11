@@ -849,8 +849,7 @@ class HdfFluvialPluvial:
                     shapely.normalize(final_regions_gdf.geometry.values), crs=final_regions_gdf.crs
                 )
 
-                seen_states = set()
-                max_passes = None
+                prev_components = None
                 total_fluvial = 0
                 total_pluvial = 0
                 passes = 0
@@ -861,11 +860,17 @@ class HdfFluvialPluvial:
                     exploded = exploded.set_geometry(
                         shapely.normalize(exploded.geometry.values), crs=exploded.crs
                     )
+                    curr_components = len(exploded)
+                    if prev_components is not None and curr_components >= prev_components:
+                        raise RuntimeError(
+                            "Area-filter absorption invariant violated: polygon component count "
+                            f"did not strictly decrease on pass {passes} "
+                            f"({prev_components} -> {curr_components})."
+                        )
+
                     exploded['area_acres'] = (
                         exploded.geometry.area * square_metres_per_native_area / 4046.8564224
                     )
-                    if max_passes is None:
-                        max_passes = len(exploded) + 2
 
                     mask_fluvial, mask_pluvial = HdfFluvialPluvial._find_reclassifiable_small_polygons(
                         exploded, min_polygon_area_acres
@@ -876,24 +881,7 @@ class HdfFluvialPluvial:
                     if n_fluvial == 0 and n_pluvial == 0:
                         break
 
-                    state_key = tuple(
-                        sorted(
-                            (
-                                str(mesh_name),
-                                str(cls),
-                                geom.wkb,
-                            )
-                            for mesh_name, cls, geom in zip(
-                                exploded['mesh_name'],
-                                exploded['classification'],
-                                exploded.geometry,
-                            )
-                        )
-                    )
-                    if state_key in seen_states or passes >= max_passes:
-                        break
-                    seen_states.add(state_key)
-
+                    prev_components = curr_components
                     passes += 1
                     total_fluvial += n_fluvial
                     total_pluvial += n_pluvial

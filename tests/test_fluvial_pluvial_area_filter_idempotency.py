@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import shapely
-from shapely.geometry import Polygon, box
+from shapely.geometry import Point, Polygon, box
 
 from ras_commander.hdf import HdfFluvialPluvial, HdfMesh, HdfResultsMesh
 
@@ -352,8 +352,8 @@ def test_area_filter_is_presentation_invariant_and_idempotent(empty_hdf, monkeyp
 
 
 def test_exact_acreage_threshold_normalization_idempotency(empty_hdf, monkeypatch):
-    """Audit 35 regression: ring normalization must not push a component across the exact
-    acreage threshold after the final eligibility check (byte-identical WKB idempotency)."""
+    """Ring normalization must not push a component across the exact acreage threshold
+    after the final eligibility check (byte-identical WKB idempotency)."""
     x = 87.17928677525094
     y = 32.16114551584361
     z = 96.72938401962901
@@ -385,3 +385,55 @@ def test_exact_acreage_threshold_normalization_idempotency(empty_hdf, monkeypatc
     twice = HdfFluvialPluvial._swap_small_polygons(once, threshold)
     _assert_frames_equal(twice, once)
     assert set(once["classification"]) == {"pluvial"}
+
+
+def test_long_alternating_chain_with_large_untouched_ring_bounded_memory():
+    """Multi-pass chain absorption must converge cleanly and idempotently without
+    retaining per-pass WKB snapshots of large unchanged geometries."""
+    geoms = [box(-100, 0, 0, 100)]
+    classes = ["pluvial"]
+    for i in range(64):
+        geoms.append(box(i, 0, i + 1, 1))
+        classes.append("fluvial" if i % 2 == 0 else "pluvial")
+    geoms.append(Point(0, 500).buffer(50, quad_segs=2000))
+    classes.append("ambiguous")
+
+    frame = (
+        gpd.GeoDataFrame(
+            {"mesh_name": ["M"] * len(geoms), "classification": classes},
+            geometry=geoms,
+            crs=3857,
+        )
+        .dissolve(by=["mesh_name", "classification"], aggfunc="first")
+        .reset_index()
+    )
+
+    once = HdfFluvialPluvial._swap_small_polygons(frame, min_polygon_area_acres=1.0)
+    twice = HdfFluvialPluvial._swap_small_polygons(once, min_polygon_area_acres=1.0)
+    _assert_frames_equal(twice, once)
+    out_map = _regions(once)
+    assert set(out_map) == {("M", "pluvial"), ("M", "ambiguous")}
+    assert abs(once.geometry.area.sum() - frame.geometry.area.sum()) < 1e-6
+
+
+def test_non_decreasing_component_count_raises_instead_of_silent_return(monkeypatch):
+    """If an absorption pass ever fails to reduce the total polygon component count,
+    the filter must raise RuntimeError rather than silently returning an unconverged frame."""
+    frame = gpd.GeoDataFrame(
+        {"mesh_name": ["M", "M"], "classification": ["fluvial", "pluvial"]},
+        geometry=[box(0, 0, 10, 10), box(100, 100, 300, 300)],
+        crs=3857,
+    )
+
+    def _force_isolated_flip(exploded, min_area):
+        fluvial_mask = exploded["classification"] == "fluvial"
+        pluvial_mask = pd.Series(False, index=exploded.index)
+        return fluvial_mask, pluvial_mask
+
+    monkeypatch.setattr(
+        HdfFluvialPluvial,
+        "_find_reclassifiable_small_polygons",
+        staticmethod(_force_isolated_flip),
+    )
+    with pytest.raises(RuntimeError, match="component count did not strictly decrease"):
+        HdfFluvialPluvial._swap_small_polygons(frame, min_polygon_area_acres=1.0)
