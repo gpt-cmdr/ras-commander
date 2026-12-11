@@ -1188,6 +1188,18 @@ class RasUnsteady:
         )
 
     @staticmethod
+    def _has_non_newtonian_block(lines: List[str], unsteady_file: Path) -> bool:
+        """Return whether the file has a Non-Newtonian block; log a warning if not."""
+        if any(line.startswith('Non-Newtonian Method=') for line in lines):
+            return True
+        logger.warning(
+            "No Non-Newtonian block found in %s; nothing was changed. Call "
+            "set_non_newtonian_method(..., create_if_missing=True) first.",
+            unsteady_file.name,
+        )
+        return False
+
+    @staticmethod
     @log_call
     def get_non_newtonian_concentration(
         unsteady_number_or_path: Union[str, Path],
@@ -1330,6 +1342,8 @@ class RasUnsteady:
         )
         with open(unsteady_file, 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
+        if not RasUnsteady._has_non_newtonian_block(lines, unsteady_file):
+            return
 
         for i, line in enumerate(lines):
             if cv is not None and line.startswith('Non-Newtonian Constant Vol Conc='):
@@ -1533,6 +1547,8 @@ class RasUnsteady:
         )
         with open(unsteady_file, 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
+        if not RasUnsteady._has_non_newtonian_block(lines, unsteady_file):
+            return
 
         for i, line in enumerate(lines):
             if yield_method is not None and line.startswith('Non-Newtonian Yield Method='):
@@ -1646,6 +1662,8 @@ class RasUnsteady:
         )
         with open(unsteady_file, 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
+        if not RasUnsteady._has_non_newtonian_block(lines, unsteady_file):
+            return
 
         for i, line in enumerate(lines):
             if line.startswith('Herschel-Bulkley Coef='):
@@ -1877,6 +1895,8 @@ class RasUnsteady:
         )
         with open(unsteady_file, 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
+        if not RasUnsteady._has_non_newtonian_block(lines, unsteady_file):
+            return
 
         for i, line in enumerate(lines):
             if clastic_method is not None and line.startswith('Clastic Method='):

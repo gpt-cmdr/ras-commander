@@ -207,3 +207,21 @@ def test_initialized_block_matches_gui_fixture_slice_and_rejects_bool_method(tmp
 
     with pytest.raises(ValueError, match="method must be int or str"):
         RasUnsteady.set_non_newtonian_method(flow, True)
+
+
+@pytest.mark.parametrize(("setter", "kwargs"), [
+    (RasUnsteady.set_non_newtonian_concentration, {"cv": 70.0}),
+    (RasUnsteady.set_non_newtonian_shear, {"user_yield": 700.0}),
+    (RasUnsteady.set_non_newtonian_herschel_bulkley, {"k": 2.0}),
+    (RasUnsteady.set_non_newtonian_clastic, {"ds": 0.5}),
+])
+def test_parameter_setters_warn_when_the_block_is_missing(tmp_path, caplog, setter, kwargs):
+    caplog.set_level("INFO")
+    flow = tmp_path / "greenfield.u01"
+    flow.write_bytes(_GREENFIELD)
+
+    setter(flow, **kwargs)
+
+    assert flow.read_bytes() == _GREENFIELD
+    assert any("create_if_missing=True" in message for message in caplog.messages)
+    assert not any(message.startswith("Set ") for message in caplog.messages)

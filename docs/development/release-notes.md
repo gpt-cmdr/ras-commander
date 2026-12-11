@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
+  without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
+  `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
+  success. They now log a warning. Call
+  `set_non_newtonian_method(..., create_if_missing=True)` first to add the block.
+
 - **Initial condition lines keep HEC-RAS widths and every station decimal.**
   `InitialConditions.create_ic_line()` and `write_initial_conditions()`, used by
   `RasUnsteady.set_initial_conditions()`, pad river, reach and area names to 16
