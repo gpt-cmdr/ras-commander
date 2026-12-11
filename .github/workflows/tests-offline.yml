@@ -61,6 +61,13 @@ jobs:
       - name: Install ras-commander, the offline-test extras, and the test runner
         run: python -m pip install -e ".[full,precip,usgs,remote-all,gui]" setuptools h5netcdf nbconvert "pytest>=8,<9" pytest-xdist
 
+      # pywin32 writes its COM cache (dicts.dat) on first import. When every
+      # pytest worker imports win32com.client at once, one worker can read the
+      # file while another has created it empty, and collection fails with
+      # EOFError. Importing it once here writes the cache before any worker starts.
+      - name: Create the pywin32 COM cache before the parallel run
+        run: python -c "import win32com.client"
+
       - name: Run offline test tier (parallel)
         run: >-
           python -B -m pytest tests
