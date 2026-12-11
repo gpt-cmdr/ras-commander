@@ -59,20 +59,25 @@ def visible_records(lines: List[str], source: Union[str, Path]) -> List[str]:
     return visible
 
 
-def write_geometry_exactly(path: Path, lines: List[str]) -> Path:
+def write_geometry_exactly(
+    path: Path, lines: List[str], *, create_backup: bool = True
+) -> Optional[Path]:
     """Write ``lines`` atomically and prove the whole file equals them.
 
     The file is written with :meth:`GeomParser.safe_write_geometry`, which
     ends every line with CRLF. Unless the result equals ``lines`` with CRLF
-    endings byte for byte, the original is restored from the backup and
-    ``IOError`` is raised. Returns the backup path.
+    endings byte for byte, the original bytes are put back and ``IOError``
+    is raised. Returns the backup path, or None without ``create_backup``.
     """
     expected = _normalize_ras_newlines("".join(lines)).encode("utf-8", "surrogateescape")
-    backup = GeomParser.safe_write_geometry(path, lines, errors="surrogateescape")
+    original = path.read_bytes()
+    backup = GeomParser.safe_write_geometry(
+        path, lines, create_backup=create_backup, errors="surrogateescape"
+    )
     if path.read_bytes() != expected:
-        GeomParser.rollback_geometry(path, backup)
+        _replace_ras_bytes(path, original)
         raise IOError(
-            f"Written {path.name} differs from the expected content; restored it from {backup.name}"
+            f"Written {path.name} differs from the expected content; restored the original"
         )
     return backup
 

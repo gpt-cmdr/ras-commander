@@ -27,6 +27,19 @@ alone does not identify a development checkout.
   the removed areas. Edited plan files keep every byte outside the removed
   blocks.
 
+- **Lateral, storage area and connection deletes read descriptions as text
+  and check flow-file references.** `GeomLateral.delete_lateral_structures`,
+  `GeomStorage.delete_storage_areas` and `GeomLateral.delete_connection` no
+  longer read `BEGIN DESCRIPTION` ... `END DESCRIPTION` text as records and
+  refuse an unterminated description. `delete_storage_areas` now refuses an
+  unsteady `Boundary Location=`, `Initial Storage Elev=` or
+  `Elev Controlled Gate Stage Diff=` record that names a removed area, and
+  `delete_connection` refuses an unsteady `Boundary Location=` or plan
+  `Breach Loc=` that names the connection, or a name shared by two blocks.
+  Callers that relied on these records being left behind must remove them
+  first. All three compare the written geometry in full with the expected
+  result; `delete_connection` now keeps bytes that are not UTF-8.
+
 - **Unsteady inflow reconciliation is reported per boundary and no longer
   counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every
   `Boundary Location=` block in `inflow_reconciliation["boundaries"]` as
