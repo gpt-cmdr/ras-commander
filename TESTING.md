@@ -11,9 +11,11 @@ official HEC-RAS example projects and are not collected by pytest.
 ## Quick start: the offline tier
 
 The offline tier needs no HEC-RAS installation, no secrets, and no remote
-workers. It runs on Windows, Linux, and macOS, and it is the tier that the
-GitHub-hosted workflow [`tests-hosted.yml`](.github/workflows/tests-hosted.yml)
-runs on `ubuntu-latest` and `windows-latest`.
+workers. Run the commands below on Windows with Python 3.12 to reproduce
+[`tests-offline.yml`](.github/workflows/tests-offline.yml). That workflow uses
+a CLB self-hosted Windows runner. The Linux CI workflows cover selected
+portable tests. The full offline tier includes Windows-specific qualification
+and path behavior.
 
 ```bash
 python -m pip install -e ".[full,precip,usgs,remote-all,gui]" setuptools h5netcdf nbconvert "pytest>=8,<9" pytest-xdist
@@ -102,7 +104,8 @@ variables and prerequisites.
 Targeted workflows in `.github/workflows/` (stored HDF, native HDF, native
 DSS, optional FIM, text API contract, plugin contracts) run selected tests on
 self-hosted runners that have HEC-RAS installed. Pull requests from forks skip those self-hosted jobs, and a
-maintainer reruns them from a branch in this repository.
+maintainer reruns them from a branch in this repository. The offline and JOSS
+draft PDF workflows use the same fork guard.
 
 ## Native engine checks
 

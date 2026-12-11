@@ -3,7 +3,7 @@ name: JOSS paper draft PDF
 # Builds the Journal of Open Source Software draft PDF from paper/paper.md and
 # paper/paper.bib with the Open Journals toolchain, so reviewers and the author
 # can check the rendered manuscript and its references on every paper change.
-# The job runs on a GitHub-hosted runner and needs no secrets.
+# The CLB Linux runner uses Apptainer to run the Open Journals image.
 on:
   pull_request:
     paths:
@@ -25,7 +25,8 @@ concurrency:
 
 jobs:
   paper:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
     name: Paper draft
     timeout-minutes: 20
     steps:
@@ -47,10 +48,12 @@ jobs:
           python -B paper/architecture.py --check
 
       - name: Build draft PDF
-        uses: openjournals/openjournals-draft-action@master
-        with:
-          journal: joss
-          paper-path: paper/paper.md
+        run: |
+          apptainer run --cleanenv --contain \
+            --bind "$GITHUB_WORKSPACE/paper:/data" --pwd /data \
+            --env "JOURNAL=joss,GIT_SHA=$GITHUB_SHA" \
+            docker://docker.io/openjournals/inara@sha256:9909510a40e6ca5c372c5ae770991436446d636aa7e7958299e9656e23a27e87 \
+            -o pdf paper.md
 
       - name: Upload draft PDF
         uses: actions/upload-artifact@v4

@@ -1,9 +1,8 @@
-name: Offline tests (GitHub-hosted)
+name: Offline tests
 
-# Reviewer-reproducible offline test tier. Unlike the qualification workflows,
-# which run on self-hosted runners with HEC-RAS installed, this workflow uses
-# GitHub-hosted Ubuntu and Windows runners, needs no secrets, and also runs on
-# pull requests from forks.
+# Reviewer-reproducible offline test tier on CLB's self-hosted Windows runner.
+# Some offline tests exercise Windows paths and qualification behavior.
+# Maintainers can run checks for fork contributions from a branch in this repo.
 #
 # The marker expression excludes the opt-in tiers declared in pyproject.toml
 # (integration, real_ras, transport, slow, network), which need HEC-RAS,
@@ -36,19 +35,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-hosted-${{ github.ref }}
+  group: tests-offline-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   offline:
-    name: Offline tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Offline tests (Windows, Python 3.12)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ['3.12']
     env:
       CI: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -59,7 +54,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: setup.py
 

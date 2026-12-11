@@ -148,9 +148,9 @@ Reading and analysis run on Windows, Linux, and macOS. Computation requires
 HEC-RAS on Windows or Linux or the published container images. The repository
 contains 775 test modules, which pytest markers divide into offline tests and
 opt-in tiers that need real HEC-RAS runs, external services, or remote
-transports. A GitHub-hosted workflow runs the offline tier. The 147 example
-notebooks use official HEC example projects where practical, and most retain
-their executed outputs.
+transports. A self-hosted Windows workflow runs the offline tier. The 147
+example notebooks use official HEC example projects where practical, and most
+retain their executed outputs.
 
 # Research impact statement
 
