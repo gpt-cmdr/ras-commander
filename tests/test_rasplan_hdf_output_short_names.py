@@ -149,3 +149,88 @@ def test_literal_refuses_unknown_names_without_writing(p06, name):
     with pytest.raises(ValueError, match="refusing to write it literally"):
         RasPlan.add_hdf_output_variable(p06, name, literal=True, ras_object=_DummyRas())
     assert p06.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# Local-plan tests: these always run, with or without the example archive.
+# The plan text is a minimal stand-in with p06's HDF output block and CRLF
+# line endings.
+# ---------------------------------------------------------------------------
+
+def _local_plan(tmp_path: Path, names=P06_NAMES, filename="Local.p01") -> Path:
+    lines = [
+        "Plan Title=Short names",
+        "Program Version=6.60",
+        "Short Identifier=short",
+        "Geom File=g01",
+        "Flow File=u01",
+        "HDF Compression= 9 ",
+        *(KEY + name for name in names),
+        "Calibration Method= 0 ",
+    ]
+    plan = tmp_path / filename
+    plan.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+    return plan
+
+
+def test_local_literal_round_trip_is_byte_identical(tmp_path):
+    plan = _local_plan(tmp_path)
+    before = plan.read_bytes()
+    assert RasPlan.set_hdf_output_variables(
+        plan, P06_NAMES, literal=True, ras_object=_DummyRas()
+    )
+    assert plan.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", list(SHORT_TO_FULL) + ["Face Flow"])
+def test_local_literal_writes_name_as_given(tmp_path, name):
+    plan = _local_plan(tmp_path, names=[])
+    assert RasPlan.add_hdf_output_variable(
+        plan, name, literal=True, ras_object=_DummyRas()
+    )
+    lines = plan.read_bytes().split(b"\r\n")
+    assert lines.count((KEY + name).encode()) == 1
+    assert RasPlan.get_hdf_output_variables(plan, ras_object=_DummyRas()) == [name]
+
+
+def test_local_literal_replaces_full_label_with_short_form_in_place(tmp_path):
+    full = [SHORT_TO_FULL.get(name, name) for name in P06_NAMES]
+    plan = _local_plan(tmp_path, names=full)
+    assert RasPlan.set_hdf_output_variables(
+        plan, P06_NAMES, literal=True, ras_object=_DummyRas()
+    )
+    expected = _local_plan(tmp_path, names=P06_NAMES, filename="Expected.p01")
+    assert plan.read_bytes() == expected.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [" Cell Invert Depth", "Cell Invert Depth ", "Face Flow\t", "\tFace Flow", " ", ""],
+)
+def test_local_literal_refuses_whitespace_without_writing(tmp_path, name):
+    plan = _local_plan(tmp_path)
+    before = plan.read_bytes()
+    with pytest.raises(ValueError):
+        RasPlan.set_hdf_output_variables(
+            plan, ["Face Flow", name], literal=True, ras_object=_DummyRas()
+        )
+    with pytest.raises(ValueError):
+        RasPlan.add_hdf_output_variable(plan, name, literal=True, ras_object=_DummyRas())
+    with pytest.raises(ValueError):
+        RasPlan.set_hdf_output_variable(plan, name, literal=True, ras_object=_DummyRas())
+    assert plan.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", [" Cell Invert Depth", "Face Flow\t"])
+def test_local_whitespace_error_names_the_reason(tmp_path, name):
+    plan = _local_plan(tmp_path)
+    with pytest.raises(ValueError, match="leading or trailing whitespace"):
+        RasPlan.add_hdf_output_variable(plan, name, literal=True, ras_object=_DummyRas())
+
+
+def test_local_default_path_still_trims_and_normalizes(tmp_path):
+    plan = _local_plan(tmp_path, names=[])
+    assert RasPlan.add_hdf_output_variable(plan, " Cell Invert Depth ", ras_object=_DummyRas())
+    assert RasPlan.get_hdf_output_variables(plan, ras_object=_DummyRas()) == [
+        "Cell Invert Depth (WSE - Cell Min Elev)"
+    ]

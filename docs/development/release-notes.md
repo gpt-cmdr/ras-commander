@@ -17,7 +17,8 @@ alone does not identify a development checkout.
   `set_hdf_output_variable` and `add_hdf_output_variable` take a new opt-in,
   `literal=True`, that writes each name as given. It accepts catalogue labels
   and only those four short forms (`RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS`);
-  any other name is refused before any write. A line for the same label, in
+  any other name, or a name with leading or trailing whitespace, is refused
+  before any write. A line for the same label, in
   either form, is replaced at its position, so writing p06's own names back
   leaves the plan byte-identical. Without the opt-in nothing changes: short
   forms are still rewritten as full labels with a warning. Writing a short

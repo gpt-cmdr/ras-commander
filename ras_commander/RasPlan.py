@@ -3766,11 +3766,17 @@ class RasPlan:
 
         Accepted: a catalogue label or baseline result name, written as is, or a
         short form in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``, written as given.
+        The name is not trimmed: leading or trailing whitespace is refused.
         Anything else raises ``ValueError`` before any write.
         """
         if not isinstance(variable, str):
             raise ValueError("HDF output variable must be a string")
-        variable = variable.strip()
+        if variable != variable.strip():
+            raise ValueError(
+                f"HDF output variable {variable!r} has leading or trailing "
+                "whitespace; literal=True writes names exactly as given and does "
+                "not trim them"
+            )
         if variable in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
             return variable, RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[variable]
         if (variable in RasPlan.HDF_ADDITIONAL_OUTPUT_VARIABLES
@@ -4900,8 +4906,9 @@ class RasPlan:
         ``Cell Flow Balance``, ``Face Tangential Velocity`` and
         ``Face Point (Node) Velocities``), which are the short forms found in
         the HEC-RAS 6.6 and 7.0 example plan
-        ``BaldEagleCrkMulti2D/BaldEagleDamBrk.p06``. Any other name raises
-        ValueError before any write. An existing line for the same label, in
+        ``BaldEagleCrkMulti2D/BaldEagleDamBrk.p06``. Any other name, and any
+        name with leading or trailing whitespace (names are not trimmed),
+        raises ValueError before any write. An existing line for the same label, in
         short or full form, is replaced at its position, so writing a plan's
         own names back leaves the file unchanged. Disabling ignores ``literal``.
         The version gate uses the full label a short form stands for. Writing
@@ -4981,8 +4988,10 @@ class RasPlan:
                 given instead of normalizing it. Accepted names are catalogue
                 labels and the short forms in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``,
                 which were found in HEC-RAS example plan files; anything else
-                raises ValueError before writing. An existing line for the same
-                label, in either form, is replaced at its position. Writing a
+                raises ValueError before writing. Names are not trimmed: a name
+                with leading or trailing whitespace raises ValueError. An
+                existing line for the same label, in either form, is replaced
+                at its position. Writing a
                 short name does not mean HEC-RAS will produce that output; the
                 default full label is the safe choice unless an existing plan
                 must be kept as is.
