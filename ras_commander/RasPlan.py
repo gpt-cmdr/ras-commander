@@ -3916,12 +3916,26 @@ class RasPlan:
         )
 
     @staticmethod
-    def _hdf_output_line_label(raw_value: str, literal: bool) -> str:
-        """Catalogue label that an existing plan value stands for."""
+    def _hdf_output_line_label(raw_value: str) -> str:
+        """Catalogue label that a stored plan value stands for.
+
+        Stored short forms (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``) and default
+        aliases (``HDF_OUTPUT_VARIABLE_ALIASES``) both resolve to their full
+        label whatever mode is writing, so a line is found in any spelling.
+        """
         value = raw_value.strip()
-        if literal and value in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
+        if value in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
             return RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[value]
         return RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(value, value)
+
+    @staticmethod
+    def _warn_unresolved_node_velocity_label(label: str) -> None:
+        """Warn when the resolved label is the node-velocity token with no pilot output."""
+        if label == 'Face Point (Node) Velocities*':
+            logger.warning(
+                "HDF output label %r produced no node velocity datasets in the "
+                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", label
+            )
 
     @staticmethod
     def _normalize_hdf_output_variable(variable: str) -> str:
@@ -3938,11 +3952,7 @@ class RasPlan:
                 f"Unknown HDF output variable {variable!r}; use a full label from "
                 "RasPlan.list_available_hdf_output_variables()"
             )
-        if canonical == 'Face Point (Node) Velocities*':
-            logger.warning(
-                "HDF output label %r produced no node velocity datasets in the "
-                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", canonical
-            )
+        RasPlan._warn_unresolved_node_velocity_label(canonical)
         return canonical
 
     # A versioned HEC-RAS install folder name, e.g. "6.6", "7.0.1", "6.7 Beta 5".
@@ -5157,6 +5167,7 @@ class RasPlan:
         logger = get_logger(__name__)
         if literal:
             variable, label = RasPlan._literal_hdf_output_variable(variable)
+            RasPlan._warn_unresolved_node_velocity_label(label)
         else:
             variable = label = RasPlan._normalize_hdf_output_variable(variable)
         ras_obj = ras_object or ras
@@ -5191,7 +5202,7 @@ class RasPlan:
             matches = [
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan._hdf_output_line_label(raw_value, literal) == label
+                and RasPlan._hdf_output_line_label(raw_value) == label
             ]
             if len(matches) == 1 and lines[matches[0]].strip() == target_line:
                 logger.debug("HDF output variable %r already exists in plan", variable)
@@ -5340,8 +5351,10 @@ class RasPlan:
         """
         Remove an HDF output variable from a HEC-RAS plan file.
 
-        Known short aliases and their full labels remove either stored form.
-        Unknown literal labels remain removable without catalogue/version checks.
+        Known short aliases and short forms found in plan files
+        (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``), and their full labels, remove
+        either stored form. Unknown literal labels remain removable without
+        catalogue/version checks.
 
         Args:
             plan_number_or_path (Union[str, Number, Path]): The plan number or path to the plan file.
@@ -5356,7 +5369,9 @@ class RasPlan:
         """
         logger = get_logger(__name__)
         # Cleanup must remain possible for unknown/obsolete literal tokens.
-        variable = RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        variable = RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS.get(
+            variable, RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        )
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
 
@@ -5375,7 +5390,7 @@ class RasPlan:
             remove_indices = {
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(raw_value.strip(), raw_value.strip()) == variable
+                and RasPlan._hdf_output_line_label(raw_value) == variable
             }
             removed = bool(remove_indices)
             new_lines = [line for i, line in enumerate(lines) if i not in remove_indices]

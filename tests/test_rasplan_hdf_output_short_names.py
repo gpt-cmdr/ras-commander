@@ -234,3 +234,83 @@ def test_local_default_path_still_trims_and_normalizes(tmp_path):
     assert RasPlan.get_hdf_output_variables(plan, ras_object=_DummyRas()) == [
         "Cell Invert Depth (WSE - Cell Min Elev)"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Stored short forms are recognised in every mode (PR review).
+# Each test runs on a copy of the real example plan and on the local plan.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(params=["example", "local"])
+def plan_with_short_forms(request, tmp_path):
+    if request.param == "example":
+        return request.getfixturevalue("p06")
+    return _local_plan(tmp_path)
+
+
+def _stored_names(plan: Path):
+    return RasPlan.get_hdf_output_variables(plan, ras_object=_DummyRas())
+
+
+@pytest.mark.parametrize("short", list(SHORT_TO_FULL))
+@pytest.mark.parametrize("spelling", ["short", "full"])
+def test_disable_removes_a_stored_short_form_by_either_spelling(
+    plan_with_short_forms, short, spelling
+):
+    plan = plan_with_short_forms
+    name = short if spelling == "short" else SHORT_TO_FULL[short]
+    assert short in _stored_names(plan)
+    assert RasPlan.set_hdf_output_variables(
+        plan, [name], enabled=False, ras_object=_DummyRas()
+    ) is True
+    assert _stored_names(plan) == [n for n in P06_NAMES if n != short]
+
+
+def test_default_add_of_full_label_replaces_stored_short_form_without_a_second_line(
+    plan_with_short_forms,
+):
+    plan = plan_with_short_forms
+    before = _output_lines(plan.read_bytes())
+    for short, full in SHORT_TO_FULL.items():
+        if full == "Face Point (Node) Velocities*":
+            continue  # the default path warns about it but accepts the full label
+        assert RasPlan.add_hdf_output_variable(plan, full, ras_object=_DummyRas())
+    assert RasPlan.add_hdf_output_variable(
+        plan, "Face Point (Node) Velocities*", ras_object=_DummyRas()
+    )
+    after = _output_lines(plan.read_bytes())
+    assert [i for i, _ in after] == [i for i, _ in before]  # no added line, same positions
+    assert _stored_names(plan) == [SHORT_TO_FULL.get(n, n) for n in P06_NAMES]
+
+
+def _node_velocity_warnings(caplog):
+    return [
+        record for record in caplog.records
+        if "node velocity datasets" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    "name", ["Face Point (Node) Velocities", "Face Point (Node) Velocities*"]
+)
+def test_literal_node_velocity_write_warns_and_keeps_the_spelling(
+    plan_with_short_forms, caplog, name
+):
+    plan = plan_with_short_forms
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasPlan"):
+        assert RasPlan.add_hdf_output_variable(
+            plan, name, literal=True, ras_object=_DummyRas()
+        )
+    assert len(_node_velocity_warnings(caplog)) == 1
+    assert name in _stored_names(plan)
+    assert (KEY + name).encode() in plan.read_bytes().split(b"\r\n")
+
+
+def test_literal_write_of_other_names_gives_no_node_velocity_warning(
+    plan_with_short_forms, caplog
+):
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasPlan"):
+        assert RasPlan.add_hdf_output_variable(
+            plan_with_short_forms, "Cell Invert Depth", literal=True, ras_object=_DummyRas()
+        )
+    assert _node_velocity_warnings(caplog) == []

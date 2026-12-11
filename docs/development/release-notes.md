@@ -38,7 +38,10 @@ alone does not identify a development checkout.
   leaves the plan byte-identical. Without the opt-in nothing changes: short
   forms are still rewritten as full labels with a warning. Writing a short
   name does not mean HEC-RAS will produce that output; the default full label
-  is the safe choice unless an existing plan must be kept as is.
+  is the safe choice unless an existing plan must be kept as is. A stored
+  short form is recognised in every mode: disabling either spelling removes
+  the line, and adding the full label replaces it instead of adding a second
+  line. `literal=True` also gives the node-velocity warning.
 
 - **Geometry authoring can remove bridges, inline structures, and 2D flow
   areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
