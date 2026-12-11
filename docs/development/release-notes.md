@@ -9,6 +9,21 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **HDF output names can be written exactly as given.** HEC-RAS example plan
+  `BaldEagleCrkMulti2D/BaldEagleDamBrk.p06` (6.6 and 7.0 example archives)
+  stores four `HDF Additional Output Variable` names in a short form:
+  `Cell Invert Depth`, `Cell Flow Balance`, `Face Tangential Velocity` and
+  `Face Point (Node) Velocities`. `RasPlan.set_hdf_output_variables`,
+  `set_hdf_output_variable` and `add_hdf_output_variable` take a new opt-in,
+  `literal=True`, that writes each name as given. It accepts catalogue labels
+  and only those four short forms (`RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS`);
+  any other name is refused before any write. A line for the same label, in
+  either form, is replaced at its position, so writing p06's own names back
+  leaves the plan byte-identical. Without the opt-in nothing changes: short
+  forms are still rewritten as full labels with a warning. Writing a short
+  name does not mean HEC-RAS will produce that output; the default full label
+  is the safe choice unless an existing plan must be kept as is.
+
 - **Geometry authoring can remove bridges, inline structures, and 2D flow
   areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
   and `GeomStorage.delete_2d_flow_areas` follow
