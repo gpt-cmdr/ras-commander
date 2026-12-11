@@ -120,6 +120,7 @@ import math
 import numbers
 import os
 import tempfile
+import warnings
 from datetime import datetime
 from pathlib import Path
 from ._fixed_width import _format_fixed_width_value
@@ -132,7 +133,9 @@ import pandas as pd
 import numpy as np
 import re
 from typing import TYPE_CHECKING, Union, Optional, Any, Tuple, Dict, List, Sequence
-from ._ras_text import _normalize_ras_newlines, _split_ras_records, _write_ras_text
+from ._ras_text import (
+    _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records, _write_ras_text,
+)
 
 if TYPE_CHECKING:
     from .ComputeResults import PrecipRasterImportResult
@@ -1074,6 +1077,8 @@ class RasUnsteady:
         unsteady_number_or_path: Union[str, Path],
         method: Union[int, str],
         ras_object: Optional[Any] = None,
+        *,
+        create_if_missing: bool = False,
     ) -> None:
         """
         Set the Non-Newtonian method in an unsteady flow file.
@@ -1089,13 +1094,20 @@ class RasUnsteady:
             ``4``/``"Generalized Herschel-Bulkley"``.
         ras_object : RasPrj, optional
             RAS project object. If None, uses the global ``ras`` object.
+        create_if_missing : bool, optional
+            Append a HEC-RAS 7.0 Non-Newtonian block with the selected method
+            when the existing file has no method record. With the default
+            ``False``, a missing method record logs a warning and skips the
+            write. After creating a block, use the other Non-Newtonian
+            setters to supply the concentration and rheology parameters for
+            the selected method before computing.
 
         Raises
         ------
         ValueError
             If the method is not a valid integer (0-4) or recognized name.
         """
-        if isinstance(method, int):
+        if isinstance(method, int) and not isinstance(method, bool):
             method_id = method
         elif isinstance(method, str):
             name_to_id = {v.lower(): k for k, v in RasUnsteady.NON_NEWTONIAN_METHODS.items()}
@@ -1121,26 +1133,53 @@ class RasUnsteady:
         unsteady_file = RasUnsteady._resolve_unsteady_file_path(
             unsteady_number_or_path, ras_object=ras_object,
         )
-        with open(unsteady_file, 'r', encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
-
-        found = False
+        original = unsteady_file.read_bytes()
+        lines = _split_ras_records(original)
+        method_key = b"Non-Newtonian Method="
+        method_record = method_key + f" {method_id:d} ".encode("ascii")
         for i, line in enumerate(lines):
-            if line.startswith("Non-Newtonian Method="):
-                lines[i] = f"Non-Newtonian Method= {method_id} \n"
-                found = True
+            if line.startswith(method_key):
+                if line.rstrip().endswith(b","):
+                    method_record += b","
+                if line.rstrip(b"\r\n") != method_record:
+                    lines[i] = method_record + b"\r\n"
+                    _replace_ras_bytes(unsteady_file, _normalize_ras_newlines(b"".join(lines)))
                 break
+        else:
+            if not create_if_missing:
+                logger.warning(
+                    "No 'Non-Newtonian Method=' line found in %s. "
+                    "Set create_if_missing=True to initialize the block.",
+                    unsteady_file.name,
+                )
+                return
 
-        if not found:
-            logger.warning(
-                f"No 'Non-Newtonian Method=' line found in {unsteady_file.name}; "
-                "line not written"
+            # Match the HEC-RAS 7.0 GUI-written Non-Newtonian block (excluding Lava records).
+            block = (
+                method_record + b",",
+                b"Non-Newtonian Constant Vol Conc=0",
+                b"Non-Newtonian Yield Method= 0 ,",
+                b"Non-Newtonian Yield Coef=0, 0",
+                b"User Yeild=   0",
+                b"Non-Newtonian Sed Visc= 0 ,",
+                b"Non-Newtonian Obrian B=0",
+                b"User Viscosity=0",
+                b"User Viscosity Ratio=0",
+                b"Herschel-Bulkley Coef=0, 0",
+                b"Clastic Method= 0 ,",
+                b"Coulomb Phi=0",
+                b"Voellmy X=0",
+                b"Non-Newtonian Hindered FV= 0",
+                b"Non-Newtonian FV K=0",
+                b"Non-Newtonian ds=0",
+                b"Non-Newtonian Max Cv=0",
+                b"Non-Newtonian Bulking Method= 0 ,",
+                b"Non-Newtonian High C Transport= 0 ,",
             )
-            return
-
-        _write_ras_text(
-            unsteady_file, "".join(lines), encoding="utf-8", errors="replace"
-        )
+            prefix = _normalize_ras_newlines(original)
+            if prefix and not prefix.endswith(b"\r\n"):
+                prefix += b"\r\n"
+            _replace_ras_bytes(unsteady_file, prefix + b"\r\n".join(block) + b"\r\n")
 
         logger.info(
             f"Set Non-Newtonian method to {method_id} "
@@ -1192,7 +1231,7 @@ class RasUnsteady:
                 if line.startswith('Non-Newtonian Bulking Method='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        bm = int(val_str)
+                        bm = int(val_str.rstrip(","))
                         result['bulking_method'] = bm
                         result['bulking_method_name'] = RasUnsteady.BULKING_METHODS.get(
                             bm, f"Unknown ({bm})"
@@ -1218,16 +1257,44 @@ class RasUnsteady:
         unsteady_number_or_path : str or Path
             Unsteady flow number (e.g. ``"02"``) or path to a ``.u##`` file.
         cv : float, optional
-            Volumetric concentration in percent (e.g. 30.0 for 30%).
+            Volumetric concentration in percent from 0 to 100 inclusive.
+            For example, pass 70.0 for 70%.
         bulking_method : int or str, optional
             ``0``/``"Do Not Bulk"`` or ``1``/``"Bulk Fluid Volume"``.
         max_cv : float, optional
-            Maximum volumetric concentration in percent.
+            Maximum volumetric concentration in percent from 0 to 100 inclusive.
         ras_object : RasPrj, optional
             RAS project object. If None, uses the global ``ras`` object.
+
+        Raises
+        ------
+        ValueError
+            If either concentration is non-finite or outside 0 to 100, or
+            the bulking method is invalid.
+
+        Warns
+        -----
+        UserWarning
+            If either concentration is greater than 0 and at most 1.
+            The supplied value is still stored as a percent. Multiply a
+            fraction by 100 to convert it to percent before calling.
+
+        Notes
+        -----
+        HEC-RAS bulk calculations require a volumetric concentration below 100%.
         """
         if cv is None and bulking_method is None and max_cv is None:
             return
+
+        concentrations = (("cv", cv), ("max_cv", max_cv))
+        for name, value in concentrations:
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)
+                or not 0 <= value <= 100
+            ):
+                raise ValueError(f"{name} must be a finite percent from 0 to 100. Got {value!r}.")
 
         if bulking_method is not None:
             if isinstance(bulking_method, str):
@@ -1247,6 +1314,16 @@ class RasUnsteady:
                     f"Invalid bulking_method {bulking_method}. Must be 0-1: "
                     f"{RasUnsteady.BULKING_METHODS}"
                 )
+
+        for name, value in concentrations:
+            if value is not None and 0 < value <= 1.0:
+                message = (
+                    f"{name}={value} is interpreted as {value}% by HEC-RAS. "
+                    "HEC-RAS expects percent (0–100). "
+                    "Multiply a fraction (0–1) by 100 to convert it to percent."
+                )
+                logger.warning(message)
+                warnings.warn(message, UserWarning, stacklevel=3)
 
         unsteady_file = RasUnsteady._resolve_unsteady_file_path(
             unsteady_number_or_path, ras_object=ras_object,
@@ -1318,7 +1395,7 @@ class RasUnsteady:
                 if line.startswith('Non-Newtonian Yield Method='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        ym = int(val_str)
+                        ym = int(val_str.rstrip(","))
                         result['yield_method'] = ym
                         result['yield_method_name'] = RasUnsteady.YIELD_METHODS.get(
                             ym, f"Unknown ({ym})"
@@ -1341,7 +1418,7 @@ class RasUnsteady:
                 elif line.startswith('Non-Newtonian Sed Visc='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        vm = int(val_str)
+                        vm = int(val_str.rstrip(","))
                         result['visc_method'] = vm
                         result['visc_method_name'] = RasUnsteady.VISCOSITY_METHODS.get(
                             vm, f"Unknown ({vm})"
@@ -1660,7 +1737,7 @@ class RasUnsteady:
                 if line.startswith('Clastic Method='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        cm = int(val_str)
+                        cm = int(val_str.rstrip(","))
                         result['clastic_method'] = cm
                         result['clastic_method_name'] = RasUnsteady.CLASTIC_METHODS.get(
                             cm, f"Unknown ({cm})"
@@ -1682,7 +1759,7 @@ class RasUnsteady:
                 elif line.startswith('Non-Newtonian Hindered FV='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        hfv = int(val_str)
+                        hfv = int(val_str.rstrip(","))
                         result['hindered_fv'] = hfv
                         result['hindered_fv_name'] = RasUnsteady.HINDERED_FV_METHODS.get(
                             hfv, f"Unknown ({hfv})"
@@ -1704,7 +1781,7 @@ class RasUnsteady:
                 elif line.startswith('Non-Newtonian High C Transport='):
                     val_str = line.split('=', 1)[1].strip()
                     try:
-                        hct = int(val_str)
+                        hct = int(val_str.rstrip(","))
                         result['high_c_transport'] = hct
                         result['high_c_transport_name'] = RasUnsteady.HIGH_C_TRANSPORT_METHODS.get(
                             hct, f"Unknown ({hct})"
