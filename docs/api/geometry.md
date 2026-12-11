@@ -918,6 +918,14 @@ Lateral structure parsing and modification.
   unsteady flow file used with this geometry has a boundary condition at a
   removed lateral. After the geometry write, it removes plan breach blocks at
   the removed stations and leaves a unique `.bak` backup of each edited plan.
+  Description text is never read as records, and an unterminated description
+  is refused. The geometry is rewritten with CRLF line endings.
+- `delete_connection(geom_file, connection_name, create_backup=True)` - Remove
+  one SA/2D connection block. It raises before writing when the name is absent
+  or not unique, or when an unsteady `Boundary Location=` or a plan
+  `Breach Loc=` used with this geometry names the connection. Description text
+  is never read as records. The geometry is rewritten with CRLF line endings
+  and compared in full with the expected result.
 
 ## GeomStorage
 
@@ -930,9 +938,14 @@ Storage area and 2D flow area geometry parsing and writing.
   after removing their geometry references. Each area must have an explicit
   non-2D flag. The method rejects references from lateral weirs, reach ends,
   SA/2D connections, and associated geometry lines and points. Geometries with
-  pump stations are outside its scope. The method returns the backup path.
-  Update affected plan and unsteady flow references, including initial storage
-  elevations, before preprocessing.
+  pump stations are outside its scope. It also raises before writing when an
+  unsteady file used with this geometry names an area in a
+  `Boundary Location=`, `Initial Storage Elev=` or
+  `Elev Controlled Gate Stage Diff=` record; remove those with
+  `RasUnsteady.delete_boundary` or `RasUnsteady.set_initial_conditions` first.
+  Description text is never read as records. The geometry is rewritten with
+  CRLF line endings and compared in full with the expected result. The method
+  returns the backup path.
 - `delete_2d_flow_areas(geom_file, names, *, delete_breaklines=False)` - Remove
   2D flow area blocks (`Storage Area Is2D=-1`: perimeter, computation points,
   2D settings). It raises before writing on the same geometry references as
