@@ -246,6 +246,9 @@ class RasPlan:
         "UNET D2 SolverType",
     ]
 
+    # Plan records that end a named 2D flow area option section.
+    _TWO_D_SECTION_FOLLOWER_PREFIXES = ("UNET D1D2 ", "PS ")
+
     TWO_D_PLAN_OPTION_KEYS = {
         "computation_interval": {"plan_key": "Computation Interval", "type": "interval", "min_version": 5.0},
         "time_step_use_courant": {"plan_key": "Computation Time Step Use Courant", "type": "bool", "min_version": 5.0},
@@ -3223,12 +3226,28 @@ class RasPlan:
     def _collect_2d_sections(lines: List[str]) -> List[Dict[str, Any]]:
         """
         Identify default and named 2D option sections in plan-file lines.
+
+        The default section holds the ``UNET D2`` records before the first
+        ``UNET D2 Name=`` line. A named section is the name line and the
+        records after it; it ends at the next ``UNET D2 Name=`` line, at the
+        end of the file, or at the first ``UNET D1D2``/``PS`` record.
+        ``UNET D2`` records after a named section has ended belong to no
+        section.
+
+        Each section maps every table key to the list of line indices that
+        hold it, so duplicated keys keep all their copies, and lists the line
+        indices of ``UNET D2`` keys outside the option table in
+        ``"unmodeled"``. ``start`` and ``end`` bound the section (end
+        exclusive).
         """
         default_section = {
             "name": None,
             "name_index": None,
+            "start": 0,
+            "end": None,
             "indices": {},
             "last_index": None,
+            "unmodeled": [],
         }
         sections = [default_section]
         current = default_section
@@ -3240,18 +3259,38 @@ class RasPlan:
         for index, line in enumerate(lines):
             key, value = RasPlan._split_plan_key_value(line)
             if key == "UNET D2 Name":
+                if current is not None:
+                    current["end"] = index
+                if default_section["end"] is None:
+                    default_section["end"] = index
                 current = {
                     "name": value.strip(),
                     "name_index": index,
-                    "indices": {"UNET D2 Name": index},
+                    "start": index,
+                    "end": None,
+                    "indices": {"UNET D2 Name": [index]},
                     "last_index": index,
+                    "unmodeled": [],
                 }
                 sections.append(current)
                 continue
+            if current is None or key is None:
+                continue
+            if current is not default_section and key.startswith(
+                RasPlan._TWO_D_SECTION_FOLLOWER_PREFIXES
+            ):
+                current["end"] = index
+                current = None
+                continue
             if key in area_plan_keys:
-                current["indices"][key] = index
+                current["indices"].setdefault(key, []).append(index)
                 current["last_index"] = index
+            elif key.startswith("UNET D2 "):
+                current["unmodeled"].append(index)
 
+        for section in sections:
+            if section["end"] is None:
+                section["end"] = len(lines)
         return sections
 
     @staticmethod
@@ -3304,7 +3343,7 @@ class RasPlan:
         target_index = ordered_keys.index(plan_key)
         for previous_key in reversed(ordered_keys[:target_index]):
             if previous_key in section["indices"]:
-                return section["indices"][previous_key] + 1
+                return max(section["indices"][previous_key]) + 1
         if section.get("name_index") is not None:
             return section["name_index"] + 1
         if section.get("last_index") is not None:
@@ -3320,14 +3359,19 @@ class RasPlan:
         """
         Adjust cached line indices after inserting one line.
         """
+        def shifted(index):
+            return index + 1 if index is not None and index >= insert_index else index
+
         for section in sections:
-            if section.get("name_index") is not None and section["name_index"] >= insert_index:
-                section["name_index"] += 1
-            if section.get("last_index") is not None and section["last_index"] >= insert_index:
-                section["last_index"] += 1
-            for key, index in list(section["indices"].items()):
-                if index >= insert_index:
-                    section["indices"][key] = index + 1
+            for field in ("name_index", "last_index"):
+                section[field] = shifted(section.get(field))
+            if section.get("name_index") is not None:
+                section["start"] = section["name_index"]
+            # An insertion at the end of a section extends it.
+            section["end"] = shifted(section.get("end"))
+            for key, indices in section["indices"].items():
+                section["indices"][key] = [shifted(index) for index in indices]
+            section["unmodeled"] = [shifted(index) for index in section.get("unmodeled", [])]
         for key, index in list(plan_indices.items()):
             if index >= insert_index:
                 plan_indices[key] = index + 1
@@ -3449,6 +3493,23 @@ class RasPlan:
             Dict[str, Any]: Parsed options with ``plan``, ``default``, and
                 ``areas`` sections. Equation-set values are normalized to
                 ``"DWE"`` or ``"SWE-ELM"``.
+
+        Notes:
+            ``default`` holds the ``UNET D2`` records before the first
+            ``UNET D2 Name=`` line. A named area's section ends at the next
+            ``UNET D2 Name=`` line, at the end of the file, or at the first
+            ``UNET D1D2``/``PS`` record.
+
+            Only the keys in ``TWO_D_FLOW_AREA_OPTION_KEYS`` are returned.
+            Other ``UNET D2`` keys in a section (for example the iteration
+            and solver tolerance records HEC-RAS 6.x writes) are listed in
+            one INFO log message with their line numbers. ``UNET D2``
+            records after a section has ended belong to no area and are
+            logged as a warning.
+
+            When a section holds the same key more than once, the last copy
+            is returned. If the copies disagree, a warning lists every copy
+            and its line. Which copy HEC-RAS uses has not been tested.
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -3470,34 +3531,83 @@ class RasPlan:
         }
 
         plan_options = {}
-        default_options = {}
-        areas = []
-        current_area = None
-
         for line in lines:
             key, raw_value = RasPlan._split_plan_key_value(line)
-            if key is None:
-                continue
-            if key == "UNET D2 Name":
-                current_area = {"name": raw_value.strip()}
-                areas.append(current_area)
-                continue
             if key in plan_key_to_api_key:
                 api_key = plan_key_to_api_key[key]
                 plan_options[api_key] = RasPlan._coerce_2d_option_value(api_key, raw_value)
-            elif key in area_key_to_api_key:
-                api_key = area_key_to_api_key[key]
-                target = current_area if current_area is not None else default_options
-                target[api_key] = RasPlan._coerce_2d_option_value(api_key, raw_value)
 
+        sections = RasPlan._collect_2d_sections(lines)
         if mesh_name is not None:
             normalized = mesh_name.strip().lower()
-            areas = [
-                area for area in areas
-                if area.get("name", "").strip().lower() == normalized
+            returned = [sections[0]] + [
+                section for section in sections[1:]
+                if section["name"].strip().lower() == normalized
             ]
-            if not areas:
+            if len(returned) == 1:
                 raise ValueError(f"2D flow area '{mesh_name}' not found in {plan_file_path.name}")
+        else:
+            returned = sections
+
+        file_name = plan_file_path.name
+        default_options = {}
+        areas = []
+        unmodeled = []
+        for section in returned:
+            label = "default" if section["name"] is None else repr(section["name"])
+            options = {} if section["name"] is None else {"name": section["name"]}
+            for plan_key, indices in section["indices"].items():
+                if plan_key == "UNET D2 Name":
+                    continue
+                api_key = area_key_to_api_key[plan_key]
+                values = [
+                    RasPlan._coerce_2d_option_value(
+                        api_key, RasPlan._split_plan_key_value(lines[index])[1]
+                    )
+                    for index in indices
+                ]
+                options[api_key] = values[-1]
+                if len(indices) > 1 and any(value != values[0] for value in values[1:]):
+                    copies = ", ".join(
+                        f"line {index + 1}: {value!r}" for index, value in zip(indices, values)
+                    )
+                    logger.warning(
+                        "%s: the %s 2D section holds %s %d times with different values "
+                        "(%s); returning the last copy. Which copy HEC-RAS uses has "
+                        "not been tested.",
+                        file_name, label, plan_key, len(indices), copies,
+                    )
+            if section["name"] is None:
+                default_options = options
+            else:
+                areas.append(options)
+            unmodeled.extend(
+                f"{label} line {index + 1}: {RasPlan._split_plan_key_value(lines[index])[0]}"
+                for index in section["unmodeled"]
+            )
+
+        if unmodeled:
+            logger.info(
+                "%s: get_2d_flow_options does not model %d UNET D2 record(s), which are "
+                "not returned: %s",
+                file_name, len(unmodeled), "; ".join(unmodeled),
+            )
+        inside = set()
+        for section in sections:
+            inside.update(range(section["start"], section["end"]))
+        outside = [
+            f"line {index + 1}: {key}"
+            for index, key in (
+                (index, RasPlan._split_plan_key_value(line)[0]) for index, line in enumerate(lines)
+            )
+            if index not in inside and key is not None and key.startswith("UNET D2 ")
+        ]
+        if outside:
+            logger.warning(
+                "%s: UNET D2 record(s) after a 2D section ended (at a UNET D1D2 or PS "
+                "record) belong to no section and are not returned: %s",
+                file_name, "; ".join(outside),
+            )
 
         return {
             "source": "plan",
@@ -3558,6 +3668,12 @@ class RasPlan:
 
         Returns:
             bool: True when the plan file was written or already matched.
+
+        Notes:
+            Sections are bounded as in :meth:`get_2d_flow_options`. When a
+            targeted section holds an option key more than once, every copy
+            is rewritten with the new value, so no stale copy remains. A
+            missing key is inserted inside its section.
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -3658,12 +3774,22 @@ class RasPlan:
                     formatted_value = RasPlan._format_2d_option_value(api_key, value)
                     new_line = RasPlan._format_2d_plan_line(plan_key, formatted_value)
                     if plan_key in section["indices"]:
-                        lines[section["indices"][plan_key]] = new_line
+                        # Write every copy so no stale value is left behind.
+                        copies = section["indices"][plan_key]
+                        for index in copies:
+                            lines[index] = new_line
+                        if len(copies) > 1:
+                            logger.info(
+                                "%s: wrote %s to all %d copies in the %s 2D section (lines %s)",
+                                plan_file_path.name, plan_key, len(copies),
+                                "default" if section["name"] is None else repr(section["name"]),
+                                ", ".join(str(index + 1) for index in copies),
+                            )
                     else:
                         insert_index = RasPlan._find_area_option_insert_index(section, plan_key)
                         lines.insert(insert_index, new_line)
                         RasPlan._shift_2d_section_indices(sections, plan_indices, insert_index)
-                        section["indices"][plan_key] = insert_index
+                        section["indices"][plan_key] = [insert_index]
                         section["last_index"] = max(section.get("last_index") or insert_index, insert_index)
 
         if lines == original_lines:
