@@ -15,6 +15,70 @@ alone does not identify a development checkout.
   success. They now log a warning. Call
   `set_non_newtonian_method(..., create_if_missing=True)` first to add the block.
 
+- **Initial condition lines keep HEC-RAS widths and every station decimal.**
+  `InitialConditions.create_ic_line()` and `write_initial_conditions()`, used by
+  `RasUnsteady.set_initial_conditions()`, pad river, reach and area names to 16
+  characters (they used 17) and write the station in its 8-character field
+  without rounding: Muncie's 15696.24 had been written as 15696, which names a
+  different station. Whole-number values and stations are written without `.0`;
+  a station that does not fit in 8 characters raises `ValueError`; a string
+  station is written as given, and the reader returns a station that is not a
+  plain number, such as `601322.*`, as text (it raised `ValueError`). Records
+  added after an unterminated last line start on their own line.
+  Rewritten entries go where the first existing
+  entry was, and `set_initial_flow_method()` keeps a `Use Restart=` line whose
+  value already matches. Reading then writing the same entries now reproduces
+  the file for BaldEagleCrkMulti2D u07 and Muncie u01.
+
+- **`RasPlan.set_2d_flow_options()` writes every copy of a duplicated key, and
+  `get_2d_flow_options()` reports the `UNET D2` keys it does not return.**
+  HEC-RAS plans can hold the same key twice in one 2D section; the default
+  section of BaldEagleCrkMulti2D p06 has two `UNET D2 Cores` records. The
+  setter used to rewrite only the last copy, leaving a stale value in the
+  other; it now rewrites every copy in each targeted section. The reader
+  still returns the last copy, and it warns when copies disagree. Which copy
+  HEC-RAS uses has not been tested. `UNET D2` keys outside
+  `TWO_D_FLOW_AREA_OPTION_KEYS` (the iteration, turbulence and tolerance
+  records HEC-RAS 6.x writes) are listed in one INFO message with their
+  lines, not dropped silently. A named section now ends at the next
+  `UNET D2 Name=` record, at the end of the file, or at the first `UNET D1D2`
+  or `PS` record; a `UNET D2` record after that point is logged as a warning
+  and no longer assigned to the last area. The return shape is unchanged.
+
+- **Geometry authoring can remove bridges, inline structures, and 2D flow
+  areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
+  and `GeomStorage.delete_2d_flow_areas` follow
+  `GeomLateral.delete_lateral_structures` and `GeomStorage.delete_storage_areas`:
+  each proves the block extent from record grammar, refuses an absent or wrong
+  object and any remaining geometry, plan or unsteady reference before writing,
+  and returns the geometry backup. Description text is never read as records,
+  and an unterminated description is refused. The geometry is rewritten with
+  CRLF line endings: every other line keeps its text, but an LF or
+  mixed-ending file comes back as CRLF throughout. The written file is
+  compared in full with the expected result and restored from the backup on
+  any difference. Inline-structure deletion removes plan breach blocks at the
+  removed stations; 2D flow area deletion removes the areas' plan
+  `UNET D2 Name=` option sections (refusing a section record it does not
+  recognise) and, with `delete_breaklines=True`, breaklines that lie only in
+  the removed areas. Edited plan files keep every byte outside the removed
+  blocks.
+
+- **Lateral, storage area and connection deletes read descriptions as text
+  and check flow-file references.** `GeomLateral.delete_lateral_structures`,
+  `GeomStorage.delete_storage_areas` and `GeomLateral.delete_connection` no
+  longer read `BEGIN DESCRIPTION` ... `END DESCRIPTION` text as records and
+  refuse an unterminated description. `delete_storage_areas` now refuses an
+  unsteady `Boundary Location=`, `Initial Storage Elev=` or
+  `Elev Controlled Gate Stage Diff=` record that names a removed area, and
+  `delete_connection` refuses an unsteady `Boundary Location=` or plan
+  `Breach Loc=` that names the connection, or a name shared by two blocks.
+  Callers that relied on these records being left behind must remove them
+  first. All three compare the written geometry in full with the expected
+  result; `delete_connection` now keeps bytes that are not UTF-8.
+  Every structure and area delete also treats the description text of the
+  plan and unsteady flow files it reads as text: a note is not a reference,
+  is not removed as a breach block, and is refused when unterminated.
+
 - **Unsteady inflow reconciliation is reported per boundary and no longer
   counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every
   `Boundary Location=` block in `inflow_reconciliation["boundaries"]` as

@@ -3242,14 +3242,24 @@ class RasUnsteady:
                 program_version_idx = len(retained)
             if line.startswith("Use Restart="):
                 use_restart_idx = len(retained)
-                retained.append(f"Use Restart={new_value}\n")
+                # Keep the file's own text when the value already matches.
+                if line.split("=", 1)[1].strip() == new_value:
+                    retained.append(line)
+                else:
+                    retained.append(f"Use Restart={new_value}\n")
             else:
                 retained.append(line)
 
         if use_restart_idx is None:
             insert_idx = (program_version_idx + 1) if program_version_idx is not None else 0
+            if insert_idx and not retained[insert_idx - 1].endswith("\n"):
+                retained[insert_idx - 1] += "\n"
             retained.insert(insert_idx, f"Use Restart={new_value}\n")
             use_restart_idx = insert_idx
+
+        # A flag on an unterminated last line must not join the records added after it.
+        if method in ("restart_file", "prior_ws") and not retained[use_restart_idx].endswith("\n"):
+            retained[use_restart_idx] += "\n"
 
         if method == "restart_file":
             retained.insert(use_restart_idx + 1, f"Restart Filename={restart_filename}\n")
