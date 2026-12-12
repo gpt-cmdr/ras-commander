@@ -3042,9 +3042,39 @@ def _hdf_polyline_features(
                 ],
                 "geometry": geometry,
                 "parse_error": parse_error,
+                "points": [
+                    (float(point[0]), float(point[1])) for point in feature_points
+                ],
             }
         )
     return features
+
+
+def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
+    """Return True when a breakline row belongs to the 2D area *perimeter*.
+
+    A readable line belongs to the area when it meets the perimeter polygon.
+    A malformed row (fewer than two points, a degenerate part, an invalid
+    line) belongs to it when any of its points does, so a malformed breakline
+    of another 2D area does not fail this area's audit. A row without points,
+    or with a non-finite coordinate, still fails closed.
+    """
+    import math
+
+    from shapely.geometry import MultiPoint
+
+    geometry = feature["geometry"]
+    if (
+        geometry is not None
+        and not feature["parse_error"]
+        and not geometry.is_empty
+        and geometry.is_valid
+    ):
+        return bool(geometry.intersects(perimeter))
+    points = feature.get("points") or []
+    if not points or not all(math.isfinite(value) for point in points for value in point):
+        return True
+    return bool(MultiPoint(points).intersects(perimeter))
 
 
 def _hdf_polygon_features(
@@ -3171,15 +3201,12 @@ def _audit_domain_containment_hdf(
     with h5py.File(str(hdf_path), "r") as hdf:
         # Breaklines form one geometry-wide collection with no area column.
         # A breakline disjoint from this perimeter belongs to another 2D area
-        # and is not a feature of this mesh; unreadable rows still fail closed.
+        # and is not a feature of this mesh, malformed or not; rows without
+        # points still fail closed.
         breaklines = [
             feature
             for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")
-            if feature["geometry"] is None
-            or feature["parse_error"]
-            or feature["geometry"].is_empty
-            or not feature["geometry"].is_valid
-            or feature["geometry"].intersects(perimeter)
+            if _breakline_touches_area(feature, perimeter)
         ]
         collections.append(("breakline", breaklines))
         collections.append(
