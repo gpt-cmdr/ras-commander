@@ -62,11 +62,50 @@ class TestUsgsPhase4Exports:
 class TestUsgsPhase4Behavior:
     """Verify basic behavior for the implemented Phase 4 metrics."""
 
-    def test_stage_to_depth_uses_minimum_observed_stage_by_default(self):
-        """Default datum should fall back to the minimum valid stage value."""
+    @pytest.mark.parametrize('datum', [None, np.nan, 'invert'])
+    def test_stage_to_depth_rejects_missing_or_invalid_datum(self, datum):
+        """A missing channel invert must not be guessed silently."""
+        with pytest.raises(ValueError, match='datum'):
+            usgs.stage_to_depth(np.array([100.0, 101.0, 102.0]), datum=datum)
+
+    def test_stage_metrics_without_datum_return_rmse_only(self):
+        """RMSE is datum-independent; percent metrics are undefined."""
+        observed_stage = np.array([100.0, 101.0, 102.0], dtype=float)
+        modeled_stage = np.array([100.0, 101.5, 101.5], dtype=float)
+
+        metrics = usgs.calculate_stage_metrics(observed_stage, modeled_stage)
+
+        assert metrics['rmse_depth'] == pytest.approx(np.sqrt(1.0 / 6.0))
+        for key in ('datum', 'pbias_depth', 'nrmse_depth', 'mean_obs_depth'):
+            assert np.isnan(metrics[key])
+        assert np.isnan(
+            usgs.nrmse_depth_normalized(observed_stage, modeled_stage)
+        )
+
+    def test_stage_metrics_are_invariant_when_stage_and_invert_shift(self):
+        """Shifting stages and invert together must not change any metric."""
+        observed_stage = np.array([10.0, 11.0, 12.0], dtype=float)
+        modeled_stage = np.array([10.5, 11.5, 12.5], dtype=float)
+
+        local = usgs.calculate_stage_metrics(
+            observed_stage, modeled_stage, datum=6.0
+        )
+        shifted = usgs.calculate_stage_metrics(
+            observed_stage + 100.0, modeled_stage + 100.0, datum=106.0
+        )
+
+        assert local['nrmse_depth'] == pytest.approx(0.1)
+        assert local['pbias_depth'] == pytest.approx(10.0)
+        for key in (
+            'rmse_depth', 'pbias_depth', 'nrmse_depth', 'mean_obs_depth'
+        ):
+            assert shifted[key] == pytest.approx(local[key])
+
+    def test_stage_to_depth_min_stage_proxy_is_opt_in(self):
+        """The minimum-stage proxy remains available when requested."""
         stage = np.array([100.0, 101.0, 102.0], dtype=float)
 
-        depth, datum = usgs.stage_to_depth(stage)
+        depth, datum = usgs.stage_to_depth(stage, datum='min_stage')
 
         assert datum == pytest.approx(100.0)
         assert depth.tolist() == pytest.approx([0.0, 1.0, 2.0])
@@ -76,7 +115,9 @@ class TestUsgsPhase4Behavior:
         observed_stage = np.array([100.0, 101.0, 102.0], dtype=float)
         modeled_stage = np.array([100.0, 101.5, 101.5], dtype=float)
 
-        metrics = usgs.calculate_stage_metrics(observed_stage, modeled_stage)
+        metrics = usgs.calculate_stage_metrics(
+            observed_stage, modeled_stage, datum='min_stage'
+        )
 
         assert metrics['datum'] == pytest.approx(100.0)
         assert metrics['rmse_depth'] == pytest.approx(np.sqrt(1.0 / 6.0))
@@ -99,8 +140,12 @@ class TestUsgsPhase4Behavior:
         observed_stage = np.array([100.0, 101.0, 102.0], dtype=float)
         modeled_stage = np.array([100.0, 101.5, 101.5], dtype=float)
 
-        result = usgs.nrmse_depth_normalized(observed_stage, modeled_stage)
-        stage_metrics = usgs.calculate_stage_metrics(observed_stage, modeled_stage)
+        result = usgs.nrmse_depth_normalized(
+            observed_stage, modeled_stage, datum=98.0
+        )
+        stage_metrics = usgs.calculate_stage_metrics(
+            observed_stage, modeled_stage, datum=98.0
+        )
 
         assert result == pytest.approx(stage_metrics['nrmse_depth'])
 
