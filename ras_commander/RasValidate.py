@@ -99,6 +99,7 @@ class RasValidate:
         volume_tol: float = 1e-3,
         check_l3: bool = False,
         max_runtime: float | None = None,
+        rust_accept_omitted_outputs=None,
     ) -> EngineComparisonResult:
         """Run both engines in separate copies and write a Markdown comparison.
 
@@ -114,6 +115,11 @@ class RasValidate:
 
         Rust refusals and execution or comparison failures are recorded in the
         result and Markdown report. Configuration errors raise before execution.
+
+        rust_accept_omitted_outputs is passed to ``RasCmdr.compute_plan`` for
+        the Rust run. The comparison covers the results HDF only, so outputs
+        the engine omits (for example the DSS file) are not compared; name
+        them here to let the Rust run complete.
         """
         source = ras_object if ras_object is not None else ras
         number, _ = _source_plan(plan_number, source)
@@ -155,6 +161,7 @@ class RasValidate:
                 engine="rust",
                 rust_executable=rust_executable,
                 intel_libm=intel_libm,
+                rust_accept_omitted_outputs=rust_accept_omitted_outputs,
                 num_cores=num_cores,
                 verify=True,
                 max_runtime=max_runtime,

@@ -32,11 +32,34 @@ _PRODUCER = "Fast Unsteady Producer"
 _LIBM = "FAST_UNSTEADY_INTEL_LIBM"
 
 
+#: Record schema the engine writes beside ``--out`` and embeds in its reports.
+OMITTED_OUTPUTS_SCHEMA = "fast-unsteady-omitted-outputs/v1"
+#: Suffix the engine appends to the results HDF name for the record file.
+OMITTED_OUTPUTS_SUFFIX = ".omitted_outputs.json"
+#: Omission families that record schema v1 defines.
+OMISSION_FAMILIES = (
+    "restart_write",
+    "dss_output",
+    "write_detailed",
+    "computation_level_output",
+    "hdf_additional_output",
+)
+#: Exit codes of a run that wrote results: 0, and 4 with listed omissions.
+_WRITTEN_EXIT_CODES = (0, 4)
+_OMISSIONS_EXIT_CODE = 4
+
+
 class _CliError(RuntimeError):
     def __init__(self, detail, state, payload=None):
         super().__init__(detail)
         self.state = state
         self.payload = payload
+
+
+class _CliPayload(dict):
+    """A CLI JSON report that also carries the process exit code."""
+
+    exit_code = 0
 
 
 def _resolve_cli(executable):
@@ -60,7 +83,12 @@ def _environment(intel_libm):
     return env, libm
 
 
-def _cli_json(argv, env, timeout, schema):
+def _cli_json(argv, env, timeout, schema, ok_codes=(0,)):
+    """Run one CLI command and return its JSON report.
+
+    ``ok_codes`` lists the exit codes that still produce a report: 4 means
+    the plan was admitted with omitted outputs, which the caller must read.
+    """
     # Safe: an argv list with no shell; argv[0] is the engine executable
     # _resolve_cli resolved to an absolute, existing path, and the other
     # arguments are fixed subcommands, flags and resolved file paths.
@@ -81,7 +109,7 @@ def _cli_json(argv, env, timeout, schema):
         payload = None
     if payload and payload.get("verdict") == "refused":
         raise _CliError("The Rust engine refused the plan", "refused", payload)
-    if response.returncode != 0:
+    if response.returncode not in ok_codes:
         detail = response.stderr.strip() or response.stdout.strip()
         raise _CliError(
             f"{argv[1]} exited {response.returncode}: {detail}",
@@ -92,7 +120,170 @@ def _cli_json(argv, env, timeout, schema):
         raise _CliError(
             f"Unexpected fast-unsteady {argv[1]} response", "failed", payload
         )
-    return payload
+    report = _CliPayload(payload)
+    report.exit_code = response.returncode
+    return report
+
+
+def _exit_code(report):
+    """The process exit code of a report, falling back to its own field."""
+    if isinstance(report, _CliPayload):
+        return report.exit_code
+    code = report.get("exit_code")
+    return code if isinstance(code, int) else 0
+
+
+def _normalize_accepted(accept_omitted_outputs):
+    """Return the accepted omission tokens as a sorted tuple of text."""
+    if accept_omitted_outputs is None:
+        return ()
+    if isinstance(accept_omitted_outputs, (str, bytes)):
+        raise TypeError(
+            "accept_omitted_outputs must be a collection of family or "
+            "family/output names, not one string"
+        )
+    tokens = tuple(accept_omitted_outputs)
+    if not all(isinstance(token, str) and token.strip() for token in tokens):
+        raise TypeError("accept_omitted_outputs entries must be non-empty text")
+    return tuple(sorted({token.strip() for token in tokens}))
+
+
+def _read_omitted_outputs(report, result_hdf=None):
+    """Return the omitted-outputs record of a run, or ``None``.
+
+    The record file the engine writes beside the results HDF takes
+    precedence; otherwise the copy embedded in the report is used.
+    """
+    candidates = []
+    if result_hdf is not None:
+        candidates.append(Path(f"{result_hdf}{OMITTED_OUTPUTS_SUFFIX}"))
+    named = report.get("omitted_outputs_file")
+    if isinstance(named, str) and named:
+        candidates.append(Path(named))
+    for path in candidates:
+        if path.is_file():
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise _CliError(
+                    f"Unreadable omitted-outputs record {path.name}: {exc}", "failed"
+                ) from exc
+            if not isinstance(record, dict):
+                raise _CliError(
+                    f"Unreadable omitted-outputs record {path.name}", "failed"
+                )
+            return record
+    embedded = report.get("omitted_outputs")
+    return embedded if isinstance(embedded, dict) else None
+
+
+def _omission_label(item):
+    family = str(item.get("family", "?"))
+    output = item.get("output")
+    return f"{family}/{output}" if output else family
+
+
+def _is_accepted(item, accepted):
+    family = str(item.get("family", ""))
+    return family in accepted or _omission_label(item) in accepted
+
+
+def _assess_omitted_outputs(record, exit_code, accepted):
+    """Check a run's omitted outputs against what the caller accepted.
+
+    Exit 4 means the engine admitted and solved the plan but did not produce
+    the outputs its record lists. The library writes none of them, so each
+    listed output, and each family the engine could not check, must be
+    accepted by the caller. Anything else, an unknown family included, is
+    a failure. Returns a JSON-safe summary for ``execution_details``.
+    """
+    if record is None:
+        if exit_code == _OMISSIONS_EXIT_CODE:
+            raise _CliError(
+                "fast-unsteady exited 4 (omitted outputs) without an "
+                "omitted-outputs record",
+                "failed",
+            )
+        return {"exit_code": exit_code, "entries": [], "unchecked": [], "accepted": []}
+    if record.get("schema") != OMITTED_OUTPUTS_SCHEMA:
+        raise _CliError(
+            "Unsupported omitted-outputs record schema "
+            f"{record.get('schema')!r}; expected {OMITTED_OUTPUTS_SCHEMA}",
+            "failed",
+            record,
+        )
+    entries = record.get("entries") or []
+    unchecked = record.get("unchecked") or []
+    if not isinstance(entries, list) or not isinstance(unchecked, list) or not all(
+        isinstance(item, dict) for item in (*entries, *unchecked)
+    ):
+        raise _CliError("Malformed omitted-outputs record", "failed", record)
+    if exit_code == _OMISSIONS_EXIT_CODE and not entries:
+        raise _CliError(
+            "fast-unsteady exited 4 (omitted outputs) but its record lists "
+            "no omitted output",
+            "failed",
+            record,
+        )
+    for entry in entries:
+        requests = entry.get("requests") or []
+        first = requests[0] if requests and isinstance(requests[0], dict) else {}
+        logger.info(
+            "fast-unsteady omitted output %s (%s = %s): %s",
+            _omission_label(entry),
+            first.get("plan_key", "?"),
+            first.get("value", "?"),
+            entry.get("reason", "no reason given"),
+        )
+    for item in unchecked:
+        logger.warning(
+            "fast-unsteady could not check output family %s: %s",
+            _omission_label(item),
+            item.get("reason", "no reason given"),
+        )
+
+    problems = []
+    for entry in entries:
+        if _is_accepted(entry, accepted):
+            continue
+        label = _omission_label(entry)
+        if entry.get("family") not in OMISSION_FAMILIES:
+            problems.append(f"{label} (unknown omission kind)")
+        else:
+            problems.append(f"{label} (not produced)")
+    for item in unchecked:
+        if not _is_accepted(item, accepted):
+            problems.append(f"{_omission_label(item)} (not checked by the engine)")
+    if problems:
+        raise _CliError(
+            "fast-unsteady did not produce outputs the plan requests and "
+            "ras-commander cannot produce them: "
+            + "; ".join(problems)
+            + ". Pass rust_accept_omitted_outputs with these family names to "
+            "accept the results HDF without them.",
+            "failed",
+            record,
+        )
+    return {
+        "exit_code": exit_code,
+        "entries": [
+            {
+                "family": entry.get("family"),
+                "output": entry.get("output"),
+                "reason": entry.get("reason"),
+                "requests": entry.get("requests") or [],
+            }
+            for entry in entries
+        ],
+        "unchecked": [
+            {"family": item.get("family"), "reason": item.get("reason")}
+            for item in unchecked
+        ],
+        "accepted": sorted(
+            {_omission_label(item) for item in (*entries, *unchecked)}
+        ),
+        "parity_scope": record.get("parity_scope"),
+    }
 
 
 def _source_plan(plan_number, project):
@@ -272,6 +463,10 @@ class RasFastUnsteady:
         The boundary and execution sidecars must be beside the HDF. A valid
         refusal is returned with a "refused" verdict and feature diagnostics.
         Invalid bundles or CLI errors raise an exception.
+
+        A supported plan that requests outputs the engine does not produce
+        exits 4; its report is returned like exit 0, with those outputs listed
+        under ``omitted_outputs`` (schema ``fast-unsteady-omitted-outputs/v1``).
         """
         argv = [_resolve_cli(executable), "capabilities", Path(plan_hdf).resolve()]
         if execution_sidecar is not None:
@@ -279,7 +474,13 @@ class RasFastUnsteady:
                 ("--x", Path(execution_sidecar).suffix.lstrip(".") or execution_sidecar)
             )
         try:
-            return _cli_json(argv, os.environ, timeout, "fast-unsteady-capabilities/v1")
+            return _cli_json(
+                argv,
+                os.environ,
+                timeout,
+                "fast-unsteady-capabilities/v1",
+                ok_codes=_WRITTEN_EXIT_CODES,
+            )
         except _CliError as exc:
             if (
                 exc.state == "refused"
@@ -302,6 +503,7 @@ class RasFastUnsteady:
         max_runtime,
         dialog_watchdog,
         require_dialog_watchdog=False,
+        accept_omitted_outputs=None,
     ):
         from .RasCmdr import RasCmdr
 
@@ -312,6 +514,7 @@ class RasFastUnsteady:
         # before it is cleared until publication; in place, only publication.
         lease = None
         try:
+            accepted = _normalize_accepted(accept_omitted_outputs)
             number, flow_prefix = _source_plan(plan_number, source)
             if flow_prefix != "u":
                 raise _CliError(
@@ -473,16 +676,38 @@ class RasFastUnsteady:
                         ras_object=project,
                     )
                 stage = "capabilities"
+                # The engine checks the plan-text output requests only when
+                # the plan text sits beside the plan HDF.
+                plan_rows = project.get_plan_entries()
+                plan_text = Path(
+                    plan_rows.loc[plan_rows["plan_number"] == number].iloc[0][
+                        "full_path"
+                    ]
+                )
+                if not plan_text.is_file() or not _same_file(
+                    plan_text.parent, Path(bundle.tmp_hdf_path).parent
+                ):
+                    raise RuntimeError(
+                        "The plan text is not beside the pre-solve plan HDF: "
+                        f"{plan_text.name}"
+                    )
                 capabilities = RasFastUnsteady.check_bundle(
                     bundle.tmp_hdf_path,
                     executable=cli,
                     execution_sidecar=bundle.x_file_path,
                 )
-                details["capabilities"] = capabilities
+                details["capabilities"] = dict(capabilities)
                 if capabilities.get("verdict") != "supported":
                     raise _CliError(
                         "The Rust engine refused the plan", "refused", capabilities
                     )
+                # Refuse before solving when the plan requests an output that
+                # neither the engine nor ras-commander will produce.
+                _assess_omitted_outputs(
+                    _read_omitted_outputs(capabilities),
+                    _exit_code(capabilities),
+                    accepted,
+                )
 
                 result_hdf = get_plan_result_artifact_paths(
                     number, ras_object=project
@@ -504,10 +729,11 @@ class RasFastUnsteady:
                         env,
                         max_runtime,
                         "fast-unsteady-solve/v1",
+                        ok_codes=_WRITTEN_EXIT_CODES,
                     )
                 finally:
                     details["solve_seconds"] = perf_counter() - solve_start
-                details["solver_report"] = run
+                details["solver_report"] = dict(run)
                 if run.get("verdict") != "written" or run.get("solution") != "computed":
                     raise RuntimeError("fast-unsteady did not report a computed result")
                 if libm is not None and run.get("engine_report", {}).get("powf") != {
@@ -516,6 +742,15 @@ class RasFastUnsteady:
                     raise RuntimeError(
                         f"fast-unsteady did not load the requested Intel libm DLL: {libm}"
                     )
+
+                # The solve's record is authoritative: exit 0 with listed
+                # entries (host-handled outputs) is read the same way.
+                stage = "omitted_outputs"
+                details["omitted_outputs"] = _assess_omitted_outputs(
+                    _read_omitted_outputs(run, candidate),
+                    _exit_code(run),
+                    accepted,
+                )
 
                 stage = "publication"
                 _verify_output(candidate)
