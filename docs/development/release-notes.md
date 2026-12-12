@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasCurrency.clear_geom_hdf()` no longer deletes a geometry HDF that holds
+  HDF-only data.** A `.g##.hdf` with infiltration base or region overrides or a
+  pipe network has no `.g##` text source, so deleting it lost that data for good.
+  The method now raises `ValueError` and leaves the file in place, naming the
+  groups it found; so does a file that cannot be opened as HDF5. Pass
+  `force=True` to delete anyway. `RasCurrency.get_hdf_only_geometry_groups()`
+  reports the groups without deleting anything. See
+  [HDF structure](../reference/hdf-structure.md).
+
 - **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
   without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
   `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
