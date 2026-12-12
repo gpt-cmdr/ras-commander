@@ -52,8 +52,11 @@ repository lists the notices for each component.
 | [`rivia`](https://github.com/gyanz/rivia) (Gyan Basyal; WEST Consultants, Inc.) | Apache-2.0 | Source of the StoreAllMaps approach in `RasProcess` and the conceptual basis for `HdfResultsQuery`. |
 | [`pydsstools`](https://github.com/gyanz/pydsstools) (Gyan Basyal) | MIT | Design influence on `RasDss`; optional dependency of the `dss-native` extra. |
 | [`dssrip2`](https://github.com/mkoohafkan/dssrip2) (Michael Koohafkan) | MIT | HEC Monolith download and management approach replicated in `_hec_monolith.py`. |
+| [`funkshuns`](https://pypi.org/project/funkshuns/) (Sean Micek) | No license file in the PyPI release; used with explicit author permission | `unByte` adapted as `RasUtils.decode_byte_strings`. |
 | ras2fim-2D (Andy Carter, The University of Texas at Austin) | BSD-3-Clause | Sample preparation and mapping logic adapted in `ras_commander.fim`; see [`ras_commander/fim/THIRD_PARTY_NOTICES.md`](https://github.com/gpt-cmdr/ras-commander/blob/main/ras_commander/fim/THIRD_PARTY_NOTICES.md). |
 
+The full license texts are reproduced in
+[`THIRD_PARTY_NOTICES.md`](https://github.com/gpt-cmdr/ras-commander/blob/main/THIRD_PARTY_NOTICES.md).
 The README's
 [Acknowledgments](https://github.com/gpt-cmdr/ras-commander#acknowledgments)
 section describes these contributions in more detail.

@@ -18,6 +18,20 @@ alone does not identify a development checkout.
   reports the groups without deleting anything. See
   [HDF structure](../reference/hdf-structure.md).
 
+- **`RasPlan` reads and writes the SWE-EM 2D equation set.**
+  `RasPlan.set_2d_equation_set()` and `set_2d_flow_options(equation_set=...)`
+  accept `"SWE-EM"` or `2` and write `UNET D2 Equation= 2`;
+  `get_2d_flow_options()` returns `"SWE-EM"` for that code, and
+  `HdfPlan.get_2d_flow_options()` already maps the HDF `2D Equation Set` text
+  `SWE-EM` to the same name. Before this change, a plan saved with SWE-EM made
+  `get_2d_flow_options()` raise `ValueError`. The code was checked by
+  computing a 2D example plan with each value through `RasCmdr` on HEC-RAS 6.6
+  and 7.0.2 and reading `2D Equation Set` back from the plan HDF: `0` is
+  Diffusion Wave, `1` is SWE-ELM, `2` is SWE-EM. Existing names and aliases
+  (`DWE`, `SWE`, `SWE-ELM`, `Shallow Water`) keep their codes. Other codes
+  still raise `ValueError`. The fast-unsteady engine continues to refuse
+  SWE-EM plans.
+
 - **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
   without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
   `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged

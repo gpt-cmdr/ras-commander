@@ -173,6 +173,7 @@ _LAZY_EXPORTS = {
         for name in (
             'GriddedPrecipitationImportResult', 'PrecipitationCube',
             'PrecipitationNetcdfResult', 'RasPrecipGrid',
+            'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
             'PrecipitationSource', 'QualificationRoute',
             'QualificationStatus', 'TimingStatus',
         )
@@ -193,6 +194,10 @@ _LAZY_EXPORTS = {
     },
     'RasModPuls': ('.RasModPuls', 'RasModPuls'),
     'RasMonteCarlo': ('.RasMonteCarlo', 'RasMonteCarlo'),
+    'RasPca': ('.RasPca', 'RasPca'),
+    'PcaResult': ('.RasPca', 'PcaResult'),
+    'RasEnsembleFields': ('.RasEnsembleFields', 'RasEnsembleFields'),
+    'EnsembleFieldMatrix': ('.RasEnsembleFields', 'EnsembleFieldMatrix'),
     'RasFlowOptimization': ('.RasFlowOptimization', 'RasFlowOptimization'),
     **{
         name: ('.RasBreakout1D', name)
@@ -498,6 +503,7 @@ __all__ = [
     'PrecipCapabilities', 'GriddedPrecipitationCapabilities',
     'GriddedPrecipitationImportResult', 'PrecipitationCube',
     'PrecipitationNetcdfResult', 'RasPrecipGrid',
+    'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
@@ -524,6 +530,7 @@ __all__ = [
     'NextGenFlowpathAdapter',
     'RasCrossSections', 'VerticalTransform',
     'RasFloodway', 'RasFlowOptimization', 'RasModPuls', 'RasPermutation', 'RangeSpec', 'RasMonteCarlo',
+    'RasPca', 'PcaResult', 'RasEnsembleFields', 'EnsembleFieldMatrix',
     'CalibrationPoint', 'RasCalibrate',
     'compute_objective', 'extract_modeled',
     'extract_steady_profile_modeled', 'extract_steady_profile_observations',

@@ -151,7 +151,7 @@ class _WaterDataAdapter:
         if not (math.isfinite(longitude) and math.isfinite(latitude)):
             raise ValueError("Monitoring location has no geographic point")
         mapping = {"station_nm": "monitoring_location_name", "drain_area_va": "drainage_area",
-                   "alt_va": "altitude", "state_cd": "state_code", "county_nm": "county_name",
+                   "alt_va": "altitude", "alt_datum_cd": "vertical_datum", "state_cd": "state_code", "county_nm": "county_name",
                    "huc_cd": "hydrologic_unit_code", "site_tp_cd": "site_type_code"}
         result = {old: row.get(new) for old, new in mapping.items()}
         result.update(site_no=site, dec_lat_va=latitude, dec_long_va=longitude)
