@@ -101,8 +101,7 @@ def figure_spec():
         {
             "kind": "text",
             "xy": [5, 7.68],
-            "text": "Five Python layers around native, reviewable HEC-RAS projects, "
-            "with optional native engines behind a qualification gate",
+            "text": "Python workflows around reviewable HEC-RAS project files",
             "fontsize": 8.5,
             "bold": False,
             "color": COLORS["muted"],
@@ -114,8 +113,7 @@ def figure_spec():
             9.40,
             0.95,
             "1  Project state",
-            "RasPrj and init_ras_project()  |  plan, geometry, flow, boundary and map DataFrames\n"
-            "static Ras* and Hdf* methods  |  structured return values and operational logging",
+            "RasPrj resolves plan, geometry, flow, boundary and map references into DataFrames",
             COLORS["api"],
         ),
     ]
@@ -127,21 +125,17 @@ def figure_spec():
     columns = (
         (
             "2  Authoring",
-            "RasPlan, RasGeometry\nRasUnsteady, RasSteady\nGeometry and land cover\n"
-            "RasMap and terrain\nRasFixit repairs",
+            "Plan and geometry edits\nSteady and unsteady inputs\nLand cover and terrain\nRAS Mapper configuration",
             COLORS["author"],
         ),
         (
             "3  Execution",
-            "RasCmdr and RasPreprocess\nLocal parallel runs\nRasDocker (Wine + Linux)\n"
-            "RasSlurm, RasApptainer\nRasRestart, RasControl (COM)",
+            "RasCmdr for batch runs\nRasDocker (Wine + Linux)\nRasSlurm, RasApptainer\nRasControl (legacy COM)",
             COLORS["api"],
         ),
         (
             "4  Results and analysis",
-            "Hdf* results, RasDss\nRasFim inundation mapping\nRasCheck model checks\n"
-            "HdfFluvialPluvial, benefits\nRasSubdomain\nRasBreakout1D, RasBreakout2D\n"
-            "RasMonteCarlo, RasCalibrate",
+            "HDF5 results and RasDss\nRasFim inundation mapping\nModel checks and subdomains\nUncertainty and calibration",
             COLORS["data"],
         ),
         (
@@ -158,22 +152,18 @@ def figure_spec():
     for x in column_x:
         elements.append(_arrow((x + column_w / 2, 6.45), (x + column_w / 2, 6.05)))
 
-    # Optional native engines behind the qualification gate.
+    # Native components, with distinct defaults and qualification paths.
     elements.append(
         _box(
             0.30,
             1.85,
             9.40,
             1.62,
-            "Optional native Rust engines (separate, permissively licensed packages) "
-            "behind a qualification gate",
-            "fast-hdf (HDF5 reads), fast-dss (DSS6/DSS7 without Java), fast-map (2D depth and WSE rasters), "
-            "fast-mesh (opt-in mesher)\n"
-            "auto mode: a read the engine refuses falls back to h5py, Java or HEC-RAS\n"
-            "RasEngineQualification compares engine output with HEC-RAS on the user's project "
-            "before automatic use\n"
-            "Experimental research engines, not for regulatory use and not HEC software: "
-            "fast-preprocess, fast-unsteady",
+            "Rust components",
+            "HDF5: fast-hdf by default on supported wheels, with per-read h5py fallback\n"
+            "DSS and mapping: opt-in fast-dss (Java default) and fast-map for depth and water surface elevations\n"
+            "Mesh: fast-mesh opt-in, or automatic after project comparison and approval\n"
+            "Geometry preprocessing and unsteady computation: separate research engines",
             COLORS["gate"],
         )
     )
@@ -210,8 +200,6 @@ def figure_spec():
             COLORS["engine"],
         ),
     ]
-    for x in (1.80, 5.00, 8.20):
-        elements.append(_arrow((x, 1.85), (x, 1.55)))
 
     return {
         "figsize": list(FIGSIZE),

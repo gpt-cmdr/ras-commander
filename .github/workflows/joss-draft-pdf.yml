@@ -1,0 +1,70 @@
+name: JOSS paper draft PDF
+
+on:
+  pull_request:
+    paths:
+      - 'paper/**'
+      - '.github/workflows/joss-draft-pdf.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'paper/**'
+      - '.github/workflows/joss-draft-pdf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: joss-draft-pdf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paper:
+    # CLB's self-hosted runners only accept same-repository contributions.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    name: Paper draft
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      INARA_IMAGE: docker.io/openjournals/inara@sha256:1dfcd83ff0f365fa0bb9986e08db88557419fd96486ca0ec6bfa73bad2abfdd5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check manuscript references and figure
+        run: |
+          python -I -B -m pip install --no-compile matplotlib pyyaml
+          python -I -B paper/validate_paper.py
+          python -I -B paper/architecture.py --check
+
+      - name: Build draft PDF with Inara
+        run: |
+          rm -f -- paper/paper.pdf
+          if command -v apptainer >/dev/null 2>&1; then
+            apptainer run --cleanenv --contain --bind "$GITHUB_WORKSPACE/paper:/data" \
+              --pwd /data --env "JOURNAL=joss,GIT_SHA=$GITHUB_SHA" \
+              "docker://$INARA_IMAGE" -o pdf paper.md
+          elif command -v docker >/dev/null 2>&1; then
+            docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE/paper,dst=/data" \
+              --user "$(id -u):$(id -g)" --workdir /data \
+              -e JOURNAL=joss -e "GIT_SHA=$GITHUB_SHA" "$INARA_IMAGE" -o pdf paper.md
+          else
+            echo "::error::The JOSS draft build requires Apptainer or Docker on the CLB Linux runner."
+            exit 1
+          fi
+
+      - name: Upload draft PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: joss-draft-pdf
+          path: paper/paper.pdf
+          if-no-files-found: error

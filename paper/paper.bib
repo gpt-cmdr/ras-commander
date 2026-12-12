@@ -1,17 +1,10 @@
-@comment{
-  rascommander: after the GitHub-Zenodo integration mints an archive DOI for
-  the submission release, add doi = {10.5281/zenodo.NNNNNNN} to this entry and
-  set version to the tagged release. Until then the entry cites the exact PyPI
-  version and repository so the paper builds cleanly.
-}
-
 @software{rascommander,
   author  = {Katzenmeyer, William M.},
-  title   = {{ras-commander}: An inspectable {Python} {API} for reproducible {HEC-RAS} automation, analysis, and scalable execution},
+  title   = {{ras-commander}: Reproducible hydraulic modeling workflows with {HEC-RAS}},
   year    = {2026},
   version = {0.126.0},
   license = {MIT},
-  url     = {https://github.com/gpt-cmdr/ras-commander}
+  url     = {https://pypi.org/project/ras-commander/0.126.0/}
 }
 
 @manual{hecras70ref,
@@ -21,14 +14,6 @@
   address      = {Davis, California, United States},
   year         = {2026},
   url          = {https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/7.0}
-}
-
-@book{goodell2014,
-  author    = {Goodell, Christopher R.},
-  title     = {Breaking the {HEC-RAS} Code: A User's Guide to Automating {HEC-RAS}},
-  publisher = {h2ls},
-  address   = {Portland, Oregon, United States},
-  year      = {2014}
 }
 
 @article{dysarz2018,
@@ -49,46 +34,6 @@
   year      = {2010},
   pages     = {56--61},
   doi       = {10.25080/Majora-92bf1922-00a}
-}
-
-@software{h5py,
-  author    = {Collette, Andrew and Kluyver, Thomas and Caswell, Thomas A. and Tocknell, James and others},
-  title     = {{h5py}: {HDF5} for {Python}},
-  year      = {2023},
-  publisher = {Zenodo},
-  doi       = {10.5281/zenodo.594310},
-  url       = {https://www.h5py.org/}
-}
-
-@software{geopandas,
-  author    = {Jordahl, Kelsey and Van den Bossche, Joris and Fleischmann, Martin and Wasserman, Jacob and others},
-  title     = {{GeoPandas}: Python tools for geographic data},
-  year      = {2020},
-  version   = {0.8.1},
-  publisher = {Zenodo},
-  doi       = {10.5281/zenodo.3946761}
-}
-
-@article{hoyer2017,
-  author  = {Hoyer, Stephan and Hamman, Joseph},
-  title   = {{xarray}: {N-D} labeled Arrays and Datasets in {Python}},
-  journal = {Journal of Open Research Software},
-  year    = {2017},
-  volume  = {5},
-  number  = {1},
-  pages   = {10},
-  doi     = {10.5334/jors.148}
-}
-
-@article{kurtzer2017,
-  author  = {Kurtzer, Gregory M. and Sochat, Vanessa and Bauer, Michael W.},
-  title   = {Singularity: Scientific containers for mobility of compute},
-  journal = {PLOS ONE},
-  year    = {2017},
-  volume  = {12},
-  number  = {5},
-  pages   = {e0177459},
-  doi     = {10.1371/journal.pone.0177459}
 }
 
 @article{tarboton1997,
@@ -138,78 +83,37 @@
 @software{rashdf,
   author  = {{FEMA Future of Flood Risk Data}},
   title   = {{rashdf}: Read data from {HEC-RAS} {HDF} files},
-  year    = {2026},
-  version = {0.12.0},
   url     = {https://github.com/fema-ffrd/rashdf}
 }
 
 @software{pyhmt2d,
   author  = {Liu, Xiaofeng},
   title   = {{pyHMT2D}: Python-based Hydraulic Modeling Tools - {2D}},
-  year    = {2026},
-  version = {2.0.0},
   url     = {https://github.com/psu-efd/pyHMT2D}
-}
-
-@software{pyras,
-  author  = {Peña-Castellanos, Gonzalo},
-  title   = {{PyRAS}: Python for {HEC-RAS}},
-  year    = {2015},
-  version = {0.2.1},
-  url     = {https://pypi.org/project/PyRAS/}
-}
-
-@software{raspy,
-  author  = {Philippus, Daniel},
-  title   = {{raspy}: Python interface for {HEC-RAS}},
-  year    = {2024},
-  version = {1.1.1},
-  url     = {https://github.com/quantum-dan/raspy}
 }
 
 @software{ras2fim,
   author  = {{NOAA Office of Water Prediction}},
   title   = {{ras2fim}: Creation of flood inundation raster libraries and rating curves from {HEC-RAS} models},
-  year    = {2025},
   url     = {https://github.com/NOAA-OWP/ras2fim}
 }
 
 @software{ripple1d,
   author  = {{Dewberry}},
   title   = {{ripple1d}: Utilities for reuse of {HEC-RAS} models for the {National Water Model}},
-  year    = {2025},
-  version = {0.10.4},
   url     = {https://github.com/Dewberry/ripple1d}
 }
 
 @software{pydsstools,
   author  = {Basyal, Gyan},
   title   = {{pydsstools}: Python library for simple {HEC-DSS} functions},
-  year    = {2026},
-  version = {3.1.0},
   url     = {https://github.com/gyanz/pydsstools}
-}
-
-@software{rivia,
-  author  = {Basyal, Gyan},
-  title   = {{rivia}: A modern {Python} interface for {HEC-RAS} visualization, information, and analysis},
-  year    = {2026},
-  version = {0.3.0},
-  url     = {https://github.com/gyanz/rivia}
 }
 
 @software{dssrip2,
   author  = {Koohafkan, Michael},
   title   = {{dssrip2}: Read and write {HEC-DSS} files},
-  year    = {2023},
   url     = {https://github.com/mkoohafkan/dssrip2}
-}
-
-@software{heccommander,
-  author  = {Katzenmeyer, William M.},
-  title   = {{HEC-Commander} Tools},
-  year    = {2023},
-  url     = {https://github.com/gpt-cmdr/HEC-Commander}
 }
 
 @dataset{hdfcorpus,
@@ -229,20 +133,17 @@
   doi       = {10.5281/zenodo.15039910}
 }
 
-@inproceedings{katzenmeyer2024,
-  author    = {Katzenmeyer, William M.},
-  title     = {Leveraging {AI}-Assisted Scripting for {HEC-RAS} and {HEC-HMS} Automation},
-  booktitle = {Association of State Floodplain Managers Annual National Conference},
-  address   = {Salt Lake City, Utah, United States},
-  year      = {2024},
-  url       = {https://www.floods.org/conference/2024-asfpm-conference/2024-conference-plenaries-and-concurrent-presentations/}
-}
-
 @misc{llmforward,
   author       = {Katzenmeyer, William M.},
   title        = {{LLM Forward}: Words Matter More than Ever},
   howpublished = {CLB Engineering Corporation},
   year         = {2026},
-  note         = {Revised 20 February 2026},
   url          = {https://clbengineering.com/llm-forward}
+}
+
+@software{taudemfast,
+  author  = {Katzenmeyer, William M.},
+  title   = {{TauDEM-fast}: {Rust} terrain analysis and watershed delineation},
+  year    = {2026},
+  url     = {https://pypi.org/project/taudem-fast/}
 }
