@@ -162,12 +162,12 @@ def test_compute_parallel_refuses_aliased_project_as_destination(
             return None
 
     with caplog.at_level(logging.ERROR, logger="ras_commander.RasCmdr"):
-        result = RasCmdr.compute_parallel(
-            dest_folder=alias, overwrite_dest=True, ras_object=_Ras()
-        )
+        with pytest.raises(ValueError, match="is the active project folder"):
+            RasCmdr.compute_parallel(
+                dest_folder=alias, overwrite_dest=True, ras_object=_Ras()
+            )
 
     assert "is the active project folder" in caplog.text
-    assert result.execution_results == {}
     assert removed == []
     assert (project / "Model.prj").is_file()
 

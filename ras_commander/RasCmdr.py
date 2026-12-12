@@ -6251,7 +6251,7 @@ class RasCmdr:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
-            RuntimeError: If worker initialization fails.
+            RuntimeError: If the project object is not initialized.
 
         Examples:
             # Run all plans in parallel with default settings
@@ -6280,6 +6280,13 @@ class RasCmdr:
             RasCmdr.compute_parallel(dest_folder="parallel_results", overwrite_dest=True)
 
         Notes:
+            - Error reporting: The errors listed under Raises, and an invalid
+                ``plan_number`` filter (``ValueError``), are raised before any worker
+                starts. Once workers are running, failures are reported per plan in the
+                returned result instead of being raised. That includes a worker whose
+                project fails to initialize, which marks that worker's plans
+                unsuccessful.
+
             - Worker Assignment: Plans are assigned to workers in a round-robin fashion.
                 For example, with 3 workers and 5 plans, assignment would be:
                 Worker 1: Plans 1 & 4, Worker 2: Plans 2 & 5, Worker 3: Plan 3.
@@ -6333,6 +6340,11 @@ class RasCmdr:
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
         promotion_lock_lease: Optional[Dict[str, Any]] = None
+        # False until the first worker task is submitted for execution.
+        # Errors before that point are caller/setup errors with no per-plan
+        # outcome to report, so they propagate instead of being converted
+        # into an empty result.
+        workers_started = False
 
         try:
             ras_obj = ras_object or ras
@@ -6545,10 +6557,13 @@ class RasCmdr:
             unsafe_worker_ids = set()
             retained_timeout_worker_ids = set()
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
-                    executor.submit(run_worker, worker_id): worker_id
-                    for worker_id in worker_plan_numbers
-                }
+                futures = {}
+                for worker_id in worker_plan_numbers:
+                    futures[executor.submit(run_worker, worker_id)] = worker_id
+                    # Set only once a worker is actually running: a failed
+                    # first submit (e.g. no thread could start) means nothing
+                    # executed and the error should reach the caller.
+                    workers_started = True
                 for future in as_completed(futures):
                     worker_id = futures[future]
                     outcomes, blocked = future.result()
@@ -7077,6 +7092,12 @@ class RasCmdr:
             )
 
         except Exception as e:
+            if not workers_started:
+                # Documented pre-flight errors (ValueError, FileNotFoundError,
+                # PermissionError, ...) must reach the caller; returning an
+                # empty result would look like "no plan failed".
+                logger.error(f"compute_parallel failed before execution: {str(e)}")
+                raise
             logger.critical(f"Error in compute_parallel: {str(e)}")
             for plan_num in filtered_plan_numbers:
                 execution_results.setdefault(plan_num, False)
