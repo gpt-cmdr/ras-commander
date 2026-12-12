@@ -194,6 +194,10 @@ _LAZY_EXPORTS = {
     },
     'RasModPuls': ('.RasModPuls', 'RasModPuls'),
     'RasMonteCarlo': ('.RasMonteCarlo', 'RasMonteCarlo'),
+    'RasPca': ('.RasPca', 'RasPca'),
+    'PcaResult': ('.RasPca', 'PcaResult'),
+    'RasEnsembleFields': ('.RasEnsembleFields', 'RasEnsembleFields'),
+    'EnsembleFieldMatrix': ('.RasEnsembleFields', 'EnsembleFieldMatrix'),
     'RasFlowOptimization': ('.RasFlowOptimization', 'RasFlowOptimization'),
     **{
         name: ('.RasBreakout1D', name)
@@ -526,6 +530,7 @@ __all__ = [
     'NextGenFlowpathAdapter',
     'RasCrossSections', 'VerticalTransform',
     'RasFloodway', 'RasFlowOptimization', 'RasModPuls', 'RasPermutation', 'RangeSpec', 'RasMonteCarlo',
+    'RasPca', 'PcaResult', 'RasEnsembleFields', 'EnsembleFieldMatrix',
     'CalibrationPoint', 'RasCalibrate',
     'compute_objective', 'extract_modeled',
     'extract_steady_profile_modeled', 'extract_steady_profile_observations',

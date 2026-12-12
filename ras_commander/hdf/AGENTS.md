@@ -131,6 +131,7 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
   `HdfMesh.get_mesh_cell_points()` still returns every center unless `include_ghost_cells=False`.
   Never pair cell results with the full `Cells Center Coordinate` array by position.
 - 2D cell geometry and face geometry: `HdfMesh`
+- `HdfMesh.get_mesh_cell_areas()` returns stored `Cells Surface Area` as `mesh_name`, `cell_id`, `cell_area` (physical cells by default, in result-column order); `RasEnsembleFields` uses it for area-weighted PCA/EOF.
 - HEC-RAS 7.0 Linux solver-temporary face property-table recovery:
   `HdfMesh.write_linux_tmp_face_property_tables()`,
   `extend_linux_tmp_face_property_tables()`,
