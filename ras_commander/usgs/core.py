@@ -405,6 +405,19 @@ class RasUsgsCore:
             raise
 
     @staticmethod
+    def _datum_code(value) -> Optional[str]:
+        """Return the service-reported vertical datum code, or None when absent."""
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        text = str(value).strip()
+        return text or None
+
+    @staticmethod
     @log_call
     def get_gauge_metadata(site_id: str) -> Dict[str, any]:
         """
@@ -425,6 +438,8 @@ class RasUsgsCore:
                 - longitude: Longitude in decimal degrees (WGS84)
                 - drainage_area_sqmi: Drainage area in square miles (if available)
                 - gage_datum_ft: Gage datum elevation in feet (if available)
+                - gage_datum_code: Vertical datum code of that elevation, e.g.
+                  "NAVD88" or "NGVD29" (None when USGS does not record one)
                 - state: State code (e.g., "TX")
                 - county: County name
                 - huc_cd: Hydrologic Unit Code
@@ -478,6 +493,7 @@ class RasUsgsCore:
                 'longitude': float(site.get('dec_long_va', 0.0)),
                 'drainage_area_sqmi': float(site.get('drain_area_va', 0.0)) if pd.notna(site.get('drain_area_va')) else None,
                 'gage_datum_ft': float(site.get('alt_va', 0.0)) if pd.notna(site.get('alt_va')) else None,
+                'gage_datum_code': RasUsgsCore._datum_code(site.get('alt_datum_cd')),
                 'state': site.get('state_cd', ''),
                 'county': site.get('county_nm', ''),
                 'huc_cd': site.get('huc_cd', ''),
