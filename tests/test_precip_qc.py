@@ -13,7 +13,8 @@ import logging
 import numpy as np
 import pandas as pd
 import pytest
-import xarray as xr
+
+xr = pytest.importorskip("xarray")
 
 from ras_commander import RasPrecipHdf
 from ras_commander.precip import PrecipMrms, PrecipQc, PrecipQcReport
@@ -240,7 +241,7 @@ def test_scan_clean_cube_has_no_flags():
     assert report.flags == ()
     assert report.n_frames == 4
     assert report.cumulative_monotone
-    assert report.time_issues["gaps"] == []
+    assert report.time_issues["gaps"] == ()
     assert set(report.frame_table.columns) >= {
         "time", "n_cells", "n_nan", "n_negative", "n_sentinel", "n_valid",
         "coverage_fraction", "max_depth", "all_missing"}
@@ -306,7 +307,7 @@ def test_scan_flags_duplicate_and_non_monotonic_times():
     cube = cube.assign_coords(time=pd.to_datetime([
         "2024-04-10 01:00", "2024-04-10 02:00", "2024-04-10 02:00", "2024-04-10 01:30"]))
     report = PrecipQc.scan(cube, interval="1h")
-    assert report.time_issues["duplicates"] == [pd.Timestamp("2024-04-10 02:00")]
+    assert report.time_issues["duplicates"] == (pd.Timestamp("2024-04-10 02:00"),)
     assert report.time_issues["non_monotonic"] is True
     codes = {f.code for f in report.flags}
     assert {"duplicate_timestamps", "non_monotonic_timestamps"} <= codes
@@ -399,7 +400,7 @@ def test_scan_report_is_frozen_and_serializable():
 
 def test_scan_single_frame_and_empty_inputs():
     one = PrecipQc.scan(_uniform([1.0]))
-    assert one.passed and one.time_issues["gaps"] == []
+    assert one.passed and one.time_issues["gaps"] == ()
     with pytest.raises(ValueError, match="at least one"):
         PrecipQc.scan(np.ones((0, 2, 2)), times=[])
 
@@ -544,3 +545,68 @@ def test_gauge_bias_validates_inputs():
         PrecipQc.gauge_bias(np.ones((2, 2, 2)), _Gauges.frame(), {})
     with pytest.raises(ValueError, match="x.*y|geometry"):
         PrecipQc.gauge_bias(cube, pd.DataFrame({"a": [1]}), {})
+
+
+# ---------------------------------------------------------------------------
+# Review-driven regressions
+# ---------------------------------------------------------------------------
+
+def test_convert_to_cumulative_rate_propagate_ignores_missing_in_discarded_first_frame():
+    """A NaN in the undelivered datum frame must not wipe out later rainfall."""
+    rates = np.array([[[np.nan]], [[4.0]], [[2.0]]], dtype=np.float32)
+    times = pd.to_datetime(["2020-01-01 00:00", "2020-01-01 00:15", "2020-01-01 00:45"])
+    cumulative, _ = RasPrecipHdf.convert_to_cumulative(rates, times, "rate", nan_policy="propagate")
+    np.testing.assert_allclose(cumulative[:, 0, 0], [0.0, 1.0, 2.0])
+
+
+def test_convert_to_cumulative_discarded_first_frame_does_not_trigger_missing_frame_error():
+    values = _two_by_two([np.nan, 2.0, 3.0])
+    cumulative, _ = RasPrecipHdf.convert_to_cumulative(values, HOURLY, "amount")
+    np.testing.assert_array_equal(cumulative[:, 0, 0], [0, 2, 5])
+    # ...but a missing frame that IS delivered still raises.
+    with pytest.raises(ValueError, match="entirely missing"):
+        RasPrecipHdf.convert_to_cumulative(_two_by_two([1.0, np.nan, 3.0]), HOURLY, "amount")
+
+
+def test_alignment_flags_every_block_not_just_the_first():
+    times = pd.to_datetime(["2024-04-10 01:00", "2024-04-10 02:30"])
+    result = PrecipQc.check_accumulation_alignment(
+        times, simulation_start="2024-04-10 00:00", interval="1h")
+    assert result["aligned"] is False
+    assert result["off_grid_frames"] == [pd.Timestamp("2024-04-10 02:30")]
+    assert any("simulation clock" in issue for issue in result["issues"])
+
+
+def test_scan_and_alignment_reject_missing_timestamps():
+    with pytest.raises(ValueError, match="NaT"):
+        PrecipQc.scan(np.ones((1, 2, 2)), times=[pd.NaT])
+    with pytest.raises(ValueError, match="NaT"):
+        PrecipQc.check_accumulation_alignment(
+            [pd.NaT], simulation_start="2024-04-10", interval="1h")
+
+
+@pytest.mark.parametrize("make", [np.array, pd.Series, tuple])
+def test_scan_accepts_array_like_sentinels(make):
+    cube = _cube([[[1.0, -3.0]], [[1.0, 1.0]]])
+    report = PrecipQc.scan(cube, sentinel_values=make([-3.0, -9999.0]))
+    assert report.frame_table.iloc[0]["n_sentinel"] == 1
+
+
+def test_gauge_bias_empty_gauge_table_returns_documented_columns():
+    cube = _uniform([1.0, 1.0])
+    empty = pd.DataFrame({"x": [], "y": []})
+    out = PrecipQc.gauge_bias(cube, empty, {})
+    assert out.empty and out.index.name == "gauge"
+    assert {"radar_total", "gauge_total", "n_pairs", "bias_ratio", "status"} <= set(out.columns)
+    pairs = PrecipQc.gauge_bias(cube, empty, {}, aggregate="pairs")
+    assert pairs.empty
+
+
+def test_report_details_cannot_be_mutated_in_place():
+    report = PrecipQc.scan(_uniform([1.0, 2.0]))
+    table = report.frame_table
+    table.loc[0, "n_valid"] = -1
+    assert report.frame_table.loc[0, "n_valid"] == 4
+    with pytest.raises(TypeError):
+        report.time_issues["gaps"] = ()
+    assert isinstance(report.time_issues["gaps"], tuple)

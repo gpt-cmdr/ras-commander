@@ -37,7 +37,8 @@ from __future__ import annotations
 
 import hashlib
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -50,6 +51,15 @@ logger = get_logger(__name__)
 _CONVENTIONS = ("interval-ending", "interval-beginning")
 _NEGATIVE_POLICIES = ("flag", "raise")
 _GAP_TOLERANCE = pd.Timedelta(seconds=1)
+
+
+def _freeze(value: Any) -> Any:
+    """Recursively replace dicts/lists with read-only mappings/tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -74,15 +84,17 @@ class PrecipQcReport:
     depth_units, interval : str
         The caller's labels, echoed. ``interval`` is the expected spacing.
     frame_table : pandas.DataFrame
-        One row per input frame (input order). Columns: ``time``, ``n_cells``,
+        A copy on every access (mutating it cannot change the report). One row per
+        input frame (input order). Columns: ``time``, ``n_cells``,
         ``n_valid``, ``n_nan``, ``n_inf``, ``n_negative`` (negative, non-sentinel),
         ``n_sentinel``, ``coverage_fraction`` (valid / cells), ``mean_depth`` and
         ``max_depth`` over valid cells, ``max_rate_per_hour`` (``max_depth`` divided
         by the interval), ``all_missing``.
-    time_issues : dict
-        ``duplicates`` (stamps), ``non_monotonic`` (bool), ``gaps`` (dicts with
-        ``after``, ``before``, ``missing_frames``), ``irregular`` (dicts with
-        ``after``, ``before``, ``step``) and ``n_missing_frames``.
+    time_issues : read-only mapping
+        ``duplicates`` (tuple of stamps), ``non_monotonic`` (bool), ``gaps`` (tuple of
+        read-only mappings with ``after``, ``before``, ``missing_frames``),
+        ``irregular`` (tuple of mappings with ``after``, ``before``, ``step``),
+        ``n_missing_frames`` and ``expected_interval``.
     missing_frame_fraction : float
         Share of frames with no valid cell.
     spike_frames : tuple of Timestamp
@@ -100,13 +112,24 @@ class PrecipQcReport:
     n_cells: int
     depth_units: str
     interval: str
-    frame_table: pd.DataFrame
-    time_issues: Dict[str, Any]
+    _frame_table: pd.DataFrame = field(repr=False)
+    time_issues: Mapping[str, Any]
     missing_frame_fraction: float
     spike_frames: Tuple[pd.Timestamp, ...]
     cumulative_monotone: bool
     flags: Tuple[PrecipQcFlag, ...]
     input_sha256: str
+
+    def __post_init__(self) -> None:
+        # frozen=True only blocks attribute reassignment; also detach and freeze the
+        # containers so the details cannot drift from the flags / hash.
+        object.__setattr__(self, "_frame_table", self._frame_table.copy())
+        object.__setattr__(self, "time_issues", _freeze(self.time_issues))
+
+    @property
+    def frame_table(self) -> pd.DataFrame:
+        """Per-frame statistics (a copy)."""
+        return self._frame_table.copy()
 
     @property
     def passed(self) -> bool:
@@ -138,7 +161,7 @@ class PrecipQcReport:
                 return value.isoformat()
             if isinstance(value, pd.Timedelta):
                 return str(value)
-            if isinstance(value, dict):
+            if isinstance(value, Mapping):
                 return {k: _iso(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [_iso(v) for v in value]
@@ -253,7 +276,9 @@ class PrecipQc:
         n_cells = data.shape[1]
         values = data if data.dtype == np.float64 else data.astype(np.float64)
 
-        sentinels = np.asarray(list(sentinel_values or ()), dtype=np.float64)
+        sentinels = np.asarray(
+            list(() if sentinel_values is None else sentinel_values), dtype=np.float64
+        )
         is_nan = np.isnan(values)
         is_inf = np.isinf(values)
         is_sentinel = np.isin(values, sentinels) if sentinels.size else np.zeros_like(is_nan)
@@ -375,7 +400,7 @@ class PrecipQc:
             n_cells=n_cells,
             depth_units=depth_units,
             interval=str(interval_delta),
-            frame_table=table,
+            _frame_table=table,
             time_issues=time_issues,
             missing_frame_fraction=float(all_missing.mean()),
             spike_frames=spike_frames,
@@ -415,16 +440,21 @@ class PrecipQc:
             ``aligned`` (no block ends at or before the start, none straddles it, and
             block edges sit on the start's interval grid), ``issues`` (messages),
             ``frames_ending_at_or_before_start``, ``first_block_start``,
-            ``first_block_end``, ``first_block_straddles_start``, ``phase_offset``,
+            ``first_block_end``, ``first_block_straddles_start``, ``phase_offset`` (first
+            block), ``off_grid_frames`` (every frame whose block edges are off the start's
+            interval grid),
             ``offset_intervals`` (first block end minus start, in intervals), plus
             ``convention``, ``interval`` and ``simulation_start``.
         """
         if convention not in _CONVENTIONS:
             raise ValueError(f"convention must be one of {_CONVENTIONS}, got {convention!r}")
         dt = PrecipQc._parse_interval(interval)
-        stamps = pd.DatetimeIndex(pd.to_datetime(list(times))).sort_values()
+        stamps = pd.DatetimeIndex(pd.to_datetime(list(times)))
         if len(stamps) == 0:
             raise ValueError("times must contain at least one timestamp")
+        if stamps.isna().any():
+            raise ValueError("times must not contain missing (NaT) timestamps")
+        stamps = stamps.sort_values()
         start = pd.Timestamp(simulation_start)
 
         block_end = stamps if convention == "interval-ending" else stamps + dt
@@ -435,6 +465,9 @@ class PrecipQc:
         first_end = pd.Timestamp(block_end[0])
         first_start = pd.Timestamp(block_start[0])
         phase = (first_start - start) % dt
+        block_phase = (block_start - start) % dt
+        off_grid = np.asarray(block_phase != pd.Timedelta(0))
+        off_grid_stamps = [pd.Timestamp(t) for t in stamps[off_grid]]
 
         issues: List[str] = []
         if before:
@@ -449,10 +482,12 @@ class PrecipQc:
                 f"{int(straddle_mask.sum())} accumulation block(s) straddle the simulation "
                 f"start ({start}); part of their depth fell before the run."
             )
-        if phase != pd.Timedelta(0):
+        if off_grid.any():
             issues.append(
-                f"accumulation blocks are offset from the simulation start by a phase of "
-                f"{phase} (interval {dt}); block edges do not fall on the start."
+                f"{int(off_grid.sum())} accumulation block(s) have edges that do not fall on "
+                f"the simulation clock (interval {dt} from {start}); first at {off_grid_stamps[0]}, "
+                f"phase {block_phase[np.flatnonzero(off_grid)[0]]}. A shifted or irregularly "
+                "stamped series is applied at the wrong time."
             )
         if first_start > start:
             issues.append(
@@ -460,7 +495,7 @@ class PrecipQc:
                 "the lead-in has no accumulation record."
             )
 
-        aligned = not before and not straddles and phase == pd.Timedelta(0)
+        aligned = not before and not straddles and not off_grid.any()
         return {
             "convention": convention,
             "interval": dt,
@@ -471,6 +506,7 @@ class PrecipQc:
             "frames_ending_at_or_before_start": before,
             "first_block_straddles_start": straddles,
             "phase_offset": phase,
+            "off_grid_frames": off_grid_stamps,
             "offset_intervals": float((first_end - start) / dt),
             "aligned": aligned,
             "issues": issues,
@@ -596,8 +632,11 @@ class PrecipQc:
         if aggregate == "pairs":
             return pd.DataFrame(
                 pair_rows, columns=["gauge", "time", "radar", "gauge_value", "difference"])
-        out = pd.DataFrame(rows).set_index("gauge")
-        return out
+        return pd.DataFrame(
+            rows,
+            columns=["gauge", "radar_total", "gauge_total", "n_pairs", "bias_ratio",
+                     "abs_error", "rel_error", "cell_x", "cell_y", "status"],
+        ).set_index("gauge")
 
     # ---------------------------------------------------------------- helpers
 
@@ -623,6 +662,8 @@ class PrecipQc:
                 f"grid must have a time axis plus at least one spatial axis, got shape {raw.shape}"
             )
         stamps = pd.DatetimeIndex(pd.to_datetime(list(times)))
+        if stamps.isna().any():
+            raise ValueError("times must not contain missing (NaT) timestamps")
         if len(stamps) != raw.shape[0]:
             raise ValueError(
                 f"times has {len(stamps)} entries but grid has {raw.shape[0]} frames"

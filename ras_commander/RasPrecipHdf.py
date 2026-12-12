@@ -621,10 +621,12 @@ class RasPrecipHdf:
                     f"first_timestep_hours must be positive, got {first_timestep_hours!r}"
                 )
 
-        RasPrecipHdf._apply_nan_policy(arr, stamps, nan_policy)
-
         if ftd is None and n_times:
-            first_band = np.nan_to_num(arr[0], nan=0.0)
+            # Row 0 is the accumulation datum and is not delivered, so it takes no part
+            # in missing-data handling: reset it (for amounts and rates alike) so a
+            # missing cell there cannot turn every later cumulative value into NaN.
+            first = arr[0]
+            first_band = np.where(np.isfinite(first) & (first > 0), first, 0.0)
             if np.any(first_band != 0):
                 label = "depth" if value_type == "amount" else "rate"
                 logger.warning(
@@ -632,14 +634,16 @@ class RasPrecipHdf:
                     "accumulation datum. Maximum %s discarded: %.6g. Pass "
                     "first_timestep_hours (the import dialog's 'First Timestep Duration') "
                     "to preserve it.",
-                    stamps[0], label, float(np.max(np.abs(first_band))),
+                    stamps[0], label, float(np.max(first_band)),
                 )
+            arr[0] = 0.0
+            RasPrecipHdf._apply_nan_policy(arr[1:], list(stamps)[1:], nan_policy)
+        else:
+            RasPrecipHdf._apply_nan_policy(arr, stamps, nan_policy)
 
         if value_type == "rate":
             weights = np.concatenate([[ftd if ftd is not None else 0.0], deltas])
             arr *= weights.astype(np.float32).reshape((n_times,) + (1,) * (arr.ndim - 1))
-        elif ftd is None:
-            arr[0] = 0.0
 
         if ftd is None:
             np.cumsum(arr, axis=0, out=arr)
@@ -659,6 +663,8 @@ class RasPrecipHdf:
         """
         import numpy as np
 
+        if arr.shape[0] == 0:
+            return
         negative = arr < 0
         n_negative = int(negative.sum())
         if n_negative:
