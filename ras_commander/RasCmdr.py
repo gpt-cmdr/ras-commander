@@ -6253,6 +6253,10 @@ class RasCmdr:
             PermissionError: If there are issues accessing or writing to folders.
             RuntimeError: If worker initialization fails.
 
+            These errors, and an invalid ``plan_number`` filter, are raised before
+            any worker starts. Once workers are running, failures are reported per
+            plan in the returned result instead of being raised.
+
         Examples:
             # Run all plans in parallel with default settings
             RasCmdr.compute_parallel()
@@ -6333,6 +6337,11 @@ class RasCmdr:
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
         promotion_lock_lease: Optional[Dict[str, Any]] = None
+        # False until worker folders are prepared and plan execution begins.
+        # Errors before that point are caller/setup errors with no per-plan
+        # outcome to report, so they propagate instead of being converted
+        # into an empty result.
+        workers_started = False
 
         try:
             ras_obj = ras_object or ras
@@ -6544,6 +6553,7 @@ class RasCmdr:
 
             unsafe_worker_ids = set()
             retained_timeout_worker_ids = set()
+            workers_started = True
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
                     executor.submit(run_worker, worker_id): worker_id
@@ -7077,6 +7087,12 @@ class RasCmdr:
             )
 
         except Exception as e:
+            if not workers_started:
+                # Documented pre-flight errors (ValueError, FileNotFoundError,
+                # PermissionError, ...) must reach the caller; returning an
+                # empty result would look like "no plan failed".
+                logger.error(f"compute_parallel failed before execution: {str(e)}")
+                raise
             logger.critical(f"Error in compute_parallel: {str(e)}")
             for plan_num in filtered_plan_numbers:
                 execution_results.setdefault(plan_num, False)
