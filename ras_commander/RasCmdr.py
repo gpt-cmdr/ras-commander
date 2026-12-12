@@ -6340,7 +6340,7 @@ class RasCmdr:
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
         promotion_lock_lease: Optional[Dict[str, Any]] = None
-        # False until worker folders are prepared and plan execution begins.
+        # False until the first worker task is submitted for execution.
         # Errors before that point are caller/setup errors with no per-plan
         # outcome to report, so they propagate instead of being converted
         # into an empty result.
@@ -6556,12 +6556,14 @@ class RasCmdr:
 
             unsafe_worker_ids = set()
             retained_timeout_worker_ids = set()
-            workers_started = True
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
-                    executor.submit(run_worker, worker_id): worker_id
-                    for worker_id in worker_plan_numbers
-                }
+                futures = {}
+                for worker_id in worker_plan_numbers:
+                    futures[executor.submit(run_worker, worker_id)] = worker_id
+                    # Set only once a worker is actually running: a failed
+                    # first submit (e.g. no thread could start) means nothing
+                    # executed and the error should reach the caller.
+                    workers_started = True
                 for future in as_completed(futures):
                     worker_id = futures[future]
                     outcomes, blocked = future.result()

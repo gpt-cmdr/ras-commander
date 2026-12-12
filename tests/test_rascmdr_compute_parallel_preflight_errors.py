@@ -206,3 +206,30 @@ def test_worker_plan_exception_is_still_reported_per_plan(
     )
 
     assert result.execution_results == {"01": False, "02": False}
+
+
+def test_failed_first_worker_submit_raises(monkeypatch, parallel_setup):
+    """If no worker task can be submitted, nothing ran and the error propagates."""
+    tmp_path, project_folder, ras_object, computed = parallel_setup
+
+    class _NoThreadsExecutor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def submit(self, *args, **kwargs):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(rascmdr_module, "ThreadPoolExecutor", _NoThreadsExecutor)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        RasCmdr.compute_parallel(
+            plan_number=["01", "02"], max_workers=2, ras_object=ras_object
+        )
+
+    assert computed == []
