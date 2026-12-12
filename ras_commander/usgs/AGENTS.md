@@ -44,7 +44,11 @@ This file is the canonical local instruction file for `ras_commander/usgs/`.
   gauge into the mesh CRS, and takes a required `max_distance_m` in metres (converted from
   the CRS linear unit); beyond it the match is `None`, never a far-away element. `cell_id`
   and `face_id` repeat between 2D areas, so keep `mesh_name` in the key. Ghost cells are
-  excluded by default.
+  excluded by default and fail closed: `HdfMesh.get_mesh_cell_points()` returns ghost centers
+  without a flag, so a cell table lacking an `is_ghost_cell` column is refused unless the
+  caller passes `assume_physical_cells=True` (read with `include_ghost_cells=False`) or
+  `exclude_ghost_cells=False`. `match_gauge_to_2d_elements()` does this itself, and returns the
+  cell with `face_id=None` when the matched mesh has no face topology.
 - Never compare gauge and model elevations across vertical datums silently.
   `UsgsVerticalDatum.convert_elevation()` fails closed (`VerticalDatumError`) when datums
   differ or are unknown unless the caller supplies `datum_offset` (`to = from + offset`);

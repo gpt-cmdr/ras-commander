@@ -456,6 +456,7 @@ class GaugeMatcher:
         max_distance_m: float,
         gauge_crs: Any,
         exclude_ghost_cells: bool,
+        assume_physical_cells: bool = False,
     ) -> Optional[Dict[str, Any]]:
         from shapely.geometry import Point
 
@@ -469,10 +470,20 @@ class GaugeMatcher:
         if gdf.empty:
             logger.info(f"No 2D {kind} geometry to search")
             return None
-        if exclude_ghost_cells and "is_ghost_cell" in gdf.columns:
-            gdf = gdf[~gdf["is_ghost_cell"].fillna(False).astype(bool)]
-            if gdf.empty:
-                return None
+        if exclude_ghost_cells and kind == "cell":
+            if "is_ghost_cell" in gdf.columns:
+                gdf = gdf[~gdf["is_ghost_cell"].fillna(False).astype(bool)]
+                if gdf.empty:
+                    return None
+            elif not assume_physical_cells:
+                # HdfMesh.get_mesh_cell_points() returns ghost centers by default and
+                # carries no ghost flag, so ghost status cannot be checked here.
+                raise GaugeMatchingError(
+                    "Cannot exclude ghost cells: the cell table has no 'is_ghost_cell' "
+                    "column. Read it with HdfMesh.get_mesh_cell_points(..., "
+                    "include_ghost_cells=False) and pass assume_physical_cells=True, "
+                    "or pass exclude_ghost_cells=False to search every center."
+                )
         gdf = gdf.reset_index(drop=True)
 
         available = list(dict.fromkeys(gdf["mesh_name"].astype(str)))
@@ -534,6 +545,7 @@ class GaugeMatcher:
         mesh_name: Optional[str] = None,
         gauge_crs: Any = "EPSG:4326",
         exclude_ghost_cells: bool = True,
+        assume_physical_cells: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Find the 2D cell whose center is nearest to a gauge.
@@ -549,9 +561,11 @@ class GaugeMatcher:
         gauge_lon, gauge_lat : float
             Gauge coordinates in ``gauge_crs`` (WGS84 lon/lat by default).
         cell_points_gdf : GeoDataFrame
-            Cell centers, e.g. ``HdfMesh.get_mesh_cell_points(geom_hdf)``, with
-            ``mesh_name``, ``cell_id`` and a CRS. Ghost cells flagged in an
-            ``is_ghost_cell`` column are skipped by default.
+            Cell centers with ``mesh_name``, ``cell_id`` and a CRS, e.g.
+            ``HdfMesh.get_mesh_cell_points(geom_hdf, include_ghost_cells=False)``.
+            ``get_mesh_cell_points`` returns ghost centers by default and does not
+            flag them, so ghost exclusion needs either an ``is_ghost_cell`` column
+            or ``assume_physical_cells=True`` (see below).
         max_distance_m : float
             Required cutoff in metres; farther matches return None.
         mesh_name : str, optional
@@ -561,6 +575,15 @@ class GaugeMatcher:
         gauge_crs : CRS-like, default "EPSG:4326"
             CRS of ``gauge_lon``/``gauge_lat``.
         exclude_ghost_cells : bool, default True
+            Skip ghost cells (they carry placeholder results). Rows flagged in an
+            ``is_ghost_cell`` column are dropped. Without that column the table's
+            ghost status cannot be checked, so the call fails closed with
+            ``GaugeMatchingError`` unless ``assume_physical_cells=True``; pass
+            ``exclude_ghost_cells=False`` to search every center instead.
+        assume_physical_cells : bool, default False
+            Caller's assertion that the table holds physical cells only (read with
+            ``include_ghost_cells=False``). Only consulted when ghosts are to be
+            excluded and no ``is_ghost_cell`` column exists.
 
         Returns
         -------
@@ -582,6 +605,7 @@ class GaugeMatcher:
             "cell", gauge_lon, gauge_lat, cell_points_gdf, id_column="cell_id",
             mesh_name=mesh_name, max_distance_m=max_distance_m,
             gauge_crs=gauge_crs, exclude_ghost_cells=exclude_ghost_cells,
+            assume_physical_cells=assume_physical_cells,
         )
 
     @staticmethod
@@ -675,6 +699,7 @@ class GaugeMatcher:
                 gauge_lon, gauge_lat, cells, max_distance_m=max_distance_m,
                 mesh_name=mesh_name, gauge_crs=gauge_crs,
                 exclude_ghost_cells=exclude_ghost_cells,
+                assume_physical_cells=True,  # read with include_ghost_cells=False above
             )
 
         face = None
@@ -682,11 +707,21 @@ class GaugeMatcher:
             faces = HdfMesh.get_mesh_cell_faces(geom_hdf)
             faces = GaugeMatcher._with_project_crs(faces, project_crs, "2D face geometry")
             if faces is not None and not faces.empty:
-                face = GaugeMatcher.match_gauge_to_2d_face(
-                    gauge_lon, gauge_lat, faces, max_distance_m=max_distance_m,
-                    mesh_name=cell["mesh_name"] if cell else mesh_name,
-                    gauge_crs=gauge_crs,
-                )
+                target_mesh = cell["mesh_name"] if cell else mesh_name
+                # get_mesh_cell_faces() skips meshes without face topology, so the
+                # table can be non-empty yet lack the matched mesh; keep the cell.
+                if target_mesh is not None and str(target_mesh) not in set(
+                    faces["mesh_name"].astype(str)
+                ):
+                    logger.warning(
+                        f"No face geometry for mesh '{target_mesh}' in {geom_hdf.name}; "
+                        "returning the cell match without a face"
+                    )
+                else:
+                    face = GaugeMatcher.match_gauge_to_2d_face(
+                        gauge_lon, gauge_lat, faces, max_distance_m=max_distance_m,
+                        mesh_name=target_mesh, gauge_crs=gauge_crs,
+                    )
 
         if cell is None and face is None:
             return None

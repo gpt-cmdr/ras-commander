@@ -33,7 +33,8 @@ def _mesh(crs, mesh_name="Area A", spacing=100.0, origin_shift=(0.0, 0.0)):
             cells.append((mesh_name, row * 3 + col,
                           Point(ax + (col - 1) * spacing, ay + (row - 1) * spacing)))
     cell_gdf = gpd.GeoDataFrame(
-        {"mesh_name": [c[0] for c in cells], "cell_id": [c[1] for c in cells]},
+        {"mesh_name": [c[0] for c in cells], "cell_id": [c[1] for c in cells],
+         "is_ghost_cell": [False] * len(cells)},  # reader that carries ghost flags
         geometry=[c[2] for c in cells], crs=crs)
     # Vertical faces halfway between columns, one per row-gap.
     faces = []
@@ -155,7 +156,8 @@ def test_multi_mesh_returns_mesh_with_nearest_cell_even_when_cell_ids_repeat():
         {"mesh_name": list(near["mesh_name"]) + list(far["mesh_name"]),
          "cell_id": list(near["cell_id"]) + list(far["cell_id"])},
         geometry=list(near.geometry) + list(far.geometry), crs=M_CRS)
-    match = GaugeMatcher.match_gauge_to_2d_cell(GAUGE_LON, GAUGE_LAT, both, max_distance_m=50.0)
+    match = GaugeMatcher.match_gauge_to_2d_cell(
+        GAUGE_LON, GAUGE_LAT, both, max_distance_m=50.0, assume_physical_cells=True)
     assert (match["mesh_name"], match["cell_id"]) == ("Near", 4)
 
 
@@ -167,7 +169,8 @@ def test_explicit_mesh_name_filters_candidates():
          "cell_id": list(near["cell_id"]) + list(far["cell_id"])},
         geometry=list(near.geometry) + list(far.geometry), crs=M_CRS)
     match = GaugeMatcher.match_gauge_to_2d_cell(
-        GAUGE_LON, GAUGE_LAT, both, mesh_name="Far", max_distance_m=1000.0)
+        GAUGE_LON, GAUGE_LAT, both, mesh_name="Far", max_distance_m=1000.0,
+        assume_physical_cells=True)
     assert match["mesh_name"] == "Far"
     assert match["distance"] == pytest.approx(200.0, abs=1e-3)  # cell centre 200 m away, not 0
 
@@ -194,6 +197,32 @@ def test_ghost_cells_are_excluded_by_default():
     keep = GaugeMatcher.match_gauge_to_2d_cell(
         GAUGE_LON, GAUGE_LAT, cells, max_distance_m=500.0, exclude_ghost_cells=False)
     assert keep["cell_id"] == 4
+
+
+def test_unflagged_cell_table_fails_closed_when_ghosts_must_be_excluded():
+    # HdfMesh.get_mesh_cell_points() returns ghost centres by default and no flag column.
+    cells, _ = _mesh(M_CRS)
+    unflagged = cells.drop(columns="is_ghost_cell")
+    with pytest.raises(GaugeMatchingError, match="ghost"):
+        GaugeMatcher.match_gauge_to_2d_cell(GAUGE_LON, GAUGE_LAT, unflagged, max_distance_m=50.0)
+
+
+def test_unflagged_cell_table_ok_when_caller_asserts_physical_or_keeps_ghosts():
+    cells, _ = _mesh(M_CRS)
+    unflagged = cells.drop(columns="is_ghost_cell")
+    asserted = GaugeMatcher.match_gauge_to_2d_cell(
+        GAUGE_LON, GAUGE_LAT, unflagged, max_distance_m=50.0, assume_physical_cells=True)
+    kept = GaugeMatcher.match_gauge_to_2d_cell(
+        GAUGE_LON, GAUGE_LAT, unflagged, max_distance_m=50.0, exclude_ghost_cells=False)
+    assert asserted["cell_id"] == kept["cell_id"] == 4
+
+
+def test_assume_physical_cells_does_not_override_flagged_ghosts():
+    cells, _ = _mesh(M_CRS)
+    cells.loc[cells["cell_id"] == 4, "is_ghost_cell"] = True
+    match = GaugeMatcher.match_gauge_to_2d_cell(
+        GAUGE_LON, GAUGE_LAT, cells, max_distance_m=500.0, assume_physical_cells=True)
+    assert match["cell_id"] != 4
 
 
 # ------------------------------------------------------------------------ faces
@@ -313,6 +342,40 @@ def test_hdf_wrapper_outside_max_distance_returns_none(fake_hdf):
     hdf, _ = fake_hdf
     assert GaugeMatcher.match_gauge_to_2d_elements(
         -97.9, 30.0, hdf, max_distance_m=50.0) is None
+
+
+def test_hdf_wrapper_accepts_reader_output_without_ghost_flag(fake_hdf, monkeypatch):
+    # The real reader, called with include_ghost_cells=False, returns no flag column.
+    hdf, _ = fake_hdf
+    cells, _ = _mesh(FT_CRS)
+    unflagged = cells.drop(columns="is_ghost_cell")
+    monkeypatch.setattr(HdfMesh, "get_mesh_cell_points", staticmethod(
+        lambda path, include_ghost_cells=True, **kw: unflagged))
+    result = GaugeMatcher.match_gauge_to_2d_elements(
+        GAUGE_LON, GAUGE_LAT, hdf, max_distance_m=50.0)
+    assert result["cell_id"] == 4
+    keep = GaugeMatcher.match_gauge_to_2d_elements(
+        GAUGE_LON, GAUGE_LAT, hdf, max_distance_m=50.0, exclude_ghost_cells=False)
+    assert keep["cell_id"] == 4
+
+
+def test_hdf_wrapper_keeps_cell_when_matched_mesh_has_no_faces(fake_hdf, monkeypatch):
+    # get_mesh_cell_faces() skips meshes without face topology.
+    hdf, _ = fake_hdf
+    near_cells, _ = _mesh(FT_CRS, mesh_name="Near")
+    far_cells, far_faces = _mesh(FT_CRS, mesh_name="Far", origin_shift=(300.0, 0.0))
+    both = gpd.GeoDataFrame(
+        {"mesh_name": list(near_cells["mesh_name"]) + list(far_cells["mesh_name"]),
+         "cell_id": list(near_cells["cell_id"]) + list(far_cells["cell_id"]),
+         "is_ghost_cell": False},
+        geometry=list(near_cells.geometry) + list(far_cells.geometry), crs=FT_CRS)
+    monkeypatch.setattr(HdfMesh, "get_mesh_cell_points", staticmethod(
+        lambda path, include_ghost_cells=True, **kw: both))
+    monkeypatch.setattr(HdfMesh, "get_mesh_cell_faces", staticmethod(lambda path: far_faces))
+    result = GaugeMatcher.match_gauge_to_2d_elements(
+        GAUGE_LON, GAUGE_LAT, hdf, max_distance_m=50.0)
+    assert (result["mesh_name"], result["cell_id"]) == ("Near", 4)
+    assert result["face_id"] is None and result["face_distance_m"] is None
 
 
 def test_hdf_wrapper_face_lookup_can_be_disabled(fake_hdf):
