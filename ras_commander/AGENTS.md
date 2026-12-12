@@ -121,6 +121,12 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   before launch. Pre-solve references use the staged plan with detailed
   logging enabled. Use a project copy to preserve the stock plan text.
 - Copied project folders (`compute_plan`/`compute_parallel` `dest_folder`, parallel worker folders, `compute_test_mode`, permutation batches, local/Docker/PsExec remote staging) and in-place `RasPlan` refreshes re-initialize against the source project's own `.prj` file name via the module-level `ras_commander.RasPrj._matching_copied_prj_file()` (also reachable as the `RasPrj` static alias; call the module-level function so code paths that substitute the `RasPrj` class keep working). `DockerWorker` also passes `PROJECT_NAME` to the container, and `run_ras.sh` uses `${PROJECT_NAME}.prj` when it exists; images built before this change ignore it and still take the first `.prj`, so rebuild the image for multi-project folders. This only changes behavior when the folder holds several `.prj` files; single-project folders still use the normal `find_ras_prj()` folder search. New code that re-initializes a copied project must do the same instead of initializing by folder.
+- Never delete a geometry HDF (`.g##.hdf`) without checking it for HDF-only data first.
+  `RasCurrency.clear_geom_hdf(plan_number, ras_object, force=False)` raises `ValueError` and keeps
+  the file when it holds groups with no `.g##` text source (infiltration base/region overrides,
+  pipe networks; see `docs/reference/hdf-structure.md`) or cannot be opened as HDF5. Pass
+  `force=True` only with the user's agreement. `RasCurrency.get_hdf_only_geometry_groups()` lists
+  those groups without deleting anything. Keep this guard on any new geometry-HDF delete path.
 - Be conservative with `max_workers * num_cores` when parallelizing runs.
 - Remote execution details live in [ras_commander/remote/AGENTS.md](remote/AGENTS.md).
 
