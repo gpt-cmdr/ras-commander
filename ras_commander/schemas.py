@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.41"
+SCHEMA_VERSION = "1.42"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -2321,6 +2321,46 @@ DATAFRAME_SCHEMAS["dss_grid_zonal_statistics"] = {
         )
     ],
     "note": "The column set is fixed: zonal_statistics always returns all eight statistics, whatever grid_to_point's statistics argument would select. A statistic with no valid cell is NaN unless raw=True, which keeps the stored missing marker. The str columns are object dtype on pandas 2. The frame is the engine's result, returned unchanged; attrs are empty.",
+}
+
+DATAFRAME_SCHEMAS["dss_plan_export_comparison"] = {
+    "description": "Record-by-record comparison of DSS records derived from a plan HDF with the plan's records in a native DSS file, one row per DSS block (record) pathname.",
+    "accessor": "RasDssPlanExport.compare_native(plan_hdf, native_dss, pre_run_dss=None)",
+    "source": "ras_commander.dss.RasDssPlanExport.RasDssPlanExport.compare_native()",
+    "extra_columns": False,
+    "dynamic": False,
+    "index": "Default RangeIndex; derived blocks first (catalog order), then native-only blocks.",
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("pathname", "str", "Block pathname /A/B/C/D/E/F/ as stored in the file the row comes from."),
+            ("family", "str", "Record family: xs_hydrograph, xs_flow_cum, profile or structure_or_area_series."),
+            ("status", "str", "match, mismatch, missing_native, missing_derived, stale_preexisting or not_derived."),
+            ("n_values", "int64", "Stored values in the native block (0 when there is no native block compared)."),
+            ("n_diff", "int64", "Values that are not bit-equal (missing markers compare equal to each other)."),
+            ("max_abs_diff", "float64", "Largest absolute difference among finite unequal values (0.0 when none)."),
+            ("detail", "str", "Semicolon-separated reasons for a mismatch, empty otherwise."),
+        )
+    ],
+    "note": "A match means units, data_type, record type, interval, dtype, times and values are equal. Status values other than match and stale_preexisting are not parity. FLOW-CUM and paired-data profile records are reported as not_derived by this release.",
+}
+
+DATAFRAME_SCHEMAS["dss_plan_export_report"] = {
+    "description": "Records written by one RasDssPlanExport.export() call, one row per derived record.",
+    "accessor": "RasDssPlanExport.export(plan_hdf, dss_file)",
+    "source": "ras_commander.dss.RasDssPlanExport.RasDssPlanExport.export()",
+    "extra_columns": False,
+    "dynamic": False,
+    "index": "Default RangeIndex in write order.",
+    "columns": [
+        {"name": name, "dtype": dtype, "description": description}
+        for name, dtype, description in (
+            ("pathname", "str", "Record pathname written; the D part is empty and is filled per block by the engine."),
+            ("family", "str", "Record family (xs_hydrograph in this release)."),
+            ("status", "str", "written."),
+        )
+    ],
+    "note": "Empty when the plan HDF holds no derivable records.",
 }
 
 
