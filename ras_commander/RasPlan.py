@@ -194,15 +194,21 @@ class RasPlan:
         "SWE": 1,
         "SWE-ELM": 1,
         "SWE ELM": 1,
+        "SWE-ELM (ORIGINAL/FASTER)": 1,
         "SHALLOW WATER": 1,
         "SHALLOW WATER EQUATIONS": 1,
         "SHALLOW WATER EQUATION": 1,
         "FULL MOMENTUM": 1,
+        "2": 2,
+        "SWE-EM": 2,
+        "SWE EM": 2,
+        "SWE-EM (STRICTER MOMENTUM)": 2,
     }
 
     TWO_D_EQUATION_CODE_TO_NAME = {
         0: "DWE",
         1: "SWE-ELM",
+        2: "SWE-EM",
     }
 
     TWO_D_FLOW_AREA_OPTION_KEYS = {
@@ -3078,19 +3084,19 @@ class RasPlan:
         Normalize a 2D equation-set value to the plan-file integer code.
         """
         if pd.api.types.is_bool(equation_set):
-            raise ValueError("equation_set must be DWE, SWE-ELM, 0, or 1")
+            raise ValueError("equation_set must be DWE, SWE-ELM, SWE-EM, 0, 1, or 2")
         if isinstance(equation_set, Number):
             try:
                 code = int(equation_set)
             except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError("equation_set must be DWE, SWE-ELM, 0, or 1") from exc
+                raise ValueError("equation_set must be DWE, SWE-ELM, SWE-EM, 0, 1, or 2") from exc
             if equation_set == code and code in RasPlan.TWO_D_EQUATION_CODE_TO_NAME:
                 return code
         normalized = str(equation_set).strip().upper().replace("_", "-")
         normalized = re.sub(r"\s+", " ", normalized)
         if normalized in RasPlan.TWO_D_EQUATION_SET_ALIASES:
             return RasPlan.TWO_D_EQUATION_SET_ALIASES[normalized]
-        valid = ", ".join(sorted({"DWE", "SWE-ELM", "Diffusion Wave", "Shallow Water"}))
+        valid = ", ".join(sorted({"DWE", "SWE-ELM", "SWE-EM", "Diffusion Wave", "Shallow Water"}))
         raise ValueError(f"Unknown 2D equation set '{equation_set}'. Valid values include: {valid}")
 
     @staticmethod
@@ -3508,7 +3514,7 @@ class RasPlan:
         Returns:
             Dict[str, Any]: Parsed options with ``plan``, ``default``, and
                 ``areas`` sections. Equation-set values are normalized to
-                ``"DWE"`` or ``"SWE-ELM"``.
+                ``"DWE"``, ``"SWE-ELM"``, or ``"SWE-EM"``.
 
         Notes:
             ``default`` holds the ``UNET D2`` records before the first
@@ -3677,7 +3683,7 @@ class RasPlan:
             mesh_name: Optional 2D flow area name. If omitted, all named
                 2D flow-area sections are updated.
             options: Optional mapping of public option names to values.
-            equation_set: ``"DWE"``/``0`` or ``"SWE-ELM"``/``1``.
+            equation_set: ``"DWE"``/``0``, ``"SWE-ELM"``/``1``, or ``"SWE-EM"``/``2``.
             initial_conditions_time_hours: 2D initial conditions ramp-up time.
             include_default: Also update the default unnamed 2D settings block.
             ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
@@ -3831,11 +3837,11 @@ class RasPlan:
         ras_object=None
     ) -> bool:
         """
-        Switch a plan's 2D equation set between DWE and SWE-ELM.
+        Switch a plan's 2D equation set between DWE, SWE-ELM, and SWE-EM.
 
         Args:
             plan_number_or_path: Plan number or path to the plan file.
-            equation_set: ``"DWE"``/``0`` or ``"SWE-ELM"``/``1``.
+            equation_set: ``"DWE"``/``0``, ``"SWE-ELM"``/``1``, or ``"SWE-EM"``/``2``.
             mesh_name: Optional 2D flow area name. If omitted, all named areas
                 are updated.
             computation_interval: Optional plan computation interval to update
