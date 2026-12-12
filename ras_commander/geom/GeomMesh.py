@@ -887,21 +887,39 @@ def _dedupe_seed_points(seeds_pm, ns: dict, tolerance: float = 1e-6):
     return out, removed
 
 
-def _bad_seed_indexes(mesh, seed_count: int) -> set[int]:
-    """Return RasMapper BadIndexes that refer to generated seed points."""
+def _bad_seed_indexes(mesh, seed_count: int, *, strict: bool = False) -> set[int]:
+    """Return RasMapper BadIndexes that refer to generated seed points.
+
+    By default an unreadable list, an unreadable entry or an index outside
+    ``0 <= index < seed_count`` is skipped. With ``strict=True`` each of
+    those, and a boolean or non-integral entry, raises ``ValueError``
+    instead. The opt-in native seed repair in ``GeomMesh.generate`` needs the
+    strict form: it must prove that the planner removed the *entire* native
+    candidate set, and the lenient form would silently shrink that set to the
+    entries it can read, so a partial removal could pass verification.
+    """
     try:
         bad = mesh.BadIndexes
         count = bad.Count if hasattr(bad, "Count") else len(bad)
     except Exception as exc:
+        if strict:
+            raise ValueError(f"native BadIndexes are unreadable: {exc}") from exc
         logger.debug("Could not read mesh BadIndexes: %s", exc)
         return set()
 
     indexes: set[int] = set()
     for i in range(count):
         try:
-            idx = int(bad[i])
+            value = bad[i]
+            idx = int(value)
         except Exception:
+            if strict:
+                raise ValueError("invalid native seed index") from None
             continue
+        if strict and (
+            isinstance(value, bool) or idx != value or not 0 <= idx < seed_count
+        ):
+            raise ValueError("invalid native seed index")
         if 0 <= idx < seed_count:
             indexes.add(idx)
     return indexes
@@ -6345,6 +6363,7 @@ class GeomMesh:
         max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
         preprocess_timeout: Optional[float] = None,
+        native_seed_removal_budget: int = 0,
     ) -> MeshResult:
         """
         Generate or regenerate a 2D mesh headlessly via text-first workflow.
@@ -6465,6 +6484,16 @@ class GeomMesh:
                 Requires RegenerateMeshPoints; there is no unanchored
                 fallback. Evidence is returned in ``MeshResult.grid_anchor``.
 
+            native_seed_removal_budget: Opt-in total seed-removal limit per area,
+                from 0 (disabled) to 8192; booleans are rejected. For native
+                FacePerimeterConnectionError or CellMinFaceError, remove only
+                identity-verified generated seeds and retry without changing the
+                perimeter, constraints or spacing. Stop on unverified candidates,
+                exhausted budget or no remaining retry; do not fall back to
+                perimeter repair for these errors. Individual cells can enlarge.
+                Evidence is returned in MeshResult.native_seed_repairs; indexes
+                refer to the input seed order of each recorded iteration.
+
         Returns:
             MeshResult with status, cell_count, face_count, fixes_applied, and
             the compiled geometry HDF path on success. ``perimeter_repairs``
@@ -6478,10 +6507,11 @@ class GeomMesh:
         Raises:
             ValueError: The face-length ratio is not positive and finite,
                 max_midpoint_attempts is negative, ``premesh_policy`` is not
-                ``"strict"`` or ``"warn"``, or ``preprocess_timeout`` is not
+                ``"strict"`` or ``"warn"``, ``preprocess_timeout`` is not
                 ``None`` or a positive finite number of seconds (booleans
-                excluded). The timeout is checked before geometry changes or
-                native loading.
+                excluded), or native_seed_removal_budget is not an integer
+                from 0 to 8192. The timeout is checked before geometry changes
+                or native loading.
             TypeError: max_midpoint_attempts is not an integer (booleans excluded),
                 or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
@@ -6496,6 +6526,12 @@ class GeomMesh:
             raise TypeError("max_midpoint_attempts must be a nonnegative integer")
         if max_midpoint_attempts < 0:
             raise ValueError("max_midpoint_attempts must be nonnegative")
+        if (
+            isinstance(native_seed_removal_budget, bool)
+            or not isinstance(native_seed_removal_budget, int)
+            or not 0 <= native_seed_removal_budget <= 8192
+        ):
+            raise ValueError("native_seed_removal_budget must be an integer from 0 to 8192")
 
         geom_path = _resolve_geom_text_path(geom_number, ras_object)
 
@@ -6873,6 +6909,7 @@ class GeomMesh:
             except AttributeError:
                 points_outside_val = None
 
+            native_seed_removals = 0
             for iteration in range(max_iterations):
                 ratio = ratios[min(ratio_idx, len(ratios) - 1)]
                 logger.debug(
@@ -7045,6 +7082,75 @@ class GeomMesh:
                     )
                     break
 
+                if native_seed_removal_budget and state_name in (
+                    "FacePerimeterConnectionError", "CellMinFaceError"
+                ):
+                    from .GeomMeshRepair import GeomMeshRepair
+
+                    def _refuse_seed_repair(message):
+                        # Same contract as the other stop paths: after a
+                        # persisted perimeter repair, a failed retry raises.
+                        result.error_message = message
+                        result.mesh_state = state_name
+                        if repair_reason is not None:
+                            raise RuntimeError(message)
+                        return result
+
+                    # Keep the failed mesh and its exact input seed order paired.
+                    remaining = native_seed_removal_budget - native_seed_removals
+                    reason = None
+                    if result.iterations >= max_iterations:
+                        reason = "no iteration remains to verify repaired seeds"
+                    elif remaining <= 0:
+                        reason = "cumulative seed-removal budget exhausted"
+                    if reason is not None:
+                        return _refuse_seed_repair(f"{state_name}: {reason}")
+                    try:
+                        repair = GeomMeshRepair.plan_native_seed_removal(
+                            mesh, current_seeds_pm, max_removals=remaining
+                        )
+                    except Exception as exc:
+                        return _refuse_seed_repair(f"{state_name}: seed-removal planning failed: {exc}")
+                    indexes = {p["generated_point_index"] for p in repair["removed_points"]}
+                    # The planner can omit an unverified candidate. This opt-in
+                    # route requires the entire native candidate set to match.
+                    try:
+                        if state_name == "FacePerimeterConnectionError":
+                            # Strict: an unreadable or out-of-range native
+                            # index must fail verification, not be skipped.
+                            expected = _bad_seed_indexes(
+                                mesh, int(current_seeds_pm.Count), strict=True
+                            )
+                        else:
+                            expected = {
+                                i for i in range(int(mesh.NonVirtualCellCount))
+                                if mesh.CellFacesCount(i) < 3
+                            }
+                        if indexes != expected:
+                            raise ValueError("native candidates do not all match indexed seeds")
+                    except Exception as exc:
+                        return _refuse_seed_repair(f"{state_name}: unverified seed candidates: {exc}")
+                    if not indexes:
+                        return _refuse_seed_repair(f"{state_name}: no identity-verified seeds to remove")
+                    before = int(current_seeds_pm.Count)
+                    current_seeds_pm, removed = _remove_seed_indexes(
+                        current_seeds_pm, indexes, ns
+                    )
+                    native_seed_removals += removed
+                    repair.update({
+                        "iteration": result.iterations,
+                        "index_basis": "input_seed_order_for_iteration",
+                        "seed_count_before": before,
+                        "seed_count_after": int(current_seeds_pm.Count),
+                        "cumulative_removed": native_seed_removals,
+                        "remaining_budget": native_seed_removal_budget - native_seed_removals,
+                    })
+                    result.native_seed_repairs.append(repair)
+                    fix_msg = f"{state_name}:native-seed-removal(-{removed}pts)"
+                    result.fixes_applied.append(fix_msg)
+                    logger.debug(f"[{mesh_name}] Fix applied: {fix_msg}")
+                    continue
+
                 # Remove only generated seed points that HEC-RAS identifies as
                 # outside. Never respond by mutating the authored perimeter.
                 if points_outside_val is not None and state_val == points_outside_val:
@@ -7209,6 +7315,7 @@ class GeomMesh:
         max_midpoint_attempts: int = 5,
         premesh_policy: str = "strict",
         preprocess_timeout: Optional[float] = None,
+        native_seed_removal_budget: int = 0,
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
 
@@ -7227,6 +7334,15 @@ class GeomMesh:
             near_repeats: Number of offset seed rows along breaklines.
             protection_radius: Enable 1-cell protection radius (0 or 1).
             min_face_length_ratio: Minimum face-length ratio for mesh quality.
+            native_seed_removal_budget: Opt-in total seed-removal limit per area,
+                from 0 (disabled) to 8192; booleans are rejected. For native
+                FacePerimeterConnectionError or CellMinFaceError, remove only
+                identity-verified generated seeds and retry without changing the
+                perimeter, constraints or spacing. Stop on unverified candidates,
+                exhausted budget or no remaining retry; do not fall back to
+                perimeter repair for these errors. Individual cells can enlarge.
+                Evidence is returned in MeshResult.native_seed_repairs; indexes
+                refer to the input seed order of each recorded iteration.
             max_iterations: Maximum fix-loop iterations per mesh area.
             preprocess_timeout: Optional time limit in seconds for each native
                 preprocessing invocation, including the initial refresh and
@@ -7257,13 +7373,21 @@ class GeomMesh:
 
         Raises:
             ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``,
-                or ``preprocess_timeout`` is not ``None`` or a positive finite
-                number of seconds (booleans excluded). Checked before native
-                libraries load or the compiled geometry HDF is refreshed, and
-                even when the geometry has no 2D flow areas.
+                ``preprocess_timeout`` is not ``None`` or a positive finite
+                number of seconds (booleans excluded), or
+                native_seed_removal_budget is not an integer from 0 to 8192
+                (booleans excluded). Checked before native libraries load or
+                the compiled geometry HDF is refreshed, and even when the
+                geometry has no 2D flow areas.
         """
         preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
         _check_premesh_policy(premesh_policy)
+        if (
+            isinstance(native_seed_removal_budget, bool)
+            or not isinstance(native_seed_removal_budget, int)
+            or not 0 <= native_seed_removal_budget <= 8192
+        ):
+            raise ValueError("native_seed_removal_budget must be an integer from 0 to 8192")
         text_path = _resolve_geom_text_path(geom_number, ras_object=ras_object)
         _load_dlls(hecras_dir)
         ns = _imports()
@@ -7293,6 +7417,7 @@ class GeomMesh:
                 protection_radius=protection_radius,
                 min_face_length_ratio=min_face_length_ratio,
                 max_iterations=max_iterations,
+                native_seed_removal_budget=native_seed_removal_budget,
                 hecras_dir=hecras_dir,
                 ras_object=ras_object,
                 recompile_via_rasexe=recompile_via_rasexe,
