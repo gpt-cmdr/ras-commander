@@ -153,6 +153,12 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/gpt-cmdr/ras-commander",
     license="MIT",
+    # Ship the MIT license and third-party notices in the wheel's .dist-info/licenses.
+    license_files=[
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "ras_commander/fim/THIRD_PARTY_NOTICES.md",
+    ],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Intended Audience :: Science/Research",

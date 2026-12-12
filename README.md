@@ -769,7 +769,7 @@ RAS Commander is based on the HEC-Commander project's "Command Line is All You N
 
 Additionally, we would like to acknowledge the following notable contributions and attributions for open source projects which significantly influenced the development of RAS Commander:
 
-1. Contributions: Sean Micek's `funkshuns`, `TXTure`, and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to:
+1. Contributions: Sean Micek's `funkshuns`, `TXTure`, and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. `funkshuns` 0.1.2 on PyPI carries no separate license file; Sean granted explicit permission to adapt and redistribute the helper under RAS Commander's MIT license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Sean has also contributed heavily to:
 
 - Development of additional HDF functions for detailed analysis and mapping of HEC-RAS results within the RasHdf class.
 - Development of the prototype `RasCmdr` class for executing HEC-RAS simulations.
@@ -781,7 +781,7 @@ Additionally, we would like to acknowledge the following notable contributions a
 
 3. Attribution: The [ffrd\rashdf'](https://github.com/fema-ffrd/rashdf) project by FEMA-FFRD (FEMA Future of Flood Risk Data) was incorporated, revised, adapted and extended in rascommander's RasHDF libaries (where noted). 
 
-These acknowledgments recognize the contributions and inspirations that have helped shape RAS Commander, ensuring proper attribution for the ideas and code that have influenced its development.
+These acknowledgments recognize the contributions and inspirations that have helped shape RAS Commander, ensuring proper attribution for the ideas and code that have influenced its development. License texts and notices for each adapted third-party source (`rashdf`, `pyHMT2D`, `pydsstools`, `rivia`, `dssrip2`, ras2fim-2D, and `funkshuns`) are reproduced in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 4. Chris Goodell, "Breaking the HEC-RAS Code" - Studied and used as a reference for understanding the inner workings of HEC-RAS, providing valuable insights into the software's functionality and structure.
 
@@ -789,9 +789,9 @@ These acknowledgments recognize the contributions and inspirations that have hel
 
 6. Attribution: Glenn Heistand's `ras-agent` (CHAMP -- Illinois State Water Survey) -- an automated HEC-RAS pipeline that converts pour points into flood maps. The ras-agent pipeline's Linux execution patterns (`runner.py`), HDF results extraction (`results.py`), and Cloud-Optimized GeoTIFF rasterization directly informed the development of several ras-commander methods including `RasCmdr.compute_plan_linux()`, `HdfResultsMesh.get_mesh_max_depth()`, `HdfResultsMesh.export_max_depth_raster()`, `RasUtils.dos2unix()`, and `HdfBase.strip_results()`.
 
-7. Attribution and Contribution: Gyan Basyal's [`pydsstools`](https://github.com/gyanz/pydsstools) and [`rivia`](https://github.com/gyanz/rivia) packages. Gyan's pydsstools was particularly influential in ras-commander's DSS handling approach -- its cross-version DSS6/DSS7 support philosophy, HEC epoch time conversion pattern, catalog-based lazy loading design, and TimeSeriesContainer wrapping informed the architecture of ras-commander's `RasDss` module. Gyan's rivia package is the source of the StoreAllMaps approach implemented in the ras-commander RasProcess module. Rivia's elegant spatial, profile, velocity, and flow query functions also provided the conceptual basis for `HdfResultsQuery`. We gratefully acknowledge Gyan and WEST Consultants, Inc., credited by Rivia's license. See [Related Hydraulic Python Libraries](https://rascommander.info/ras/about/related-libraries/) for comparisons and companion-library examples.
+7. Attribution and Contribution: Gyan Basyal's [`pydsstools`](https://github.com/gyanz/pydsstools) and [`rivia`](https://github.com/gyanz/rivia) packages. Gyan's pydsstools was particularly influential in ras-commander's DSS handling approach -- its cross-version DSS6/DSS7 support philosophy, HEC epoch time conversion pattern, catalog-based lazy loading design, and TimeSeriesContainer wrapping informed the architecture of ras-commander's `RasDss` module. Gyan's rivia package (licensed **Apache-2.0**; used with the author's explicit permission) is the source of the StoreAllMaps approach implemented in the ras-commander RasProcess module. Rivia's elegant spatial, profile, velocity, and flow query functions also provided the conceptual basis for `HdfResultsQuery`. We gratefully acknowledge Gyan and WEST Consultants, Inc., credited by Rivia's license. See [Related Hydraulic Python Libraries](https://rascommander.info/ras/about/related-libraries/) for comparisons and companion-library examples.
 
-8. Attribution: Michael Koohafkan's [`dssrip2`](https://github.com/mkoohafkan/dssrip2) -- an R package for reading and writing HEC-DSS files. The dssrip2 project's HEC Monolith JAR download and management approach was directly replicated in ras-commander's `_hec_monolith.py` module, including the Maven artifact specifications, platform-specific native library handling, and automatic download/cache strategy. This enabled ras-commander to provide a pure-Python DSS reading capability via the same Java bridge architecture that dssrip2 pioneered for R.
+8. Attribution: Michael Koohafkan's [`dssrip2`](https://github.com/mkoohafkan/dssrip2) (MIT) -- an R package for reading and writing HEC-DSS files. The dssrip2 project's HEC Monolith JAR download and management approach was directly replicated in ras-commander's `_hec_monolith.py` module, including the Maven artifact specifications, platform-specific native library handling, and automatic download/cache strategy. This enabled ras-commander to provide a pure-Python DSS reading capability via the same Java bridge architecture that dssrip2 pioneered for R.
 
 ## Official RAS Commander AI-Generated Songs:
 
@@ -837,9 +837,11 @@ only TauDEM-based delineation (`RasTauDem`) depends on it. The native engines
 (`ras-commander-fast-*`) are separate MIT-licensed packages; `ras-commander-fast-map`
 and `ras-commander-fast-dss` also include BSD-licensed components, and
 `ras-commander-fast-map` a BSL-1.0 component. Adapted code
-from `rashdf` and `pyHMT2D` (MIT) and design influences from `rivia`
-(Apache-2.0), `pydsstools`, and `dssrip2` are credited in
-[Acknowledgments](#acknowledgments). See
+from `rashdf`, `pyHMT2D`, and `dssrip2` (MIT), ras2fim-2D (BSD-3-Clause), and
+`funkshuns` (used with the author's permission), and design influences from
+`rivia` (Apache-2.0) and `pydsstools` (MIT), are credited in
+[Acknowledgments](#acknowledgments), with license texts in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See
 [Third-Party Licenses](https://rascommander.info/ras/development/third_party_licenses/)
 for the full list.
 
