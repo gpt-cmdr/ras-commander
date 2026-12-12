@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A malformed breakline of another 2D area no longer fails this area's
+  containment audit.** `GeomMesh.audit_domain_containment()` (also run before
+  `GeomMesh.generate()`) skips readable breaklines that miss the area's
+  perimeter, but it kept every malformed row, such as a one-point breakline,
+  so a stub belonging to another 2D area failed the audit of every area. A
+  malformed row now belongs to the area when one of its points touches the
+  perimeter. A row with no points, or with a non-finite coordinate, still
+  fails closed, and a malformed breakline inside the area is still reported.
+
 - **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
   without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
   `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
