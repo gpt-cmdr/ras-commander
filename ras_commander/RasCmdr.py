@@ -6251,11 +6251,13 @@ class RasCmdr:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
-            RuntimeError: If worker initialization fails.
+            RuntimeError: If the project object is not initialized.
 
-            These errors, and an invalid ``plan_number`` filter, are raised before
-            any worker starts. Once workers are running, failures are reported per
-            plan in the returned result instead of being raised.
+            These errors, and an invalid ``plan_number`` filter (``ValueError``), are
+            raised before any worker starts. Once workers are running, failures are
+            reported per plan in the returned result instead of being raised. That
+            includes a worker whose project fails to initialize, which marks that
+            worker's plans unsuccessful.
 
         Examples:
             # Run all plans in parallel with default settings
