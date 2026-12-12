@@ -992,6 +992,116 @@ def test_forced_timeout_terminates_only_owned_process_tree(tmp_path):
     assert not psutil.pid_exists(int(child_pid.read_text()))
 
 
+def test_prepare_modification_tin_unlimited_timeout_reaches_subprocess_wait(
+    monkeypatch, tmp_path
+):
+    rasmap = tmp_path / "project.rasmap"
+    rasmap.write_text("<RASMapper><Terrains/></RASMapper>", encoding="utf-8")
+    terrain_hdf = (tmp_path / "Terrain.hdf").resolve()
+    terrain_hdf.write_bytes(b"")
+
+    hecras_source = tmp_path / "fake-ras"
+    (hecras_source / "GDAL").mkdir(parents=True)
+    bin32 = hecras_source / "bin32"
+    bin32.mkdir(parents=True)
+    for filename in host._NATIVE_HDF_LIBRARIES:
+        (bin32 / filename).write_bytes(b"dll")
+
+    monkeypatch.setattr(
+        RasMap,
+        "list_terrain_layers",
+        staticmethod(lambda *_args, **_kwargs: pd.DataFrame([{
+            "name": "Terrain",
+            "resolved_path": str(terrain_hdf),
+        }])),
+    )
+    monkeypatch.setattr(
+        host,
+        "_resolve_hecras_source",
+        lambda *_args: ("7.0.2", hecras_source, None),
+    )
+
+    stage_run_timeouts: list[object] = []
+
+    def fake_run(command, *args, **kwargs):
+        stage_run_timeouts.append(kwargs.get("timeout", "MISSING"))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(host.subprocess, "run", fake_run)
+
+    communicate_timeouts: list[object] = []
+    expected_tin = {"points": [[0.0, 0.0, 10.0]], "triangles": [[0, 0, 0]]}
+
+    class FakeProcess:
+        def __init__(self, command, **_kwargs):
+            self.pid = os.getpid()
+            self.returncode = 0
+            self._response_path = Path(command[-1])
+
+        def communicate(self, timeout="MISSING"):
+            communicate_timeouts.append(timeout)
+            self._response_path.write_text(
+                json.dumps({
+                    "schema_version": host.SCHEMA_VERSION,
+                    "helper": "RasMapperTerrainExportHelper",
+                    "success": True,
+                    "operation": "prepare_levee",
+                    "sources": [_source(0, 5.0, 0, min_x=0, max_y=20)],
+                    "prepared_tin": expected_tin,
+                }),
+                encoding="utf-8",
+            )
+            return "", ""
+
+    monkeypatch.setattr(host.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(host, "_WindowsJob", lambda _proc: type("Job", (), {"close": lambda self: None})())
+
+    stage = tmp_path / "stage"
+    try:
+        result = host.prepare_modification_tin(
+            rasmap,
+            terrain_hdf,
+            "Levee1",
+            "7.0.2",
+            "prepare_levee",
+            stage,
+        )
+    finally:
+        gdal_view = stage / "GDAL"
+        if gdal_view.is_symlink():
+            gdal_view.unlink()
+        elif platform.system() == "Windows" and gdal_view.exists():
+            os.rmdir(gdal_view)
+
+    assert result == expected_tin
+    assert communicate_timeouts == [None]
+    if platform.system() == "Windows":
+        assert stage_run_timeouts == [None]
+
+    for bad_timeout in (0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            host.prepare_modification_tin(
+                rasmap,
+                terrain_hdf,
+                "Levee1",
+                "7.0.2",
+                "prepare_levee",
+                tmp_path / "unused-stage",
+                timeout=bad_timeout,
+            )
+
+
+def test_run_owned_process_accepts_unlimited_timeout(tmp_path):
+    completed = host.run_owned_process(
+        [sys.executable, "-c", "print('unlimited-ok')"],
+        timeout=None,
+        cwd=tmp_path,
+        env=dict(os.environ),
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "unlimited-ok"
+
+
 def test_packaged_helper_resources_are_present():
     package = resources_for_native()
     assert package.joinpath("RasMapperTerrainExportHelper.exe").is_file()

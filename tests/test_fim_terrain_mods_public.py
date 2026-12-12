@@ -62,6 +62,28 @@ def _qualified(hdf):
         _circle(mods, "Mound", 0, rotation=30.0)
 
 
+@pytest.mark.parametrize("release,expected", [("6.60", "staged"), ("7.0.1", "staged"),
+                                                ("7.0.2", "refused")])
+def test_ground_channel_preflight_respects_normalization_release(tmp_path, release, expected):
+    from rasterio.crs import CRS
+
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        f.attrs["Projection"] = np.bytes_(CRS.from_epsg(2275).to_wkt())
+        layer = _ground_line(f["Modifications"], "Channels", 0, subtype="Channel",
+                             et=b"SetIfLower", lines=[[(0, 0), (0, 0), (100, 0)]])
+        for name in list(layer):
+            values = layer[name][()]
+            del layer[name]
+            layer.create_dataset(name, data=values, compression="gzip")
+    result = RasFim.read_terrain_modifications(hdf, hecras_version=release, length_units="feet")
+    assert result["status"] == expected
+    if expected == "staged":
+        assert result["layers"][0]["features"][0]["points"] == [[0, 0], [100, 0]]
+    else:
+        assert "repeated vertex" in result["refusal"]
+
+
 def test_public_api_is_exported():
     assert ras_commander.RasFim is RasFim
     assert callable(RasFim.read_terrain_modifications)
@@ -365,12 +387,12 @@ def test_multi_ring_polygon_refusal_reason_from_the_reader(tmp_path):
     with h5py.File(hdf, "a") as f:
         g = _polygon(f["Modifications"], "Pond", 0)
         ring = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
-        hole = [(2, 2), (4, 2), (4, 4), (2, 4), (2, 2)]
+        second = [(12, 2), (14, 2), (14, 4), (12, 4), (12, 2)]
         for name in ("Polygon Info", "Polygon Parts", "Polygon Points"):
             del g[name]
         g.create_dataset("Polygon Info", data=np.array([[0, 10, 0, 2]], np.int32))
         g.create_dataset("Polygon Parts", data=np.array([[0, 5], [5, 5]], np.int32))
-        g.create_dataset("Polygon Points", data=np.asarray(ring + hole, float))
+        g.create_dataset("Polygon Points", data=np.asarray(ring + second, float))
     record = RasFim.read_terrain_modifications(hdf, hecras_version="7.0.1", length_units="feet")
     assert record["status"] == "refused"
     assert record["refusal_reason"] == "multi_ring_polygon"
