@@ -20,7 +20,11 @@ This file is the canonical local instruction file for `ras_commander/usgs/`.
 
 - Retrieval and metadata: `core.py`
 - Spatial discovery: `spatial.py`
-- Matching: `gauge_matching.py`
+- Matching: `gauge_matching.py` (1D cross sections, 2D flow-area containment, and 2D
+  cell/face matching: `GaugeMatcher.match_gauge_to_2d_cell()`, `match_gauge_to_2d_face()`,
+  `match_gauge_to_2d_elements()`)
+- Vertical datum: `datum.py` (`UsgsVerticalDatum`, `VerticalDatumError`); gauge metadata
+  records `gage_datum_code` next to `gage_datum_ft`
 - Time series handling: `time_series.py`
 - Boundary generation: `boundary_generation.py`
 - Initial conditions: `initial_conditions.py` (`generate_ic_from_usgs()`: auto-discover gauges, match to XS, retrieve USGS values, assemble IC table)
@@ -36,6 +40,16 @@ This file is the canonical local instruction file for `ras_commander/usgs/`.
 - Keep parameter-code handling explicit and correct for flow vs stage.
 - Match gauges to model features using the established spatial and metadata heuristics rather than ad hoc nearest-point shortcuts.
 - When generating boundary conditions, preserve HEC-RAS formatting expectations.
+- 2D cell/face matching refuses geometry with a missing or geographic CRS, reprojects the
+  gauge into the mesh CRS, and takes a required `max_distance_m` in metres (converted from
+  the CRS linear unit); beyond it the match is `None`, never a far-away element. `cell_id`
+  and `face_id` repeat between 2D areas, so keep `mesh_name` in the key. Ghost cells are
+  excluded by default.
+- Never compare gauge and model elevations across vertical datums silently.
+  `UsgsVerticalDatum.convert_elevation()` fails closed (`VerticalDatumError`) when datums
+  differ or are unknown unless the caller supplies `datum_offset` (`to = from + offset`);
+  `assume_same_datum=True` is an explicit acknowledgement for unknown datums only. The
+  NGVD29/NAVD88 shift is location dependent and is not computed here.
 
 ## Validation Rules
 

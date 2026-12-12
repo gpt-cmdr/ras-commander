@@ -9,9 +9,13 @@ Functions:
 - transform_gauge_coords() - Convert WGS84 to project CRS
 - match_gauge_to_cross_section() - Find nearest cross section to gauge
 - match_gauge_to_2d_area() - Find 2D flow area containing gauge
+- match_gauge_to_2d_cell() - Nearest 2D cell center (CRS-validated, max distance)
+- match_gauge_to_2d_face() - Nearest 2D cell face (CRS-validated, max distance)
+- match_gauge_to_2d_elements() - Nearest cell and face straight from a geometry HDF
 - auto_match_gauges() - Match multiple gauges to model locations
 """
 
+import math
 from pathlib import Path
 from typing import Union, Dict, Optional, Any, TYPE_CHECKING
 import numpy as np
@@ -19,7 +23,7 @@ import pandas as pd
 
 from ..LoggingConfig import get_logger
 from ..Decorators import log_call
-from ..hdf import HdfXsec, HdfMesh, HdfBase
+from ..hdf import HdfXsec, HdfMesh, HdfBase, HdfUtils
 
 if TYPE_CHECKING:
     from geopandas import GeoDataFrame
@@ -361,6 +365,349 @@ class GaugeMatcher:
             logger.error(error_msg)
             raise GaugeMatchingError(error_msg) from e
 
+    # ------------------------------------------------------------------
+    # 2D cell / face matching
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validated_max_distance_m(max_distance_m: Any) -> float:
+        if (
+            isinstance(max_distance_m, bool)
+            or not isinstance(max_distance_m, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(max_distance_m))
+            or float(max_distance_m) <= 0
+        ):
+            raise ValueError(
+                f"max_distance_m must be a positive, finite number of metres, "
+                f"got {max_distance_m!r}"
+            )
+        return float(max_distance_m)
+
+    @staticmethod
+    def _mesh_crs_context(gdf: 'GeoDataFrame', label: str):
+        """Return ``(crs, unit_name, metres_per_unit)`` or refuse the geometry."""
+        crs = getattr(gdf, "crs", None)
+        if crs is None:
+            raise GaugeMatchingError(
+                f"{label} has no CRS; refusing to compare gauge coordinates "
+                "against unreferenced geometry. Set the model CRS first."
+            )
+        if crs.is_geographic:
+            raise GaugeMatchingError(
+                f"{label} is in a geographic CRS ({crs.name}); distances would be "
+                "in degrees. Reproject the geometry to the model's projected CRS."
+            )
+        try:
+            axis = crs.axis_info[0]
+            factor = float(axis.unit_conversion_factor)
+            unit_name = str(axis.unit_name)
+        except (IndexError, TypeError, ValueError, AttributeError) as exc:
+            raise GaugeMatchingError(
+                f"{label} CRS ({crs.name}) has no usable linear unit"
+            ) from exc
+        if not math.isfinite(factor) or factor <= 0:
+            raise GaugeMatchingError(
+                f"{label} CRS ({crs.name}) has an invalid linear unit factor {factor!r}"
+            )
+        return crs, unit_name, factor
+
+    @staticmethod
+    def _gauge_xy_in_crs(gauge_lon: float, gauge_lat: float, gauge_crs: Any, target_crs) -> tuple:
+        """Validate the gauge coordinates and reproject them into ``target_crs``."""
+        from pyproj import CRS, Transformer
+
+        try:
+            lon, lat = float(gauge_lon), float(gauge_lat)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid gauge coordinates ({gauge_lon!r}, {gauge_lat!r})") from exc
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            raise ValueError(f"Invalid gauge coordinates ({gauge_lon!r}, {gauge_lat!r}): must be finite")
+        try:
+            source = CRS.from_user_input(gauge_crs)
+        except Exception as exc:
+            raise GaugeMatchingError(f"Unrecognised gauge_crs {gauge_crs!r}: {exc}") from exc
+        if source.is_geographic and not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+            raise ValueError(
+                f"Invalid gauge coordinates (longitude {lon}, latitude {lat}) for {source.name}"
+            )
+        if source == target_crs:
+            return lon, lat
+        try:
+            x, y = Transformer.from_crs(source, target_crs, always_xy=True).transform(lon, lat)
+        except Exception as exc:
+            raise GaugeMatchingError(
+                f"Failed to transform gauge coordinates from {source.name} to {target_crs.name}: {exc}"
+            ) from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise GaugeMatchingError(
+                f"Gauge ({lon}, {lat}) cannot be represented in {target_crs.name}"
+            )
+        return float(x), float(y)
+
+    @staticmethod
+    def _match_2d_element(
+        kind: str,
+        gauge_lon: float,
+        gauge_lat: float,
+        gdf: 'GeoDataFrame',
+        *,
+        id_column: str,
+        mesh_name: Optional[str],
+        max_distance_m: float,
+        gauge_crs: Any,
+        exclude_ghost_cells: bool,
+    ) -> Optional[Dict[str, Any]]:
+        from shapely.geometry import Point
+
+        max_distance_m = GaugeMatcher._validated_max_distance_m(max_distance_m)
+        missing = [c for c in ("mesh_name", id_column, "geometry") if c not in gdf.columns]
+        if missing and not gdf.empty:
+            raise GaugeMatchingError(f"2D {kind} table is missing columns: {missing}")
+        crs, unit_name, factor = GaugeMatcher._mesh_crs_context(gdf, f"2D {kind} geometry")
+        gauge_x, gauge_y = GaugeMatcher._gauge_xy_in_crs(gauge_lon, gauge_lat, gauge_crs, crs)
+
+        if gdf.empty:
+            logger.info(f"No 2D {kind} geometry to search")
+            return None
+        if exclude_ghost_cells and "is_ghost_cell" in gdf.columns:
+            gdf = gdf[~gdf["is_ghost_cell"].fillna(False).astype(bool)]
+            if gdf.empty:
+                return None
+        gdf = gdf.reset_index(drop=True)
+
+        available = list(dict.fromkeys(gdf["mesh_name"].astype(str)))
+        if mesh_name is not None and str(mesh_name) not in available:
+            raise GaugeMatchingError(
+                f"Mesh {mesh_name!r} not found; available 2D flow areas: {available}"
+            )
+        candidates = [str(mesh_name)] if mesh_name is not None else available
+        gdf = gdf.assign(mesh_name=gdf["mesh_name"].astype(str))
+
+        finder = HdfMesh.find_nearest_cell if kind == "cell" else HdfMesh.find_nearest_face
+        point = Point(gauge_x, gauge_y)
+        best = None  # (distance, mesh, element_id)
+        for name in candidates:
+            element_id, distance = finder(point, gdf, mesh_name=name)
+            if element_id is None or distance is None:
+                continue
+            if best is None or distance < best[0]:
+                best = (float(distance), name, int(element_id))
+        if best is None:
+            return None
+
+        distance, best_mesh, element_id = best
+        distance_m = distance * factor
+        if distance_m > max_distance_m:
+            logger.warning(
+                f"Nearest 2D {kind} is {distance_m:.2f} m from gauge "
+                f"({gauge_lon}, {gauge_lat}); exceeds max_distance_m={max_distance_m}"
+            )
+            return None
+
+        result = {
+            "mesh_name": best_mesh,
+            id_column: element_id,
+            "distance": distance,
+            "distance_m": distance_m,
+            "crs": HdfUtils.format_crs(crs),
+            "crs_unit": unit_name,
+            "max_distance_m": max_distance_m,
+            "gauge_lon": gauge_lon,
+            "gauge_lat": gauge_lat,
+            "gauge_x": gauge_x,
+            "gauge_y": gauge_y,
+        }
+        logger.info(
+            f"Matched gauge ({gauge_lon}, {gauge_lat}) to 2D {kind} {element_id} "
+            f"in '{best_mesh}' at {distance_m:.2f} m"
+        )
+        return result
+
+    @staticmethod
+    @log_call
+    def match_gauge_to_2d_cell(
+        gauge_lon: float,
+        gauge_lat: float,
+        cell_points_gdf: 'GeoDataFrame',
+        *,
+        max_distance_m: float,
+        mesh_name: Optional[str] = None,
+        gauge_crs: Any = "EPSG:4326",
+        exclude_ghost_cells: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Find the 2D cell whose center is nearest to a gauge.
+
+        Wraps :meth:`HdfMesh.find_nearest_cell` with explicit CRS handling: the
+        cell table must carry a projected CRS (a missing or geographic CRS is
+        refused, so degrees are never compared with feet), and the gauge is
+        reprojected into it. ``max_distance_m`` is always metres, converted from
+        the CRS's own linear unit.
+
+        Parameters
+        ----------
+        gauge_lon, gauge_lat : float
+            Gauge coordinates in ``gauge_crs`` (WGS84 lon/lat by default).
+        cell_points_gdf : GeoDataFrame
+            Cell centers, e.g. ``HdfMesh.get_mesh_cell_points(geom_hdf)``, with
+            ``mesh_name``, ``cell_id`` and a CRS. Ghost cells flagged in an
+            ``is_ghost_cell`` column are skipped by default.
+        max_distance_m : float
+            Required cutoff in metres; farther matches return None.
+        mesh_name : str, optional
+            Restrict the search to one 2D flow area. Without it every area is
+            searched and the nearest cell wins (``cell_id`` repeats between
+            areas, so ``mesh_name`` is part of the result key).
+        gauge_crs : CRS-like, default "EPSG:4326"
+            CRS of ``gauge_lon``/``gauge_lat``.
+        exclude_ghost_cells : bool, default True
+
+        Returns
+        -------
+        dict or None
+            ``mesh_name``, ``cell_id``, ``distance`` (CRS units), ``distance_m``,
+            ``crs``, ``crs_unit``, ``max_distance_m``, ``gauge_lon``, ``gauge_lat``,
+            ``gauge_x``, ``gauge_y`` (mesh CRS); None when no cell is within
+            ``max_distance_m``.
+
+        Raises
+        ------
+        ValueError
+            For a non-positive/non-finite ``max_distance_m`` or invalid coordinates.
+        GaugeMatchingError
+            For a missing/geographic CRS, an unknown ``mesh_name`` or a failed
+            reprojection.
+        """
+        return GaugeMatcher._match_2d_element(
+            "cell", gauge_lon, gauge_lat, cell_points_gdf, id_column="cell_id",
+            mesh_name=mesh_name, max_distance_m=max_distance_m,
+            gauge_crs=gauge_crs, exclude_ghost_cells=exclude_ghost_cells,
+        )
+
+    @staticmethod
+    @log_call
+    def match_gauge_to_2d_face(
+        gauge_lon: float,
+        gauge_lat: float,
+        cell_faces_gdf: 'GeoDataFrame',
+        *,
+        max_distance_m: float,
+        mesh_name: Optional[str] = None,
+        gauge_crs: Any = "EPSG:4326",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Find the 2D cell face nearest to a gauge.
+
+        Same CRS and distance rules as :meth:`match_gauge_to_2d_cell`, using
+        :meth:`HdfMesh.find_nearest_face` on the face lines from
+        ``HdfMesh.get_mesh_cell_faces``. Returns ``face_id`` instead of
+        ``cell_id``; ``distance`` is to the face line, not its midpoint.
+        """
+        return GaugeMatcher._match_2d_element(
+            "face", gauge_lon, gauge_lat, cell_faces_gdf, id_column="face_id",
+            mesh_name=mesh_name, max_distance_m=max_distance_m,
+            gauge_crs=gauge_crs, exclude_ghost_cells=False,
+        )
+
+    @staticmethod
+    def _with_project_crs(gdf: 'GeoDataFrame', project_crs: Optional[str], label: str):
+        """Fill a missing CRS from the HDF projection; refuse a conflicting one."""
+        if gdf is None or gdf.empty:
+            return gdf
+        if gdf.crs is None:
+            if project_crs is None:
+                raise GaugeMatchingError(
+                    f"{label} has no CRS and the geometry HDF has no resolvable "
+                    "projection; cannot place the gauge on the mesh."
+                )
+            return gdf.set_crs(project_crs)
+        if project_crs is not None and not HdfUtils.crs_equivalent(gdf.crs, project_crs):
+            raise GaugeMatchingError(
+                f"{label} CRS ({gdf.crs.name}) conflicts with the geometry HDF "
+                f"projection ({project_crs}); refusing to guess."
+            )
+        return gdf
+
+    @staticmethod
+    @log_call
+    def match_gauge_to_2d_elements(
+        gauge_lon: float,
+        gauge_lat: float,
+        geom_hdf: Union[str, Path],
+        *,
+        max_distance_m: float,
+        mesh_name: Optional[str] = None,
+        gauge_crs: Any = "EPSG:4326",
+        exclude_ghost_cells: bool = True,
+        include_faces: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Match a gauge to the nearest 2D cell and face of a geometry HDF.
+
+        Reads cell centers (ghost cells excluded by default) and faces with
+        ``HdfMesh``, takes the project CRS from ``HdfBase.get_projection``,
+        and applies :meth:`match_gauge_to_2d_cell` / :meth:`match_gauge_to_2d_face`.
+        Geometry without a CRS receives the HDF projection; geometry whose CRS
+        conflicts with it is refused. The face is searched in the matched cell's
+        mesh so ``mesh_name``, ``cell_id`` and ``face_id`` refer to one area.
+
+        Returns
+        -------
+        dict or None
+            ``mesh_name``, ``cell_id``, ``cell_distance``, ``cell_distance_m``,
+            ``face_id``, ``face_distance``, ``face_distance_m``, ``crs``,
+            ``crs_unit``, ``max_distance_m``, ``gauge_lon``, ``gauge_lat``,
+            ``gauge_x``, ``gauge_y``. Cell or face fields are None when that
+            element is beyond ``max_distance_m`` (or ``include_faces=False``);
+            None overall when neither is within range.
+        """
+        geom_hdf = Path(geom_hdf)
+        max_distance_m = GaugeMatcher._validated_max_distance_m(max_distance_m)
+        project_crs = HdfBase.get_projection(geom_hdf)
+
+        cells = HdfMesh.get_mesh_cell_points(
+            geom_hdf, include_ghost_cells=not exclude_ghost_cells
+        )
+        cells = GaugeMatcher._with_project_crs(cells, project_crs, "2D cell geometry")
+        cell = None
+        if cells is not None and not cells.empty:
+            cell = GaugeMatcher.match_gauge_to_2d_cell(
+                gauge_lon, gauge_lat, cells, max_distance_m=max_distance_m,
+                mesh_name=mesh_name, gauge_crs=gauge_crs,
+                exclude_ghost_cells=exclude_ghost_cells,
+            )
+
+        face = None
+        if include_faces:
+            faces = HdfMesh.get_mesh_cell_faces(geom_hdf)
+            faces = GaugeMatcher._with_project_crs(faces, project_crs, "2D face geometry")
+            if faces is not None and not faces.empty:
+                face = GaugeMatcher.match_gauge_to_2d_face(
+                    gauge_lon, gauge_lat, faces, max_distance_m=max_distance_m,
+                    mesh_name=cell["mesh_name"] if cell else mesh_name,
+                    gauge_crs=gauge_crs,
+                )
+
+        if cell is None and face is None:
+            return None
+        base = cell or face
+        return {
+            "mesh_name": base["mesh_name"],
+            "cell_id": cell["cell_id"] if cell else None,
+            "cell_distance": cell["distance"] if cell else None,
+            "cell_distance_m": cell["distance_m"] if cell else None,
+            "face_id": face["face_id"] if face else None,
+            "face_distance": face["distance"] if face else None,
+            "face_distance_m": face["distance_m"] if face else None,
+            "crs": base["crs"],
+            "crs_unit": base["crs_unit"],
+            "max_distance_m": max_distance_m,
+            "gauge_lon": gauge_lon,
+            "gauge_lat": gauge_lat,
+            "gauge_x": base["gauge_x"],
+            "gauge_y": base["gauge_y"],
+        }
+
     @staticmethod
     @log_call
     def auto_match_gauges(
@@ -526,6 +873,21 @@ def match_gauge_to_2d_area(
 ) -> Optional[Dict[str, Any]]:
     """Convenience wrapper for GaugeMatcher.match_gauge_to_2d_area()."""
     return GaugeMatcher.match_gauge_to_2d_area(gauge_lon, gauge_lat, hdf_path)
+
+
+def match_gauge_to_2d_cell(*args, **kwargs) -> Optional[Dict[str, Any]]:
+    """Convenience wrapper for GaugeMatcher.match_gauge_to_2d_cell()."""
+    return GaugeMatcher.match_gauge_to_2d_cell(*args, **kwargs)
+
+
+def match_gauge_to_2d_face(*args, **kwargs) -> Optional[Dict[str, Any]]:
+    """Convenience wrapper for GaugeMatcher.match_gauge_to_2d_face()."""
+    return GaugeMatcher.match_gauge_to_2d_face(*args, **kwargs)
+
+
+def match_gauge_to_2d_elements(*args, **kwargs) -> Optional[Dict[str, Any]]:
+    """Convenience wrapper for GaugeMatcher.match_gauge_to_2d_elements()."""
+    return GaugeMatcher.match_gauge_to_2d_elements(*args, **kwargs)
 
 
 def auto_match_gauges(

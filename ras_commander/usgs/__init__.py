@@ -183,7 +183,16 @@ from .gauge_matching import (
     transform_gauge_coords,
     match_gauge_to_cross_section,
     match_gauge_to_2d_area,
+    match_gauge_to_2d_cell,
+    match_gauge_to_2d_face,
+    match_gauge_to_2d_elements,
     auto_match_gauges
+)
+
+# Vertical-datum guard for gauge elevations
+from .datum import (
+    UsgsVerticalDatum,
+    VerticalDatumError,
 )
 
 # Import boundary generation functions
@@ -355,6 +364,8 @@ __all__ = [
     'RasUsgsFileIo',
     'InitialConditions',
     'GaugeMatcher',
+    'UsgsVerticalDatum',
+    'VerticalDatumError',
     'RasUsgsRealTime',
     'UsgsGaugeCatalog',
     'UsgsObservations',
@@ -377,6 +388,9 @@ __all__ = [
     'transform_gauge_coords',
     'match_gauge_to_cross_section',
     'match_gauge_to_2d_area',
+    'match_gauge_to_2d_cell',
+    'match_gauge_to_2d_face',
+    'match_gauge_to_2d_elements',
     'auto_match_gauges',
     # IC generation functions
     'generate_ic_from_usgs',
