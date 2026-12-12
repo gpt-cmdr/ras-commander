@@ -38,11 +38,14 @@ OMITTED_OUTPUTS_SCHEMA = "fast-unsteady-omitted-outputs/v1"
 OMITTED_OUTPUTS_SUFFIX = ".omitted_outputs.json"
 #: Omission families that record schema v1 defines. ``dss_calibrated_roughness``
 #: (calibrated-roughness DSS records) is listed only when the engine runs with
-#: ``--dss-by-host``, and keeps exit code 4.
+#: ``--dss-by-host``, and keeps exit code 4. ``reference_output`` (reference line
+#: and reference point series) is listed for 2D plans with reference items:
+#: the engine writes their geometry but no reference series.
 OMISSION_FAMILIES = (
     "restart_write",
     "dss_output",
     "dss_calibrated_roughness",
+    "reference_output",
     "write_detailed",
     "computation_level_output",
     "hdf_additional_output",
