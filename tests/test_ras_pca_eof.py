@@ -204,6 +204,24 @@ def test_all_cells_nan_and_no_variance_are_rejected():
         RasPca.fit(np.ones((4, 3)))
 
 
+@pytest.mark.parametrize("value", [0.1, 0.7, 1.0 / 3.0, 123.456])
+def test_decimal_valued_constant_field_has_no_variance(value):
+    # mean(0.1, 0.1, 0.1) != 0.1 in floating point; the spurious anomaly must not count.
+    with pytest.raises(ValueError, match="no variance"):
+        RasPca.fit(np.full((3, 5), value))
+    with pytest.raises(ValueError, match="no variance"):
+        RasPca.fit(np.full((7, 4), value), cell_areas=np.array([1.0, 2.0, 3.0, 4.0]))
+
+
+def test_decimal_constant_cells_are_ignored_beside_live_cells():
+    X, areas = _field(n_samples=6, n_cells=5)
+    X[:, 2] = 0.1
+    res = RasPca.fit(X, cell_areas=areas)
+    assert res.constant_cell_mask.tolist() == [False, False, True, False, False]
+    np.testing.assert_allclose(res.components[:, 2][res.singular_values > 1e-9], 0.0, atol=1e-12)
+    assert np.isclose(res.explained_variance_ratio.sum(), 1.0)
+
+
 @pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
 def test_non_positive_or_non_finite_area_is_rejected(bad):
     X, areas = _field(n_cells=8)
@@ -391,3 +409,96 @@ def test_collect_matrix_rejects_misaligned_areas(tmp_path, synthetic_ensemble):
         _write_geometry(Path(hdf), {"Area A": np.array([4.0, 4.0, 16.0])})  # one cell short
     with pytest.raises(ValueError, match="no matching stored cell area"):
         RasEnsembleFields.collect_matrix(ensemble)
+
+
+def test_collect_matrix_without_sample_id_column(synthetic_ensemble):
+    """results_df tables lacking sample_id are numbered by row (1-based)."""
+    ensemble, areas, _ = synthetic_ensemble
+    df = ensemble["results_df"].drop(columns=["sample_id"])
+    field = RasEnsembleFields.collect_matrix({"results_df": df})
+    assert field.sample_ids == list(range(1, 9))
+    np.testing.assert_array_equal(field.cell_areas, areas)
+
+
+def test_collect_matrix_reads_areas_from_first_used_sample(synthetic_ensemble):
+    ensemble, areas, _ = synthetic_ensemble
+    df = ensemble["results_df"].copy()
+    df.loc[df.index[0], "status"] = "failed"  # first row is not used
+    # Only the first *used* sample's HDF is trusted for areas; break the unused one.
+    _write_geometry(Path(df["hdf_path"].iloc[0]), {"Area A": np.array([1.0])})
+    field = RasEnsembleFields.collect_matrix({"results_df": df}, min_valid_fraction=0.5)
+    np.testing.assert_array_equal(field.cell_areas, areas)
+
+
+# --------------------------------------------------------------------------
+# Engine routing contract for the new HdfMesh.get_mesh_cell_areas
+# --------------------------------------------------------------------------
+
+@pytest.fixture()
+def _native_module():
+    return pytest.importorskip("ras_commander_fast_hdf")
+
+
+def _install_broken_session(monkeypatch):
+    import contextlib
+
+    from ras_commander import fast_hdf
+
+    class Broken:
+        calls = 0
+
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                type(self).calls += 1
+                if name == "read_numeric_batch":
+                    return {}
+                return np.zeros(1, dtype=np.float16)
+
+            return call
+
+        def close(self):
+            pass
+
+    @contextlib.contextmanager
+    def session(*args, **kwargs):
+        yield Broken()
+
+    monkeypatch.setattr(fast_hdf, "_session", session)
+    return Broken
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_cell_areas_equal_python_mode_when_native_fails(tmp_path, monkeypatch, _native_module):
+    from ras_commander.hdf import HdfMesh
+
+    path = tmp_path / "geom.g01.hdf"
+    _write_geometry(path, {"Area A": np.array([4.0, 4.0, 16.0]), "Area B": np.array([1.0, 2.0])})
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "python")
+    reference = HdfMesh.get_mesh_cell_areas(path)
+    monkeypatch.delenv("RAS_COMMANDER_FAST_HDF")
+    from ras_commander import _fast_hdf_typed
+
+    records = []
+    original_record = _fast_hdf_typed._record
+    monkeypatch.setattr(
+        _fast_hdf_typed, "_record",
+        lambda *a, **k: (records.append(a), original_record(*a, **k))[1],
+    )
+    _install_broken_session(monkeypatch)
+    pd.testing.assert_frame_equal(HdfMesh.get_mesh_cell_areas(path), reference)
+    areas_reads = [r for r in records if r[0].endswith("/Cells Surface Area")]
+    assert areas_reads and all(r[1] == "h5py-fallback" for r in areas_reads), (
+        "the injected native failure was never exercised: %r" % (records,)
+    )
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_cell_areas_auto_matches_python_mode_on_healthy_engine(tmp_path, monkeypatch, _native_module):
+    from ras_commander.hdf import HdfMesh
+
+    path = tmp_path / "geom.g01.hdf"
+    _write_geometry(path, {"Area A": np.array([4.0, 4.0, 16.0])})
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "python")
+    reference = HdfMesh.get_mesh_cell_areas(path)
+    monkeypatch.delenv("RAS_COMMANDER_FAST_HDF")
+    pd.testing.assert_frame_equal(HdfMesh.get_mesh_cell_areas(path), reference)

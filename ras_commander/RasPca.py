@@ -269,6 +269,10 @@ class RasPca:
         mean = Xr.mean(axis=0) if center else np.zeros(Xr.shape[1])
         Xc = Xr - mean
         constant_retained = np.all(Xr == Xr[0], axis=0)
+        # A constant column's mean can differ from its value by rounding
+        # (e.g. mean of 0.1 x3), leaving a spurious ~1e-17 anomaly that would
+        # pass the no-variance check below. Its true anomaly is exactly zero.
+        Xc[:, constant_retained] = 0.0
         constant_cell_mask = np.zeros(n_cells, dtype=bool)
         constant_cell_mask[cell_mask] = constant_retained
 

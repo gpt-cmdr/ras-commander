@@ -169,8 +169,18 @@ class RasEnsembleFields:
     def _first_used_hdf(collected: dict, ensemble_result: dict) -> Path:
         """Results HDF of the first sample that entered the matrix."""
         used = set(int(s) for s in collected["sample_ids"])
-        for _, row in ensemble_result["results_df"].iterrows():
-            if int(row["sample_id"]) in used:
+        results_df = ensemble_result["results_df"]
+        # Mirror RasMonteCarlo._collect_ensemble_values: a table without a
+        # sample_id column is numbered by row (1-based).
+        if "sample_id" in results_df.columns:
+            sample_ids = pd.to_numeric(results_df["sample_id"], errors="coerce")
+        else:
+            sample_ids = pd.Series(
+                np.arange(1, len(results_df) + 1), index=results_df.index
+            )
+        for idx, row in results_df.iterrows():
+            sid = sample_ids.loc[idx]
+            if pd.notna(sid) and int(sid) in used and pd.notna(row["hdf_path"]):
                 return Path(str(row["hdf_path"]))
         raise ValueError("No usable ensemble sample to read cell areas from")
 
