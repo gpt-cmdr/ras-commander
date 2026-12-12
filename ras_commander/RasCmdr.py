@@ -6253,12 +6253,6 @@ class RasCmdr:
             PermissionError: If there are issues accessing or writing to folders.
             RuntimeError: If the project object is not initialized.
 
-            These errors, and an invalid ``plan_number`` filter (``ValueError``), are
-            raised before any worker starts. Once workers are running, failures are
-            reported per plan in the returned result instead of being raised. That
-            includes a worker whose project fails to initialize, which marks that
-            worker's plans unsuccessful.
-
         Examples:
             # Run all plans in parallel with default settings
             RasCmdr.compute_parallel()
@@ -6286,6 +6280,13 @@ class RasCmdr:
             RasCmdr.compute_parallel(dest_folder="parallel_results", overwrite_dest=True)
 
         Notes:
+            - Error reporting: The errors listed under Raises, and an invalid
+                ``plan_number`` filter (``ValueError``), are raised before any worker
+                starts. Once workers are running, failures are reported per plan in the
+                returned result instead of being raised. That includes a worker whose
+                project fails to initialize, which marks that worker's plans
+                unsuccessful.
+
             - Worker Assignment: Plans are assigned to workers in a round-robin fashion.
                 For example, with 3 workers and 5 plans, assignment would be:
                 Worker 1: Plans 1 & 4, Worker 2: Plans 2 & 5, Worker 3: Plan 3.
