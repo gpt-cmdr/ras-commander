@@ -68,6 +68,27 @@ explicit destination retains the copied project and preprocessing bundle. Use
 bundle without starting either solver. Keep the matching `.b##` and `.x##` files
 beside the HDF.
 
+fast-unsteady writes only the results HDF. A plan that also requests the DSS
+output file, a restart file, detailed output or additional HDF variables
+makes the engine exit 4 and list each output in an omitted-outputs record.
+RAS Commander does not produce these outputs for a Rust run, so the run fails
+unless you accept each listed output by family name:
+
+```python
+run = RasCmdr.compute_plan(
+    "04",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="junction-rust",
+    rust_accept_omitted_outputs=["dss_output", "write_detailed"],
+)
+print(run.execution_details["omitted_outputs"]["accepted"])
+```
+
+The failure message names the families to accept. A family the engine could
+not check is listed under `unchecked` and needs the same acceptance.
+
 `max_runtime` bounds the Rust solve process. Native preprocessing has its own
 deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
 by default. With `dialog_watchdog=False`, native preprocessing runs with no

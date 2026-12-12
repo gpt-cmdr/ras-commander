@@ -1162,6 +1162,14 @@ The engine refuses any plan feature it does not reproduce, **before any output i
 exits with code 3. RAS Commander reports the refusal and does not fall back to HEC-RAS. The policy
 is default-deny: an unrecognised plan, event or geometry group is refused.
 
+A supported plan can also request outputs the engine does not produce: the DSS output file,
+restart files outside the qualified 1D form, detailed or computation-level output, and additional
+HDF result variables. The engine still solves the plan and writes the results HDF, exits with code
+4, and lists each omitted output in `<results HDF>.omitted_outputs.json`. RAS Commander reads that
+record on every run and logs each entry. A run succeeds only when every listed output, and every
+family the engine could not check, is named in `rust_accept_omitted_outputs`; RAS Commander produces
+none of them for a Rust run.
+
 | Input | Status in 0.1.1-exp | Scope-guard behaviour |
 |---|---|---|
 | 1D cross sections and junctions, finite difference | **Supported** for the qualified plan classes (31 HEC example plans and 12 USGS ScienceBase plans, L1) | `plan.1d_finite_difference`, `geometry.cross_sections`, `geometry.junctions` |

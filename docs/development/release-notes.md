@@ -9,6 +9,23 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
+  exits 4 when it admits and solves a plan but does not produce an output the
+  plan requests, such as the DSS file, a restart file, detailed output or
+  additional HDF variables, and lists each one in
+  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
+  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
+  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
+  omitted output at INFO and each family the engine could not check at
+  WARNING, and return them in `execution_details["omitted_outputs"]`.
+  ras-commander produces none of these outputs yet, so a run succeeds only
+  when the caller names every listed output in the new
+  `rust_accept_omitted_outputs` option (also on
+  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
+  before publication if only the solve lists it. An unknown family, an
+  unsupported record schema, or exit 4 without a record also fails. A record
+  that lists outputs is read the same way when the run exits 0.
+
 - **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
   without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
   `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
