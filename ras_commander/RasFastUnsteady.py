@@ -36,10 +36,13 @@ _LIBM = "FAST_UNSTEADY_INTEL_LIBM"
 OMITTED_OUTPUTS_SCHEMA = "fast-unsteady-omitted-outputs/v1"
 #: Suffix the engine appends to the results HDF name for the record file.
 OMITTED_OUTPUTS_SUFFIX = ".omitted_outputs.json"
-#: Omission families that record schema v1 defines.
+#: Omission families that record schema v1 defines. ``dss_calibrated_roughness``
+#: (calibrated-roughness DSS records) is listed only when the engine runs with
+#: ``--dss-by-host``, and keeps exit code 4.
 OMISSION_FAMILIES = (
     "restart_write",
     "dss_output",
+    "dss_calibrated_roughness",
     "write_detailed",
     "computation_level_output",
     "hdf_additional_output",

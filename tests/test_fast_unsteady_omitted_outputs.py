@@ -33,6 +33,13 @@ PLAN = "04"
 #: One plan request per family, as the engine reports it.
 REQUESTS = {
     "dss_output": ("dss_file", "boundary_sidecar", "b04", "Write DSS File", "T"),
+    "dss_calibrated_roughness": (
+        "calibrated_roughness_records",
+        "boundary_sidecar",
+        "b04",
+        "Write DSS File",
+        "T",
+    ),
     "restart_write": (
         "restart_file_at_time",
         "boundary_sidecar",
