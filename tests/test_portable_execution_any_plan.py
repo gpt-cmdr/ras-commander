@@ -339,6 +339,9 @@ def test_si_volume_units_are_not_reconciled_against_cfs(tmp_path):
     summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
 
     assert "UNSTEADY_INFLOW_UNITS_UNSUPPORTED" in summary["inflow_reconciliation"]["reasons"]
+    boundary, = summary["inflow_reconciliation"]["boundaries"]
+    assert boundary["status"] == "not_checked"
+    assert boundary["reasons"] == ["UNSTEADY_INFLOW_UNITS_UNSUPPORTED"]
 
 
 # --- the executor: one path, validator by plan type ---------------------------
@@ -634,6 +637,40 @@ _DSS_PRECIPITATION = _block(
     "Critical Boundary Flow=",
 )
 _NORMAL_DEPTH = _block(_DS, "Friction Slope=0.0008,0")
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("separator", ["\f", "\v", "\u2028", "\u2029"])
+def test_flow_title_characters_do_not_shift_hydrograph_records(tmp_path, separator):
+    hdf, flow, plan = _files(tmp_path)
+    text = _flow_text().replace("firehose", f"fire{separator}hose")
+    flow.write_bytes(text.encode("utf-8"))
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "passed"
+    boundary, = reconciliation["boundaries"]
+    assert boundary["line"] == 4
+    assert boundary["authored_inflow_volume"] == pytest.approx(_ACRE_FEET_100_CFS_1_H)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unreadable_window_only_blocks_boundaries_pending_integration(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_flow_text() + _DSS_PRECIPITATION + _NORMAL_DEPTH)
+    plan.write_text(_plan_text(end="01JAN2024,0000"))
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    inline, rain, outlet = reconciliation["boundaries"]
+    assert inline["status"] == "not_checked"
+    assert inline["reasons"] == ["UNSTEADY_INFLOW_SIMULATION_WINDOW_UNREADABLE"]
+    assert rain["reasons"] == ["UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH"]
+    assert outlet["status"] == "no_inflow"
+    assert outlet["reasons"] == []
 
 
 @pytest.mark.synthetic_hdf_layout
