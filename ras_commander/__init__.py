@@ -173,6 +173,7 @@ _LAZY_EXPORTS = {
         for name in (
             'GriddedPrecipitationImportResult', 'PrecipitationCube',
             'PrecipitationNetcdfResult', 'RasPrecipGrid',
+            'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
             'PrecipitationSource', 'QualificationRoute',
             'QualificationStatus', 'TimingStatus',
         )
@@ -498,6 +499,7 @@ __all__ = [
     'PrecipCapabilities', 'GriddedPrecipitationCapabilities',
     'GriddedPrecipitationImportResult', 'PrecipitationCube',
     'PrecipitationNetcdfResult', 'RasPrecipGrid',
+    'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
