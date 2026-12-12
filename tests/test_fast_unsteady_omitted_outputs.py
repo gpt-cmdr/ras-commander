@@ -40,6 +40,13 @@ REQUESTS = {
         "Write DSS File",
         "T",
     ),
+    "reference_output": (
+        "reference_lines",
+        "geometry_hdf",
+        "g01.hdf",
+        "Reference Lines",
+        "1",
+    ),
     "restart_write": (
         "restart_file_at_time",
         "boundary_sidecar",
