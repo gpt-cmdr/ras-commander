@@ -1402,7 +1402,9 @@ class RasUtils:
 
         return backup_folder
 
-    # From FunkShuns
+    # From FunkShuns (``funkshuns.funkshuns.unByte``). funkshuns 0.1.2 on PyPI ships no
+    # license file; its author granted explicit permission to adapt and redistribute this
+    # helper under RAS Commander's MIT license. See THIRD_PARTY_NOTICES.md (repo root).
 
     @staticmethod
     @log_call
