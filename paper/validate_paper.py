@@ -162,6 +162,17 @@ def main():
     figures, notebooks = check_links(body, errors)
     classes, modules, dependencies = check_source_names(body, errors)
 
+    # Governance & licensing invariants (independent-project statement, GPL-3.0-only disclosure, zero retired terms)
+    lower = body.lower()
+    if "not affiliated" not in lower or "usace" not in lower:
+        errors.append("Missing independent-project non-affiliation statement (HEC / USACE)")
+    if "taudem-fast" in body and "gpl-3.0-only" not in lower:
+        errors.append("taudem-fast is referenced without explicit GPL-3.0-only license disclosure")
+    retired_cert = re.compile(r"\b" + "cert" + "ified\b", re.I)
+    retired_reg = re.compile(r"\bregulatory\s+solvers\b", re.I)
+    if retired_cert.search(body) or retired_reg.search(body):
+        errors.append("Manuscript contains a retired regulatory/certification claim term")
+
     if errors:
         for error in errors:
             print(f"JOSS check failed: {error}", file=sys.stderr)

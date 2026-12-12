@@ -103,7 +103,10 @@ An approval tied to the model inputs and engine identity can then enable
 automatic selection for that project. The separately installed Rust
 preprocessor and unsteady solver are experimental research tools.
 
-RAS Commander is distributed under the MIT License. Its base installation on
+RAS Commander is distributed under the MIT License, and its native companion
+packages (such as `ras-commander-fast-hdf` and `ras-commander-fast-dss`) use
+permissive open-source licenses (MIT, with permissive third-party notices in
+compiled wheels). Its base installation on
 Windows x64 and Linux x86-64 also installs `taudem-fast`, a separately licensed
 GPL-3.0-only Rust port of TauDEM [@taudemfast; @tarboton1997]. The library
 invokes its executable as a subprocess for terrain and watershed delineation.
