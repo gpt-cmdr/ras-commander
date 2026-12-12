@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasCurrency.clear_geom_hdf()` no longer deletes a geometry HDF that holds
+  HDF-only data.** A `.g##.hdf` with infiltration base or region overrides or a
+  pipe network has no `.g##` text source, so deleting it lost that data for good.
+  The method now raises `ValueError` and leaves the file in place, naming the
+  groups it found; so does a file that cannot be opened as HDF5. Pass
+  `force=True` to delete anyway. `RasCurrency.get_hdf_only_geometry_groups()`
+  reports the groups without deleting anything. See
+  [HDF structure](../reference/hdf-structure.md).
+
 - **`RasPlan` reads and writes the SWE-EM 2D equation set.**
   `RasPlan.set_2d_equation_set()` and `set_2d_flow_options(equation_set=...)`
   accept `"SWE-EM"` or `2` and write `UNET D2 Equation= 2`;
