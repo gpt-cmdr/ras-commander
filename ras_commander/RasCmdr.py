@@ -7746,6 +7746,176 @@ class RasCmdr:
 
     @staticmethod
     @log_call
+    def compute_plan_precompiled(
+        plan_number: Union[str, Number],
+        dest_folder: Union[str, Path],
+        ras_object=None,
+        *,
+        num_cores: Optional[int] = None,
+        max_runtime: Optional[float] = None,
+        disable_omp_affinity: bool = False,
+    ) -> 'ComputeResult':
+        """Run the HEC-RAS 7.0.2 Windows unsteady solver on compiled plan inputs.
+
+        The source project must contain the plan's completed `.p##.tmp.hdf`
+        and its `.b##` and `.x##` files. The solver reads the settings,
+        geometry, and event conditions embedded in that bundle. Prepare a
+        fresh bundle after editing the plan, geometry, or flow inputs.
+        Use a portable clear-water plan with output paths relative to the
+        project folder. The result contains the unsteady solver output. Use
+        standard plan execution for detailed 1D post-processed profiles and
+        launcher-level compute records. A failed run retains its staging directory.
+
+        Args:
+            plan_number: Unsteady plan number in the initialized project.
+            dest_folder: New directory outside the source project. After
+                verification it receives the staged project and solver output.
+            ras_object: Initialized project. Defaults to the active project.
+            num_cores: Override the solver core count in the staged HDF.
+                Defaults to the counts recorded in the compiled HDF.
+            max_runtime: Optional limit in seconds for the solver process.
+            disable_omp_affinity: Disable Intel OpenMP affinity queries in the
+                solver process, for example under Wine.
+
+        Returns:
+            ComputeResult: Solver completion status, with the engine identity,
+            result path, and log path in `execution_details`.
+
+        Raises:
+            OSError: The Windows solver or a required input file is unavailable.
+            ValueError: The destination exists, the runtime is unsupported,
+                or the compiled bundle is incomplete or invalid.
+        """
+        import h5py
+
+        from .RasApptainer import check_solver_ready
+        from .RasPlan import _iter_plan_key_lines
+        from ._single_plan_project import ras_release_tuple
+        from .geom import GeomPreprocessor
+
+        if not RasCmdr._is_windows():
+            raise OSError("The compiled Windows solver requires Windows or Windows Python under Wine")
+        timeout = RasCmdr._normalize_max_runtime(max_runtime)
+        environment = RasCmdr._openmp_subprocess_env(None, disable_omp_affinity)
+        project = ras_object if ras_object is not None else ras
+        project.check_initialized()
+        ras_exe = Path(project.ras_exe_path)
+        release = ras_release_tuple(ras_exe_path=ras_exe, ras_version=project.ras_version)
+        if release != (7, 0, 2):
+            raise ValueError("Compiled Windows execution requires HEC-RAS 7.0.2")
+        executable, solver_hash = RasCmdr._resolve_executable_provenance(
+            ras_exe.parent / "x64" / "RasUnsteady.exe"
+        )
+
+        number = RasUtils.normalize_ras_number(plan_number)
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        if plan is None:
+            raise FileNotFoundError(f"Plan {number} was not found in the active project")
+        if RasPlan.get_plan_flow_type(number, ras_object=project) != "Unsteady":
+            raise ValueError(f"Plan {number} must be an unsteady flow plan")
+        geometry = GeomPreprocessor._resolve_geometry_number(plan, number, project)
+        flags = {
+            "".join(key.casefold().split()): value.strip()
+            for _, key, value in _iter_plan_key_lines(plan.read_text(encoding="latin-1").splitlines())
+            if key.casefold().startswith("run ")
+        }
+        if any(flags.get(key, "0") != "0" for key in ("runsediment", "runwqnet", "runrasmapper")):
+            raise ValueError("Compiled Windows execution requires clear-water flow with mapping disabled")
+        root = Path(project.project_folder).resolve()
+        destination = Path(dest_folder).resolve()
+        if destination == root or root in destination.parents or destination.exists():
+            raise ValueError("Use a new destination directory outside the source project")
+
+        name = project.project_name
+        compiled = root / f"{plan.name}.tmp.hdf"
+        boundary = root / f"{name}.b{number}"
+        for path in (compiled, boundary, root / f"{name}.x{geometry}"):
+            if not path.is_file() or not path.stat().st_size:
+                raise FileNotFoundError(f"Required compiled plan input is missing or empty: {path.name}")
+        for line in boundary.read_text(encoding="latin-1").splitlines():
+            value = line.strip().strip('"')
+            if value.casefold().endswith(".dss"):
+                dss_path = Path(value)
+                if dss_path.anchor or ".." in dss_path.parts:
+                    raise ValueError(f"{boundary.name} requires project-relative DSS paths")
+        if RasCmdr._tmp_hdf_ras_release(compiled) != release:
+            raise ValueError(f"{compiled.name} must be compiled using HEC-RAS 7.0.2")
+        with h5py.File(compiled, "r") as hdf:
+            if "Results" in hdf:
+                raise ValueError(f"{compiled.name} contains results already. Use a pre-solve HDF.")
+            info = hdf.get("Plan Data/Plan Information")
+            if info is None or info.attrs.get("Plan Filename") not in (plan.name, plan.name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected plan")
+            geom_name = f"{name}.g{geometry}"
+            if info.attrs.get("Geometry Filename") not in (geom_name, geom_name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected geometry")
+            if "Plan Data/Plan Parameters" not in hdf:
+                raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
+        problems = check_solver_ready(compiled)
+        if problems:
+            raise ValueError(f"{compiled.name} is not ready for the unsteady solver: " + "; ".join(problems))
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=".ras-pre-", dir=destination.parent))
+        shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+        result_hdf = work_dir / f"{plan.name}.hdf"
+        result_hdf.unlink(missing_ok=True)
+        staged = work_dir / compiled.name
+        log = work_dir / f"_compute_precompiled_p{number}.log"
+        details = {
+            "engine": "precompiled_windows",
+            "selected_executable_path": str(executable),
+            "selected_executable_sha256": solver_hash,
+            "log_path": str(log),
+            "work_dir": str(work_dir),
+        }
+        if num_cores is not None:
+            details["compiled_cores"] = RasCmdr._set_linux_hdf_num_cores(
+                staged, RasCmdr._effective_linux_core_count(num_cores)
+            )
+
+        stage = "unsteady_solver"
+        try:
+            with log.open("wb") as output:
+                completed = subprocess.run(
+                    [str(executable), str(staged), f"x{geometry}"],
+                    cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            details["returncode"] = completed.returncode
+            if completed.returncode:
+                raise RuntimeError(f"RasUnsteady exited with code {completed.returncode}")
+            success, reason = RasCmdr._validate_linux_solve(log, staged, number)
+            if not success:
+                raise RuntimeError(reason)
+            with h5py.File(staged, "r") as hdf:
+                summary = hdf.get("Results/Unsteady/Summary")
+                if summary is None or summary.attrs.get("Solution") not in (
+                    "Unsteady Finished Successfully", b"Unsteady Finished Successfully",
+                ):
+                    raise RuntimeError("The unsteady summary does not report successful completion")
+                window = RasCmdr._inspect_simulation_window(hdf)
+                if window["window_complete"] is not True:
+                    raise RuntimeError(window["detail"])
+
+            stage = "result_publication"
+            release_native_sessions(work_dir)
+            staged.replace(result_hdf)
+            work_dir.rename(destination)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, exc)
+            details.update(failure_stage=stage, failure_detail=str(exc))
+            return ComputeResult(False, completion_verified=False, execution_details=details)
+
+        details.update(
+            result_hdf=str(destination / result_hdf.name),
+            log_path=str(destination / log.name),
+            work_dir=str(destination),
+        )
+        return ComputeResult(True, completion_verified=True, execution_details=details)
+
+    @staticmethod
+    @log_call
     def compute_plan_linux(
         plan_number: Union[str, Number],
         ras_exe_dir: Union[str, Path],
