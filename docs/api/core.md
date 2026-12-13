@@ -663,6 +663,8 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
         - delete_unsteady
         - disable_hdf_output_variable
         - enable_hdf_output_variable
+        - get_1d_2d_coupling_options
+        - get_1d_unsteady_options
         - get_2d_flow_options
         - get_flow_path
         - get_geom_path
