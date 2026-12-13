@@ -252,8 +252,72 @@ class RasPlan:
         "UNET D2 SolverType",
     ]
 
+    # Per-area 2D records that get_2d_flow_options reads but set_2d_flow_options
+    # does not write. HEC-RAS 6.6 example plans write them after
+    # "UNET D2 Advanced Convergence"; the plan HDF stores them as
+    # "2D WS Max Tolerance", "2D WS RMS Tolerance" and "2D WS Stalling Tolerance".
+    TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS = {
+        "water_surface_max_tolerance": {"plan_key": "UNET D2 WS Max Tol", "type": "float", "min_version": 5.0},
+        "water_surface_rms_tolerance": {"plan_key": "UNET D2 WS RMS Tol", "type": "float", "min_version": 5.0},
+        "water_surface_stalling_tolerance": {"plan_key": "UNET D2 WS Stall Tol", "type": "float", "min_version": 5.0},
+    }
+
     # Plan records that end a named 2D flow area option section.
     _TWO_D_SECTION_FOLLOWER_PREFIXES = ("UNET D1D2 ", "PS ")
+
+    # 1D unsteady computation options (plan-level "UNET" records). The plan HDF
+    # stores the same settings under "Plan Data/Plan Parameters" with the
+    # attribute names in "hdf_key".
+    ONE_D_UNSTEADY_OPTION_KEYS = {
+        "water_surface_tolerance": {
+            "plan_key": "UNET ZTol", "type": "float",
+            "hdf_key": "1D Water Surface Elevation Tolerance",
+        },
+        "storage_area_tolerance": {
+            "plan_key": "UNET ZSATol", "type": "float",
+            "hdf_key": "1D Storage Area Elevation Tolerance",
+        },
+        "flow_tolerance": {
+            "plan_key": "UNET QTol", "type": "float",
+            "hdf_key": "1D Flow Tolerance",
+        },
+        "max_iterations": {
+            "plan_key": "UNET MxIter", "type": "int",
+            "hdf_key": "1D Maximum Iterations",
+        },
+        "max_iterations_without_improvement": {
+            "plan_key": "UNET Max Iter WO Improvement", "type": "int",
+            "hdf_key": "1D Maximum Iterations Without Improvement",
+        },
+        "theta": {
+            "plan_key": "UNET Theta", "type": "float",
+            "hdf_key": "1D Theta",
+        },
+        "theta_warmup": {
+            "plan_key": "UNET Theta Warmup", "type": "float",
+            "hdf_key": "1D Theta Warmup",
+        },
+    }
+
+    # 1D-2D coupling iteration options (plan-level "UNET D1D2" records).
+    ONE_D_TWO_D_COUPLING_OPTION_KEYS = {
+        "water_surface_tolerance": {
+            "plan_key": "UNET D1D2 ZTol", "type": "float",
+            "hdf_key": "1D-2D Water Surface Tolerance",
+        },
+        "flow_tolerance": {
+            "plan_key": "UNET D1D2 QTol", "type": "float",
+            "hdf_key": "1D-2D Flow Tolerance",
+        },
+        "min_flow_tolerance": {
+            "plan_key": "UNET D1D2 MinQTol", "type": "float",
+            "hdf_key": "1D-2D Minimum Flow Tolerance",
+        },
+        "max_iterations": {
+            "plan_key": "UNET D1D2 MaxIter", "type": "int",
+            "hdf_key": "1D-2D Maximum Iterations",
+        },
+    }
 
     TWO_D_PLAN_OPTION_KEYS = {
         "computation_interval": {"plan_key": "Computation Interval", "type": "interval", "min_version": 5.0},
@@ -3141,6 +3205,7 @@ class RasPlan:
         meta = (
             RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS.get(api_key)
             or RasPlan.TWO_D_PLAN_OPTION_KEYS.get(api_key)
+            or RasPlan.TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS.get(api_key)
         )
         if not meta:
             raise ValueError(f"Unknown 2D flow option '{api_key}'")
@@ -3497,6 +3562,170 @@ class RasPlan:
         return options
 
     @staticmethod
+    def _read_typed_plan_options(
+        plan_number_or_path: Union[str, Number, Path],
+        option_keys: Dict[str, Dict[str, Any]],
+        ras_obj,
+    ) -> Dict[str, Any]:
+        """
+        Read plan-level ``Key=Value`` records named in ``option_keys`` as typed values.
+
+        Blank and absent records return ``None``. Records inside a
+        ``Begin DESCRIPTION`` block are ignored. When a record appears more
+        than once, the first copy is returned, as in :meth:`get_plan_value`;
+        a warning lists the copies when they disagree.
+        """
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_obj)
+        if not plan_file_path or not Path(plan_file_path).exists():
+            raise ValueError(f"Plan file not found: {plan_number_or_path}")
+        plan_file_path = Path(plan_file_path)
+
+        with open(plan_file_path, 'r', encoding='utf-8', errors='replace') as file:
+            lines = file.read().splitlines()
+
+        plan_key_to_api_key = {meta["plan_key"]: api_key for api_key, meta in option_keys.items()}
+        found: Dict[str, List[Tuple[int, str]]] = {}
+        for index, key, raw in _iter_plan_key_lines(lines):
+            if key in plan_key_to_api_key:
+                found.setdefault(key, []).append((index, raw.strip()))
+
+        options: Dict[str, Any] = {}
+        for api_key, meta in option_keys.items():
+            plan_key = meta["plan_key"]
+            copies = found.get(plan_key, [])
+            if not copies:
+                options[api_key] = None
+                continue
+            values = []
+            for index, raw in copies:
+                if raw == "":
+                    values.append(None)
+                    continue
+                try:
+                    number = float(raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                        f"{raw!r} is not a number"
+                    ) from exc
+                if not isfinite(number):
+                    raise ValueError(
+                        f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                        f"{raw!r} is not finite"
+                    )
+                if meta["type"] == "int":
+                    if not number.is_integer():
+                        raise ValueError(
+                            f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                            f"{raw!r} is not an integer"
+                        )
+                    number = int(number)
+                values.append(number)
+            if any(value != values[0] for value in values[1:]):
+                listing = ", ".join(
+                    f"line {index + 1}: {value!r}" for (index, _), value in zip(copies, values)
+                )
+                logger.warning(
+                    "%s holds %s %d times with different values (%s); returning the "
+                    "first copy.",
+                    plan_file_path.name, plan_key, len(copies), listing,
+                )
+            options[api_key] = values[0]
+        return options
+
+    @staticmethod
+    @log_call
+    def get_1d_unsteady_options(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object=None
+    ) -> Dict[str, Any]:
+        """
+        Read the 1D unsteady computation options from a plan file as typed values.
+
+        Args:
+            plan_number_or_path: Plan number or path to the plan file.
+            ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
+
+        Returns:
+            Dict[str, Any]: One entry per key of ``ONE_D_UNSTEADY_OPTION_KEYS``:
+
+                - ``water_surface_tolerance`` (float): ``UNET ZTol``.
+                - ``storage_area_tolerance`` (float): ``UNET ZSATol``.
+                - ``flow_tolerance`` (float): ``UNET QTol``.
+                - ``max_iterations`` (int): ``UNET MxIter``.
+                - ``max_iterations_without_improvement`` (int):
+                  ``UNET Max Iter WO Improvement``.
+                - ``theta`` (float): ``UNET Theta``, the implicit weighting factor.
+                - ``theta_warmup`` (float): ``UNET Theta Warmup``.
+
+            A blank or absent record returns ``None``. Tolerances are in the
+            project's units (ft and ft³/s, or m and m³/s).
+
+        Raises:
+            ValueError: If the plan file is not found or a record holds a
+                non-numeric value.
+
+        Notes:
+            The plan HDF stores the same settings under
+            ``Plan Data/Plan Parameters``; the ``hdf_key`` entries of
+            ``ONE_D_UNSTEADY_OPTION_KEYS`` give the attribute names, and
+            :meth:`HdfPlan.get_plan_parameters_typed` reads them. The HDF
+            holds float32 values, so compare tolerances with float32 rounding.
+
+        Example:
+            >>> options = RasPlan.get_1d_unsteady_options("03", ras_object=ras)
+            >>> options["water_surface_tolerance"]
+            0.01
+        """
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        return RasPlan._read_typed_plan_options(
+            plan_number_or_path, RasPlan.ONE_D_UNSTEADY_OPTION_KEYS, ras_obj
+        )
+
+    @staticmethod
+    @log_call
+    def get_1d_2d_coupling_options(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object=None
+    ) -> Dict[str, Any]:
+        """
+        Read the 1D-2D coupling iteration options from a plan file as typed values.
+
+        Args:
+            plan_number_or_path: Plan number or path to the plan file.
+            ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
+
+        Returns:
+            Dict[str, Any]: One entry per key of ``ONE_D_TWO_D_COUPLING_OPTION_KEYS``:
+
+                - ``water_surface_tolerance`` (float): ``UNET D1D2 ZTol``.
+                - ``flow_tolerance`` (float): ``UNET D1D2 QTol``.
+                - ``min_flow_tolerance`` (float): ``UNET D1D2 MinQTol``.
+                - ``max_iterations`` (int): ``UNET D1D2 MaxIter``.
+
+            A blank or absent record returns ``None``. Tolerances are in the
+            project's units.
+
+        Raises:
+            ValueError: If the plan file is not found or a record holds a
+                non-numeric value.
+
+        Notes:
+            The plan HDF attribute names are the ``hdf_key`` entries of
+            ``ONE_D_TWO_D_COUPLING_OPTION_KEYS``.
+
+        Example:
+            >>> RasPlan.get_1d_2d_coupling_options("03", ras_object=ras)["max_iterations"]
+            0
+        """
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        return RasPlan._read_typed_plan_options(
+            plan_number_or_path, RasPlan.ONE_D_TWO_D_COUPLING_OPTION_KEYS, ras_obj
+        )
+
+    @staticmethod
     @log_call
     def get_2d_flow_options(
         plan_number_or_path: Union[str, Number, Path],
@@ -3522,9 +3751,16 @@ class RasPlan:
             ``UNET D2 Name=`` line, at the end of the file, or at the first
             ``UNET D1D2``/``PS`` record.
 
-            Only the keys in ``TWO_D_FLOW_AREA_OPTION_KEYS`` are returned.
-            Other ``UNET D2`` keys in a section (for example the iteration
-            and solver tolerance records HEC-RAS 6.x writes) are listed in
+            Only the keys in ``TWO_D_FLOW_AREA_OPTION_KEYS`` and
+            ``TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS`` are returned. The
+            read-only keys are the 2D water-surface maximum, RMS and stalling
+            tolerances (``water_surface_max_tolerance``,
+            ``water_surface_rms_tolerance``,
+            ``water_surface_stalling_tolerance``); they appear in a section
+            only when the plan file holds them, and
+            :meth:`set_2d_flow_options` does not write them.
+            Other ``UNET D2`` keys in a section (for example the iterative
+            solver records HEC-RAS 6.x writes) are listed in
             one INFO log message with their line numbers. ``UNET D2``
             records after a section has ended belong to no area and are
             logged as a warning.
@@ -3571,6 +3807,12 @@ class RasPlan:
         else:
             returned = sections
 
+        read_only_key_to_api_key = {
+            meta["plan_key"]: api_key
+            for api_key, meta in RasPlan.TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS.items()
+        }
+        area_key_to_api_key.update(read_only_key_to_api_key)
+
         file_name = plan_file_path.name
         default_options = {}
         areas = []
@@ -3578,7 +3820,17 @@ class RasPlan:
         for section in returned:
             label = "default" if section["name"] is None else repr(section["name"])
             options = {} if section["name"] is None else {"name": section["name"]}
-            for plan_key, indices in section["indices"].items():
+            # Read-only keys sit among the section's unmodeled records; the
+            # section bounds (and so the setter) do not depend on them.
+            section_indices = dict(section["indices"])
+            section_unmodeled = []
+            for index in section["unmodeled"]:
+                plan_key = RasPlan._split_plan_key_value(lines[index])[0]
+                if plan_key in read_only_key_to_api_key:
+                    section_indices.setdefault(plan_key, []).append(index)
+                else:
+                    section_unmodeled.append(index)
+            for plan_key, indices in section_indices.items():
                 if plan_key == "UNET D2 Name":
                     continue
                 api_key = area_key_to_api_key[plan_key]
@@ -3605,7 +3857,7 @@ class RasPlan:
                 areas.append(options)
             unmodeled.extend(
                 f"{label} line {index + 1}: {RasPlan._split_plan_key_value(lines[index])[0]}"
-                for index in section["unmodeled"]
+                for index in section_unmodeled
             )
 
         if unmodeled:

@@ -9,6 +9,26 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Typed getters for unsteady tolerances, iteration limits and theta.**
+  `RasPlan.get_1d_unsteady_options()` returns the 1D water-surface,
+  storage-area and flow tolerances, the maximum iterations, the maximum
+  iterations without improvement, theta and theta warmup from a plan file.
+  `RasPlan.get_1d_2d_coupling_options()` returns the 1D-2D coupling
+  water-surface, flow and minimum flow tolerances and the maximum coupling
+  iterations. Both return `float` or `int` values, `None` for a blank or
+  absent record, and log no unknown-key warnings; before this change these
+  settings were readable only as strings through `get_plan_value()`.
+  `RasPlan.get_2d_flow_options()` and `HdfPlan.get_2d_flow_options()` also
+  return the 2D water-surface maximum, RMS and stalling tolerances
+  (`water_surface_max_tolerance`, `water_surface_rms_tolerance`,
+  `water_surface_stalling_tolerance`) when the source holds them; existing
+  keys are unchanged, and `set_2d_flow_options()` does not write the new
+  keys. `HdfPlan.get_plan_parameters_typed()` returns the plan HDF
+  `Plan Parameters` as a dict of Python values, with per-area 2D values keyed
+  by area name; `get_plan_parameters()` still returns its DataFrame. The plan
+  text and plan HDF values agree within float32 rounding on previously computed
+  Muncie plan 03 and BaldEagleCrkMulti2D plan 03 results (32 settings compared).
+
 - **`RasCurrency.clear_geom_hdf()` no longer deletes a geometry HDF that holds
   HDF-only data.** A `.g##.hdf` with infiltration base or region overrides or a
   pipe network has no `.g##` text source, so deleting it lost that data for good.
