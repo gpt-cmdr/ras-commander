@@ -47,6 +47,13 @@ REQUESTS = {
         "Reference Lines",
         "1",
     ),
+    "connection_output": (
+        "connection_series",
+        "geometry_hdf",
+        "g01.hdf",
+        "Connections",
+        "1",
+    ),
     "restart_write": (
         "restart_file_at_time",
         "boundary_sidecar",
