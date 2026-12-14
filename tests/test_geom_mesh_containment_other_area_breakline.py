@@ -8,7 +8,11 @@ SQUARE = Polygon([(0, 0), (100, 0), (100, 100), (0, 100)])
 
 
 def _row(points, geometry=None, parse_error=""):
-    return {"geometry": geometry, "parse_error": parse_error, "points": points}
+    return {
+        "geometry": geometry,
+        "parse_error": parse_error,
+        "stub_xy": points[0] if len(points) == 1 else None,
+    }
 
 
 def test_one_point_breakline_elsewhere_is_not_this_areas_feature():

@@ -3042,9 +3042,11 @@ def _hdf_polyline_features(
                 ],
                 "geometry": geometry,
                 "parse_error": parse_error,
-                "points": [
-                    (float(point[0]), float(point[1])) for point in feature_points
-                ],
+                "stub_xy": (
+                    (float(feature_points[0, 0]), float(feature_points[0, 1]))
+                    if point_count == 1
+                    else None
+                ),
             }
         )
     return features
@@ -3062,13 +3064,13 @@ def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
         and geometry.is_valid
     ):
         return bool(geometry.intersects(perimeter))
-    points = feature["points"]
+    stub_xy = feature["stub_xy"]
     if (
         feature["parse_error"] == "fewer_than_two_points"
-        and len(points) == 1
-        and all(map(math.isfinite, points[0]))
+        and stub_xy is not None
+        and all(map(math.isfinite, stub_xy))
     ):
-        return bool(perimeter.covers(Point(points[0])))
+        return bool(perimeter.covers(Point(stub_xy)))
     # A malformed multi-point row can cross the area between its vertices.
     return True
 
