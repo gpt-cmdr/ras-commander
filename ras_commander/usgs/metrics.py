@@ -1168,7 +1168,7 @@ class RasUsgsMetrics:
     @log_call
     def stage_to_depth(
         stage: Union[np.ndarray, pd.Series],
-        datum: Optional[float] = None
+        datum: Union[float, str, None] = None
     ) -> Tuple[np.ndarray, float]:
         """
         Convert stage (water surface elevation) to depth above datum.
@@ -1182,16 +1182,23 @@ class RasUsgsMetrics:
         ----------
         stage : np.ndarray or pd.Series
             Stage (water surface elevation) values, e.g. in ft NAVD88
-        datum : float, optional
-            Datum elevation to subtract (e.g. channel invert elevation).
-            If None, uses min(stage) as a proxy datum (assumes minimum
-            observed stage represents near-zero-depth condition).
+        datum : float or 'min_stage'
+            Elevation to subtract, normally the channel invert at the gauge.
+            Required: omitting it raises ValueError. Pass 'min_stage' to use
+            min(stage) as a proxy. The proxy gives height above the lowest
+            stage in the record, not water depth, so percent metrics based on
+            it differ from those based on the invert.
 
         Returns
         -------
         tuple of (np.ndarray, float)
             - depth: Stage values minus datum (depth array)
             - datum_used: The datum value that was subtracted
+
+        Raises
+        ------
+        ValueError
+            If datum is omitted, not finite, or an unrecognized string.
 
         Notes
         -----
@@ -1201,10 +1208,24 @@ class RasUsgsMetrics:
         Examples
         --------
         >>> stage = np.array([950.2, 951.0, 952.5, 951.8, 950.5])
-        >>> depth, datum = RasUsgsMetrics.stage_to_depth(stage)
+        >>> depth, datum = RasUsgsMetrics.stage_to_depth(stage, datum=940.0)
         >>> print(f"Datum: {datum:.2f} ft, Max depth: {depth.max():.2f} ft")
-        Datum: 950.20 ft, Max depth: 2.30 ft
+        Datum: 940.00 ft, Max depth: 12.50 ft
         """
+        if datum is None:
+            raise ValueError(
+                "stage_to_depth requires a datum, normally the channel invert "
+                "elevation at the gauge. Pass datum='min_stage' to use the "
+                "minimum stage as a proxy."
+            )
+        use_min_stage = isinstance(datum, str)
+        if use_min_stage and datum != 'min_stage':
+            raise ValueError(
+                f"datum must be an elevation or 'min_stage'; got '{datum}'"
+            )
+        if not use_min_stage and not np.isfinite(datum):
+            raise ValueError(f"datum must be finite; got {datum}")
+
         if isinstance(stage, pd.Series):
             stage = stage.values
         stage = np.asarray(stage, dtype=float)
@@ -1212,10 +1233,10 @@ class RasUsgsMetrics:
         valid = stage[~np.isnan(stage)]
         if len(valid) == 0:
             logger.warning("stage_to_depth: all-NaN array provided")
-            datum_used = datum if datum is not None else 0.0
+            datum_used = np.nan if use_min_stage else float(datum)
             return stage.copy(), datum_used
 
-        datum_used = float(datum) if datum is not None else float(np.nanmin(stage))
+        datum_used = float(np.nanmin(stage)) if use_min_stage else float(datum)
 
         depth = stage - datum_used
 
@@ -1235,7 +1256,7 @@ class RasUsgsMetrics:
     def calculate_stage_metrics(
         observed_stage: Union[np.ndarray, pd.Series],
         modeled_stage: Union[np.ndarray, pd.Series],
-        datum: Optional[float] = None
+        datum: Union[float, str, None] = None
     ) -> Dict[str, float]:
         """
         Calculate RMSE and PBIAS after converting stage to depth.
@@ -1256,9 +1277,11 @@ class RasUsgsMetrics:
             Observed stage (water surface elevation) values from USGS gauge
         modeled_stage : np.ndarray or pd.Series
             Modeled stage values from HEC-RAS simulation
-        datum : float, optional
-            Datum elevation to subtract before computing metrics.
-            If None, uses min(observed_stage) as a proxy datum.
+        datum : float or 'min_stage', optional
+            Elevation to subtract, normally the channel invert at the gauge.
+            If None, only 'rmse_depth' is computed, because it does not depend
+            on the datum. The other values are NaN. Pass 'min_stage' to use
+            min(observed_stage) as a proxy.
 
         Returns
         -------
@@ -1279,7 +1302,9 @@ class RasUsgsMetrics:
         --------
         >>> obs_stage = np.array([950.2, 951.0, 952.5, 951.8, 950.5])
         >>> mod_stage = np.array([950.3, 950.9, 952.7, 951.6, 950.6])
-        >>> result = RasUsgsMetrics.calculate_stage_metrics(obs_stage, mod_stage)
+        >>> result = RasUsgsMetrics.calculate_stage_metrics(
+        ...     obs_stage, mod_stage, datum=940.0
+        ... )
         >>> print(f"Datum: {result['datum']:.2f} ft")
         >>> print(f"RMSE (depth): {result['rmse_depth']:.3f} ft")
         >>> print(f"PBIAS (depth): {result['pbias_depth']:.2f}%")
@@ -1306,7 +1331,23 @@ class RasUsgsMetrics:
                 'mean_obs_depth': np.nan,
             }
 
-        # Convert to depth using observed minimum as datum if not provided
+        if datum is None:
+            logger.warning(
+                "calculate_stage_metrics: no datum provided; returning RMSE "
+                "only. Pass the channel invert elevation to compute PBIAS and "
+                "NRMSE on depth."
+            )
+            return {
+                'datum': np.nan,
+                'rmse_depth': float(
+                    np.sqrt(np.mean((obs_clean - mod_clean) ** 2))
+                ),
+                'pbias_depth': np.nan,
+                'nrmse_depth': np.nan,
+                'mean_obs_depth': np.nan,
+            }
+
+        # Use one datum for both series
         obs_depth, datum_used = RasUsgsMetrics.stage_to_depth(obs_clean, datum=datum)
         mod_depth, _ = RasUsgsMetrics.stage_to_depth(mod_clean, datum=datum_used)
 
@@ -1358,7 +1399,7 @@ class RasUsgsMetrics:
 
         CLB normalization conventions:
             - Flow: normalize by peak observed flow ('peak')
-            - Stage: normalize by mean observed stage ('mean')
+            - Stage: convert to depth, then normalize by mean depth ('mean')
             - General: normalize by observed range ('range')
 
         Parameters
@@ -1370,7 +1411,7 @@ class RasUsgsMetrics:
         normalization : str, default='peak'
             Normalization method:
             - 'peak'  : RMSE / max(observed)  [recommended for flow]
-            - 'mean'  : RMSE / mean(observed) [recommended for stage]
+            - 'mean'  : RMSE / mean(observed) [use depth, not elevation]
             - 'range' : RMSE / (max(observed) - min(observed))
 
         Returns
@@ -1438,14 +1479,14 @@ class RasUsgsMetrics:
     def nrmse_depth_normalized(
         observed_stage: Union[np.ndarray, pd.Series],
         modeled_stage: Union[np.ndarray, pd.Series],
-        datum: Optional[float] = None
+        datum: Union[float, str, None] = None
     ) -> float:
         """
         Calculate depth-normalized RMSE for stage after datum adjustment.
 
         This is the public Phase 4 name advertised by the original feature
         surface. It is equivalent to the ``nrmse_depth`` value returned by
-        ``calculate_stage_metrics()``.
+        ``calculate_stage_metrics()``, including NaN when datum is omitted.
         """
         stage_metrics = RasUsgsMetrics.calculate_stage_metrics(
             observed_stage,
