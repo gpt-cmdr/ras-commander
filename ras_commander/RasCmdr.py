@@ -2426,6 +2426,7 @@ class RasCmdr:
 
         - the plan HDF cannot be opened, for example a truncated file;
         - ``Plan Data/Plan Information`` is missing or is not a group;
+        - HEC-RAS 7.0.2 wrote incomplete 2D reference-line connectivity;
         - compute messages exist but have no ``Complete Process`` record;
         - the stored output clock stops short of the simulation end by more
           than one output interval.
@@ -2511,6 +2512,15 @@ class RasCmdr:
                     f"plan HDF {hdf_path.name} has no "
                     "'Plan Data/Plan Information' group (partial HDF)",
                 )
+            file_version = hdf_file.attrs.get("File Version", "")
+            if RasCmdr._ras_release_tuple(file_version) == (7, 0, 2):
+                from .geom._reference_line_connectivity import reference_line_bundle_errors
+
+                errors = reference_line_bundle_errors(hdf_file)
+                if errors:
+                    return incomplete(
+                        "reference_line_connectivity_incomplete", ". ".join(errors)
+                    )
             try:
                 evidence["simulation_window"] = (
                     RasCmdr._inspect_simulation_window(hdf_file)
@@ -4028,11 +4038,12 @@ class RasCmdr:
             ``compute_plan`` relaunches once so HEC-RAS creates the file. In
             both forms the geometry HDF must afterwards hold
             ``Internal Faces``. If recovery fails, the result is a failure
-            whose ``failure_detail`` asks the user to run from a local NTFS
-            folder. ``execution_details["reference_line_connectivity"]``
+            whose ``failure_detail`` gives platform-specific guidance.
+            Under Wine with 7.0.2, recovery uses the isolated RAS Mapper
+            worker and verifies each 2D line before replacing the working
+            geometry HDF. ``execution_details["reference_line_connectivity"]``
             records the failure form, the first failure, the native
-            completion report, and the relaunch. ras-commander writes no
-            connectivity table itself. ``stream_callback`` receives the
+            completion report, and the relaunch. ``stream_callback`` receives the
             events of both launches. Native completion is skipped while
             another plan that uses the same geometry may be running. A
             ``max_runtime`` budget spans both launches: the first launch's
@@ -4119,8 +4130,8 @@ class RasCmdr:
 
         After the relaunch the geometry HDF must exist with reference-line
         ``Internal Faces``. If completion or the relaunch fails, the result
-        is a failure whose detail tells the user to run from a local NTFS
-        folder. Any other failure is returned unchanged.
+        includes platform-specific guidance in its failure detail. Other
+        failures retain their original diagnostics.
         """
         from .geom import _reference_line_connectivity as _rlc
 
@@ -4152,16 +4163,22 @@ class RasCmdr:
             stem = project_path.stem
             geom_hdf = project_path.with_name(f"{stem}.g{geom_number}.hdf")
             skip_reason = None
-            if not _rlc.compute_messages_report_failure(
+            connectivity_incomplete = (details.get("completion_evidence") or {}).get(
+                "failure_reason"
+            ) == "reference_line_connectivity_incomplete"
+            if not connectivity_incomplete and not _rlc.compute_messages_report_failure(
                 project_path.parent, stem, plan_number
             ):
                 skip_reason = f"no {_rlc.SOLVER_FAILURE_SIGNATURE} compute message"
             elif _rlc.geometry_hdf_state(geom_hdf) == "present":
                 status = _rlc.reference_line_connectivity(geom_hdf)
-                if not (
-                    status["needs_native_completion"]
-                    and _rlc.is_hec_ras_7_file(status)
-                ):
+                needs_completion = status["needs_native_completion"]
+                source = ras_object if ras_object is not None else ras
+                if _rlc.uses_guarded_wine_completion(getattr(source, "ras_exe_path", None)):
+                    needs_completion = bool(_rlc.wine_reference_line_errors(
+                        geom_hdf, geom_hdf.with_suffix("")
+                    ))
+                if not (needs_completion and _rlc.is_hec_ras_7_file(status)):
                     skip_reason = (
                         f"{geom_hdf.name} needs no completion or is not a 7.x file"
                     )
@@ -4210,25 +4227,31 @@ class RasCmdr:
                 key: details.get(key)
                 for key in ("failure_stage", "failure_type", "failure_detail")
             },
-            "solver_signature": _rlc.SOLVER_FAILURE_SIGNATURE,
+            "solver_signature": None if connectivity_incomplete else _rlc.SOLVER_FAILURE_SIGNATURE,
+            "completion_evidence_triggered": connectivity_incomplete,
             "relaunched": False,
         }
 
         def _guided_failure(base_result, base_details, first_attempt):
-            record["guidance"] = _rlc.LOCAL_NTFS_GUIDANCE
+            guidance = (
+                _rlc.WINE_GUIDANCE
+                if _rlc.uses_guarded_wine_completion(getattr(compute_ras, "ras_exe_path", None))
+                else _rlc.LOCAL_NTFS_GUIDANCE
+            )
+            record["guidance"] = guidance
             base_details = dict(base_details)
             detail = base_details.get("failure_detail")
             base_details["failure_detail"] = (
-                f"{detail}. {_rlc.LOCAL_NTFS_GUIDANCE}"
+                f"{detail}. {guidance}"
                 if detail
-                else _rlc.LOCAL_NTFS_GUIDANCE
+                else guidance
             )
             base_details["reference_line_connectivity"] = record
             logger.error(
                 "Plan %s: reference-line geometry recovery failed (%s). %s",
                 plan_number,
                 failure_form,
-                _rlc.LOCAL_NTFS_GUIDANCE,
+                guidance,
             )
             keep_row = first_attempt or dest_folder is None
             return ComputeResult(
@@ -4305,13 +4328,10 @@ class RasCmdr:
                     f"max_runtime={max_runtime_seconds} s was used by the first launch",
                 )
             logger.warning(
-                "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
-                "Requesting native geometry completion, then relaunching once.",
+                "Plan %s has incomplete 2D reference-line connectivity in %s. "
+                "Requesting native geometry completion before relaunching once.",
                 plan_number,
-                _rlc.SOLVER_FAILURE_SIGNATURE,
                 geom_hdf.name,
-                _rlc.REFERENCE_LINES_GROUP,
-                _rlc.INTERNAL_FACES,
             )
             left = _budget_left()
             completion_timeout = (
@@ -4387,6 +4407,17 @@ class RasCmdr:
             )
         record["geometry_after_relaunch"] = after
         record["geometry_verified"] = bool(after and after["has_internal_faces"])
+        if record["geometry_verified"] and _rlc.uses_guarded_wine_completion(
+            getattr(compute_ras, "ras_exe_path", None)
+        ):
+            try:
+                errors_after = _rlc.wine_reference_line_errors(
+                    geom_hdf, geom_hdf.with_suffix("")
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                errors_after = [str(exc)]
+            record["geometry_verified"] = not errors_after
+            record["reference_line_validation_errors"] = errors_after
         retried_details = dict(retried.execution_details or {})
         if not (retried.success and record["geometry_verified"]):
             return _guided_failure(retried, retried_details, False)

@@ -140,6 +140,11 @@ cp "/payload/$WHEEL" "$runtime/$WHEEL"
 xvfb-run -a wine "$py" -m pip install -q --disable-pip-version-check --no-index --no-deps \
     --force-reinstall --no-compile "C:\\ras-commander-runtime\\$WHEEL"
 xvfb-run -a wine "$py" -c "import ras_commander, sys; print(\"windows ras_commander\", ras_commander.__version__)"
+if [ "$VERSION" = 7.0.2 ]; then
+    echo "== Python.NET for guarded reference-line completion"
+    xvfb-run -a wine "$py" -m pip install -q --disable-pip-version-check --only-binary=:all: pythonnet==3.2.1
+    xvfb-run -a wine "$py" -c "import clr, sys; from ras_commander.geom import _reference_line_connectivity as r; assert r.uses_guarded_wine_completion(sys.argv[1])" "$ras_win"
+fi
 echo "== terms and conditions"
 # <= 6.0 keeps TCU state per machine: the dialog run here proves the flow works,
 # but tasks accept again in their own prefix (RAS_COMMANDER_WINE_ACCEPT_TCU=1).

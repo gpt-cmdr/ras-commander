@@ -1004,3 +1004,58 @@ def test_failed_handoff_reports_unproved_shutdown(
     assert "PREPROCESS_SHUTDOWN_UNCONFIRMED" in result.error
     assert detail in result.error
     assert len(cleanup_calls) == 1
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("outcome", ["ready", "invalid", "timeout"])
+def test_reference_line_repair_precedes_final_gridded_gate(tmp_path, monkeypatch, outcome):
+    from ras_commander.geom import _reference_line_connectivity as connectivity
+
+    ras = _seed_project(tmp_path, gridded=True)
+    calls = []
+
+    class Monitor:
+        blocked_reason = None
+        signal_source = "alternate"
+
+        @staticmethod
+        def enable_detailed_logging(_plan_file):
+            return True
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def monitor_until_signal(self, _process):
+            _write_artifacts(tmp_path, materialized=True)
+            return True
+
+    _patch_launch(monkeypatch, Monitor, _ExitedProcess(), [])
+    monkeypatch.setattr(RasPreprocess, "_terminate_exact_preprocess_residue",
+                        staticmethod(lambda **kwargs: ((), ())))
+    monkeypatch.setattr(connectivity, "uses_guarded_wine_completion", lambda exe: True)
+
+    def repair(path, geom, exe, *, timeout):
+        assert timeout is not None
+        calls.append("repair")
+        if outcome == "timeout":
+            raise TimeoutError("expired")
+        return {"attempted": True, "after_errors": []}
+
+    def validate(path):
+        calls.append("readiness")
+        return outcome == "ready", "invalid solver input"
+
+    monkeypatch.setattr(connectivity, "complete_wine_reference_lines", repair)
+    monkeypatch.setattr(RasPreprocess, "_validate_completed_gridded_preprocessing",
+                        staticmethod(validate))
+
+    result = RasPreprocess.preprocess_plan(
+        "01", ras_object=ras, max_wait=2, clear_existing=False, fix_line_endings=False,
+    )
+    assert result.success is (outcome == "ready")
+    assert result.timed_out is (outcome == "timeout")
+    assert calls == (["repair"] if outcome == "timeout" else ["repair", "readiness"])
+    if outcome == "timeout":
+        assert "reference-line completion timed out" in result.error
+    if outcome == "invalid":
+        assert "invalid solver input" in result.error
