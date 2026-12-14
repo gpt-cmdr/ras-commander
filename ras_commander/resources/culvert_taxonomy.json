@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "title": "HEC-RAS Culvert Shape and Parameter Taxonomy",
   "scope": "Validation reference for ras-commander culvert parsing/authoring APIs. Covers HEC-RAS 7.0 GUI/RASMapper culvert shapes, chart/scale combinations, geometry-file records, barrel/group constraints, and HDF storage names.",
   "evidence": {
@@ -21,7 +21,8 @@
       "https://www.hec.usace.army.mil/confluence/rasdocs/rasum/6.6/entering-and-editing-geometric-data/bridges-and-culverts/entering-and-editing-culvert-data",
       "https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/latest/modeling-culverts/general-culvert-modeling-guidelines/types-of-culverts",
       "https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/latest/modeling-culverts/culvert-data-and-coefficients/fhwa-chart-and-scale-numbers",
-      "https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/6.3/modeling-culverts/culvert-data-and-coefficients/culvert-shape-and-size"
+      "https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/6.3/modeling-culverts/culvert-data-and-coefficients/culvert-shape-and-size",
+      "https://www.hec.usace.army.mil/confluence/rasdocs/rasappguide/latest/multiple-culverts-example-4"
     ],
     "known_reflection_discrepancies": [
       {
@@ -77,15 +78,25 @@
         },
         {
           "index": 1,
-          "name": "Span",
-          "gui_label": "Span / Diameter",
-          "validation": "positive length"
+          "name": "Rise",
+          "gui_label": "Rise",
+          "validation": "positive inside height",
+          "diameter_mode": {
+            "name": "Span",
+            "gui_label": "Diameter",
+            "validation": "positive diameter"
+          }
         },
         {
           "index": 2,
-          "name": "Rise",
-          "gui_label": "Rise",
-          "validation": "positive length unless blank for circular GUI records"
+          "name": "Span",
+          "gui_label": "Span",
+          "validation": "positive inside width",
+          "diameter_mode": {
+            "name": "Rise",
+            "gui_label": "Rise",
+            "validation": "usually blank"
+          }
         },
         {
           "index": 3,
@@ -113,17 +124,17 @@
         },
         {
           "index": 7,
-          "name": "InletType",
+          "name": "ChartID",
           "gui_label": "Chart #",
           "validation": "chart_id in selected shape allowed_charts",
-          "api_note": "Legacy ras-commander field name; HEC-RAS GUI nomenclature is Chart #."
+          "api_note": "HEC-RAS GUI nomenclature is Chart #. Deprecated ras-commander alias: InletType."
         },
         {
           "index": 8,
-          "name": "OutletType",
+          "name": "ScaleID",
           "gui_label": "Scale#",
           "validation": "scale_id allowed for selected chart",
-          "api_note": "Legacy ras-commander field name; HEC-RAS GUI nomenclature is Scale#."
+          "api_note": "HEC-RAS GUI nomenclature is Scale#. Deprecated ras-commander alias: OutletType."
         },
         {
           "index": 9,
@@ -185,15 +196,25 @@
         },
         {
           "index": 1,
-          "name": "Span",
-          "gui_label": "Span / Diameter",
-          "validation": "positive length"
+          "name": "Rise",
+          "gui_label": "Rise",
+          "validation": "positive inside height",
+          "diameter_mode": {
+            "name": "Span",
+            "gui_label": "Diameter",
+            "validation": "positive diameter"
+          }
         },
         {
           "index": 2,
-          "name": "Rise",
-          "gui_label": "Rise",
-          "validation": "positive length unless blank for circular GUI records"
+          "name": "Span",
+          "gui_label": "Span",
+          "validation": "positive inside width",
+          "diameter_mode": {
+            "name": "Rise",
+            "gui_label": "Rise",
+            "validation": "usually blank"
+          }
         },
         {
           "index": 3,
@@ -221,17 +242,17 @@
         },
         {
           "index": 7,
-          "name": "InletType",
+          "name": "ChartID",
           "gui_label": "Chart #",
           "validation": "chart_id in selected shape allowed_charts",
-          "api_note": "Legacy ras-commander field name."
+          "api_note": "HEC-RAS GUI nomenclature is Chart #. Deprecated ras-commander alias: InletType."
         },
         {
           "index": 8,
-          "name": "OutletType",
+          "name": "ScaleID",
           "gui_label": "Scale#",
           "validation": "scale_id allowed for selected chart",
-          "api_note": "Legacy ras-commander field name."
+          "api_note": "HEC-RAS GUI nomenclature is Scale#. Deprecated ras-commander alias: OutletType."
         },
         {
           "index": 9,

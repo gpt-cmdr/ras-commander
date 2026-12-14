@@ -1514,3 +1514,124 @@ def test_parallel_failed_worker_initialization_never_uses_global_project(monkeyp
         ras_object=FakeRasProject(project_folder=project), max_runtime=1)
     assert result.execution_results == {"01": False}
     assert result.execution_details_by_plan["01"]["failure_stage"] == "worker_initialization_failed"
+
+
+@pytest.mark.parametrize(
+    "unsafe_details",
+    [
+        {"solver_quiescence_confirmed": False, "failure_stage": "solver_supervision"},
+        {"runtime_timed_out": True, "failure_stage": "runtime_deadline",
+         "cancellation_details": {"quiescence_confirmed": False}},
+    ],
+)
+def test_compute_test_mode_retains_unquiescent_folder_and_blocks_reuse(
+    monkeypatch, tmp_path, unsafe_details
+):
+    project_folder = tmp_path / "test-mode-unquiescent"
+    project_folder.mkdir()
+    _seed_parallel_project(project_folder)
+    ras_object = FakeRasProject(project_folder=project_folder, plan_numbers=["01", "02"])
+    executed = []
+    removed = []
+
+    def compute(plan_number, **kwargs):
+        executed.append(plan_number)
+        worker = Path(kwargs["ras_object"].project_folder)
+        (worker / "supervision-diagnostic.log").write_text("retained diagnostic")
+        return ComputeResult(success=False, execution_details=dict(unsafe_details))
+
+    real_remove = rascmdr_module._remove_plan_execution_artifacts
+
+    def tracking_remove(plan_number, *args, **kwargs):
+        removed.append(plan_number)
+        return real_remove(plan_number, *args, **kwargs)
+
+    monkeypatch.setattr(rascmdr_module, "RasPrj", FakeRasProject)
+    monkeypatch.setattr(rascmdr_module, "_remove_plan_execution_artifacts", tracking_remove)
+    monkeypatch.setattr(RasCmdr, "compute_plan", staticmethod(compute))
+
+    result = RasCmdr.compute_test_mode(
+        plan_number=["01", "02"],
+        dest_folder_suffix="[Unquiescent]",
+        ras_object=ras_object,
+    )
+
+    retained = project_folder.parent / f"{project_folder.name} [Unquiescent]"
+    assert executed == ["01"]
+    assert removed == ["01"]
+    assert result.execution_results == {"01": False, "02": False}
+    first = result.execution_details_by_plan["01"]
+    assert first["worker_folder_unsafe"] is True
+    assert first["failure_stage"] == unsafe_details["failure_stage"]
+    assert first["retained_test_folder"] == str(retained)
+    blocked = result.execution_details_by_plan["02"]
+    assert blocked["calculation_attempted"] is False
+    assert blocked["failure_stage"] == "worker_reuse_blocked"
+    assert blocked["worker_folder_unsafe"] is True
+    assert (retained / "supervision-diagnostic.log").is_file()
+    assert (project_folder / "TestProject.p01.hdf").read_text(encoding="utf-8") == "stale hdf 01\n"
+
+
+def test_compute_test_mode_exception_escape_retains_folder(monkeypatch, tmp_path):
+    project_folder = tmp_path / "test-mode-escape"
+    project_folder.mkdir()
+    _seed_parallel_project(project_folder)
+    ras_object = FakeRasProject(project_folder=project_folder, plan_numbers=["01", "02"])
+    executed = []
+
+    def compute(plan_number, **kwargs):
+        executed.append(plan_number)
+        raise RuntimeError("supervisor crashed")
+
+    monkeypatch.setattr(rascmdr_module, "RasPrj", FakeRasProject)
+    monkeypatch.setattr(RasCmdr, "compute_plan", staticmethod(compute))
+    result = RasCmdr.compute_test_mode(
+        plan_number=["01", "02"], dest_folder_suffix="[Escape]", ras_object=ras_object
+    )
+    assert executed == ["01"]
+    assert result.execution_details_by_plan["01"]["failure_stage"] == "worker_execution_exception"
+    assert result.execution_details_by_plan["02"]["failure_stage"] == "worker_reuse_blocked"
+    assert (project_folder.parent / f"{project_folder.name} [Escape]").is_dir()
+
+
+def test_parallel_supervision_failure_marks_worker_unsafe_and_blocks_reuse(monkeypatch, tmp_path):
+    project = tmp_path / "supervision"
+    project.mkdir()
+    (project / "TestProject.prj").write_text("Proj Title=TestProject\n")
+    executed = []
+
+    def compute(plan_number, **kwargs):
+        executed.append(plan_number)
+        worker = Path(kwargs["ras_object"].project_folder)
+        if plan_number == "01":
+            (worker / "supervision-diagnostic.log").write_text("retained diagnostic")
+            return ComputeResult(success=False, execution_details={
+                "solver_quiescence_confirmed": False,
+                "failure_stage": "solver_supervision",
+            })
+        (worker / f"TestProject.p{plan_number}.hdf").write_text("computed")
+        return ComputeResult(success=True)
+
+    monkeypatch.setattr(rascmdr_module, "RasPrj", FakeRasProject)
+    monkeypatch.setattr(rascmdr_module, "init_ras_project", fake_init_ras_project)
+    monkeypatch.setattr(RasCmdr, "compute_plan", staticmethod(compute))
+    result = RasCmdr.compute_parallel(["01", "02", "03"], max_workers=2,
+                                      ras_object=FakeRasProject(project_folder=project))
+    assert "03" not in executed
+    assert result.execution_results["01"] is False
+    assert result.execution_results["03"] is False
+    details = result.execution_details_by_plan["01"]
+    assert details["worker_folder_unsafe"] is True
+    assert (Path(details["retained_worker_folder"]) / "supervision-diagnostic.log").is_file()
+    assert result.execution_details_by_plan["03"]["calculation_attempted"] is False
+
+
+def test_execution_left_folder_unsafe_predicate():
+    unsafe = RasCmdr._execution_left_folder_unsafe
+    assert unsafe({"solver_quiescence_confirmed": False})
+    assert unsafe({"cancellation_details": {"quiescence_confirmed": None}})
+    assert unsafe({"runtime_timed_out": True})
+    assert not unsafe({})
+    assert not unsafe({"solver_quiescence_confirmed": True})
+    assert not unsafe({"runtime_timed_out": True,
+                       "cancellation_details": {"quiescence_confirmed": True}})

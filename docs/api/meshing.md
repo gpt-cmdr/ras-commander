@@ -25,7 +25,7 @@ native preprocessing success.
 | Check domain | `audit_domain_containment` | Selected 2D area and cell spacing → `DomainContainmentResult` |
 | Regenerate mesh | `generate`, `generate_all` | Current compiled HDF, domain, breaklines/refinements and spacing -> `MeshResult` records and updated computation points |
 | Build properties | `compute_property_tables` | Mesh and terrain/classification associations → native property tables; Boolean result |
-| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`. `fix_bc_conflicts` reads and writes only the old per-area `Geometry/2D Flow Areas/<area>/BC Lines` layout, so on HEC-RAS 6.x/7.x geometry HDFs (`Geometry/Boundary Condition Lines`) it finds no conflicts and changes nothing; use `detect_bc_conflicts` for detection |
+| Check boundary conflicts | `detect_bc_conflicts`, `fix_bc_conflicts` | Compiled perimeter faces and BC lines → conflicts or `BCFixResult`. `fix_bc_conflicts` reads and writes only the old per-area `Geometry/2D Flow Areas/<area>/BC Lines` layout, so on HEC-RAS 6.x/7.x geometry HDFs whose `Geometry/Boundary Condition Lines` holds BC lines it raises `NotImplementedError` (also in dry-run mode) and leaves the file unchanged; use `detect_bc_conflicts` for detection |
 
 `write_computation_points` preserves UTF-8 or legacy CP1252 encoding, including
 non-ASCII area names. Undecodable text is refused before backup or replacement.
@@ -166,6 +166,62 @@ the explicitly configured `RAS_EXACT_SUBSET_NATIVE_CASE` fixture.
     options:
       heading_level: 3
 
+## Cut a plan HDF to the same cells for stored maps
+
+`HdfResultsMesh.write_cell_subset()` writes the plan-HDF counterpart of an
+exact cell subset: a mapping-only child plan HDF holding one 2D area made of
+the selected parent cells, and, when the parent has results, those results.
+RAS Mapper then renders stored maps for the child footprint only, against a
+terrain that need only cover that footprint. Nothing is computed or re-meshed.
+
+The topology comes from the same builder as `GeomMesh.apply_cell_subset()`, so
+child cell and face IDs equal those of an exact-subset child geometry built
+from the same parent IDs. The selection rules are the same: explicit zero-based
+physical IDs forming one region without holes or pinch points, never expanded.
+
+```python
+from ras_commander.hdf import HdfResultsMesh
+
+sub = HdfResultsMesh.write_cell_subset(
+    "parent/Model.p02.hdf", "child/Model.p02.hdf",
+    parent_cell_ids=selected_ids, mesh_name="Area",
+    output_rows=[198, 201],  # rows of Base Output; None keeps all
+)
+record = sub.to_dict()  # ras-mesh-results-subset/v1
+```
+
+How results are carried over:
+
+- Cell time series and summary values are copied for the kept cells. Each new
+  perimeter ghost cell takes the value of the dropped parent neighbour across
+  the cut, so water surfaces at the edge interpolate as in the parent.
+- A perimeter face whose kept cell was the parent's `c1` is reversed so the
+  kept cell becomes `c0`. Face results measured along the normal (`Face
+  Velocity`, `Face Flow`, `Face Cumulative Volume` and the other momentum
+  terms) are negated on those faces; for `Maximum/Minimum Face Velocity` only
+  the value row is negated, not the time row. Face datasets of unknown sign are
+  left out when any face is reversed.
+- Time series keep only `output_rows`, in the order given. Summary maxima and
+  minima cover the whole parent simulation, whatever rows are kept.
+- A parent plan HDF without results gives a child with Geometry, Plan Data and
+  Event Conditions only.
+
+Left out, and listed in `sub.dropped`: meteorology, boundary condition lines
+and their results, 1D, storage-area and structure elements, other 2D areas,
+breaklines and refinement regions, infiltration and land-cover tables, reference
+lines, DSS and computation output blocks, and solver diagnostics. The child is
+not a simulation input and establishes no hydraulic validity. The writer is
+qualified for HEC-RAS 6.6 plan HDFs and refuses other versions and geometry-only
+HDFs. It stages to `<child>.partial`, reads the child back, refuses to finish if
+the parent changed meanwhile, and never modifies the parent.
+
+To map the child, put it beside minimal `.prj`, `.p##`, `.g##`, `.u##` text
+files (titles and file references only) and a `.rasmap` that registers the
+clipped terrain, then call `RasProcess.store_maps()` with a timestamp profile
+or `"Max"`. The opt-in `tests/test_mesh_results_subset_native.py` test builds
+exactly that project and generates timestep and `Max` maps with HEC-RAS 6.6.
+It skips cleanly unless `RAS_RESULTS_SUBSET_NATIVE_CASE` names a local case.
+
 ## Diagnose before repairing
 
 | Symptom or question | Inspection | Supported next step |
@@ -173,7 +229,7 @@ the explicitly configured `RAS_EXACT_SUBSET_NATIVE_CASE` fixture.
 | Missing mesh arrays or older HDF layout | `HdfMesh.diagnose_mesh_layout()` | Inspect capability status and source paths; preprocess a copy when topology is absent. A recovered perimeter does not supply face connectivity. |
 | Omitted or ambiguous cell polygons | `HdfMesh.diagnose_mesh_cell_polygons()`; `get_mesh_cell_polygons(strict=True)` | Review native cell/face IDs. The reader does not repair topology or substitute a convex hull. |
 | Breakline or structure outside the domain; invalid refinement polygon | `GeomMesh.audit_domain_containment()` | Correct the source controls or perimeter and recompile through ras-commander before regeneration. |
-| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. `detect_bc_conflicts()` reads `Geometry/Boundary Condition Lines` and the ghost-cell perimeter faces HEC-RAS writes; `fix_bc_conflicts()` still reads per-area `BC Lines` groups, which HEC-RAS does not write, so it finds nothing to repair in HEC-RAS output. |
+| BC lines near the same perimeter face | `GeomMesh.detect_bc_conflicts()`; `fix_bc_conflicts(dry_run=True)` | Review candidate overlaps; supported repair trims BC endpoints in the copied HDF. `detect_bc_conflicts()` reads `Geometry/Boundary Condition Lines` and the ghost-cell perimeter faces HEC-RAS writes; `fix_bc_conflicts()` still reads per-area `BC Lines` groups, which HEC-RAS does not write, and raises `NotImplementedError` on HEC-RAS output instead of reporting no conflicts. |
 | Native generation fails | `GeomMesh.generate()` result or raised exception | Review the bounded retry/repair evidence below; persisted perimeter changes have a separate failure contract. |
 | Extreme areas, aspect ratios, or face velocities | `RasCheck.check_mesh_quality(plan_hdf, geom_hdf)` | Inspect messages and source outputs; these checks do not select an acceptable mesh resolution. |
 | Unusual subgrid sampling settings | `RasCheck.check_subgrid_sampling(geom_file)` | Review geometry-text settings against terrain resolution and the intended study. |
@@ -208,8 +264,12 @@ print(polygon_issues)
 # Set spacing from this model's geometry, in project length units.
 cell_size = 100.0
 conflicts = GeomMesh.detect_bc_conflicts(geom_hdf, cell_size)
-preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
-print(preview.conflicts_found, preview.modified_hdf)
+try:
+    preview = GeomMesh.fix_bc_conflicts(geom_hdf, cell_size, dry_run=True)
+    print(preview.conflicts_found, preview.modified_hdf)
+except NotImplementedError as exc:
+    # BC lines stored in Geometry/Boundary Condition Lines (HEC-RAS output).
+    print(len(conflicts), exc)
 ```
 
 The dry run reports candidates without computing a repair: `conflicts_fixed`
@@ -688,6 +748,24 @@ matching mesh generation. Replace checks for the old `"success"` string with
 violations. `BCFixResult.ok` means no unresolved conflicts in that result; these
 are operation-specific states, not hydraulic acceptance criteria.
 
+`GeomMesh.generate()` and `generate_all()` apply the pre-mesh containment audit
+before meshing. `premesh_policy="strict"` (the default) returns an error for an
+area with violations. `premesh_policy="warn"` logs each violation as a warning,
+records it in `MeshResult.premesh_warnings` (each entry is a
+`DomainContainmentViolation.to_dict()` plus the `stage`, `initial` or
+`after_perimeter_repair`), and continues meshing. `allow_boundary_connections`
+is applied first, so SA/2D connections it admits are not warnings. HEC-RAS
+preprocessing still decides whether the mesh is accepted; run
+`GeomPreprocessor.run_geometry_preprocessor()` and check its result.
+
+```python
+result = GeomMesh.generate(
+    "02", ras_object=ras, allow_boundary_connections=True, premesh_policy="warn"
+)
+for warning in result.premesh_warnings:
+    print(warning["feature_type"], warning["feature_name"], warning["reason"])
+```
+
 ::: ras_commander.geom.GeomMeshDataclasses.MeshResult
     options:
       heading_level: 3
@@ -709,5 +787,39 @@ are operation-specific states, not hydraulic acceptance criteria.
       heading_level: 3
 
 ::: ras_commander.geom.GeomMeshDataclasses.BCFixResult
+    options:
+      heading_level: 3
+
+## Mesh engine selection and qualification (fast-mesh, opt-in)
+
+HEC-RAS is the default mesh engine. `GeomMeshEngine.build_mesh` writes a meshed
+project copy with `engine="native"` (default), `"fast-mesh"` (explicit
+opt-in; released, not HEC software) or `"auto"`. `"auto"` uses fast-mesh only with a valid
+approval from `RasEngineQualification`. Run `RasEngineQualification.validate_mesh` on
+your project before relying on fast-mesh, and report any gap with
+`write_gap_report`. See the [Mesh Engine guide](../native-engine.md#mesh-engine) and
+the [validation how-to](../user-guide/fast-mesh-validation.md).
+
+::: ras_commander.geom.GeomMeshEngine.GeomMeshEngine
+    options:
+      heading_level: 3
+
+::: ras_commander.geom.GeomMeshEngine.MeshBuildResult
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.RasEngineQualification
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineQualificationReport
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineSpec
+    options:
+      heading_level: 3
+
+::: ras_commander.RasEngineQualification.EngineApprovalStatus
     options:
       heading_level: 3
