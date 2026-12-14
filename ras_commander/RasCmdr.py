@@ -54,7 +54,7 @@ from itertools import cycle
 from numbers import Number
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import pandas as pd
 
@@ -3759,6 +3759,7 @@ class RasCmdr:
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
+        rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3901,14 +3902,25 @@ class RasCmdr:
                 if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
                 Rust uses native preprocessing and always computes fresh results.
-            rust_executable: fast-unsteady CLI path when engine="rust".
-                Defaults to fast-unsteady on PATH.
-            intel_libm: Optional Intel libm DLL path for the Rust child process.
-                Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
                 ``engine`` selects the unsteady solver and ``preprocess_engine``
                 the geometry preprocessor; ``engine="rust"`` runs native
                 preprocessing and cannot be combined with a non-native
                 ``preprocess_engine``.
+            rust_executable: fast-unsteady CLI path when engine="rust".
+                Defaults to fast-unsteady on PATH.
+            intel_libm: Optional Intel libm DLL path for the Rust child process.
+                Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
+            rust_accept_omitted_outputs: Output families (``"dss_output"``) or
+                ``"family/output"`` names that an ``engine="rust"`` run may
+                omit. fast-unsteady writes only the results HDF; a plan that
+                requests another output (DSS file, restart file, detailed
+                output, additional HDF variables) exits 4 and lists it in its
+                omitted-outputs record. Each listed output, and each family
+                the engine could not check, must be named here, or the run
+                fails before solving (stage ``capabilities``) or before
+                publication (stage ``omitted_outputs``). Accepted omissions
+                are logged and returned in
+                ``execution_details["omitted_outputs"]``. Default: none.
 
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
@@ -4085,6 +4097,7 @@ class RasCmdr:
             engine=engine,
             rust_executable=rust_executable,
             intel_libm=intel_libm,
+            rust_accept_omitted_outputs=rust_accept_omitted_outputs,
         )
         result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
         if (
@@ -4475,6 +4488,7 @@ class RasCmdr:
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
+        rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
         if type(disable_omp_affinity) is not bool:
@@ -4516,11 +4530,19 @@ class RasCmdr:
                 overwrite_dest=overwrite_dest, verify=verify,
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
                 require_dialog_watchdog=require_dialog_watchdog,
+                accept_omitted_outputs=rust_accept_omitted_outputs,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
-        if rust_executable is not None or intel_libm is not None:
-            raise ValueError('rust_executable and intel_libm require engine="rust"')
+        if (
+            rust_executable is not None
+            or intel_libm is not None
+            or rust_accept_omitted_outputs is not None
+        ):
+            raise ValueError(
+                'rust_executable, intel_libm and rust_accept_omitted_outputs '
+                'require engine="rust"'
+            )
         _require_process_supervision("RasCmdr.compute_plan()")
         _success = False
         _results_df_row = None
