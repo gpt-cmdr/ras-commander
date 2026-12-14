@@ -29,7 +29,9 @@ def _project(monkeypatch, tmp_path, version):
     ras_object.ras_version = version
     plan_path = tmp_path / "Project with spaces.p01"
     plan_path.write_bytes(b"Plan Title=Plan 01\r\n")
-    executable = _patch_compute_launcher(monkeypatch, tmp_path, ras_object)
+    executable = _patch_compute_launcher(
+        monkeypatch, tmp_path, ras_object, result_plan="01"
+    )
     monkeypatch.setattr(
         rascmdr_module.RasPlan,
         "get_plan_path",

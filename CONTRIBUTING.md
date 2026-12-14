@@ -1,5 +1,36 @@
 # Contributing to ras-commander
 
+## For human contributors: quick start
+
+You do not need an LLM agent to contribute. Coding agents are optional tools
+here, and human-written issues and pull requests are welcome.
+
+- **Report a bug:** open a
+  [bug report](https://github.com/gpt-cmdr/ras-commander/issues/new?template=bug_report.md).
+  Include the ras-commander version (`ras_commander.__version__`), the HEC-RAS
+  version, your operating system, a minimal script, and the full traceback.
+  Use a public HEC-RAS example project (`RasExamples`) to reproduce the problem
+  where you can, and do not attach confidential model data.
+- **Request a feature:** open a
+  [feature request](https://github.com/gpt-cmdr/ras-commander/issues/new?template=feature_request.md)
+  that describes the engineering workflow you want to automate.
+- **Get help:** read the [documentation](https://rascommander.info/ras/) and
+  the example notebooks in `examples/`, then search the
+  [issue tracker](https://github.com/gpt-cmdr/ras-commander/issues). Open an
+  issue if your question is not answered there.
+- **Submit a change:**
+  1. Fork the repository and create a branch from `main`.
+  2. Install it in editable mode: `pip install -e ".[full]" pytest pytest-xdist`.
+  3. Make a focused change, and add or update tests in `tests/`.
+  4. Run the offline test tier described in [TESTING.md](TESTING.md).
+  5. Open a pull request and complete the
+     [pull request template](.github/pull_request_template.md).
+- **Conduct:** this project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+The rest of this guide describes the style rules and the agent-assisted
+workflow that maintainers use. Reviewers apply the same rules to every pull
+request, however it was prepared.
+
 Technical prose contributed to this repository follows the [writing guide](.claude/references/writing/technical-writing-guide.md) and
 [extended standard](.claude/references/writing/technical-writing-standard.md). Use relevant HEC documentation
 as the primary source for HEC-RAS content, provide passive references, and maintain the project's

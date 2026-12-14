@@ -335,6 +335,7 @@ class UsgsGaugeCatalog:
                         'longitude': float(gauge.get('dec_long_va', gauge.get('_lon', 0.0))),
                         'drainage_area_sqmi': float(gauge.get('drain_area_va', gauge.get('drainage_area', 0.0))) if pd.notna(gauge.get('drain_area_va', gauge.get('drainage_area'))) else None,
                         'gage_datum_ft': float(gauge.get('altitude', 0.0)) if pd.notna(gauge.get('altitude')) else None,
+                        'gage_datum_code': RasUsgsCore._datum_code(gauge.get('alt_datum_cd', gauge.get('vertical_datum'))),
                         'state': str(gauge.get('state_cd', gauge.get('state_code', gauge.get('state_name', '')))),
                         'county': str(gauge.get('county_nm', gauge.get('county_name', ''))),
                         'huc_cd': str(gauge.get('huc_cd', gauge.get('hydrologic_unit_code', ''))),
@@ -975,6 +976,7 @@ def _save_metadata_json(metadata: Dict, output_file: Path) -> None:
         },
         'drainage_area_sqmi': _convert_to_native(metadata.get('drainage_area_sqmi')),
         'gage_datum_ft': _convert_to_native(metadata.get('gage_datum_ft')),
+        'gage_datum_code': _convert_to_native(metadata.get('gage_datum_code')),
         'active': _convert_to_native(metadata.get('active', True)),
         'available_parameters': metadata.get('available_parameters', []),
         'period_of_record': {

@@ -9,11 +9,15 @@ the channel centerlines, clipped to the 2D-area domain and simplified, as
 
 Stream definition is a flow-accumulation threshold (``--stream-area-km2``).
 
-Prerequisites (external, not pip):
+Prerequisites (external, not pip), one of:
+  * taudem-fast (default when found) — the Rust port of these five tools, one
+    multithreaded process, no MPI. `pip install ras-commander` installs it on
+    Windows x64 and Linux x86_64 (`pip install taudem-fast`); elsewhere put it on
+    PATH, set TAUDEM_FAST_EXE, or pass --taudem-fast.
   * TauDEM 5.x binaries on PATH (PitRemove, D8FlowDir, AreaD8, Threshold,
-    StreamNet) — https://hydrology.usu.edu/taudem/
-  * MS-MPI (mpiexec) on PATH for multi-process runs (optional; falls back to a
-    single process if absent).
+    StreamNet) — https://hydrology.usu.edu/taudem/ — with MS-MPI (mpiexec) on
+    PATH for multi-process runs (optional; falls back to a single process if
+    absent). Used when taudem-fast is absent or with --engine taudem.
   * GDAL + geopandas/rasterio/shapely/pyproj.
 
 Run this where TauDEM is installed (e.g. locally); stage the resulting JSON to
@@ -23,7 +27,9 @@ DEM's CRS (use the model's feet CRS so they drop straight into the .g## text).
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -45,10 +51,37 @@ def _which(name: str, exe_dir: Path | None) -> str:
     return found
 
 
-def _run(name, args, outputs, *, processes, exe_dir):
-    exe = _which(_EXE[name], exe_dir)
-    mpi = shutil.which("mpiexec") or shutil.which("mpiexec.exe")
-    cmd = ([mpi, "-n", str(processes), exe] if (mpi and processes > 1) else [exe]) + args
+def _find_taudem_fast(path: Path | None) -> str | None:
+    """taudem-fast from --taudem-fast, then TAUDEM_FAST_EXE, then the taudem-fast package, then PATH."""
+    named = path or (Path(os.environ["TAUDEM_FAST_EXE"]) if os.environ.get("TAUDEM_FAST_EXE") else None)
+    if named:
+        if named.is_dir():
+            named = next((named / n for n in ("taudem-fast", "taudem-fast.exe") if (named / n).is_file()),
+                         named / "taudem-fast")
+        if not named.is_file():
+            raise FileNotFoundError(f"taudem-fast not found: {named}")
+        return str(named)
+    try:  # the taudem-fast PyPI package's executable, from its install record
+        for record in importlib.metadata.distribution("taudem-fast").files or []:
+            if record.name in ("taudem-fast", "taudem-fast.exe") and Path(record.locate()).is_file():
+                return str(Path(record.locate()).resolve())
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return shutil.which("taudem-fast") or shutil.which("taudem-fast.exe")
+
+
+def _run(name, args, outputs, *, processes, exe_dir, fast=None):
+    if fast:
+        # taudem-fast: one multithreaded process, no MPI. StreamNet emulates the
+        # rank count so link numbers match `mpiexec -n processes StreamNet`.
+        mpi = shutil.which("mpiexec") or shutil.which("mpiexec.exe")
+        ranks = processes if (mpi and processes > 1) else 1
+        extra = ["--emulate-ranks", str(ranks)] if name == "StreamNet" else []
+        cmd = [fast, name.lower(), *args, *extra]
+    else:
+        exe = _which(_EXE[name], exe_dir)
+        mpi = shutil.which("mpiexec") or shutil.which("mpiexec.exe")
+        cmd = ([mpi, "-n", str(processes), exe] if (mpi and processes > 1) else [exe]) + args
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     for o in outputs:
         if not Path(o).exists():
@@ -179,10 +212,12 @@ def _len_ft(coords):
 
 def delineate(dem, domain_geom, out_json, *, stream_area_km2=0.04,
               simplify_ft=10.0, max_lines=1, processes=4, taudem_dir=None,
-              workdir=None, plot_png=None):
+              workdir=None, plot_png=None, engine="auto", taudem_fast=None):
     """Run TauDEM on ``dem`` and write the top channel centerlines (clipped to
     ``domain_geom``, simplified) to ``out_json``. Returns the list of breakline
-    definitions ``[{"name", "coords"}, ...]``."""
+    definitions ``[{"name", "coords"}, ...]``. ``engine="auto"`` runs taudem-fast
+    when it is found and C++ TauDEM otherwise; ``"taudem-fast"`` or ``"taudem"``
+    selects one."""
     import rasterio
     import geopandas as gpd
     from shapely.ops import unary_union, linemerge
@@ -191,6 +226,11 @@ def delineate(dem, domain_geom, out_json, *, stream_area_km2=0.04,
     wd = Path(workdir) if workdir else dem.parent / "taudem"
     wd.mkdir(parents=True, exist_ok=True)
     exe_dir = Path(taudem_dir) if taudem_dir else None
+    fast = None if engine == "taudem" else _find_taudem_fast(Path(taudem_fast) if taudem_fast else None)
+    if engine == "taudem-fast" and not fast:
+        raise FileNotFoundError("taudem-fast not found (pass --taudem-fast, set TAUDEM_FAST_EXE, "
+                                "or put it on PATH)")
+    print(f"[delineate] engine: {'taudem-fast ' + fast if fast else 'C++ TauDEM'}")
 
     with rasterio.open(dem) as ds:
         res = abs(ds.transform.a)
@@ -204,17 +244,17 @@ def delineate(dem, domain_geom, out_json, *, stream_area_km2=0.04,
 
     f = lambda n: str(wd / n)
     _run("PitRemove", ["-z", str(dem), "-fel", f("fel.tif")], [f("fel.tif")],
-         processes=processes, exe_dir=exe_dir)
+         processes=processes, exe_dir=exe_dir, fast=fast)
     _run("D8FlowDir", ["-fel", f("fel.tif"), "-p", f("p.tif"), "-sd8", f("sd8.tif")],
-         [f("p.tif")], processes=processes, exe_dir=exe_dir)
+         [f("p.tif")], processes=processes, exe_dir=exe_dir, fast=fast)
     _run("AreaD8", ["-p", f("p.tif"), "-ad8", f("ad8.tif"), "-nc"],
-         [f("ad8.tif")], processes=processes, exe_dir=exe_dir)
+         [f("ad8.tif")], processes=processes, exe_dir=exe_dir, fast=fast)
     _run("Threshold", ["-ssa", f("ad8.tif"), "-src", f("src.tif"), "-thresh", str(float(thresh))],
-         [f("src.tif")], processes=processes, exe_dir=exe_dir)
+         [f("src.tif")], processes=processes, exe_dir=exe_dir, fast=fast)
     _run("StreamNet", ["-fel", f("fel.tif"), "-p", f("p.tif"), "-ad8", f("ad8.tif"),
                        "-src", f("src.tif"), "-ord", f("ord.tif"), "-tree", f("tree.dat"),
                        "-coord", f("coord.dat"), "-net", f("net.shp"), "-w", f("w.tif")],
-         [f("net.shp")], processes=processes, exe_dir=exe_dir)
+         [f("net.shp")], processes=processes, exe_dir=exe_dir, fast=fast)
 
     net = gpd.read_file(wd / "net.shp")
     if net.crs is None and crs is not None:
@@ -251,7 +291,11 @@ def main():
                     help="number of continuous centerlines to keep (main stem first)")
     ap.add_argument("--processes", type=int, default=4)
     ap.add_argument("--taudem-dir", type=Path, default=None,
-                    help="dir holding the TauDEM .exe files (else found on PATH)")
+                    help="dir holding the C++ TauDEM .exe files (else found on PATH)")
+    ap.add_argument("--engine", choices=("auto", "taudem-fast", "taudem"), default="auto",
+                    help="auto (default): taudem-fast when found, else C++ TauDEM")
+    ap.add_argument("--taudem-fast", type=Path, default=None,
+                    help="taudem-fast executable or its folder (else TAUDEM_FAST_EXE, the taudem-fast package, then PATH)")
     ap.add_argument("--plot", type=Path, default=None,
                     help="also write a diagnostic PNG (hillshade + domain + streams + thalweg)")
     args = ap.parse_args()
@@ -264,7 +308,8 @@ def main():
         domain = gpd.read_file(args.domain).geometry.iloc[0]
     delineate(args.dem, domain, args.out, stream_area_km2=args.stream_area_km2,
               simplify_ft=args.simplify_ft, max_lines=args.max_lines,
-              processes=args.processes, taudem_dir=args.taudem_dir, plot_png=args.plot)
+              processes=args.processes, taudem_dir=args.taudem_dir, plot_png=args.plot,
+              engine=args.engine, taudem_fast=args.taudem_fast)
 
 
 if __name__ == "__main__":

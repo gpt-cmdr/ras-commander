@@ -21,6 +21,7 @@ This file is the canonical local instruction file for `ras_commander/precip/`.
 - Use `Atlas14HyetographGrid` for a single-duration spatial depth raster multiplied by one explicitly selected NOAA temporal distribution. It does not construct per-cell depth-duration storms. Preserve the distinction from `AbmHyetographGrid`; do not silently switch methods or infer a temporal region.
 - Use `AbmHyetographGrid.to_ras_netcdf()` to convert interval-ending ABM rate grids to projected HEC-RAS GDAL NetCDF forcing; keep storm-end and forcing-end metadata distinct when extending zero-rate frames through the plan end.
 - Use `PrecipHrrr` for HRRR forecast download and `VortexCli` when the workflow needs gridded met conversion to DSS.
+- `PrecipMrms.to_dss` takes a `backend` of `java` (default, HEC-Vortex), `native` (optional `ras-commander-fast-dss` importer, imported lazily in `_native_vortex.py`) or `shadow` (Java's output returned, native run on a temporary copy of the prior output and compared). The native route writes one-hour QPE only, and never states `data_type`: a precipitation grid without a period has read as no rain in HEC-HMS. For MRMS QPE, the `java` and `shadow` routes refuse those durations too, unless the caller passes `allow_instantaneous_precip=True`, which never allows a name that would get a one-hour period to hold another accumulation. `VortexCli.import_gridded` called directly is not guarded. Do not switch the default.
 - Use `RasPrecipGrid` for explicit projected GeoTIFF/GRIB normalization and
   `RasUnsteady.set_gridded_precipitation_geotiff()` / `_grib()` for durable
   NetCDF plus native-HDF authoring. Timestamps are interval-ending for amounts
@@ -28,6 +29,18 @@ This file is the canonical local instruction file for `ras_commander/precip/`.
 - Use `PrecipCapabilities` or `RasUnsteady.get_gridded_precipitation_capabilities()`
   for exact-release and route evidence. NetCDF `native_hdf` qualification describes
   library-authored HDF; `native` describes vendor GDAL ingestion. Never conflate them.
+
+- Use `PrecipQc.scan()` before converting observed radar/gridded depth cubes to hyetographs or
+  NetCDF. It returns a frozen `PrecipQcReport` that flags (never alters) missing/negative/sentinel
+  cells, empty frames, duplicate/out-of-order stamps, gaps, rate spikes against a caller-supplied
+  `max_rate_per_hour`, and cumulative non-monotonicity. `PrecipQc.check_accumulation_alignment()`
+  flags interval-ending (`PER-CUM`) frames stamped at or before the simulation start;
+  `PrecipQc.gauge_bias()` summarizes radar-versus-gauge totals. numpy/pandas only.
+- `PrecipMrms.to_hyetograph()`, `PrecipMrms.to_ras_netcdf()` and
+  `RasPrecipHdf.convert_to_cumulative()` take `nan_policy`. The default raises on an entirely
+  missing frame (it is never reported as dry); `"zero"`, `"propagate"` and `"raise"` are explicit.
+  Negative values, including MRMS `-3`/`-9999`, are masked as missing. `to_hyetograph()` also
+  rejects duplicate, out-of-order and irregular timestamps.
 
 ## Critical Rules
 
