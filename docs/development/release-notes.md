@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`validate_unsteady_results()` no longer fails a run when no inflow
+  hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
+  `Boundary Location=` block held an inline series to integrate, the authored
+  volume was taken as zero and a completed run failed with
+  `UNSTEADY_INFLOW_MISMATCH` (relative difference 1.0, no reasons). The inflow
+  reconciliation is now `not_applicable` with reason
+  `UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED`, and the volume-error check still
+  gates the result. Runs with integrated hydrographs are reconciled as before.
+  A plan whose only inflow is a DSS-linked `Precipitation Hydrograph=` is
+  already `not_applicable` since the per-boundary reconciliation; receipts
+  written by older releases can still show the failure. Execution receipts now
+  record `compute_diagnostics["ras_commander_version"]`, so a receipt
+  identifies the release that validated it.
+
 - **Typed getters for unsteady tolerances, iteration limits and theta.**
   `RasPlan.get_1d_unsteady_options()` returns the 1D water-surface,
   storage-area and flow tolerances, the maximum iterations, the maximum
