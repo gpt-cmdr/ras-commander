@@ -654,6 +654,36 @@ def test_hybrid_schema_reads_separated_datasets(tmp_path, monkeypatch, caplog):
     ]
 
 
+def test_hybrid_without_live_ineffective_pair_keeps_cross_sections(tmp_path, monkeypatch):
+    hdf_path = tmp_path / "Hybrid.g01.hdf"
+    _write_legacy_geometry_hdf(hdf_path)
+    _add_stale_compound_tables(hdf_path)
+    with h5py.File(hdf_path, "a") as hdf:
+        xs = hdf["Geometry/Cross Sections"]
+        del xs["Blocked Ineffective Info"]
+        del xs["Blocked Ineffective Values"]
+    monkeypatch.setattr(HdfBase, "get_projection", lambda *_args, **_kwargs: None)
+
+    cross_sections = HdfXsec.get_cross_sections(hdf_path)
+
+    assert cross_sections["RS"].tolist() == ["200", "100"]
+    assert cross_sections["ineffective_blocks"].tolist() == [[], []]
+
+
+def test_hybrid_without_live_mannings_pair_reports_missing_data(tmp_path, caplog):
+    hdf_path = tmp_path / "Hybrid.g01.hdf"
+    _write_legacy_geometry_hdf(hdf_path)
+    _add_stale_compound_tables(hdf_path)
+    with h5py.File(hdf_path, "a") as hdf:
+        xs = hdf["Geometry/Cross Sections"]
+        del xs["Station Manning's n Info"]
+        del xs["Station Manning's n Values"]
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.hdf.HdfXsec"):
+        assert HdfXsec.get_cross_sections(hdf_path).empty
+    assert "Missing cross-section info/value dataset pair" in caplog.text
+
+
 def test_hybrid_schema_count_uses_separated_rows(tmp_path):
     hdf_path = tmp_path / "Hybrid.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)

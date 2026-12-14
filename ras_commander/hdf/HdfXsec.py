@@ -944,8 +944,9 @@ class HdfXsec:
                     ("Station Manning's n Info", "Station Manning's n Values"),
                 )
                 if hybrid:
-                    # The compound-era Manning's n pair may be stale.
-                    mann_names = mann_names[::-1]
+                    mann_names = tuple(
+                        pair for pair in reversed(mann_names) if pair[0] not in stale
+                    )
                 mann_info, mann_values = HdfXsec._info_values_pair(
                     group,
                     tuple(info for info, _ in mann_names),
@@ -967,6 +968,8 @@ class HdfXsec:
                     else (modern_ineff, legacy_ineff)
                 )
                 for info_name, value_name in ineff_names:
+                    if info_name in stale:
+                        continue
                     if info_name in group or value_name in group:
                         ineff_info, ineff_values = HdfXsec._info_values_pair(
                             group,
