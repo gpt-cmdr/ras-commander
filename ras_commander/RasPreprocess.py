@@ -1228,31 +1228,6 @@ class RasPreprocess:
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
-            if require_linux_solver_ready:
-                solver_ready, detail = (
-                    RasPreprocess._validate_completed_gridded_preprocessing(
-                        tmp_hdf
-                    )
-                )
-                if not solver_ready:
-                    return make_result(
-                        success=False,
-                        plan_number=plan_num,
-                        geometry_number=geometry_number,
-                        tmp_hdf_path=tmp_hdf,
-                        b_file_path=b_file,
-                        x_file_path=x_file,
-                        signal_source=signal_source,
-                        full_result_copied=full_result_copied,
-                        error=(
-                            "Gridded precipitation is configured, but HEC-RAS "
-                            "preprocessing did not create a completed Linux "
-                            f"solver-ready temporary HDF in {tmp_hdf.name}: {detail}. "
-                            "Imported Raster Data or partial interpolation mappings "
-                            "alone are not solver-ready."
-                        ),
-                        elapsed_seconds=time.time() - start_time,
-                    )
 
         # Read only after owned writers have stopped, including natural exits.
         # Non-empty prerequisite files alone do not prove completed event data.
@@ -1323,6 +1298,7 @@ class RasPreprocess:
                 event_errors = repair_errors or event_errors
 
         reference_line_errors = []
+        reference_line_timed_out = False
         if hdf_readable and not event_errors and not compatibility_errors:
             from .geom import _reference_line_connectivity as connectivity
 
@@ -1336,6 +1312,9 @@ class RasPreprocess:
                     reference_line_errors = completion["after_errors"]
                     if completion["attempted"] and not reference_line_errors:
                         logger.info("Repaired 2D reference-line connectivity in %s", tmp_hdf.name)
+                except TimeoutError as exc:
+                    reference_line_errors = [f"reference-line completion timed out: {exc}"]
+                    reference_line_timed_out = True
                 except Exception as exc:
                     reference_line_errors = [f"reference-line completion failed: {exc}"]
                 if reference_line_errors:
@@ -1360,9 +1339,36 @@ class RasPreprocess:
                 signal_source=signal_source,
                 full_result_copied=full_result_copied,
                 error=error,
+                timed_out=reference_line_timed_out,
                 elapsed_seconds=time.time() - start_time,
                 precipitation_repair_attempts=repair_attempts,
             )
+
+        if requires_gridded_precipitation and require_linux_solver_ready:
+            solver_ready, detail = (
+                RasPreprocess._validate_completed_gridded_preprocessing(
+                    tmp_hdf
+                )
+            )
+            if not solver_ready:
+                return make_result(
+                    success=False,
+                    plan_number=plan_num,
+                    geometry_number=geometry_number,
+                    tmp_hdf_path=tmp_hdf,
+                    b_file_path=b_file,
+                    x_file_path=x_file,
+                    signal_source=signal_source,
+                    full_result_copied=full_result_copied,
+                    error=(
+                        "Gridded precipitation is configured, but HEC-RAS "
+                        "preprocessing did not create a completed Linux "
+                        f"solver-ready temporary HDF in {tmp_hdf.name}: {detail}. "
+                        "Imported Raster Data or partial interpolation mappings "
+                        "alone are not solver-ready."
+                    ),
+                    elapsed_seconds=time.time() - start_time,
+                )
 
         # Fix line endings on .x file for Linux compatibility
         if fix_line_endings:

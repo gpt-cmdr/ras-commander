@@ -1555,9 +1555,10 @@ def _launch_rasmapper_worker(
                     env=worker_env,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    f"{description} exceeded {exc.timeout} seconds."
-                ) from exc
+                message = f"{description} exceeded {exc.timeout} seconds."
+                if timeout is not None:
+                    raise TimeoutError(message) from exc
+                raise RuntimeError(message) from exc
         stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
     finally:

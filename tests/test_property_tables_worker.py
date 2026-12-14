@@ -137,6 +137,20 @@ def test_worker_failure_propagates_before_success_validation(
         native._run_property_tables_worker(tmp_path, tmp_path / "model.g01.hdf")
 
 
+def test_bounded_rasmapper_request_preserves_worker_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(gdal_runtime, "configure_rasmapper_gdal_bridge", lambda path: None)
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 3
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(native.subprocess, "run", run)
+    with pytest.raises(TimeoutError, match="exceeded 3 seconds"):
+        native.run_rasmapper_request(
+            tmp_path, "complete_reference_lines", {}, cwd=tmp_path, timeout=3,
+        )
+
+
 @pytest.mark.parametrize("failure", ["exit", "diagnostic"])
 def test_ras5_property_tables_reject_native_failure_before_postcondition(
     tmp_path, monkeypatch, failure

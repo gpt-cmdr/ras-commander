@@ -47,7 +47,11 @@ def _text(value: Any) -> str:
         except (AttributeError, ValueError):
             value = value.tobytes()
     if isinstance(value, (bytes, bytearray)):
-        value = bytes(value).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        raw = bytes(value).split(b"\x00", 1)[0]
+        try:
+            value = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            value = raw.decode("cp1252", errors="replace")
     return str(value).strip()
 
 

@@ -912,3 +912,17 @@ def test_direct_completion_selects_guarded_wine_runtime(tmp_path, monkeypatch, s
     result = GeomReferenceFeatures.complete_reference_line_connectivity(geometry, **kwargs)
     assert calls == [executable]
     assert result["native_error"] == "sentinel for guarded path"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_read_reference_lines_in_supported_geometry_encodings(tmp_path, encoding):
+    from ras_commander.geom.GeomReferenceFeatures import _build_reference_line_block
+
+    path = tmp_path / "Model.g01"
+    coordinates = [(100., 200.), (300., 400.)]
+    block = _build_reference_line_block("Transect", "Area1", coordinates)
+    text = "\r\n".join(["Geom Title=Caf\u00e9", *block, ""])
+    path.write_bytes(text.encode(encoding))
+    assert GeomReferenceFeatures.get_reference_lines(path) == [
+        {"name": "Transect", "storage_area": "Area1", "coordinates": coordinates}
+    ]
