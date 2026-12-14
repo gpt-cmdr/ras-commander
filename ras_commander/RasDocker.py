@@ -241,15 +241,21 @@ class RasDocker:
     ) -> Tuple[ContainerResult, Optional[ContainerResult]]:
         """Prepare then compute, stopping if preparation fails.
 
-        Returns ``(preparation, computation)``; computation is None after a
-        failed preparation. An optional run ID is a prefix of at most 56
-        characters; ``-prepare`` and ``-compute`` identify separate receipts.
+        Returns ``(preparation, computation)``. Computation is None after a
+        failed preparation. The native image reference must resolve before
+        preparation. Pass ``compute_image`` for releases without a cataloged solver.
+        An optional run ID is a prefix of at most 56 characters. The
+        ``-prepare`` and ``-compute`` suffixes identify separate receipts.
         """
         if run_id is not None and (
             not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
             or len(run_id) > 56
         ):
             raise ValueError("run_plan run_id must be a valid run ID of at most 56 characters")
+        RasDocker._validate_version(version)
+        compute_image = RasDocker._resolve_image(
+            "compute", version, compute_image, image_option="compute_image"
+        )
         common = dict(
             version=version, mounts=mounts, num_cores=num_cores,
             replace_generated=replace_generated, docker_executable=docker_executable,
@@ -346,12 +352,8 @@ class RasDocker:
             logger.warning("Container callback %s failed", method, exc_info=True)
 
     @staticmethod
-    def _execute(stage, project_path, plan_number, *, version, image, mounts,
-                 timeout, num_cores, replace_generated, docker_executable, pull,
-                 run_id, user, prepare_receipt, stream_callback=None, resume=False,
-                 apparmor_profile=None):
-        started = time.monotonic()
-        from .RasContainerImages import RasContainerImages, applicable_roles, normalize_version
+    def _validate_version(version):
+        from .RasContainerImages import applicable_roles, normalize_version
 
         try:
             folder = normalize_version(version)
@@ -364,6 +366,37 @@ class RasDocker:
                 f"RasDocker runs Wine preprocessing then a native Linux solve; HEC-RAS {version} "
                 "has no HEC Linux engine. Run it entirely under Wine with RasPortableDocker or RasSlurm."
             )
+
+    @staticmethod
+    def _resolve_image(stage, version, image, *, image_option="image"):
+        family = "wine-precompute" if stage == "prepare" else "linux-unsteady"
+        tag = "v4" if stage == "prepare" else "v1"
+        if image is None and version in _DOCKER_HUB_DEFAULT_VERSIONS:
+            image = f"rascommander/hec-ras-{family}_{version}:{tag}"
+        elif image is None:
+            from .RasContainerImages import RasContainerImages
+
+            try:
+                image = RasContainerImages.get(family, version).reference
+            except LookupError as exc:
+                raise ValueError(
+                    f"No published {family} image for HEC-RAS {version}. "
+                    f"To use a matching local or registry image, pass {image_option}=."
+                ) from exc
+        if not isinstance(image, str) or not image or image.startswith("-") or any(c.isspace() or c == "\x00" for c in image):
+            raise ValueError("image must be a Docker image reference, not CLI options")
+        known_image = re.search(r"(?:^|/)hec-ras-(wine-precompute|linux-unsteady)_([^:@/]+)(?=[:@]|$)", image)
+        if known_image and (known_image.group(1) != family or known_image.group(2) != version):
+            raise ValueError("Image stage/version does not match the requested stage/version")
+        return image
+
+    @staticmethod
+    def _execute(stage, project_path, plan_number, *, version, image, mounts,
+                 timeout, num_cores, replace_generated, docker_executable, pull,
+                 run_id, user, prepare_receipt, stream_callback=None, resume=False,
+                 apparmor_profile=None):
+        started = time.monotonic()
+        RasDocker._validate_version(version)
         for name, value in (("timeout", timeout), ("num_cores", num_cores)):
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -386,20 +419,7 @@ class RasDocker:
         if not project.is_file() or project.suffix.lower() != ".prj":
             raise ValueError("project_path must point to an existing .prj file")
         plan = RasDocker._normalize_plan(plan_number)
-        family = "wine-precompute" if stage == "prepare" else "linux-unsteady"
-        tag = "v4" if stage == "prepare" else "v1"
-        if image is None and version in _DOCKER_HUB_DEFAULT_VERSIONS:
-            image = f"rascommander/hec-ras-{family}_{version}:{tag}"
-        elif image is None:
-            try:
-                image = RasContainerImages.get(family, version).reference
-            except LookupError as exc:
-                raise ValueError(f"{exc}; pass image= with a local or registry image") from exc
-        if not isinstance(image, str) or not image or image.startswith("-") or any(c.isspace() or c == "\x00" for c in image):
-            raise ValueError("image must be a Docker image reference, not CLI options")
-        known_image = re.search(r"(?:^|/)hec-ras-(wine-precompute|linux-unsteady)_([^:@/]+)(?=[:@]|$)", image)
-        if known_image and (known_image.group(1) != family or known_image.group(2) != version):
-            raise ValueError("Image stage/version does not match the requested stage/version")
+        image = RasDocker._resolve_image(stage, version, image)
         mount_args, normalized_mounts = RasDocker._mount_arguments(project.parent, mounts)
         selected_receipt = None
         if prepare_receipt is not None:
