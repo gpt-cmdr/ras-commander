@@ -38,3 +38,13 @@ def test_row_with_a_non_finite_point_fails_closed():
     assert _breakline_touches_area(
         _row([(float("nan"), 500.0)], parse_error="fewer_than_two_points"), SQUARE
     )
+
+
+def test_malformed_multipart_row_can_cross_the_area_between_vertices():
+    assert _breakline_touches_area(
+        _row(
+            [(-10.0, 50.0), (110.0, 50.0), (200.0, 200.0)],
+            parse_error="multipart_feature_has_degenerate_part",
+        ),
+        SQUARE,
+    )

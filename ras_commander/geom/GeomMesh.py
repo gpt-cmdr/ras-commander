@@ -3051,17 +3051,8 @@ def _hdf_polyline_features(
 
 
 def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
-    """Return True when a breakline row belongs to the 2D area *perimeter*.
-
-    A readable line belongs to the area when it meets the perimeter polygon.
-    A malformed row (fewer than two points, a degenerate part, an invalid
-    line) belongs to it when any of its points does, so a malformed breakline
-    of another 2D area does not fail this area's audit. A row without points,
-    or with a non-finite coordinate, still fails closed.
-    """
-    import math
-
-    from shapely.geometry import MultiPoint
+    """Keep intersecting lines, nearby one-point stubs and ambiguous rows."""
+    from shapely.geometry import Point
 
     geometry = feature["geometry"]
     if (
@@ -3071,10 +3062,15 @@ def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
         and geometry.is_valid
     ):
         return bool(geometry.intersects(perimeter))
-    points = feature.get("points") or []
-    if not points or not all(math.isfinite(value) for point in points for value in point):
-        return True
-    return bool(MultiPoint(points).intersects(perimeter))
+    points = feature["points"]
+    if (
+        feature["parse_error"] == "fewer_than_two_points"
+        and len(points) == 1
+        and all(map(math.isfinite, points[0]))
+    ):
+        return bool(perimeter.covers(Point(points[0])))
+    # A malformed multi-point row can cross the area between its vertices.
+    return True
 
 
 def _hdf_polygon_features(
@@ -3201,8 +3197,8 @@ def _audit_domain_containment_hdf(
     with h5py.File(str(hdf_path), "r") as hdf:
         # Breaklines form one geometry-wide collection with no area column.
         # A breakline disjoint from this perimeter belongs to another 2D area
-        # and is not a feature of this mesh, malformed or not; rows without
-        # points still fail closed.
+        # and is not a feature of this mesh. Skip a one-point stub outside
+        # the area when its location is known. Other malformed rows fail closed.
         breaklines = [
             feature
             for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")

@@ -319,6 +319,89 @@ class HdfPlan:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
+    def get_plan_parameters_typed(hdf_path: Path) -> Dict[str, Any]:
+        """
+        Get plan parameter attributes from a plan HDF file as typed Python values.
+
+        This is the typed counterpart of :meth:`get_plan_parameters`, whose
+        DataFrame return is unchanged.
+
+        Args:
+            hdf_path (Path): Path to the HEC-RAS plan HDF file.
+
+        Returns:
+            Dict[str, Any]: Attribute name mapped to its value, in file order:
+
+                - Text is decoded; ``"True"``/``"False"`` become ``bool``.
+                - float32 values become ``float`` and integer values ``int``.
+                  NaN, which HEC-RAS stores for a blank plan entry, becomes
+                  ``None``.
+                - ``"2D Names"`` is a list of the stripped 2D flow area names.
+                - A ``"2D ..."`` array with one value per 2D flow area becomes
+                  a dict keyed by area name, for example
+                  ``{"BaldEagleCr": 0.01}``. When the area names are missing
+                  or not unique, it stays a list in area order.
+                - Any other array becomes a list.
+
+            Returns an empty dict when the file has no ``Plan Parameters``
+            group (for example steady flow results).
+
+        Raises:
+            ValueError: If the plan parameter attributes cannot be read.
+
+        Notes:
+            Values keep their float32 precision: 0.01 reads as
+            0.009999999776482582. Compare them with plan-file values using a
+            float32 tolerance, or round through ``numpy.float32``.
+
+        Example:
+            >>> params = HdfPlan.get_plan_parameters_typed("BaldEagleDamBrk.p03.hdf")
+            >>> params["1D Maximum Iterations"], params["2D Water Surface Tolerance"]
+            (20, {'BaldEagleCr': 0.009999999776482582})
+        """
+        try:
+            with h5py.File(hdf_path, 'r') as hdf_file:
+                params_path = HdfPlan._PLAN_PARAMETERS_PATH
+                if params_path not in hdf_file:
+                    logger.debug(
+                        "Plan Parameters not found in %s; returning empty parameters.",
+                        hdf_path.name,
+                    )
+                    return {}
+                stored = read_attrs(hdf_file[params_path])
+        except Exception as e:
+            reraise_required(e)
+            raise ValueError(f"Failed to get plan parameter attributes: {str(e)}")
+
+        names_raw = stored.get("2D Names")
+        names: List[str] = []
+        if names_raw is not None:
+            decoded_names = HdfPlan._decode_hdf_attr_value(names_raw)
+            if not isinstance(decoded_names, list):
+                decoded_names = [decoded_names]
+            names = [str(name).strip() for name in decoded_names]
+        key_by_area = bool(names) and len(set(names)) == len(names)
+
+        params: Dict[str, Any] = {}
+        for key, raw in stored.items():
+            if key == "2D Names":
+                params[key] = names
+                continue
+            value = HdfPlan._decode_hdf_attr_value(raw)
+            if (
+                key_by_area
+                and key.startswith("2D ")
+                and isinstance(raw, np.ndarray)
+                and raw.ndim == 1
+                and len(value) == len(names)
+            ):
+                value = dict(zip(names, value))
+            params[key] = value
+        return params
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='plan_hdf')
     def get_hdf_output_settings(hdf_path: Path) -> Dict[str, Any]:
         """
         Report how a computed plan HDF was actually written (compression and cadence).
@@ -527,6 +610,9 @@ class HdfPlan:
             "theta_warmup": "2D Theta Warmup",
             "water_surface_tolerance": "2D Water Surface Tolerance",
             "volume_tolerance": "2D Volume Tolerance",
+            "water_surface_max_tolerance": "2D WS Max Tolerance",
+            "water_surface_rms_tolerance": "2D WS RMS Tolerance",
+            "water_surface_stalling_tolerance": "2D WS Stalling Tolerance",
             "max_iterations": "2D Maximum Iterations",
             "equation_set": "2D Equation Set",
             "initial_conditions_time_hours": "2D Initial Conditions Ramp Up Time (hrs)",

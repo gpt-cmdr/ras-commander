@@ -122,6 +122,7 @@ other groups or establish which model run used a snapshot.
 - `get_plan_information(hdf_path)` - Get plan metadata
 - `get_plan_start_time(hdf_path)` / `get_plan_end_time(hdf_path)` - Get start/end times
 - `get_plan_parameters(hdf_path)` - Get computation parameters
+- `get_plan_parameters_typed(hdf_path)` - Get computation parameters as typed Python values, with per-area 2D values keyed by area name
 - `get_2d_flow_options(hdf_path)` - Get 2D equation set, initial condition time, tolerances, and solver options from computed HDF output
 
 ### HdfProject
@@ -1443,6 +1444,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
         - get_plan_met_precip
         - get_plan_met_precip_values
         - get_plan_parameters
+        - get_plan_parameters_typed
         - get_plan_start_time
         - get_plan_timestamps_list
         - get_starting_wse_method

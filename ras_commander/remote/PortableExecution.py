@@ -636,7 +636,9 @@ def _classify_boundaries(flow_text: str) -> tuple[list[str], list[dict[str, Any]
     with no series is ``no_inflow``.
     """
     model_reasons: set[str] = set()
-    lines = flow_text.splitlines()
+    # Match the hydrograph reader's text-mode readlines(). A form feed or a
+    # Unicode separator within a record must not shift the boundary's line number.
+    lines = re.split(r"\r\n?|\n", flow_text)
     if any(
         line.strip().replace(" ", "").lower() == "precipitationmode=enable"
         for line in lines
@@ -836,7 +838,10 @@ def validate_unsteady_results(
       ``failed``).
     - When nothing can be integrated, or the accounting itself is not
       comparable (units, simulation window, HEC-RAS 5.x net exchange terms),
-      the status is ``not_applicable``.
+      the status is ``not_applicable``. This includes a run where HEC-RAS
+      reports boundary inflow but no boundary holds an inline series to
+      integrate (reason ``UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED``); the
+      authored volume is then unknown, not zero.
 
     The function never raises for unreadable or inconsistent inputs; it fails
     closed with ``passed=False`` and one or more reason codes.
@@ -1004,6 +1009,7 @@ def validate_unsteady_results(
         boundary.pop("minimum_flow", None)
         if boundary["status"] == "integrate":  # not reached: accounting blocked
             boundary["status"] = "not_checked"
+            boundary["reasons"].extend(blocking)
     reconciliation["boundaries"] = boundaries
 
     unchecked = [b for b in boundaries if b["status"] == "not_checked"]
@@ -1015,6 +1021,19 @@ def validate_unsteady_results(
 
     if blocking or (not_determinable and not checked):
         reconciliation["reasons"] = sorted(not_determinable)
+    elif not checked and values["boundary_inflow_volume"] != 0:
+        # HEC-RAS reports inflow, yet no boundary carries an inline series to
+        # integrate: the source is one this validator does not read, so an
+        # authored volume of zero would be an assumption, not a measurement.
+        reconciliation.update(
+            reasons=["UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED"],
+            reported_inflow_volume=values["boundary_inflow_volume"],
+        )
+        logger.warning(
+            "Inflow reconciliation not applicable for %s: HEC-RAS reports "
+            "boundary inflow but no authored hydrograph could be integrated",
+            Path(hdf_path).name,
+        )
     else:
         authored = authored_cubic_feet / _CUBIC_FEET_PER_ACRE_FOOT
         reported = values["boundary_inflow_volume"]
@@ -1041,6 +1060,13 @@ def validate_unsteady_results(
     return summary
 
 
+def _ras_commander_version() -> str:
+    """The running ras-commander version, recorded in each receipt."""
+    from .. import __version__
+
+    return str(__version__)
+
+
 @log_call
 def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     """Execute a validated request and write ``execution_receipt.json``.
@@ -1056,6 +1082,8 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     for ``.f##`` and ``validate_unsteady_results`` for ``.u##``. The plan type,
     flow file, and validator are recorded in the receipt's
     ``compute_diagnostics["plan"]``. Any other flow file fails the receipt.
+    ``compute_diagnostics["ras_commander_version"]`` records the ras-commander
+    version that ran the request.
 
     When the request carries a ``stored_maps`` block, maps are generated only
     after the steady results pass hydraulic validation, by
@@ -1306,6 +1334,7 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     diagnostics["preprocessing"] = preprocessing_evidence
     diagnostics["fresh_result"] = fresh_result_evidence
     diagnostics["plan"] = plan_evidence
+    diagnostics["ras_commander_version"] = _ras_commander_version()
     runtime_identity = os.environ.get(
         "RAS_COMMANDER_RUNTIME_CONTAINER_IDENTITY", request.container_identity
     )

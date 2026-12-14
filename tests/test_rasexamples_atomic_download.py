@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -22,7 +23,13 @@ from ras_commander import RasExamples
 
 @pytest.fixture(autouse=True)
 def download_dependencies(request):
-    if request.node.name != "test_valid_cache_needs_no_writable_lock_or_requests":
+    filesystem_tests = (
+        "test_valid_cache_needs_no_writable_lock_or_requests",
+        "test_dangling_cache_link_",
+        "test_valid_cache_directory_link_",
+        "test_cache_directory_blocked_",
+    )
+    if not request.node.name.startswith(filesystem_tests):
         pytest.importorskip("requests")
 
 
@@ -43,6 +50,95 @@ def archive_bytes(project="Project", padding=0):
             "synthetic cache fixture" + "x" * padding,
         )
     return stream.getvalue()
+
+
+@pytest.fixture
+def filesystem_cache(cache, monkeypatch):
+    """Keep filesystem checks independent of installed archives and downloads."""
+    examples_module = importlib.import_module("ras_commander.RasExamples")
+    monkeypatch.setattr(RasExamples, "_legacy_dir", cache.parent / "no-legacy-cache")
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("Filesystem cache checks must not download an archive")
+
+    monkeypatch.setattr(examples_module, "_download_example_archive", unexpected_download)
+    return cache
+
+
+@pytest.fixture(params=["symlink", "junction"])
+def cache_link(filesystem_cache, monkeypatch, request):
+    """Create a real directory link without touching the user's cache."""
+    target = filesystem_cache.parent / "target"
+    target.mkdir()
+    link = filesystem_cache.parent / "examples"
+    if request.param == "junction":
+        if sys.platform != "win32":
+            pytest.skip("NTFS junctions require Windows")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            if sys.platform == "win32" and exc.winerror == 1314:
+                pytest.skip("Creating Windows directory symlinks requires a privilege")
+            raise
+    monkeypatch.setattr(RasExamples, "_user_data_dir", link)
+    monkeypatch.setattr(RasExamples, "csv_file_path", link / "index.csv")
+    try:
+        yield link, target
+    finally:
+        if request.param == "junction":
+            os.rmdir(link)
+        else:
+            link.unlink()
+
+
+@pytest.mark.parametrize("operation", ["download", "extract"])
+def test_dangling_cache_link_reports_target_and_preserves_link(cache_link, operation):
+    link, target = cache_link
+    target.rmdir()
+    original_target = link.readlink()
+
+    with pytest.raises(FileNotFoundError) as caught:
+        if operation == "download":
+            RasExamples.get_example_projects()
+        else:
+            RasExamples.extract_project("Project")
+
+    message = str(caught.value)
+    assert str(link) in message
+    assert str(original_target) in message
+    assert "Restore the target" in message
+    assert "remove only the link" in message
+    assert link.readlink() == original_target
+    assert not target.exists()
+
+    target.mkdir()
+    (target / "Example_Projects_7_0.zip").write_bytes(archive_bytes())
+    RasExamples.get_example_projects()
+    assert RasExamples.list_categories() == ["Category"]
+    assert link.readlink() == original_target
+
+
+def test_valid_cache_directory_link_is_reused(cache_link):
+    link, target = cache_link
+    payload = archive_bytes()
+    (target / "Example_Projects_7_0.zip").write_bytes(payload)
+    RasExamples.get_example_projects()
+    assert RasExamples.list_categories() == ["Category"]
+    assert (link / "Example_Projects_7_0.zip").read_bytes() == payload
+    assert not list(target.glob("*.lock"))
+
+
+def test_cache_directory_blocked_by_regular_file_keeps_original_error(filesystem_cache, monkeypatch):
+    obstruction = filesystem_cache.parent / "examples"
+    obstruction.write_text("keep this file", encoding="utf-8")
+    monkeypatch.setattr(RasExamples, "_user_data_dir", obstruction)
+    with pytest.raises(FileExistsError):
+        RasExamples.get_example_projects()
+    assert obstruction.read_text(encoding="utf-8") == "keep this file"
 
 
 @contextmanager
