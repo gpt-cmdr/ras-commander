@@ -7,7 +7,18 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### Unreleased
+### 0.127.0 — 2026-12-14
+
+- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
+  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
+  connectivity, and retries the affected plan once after validating the repair.
+  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
+  needed by the precompute and executor images. The two affected Muncie plan 04
+  runs under Wine reproduced the expected 289-step flow hydrographs byte for
+  byte. The rebuilt precompute image handed off successfully to the native Linux
+  solver for those cases, a control without reference lines, and Bald Eagle with
+  a 6.6 geometry HDF.
+
 
 - **Typed getters for unsteady tolerances, iteration limits and theta.**
   `RasPlan.get_1d_unsteady_options()` returns the 1D water-surface,
