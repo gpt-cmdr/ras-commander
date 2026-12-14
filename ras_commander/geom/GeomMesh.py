@@ -4146,6 +4146,10 @@ class GeomMesh:
             old_parts = hf[keys["Polyline Parts"]][()]
             old_points = hf[keys["Polyline Points"]][()]
             attrs = {key: dict(hf[path].attrs) for key, path in keys.items()}
+        if len(info) != len(names):
+            raise ValueError(
+                f"Breakline Attributes ({len(names)}) and Polyline Info ({len(info)}) row counts differ"
+            )
         matches = [fid for fid, name in enumerate(names) if name == breakline_name]
         if len(matches) != 1:
             raise ValueError(
@@ -4155,8 +4159,10 @@ class GeomMesh:
 
         info_rows, part_rows, point_arrays = [], [], []
         point_offset = 0
-        for fid, (p0, pn, q0, qn) in enumerate(info):
-            p0, pn, q0, qn = int(p0), int(pn), int(q0), int(qn)
+        for fid, row in enumerate(info):
+            if len(row) != 4 or any(not np.isfinite(v) or int(v) != v for v in row):
+                raise ValueError(f"Breakline {fid} Polyline Info row must contain finite integers")
+            p0, pn, q0, qn = (int(v) for v in row)
             if fid == target:
                 feature_parts = part_coords
             else:
@@ -4898,8 +4904,12 @@ class GeomMesh:
                     )
                 if not np.isfinite(coords).all():
                     raise ValueError(f"regions[{index}] polygon has non-finite coordinates")
-                if not np.allclose(coords[0], coords[-1]):
+                if not np.array_equal(coords[0], coords[-1]):
                     coords = np.vstack([coords, coords[:1]])
+                if len(coords) < 4:
+                    raise ValueError(
+                        f"regions[{index}] polygon must have at least 3 distinct ring vertices"
+                    )
                 part_coords.append(coords)
             coords = np.vstack(part_coords)
 

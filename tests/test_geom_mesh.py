@@ -2527,6 +2527,32 @@ class TestMultiPartMeshFeatures:
         road = lines.loc[lines["Name"] == "Road", "geometry"].iloc[0]
         assert len(road.coords) == 3
 
+    def test_set_breakline_parts_rejects_fractional_info_and_row_count_mismatch(
+        self, multipart_breakline_geom
+    ):
+        geom_text, hdf_path = multipart_breakline_geom
+        bl = "Geometry/2D Flow Area Break Lines"
+        # 1) Float-valued Polyline Info with fractional offset must raise before any write.
+        with h5py.File(str(hdf_path), "r+") as hf:
+            del hf[f"{bl}/Polyline Info"]
+            hf.create_dataset(
+                f"{bl}/Polyline Info",
+                data=np.array([[0.0, 2.0, 0.0, 1.0], [-0.5, 3.0, 1.0, 1.0]], dtype=np.float64),
+            )
+        before_frac = hdf_path.read_bytes()
+        with pytest.raises(ValueError, match="finite integers"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(0, 0), (10, 0)]], create_backup=False)
+        assert hdf_path.read_bytes() == before_frac
+
+        # 2) Attributes vs Polyline Info row-count mismatch must raise before temp HDF copy.
+        with h5py.File(str(hdf_path), "r+") as hf:
+            del hf[f"{bl}/Polyline Info"]
+            hf.create_dataset(f"{bl}/Polyline Info", data=np.array([[0, 2, 0, 1]], dtype=np.int32))
+        before_mismatch = hdf_path.read_bytes()
+        with pytest.raises(ValueError, match="row counts differ"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(0, 0), (10, 0)]], create_backup=False)
+        assert hdf_path.read_bytes() == before_mismatch
+
     def test_set_breakline_parts_rejects_bad_input(self, multipart_breakline_geom):
         geom_text, hdf_path = multipart_breakline_geom
         before = hdf_path.read_bytes()
@@ -2566,6 +2592,31 @@ class TestMultiPartMeshFeatures:
         assert parts.tolist() == [[0, 5], [5, 4], [0, 4]]
         assert points[4].tolist() == points[0].tolist()
         assert points[8].tolist() == points[5].tolist() == [20, 0]
+
+    def test_replace_refinement_regions_closes_small_ring_at_projected_coordinates(
+        self, refinement_region_hdf
+    ):
+        """A small triangle at large UTM coordinates must still be closed (exact equality, not np.allclose)."""
+        geom_text, hdf_path = refinement_region_hdf
+        tri = [(500000.0, 4000000.0), (500005.0, 4000000.0), (500005.0, 4000005.0)]
+        GeomMesh.replace_refinement_regions(
+            geom_text,
+            [{"name": "ProjectedTri", "polygon": tri, "spacing_dx": 2.0}],
+            create_backup=False,
+        )
+        rr = "Geometry/2D Flow Area Refinement Regions"
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{rr}/Polygon Info"][()]
+            points = hf[f"{rr}/Polygon Points"][()]
+        assert info.tolist() == [[0, 4, 0, 1]]
+        assert points[0].tolist() == points[3].tolist() == [500000.0, 4000000.0]
+        from ras_commander.geom.GeomMesh import _hdf_polygon_features
+
+        with h5py.File(str(hdf_path), "r") as hf:
+            parsed = _hdf_polygon_features(hf, rr)
+        assert len(parsed) == 1
+        assert parsed[0]["parse_error"] == ""
+        assert parsed[0]["geometry"] is not None
 
 
 class TestRefinementRegions:
