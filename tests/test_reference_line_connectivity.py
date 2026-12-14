@@ -846,3 +846,31 @@ def test_linux_staging_reports_missing_faces_before_submission(tmp_path):
 
     path = _partial_wine_geometry(tmp_path / "Model.p01.tmp.hdf")
     assert "'RL_1': missing Internal Faces records" in check_solver_ready(path)
+
+
+def test_plan_hdf_with_missing_faces_is_incomplete_even_without_compute_messages(tmp_path):
+    path = _partial_wine_geometry(tmp_path / "Model.p01.hdf")
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_group("Plan Data/Plan Information")
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["complete"] is False
+    assert evidence["failure_reason"] == "reference_line_connectivity_incomplete"
+    assert "'RL_1': missing Internal Faces records" in evidence["failure_detail"]
+
+
+def test_ras_cmdr_recovers_incomplete_faces_without_solver_signature(failed_project, monkeypatch):
+    plan_hdf = _partial_wine_geometry(failed_project / f"{STEM}.p01.hdf")
+    with h5py.File(plan_hdf, "r+") as hdf:
+        hdf.create_group("Plan Data/Plan Information")
+    attempts = iter((
+        _failed_attempt(failed_project,
+                        completion_evidence=RasCmdr._inspect_hdf_completion_evidence(plan_hdf)),
+        ComputeResult(success=True, completion_verified=True, execution_details={}),
+    ))
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", lambda *a, **k: next(attempts))
+    completed = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+    assert result.success
+    assert len(completed) == 1
+    assert result.execution_details["reference_line_connectivity"]["completion_evidence_triggered"]

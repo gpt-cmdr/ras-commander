@@ -2426,6 +2426,7 @@ class RasCmdr:
 
         - the plan HDF cannot be opened, for example a truncated file;
         - ``Plan Data/Plan Information`` is missing or is not a group;
+        - HEC-RAS 7.0.2 wrote incomplete 2D reference-line connectivity;
         - compute messages exist but have no ``Complete Process`` record;
         - the stored output clock stops short of the simulation end by more
           than one output interval.
@@ -2511,6 +2512,15 @@ class RasCmdr:
                     f"plan HDF {hdf_path.name} has no "
                     "'Plan Data/Plan Information' group (partial HDF)",
                 )
+            file_version = hdf_file.attrs.get("File Version", "")
+            if RasCmdr._ras_release_tuple(file_version) == (7, 0, 2):
+                from .geom._reference_line_connectivity import reference_line_bundle_errors
+
+                errors = reference_line_bundle_errors(hdf_file)
+                if errors:
+                    return incomplete(
+                        "reference_line_connectivity_incomplete", ". ".join(errors)
+                    )
             try:
                 evidence["simulation_window"] = (
                     RasCmdr._inspect_simulation_window(hdf_file)
@@ -4153,7 +4163,10 @@ class RasCmdr:
             stem = project_path.stem
             geom_hdf = project_path.with_name(f"{stem}.g{geom_number}.hdf")
             skip_reason = None
-            if not _rlc.compute_messages_report_failure(
+            connectivity_incomplete = (details.get("completion_evidence") or {}).get(
+                "failure_reason"
+            ) == "reference_line_connectivity_incomplete"
+            if not connectivity_incomplete and not _rlc.compute_messages_report_failure(
                 project_path.parent, stem, plan_number
             ):
                 skip_reason = f"no {_rlc.SOLVER_FAILURE_SIGNATURE} compute message"
@@ -4214,7 +4227,8 @@ class RasCmdr:
                 key: details.get(key)
                 for key in ("failure_stage", "failure_type", "failure_detail")
             },
-            "solver_signature": _rlc.SOLVER_FAILURE_SIGNATURE,
+            "solver_signature": None if connectivity_incomplete else _rlc.SOLVER_FAILURE_SIGNATURE,
+            "completion_evidence_triggered": connectivity_incomplete,
             "relaunched": False,
         }
 
@@ -4314,13 +4328,10 @@ class RasCmdr:
                     f"max_runtime={max_runtime_seconds} s was used by the first launch",
                 )
             logger.warning(
-                "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
-                "Requesting native geometry completion, then relaunching once.",
+                "Plan %s has incomplete 2D reference-line connectivity in %s. "
+                "Requesting native geometry completion before relaunching once.",
                 plan_number,
-                _rlc.SOLVER_FAILURE_SIGNATURE,
                 geom_hdf.name,
-                _rlc.REFERENCE_LINES_GROUP,
-                _rlc.INTERNAL_FACES,
             )
             left = _budget_left()
             completion_timeout = (
