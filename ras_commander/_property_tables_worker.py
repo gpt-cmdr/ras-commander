@@ -407,11 +407,49 @@ def _set_geometry_layers(arguments: dict) -> dict:
     return {"geometry_hdf_path": str(geometry)}
 
 
+def _complete_reference_lines(arguments: dict) -> dict:
+    import runpy
+
+    from RasMapperLib import PointMs, Polyline, RASGeometry
+
+    path = arguments["geometry_hdf_path"]
+    suppress = runpy.run_path(
+        str(Path(__file__).with_name("dotnet") / "geometry_save.py")
+    )["suppress_feature_table_reloads"]
+    geometry = RASGeometry(path)
+    layer = geometry.ReferenceLines
+    repairs = {
+        (line["name"], line["storage_area"]): line["coordinates"]
+        for line in arguments["polylines"]
+    }
+    with suppress(geometry):
+        for index in range(layer.FeatureCount()):
+            key = (str(layer.GetFeatureName(index)).strip(),
+                   str(layer.GetSA2DName(index)).strip())
+            if key not in repairs:
+                continue
+            native_line = layer.Polyline(index)
+            if native_line is not None and native_line.IsValid():
+                continue
+            # Rehydrate only a lost polyline from its exact geometry-text record.
+            points = PointMs()
+            for x, y in repairs[key]:
+                points.Add(float(x), float(y))
+            polyline = Polyline(points)
+            if not polyline.IsValid():
+                raise ValueError(f"Invalid reference-line polyline for {key[0]!r}")
+            layer.SetFeature(index, polyline)
+        if not layer.ComputeConnectivity(None):
+            raise RuntimeError("RAS Mapper could not compute reference-line connectivity")
+    return {"completed": True}
+
+
 _REQUEST_OPERATIONS = {
     "edit_classification_table": _edit_classification_table,
     "create_infiltration_layer": _create_infiltration_layer,
     "set_geometry_association": _set_geometry_association,
     "set_geometry_layers": _set_geometry_layers,
+    "complete_reference_lines": _complete_reference_lines,
 }
 
 

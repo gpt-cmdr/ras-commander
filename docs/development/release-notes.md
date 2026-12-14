@@ -26,6 +26,63 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **`validate_unsteady_results()` no longer fails a run when no inflow
+  hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
+  `Boundary Location=` block held an inline series to integrate, the authored
+  volume was taken as zero and a completed run failed with
+  `UNSTEADY_INFLOW_MISMATCH` (relative difference 1.0, no reasons). The inflow
+  reconciliation is now `not_applicable` with reason
+  `UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED`, and the volume-error check still
+  gates the result. Runs with integrated hydrographs are reconciled as before.
+  A plan whose only inflow is a DSS-linked `Precipitation Hydrograph=` is
+  already `not_applicable` since the per-boundary reconciliation; receipts
+  written by older releases can still show the failure. Execution receipts now
+  record `compute_diagnostics["ras_commander_version"]`, so a receipt
+  identifies the release that validated it.
+
+- **Typed getters for unsteady tolerances, iteration limits and theta.**
+  `RasPlan.get_1d_unsteady_options()` returns the 1D water-surface,
+  storage-area and flow tolerances, the maximum iterations, the maximum
+  iterations without improvement, theta and theta warmup from a plan file.
+  `RasPlan.get_1d_2d_coupling_options()` returns the 1D-2D coupling
+  water-surface, flow and minimum flow tolerances and the maximum coupling
+  iterations. Both return `float` or `int` values, `None` for a blank or
+  absent record, and log no unknown-key warnings; before this change these
+  settings were readable only as strings through `get_plan_value()`.
+  `RasPlan.get_2d_flow_options()` and `HdfPlan.get_2d_flow_options()` also
+  return the 2D water-surface maximum, RMS and stalling tolerances
+  (`water_surface_max_tolerance`, `water_surface_rms_tolerance`,
+  `water_surface_stalling_tolerance`) when the source holds them; existing
+  keys are unchanged, and `set_2d_flow_options()` does not write the new
+  keys. `HdfPlan.get_plan_parameters_typed()` returns the plan HDF
+  `Plan Parameters` as a dict of Python values, with per-area 2D values keyed
+  by area name; `get_plan_parameters()` still returns its DataFrame. The plan
+  text and plan HDF values agree within float32 rounding on previously computed
+  Muncie plan 03 and BaldEagleCrkMulti2D plan 03 results (32 settings compared).
+
+- **`RasCurrency.clear_geom_hdf()` no longer deletes a geometry HDF that holds
+  HDF-only data.** A `.g##.hdf` with infiltration base or region overrides or a
+  pipe network has no `.g##` text source, so deleting it lost that data for good.
+  The method now raises `ValueError` and leaves the file in place, naming the
+  groups it found; so does a file that cannot be opened as HDF5. Pass
+  `force=True` to delete anyway. `RasCurrency.get_hdf_only_geometry_groups()`
+  reports the groups without deleting anything. See
+  [HDF structure](../reference/hdf-structure.md).
+
+- **`RasPlan` reads and writes the SWE-EM 2D equation set.**
+  `RasPlan.set_2d_equation_set()` and `set_2d_flow_options(equation_set=...)`
+  accept `"SWE-EM"` or `2` and write `UNET D2 Equation= 2`;
+  `get_2d_flow_options()` returns `"SWE-EM"` for that code, and
+  `HdfPlan.get_2d_flow_options()` already maps the HDF `2D Equation Set` text
+  `SWE-EM` to the same name. Before this change, a plan saved with SWE-EM made
+  `get_2d_flow_options()` raise `ValueError`. The code was checked by
+  computing a 2D example plan with each value through `RasCmdr` on HEC-RAS 6.6
+  and 7.0.2 and reading `2D Equation Set` back from the plan HDF: `0` is
+  Diffusion Wave, `1` is SWE-ELM, `2` is SWE-EM. Existing names and aliases
+  (`DWE`, `SWE`, `SWE-ELM`, `Shallow Water`) keep their codes. Other codes
+  still raise `ValueError`. The fast-unsteady engine continues to refuse
+  SWE-EM plans.
+
 - **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
   without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
   `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged

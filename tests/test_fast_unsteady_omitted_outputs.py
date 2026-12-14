@@ -188,11 +188,12 @@ class FakeEngine:
                 "verdict": "written",
                 "solution": "computed",
                 "exit_code": code,
-                "omitted_outputs": record if self.record_file else None,
                 "omitted_outputs_file": (
                     str(record_path) if record["entries"] and self.record_file else None
                 ),
             }
+            if self.record_file:
+                report["omitted_outputs"] = record
         return subprocess.CompletedProcess(argv, code, json.dumps(report), "")
 
 
@@ -217,9 +218,13 @@ def source(tmp_path, monkeypatch):
     return ras
 
 
-def _bundle_preprocess(subfolder=None):
+def _bundle_preprocess(subfolder=None, *, enable_detailed=False):
     def preprocess(number, *, ras_object, **_kwargs):
         folder = Path(ras_object.project_folder)
+        if enable_detailed:
+            from ras_commander.RasBco import BcoMonitor
+
+            BcoMonitor.enable_detailed_logging(folder / f"{ras_object.project_name}.p{number}")
         if subfolder:
             folder = folder / subfolder
             folder.mkdir()
@@ -406,6 +411,59 @@ def test_unknown_omission_kind_fails_even_with_known_families_accepted(
         result.execution_details["failure_detail"]
     )
     assert engine.calls == ["capabilities"]
+
+
+@pytest.mark.parametrize("list_name", ["entries", "unchecked"])
+def test_unknown_omission_family_cannot_be_accepted(list_name):
+    record = {"schema": fu.OMITTED_OUTPUTS_SCHEMA}
+    record[list_name] = [{"family": "unknown_output"}]
+    with pytest.raises(fu._CliError, match="unknown omission kind"):
+        fu._assess_omitted_outputs(record, 0, {"unknown_output"})
+
+
+@pytest.mark.parametrize("field, value", [
+    ("entries", {}),
+    ("unchecked", False),
+    ("entries", [{"family": "dss_output", "requests": 1}]),
+])
+def test_malformed_omission_fields_are_rejected(field, value):
+    record = {"schema": fu.OMITTED_OUTPUTS_SCHEMA, field: value}
+    with pytest.raises(fu._CliError, match="Malformed"):
+        fu._assess_omitted_outputs(record, 0, {"dss_output"})
+
+
+def test_malformed_embedded_record_is_rejected():
+    with pytest.raises(fu._CliError, match="Malformed"):
+        fu._read_omitted_outputs({"omitted_outputs": []})
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_engine_sees_authored_detailed_setting(source, tmp_path, monkeypatch, detailed):
+    from ras_commander import RasPlan
+
+    plan = RasPlan.get_plan_path(PLAN, ras_object=source)
+    records = [line for line in plan.read_bytes().splitlines() if not line.startswith(b"Write Detailed=")]
+    records.append(b"Write Detailed= 1" if detailed else b"Write Detailed= 0")
+    plan_bytes = b"\r\n".join(records) + b"\r\n"
+    plan.write_bytes(plan_bytes)
+
+    class DetailedEngine(FakeEngine):
+        def _record(self, plan_hdf, command):
+            plan_path = plan_hdf.with_suffix("").with_suffix("")
+            assert plan_path.read_bytes() == plan_bytes
+            return super()._record(plan_hdf, command)
+
+    engine = DetailedEngine(["write_detailed"] if detailed else [])
+    _install(monkeypatch, engine)
+    monkeypatch.setattr(RasPreprocess, "preprocess_plan", staticmethod(
+        _bundle_preprocess(enable_detailed=True)
+    ))
+
+    result = _run(source, tmp_path)
+
+    assert result.success is (not detailed)
+    assert engine.calls == (["capabilities"] if detailed else ["capabilities", "solve"])
+    assert plan.read_bytes() == plan_bytes
 
 
 def test_omission_first_listed_by_the_solve_blocks_publication(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import mkdtemp
@@ -99,7 +100,7 @@ class RasValidate:
         volume_tol: float = 1e-3,
         check_l3: bool = False,
         max_runtime: float | None = None,
-        rust_accept_omitted_outputs=None,
+        rust_accept_omitted_outputs: Iterable[str] | None = None,
     ) -> EngineComparisonResult:
         """Run both engines in separate copies and write a Markdown comparison.
 

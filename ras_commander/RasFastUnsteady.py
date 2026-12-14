@@ -22,6 +22,7 @@ from .RasPlan import RasPlan
 from .RasPreprocess import RasPreprocess
 from .RasPrj import RasPrj, _copied_prj_init_kwargs
 from .RasUtils import RasUtils
+from ._ras_text import _replace_ras_bytes
 
 logger = get_logger(__name__)
 
@@ -163,13 +164,8 @@ def _read_omitted_outputs(report, result_hdf=None):
     The record file the engine writes beside the results HDF takes
     precedence; otherwise the copy embedded in the report is used.
     """
-    candidates = []
     if result_hdf is not None:
-        candidates.append(Path(f"{result_hdf}{OMITTED_OUTPUTS_SUFFIX}"))
-    named = report.get("omitted_outputs_file")
-    if isinstance(named, str) and named:
-        candidates.append(Path(named))
-    for path in candidates:
+        path = Path(f"{result_hdf}{OMITTED_OUTPUTS_SUFFIX}")
         if path.is_file():
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
@@ -182,8 +178,12 @@ def _read_omitted_outputs(report, result_hdf=None):
                     f"Unreadable omitted-outputs record {path.name}", "failed"
                 )
             return record
-    embedded = report.get("omitted_outputs")
-    return embedded if isinstance(embedded, dict) else None
+    if "omitted_outputs" not in report:
+        return None
+    embedded = report["omitted_outputs"]
+    if not isinstance(embedded, dict):
+        raise _CliError("Malformed embedded omitted-outputs record", "failed")
+    return embedded
 
 
 def _omission_label(item):
@@ -221,8 +221,8 @@ def _assess_omitted_outputs(record, exit_code, accepted):
             "failed",
             record,
         )
-    entries = record.get("entries") or []
-    unchecked = record.get("unchecked") or []
+    entries = record.get("entries", [])
+    unchecked = record.get("unchecked", [])
     if not isinstance(entries, list) or not isinstance(unchecked, list) or not all(
         isinstance(item, dict) for item in (*entries, *unchecked)
     ):
@@ -235,8 +235,10 @@ def _assess_omitted_outputs(record, exit_code, accepted):
             record,
         )
     for entry in entries:
-        requests = entry.get("requests") or []
-        first = requests[0] if requests and isinstance(requests[0], dict) else {}
+        requests = entry.get("requests", [])
+        if not isinstance(requests, list) or not all(isinstance(item, dict) for item in requests):
+            raise _CliError("Malformed requests in omitted-outputs record", "failed", record)
+        first = requests[0] if requests else {}
         logger.info(
             "fast-unsteady omitted output %s (%s = %s): %s",
             _omission_label(entry),
@@ -252,17 +254,13 @@ def _assess_omitted_outputs(record, exit_code, accepted):
         )
 
     problems = []
-    for entry in entries:
-        if _is_accepted(entry, accepted):
-            continue
-        label = _omission_label(entry)
-        if entry.get("family") not in OMISSION_FAMILIES:
-            problems.append(f"{label} (unknown omission kind)")
-        else:
-            problems.append(f"{label} (not produced)")
-    for item in unchecked:
-        if not _is_accepted(item, accepted):
-            problems.append(f"{_omission_label(item)} (not checked by the engine)")
+    for items, reason in ((entries, "not produced"), (unchecked, "not checked by the engine")):
+        for item in items:
+            label = _omission_label(item)
+            if item.get("family") not in OMISSION_FAMILIES:
+                problems.append(f"{label} (unknown omission kind)")
+            elif not _is_accepted(item, accepted):
+                problems.append(f"{label} ({reason})")
     if problems:
         raise _CliError(
             "fast-unsteady did not produce outputs the plan requests and "
@@ -642,6 +640,10 @@ class RasFastUnsteady:
                     )
 
                 stage = "preprocessing"
+                plan_text = RasPlan.get_plan_path(number, ras_object=project)
+                if plan_text is None:
+                    raise RuntimeError(f"Could not resolve staged plan {number}")
+                plan_bytes = plan_text.read_bytes()
                 remove_plan_execution_artifacts(
                     number,
                     result_format="both",
@@ -687,12 +689,6 @@ class RasFastUnsteady:
                 stage = "capabilities"
                 # The engine checks the plan-text output requests only when
                 # the plan text sits beside the plan HDF.
-                plan_rows = project.get_plan_entries()
-                plan_text = Path(
-                    plan_rows.loc[plan_rows["plan_number"] == number].iloc[0][
-                        "full_path"
-                    ]
-                )
                 if not plan_text.is_file() or not _same_file(
                     plan_text.parent, Path(bundle.tmp_hdf_path).parent
                 ):
@@ -700,6 +696,11 @@ class RasFastUnsteady:
                         "The plan text is not beside the pre-solve plan HDF: "
                         f"{plan_text.name}"
                     )
+                # Native preprocessing enables Write Detailed so its
+                # completion monitor can read the log. The engine needs the
+                # caller's staged plan to determine the requested outputs.
+                if plan_text.read_bytes() != plan_bytes:
+                    _replace_ras_bytes(plan_text, plan_bytes)
                 capabilities = RasFastUnsteady.check_bundle(
                     bundle.tmp_hdf_path,
                     executable=cli,
