@@ -1366,12 +1366,15 @@ def _set_classification_parameters_native(
             mismatches.append(update["Name"])
             continue
         for column in parameter_columns:
-            if not np.isclose(
-                float(saved_row[column]),
-                float(update[column]),
-                rtol=1.0e-6,
-                atol=1.0e-7,
-            ):
+            saved = saved_row[column]
+            expected = float(update[column])
+            # RASMapper reloads the unset sentinel as DBNull. The isolated
+            # worker serializes that value as JSON null.
+            if saved is None:
+                matches = expected == -9999.0
+            else:
+                matches = np.isclose(float(saved), expected, rtol=1.0e-6, atol=1.0e-7)
+            if not matches:
                 mismatches.append(f"{update['Name']}:{column}")
     if mismatches:
         raise RuntimeError(
@@ -1394,7 +1397,12 @@ def _set_classification_parameters_native(
             + ", ".join(property_mismatches)
         )
 
-    return pd.DataFrame.from_records(response["after"], columns=response["columns"])
+    records = response["after"]
+    for row in records:
+        for column in parameter_columns:
+            if row.get(column) is None:
+                row[column] = -9999.0
+    return pd.DataFrame.from_records(records, columns=response["columns"])
 
 
 def set_classification_parameters(
