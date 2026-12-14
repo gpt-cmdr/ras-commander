@@ -291,7 +291,17 @@ def complete_reference_line_connectivity(
         "before": before,
         "after": before,
     }
-    executable = getattr(ras_object, "ras_exe_path", None)
+    from ..RasPrj import get_ras_exe, ras
+
+    if ras_version is None:
+        project = ras_object if ras_object is not None else ras
+        executable = getattr(project, "ras_exe_path", None)
+    else:
+        requested = Path(ras_version)
+        if requested.is_dir():
+            executable = requested / "Ras.exe"
+        else:
+            executable = get_ras_exe(ras_version)
     geom_text = Path(geom_hdf).with_suffix("")
     guarded_runtime = uses_guarded_wine_completion(executable)
     if not before["needs_native_completion"] and not guarded_runtime:

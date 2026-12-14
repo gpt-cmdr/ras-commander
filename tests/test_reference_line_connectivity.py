@@ -874,3 +874,41 @@ def test_ras_cmdr_recovers_incomplete_faces_without_solver_signature(failed_proj
     assert result.success
     assert len(completed) == 1
     assert result.execution_details["reference_line_connectivity"]["completion_evidence_triggered"]
+
+
+@pytest.mark.parametrize("selection", ["global", "version", "install"])
+def test_direct_completion_selects_guarded_wine_runtime(tmp_path, monkeypatch, selection):
+    import importlib
+    from types import SimpleNamespace
+
+    project_module = importlib.import_module("ras_commander.RasPrj")
+    geometry = _partial_wine_geometry(tmp_path / "Model.g01.hdf")
+    install = tmp_path / "7.0.2"
+    install.mkdir()
+    executable = install / "Ras.exe"
+    monkeypatch.setattr(
+        rlc, "uses_guarded_wine_completion",
+        lambda path: path is not None and Path(path) == executable,
+    )
+    monkeypatch.setattr(
+        project_module, "get_ras_exe",
+        lambda version: str(executable) if version == "7.0.2" else None,
+    )
+    monkeypatch.setattr(
+        project_module, "ras",
+        SimpleNamespace(ras_exe_path=str(executable) if selection == "global" else None),
+    )
+    calls = []
+
+    def complete(hdf, geom, selected, *, timeout):
+        calls.append(selected)
+        return {"attempted": True, "after_errors": ["sentinel for guarded path"]}
+
+    monkeypatch.setattr(rlc, "complete_wine_reference_lines", complete)
+    kwargs = {}
+    if selection != "global":
+        kwargs["ras_object"] = SimpleNamespace(ras_exe_path="other/Ras.exe")
+        kwargs["ras_version"] = "7.0.2" if selection == "version" else str(install)
+    result = GeomReferenceFeatures.complete_reference_line_connectivity(geometry, **kwargs)
+    assert calls == [executable]
+    assert result["native_error"] == "sentinel for guarded path"
