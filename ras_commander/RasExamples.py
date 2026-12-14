@@ -547,6 +547,7 @@ class RasExamples:
         Raises:
             ValueError: If the version has no supported example download.
             ImportError: If a download needs the optional requests package.
+            FileNotFoundError: If the cache directory is a dangling link.
             OSError: If the cache cannot be locked or written.
             requests.exceptions.RequestException: If an HTTP request fails.
             zipfile.BadZipFile: If the downloaded ZIP fails integrity checks.
@@ -577,6 +578,20 @@ class RasExamples:
         try:
             cls._user_data_dir.mkdir(parents=True, exist_ok=True)
             logger.debug(f"Using user data directory: {cls._user_data_dir}")
+        except FileExistsError as exc:
+            if not cls._user_data_dir.exists():
+                try:
+                    target = cls._user_data_dir.readlink()
+                except OSError:
+                    pass  # Preserve the original error for non-link obstructions.
+                else:
+                    raise FileNotFoundError(
+                        f"Example projects cache directory is a dangling link: "
+                        f"{cls._user_data_dir} -> {target}. "
+                        "Restore the target directory, or remove only the link "
+                        "and retry."
+                    ) from exc
+            raise
         except PermissionError as e:
             # This should not happen with user data directory, but handle gracefully
             logger.error(f"Cannot create user data directory {cls._user_data_dir}: {e}")
