@@ -1364,6 +1364,33 @@ class TestDomainContainmentAudit:
         assert result.domain_containment.violations[0].feature_name == "too-close"
         assert loaded == []
 
+    def test_one_point_breakline_of_another_area_is_not_audited(self, tmp_path):
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[
+                ("inside", [(200.0, 500.0), (800.0, 500.0)]),
+                ("other-area-stub", [(5000.0, 5000.0)]),
+            ],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert result.ok, result.violations
+        assert result.checked_counts["breakline"] == 1
+
+    def test_one_point_breakline_inside_the_area_still_fails(self, tmp_path):
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[("inside-stub", [(500.0, 500.0)])],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert not result.ok
+        assert [(v.feature_name, v.reason) for v in result.violations] == [
+            ("inside-stub", "fewer_than_two_points")
+        ]
+
     def test_malformed_structure_collection_fails_closed(self, tmp_path):
         geom_text, hdf_path = _write_containment_fixture(tmp_path)
         with h5py.File(hdf_path, "a") as hf:

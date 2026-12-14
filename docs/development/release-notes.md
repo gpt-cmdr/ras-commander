@@ -37,6 +37,11 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **A one-point breakline stub outside a 2D area no longer fails that
+  area's containment audit.** `GeomMesh.audit_domain_containment()`
+  checks stubs inside the area or on its boundary. Other malformed
+  rows still fail the audit when their area cannot be determined.
+
 - **`validate_unsteady_results()` no longer fails a run when no inflow
   hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
   `Boundary Location=` block held an inline series to integrate, the authored

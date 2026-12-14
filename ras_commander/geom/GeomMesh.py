@@ -3042,9 +3042,37 @@ def _hdf_polyline_features(
                 ],
                 "geometry": geometry,
                 "parse_error": parse_error,
+                "stub_xy": (
+                    (float(feature_points[0, 0]), float(feature_points[0, 1]))
+                    if point_count == 1
+                    else None
+                ),
             }
         )
     return features
+
+
+def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
+    """Keep intersecting lines, nearby one-point stubs and ambiguous rows."""
+    from shapely.geometry import Point
+
+    geometry = feature["geometry"]
+    if (
+        geometry is not None
+        and not feature["parse_error"]
+        and not geometry.is_empty
+        and geometry.is_valid
+    ):
+        return bool(geometry.intersects(perimeter))
+    stub_xy = feature["stub_xy"]
+    if (
+        feature["parse_error"] == "fewer_than_two_points"
+        and stub_xy is not None
+        and all(map(math.isfinite, stub_xy))
+    ):
+        return bool(perimeter.covers(Point(stub_xy)))
+    # A malformed multi-point row can cross the area between its vertices.
+    return True
 
 
 def _hdf_polygon_features(
@@ -3171,15 +3199,12 @@ def _audit_domain_containment_hdf(
     with h5py.File(str(hdf_path), "r") as hdf:
         # Breaklines form one geometry-wide collection with no area column.
         # A breakline disjoint from this perimeter belongs to another 2D area
-        # and is not a feature of this mesh; unreadable rows still fail closed.
+        # and is not a feature of this mesh. Skip a one-point stub outside
+        # the area when its location is known. Other malformed rows fail closed.
         breaklines = [
             feature
             for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")
-            if feature["geometry"] is None
-            or feature["parse_error"]
-            or feature["geometry"].is_empty
-            or not feature["geometry"].is_valid
-            or feature["geometry"].intersects(perimeter)
+            if _breakline_touches_area(feature, perimeter)
         ]
         collections.append(("breakline", breaklines))
         collections.append(
