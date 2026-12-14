@@ -636,7 +636,9 @@ def _classify_boundaries(flow_text: str) -> tuple[list[str], list[dict[str, Any]
     with no series is ``no_inflow``.
     """
     model_reasons: set[str] = set()
-    lines = flow_text.splitlines()
+    # Match the hydrograph reader's text-mode readlines(). A form feed or a
+    # Unicode separator within a record must not shift the boundary's line number.
+    lines = re.split(r"\r\n?|\n", flow_text)
     if any(
         line.strip().replace(" ", "").lower() == "precipitationmode=enable"
         for line in lines
@@ -1004,6 +1006,7 @@ def validate_unsteady_results(
         boundary.pop("minimum_flow", None)
         if boundary["status"] == "integrate":  # not reached: accounting blocked
             boundary["status"] = "not_checked"
+            boundary["reasons"].extend(blocking)
     reconciliation["boundaries"] = boundaries
 
     unchecked = [b for b in boundaries if b["status"] == "not_checked"]
