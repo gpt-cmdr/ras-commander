@@ -17,8 +17,8 @@ authors:
 abstract: >-
   RAS Commander is an open-source Python library for reproducible HEC-RAS
   automation, project inspection, execution, and results analysis.
-version: 0.126.0
-date-released: 2026-12-09
+version: 0.127.0
+date-released: 2026-12-14
 license: MIT
 # After the GitHub-Zenodo integration mints the archive DOI for the
 # submission release, add:  doi: 10.5281/zenodo.NNNNNNN
