@@ -1322,7 +1322,26 @@ class RasPreprocess:
             elif repair_attempts:
                 event_errors = repair_errors or event_errors
 
-        validation_errors = [*event_errors, *compatibility_errors]
+        reference_line_errors = []
+        if hdf_readable and not event_errors and not compatibility_errors:
+            from .geom import _reference_line_connectivity as connectivity
+
+            if connectivity.uses_guarded_wine_completion(ras_exe):
+                geom_text = project_folder / f"{project_name}.g{geometry_number}"
+                remaining = None if max_wait is None else max_wait - (time.time() - start_time)
+                try:
+                    completion = connectivity.complete_wine_reference_lines(
+                        tmp_hdf, geom_text, Path(ras_exe), timeout=remaining
+                    )
+                    reference_line_errors = completion["after_errors"]
+                    if completion["attempted"] and not reference_line_errors:
+                        logger.info("Repaired 2D reference-line connectivity in %s", tmp_hdf.name)
+                except Exception as exc:
+                    reference_line_errors = [f"reference-line completion failed: {exc}"]
+                if reference_line_errors:
+                    reference_line_errors.append(connectivity.WINE_GUIDANCE)
+
+        validation_errors = [*event_errors, *compatibility_errors, *reference_line_errors]
         if validation_errors:
             error = "Preprocessing is incomplete: " + "; ".join(validation_errors)
             if repair_attempts:

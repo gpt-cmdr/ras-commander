@@ -670,6 +670,7 @@ def check_solver_ready(tmp_hdf: Union[str, Path], *, geom_preprocess: bool = Fal
     ``.../Precipitation/2D Flow Areas/<area>/`` interpolation datasets, non-empty; (2) the 2D
     property tables contain no NaN; and (3) unless ``geom_preprocess=True`` (for an image that
     ships ``RasGeomPreprocess``), ``/Geometry/GeomPreprocess`` is present and non-empty.
+    For HEC-RAS 7.0.2, check 2D reference-line polylines and face records.
     2D-specific checks are skipped for valid 1D/storage-area-only plans.
 
     Releases before 6.3.1 (root ``File Version`` ``HEC-RAS 5.*`` or ``HEC-RAS 6.1``-``6.3``,
@@ -696,9 +697,15 @@ def check_solver_ready(tmp_hdf: Union[str, Path], *, geom_preprocess: bool = Fal
 
         problems.extend(_event_condition_errors(hdf))
         major = _hdf_ras_major_version(hdf)
+        release = RasCmdr._ras_release_tuple(read_attr(hdf, "File Version", None))
+        if release == (7, 0, 2):
+            from .geom._reference_line_connectivity import reference_line_bundle_errors
+
+            problems.extend(reference_line_bundle_errors(hdf))
         # Geometry lives in the .c## file for pre-6.3.1 ("cfile") releases.
-        cfile = (major is not None and major < 6) or RasCmdr._linux_solver_arguments_for_release(
-            RasCmdr._ras_release_tuple(read_attr(hdf, "File Version", None))) == "cfile"
+        cfile = (major is not None and major < 6) or (
+            RasCmdr._linux_solver_arguments_for_release(release) == "cfile"
+        )
         areas = _area_names(hdf)
         if not geom_preprocess and not cfile:
             geompre = hdf.get("Geometry/GeomPreprocess")

@@ -778,3 +778,71 @@ def test_recovery_inspection_time_reduces_the_relaunch_budget(failed_project, mo
 
     assert result.success is True
     assert attempts[1]["max_runtime"] == pytest.approx(6.0)  # 60 - 50 - 4
+
+
+def _partial_wine_geometry(path):
+    _write_geometry_hdf(path, faces=True, areas=("Area1", "Area1", ""))
+    with h5py.File(path, "r+") as hdf:
+        group = hdf[rlc.REFERENCE_LINES_GROUP]
+        # One good 2D line, one truncated 2D line, and a 1D line.
+        group["Polyline Info"] = [[0, 2, 0, 1], [2, 0, 1, 1], [2, 0, 2, 1]]
+        group["Polyline Points"] = [[1., 2.], [3., 4.]]
+        faces = group["Internal Faces"][:1]
+        del group["Internal Faces"]
+        group["Internal Faces"] = faces
+    return path
+
+
+@pytest.mark.parametrize("worker_repairs", [True, False])
+def test_guarded_completion_checks_each_line_before_replacing_hdf(
+    tmp_path, monkeypatch, worker_repairs
+):
+    from ras_commander import _landcover_native
+
+    path = _partial_wine_geometry(tmp_path / "Model.p01.tmp.hdf")
+    source_bytes = path.read_bytes()
+    geom = tmp_path / "Model.g01"
+    executable = tmp_path / "7.0.2" / "Ras.exe"
+
+    def worker(install, operation, arguments, **kwargs):
+        assert install == executable.parent
+        assert operation == "complete_reference_lines"
+        assert 0 < kwargs["timeout"] <= 10
+        candidate = Path(arguments["geometry_hdf_path"])
+        assert candidate != path and candidate.parent == path.parent
+        assert path.read_bytes() == source_bytes
+        if worker_repairs:
+            with h5py.File(candidate, "r+") as hdf:
+                group = hdf[rlc.REFERENCE_LINES_GROUP]
+                group["Polyline Info"][1] = [0, 2, 1, 1]
+                dtype = group["Internal Faces"].dtype
+                del group["Internal Faces"]
+                group["Internal Faces"] = np.array([(0, 20), (1, 21)], dtype=dtype)
+        return {"completed": True}
+
+    monkeypatch.setattr(_landcover_native, "run_rasmapper_request", worker)
+    report = rlc.complete_wine_reference_lines(path, geom, executable, timeout=10)
+    assert report["attempted"]
+    assert len(report["before_errors"]) == 2
+    assert all("RL_1" in error for error in report["before_errors"])
+    assert (report["after_errors"] == []) is worker_repairs
+    assert (path.read_bytes() != source_bytes) is worker_repairs
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_wine_validation_detects_reference_line_missing_entirely(tmp_path):
+    hdf_path = tmp_path / "Model.p01.tmp.hdf"
+    with h5py.File(hdf_path, "w") as hdf:
+        hdf["Geometry/2D Flow Areas/Attributes"] = np.array(
+            [(b"Area1",)], dtype=[("Name", "S16")],
+        )
+    assert rlc._reference_line_errors(
+        hdf_path, [{"name": "Transect", "storage_area": "Area1"}]
+    ) == ["'Transect': reference line missing"]
+
+
+def test_linux_staging_reports_missing_faces_before_submission(tmp_path):
+    from ras_commander.RasApptainer import check_solver_ready
+
+    path = _partial_wine_geometry(tmp_path / "Model.p01.tmp.hdf")
+    assert "'RL_1': missing Internal Faces records" in check_solver_ready(path)

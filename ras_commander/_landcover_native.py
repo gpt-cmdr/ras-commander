@@ -1504,7 +1504,8 @@ def _worker_import_error(stderr: str) -> str | None:
 
 
 def _launch_rasmapper_worker(
-    install: Path, arguments: list[str], *, cwd: Path, description: str
+    install: Path, arguments: list[str], *, cwd: Path, description: str,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     """Run ``_property_tables_worker.py`` in a separate ``python -I`` process.
 
@@ -1532,8 +1533,7 @@ def _launch_rasmapper_worker(
             sys.path[:] = original_sys_path
     worker = Path(__file__).absolute().with_name("_property_tables_worker.py")
     command = [sys.executable, "-I", str(worker), str(install), *arguments]
-    # The wait has no time limit, so it must end exactly when the worker
-    # process ends. Output goes to files, not pipes: a pipe read waits for
+    # Output goes to files, not pipes: a pipe read waits for
     # every inherited handle to close, so a native descendant of a crashed
     # worker could otherwise keep the call blocked after the worker died.
     # The worker also disables Windows crash dialogs, so a native crash ends
@@ -1550,7 +1550,7 @@ def _launch_rasmapper_worker(
                     stdin=subprocess.DEVNULL,
                     stdout=stdout_file,
                     stderr=stderr_file,
-                    timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS,
+                    timeout=_RASMAPPER_WORKER_TIMEOUT_SECONDS if timeout is None else timeout,
                     check=False,
                     env=worker_env,
                 )
@@ -1577,6 +1577,7 @@ def run_rasmapper_request(
     arguments: Mapping[str, Any],
     *,
     cwd: str | Path,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run one RASMapperLib operation in the isolated native worker.
 
@@ -1606,6 +1607,7 @@ def run_rasmapper_request(
         result = _launch_rasmapper_worker(
             install, ["--request", str(request_path)], cwd=Path(cwd),
             description=description,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
         response = None
         response_error = None
