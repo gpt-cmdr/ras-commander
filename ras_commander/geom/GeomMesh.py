@@ -6501,8 +6501,9 @@ class GeomMesh:
             SHA-256 hashes, maximum vertex-to-opposite-boundary displacement
             (both directions, project length units), signed area change
             (squared project units), and backup path. Coordinates retain the
-            project's CRS. Repair mutates text and HDF, with a text backup;
-            supply an initialized project with a referencing plan.
+            project's CRS. A successful repair updates the text and HDF
+            and retains a text backup. Supply an initialized project with
+            a referencing plan.
 
         Raises:
             ValueError: The face-length ratio is not positive and finite,
@@ -6517,8 +6518,11 @@ class GeomMesh:
                 (A grid anchor whose spacing differs from the cell size
                 returns ``status="exception"`` with the reason.)
             RuntimeError: A perimeter repair handoff or subsequent mesh retry
-                fails, chained to the original mesh repair reason. Retries
-                share the existing ``max_iterations`` bound.
+                fails, chained to the original mesh repair reason. The
+                geometry text and HDF are restored to their state before
+                the first perimeter repair. If a file cannot be restored,
+                the error identifies the retained backup. Retries share
+                the ``max_iterations`` bound.
         """
         preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
         _check_premesh_policy(premesh_policy)
@@ -6572,6 +6576,8 @@ class GeomMesh:
             _coerce_grid_anchor(grid_anchor, 1.0)
 
         repair_reason = None
+        repair_backups: dict[Path, Path] = {}
+        repair_started = False
         try:
             text_path = geom_path
             if recompile_via_rasexe and _bootstrap_empty_mesh_for_refresh(
@@ -6802,7 +6808,7 @@ class GeomMesh:
 
             def apply_perimeter_repair(candidate, reason):
                 nonlocal geom, d2fa, fid, breaklines, current_perim, current_seeds_pm
-                nonlocal repair_reason
+                nonlocal repair_reason, repair_started
                 if repair_reason is None:
                     repair_reason = RuntimeError(reason)
                 # The loop counts mesh attempts, including the post-repair retry.
@@ -6810,6 +6816,15 @@ class GeomMesh:
                     raise RuntimeError(
                         f"Max iterations ({max_iterations}) reached before repair retry"
                     )
+                if not repair_started:
+                    # Keep the first pair across all repair attempts. The
+                    # handoff can fail before it returns its own backup path.
+                    token = uuid4().hex
+                    for path in (text_path, hdf_path):
+                        backup = path.with_name(f".{path.name}.perimeter-{token}.bak")
+                        repair_backups[path] = backup
+                        shutil.copy2(path, backup)
+                    repair_started = True
                 evidence = _reseed_after_perimeter_fix(
                     text_path,
                     hdf_path,
@@ -7284,13 +7299,32 @@ class GeomMesh:
 
         except Exception as exc:
             if repair_reason is not None:
-                raise RuntimeError(
-                    f"Mesh repair/retry failed after {repair_reason}: {exc}"
-                ) from repair_reason
+                message = f"Mesh repair/retry failed after {repair_reason}: {exc}"
+                if repair_started:
+                    restore_errors = []
+                    for path, backup in repair_backups.items():
+                        try:
+                            if path == hdf_path:
+                                release_native_sessions(path)
+                            os.replace(backup, path)
+                        except Exception as restore_error:
+                            restore_errors.append(
+                                f"Could not restore {path} from {backup}: {restore_error}"
+                            )
+                    if restore_errors:
+                        message = ". ".join([message, *restore_errors])
+                raise RuntimeError(message) from repair_reason
             result.status = "exception"
             result.error_message = str(exc)
             logger.error(f"[{result.mesh_name}] Exception: {exc}")
             return result
+        finally:
+            if not repair_started or result.ok:
+                for backup in repair_backups.values():
+                    try:
+                        backup.unlink(missing_ok=True)
+                    except OSError as cleanup_error:
+                        logger.warning("Could not remove %s: %s", backup, cleanup_error)
 
     @staticmethod
     @log_call

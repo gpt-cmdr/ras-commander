@@ -177,6 +177,7 @@ def test_generate_persists_reloads_and_retries(
         if name == "preprocess"
     ] == [strict]
     assert result.ok
+    assert not list(path.parent.glob(".*.perimeter-*.bak"))
     assert result.iterations == 2
     assert module._read_cell_size_from_hdf(hdf, "MainArea") == cell_size
     assert module._read_cell_size_from_text(path, "MainArea") == cell_size
@@ -210,7 +211,8 @@ def test_native_seed_refusal_after_perimeter_repair_raises(repair_project, monke
     """After a persisted perimeter repair, an opt-in native seed-repair
     refusal follows the same contract as other failed retries: it raises,
     chained to the original repair reason (#809)."""
-    path, _hdf, ras, calls = repair_project
+    path, hdf, ras, calls = repair_project
+    before = path.read_bytes(), hdf.read_bytes()
     attempts = []
 
     def compute(perim, seeds, breaklines, ratio, ns):
@@ -235,6 +237,7 @@ def test_native_seed_refusal_after_perimeter_repair_raises(repair_project, monke
         )
     assert "PerimeterPolygonError" in str(info.value.__cause__)
     assert "no identity-verified seeds to remove" in str(info.value)
+    assert (path.read_bytes(), hdf.read_bytes()) == before
 
 
 @pytest.mark.parametrize(
@@ -244,7 +247,8 @@ def test_native_seed_refusal_after_perimeter_repair_raises(repair_project, monke
 def test_failed_handoff_or_retry_raises_original_reason(
     repair_project, monkeypatch, failure
 ):
-    path, _hdf, ras, calls = repair_project
+    path, hdf, ras, calls = repair_project
+    before = path.read_bytes(), hdf.read_bytes()
     count = 0
 
     def compute(*args):
@@ -300,8 +304,36 @@ def test_failed_handoff_or_retry_raises_original_reason(
         )
     assert "PerimeterPolygonError" in str(error.value.__cause__)
     assert count <= 2
+    assert (path.read_bytes(), hdf.read_bytes()) == before
     if failure == "bound":
         assert [name for name, _ in calls] == ["load"]
+
+
+def test_failed_restore_preserves_original_backup(repair_project, monkeypatch):
+    path, hdf, ras, _calls = repair_project
+    original_text, original_hdf = path.read_bytes(), hdf.read_bytes()
+    replace = module.os.replace
+
+    def fail_hdf_restore(source, destination):
+        if destination == hdf and ".perimeter-" in source.name:
+            raise PermissionError("HDF is locked")
+        return replace(source, destination)
+
+    def compute(*args):
+        mesh = FakeMesh()
+        mesh.MeshCompletionState = FakeMeshState(4, "PerimeterPolygonError")
+        return mesh
+
+    monkeypatch.setattr(module.os, "replace", fail_hdf_restore)
+    monkeypatch.setattr(module, "_compute_mesh", compute)
+    monkeypatch.setattr(module, "_autofix_perimeter", lambda *args: [])
+    with pytest.raises(RuntimeError, match="HDF is locked") as error:
+        module.GeomMesh.generate(path, mesh_name="MainArea", ras_object=ras, max_iterations=2)
+
+    assert path.read_bytes() == original_text
+    backup, = path.parent.glob(".*.perimeter-*.bak")
+    assert backup.read_bytes() == original_hdf
+    assert str(backup) in str(error.value)
 
 
 def test_no_plan_does_not_write_repaired_perimeter(repair_project):
