@@ -2498,6 +2498,35 @@ class TestMultiPartMeshFeatures:
         assert levee.geom_type == "MultiLineString"
         assert [len(g.coords) for g in levee.geoms] == [2, 3]
 
+    def test_set_breakline_parts_preserves_legacy_global_parts_on_other_breaklines(
+        self, multipart_breakline_geom
+    ):
+        geom_text, hdf_path = multipart_breakline_geom
+        bl = "Geometry/2D Flow Area Break Lines"
+        # Rewrite Road (p0=2, pn=3) with legacy global Parts offset [2, 3].
+        with h5py.File(str(hdf_path), "r+") as hf:
+            hf[f"{bl}/Polyline Parts"][()] = np.array([[0, 2], [2, 3]], dtype=np.int32)
+
+        GeomMesh.set_breakline_parts(
+            geom_text,
+            "Levee",
+            [[(0, 0), (40, 0)], [(60, 0), (80, 10), (100, 0)]],
+            create_backup=False,
+        )
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{bl}/Polyline Info"][()]
+            parts = hf[f"{bl}/Polyline Parts"][()]
+            points = hf[f"{bl}/Polyline Points"][()]
+        assert info.tolist() == [[0, 5, 0, 2], [5, 3, 2, 1]]
+        assert parts.tolist() == [[0, 2], [2, 3], [0, 3]]
+        assert points[5:].tolist() == [[0, 50], [50, 60], [100, 50]]
+
+        from ras_commander.hdf import HdfBndry
+
+        lines = HdfBndry.get_breaklines(hdf_path)
+        road = lines.loc[lines["Name"] == "Road", "geometry"].iloc[0]
+        assert len(road.coords) == 3
+
     def test_set_breakline_parts_rejects_bad_input(self, multipart_breakline_geom):
         geom_text, hdf_path = multipart_breakline_geom
         before = hdf_path.read_bytes()

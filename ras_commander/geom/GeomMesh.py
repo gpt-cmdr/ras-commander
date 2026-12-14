@@ -4104,6 +4104,7 @@ class GeomMesh:
         import numpy as np
 
         from .GeomParser import GeomParser
+        from ..hdf.HdfBase import HdfBase
 
         if hasattr(parts, "geoms"):
             raw_parts = [list(g.coords) for g in parts.geoms]
@@ -4155,14 +4156,20 @@ class GeomMesh:
         info_rows, part_rows, point_arrays = [], [], []
         point_offset = 0
         for fid, (p0, pn, q0, qn) in enumerate(info):
+            p0, pn, q0, qn = int(p0), int(pn), int(q0), int(qn)
             if fid == target:
                 feature_parts = part_coords
             else:
+                if p0 < 0 or pn < 0 or p0 + pn > len(old_points):
+                    raise ValueError(f"Breakline {fid} has out-of-bounds point slice ({p0}, {pn})")
+                if q0 < 0 or qn < 0 or q0 + qn > len(old_parts):
+                    raise ValueError(f"Breakline {fid} has out-of-bounds part slice ({q0}, {qn})")
                 points = old_points[p0 : p0 + pn]
-                feature_parts = [
-                    points[start : start + count]
-                    for start, count in old_parts[q0 : q0 + qn]
-                ] or [points]
+                if qn:
+                    local_ranges = HdfBase._feature_part_ranges(old_parts[q0 : q0 + qn], p0, pn)
+                    feature_parts = [points[start : start + count] for start, count in local_ranges]
+                else:
+                    feature_parts = [points]
             counts = [len(c) for c in feature_parts]
             info_rows.append([point_offset, sum(counts), len(part_rows), len(counts)])
             start = 0
