@@ -19,11 +19,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from .._ras_text import _write_ras_text, _write_ras_xml
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
-from ..fast_hdf import read_typed, reraise_required
+from ..fast_hdf import read_typed, release_native_sessions, reraise_required
 from ..RasUtils import RasUtils
 from .GeomParser import GeomParser
 from .GeomStorage import GeomStorage
-from ..fast_hdf import h5py_until_qualified
 
 logger = get_logger(__name__)
 
@@ -135,7 +134,7 @@ class GeomProjection:
                 f"{geom_path.stem}_reprojected{geom_path.suffix}"
             )
         )
-        same_file = RasUtils.safe_resolve(out_path) == RasUtils.safe_resolve(geom_path)
+        same_file = RasUtils._same_location(out_path, geom_path)
         if out_path.exists() and not same_file and not overwrite:
             raise FileExistsError(
                 f"Output geometry already exists: {out_path}. "
@@ -241,6 +240,7 @@ class GeomProjection:
                     f"Destination project folder already exists: {dest_project}. "
                     "Pass overwrite=True to replace it."
                 )
+            release_native_sessions(dest_project)
             shutil.rmtree(dest_project)
         shutil.copytree(src_project, dest_project)
 
@@ -714,16 +714,19 @@ class GeomProjection:
     @staticmethod
     def _validate_destination_project(src_project: Path, dest_project: Path) -> None:
         """Reject destination folders that would overwrite or nest in the source."""
-        src_resolved = RasUtils.safe_resolve(src_project)
-        dest_resolved = RasUtils.safe_resolve(dest_project)
-        if dest_resolved == src_resolved:
+        # Identity and containment compare real locations. safe_resolve()
+        # keeps a mapped or subst drive letter, so it cannot tell that
+        # S:\Model and its backing folder are the same project.
+        if RasUtils._same_location(src_project, dest_project):
             raise ValueError(
                 "dest_folder must be different from the source project folder. "
                 "GeomProjection.reproject_model_geometry() copies the project "
                 "before transforming geometry."
             )
         try:
-            dest_resolved.relative_to(src_resolved)
+            Path(dest_project).resolve(strict=False).relative_to(
+                Path(src_project).resolve(strict=False)
+            )
         except ValueError:
             return
         raise ValueError(
@@ -1078,7 +1081,6 @@ class GeomProjection:
             return GeomProjection._crs_label(left_crs) == GeomProjection._crs_label(right_crs)
 
     @staticmethod
-    @h5py_until_qualified
     def _inspect_compiled_geometry_hdfs(geom_paths: Sequence[Path]) -> List[Dict[str, Any]]:
         records = []
         for geom_path in geom_paths:

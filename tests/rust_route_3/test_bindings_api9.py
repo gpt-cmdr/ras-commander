@@ -30,7 +30,7 @@ BASE = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
 @pytest.fixture
 def native():
     module = pytest.importorskip("ras_commander_fast_hdf")
-    assert module.API_VERSION == 11
+    assert module.API_VERSION == 12
     assert module.capabilities()["engine_api_version"] == 10
     return module
 
@@ -143,7 +143,7 @@ def test_domain_rule_on_series_and_catalogue(native):
     layers = [l for l in native.layer_inventory(path) if l.get("domain_rule") is not None]
     assert {l["domain_rule"] for l in layers} <= {
         "stored_location", "legacy_exact_name", "labelled_summary", "legacy_row_labels",
-        "boundary_columns", "unqualified"}
+        "summary_shape_and_name", "boundary_columns", "unqualified"}
     austin = _fixture("AustinOyster.p01")
     mesh = native.mesh_inventory(austin)[0]["mesh_name"]
     located = [v for v in native.mesh_series_inventory(austin, mesh)["variables"]

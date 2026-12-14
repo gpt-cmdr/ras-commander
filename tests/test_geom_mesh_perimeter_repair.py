@@ -74,7 +74,10 @@ def repair_project(tmp_path, monkeypatch):
         module._patch_text_seeds(
             path, np.array([[25.0, 25.0], [75.0, 75.0]]), mesh_name="MainArea"
         )
-        return SimpleNamespace(status="success", cell_count=2, error_message="")
+        return module.MeshResult(
+            mesh_name="MainArea", status="complete", cell_count=2,
+            operation="computation_points",
+        )
 
     def preprocessor(plan_number, **kwargs):
         calls.append(("preprocess", kwargs))
@@ -138,8 +141,9 @@ def _repair_seeds():
 @pytest.mark.parametrize("repair_kind", ["dp", "vertex_removal"])
 @pytest.mark.parametrize("cell_size", [50.0, 80.0])
 @pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("timeout", [None, 3600])
 def test_generate_persists_reloads_and_retries(
-    repair_project, monkeypatch, repair_kind, cell_size, strict
+    repair_project, monkeypatch, repair_kind, cell_size, strict, timeout
 ):
     path, hdf, ras, calls = repair_project
     before = path.read_bytes()
@@ -165,6 +169,7 @@ def test_generate_persists_reloads_and_retries(
         max_iterations=2,
         cell_size=cell_size,
         require_complete_products=strict,
+        preprocess_timeout=timeout,
     )
     assert [
         kwargs["require_complete_products"]
@@ -192,12 +197,44 @@ def test_generate_persists_reloads_and_retries(
     assert record["repaired_perimeter_hash"] == expected_hash
     assert [name for name, _ in calls] == ["load", "points", "preprocess", "load"]
     preprocess = calls[2][1]
+    assert preprocess["max_wait"] == timeout
     assert (
         preprocess["geometry_only"]
         and preprocess["force"]
         and preprocess["clear_geompre"]
     )
     assert preprocess["ras_object"] is ras
+
+
+def test_native_seed_refusal_after_perimeter_repair_raises(repair_project, monkeypatch):
+    """After a persisted perimeter repair, an opt-in native seed-repair
+    refusal follows the same contract as other failed retries: it raises,
+    chained to the original repair reason (#809)."""
+    path, _hdf, ras, calls = repair_project
+    attempts = []
+
+    def compute(perim, seeds, breaklines, ratio, ns):
+        attempts.append(perim)
+        mesh = FakeMesh()
+        state = "PerimeterPolygonError" if len(attempts) == 1 else "CellMinFaceError"
+        mesh.MeshCompletionState = FakeMeshState(4 if len(attempts) == 1 else 3, state)
+        mesh.NonVirtualCellCount = 2
+        mesh.CellFacesCount = lambda i: 4
+        return mesh
+
+    monkeypatch.setattr(module, "_compute_mesh", compute)
+    monkeypatch.setattr(module, "_autofix_perimeter", lambda *args: [1])
+    with pytest.raises(RuntimeError, match="Mesh repair/retry failed after") as info:
+        module.GeomMesh.generate(
+            path,
+            mesh_name="MainArea",
+            ras_object=ras,
+            max_iterations=3,
+            cell_size=50.0,
+            native_seed_removal_budget=1,
+        )
+    assert "PerimeterPolygonError" in str(info.value.__cause__)
+    assert "no identity-verified seeds to remove" in str(info.value)
 
 
 @pytest.mark.parametrize(

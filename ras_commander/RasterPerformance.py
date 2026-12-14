@@ -10,9 +10,7 @@ import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
-
-import psutil
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 
 from ._execution_types import (
     GdalThreadSetting,
@@ -20,6 +18,15 @@ from ._execution_types import (
     StoreMapPerformanceOptions,
     _is_strict_int,
     _normalize_gdal_threads,
+)
+from ._optional_deps import optional_module
+
+# psutil ships in the ``compute`` extra. Bind it lazily so that the core
+# install can import this module (and ``ras_commander.terrain``) and use its
+# option and result types. Memory snapshots and process profiling raise an
+# ImportError that names the extra on first use.
+psutil = optional_module(
+    "psutil", "Raster memory snapshots and process-tree profiling"
 )
 
 
@@ -143,7 +150,7 @@ class StoreMapResourceEstimate:
     job_count: int
     terrain: Tuple[TerrainResourceEstimate, ...]
     formula_version: str
-    estimate_source: Literal["heuristic", "override", "floor"]
+    estimate_source: Literal["heuristic", "override", "floor", "native_job_cap"]
     surface_multiplier: float
     fixed_overhead_mb: int
     estimated_gdal_cache_mb: int
@@ -162,10 +169,20 @@ class StoreMapResourceEstimate:
     parallel_eligible: bool
     fallback_reasons: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
+    estimate_method: Optional[str] = None
+    native_job_memory_limit_mb: Optional[int] = None
+    native_job_memory_limit_bytes: Optional[int] = None
+    memory_measure: Optional[str] = None
+    source_scope: Optional[Dict[str, Any]] = None
+    native_job_preflight: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
         result["terrain"] = [item.to_dict() for item in self.terrain]
+        for key in ("estimate_method", "native_job_memory_limit_mb", "native_job_memory_limit_bytes",
+                    "memory_measure", "source_scope", "native_job_preflight"):
+            if result[key] is None:
+                result.pop(key)
         return result
 
 

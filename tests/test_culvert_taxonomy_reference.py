@@ -69,3 +69,11 @@ def test_culvert_taxonomy_known_chart_scale_catalog_entries():
 
     box = by_code[2]
     assert len(box["allowed_charts"]) == 13
+
+
+def test_culvert_taxonomy_records_describe_both_dimension_orders():
+    for record in _load_taxonomy()["geometry_file_records"].values():
+        dimensions = record["ordered_fields"][1:3]
+        assert [field["index"] for field in dimensions] == [1, 2]
+        assert [field["name"] for field in dimensions] == ["Rise", "Span"]
+        assert [field["diameter_mode"]["name"] for field in dimensions] == ["Span", "Rise"]

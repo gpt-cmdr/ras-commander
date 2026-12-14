@@ -224,6 +224,7 @@ def _write_reference_line_hdf(path: Path) -> Path:
     return path
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_hydraulic_properties_scalar_stage(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.g01.hdf")
 
@@ -241,6 +242,7 @@ def test_face_hydraulic_properties_scalar_stage(tmp_path):
     assert ds["conveyance"].sel(face_id=0).item() == pytest.approx(expected_conveyance)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_hydraulic_properties_1d_per_face_and_metric(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.g01.hdf")
 
@@ -254,6 +256,7 @@ def test_face_hydraulic_properties_1d_per_face_and_metric(tmp_path):
     assert ds["area"].sel(face_id=1).item() == pytest.approx(8.0)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_hydraulic_properties_2d_dry_and_invalid_n(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.g01.hdf")
 
@@ -271,6 +274,7 @@ def test_face_hydraulic_properties_2d_dry_and_invalid_n(tmp_path):
     assert np.isnan(ds["conveyance"].sel(time=1, face_id=2).item())
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_hydraulic_properties_warns_for_above_table_stage(tmp_path, caplog):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.g01.hdf")
 
@@ -291,6 +295,7 @@ def test_face_hydraulic_properties_warns_for_above_table_stage(tmp_path, caplog)
     assert "Values above the table are clipped" in caplog.text
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_face_hydraulic_properties_above_table_face_count_is_unique(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.g01.hdf")
 
@@ -314,6 +319,7 @@ def test_face_hydraulic_properties_rejects_wrong_1d_shape(tmp_path):
         )
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_extend_linux_tmp_face_property_tables_uses_face_length_above_terrain(
     tmp_path,
 ):
@@ -341,6 +347,7 @@ def test_extend_linux_tmp_face_property_tables_uses_face_length_above_terrain(
     assert list(face0["Manning's n"]) == pytest.approx([0.0425, 0.043])
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_extend_linux_tmp_face_property_tables_reaches_partial_final_step(
     tmp_path,
 ):
@@ -368,6 +375,7 @@ def test_extend_linux_tmp_face_property_tables_reaches_partial_final_step(
     assert face0_last["Wetted Perimeter"] == pytest.approx(10.0)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_transform_linux_tmp_face_mannings_n_surfaces_backup(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.p01.tmp.hdf")
 
@@ -659,6 +667,7 @@ def test_build_landcover_depth_roughness_curves_reads_v5_sidecar(tmp_path):
     assert list(grass["mannings_n"]) == pytest.approx([0.10, 0.12])
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_sample_linux_tmp_face_mannings_n_from_landcover_curves(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "mesh.p01.tmp.hdf")
     landcover_hdf = _write_landcover_sidecar(tmp_path / "landcover.hdf")
@@ -693,6 +702,7 @@ def test_sample_linux_tmp_face_mannings_n_from_landcover_curves(tmp_path):
     assert list(face0["Wetted Perimeter"]) == pytest.approx([0.0, 10.0])
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_deprecated_landcover_curve_wrapper_preserves_count(tmp_path):
     hdf_path = _write_face_property_hdf(tmp_path / "curve.p01.tmp.hdf")
     landcover_hdf = _write_landcover_sidecar(tmp_path / "landcover.hdf")
@@ -718,6 +728,7 @@ def test_deprecated_landcover_curve_wrapper_preserves_count(tmp_path):
     assert len(list(tmp_path.glob("curve.p01.tmp.pre-write.*.bak.hdf"))) == 1
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_landcover_curve_sampling_empty_faces_preserves_return_contract(
     tmp_path, monkeypatch
 ):
@@ -762,6 +773,7 @@ def test_landcover_curve_sampling_empty_faces_preserves_return_contract(
     assert not list(tmp_path.glob("empty.p01.tmp.pre-write.*.bak.hdf"))
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_reference_line_internal_faces_returns_face_chain(tmp_path):
     hdf_path = _write_reference_line_hdf(tmp_path / "ref.g01.hdf")
 
@@ -786,3 +798,70 @@ def test_reference_line_internal_faces_missing_group_is_empty(tmp_path):
 
     assert df.empty
     assert "reference_line_id" in df.columns
+
+
+@pytest.mark.parametrize("version", [
+    "HEC-RAS 7.0 April 2026", "HEC-RAS 7.0.1 June 2026",
+    "HEC-RAS 7.0.2 October 2026",
+])
+def test_linux_tmp_writer_exact_qualified_versions_roundtrip(tmp_path, version):
+    source = _write_face_property_hdf(tmp_path / "qualified.p01.tmp.hdf")
+    with h5py.File(source, "r+") as hdf:
+        hdf.attrs["File Version"] = version
+    before = source.read_bytes()
+    replacement = _replacement_face_table()
+    backup = HdfMesh.write_linux_tmp_face_property_tables(
+        source, "MainArea", {0: replacement}, acknowledge_unsupported=True,
+    )
+    assert backup.read_bytes() == before
+    with h5py.File(source) as changed, h5py.File(backup) as original:
+        group = "Geometry/2D Flow Areas/MainArea/"
+        actual = changed[group + "Faces Area Elevation Values"][()]
+        np.testing.assert_array_equal(actual[:2], replacement.to_numpy())
+        np.testing.assert_array_equal(actual[2:], original[group + "Faces Area Elevation Values"][()][2:])
+
+
+@pytest.mark.parametrize(("fixture_variable", "version"), [
+    ("RAS_COMMANDER_701_TMP_HDF", "HEC-RAS 7.0.1 June 2026"),
+    ("RAS_COMMANDER_702_TMP_HDF", "HEC-RAS 7.0.2 October 2026"),
+])
+def test_linux_tmp_writer_native_7x_roundtrip(tmp_path, fixture_variable, version):
+    """Opt-in schema/write qualification on an immutable native temporary result."""
+    import hashlib
+    import os
+    import shutil
+
+    fixture = os.environ.get(fixture_variable)
+    if not fixture:
+        pytest.skip(f"Set {fixture_variable} to a native temporary result")
+    fixture = Path(fixture)
+    source_digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    target = tmp_path / "qualified.p01.tmp.hdf"
+    shutil.copy2(fixture, target)
+    with h5py.File(target) as hdf:
+        assert HdfMesh._decode_hdf_attr(hdf.attrs["File Version"]) == version
+        areas = hdf["Geometry/2D Flow Areas"]
+        mesh = next(name for name, obj in areas.items() if isinstance(obj, h5py.Group))
+        base = f"Geometry/2D Flow Areas/{mesh}/"
+        info = hdf[base + "Faces Area Elevation Info"][()]
+        values = hdf[base + "Faces Area Elevation Values"][()]
+        face_ids = sorted({0, len(info) // 2, len(info) - 1})
+        replacements = {}
+        for face in face_ids:
+            start, count = map(int, info[face])
+            table = values[start:start + count].copy()
+            table[:, 3] = 0.045
+            replacements[face] = pd.DataFrame(table, columns=HdfMesh._FACE_PROPERTY_COLUMNS)
+    backup = HdfMesh.write_linux_tmp_face_property_tables(
+        target, mesh, replacements, acknowledge_unsupported=True,
+    )
+    assert hashlib.sha256(backup.read_bytes()).hexdigest() == source_digest
+    with h5py.File(target) as hdf:
+        np.testing.assert_array_equal(hdf[base + "Faces Area Elevation Info"][()], info)
+        actual = hdf[base + "Faces Area Elevation Values"][()]
+        expected = values.copy()
+        for face, replacement in replacements.items():
+            start, count = map(int, info[face])
+            expected[start:start + count] = replacement.to_numpy()
+        np.testing.assert_array_equal(actual, expected)
+    assert hashlib.sha256(fixture.read_bytes()).hexdigest() == source_digest

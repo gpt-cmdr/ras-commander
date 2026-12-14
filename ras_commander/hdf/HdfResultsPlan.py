@@ -39,11 +39,11 @@ import h5py
 import pandas as pd
 from ..Decorators import standardize_input, log_call
 from .HdfUtils import HdfUtils
+from ._stored_data import _stored_label, _observation_datetime
 from ..LoggingConfig import get_logger
 from ..fast_hdf import read_attrs, read_typed, reraise_required
 import numpy as np
 from datetime import datetime
-from ..fast_hdf import h5py_until_qualified
 
 logger = get_logger(__name__)
 
@@ -66,6 +66,295 @@ class HdfResultsPlan:
     Note:
         No instantiation required - all methods are static.
     """
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type="plan_hdf")
+    def get_observed_timeseries(
+        hdf_path: Union[str, Path],
+        variable: Optional[str] = None,
+        site_name: Optional[str] = None,
+        *,
+        ras_object=None,
+    ) -> pd.DataFrame:
+        """Read stored observation samples without aligning or deduplicating sites.
+
+        Args:
+            hdf_path: Plan HDF path or supported plan selector.
+            variable: Exact ``Flow`` or ``Stage``; None reads both when present.
+            site_name: Exact stored site dataset name, including its type prefix.
+            ras_object: Optional project context for plan selectors.
+
+        Returns:
+            Long DataFrame with variable, site_name, sample_index, date_text,
+            time, simulation_time and value. Sample ordinals are zero-based per
+            dataset. Stored order and duplicate dates remain unchanged. Parsed
+            times have no inferred timezone; simulation_time is the literal stored
+            value, not a clock borrowed from simulation output. Per-dataset HDF
+            paths and unmodified attribute evidence are in attrs['sites'].
+            Missing optional groups return an empty frame with the same columns.
+
+        Raises:
+            KeyError: An explicitly selected site is absent.
+            ValueError: Variable or a present observation schema is invalid.
+            FileNotFoundError: The input file is absent.
+        """
+        if variable not in (None, "Flow", "Stage"):
+            raise ValueError("variable must be 'Flow', 'Stage', or None")
+        frames, metadata = [], {}
+        columns = [
+            "variable",
+            "site_name",
+            "sample_index",
+            "date_text",
+            "time",
+            "simulation_time",
+            "value",
+        ]
+        found = False
+        with h5py.File(hdf_path, "r") as hdf:
+            for kind in [variable] if variable is not None else ["Flow", "Stage"]:
+                group = hdf.get(f"Event Conditions/Observed Data/{kind}")
+                if group is None:
+                    continue
+                if not isinstance(group, h5py.Group):
+                    raise ValueError(f"{group.name}: expected observation group")
+                for name in group:
+                    if name == "Attributes" or (
+                        site_name is not None and name != site_name
+                    ):
+                        continue
+                    dataset = group[name]
+                    if not isinstance(dataset, h5py.Dataset) or dataset.ndim != 1:
+                        raise ValueError(
+                            f"{dataset.name}: expected rank-one observation table"
+                        )
+                    fields = dataset.dtype.fields or {}
+                    if not {"Date", "Value"} <= fields.keys():
+                        raise ValueError(
+                            f"{dataset.name}: Date and Value fields required"
+                        )
+                    if fields["Date"][0].kind != "S" or fields["Value"][0].kind != "f":
+                        raise ValueError(
+                            f"{dataset.name}: fixed Date text and floating Value required"
+                        )
+                    if (
+                        "Simulation Time" in fields
+                        and fields["Simulation Time"][0].kind != "f"
+                    ):
+                        raise ValueError(
+                            f"{dataset.name}: Simulation Time must be floating"
+                        )
+                    data = read_typed(dataset)
+                    dates = [
+                        value.decode("utf-8").rstrip("\x00") for value in data["Date"]
+                    ]
+                    times = [_observation_datetime(value) for value in dates]
+                    if any(not isinstance(value, datetime) for value in times):
+                        raise ValueError(
+                            f"{dataset.name}: invalid stored observation date"
+                        )
+                    frame = pd.DataFrame(
+                        {
+                            "variable": kind,
+                            "site_name": name,
+                            "sample_index": np.arange(len(data), dtype=np.int64),
+                            "date_text": dates,
+                            "time": HdfUtils._datetime_index(times),
+                            "simulation_time": data["Simulation Time"]
+                            if "Simulation Time" in fields
+                            else np.full(len(data), np.nan),
+                            "value": data["Value"],
+                        }
+                    )
+                    frames.append(frame)
+                    metadata[dataset.name] = read_attrs(dataset)
+                    found = True
+        if site_name is not None and not found:
+            raise KeyError(f"Observed site {site_name!r} not found")
+        result = (
+            pd.concat(frames, ignore_index=True)
+            if frames
+            else pd.DataFrame(
+                {
+                    "variable": pd.Series(dtype="str"),
+                    "site_name": pd.Series(dtype="str"),
+                    "sample_index": pd.Series(dtype="int64"),
+                    "date_text": pd.Series(dtype="str"),
+                    "time": pd.Series(dtype="datetime64[us]"),
+                    "simulation_time": pd.Series(dtype="float64"),
+                    "value": pd.Series(dtype="float64"),
+                }
+            )
+        )
+        result = result[columns]
+        result.attrs["sites"] = metadata
+        return result
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type="plan_hdf")
+    def get_steady_cross_section_results(
+        hdf_path: Union[str, Path],
+        variable: str,
+        profile_index: Optional[int] = None,
+        profile_name: Optional[str] = None,
+        *,
+        ras_object=None,
+    ) -> pd.DataFrame:
+        """Read one literal steady XS variable with profile and section identities.
+
+        Args:
+            hdf_path: Plan HDF path or supported plan selector.
+            variable: Dataset name relative to Cross Sections, for example
+                ``Water Surface`` or ``Additional Variables/Velocity Total``.
+                Exact paths avoid ambiguity between primary and additional data.
+            profile_index: Optional zero-based stored profile ordinal.
+            profile_name: Optional exact profile name; must uniquely match and
+                agree with profile_index when both are supplied.
+            ras_object: Optional project context for plan selectors.
+
+        Returns:
+            DataFrame with river, reach, node_id, xs_id, profile, profile_index,
+            variable and value. Values retain stored numeric dtype and precision.
+            Dataset path and stored attribute evidence are in attrs. No quantity
+            substitution, rounding, unit conversion or geometry is performed.
+
+        Raises:
+            KeyError: The named dataset or profile is absent.
+            ValueError: A selector, stored identity or array axis is invalid.
+            FileNotFoundError: The input file is absent.
+        """
+        if (
+            not isinstance(variable, str)
+            or not variable
+            or any(
+                part in ("", ".", "..") or "\\" in part for part in variable.split("/")
+            )
+        ):
+            raise ValueError("variable must be an exact relative dataset path")
+        if profile_index is not None and (
+            isinstance(profile_index, (bool, np.bool_))
+            or not isinstance(profile_index, (int, np.integer))
+        ):
+            raise ValueError("profile_index must be an integer")
+        base = "Results/Steady/Output/Output Blocks/Base Output/Steady Profiles"
+        with h5py.File(hdf_path, "r") as hdf:
+            profile_dataset = hdf[f"{base}/Profile Names"]
+            if (
+                not isinstance(profile_dataset, h5py.Dataset)
+                or profile_dataset.ndim != 1
+                or profile_dataset.dtype.kind not in "SO"
+            ):
+                raise ValueError("Profile Names must be a rank-one string array")
+            profiles = [_stored_label(value) for value in read_typed(profile_dataset)]
+            if profile_name is not None:
+                matches = [i for i, name in enumerate(profiles) if name == profile_name]
+                if not matches:
+                    raise KeyError(f"Profile {profile_name!r} not found")
+                if len(matches) != 1 or (
+                    profile_index is not None and profile_index != matches[0]
+                ):
+                    raise ValueError("Profile selectors are ambiguous or disagree")
+                profile_index = matches[0]
+            if profile_index is not None and not 0 <= profile_index < len(profiles):
+                raise ValueError("profile_index outside stored profile axis")
+            dataset = hdf[f"{base}/Cross Sections/{variable}"]
+            if (
+                not isinstance(dataset, h5py.Dataset)
+                or dataset.ndim != 2
+                or dataset.dtype.kind not in "iuf"
+            ):
+                raise ValueError(
+                    f"{dataset.name}: expected numeric profile-by-XS array"
+                )
+            for attribute_path in [
+                "Results/Steady/Output/Geometry Info/Cross Section Attributes",
+                "Geometry/Cross Sections/Attributes",
+            ]:
+                if attribute_path in hdf:
+                    table = hdf[attribute_path]
+                    if not isinstance(table, h5py.Dataset) or table.ndim != 1:
+                        raise ValueError(
+                            f"{attribute_path}: expected rank-one XS identity table"
+                        )
+                    names = {name.lower() for name in (table.dtype.names or ())}
+                    if not {"river", "reach"} <= names or not names & {"station", "rs"}:
+                        raise ValueError(
+                            f"{attribute_path}: XS identity table lacks River, Reach "
+                            "and Station or RS fields"
+                        )
+            attributes, fields = HdfResultsPlan._get_steady_cross_section_attributes(
+                hdf, dataset.shape[1]
+            )
+            if dataset.shape[0] != len(profiles):
+                raise ValueError(f"{dataset.name}: profile count mismatch")
+            indices = range(len(profiles)) if profile_index is None else [profile_index]
+            frames = []
+            # Read all profiles once; a single profile keeps the profile dimension
+            # during selection for typed result readers.
+            all_values = read_typed(dataset) if profile_index is None else None
+            for index in indices:
+                values = (
+                    all_values[index]
+                    if all_values is not None
+                    else read_typed(dataset, (slice(index, index + 1), slice(None)))[0]
+                )
+                frame = pd.DataFrame(
+                    {
+                        "river": [
+                            _stored_label(value)
+                            for value in attributes[fields["river"]]
+                        ],
+                        "reach": [
+                            _stored_label(value)
+                            for value in attributes[fields["reach"]]
+                        ],
+                        "node_id": [
+                            _stored_label(value)
+                            for value in attributes[fields["station"]]
+                        ],
+                        "xs_id": np.arange(dataset.shape[1], dtype=np.int64),
+                        "profile": profiles[index],
+                        "profile_index": index,
+                        "variable": variable,
+                        "value": values,
+                    }
+                )
+                frames.append(frame)
+            result = (
+                pd.concat(frames, ignore_index=True)
+                if frames
+                else pd.DataFrame(
+                    columns=[
+                        "river",
+                        "reach",
+                        "node_id",
+                        "xs_id",
+                        "profile",
+                        "profile_index",
+                        "variable",
+                        "value",
+                    ]
+                )
+            )
+            if not frames:
+                result = result.astype(
+                    {
+                        "river": "str",
+                        "reach": "str",
+                        "node_id": "str",
+                        "xs_id": "int64",
+                        "profile": "str",
+                        "profile_index": "int64",
+                        "variable": "str",
+                        "value": dataset.dtype,
+                    }
+                )
+            result.attrs.update(
+                hdf_path=dataset.name, dataset_attributes=read_attrs(dataset)
+            )
+            return result
 
     @staticmethod
     @log_call
@@ -394,10 +683,32 @@ class HdfResultsPlan:
     @staticmethod
     @log_call
     @standardize_input(file_type='plan_hdf')
-    @h5py_until_qualified
     def get_reference_summary(hdf_path: Path, reftype: str) -> pd.DataFrame:
         """
-        Get reference line or point summary output from HDF file.
+        Summarize reference line or point results from their stored time series.
+
+        HEC-RAS writes no reference summary table: ``Base Output/Summary
+        Output`` holds only groups such as ``2D Flow Areas``, ``Cross
+        Sections``, ``Storage Areas`` and ``Pipe Networks``, and no
+        ``Reference Lines``/``Reference Points`` group (checked on 6.3.1, 6.6,
+        7.0 and 7.0.1 plans). Reference results are stored only as time series
+        under ``Base Output/Unsteady Time Series/Reference Lines|Points``
+        (``Name`` = ``"<name>|<2D area>"`` plus one ``(time, feature)`` dataset
+        per variable). The per-area copies under ``2D Flow Areas/<area>/
+        Reference Lines|Points`` hold a subset of the same variables with
+        identical values, so they are not read.
+
+        This method derives the summary from exactly the series
+        :meth:`get_reference_timeseries` returns (the same native-capable
+        reader, Base Output time axis and variable selection: numeric
+        ``(time, feature)`` datasets except names containing ``Unit``,
+        ``Index`` or ``String``, so e.g. ``Depth Unit`` is omitted). For every
+        reference feature and variable it reports the largest stored value
+        (``Statistic='Maximum'``) and the smallest (``'Minimum'``), each with
+        the stored timestamp of its first occurrence. Values are stored
+        samples, never interpolated; a peak between output times is not
+        represented. Non-finite samples are ignored; a series with no finite
+        sample gets NaN and NaT.
 
         Note:
             The input decorator accepts keyword-only ``ras_object`` for
@@ -408,33 +719,84 @@ class HdfResultsPlan:
             reftype (str): Type of reference data ('lines' or 'points')
 
         Returns:
-            pd.DataFrame: DataFrame containing reference summary data
+            pd.DataFrame: One row per feature, variable and statistic, in
+                stored feature order, then stored variable order, then
+                Maximum before Minimum, with columns:
+
+                - Reference: feature name (text before ``|``)
+                - Mesh Name: 2D flow area name (text after ``|``; ``''`` if absent)
+                - Variable: stored dataset name (e.g. Flow, Water Surface)
+                - Statistic: ``'Maximum'`` or ``'Minimum'``
+                - Value: the stored extreme value (float64)
+                - Time: stored timestamp of its first occurrence
+                - Units: the dataset's stored ``Units`` attribute (``''`` if absent)
+
+                Returns an empty DataFrame when the plan has no global
+                reference time-series group of that type, or when an error is
+                caught (including an invalid reftype); inspect log diagnostics.
         """
         try:
-            with h5py.File(hdf_path, 'r') as hdf_file:
-                base_path = "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output"
-                ref_path = f"{base_path}/Reference {reftype.capitalize()}"
-                
-                if ref_path not in hdf_file:
-                    logger.debug(f"Reference {reftype} summary data not found in HDF file")
-                    return pd.DataFrame()
+            from .HdfResultsXsec import HdfResultsXsec
 
-                ref_group = hdf_file[ref_path]
-                dfs = []
-                
-                for ref_name in ref_group.keys():
-                    ref_data = read_typed(ref_group[ref_name], slice(None))
-                    if ref_data.ndim == 2:
-                        df = pd.DataFrame(ref_data.T, columns=['Value', 'Time'])
-                    else:
-                        df = pd.DataFrame({'Value': ref_data})
-                    df['Reference'] = ref_name
-                    dfs.append(df)
+            normalized = str(reftype).strip().lower()
+            if normalized == "lines":
+                dataset = HdfResultsXsec.get_ref_lines_timeseries(hdf_path)
+                prefix = "refln"
+            elif normalized == "points":
+                dataset = HdfResultsXsec.get_ref_points_timeseries(hdf_path)
+                prefix = "refpt"
+            else:
+                raise ValueError("reftype must be 'lines' or 'points'")
 
-                if not dfs:
-                    return pd.DataFrame()
+            if not dataset.data_vars:
+                logger.debug(
+                    "Reference %s summary not derived: no stored reference %s "
+                    "time series in %s",
+                    normalized,
+                    normalized,
+                    Path(hdf_path).name,
+                )
+                return pd.DataFrame()
 
-                return pd.concat(dfs, ignore_index=True)
+            names = [str(v) for v in dataset[f"{prefix}_name"].values]
+            meshes = [str(v) for v in dataset["mesh_name"].values]
+            times = pd.DatetimeIndex(dataset["time"].values)
+            variables = list(dataset.data_vars)
+            stats = {}
+            for var in variables:
+                values = np.asarray(dataset[var].values, dtype=np.float64)
+                finite = np.isfinite(values)
+                has_value = finite.any(axis=0)
+                for label, pick, fill in (
+                    ("Maximum", np.argmax, -np.inf),
+                    ("Minimum", np.argmin, np.inf),
+                ):
+                    idx = pick(np.where(finite, values, fill), axis=0)
+                    picked = values[idx, np.arange(values.shape[1])]
+                    stats[(var, label)] = (
+                        np.where(has_value, picked, np.nan),
+                        times[idx].where(has_value, pd.NaT),
+                    )
+
+            records = []
+            for feature, (name, mesh) in enumerate(zip(names, meshes)):
+                for var in variables:
+                    units = str(dataset[var].attrs.get("units", ""))
+                    for label in ("Maximum", "Minimum"):
+                        values, value_times = stats[(var, label)]
+                        records.append({
+                            "Reference": name,
+                            "Mesh Name": mesh,
+                            "Variable": var,
+                            "Statistic": label,
+                            "Value": values[feature],
+                            "Time": value_times[feature],
+                            "Units": units,
+                        })
+            df = pd.DataFrame(records)
+            df["Value"] = df["Value"].astype("float64")
+            df["Time"] = pd.to_datetime(df["Time"])
+            return df
 
         except Exception as e:
             reraise_required(e)

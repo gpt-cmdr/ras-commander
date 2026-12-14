@@ -28,6 +28,7 @@ def case():
         {"profiles": {"a": -1}},
         {"profiles": {"a": 1, "A": 2}},
         {"render_mode": "horizontal"},
+        {"use_depth_weighted_faces": True},
     ],
 )
 def test_invalid_preparation_controls_fail_before_reading_inputs(tmp_path, options):
@@ -44,6 +45,8 @@ def equal_products(left, right):
 
     assert list(left.profile) == list(right.profile)
     for a, b in zip(left.itertuples(), right.itertuples(), strict=True):
+        assert a.depth_finite_pixels == b.depth_finite_pixels
+        assert a.flooded_pixels == b.flooded_pixels
         for band in ("depth_tif", "wse_tif"):
             with rasterio.open(getattr(a, band)) as actual, rasterio.open(
                 getattr(b, band)
@@ -61,6 +64,124 @@ def equal_products(left, right):
                 np.testing.assert_array_equal(
                     x.data[valid].view("u4"), y.data[valid].view("u4")
                 )
+
+
+@pytest.mark.parametrize("rows", [1, 7, 256])
+def test_real_native_row_delivery_matches_full_arrays(case, tmp_path, rows, monkeypatch):
+    from ras_commander import RasFim
+    from ras_commander.fim import _engine
+    from ras_commander.fim import _sloping
+
+    method = _engine.engine_method(Path(case["engine"]))["sloping"]
+    if not method.get("native_row_streaming"):
+        pytest.skip("engine lacks native row streaming")
+    requests = []
+    popen = _sloping.subprocess.Popen
+
+    def capture(args, *a, **kw):
+        if isinstance(args, list) and len(args) > 2 and args[1] == "sloping":
+            requests.append(json.loads(Path(args[2]).read_text()))
+        return popen(args, *a, **kw)
+
+    monkeypatch.setattr(_sloping.subprocess, "Popen", capture)
+    options = dict(profiles=case["profiles"], engine_path=case["engine"],
+                   threads=2, max_working_mib=4096, product_writer="native",
+                   terrain_crs_fnv1a64=case.get("terrain_crs_fnv1a64"))
+    baseline = RasFim.map_sloping_profiles(
+        case["hdf"], case["terrain"], tmp_path / "full", **options,
+    )
+    actual = RasFim.map_sloping_profiles(
+        case["hdf"], case["terrain"], tmp_path / "rows", row_stream_rows=rows, **options,
+    )
+    assert baseline.depth_finite_pixels.sum() > 0
+    equal_products(actual, baseline)
+    assert "row_stream_rows" not in requests[0]
+    assert requests[1]["row_stream_rows"] == rows
+    receipt = json.loads((tmp_path / "rows" / "fim_manifest.json").read_text())
+    assert receipt["options"]["row_stream_rows"] == rows
+    with RasFim.prepare_sloping_model(
+        case["hdf"], case["terrain"], profiles=case["profiles"],
+        engine_path=case["engine"], threads=2, max_working_mib=4096,
+        terrain_crs_fnv1a64=case.get("terrain_crs_fnv1a64"),
+    ) as prepared:
+        result = prepared.map_profiles(
+            tmp_path / "prepared-rows", product_writer="native", row_stream_rows=rows,
+        )
+    equal_products(result, baseline)
+
+
+def test_new_caches_revisit_windows_and_invalidate_modified_wse(case, tmp_path):
+    """Old/new and stream/native comparisons, including a return to an earlier AOI."""
+    from shapely.geometry import Polygon
+    from ras_commander import RasFim
+
+    engine = os.environ.get("RAS_COMMANDER_RETAINED_FIM_ENGINE")
+    if not engine:
+        pytest.skip("set RAS_COMMANDER_RETAINED_FIM_ENGINE to the throughput candidate")
+    profiles = dict(case["profiles"])
+    with RasFim.prepare_sloping_model(
+        case["hdf"], case["terrain"], engine_path=engine, profiles=profiles,
+        threads=4, max_working_mib=4096, window_cache_mib=256, hydraulic_cache_mib=256,
+    ) as model:
+        if not model._method.get("native_geotiff_outputs"):
+            pytest.skip("candidate lacks native GeoTIFF outputs")
+        bounds = model._cells.total_bounds
+        x0,y0,x1,y1 = bounds
+        triangle = Polygon([(x0,y0),(x1,y0),((x0+x1)/2,y1)])
+        selections = [dict(bbox=list(bounds)),dict(polygon=triangle, aoi_crs=model._cells.crs),dict(bbox=list(bounds))]
+        for i, selection in enumerate(selections):
+            actual = model.map_profiles(tmp_path / f"cached-{i}", product_writer="native", **selection)
+            expected = RasFim.map_sloping_profiles(
+                case["hdf"], case["terrain"], tmp_path / f"reference-{i}",
+                engine_path=case["engine"], profiles=profiles, threads=4,
+                max_working_mib=4096, **selection,
+            )
+            equal_products(actual, expected)
+            report = actual.attrs["performance"]["engine_report"]
+            if i:
+                assert all(p["hydraulic_reused"] for p in report["profiles"])
+            if i == 2:
+                assert report["session"]["window_reused"]
+                assert actual.attrs["performance"]["preparation"]["cell_validation_reused"]
+            assert report["session"]["retained_window_bytes"] <= 256 << 20
+            assert report["session"]["retained_hydraulic_bytes"] <= 256 << 20
+        # Staged vectors are immutable by contract, but the native identity key
+        # must also reject stale cache hits when a direct caller changes a vector.
+        file = Path(model._units[next(iter(profiles))]["values_files"][0])
+        data = np.fromfile(file, dtype="<f4")
+        data += np.float32(1)
+        data.tofile(file)
+        result = model.map_profiles(tmp_path / "changed-values", profiles=[next(iter(profiles))], bbox=list(bounds))
+        assert not result.attrs["performance"]["engine_report"]["profiles"][0]["hydraulic_reused"]
+
+
+def test_later_native_writer_failure_cleans_delivery_and_context_recovers(case, tmp_path):
+    from ras_commander import RasFim, FimEngineError
+
+    engine = os.environ.get("RAS_COMMANDER_RETAINED_FIM_ENGINE")
+    if not engine:
+        pytest.skip("set RAS_COMMANDER_RETAINED_FIM_ENGINE to the throughput candidate")
+    names = list(case["profiles"])
+    if len(names) < 2 or len(set(case["profiles"].values())) < 2:
+        pytest.skip("requires two distinct saved profiles")
+    names = names[:2]
+    with RasFim.prepare_sloping_model(case["hdf"], case["terrain"],
+            profiles={name: case["profiles"][name] for name in names},
+            engine_path=engine, threads=4, max_working_mib=4096) as model:
+        values = Path(model._units[names[1]]["values_files"][0])
+        data = np.fromfile(values, dtype="<f4")
+        data[0] = np.float32(np.nan)
+        data.tofile(values)  # Corrupt only this context's owned temporary staging.
+        failed = tmp_path / "failed"
+        with pytest.raises(FimEngineError):
+            model.map_profiles(failed, product_writer="native")
+        assert not list(failed.rglob("*.tif"))
+        assert not model.closed
+        assert model._native_session is None
+        recovered = model.map_profiles(tmp_path / "recovered", profiles=[names[0]], product_writer="native")
+        reference = RasFim.map_sloping_profiles(case["hdf"], case["terrain"], tmp_path / "reference",
+            profiles={names[0]:case["profiles"][names[0]]}, engine_path=case["engine"], threads=4, max_working_mib=4096)
+        equal_products(recovered, reference)
 
 
 @pytest.mark.parametrize("enhanced", [False, True])
@@ -81,12 +202,13 @@ def test_repeated_aois_reuse_inputs_and_preserve_bits(
             c
             for c in cases
             if c["reduce_shallow_to_horizontal"]
-            and not c["use_depth_weighted_faces"]
+            and c["use_depth_weighted_faces"]
             and any(isinstance(v, int) for v in c["profiles"].values())
         )
         options = dict(
             render_mode="slopingPretty",
             reduce_shallow_to_horizontal=True,
+            use_depth_weighted_faces=True,
         )
     selected = dict(case["profiles"])
     name, selector = next(iter(selected.items()))
@@ -149,9 +271,8 @@ def test_repeated_aois_reuse_inputs_and_preserve_bits(
             )
             results.append((result, aoi))
             assert result.attrs["performance"]["profile_views_prepared"] == 0
-            assert (
-                result.attrs["performance"]["prepared_context"]["native_state_reused"]
-                is False
+            assert result.attrs["performance"]["prepared_context"]["native_state_reused"] == bool(
+                result.attrs["performance"]["engine_report"].get("session", {}).get("geometry_reused")
             )
         assert counts == dict(polygons=1, mesh=1)
         for index, (result, aoi) in enumerate(results):

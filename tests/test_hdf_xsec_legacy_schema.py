@@ -252,6 +252,7 @@ def _convert_fixture_to_modern_schema(path: Path) -> None:
         bank_lines.move("Bank Lines Points", "Polyline Points")
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_reads_hec_ras_5_separated_cross_section_schema(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -290,6 +291,7 @@ def test_reads_hec_ras_5_separated_cross_section_schema(tmp_path, monkeypatch):
     assert cross_sections.iloc[1]["ineffective_blocks"] == []
 
 
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("selector", [1, "01", "p01"])
 def test_get_cross_sections_resolves_selector_with_ras_object(
     tmp_path,
@@ -323,6 +325,7 @@ def test_get_cross_sections_resolves_selector_with_ras_object(
     assert cross_sections["RS"].tolist() == ["200", "100"]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_get_cross_sections_accepts_path_string_and_open_hdf(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -346,6 +349,7 @@ def test_get_cross_sections_unresolved_input_raises_file_not_found(tmp_path):
         HdfXsec.get_cross_sections(missing)
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_multipart_cross_section_preserves_disjoint_parts(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -418,6 +422,7 @@ def test_legacy_schema_row_mismatch_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_out_of_bounds_profile_slice_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -427,6 +432,7 @@ def test_legacy_schema_out_of_bounds_profile_slice_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_fractional_profile_slice_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -441,6 +447,7 @@ def test_legacy_schema_fractional_profile_slice_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_legacy_schema_out_of_bounds_declared_polyline_fails_closed(tmp_path):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -450,6 +457,7 @@ def test_legacy_schema_out_of_bounds_declared_polyline_fails_closed(tmp_path):
     assert HdfXsec.get_cross_sections(hdf_path).empty
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_reads_legacy_centerline_and_bank_line_schemas(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -473,6 +481,7 @@ def test_reads_legacy_centerline_and_bank_line_schemas(tmp_path, monkeypatch):
     assert bank_lines.geometry.apply(lambda geometry: len(geometry.coords)).tolist() == [2, 2]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_multipart_legacy_centerline_preserves_disjoint_parts(tmp_path, monkeypatch):
     hdf_path = tmp_path / "Legacy.g01.hdf"
     _write_legacy_geometry_hdf(hdf_path)
@@ -695,4 +704,47 @@ def test_compound_table_that_is_not_an_omission_fails_closed(tmp_path, caplog, r
         assert HdfXsec.get_cross_sections(hdf_path).empty
     assert "row count mismatch" in caplog.text
     metadata = GeomMetadata.get_geometry_counts(None, hdf_path)
+    assert metadata["geometry_metadata_valid"] is False
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_compound_schema_remains_authoritative_with_aligned_separated_extras(tmp_path, monkeypatch, backend):
+    """Extra identity/roughness tables must not change valid compound results."""
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", backend)
+    path = tmp_path / "ModernWithExtras.g01.hdf"
+    _write_legacy_geometry_hdf(path)
+    _convert_fixture_to_modern_schema(path)
+    monkeypatch.setattr(HdfBase, "get_projection", lambda *_args, **_kwargs: None)
+    baseline = HdfXsec.get_cross_sections(path)
+    with h5py.File(path, "a") as hdf:
+        xs = hdf["Geometry/Cross Sections"]
+        xs.create_dataset("River Stations", data=np.array([b"X", b"Y"], dtype="S8"))
+        xs.create_dataset("Node Names", data=np.array([b"Other upper", b"Other lower"], dtype="S16"))
+        xs.create_dataset("Station Manning's n Info", data=np.array([[0, 1], [1, 1]], dtype=np.int32))
+        xs.create_dataset("Station Manning's n Values", data=np.array([[0, 0.9], [0, 0.9]], dtype=np.float32))
+    result = HdfXsec.get_cross_sections(path)
+    assert result["RS"].tolist() == baseline["RS"].tolist() == ["200", "100"]
+    assert result["Name"].tolist() == baseline["Name"].tolist()
+    assert result["n_channel"].tolist() == pytest.approx(baseline["n_channel"].tolist())
+    for index in range(len(result)):
+        assert result.iloc[index]["mannings_n"]["Mann n"] == pytest.approx(
+            baseline.iloc[index]["mannings_n"]["Mann n"])
+        assert result.iloc[index].geometry.equals(baseline.iloc[index].geometry)
+    metadata = GeomMetadata.get_geometry_counts(None, path)
+    assert metadata["geometry_metadata_valid"] is True
+    assert metadata["num_cross_sections"] == len(result) == 2
+
+
+def test_disagreeing_compound_and_separated_row_anchors_remain_unresolved(tmp_path, monkeypatch, caplog):
+    """Contradictory row counts cannot identify which representation is current."""
+    monkeypatch.setenv("RAS_COMMANDER_FAST_HDF", "python")
+    path = tmp_path / "ConflictingLayouts.g01.hdf"
+    _write_legacy_geometry_hdf(path)
+    dtype = np.dtype([("River", "S16"), ("Reach", "S16"), ("RS", "S8")])
+    with h5py.File(path, "a") as hdf:
+        hdf["Geometry/Cross Sections"].create_dataset("Attributes", data=np.zeros(3, dtype=dtype))
+    with caplog.at_level(logging.ERROR, logger="ras_commander.hdf.HdfXsec"):
+        assert HdfXsec.get_cross_sections(path).empty
+    assert "row count mismatch" in caplog.text
+    metadata = GeomMetadata.get_geometry_counts(None, path)
     assert metadata["geometry_metadata_valid"] is False

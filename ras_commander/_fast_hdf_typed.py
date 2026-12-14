@@ -1,4 +1,4 @@
-"""Typed native dataset and attribute routing for public HDF readers (bridge API 11).
+"""Typed native dataset and attribute routing for public HDF readers (bridge API 11 or 12).
 
 ``read(dataset, selection)`` returns exactly what ``dataset[selection]`` returns
 with h5py: same dtype (compounds included), shape, values and bits. When the
@@ -85,6 +85,11 @@ STRUCTURE_GROUPS = {
     f"{STEADY_BASE}/Steady Profiles/Lateral Structures": ("lateral_structure", "steady"),
     f"{STEADY_BASE}/Steady Profiles/Storage Areas": ("storage_area", "steady"),
 }
+# Unsteady storage areas are not a one_d structure family in the engine; their
+# identity-checked reader is structure_inventory / read_structure_series.
+UNSTEADY_STRUCTURE_GROUPS = {
+    f"{UNSTEADY_BASE}/Unsteady Time Series/Storage Areas": "storage_area",
+}
 LINE_GROUPS = {
     "Geometry/Cross Sections": ("cross_section_cut_lines", "Polyline"),
     "Geometry/River Centerlines": ("river_centerlines", "Polyline"),
@@ -113,6 +118,8 @@ XS_FIELDS = {
     "Station Elevation Values": ("station_elevation", "values"),
     "Manning's n Info": ("mannings_n", "info"),
     "Manning's n Values": ("mannings_n", "values"),
+    "Obstruction Info": ("blocked_obstructions", "info"),
+    "Obstruction Blocks": ("blocked_obstructions", "values"),
     "Ineffective Info": ("ineffective_areas", "info"),
     "Ineffective Blocks": ("ineffective_areas", "values"),
     "Deck High Info": ("deck_high", "info"),
@@ -182,10 +189,23 @@ _CACHE_LIMIT = 16
 
 
 def clear_cache(path=None):
-    resolved = None if path is None else str(Path(path).resolve())
+    from .fast_hdf import _comparable
+
+    resolved = None if path is None else _comparable(Path(path).resolve())
     with _cache_lock:
         for key in list(_cache):
-            if resolved is None or key[0] == resolved:
+            if resolved is None or _comparable(key[0]) == resolved:
+                del _cache[key]
+
+
+def clear_cache_under(root):
+    """Drop the cached results of every file inside the directory ``root``."""
+    from .fast_hdf import _comparable
+
+    prefix = _comparable(Path(root).resolve()).rstrip("\\/") + os.sep
+    with _cache_lock:
+        for key in list(_cache):
+            if _comparable(key[0]).startswith(prefix):
                 del _cache[key]
 
 
@@ -237,6 +257,12 @@ def route_for(name):
             if relative:
                 return ("structure_series", kind, mode, structure, relative)
             return ("structure_family", kind, mode, None, structure)
+    for group, family in UNSTEADY_STRUCTURE_GROUPS.items():
+        if path.startswith(group + "/"):
+            structure, _, relative = path[len(group) + 1:].partition("/")
+            if relative:
+                return ("unsteady_structure_series", family, structure, relative)
+            return ("unsteady_structure_series", family, None, structure)
     for group, mode in XS_RESULT_GROUPS.items():
         if path.startswith(group + "/"):
             return ("xs_result", mode, path[len(group) + 1:])
@@ -266,6 +292,8 @@ def route_for(name):
         return ("geometry_family", family, leaf)
     if parent == "Geometry/Junctions" and leaf in {"Attributes", "Points"}:
         return ("junctions", leaf)
+    if parent == "Geometry/IC Points" and leaf in {"Attributes", "Points"}:
+        return ("initial_condition_point_geometry", leaf)
     if parent == "Geometry/Reference Points" and leaf in {"Attributes", "Points"}:
         return ("reference_point_geometry", leaf)
     if parent == "Geometry/Cross Section Interpolation Surfaces":
@@ -503,6 +531,12 @@ def _full(module, file_path, route, dataset):
         data = _cached(file_path, ("junctions",), lambda: _engine(module, file_path, "river_junctions"))
         value = _value(data, dataset)
         return _compound(value["attributes"], dataset) if route[1] == "Attributes" else _numeric(value["points"], dataset)
+    if kind == "initial_condition_point_geometry":
+        if not hasattr(module, kind):
+            raise TypedRouteError(f"{dataset.name}: extension lacks {kind}")
+        data = _cached(file_path, ("icpoints",), lambda: _engine(module, file_path, kind))
+        value = _value(data, dataset)
+        return _compound(value["attributes"], dataset) if route[1] == "Attributes" else _numeric(value["points"], dataset)
     if kind == "reference_point_geometry":
         if not hasattr(module, "reference_point_geometry"):
             raise TypedRouteError(f"{dataset.name}: extension lacks reference_point_geometry")
@@ -533,6 +567,13 @@ def _full(module, file_path, route, dataset):
             raise TypedRouteError(f"{dataset.name}: typed structure series are rank two")
         values = _engine(module, file_path, "read_one_d_structure_series",
             skind, mode, structure, relative, (0, int(dataset.shape[0]), 1), max_bytes=budget)
+        return _numeric(values, dataset)
+    if kind == "unsteady_structure_series":
+        _, family, structure, relative = route
+        if len(dataset.shape) != 2:
+            raise TypedRouteError(f"{dataset.name}: typed structure series are rank two")
+        values = _engine(module, file_path, "read_structure_series", family, structure, relative,
+                         (0, int(dataset.shape[0]), 1), (0, int(dataset.shape[1]), 1), max_bytes=budget)
         return _numeric(values, dataset)
     if kind == "mesh_tables":
         data = _cached(file_path, ("meshtables",), lambda: _engine(module, file_path, "mesh_geometry_tables"))
@@ -575,6 +616,15 @@ def _member(module, file_path, route):
             if s["name"] == structure:
                 return any(x["relative"] == relative for x in s["series"])
         return False
+    if kind == "unsteady_structure_series":
+        _, family, structure, relative = route
+        inv = _cached(file_path, ("ustructinv", family),
+                      lambda: _engine(module, file_path, "structure_inventory", family))
+        if structure is None:
+            series = inv["family_series"]
+        else:
+            series = next((s["series"] for s in inv["structures"] if s["name"] == structure), [])
+        return any(s["relative"] == relative and s["capability"]["status"] == "supported" for s in series)
     if kind == "geometry_family":
         family = route[1]
         data = _cached(file_path, ("family2d", family), lambda: _engine(module, file_path, "geometry_family", family))
@@ -1184,7 +1234,8 @@ def read(dataset, selection=None, *, backend="auto"):
     metadata = dtype.names is None and (dtype.kind not in "iuf" or h5py.check_vlen_dtype(dtype) is not None)
     route = None if metadata or not hasattr(module, "read_xs_geometry") else route_for(dataset.name)
     if (route is not None and route[0] in {"xs_result", "one_d_summary", "structure_series",
-                                          "structure_family", "geometry_family"}
+                                          "structure_family", "unsteady_structure_series",
+                                          "geometry_family"}
             # An unsafe file (e.g. a writable handle) is never opened by the engine:
             # the route is kept so the read below refuses it with the clear
             # ``file cannot be reopened safely`` error (auto falls back to h5py).

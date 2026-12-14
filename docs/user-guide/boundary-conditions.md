@@ -50,10 +50,14 @@ The `boundaries_df` dataframe contains comprehensive metadata about each boundar
 |--------|-------------|----------------|
 | `unsteady_number` | Links to unsteady flow file (.u##) | "01", "02" |
 | `boundary_condition_number` | Sequential ID for each BC | 1, 2, 3... |
-| `river_reach_name` | River/reach name (for river BCs) | "Muncie", "Tributary" |
+| `river` | River name (for river BCs) | "White", "Fall River" |
+| `reach` | Reach name (for river BCs) | "Muncie", "Upper Reach" |
 | `river_station` | River station (for river BCs) | "10000", "5280.5" |
-| `storage_area_name` | Storage area name (for SA BCs) | "Detention Basin 1" |
-| `pump_station_name` | Pump station name (for pump BCs) | "Pump 1" |
+| `downstream_river_station` | Downstream river station (uniform lateral inflow, groundwater interflow) | "82303" |
+| `structure_name` | Structure or connection (gate and rule BCs) | "Dam" |
+| `storage_area_name` | Storage area or 2D flow area | "Sayers Res" |
+| `pump_station_name` | Pump station name (for pump BCs) | "PUMP STA #1" |
+| `river_reach_name` | Compatibility alias of `river` | "White" |
 | `bc_type` | Boundary condition type | "Flow Hydrograph", "Stage Hydrograph" |
 | `hydrograph_type` | Specific hydrograph format | "1", "2", "3" |
 | `Interval` | Time interval for data | "1HOUR", "15MIN", "1DAY" |
@@ -67,7 +71,9 @@ The `boundaries_df` dataframe contains comprehensive metadata about each boundar
 print(boundary_conditions.columns.tolist())
 # Output:
 # ['unsteady_number', 'boundary_condition_number', 'river_reach_name',
-#  'river_station', 'storage_area_name', 'pump_station_name', 'bc_type',
+#  'river', 'reach', 'river_station', 'downstream_river_station',
+#  'structure_name', 'storage_area_name', 'pump_station_name', 'area_2d',
+#  'bc_line_name', 'bc_type',
 #  'hydrograph_type', 'Interval', 'hydrograph_num_values', 'hydrograph_name',
 #  'DSS_path', ...]
 ```
@@ -168,9 +174,10 @@ station_boundaries = boundary_conditions[
     boundary_conditions['river_station'] == '10000'
 ]
 
-# Find boundaries for a specific river/reach
+# Find boundaries on a specific river and reach
 river_boundaries = boundary_conditions[
-    boundary_conditions['river_reach_name'].str.contains('Muncie', na=False)
+    (boundary_conditions['river'] == 'White')
+    & (boundary_conditions['reach'] == 'Muncie')
 ]
 
 # Find boundaries with most data points

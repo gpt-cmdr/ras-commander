@@ -139,6 +139,7 @@ class _SliceOnlyDataset:
         return self.values[key]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_temporal_maximum_reads_stored_depth_in_bounded_slices():
     values = np.array(
         [
@@ -171,6 +172,7 @@ def test_temporal_maximum_reads_stored_depth_in_bounded_slices():
     ]
 
 
+@pytest.mark.synthetic_hdf_layout
 def test_temporal_maximum_reads_wse_fallback_in_bounded_slices():
     water_surface = np.array(
         [
@@ -411,6 +413,11 @@ def test_max_depth_fails_closed_when_cell_centers_are_missing(tmp_path):
         HdfResultsMesh.get_mesh_max_depth(hdf_path)
 
 
+@pytest.mark.synthetic_hdf_layout(
+    "fixture_kwargs0-Cell-center shape",
+    "fixture_kwargs2-Cells Minimum Elevation shape",
+    "fixture_kwargs3-Water Surface shape",
+)
 @pytest.mark.parametrize(
     ("fixture_kwargs", "message"),
     [
@@ -487,20 +494,14 @@ def test_export_max_depth_raster_filters_values_and_coordinates_together(
     )
 
     captured = {}
-    original_griddata = scipy.interpolate.griddata
+    original_interpolator = scipy.interpolate.LinearNDInterpolator
 
-    def recording_griddata(*, points, values, xi, method, fill_value):
+    def recording_interpolator(points, values, **kwargs):
         captured["points"] = points.copy()
         captured["values"] = values.copy()
-        return original_griddata(
-            points=points,
-            values=values,
-            xi=xi,
-            method=method,
-            fill_value=fill_value,
-        )
+        return original_interpolator(points, values, **kwargs)
 
-    monkeypatch.setattr(scipy.interpolate, "griddata", recording_griddata)
+    monkeypatch.setattr(scipy.interpolate, "LinearNDInterpolator", recording_interpolator)
     output_path = tmp_path / "filtered.tif"
     hdf_path = tmp_path / "unused.p01.hdf"
     hdf_path.touch()
@@ -640,7 +641,7 @@ def test_export_max_depth_raster_removes_owned_temp_after_write_failure(
             writer_events.append("exited")
             return False
 
-        def write(self, values, band):
+        def write(self, values, band, **kwargs):
             writer_events.append("write")
             assert values.shape == (2, 2)
             assert band == 1

@@ -57,6 +57,7 @@ Understanding when each return type is used:
 - get_mesh_max_ws_err(): Get maximum water surface error → pd.DataFrame
 - get_mesh_max_iter(): Get maximum iteration count → gpd.GeoDataFrame
 - get_boundary_conditions_timeseries(): Get all BC timeseries → xr.Dataset
+- write_cell_subset(): Write a mapping-only child plan HDF for exact parent cells
 
 ## Private Functions
 - _get_mesh_timeseries_output_path(): Get HDF path for timeseries output
@@ -94,7 +95,9 @@ from typing import (
     Iterator,
     List,
     Literal,
+    TYPE_CHECKING,
     Optional,
+    Sequence,
     Tuple,
     Union,
     overload,
@@ -127,6 +130,12 @@ from .HdfBase import HdfBase
 from .HdfMesh import HdfMesh
 from .HdfResultView import HdfResultView, Selection
 from .HdfUtils import HdfUtils
+from ._raster_interpolation import (
+    _build_interpolator, _nearest_grid_indices, _write_interpolated_raster,
+)
+
+if TYPE_CHECKING:
+    from ._results_subset import MeshResultsSubset
 
 gpd = optional_module("geopandas", "Returning GeoDataFrame results from HdfResultsMesh")
 xr = optional_module("xarray", "Returning xarray results from HdfResultsMesh")
@@ -931,7 +940,14 @@ class HdfResultsMesh:
                         record["status"] = "native_refused"
                         record["reason"] = str(exc)
                     records.append(record)
-        return pd.DataFrame.from_records(records, columns=columns)
+        report = pd.DataFrame.from_records(records, columns=columns)
+        # pandas 3 infers a str dtype for these text columns and turns None into
+        # NaN; keep object dtype with None, as pandas 2 returns.
+        for column in ("id_dim", "reason"):
+            report[column] = pd.Series(
+                [record[column] for record in records], index=report.index, dtype=object
+            )
+        return report
 
     @staticmethod
     def _truncate_profile_line_flow_dataframe(
@@ -2728,14 +2744,13 @@ class HdfResultsMesh:
             dfs = []
             with h5py.File(hdf_path, 'r') as hdf_file:
                 crs = HdfBase.get_projection(hdf_file) if include_geometry else None
-                d2_flow_areas = hdf_file.get("Geometry/2D Flow Areas/Attributes")
-                if d2_flow_areas is None or len(d2_flow_areas) == 0:
+                mesh_names = HdfMesh._mesh_area_names(hdf_file)
+                if not mesh_names:
                     logger.debug("No 2D Flow Areas found in HDF file")
                     return empty_result(crs)
                 cell_counts = HdfResultsMesh._physical_cell_counts(hdf_file)
 
-                for d2_flow_area in read_typed(d2_flow_areas, slice(None)):
-                    mesh_name = HdfUtils.convert_ras_string(d2_flow_area[0])
+                for mesh_name in mesh_names:
 
                     # Read cell centers
                     cc_path = f"Geometry/2D Flow Areas/{mesh_name}/Cells Center Coordinate"
@@ -2906,8 +2921,10 @@ class HdfResultsMesh:
         Illinois State Water Survey. See results.py:cells_to_raster().
 
         Reads cell centers and max depth from the HDF file, interpolates onto
-        a regular grid using scipy.interpolate.griddata, and writes a COG with
-        LZW compression and overviews.
+        a regular grid using a SciPy interpolator evaluated in bounded blocks,
+        and writes a COG in windows with LZW compression and overviews. Output
+        values and interpolation queries are bounded by the window size; the
+        input mesh and GDAL write buffers still consume memory.
 
         Args:
             hdf_path (Path): Path to the HDF file.
@@ -2927,7 +2944,6 @@ class HdfResultsMesh:
         """
         import rasterio
         from rasterio.transform import from_bounds
-        from scipy.interpolate import griddata as scipy_griddata
 
         gdf = HdfResultsMesh.get_mesh_max_depth(hdf_path)
         if gdf.empty:
@@ -2964,17 +2980,9 @@ class HdfResultsMesh:
         rows = max(2, int(np.ceil((y_max - y_min) / resolution_m)) + 1)
         grid_x = np.linspace(x_min, x_max, cols)
         grid_y = np.linspace(y_max, y_min, rows)
-        gx, gy = np.meshgrid(grid_x, grid_y)
-
-        grid_vals = scipy_griddata(
-            points=xy,
-            values=values.astype(np.float64),
-            xi=(gx, gy),
-            method=method,
-            fill_value=nodata,
-        ).astype(np.float32)
-
-        grid_vals = np.where(np.isnan(grid_vals), nodata, grid_vals)
+        interpolator = _build_interpolator(
+            xy, values.astype(np.float64), method, nodata,
+        )
         transform = from_bounds(x_min, y_min, x_max, y_max, cols, rows)
 
         if owns_temporary_output:
@@ -2991,7 +2999,7 @@ class HdfResultsMesh:
                 compress="lzw", tiled=True, blockxsize=256, blockysize=256,
                 BIGTIFF="IF_SAFER",
             ) as dst:
-                dst.write(grid_vals, 1)
+                _write_interpolated_raster(dst, grid_x, grid_y, interpolator, nodata)
                 dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
                 dst.update_tags(ns="rio_overview", resampling="average")
         except Exception:
@@ -3043,7 +3051,10 @@ class HdfResultsMesh:
                 ``resolution`` is omitted.
             method: Rasterization method. ``nearest`` uses a precomputed cell
                 center nearest-neighbor lookup. ``linear`` and ``cubic`` use
-                scipy grid interpolation.
+                SciPy interpolation evaluated and written in bounded windows.
+                The mesh mask and nearest-cell indices remain in memory. Linear
+                and cubic batches reuse one triangulation within this call;
+                each timestamp retains its own values and cubic gradients.
             nodata: GeoTIFF nodata value.
 
         Returns:
@@ -3151,18 +3162,11 @@ class HdfResultsMesh:
         y_res = (y_max - y_min) / rows
         grid_x = np.linspace(x_min + x_res / 2.0, x_max - x_res / 2.0, cols)
         grid_y = np.linspace(y_max - y_res / 2.0, y_min + y_res / 2.0, rows)
-        gx, gy = np.meshgrid(grid_x, grid_y)
-        grid_points = np.column_stack([gx.ravel(), gy.ravel()])
-
-        if method == "nearest":
-            from scipy.spatial import cKDTree
-
-            tree = cKDTree(np.column_stack([x, y]))
-            _, nearest_indices = tree.query(grid_points)
-        else:
-            from scipy.interpolate import griddata as scipy_griddata
-
-            nearest_indices = None
+        points = np.column_stack([x, y])
+        nearest_indices = (
+            _nearest_grid_indices(points, grid_x, grid_y)
+            if method == "nearest" else None
+        )
 
         mesh_areas = HdfMesh.get_mesh_areas(geom_source)
         mesh_areas = mesh_areas[mesh_areas["mesh_name"] == mesh_name] if not mesh_areas.empty else mesh_areas
@@ -3228,6 +3232,7 @@ class HdfResultsMesh:
                 else None
             )
 
+            triangulation = None
             for original_value, target_time in zip(timestamp_values, target_times):
                 exact_matches = np.flatnonzero(hdf_times == target_time)
                 if len(exact_matches):
@@ -3257,19 +3262,17 @@ class HdfResultsMesh:
                         f"({len(cell_points)}) for mesh '{mesh_name}'"
                     )
 
-                if method == "nearest":
-                    grid_values = values[nearest_indices].reshape(rows, cols)
-                else:
-                    grid_values = scipy_griddata(
-                        points=np.column_stack([x, y]),
-                        values=values.astype(np.float64),
-                        xi=(gx, gy),
-                        method=method,
-                        fill_value=nodata,
-                    ).astype(np.float32)
-                    grid_values = np.where(np.isnan(grid_values), nodata, grid_values)
+                interpolator = None
+                if method != "nearest":
+                    if len(timestamp_values) > 1 and triangulation is None:
+                        from scipy.spatial import Delaunay
 
-                grid_values = np.where(mesh_mask, grid_values, nodata).astype(np.float32)
+                        triangulation = Delaunay(points)
+                    interpolator = _build_interpolator(
+                        points, values.astype(np.float64), method, nodata,
+                        triangulation=triangulation,
+                    )
+
                 safe_label = _safe_timestamp_label(original_value, target_time)
                 raster_path = output_dir / f"Depth ({safe_label}).hdf.tif"
 
@@ -3287,7 +3290,12 @@ class HdfResultsMesh:
                     compress="lzw",
                     BIGTIFF="IF_SAFER",
                 ) as dst:
-                    dst.write(grid_values, 1)
+                    _write_interpolated_raster(
+                        dst, grid_x, grid_y, interpolator, nodata,
+                        mesh_mask=mesh_mask,
+                        nearest_values=values if method == "nearest" else None,
+                        nearest_indices=nearest_indices,
+                    )
                     dst.update_tags(
                         mesh_name=mesh_name,
                         timestamp=target_time.strftime("%d%b%Y %H:%M:%S"),
@@ -3929,16 +3937,15 @@ class HdfResultsMesh:
         in both layouts.
         """
         start_time = HdfBase.get_simulation_start_time(hdf_file)
-        d2_flow_areas = hdf_file.get("Geometry/2D Flow Areas/Attributes")
-        if d2_flow_areas is None:
+        mesh_names = HdfMesh._mesh_area_names(hdf_file)
+        if not mesh_names:
             logger.debug("No 2D Flow Areas found in HDF file")
             return pd.DataFrame()
         cell_counts = HdfResultsMesh._physical_cell_counts(hdf_file)
 
         frames = []
         combined_attrs = {}
-        for d2_flow_area in read_typed(d2_flow_areas, slice(None)):
-            mesh_name = HdfUtils.convert_ras_string(d2_flow_area[0])
+        for mesh_name in mesh_names:
             try:
                 group = HdfResultsMesh.get_mesh_summary_output_group(
                     hdf_file,
@@ -3958,7 +3965,7 @@ class HdfResultsMesh:
             value_column = var.lower().replace(" ", "_")
             if data.ndim == 2 and data.shape[0] == 2:
                 frame = pd.DataFrame({
-                    "mesh_name": [mesh_name] * data.shape[1],
+                    "mesh_name": HdfUtils._repeat_text(mesh_name, data.shape[1]),
                     id_column: range(data.shape[1]),
                     value_column: data[0, :],
                     f"{value_column}_time": (
@@ -3972,7 +3979,7 @@ class HdfResultsMesh:
                 })
             elif data.ndim == 1:
                 frame = pd.DataFrame({
-                    "mesh_name": [mesh_name] * len(data),
+                    "mesh_name": HdfUtils._repeat_text(mesh_name, len(data)),
                     id_column: range(len(data)),
                     value_column: data,
                 })
@@ -4115,18 +4122,25 @@ class HdfResultsMesh:
                 geometry = HdfMesh.get_mesh_cell_points(hdf_file)
                 id_column = "cell_id"
             if not geometry.empty:
-                values = values.merge(
-                    geometry[["mesh_name", id_column, "geometry"]],
-                    on=["mesh_name", id_column],
-                    how="left",
-                )
+                rows = HdfResultsMesh._geometry_rows(values, geometry, id_column)
+                if rows is not None:
+                    # Same rows, values and geometry as the left merge below,
+                    # without hashing the keys.
+                    values = values.reset_index(drop=True)
+                    values["geometry"] = geometry["geometry"].array.take(rows)
+                else:
+                    values = values.merge(
+                        geometry[["mesh_name", id_column, "geometry"]],
+                        on=["mesh_name", id_column],
+                        how="left",
+                    )
             else:
                 values["geometry"] = None
 
             result = GeoDataFrame(values, geometry="geometry")
             crs = HdfBase.get_projection(hdf_file)
             if crs:
-                result.set_crs(crs, inplace=True)
+                result.set_crs(HdfUtils._to_crs(crs), inplace=True)
             result.attrs.update(attrs)
             logger.debug("Processed %s rows of summary output data", len(result))
             return result
@@ -4137,6 +4151,46 @@ class HdfResultsMesh:
             reraise_required(e)
             logger.error(f"Error processing summary output data: {e}")
             raise ValueError(f"Error processing summary output data: {e}")
+
+    @staticmethod
+    def _geometry_rows(values: pd.DataFrame, geometry, id_column: str) -> Optional[np.ndarray]:
+        """Geometry row of every value row, or None to use the key merge.
+
+        A left merge on ``(mesh_name, id)`` keeps the value rows in order and
+        takes the single geometry row with the same key. When the geometry
+        frame is, per mesh, one contiguous block with IDs ``0..n-1`` (as the
+        mesh geometry readers build it), that row is the block start plus the
+        ID. Every value key must be found; anything else returns None.
+        """
+        right_names = geometry["mesh_name"].to_numpy()
+        right_ids = geometry[id_column].to_numpy()
+        left_names = values["mesh_name"].to_numpy()
+        left_ids = values[id_column].to_numpy()
+        if (right_ids.dtype.kind not in "iu" or left_ids.dtype.kind not in "iu"
+                or right_names.dtype != object or left_names.dtype != object
+                or not len(right_names) or not len(left_names)):
+            return None
+        starts = np.flatnonzero(np.r_[True, right_names[1:] != right_names[:-1]])
+        block_names = right_names[starts]
+        if not all(type(name) is str for name in block_names) or len(set(block_names)) != len(block_names):
+            return None
+        sizes = np.diff(np.r_[starts, len(right_names)])
+        expected = np.arange(len(right_ids)) - np.repeat(starts, sizes)
+        if not np.array_equal(right_ids, expected):
+            return None
+        block = {name: index for index, name in enumerate(block_names)}
+        left_starts = np.flatnonzero(np.r_[True, left_names[1:] != left_names[:-1]])
+        left_sizes = np.diff(np.r_[left_starts, len(left_names)])
+        indices = []
+        for name in left_names[left_starts]:
+            if type(name) is not str or name not in block:
+                return None
+            indices.append(block[name])
+        indices = np.repeat(np.asarray(indices, dtype=np.int64), left_sizes)
+        ids = left_ids.astype(np.int64, copy=False)
+        if (ids < 0).any() or (ids >= sizes[indices]).any():
+            return None
+        return starts[indices] + ids
 
     @staticmethod
     def get_mesh_summary_output_group(hdf_file: h5py.File, mesh_name: str, var: str) -> Union[h5py.Group, h5py.Dataset]:
@@ -4510,3 +4564,106 @@ class HdfResultsMesh:
             reraise_required(e)
             logger.error(f"Error getting all boundary conditions timeseries: {str(e)}")
             return xr.Dataset()
+
+    @staticmethod
+    @log_call
+    def write_cell_subset(
+        parent_plan_hdf: Union[str, Path, int],
+        child_plan_hdf: Union[str, Path],
+        parent_cell_ids: Union[Sequence[int], np.ndarray],
+        mesh_name: str,
+        *,
+        output_rows: Optional[Union[Sequence[int], np.ndarray]] = None,
+        overwrite: bool = False,
+        ras_object=None,
+    ) -> "MeshResultsSubset":
+        """Write a mapping-only child plan HDF that keeps exact parent cells.
+
+        The child holds one 2D area made of the selected physical parent cells
+        with their faces and facepoints unchanged, and one ghost cell per new
+        perimeter face. Topology comes from the builder used by
+        ``GeomMesh.apply_cell_subset``, so child cell and face IDs match an
+        exact-subset child geometry built from the same parent cell IDs.
+
+        Results are optional. When the parent has them, 2D time series are
+        copied for ``output_rows`` and summary maxima/minima are copied whole.
+        Ghost cells take the value of the dropped parent neighbour across the
+        cut. Face results measured along the face normal are negated on faces
+        whose orientation was reversed; unclassified face datasets are left
+        out when any face is reversed. Meteorology, boundary condition lines,
+        1D, storage area and structure elements, other 2D areas,
+        infiltration/land cover tables and solver diagnostics are left out and
+        listed in ``dropped``. Event Conditions other than Meteorology are
+        copied unchanged.
+
+        The child is for stored-map generation and review only; it is not a
+        simulation input and establishes no hydraulic validity. Qualified for
+        HEC-RAS 6.6 plan HDFs.
+
+        Args:
+            parent_plan_hdf: Read-only HEC-RAS 6.6 plan HDF (``.p##.hdf``),
+                or a plan number (``2``, ``"02"`` or ``"p02"``) resolved through
+                ``ras_object.plan_df``.
+            child_plan_hdf: New child plan HDF path; its folder must exist.
+            parent_cell_ids: Explicit zero-based physical parent cell IDs. The
+                selection must form one region without holes or pinch points;
+                it is never expanded or repaired.
+            mesh_name: Exact parent 2D area name.
+            output_rows: Zero-based rows of the parent ``Unsteady Time Series``
+                to keep, in the given order. ``None`` keeps every row.
+            overwrite: Replace an existing child file.
+            ras_object: Project used to resolve a plan number. Defaults to the
+                global ``ras``. Not used when a path is given.
+
+        Returns:
+            MeshResultsSubset with parent and child hashes, counts, the
+            child-to-parent cell/face index arrays, reversed faces, the CCW
+            perimeter ring and the dropped HDF paths. ``to_dict()`` gives a
+            ``ras-mesh-results-subset/v1`` record without the index arrays.
+
+        Raises:
+            ValueError: Unsupported parent file, version, area, selection or rows.
+            FileExistsError: The child exists and ``overwrite`` is False.
+            RuntimeError: Readback fails or the parent changes while writing.
+
+        Example:
+            >>> sub = HdfResultsMesh.write_cell_subset(
+            ...     "parent/Model.p02.hdf", "child/Model.p02.hdf",
+            ...     parent_cell_ids=ids, mesh_name="Area", output_rows=[198, 201])
+            >>> sub.to_dict()["physical_cell_count"]
+        """
+        from ._results_subset import _write_cell_subset_results
+
+        if isinstance(parent_plan_hdf, (int, np.integer)) or (
+            isinstance(parent_plan_hdf, str)
+            and re.fullmatch(r"p?\d{1,2}", parent_plan_hdf.strip(), re.IGNORECASE)
+        ):
+            parent_plan_hdf = HdfResultsMesh._resolve_plan_number_hdf(
+                parent_plan_hdf, ras_object
+            )
+
+        return _write_cell_subset_results(
+            parent_plan_hdf,
+            child_plan_hdf,
+            parent_cell_ids,
+            mesh_name,
+            output_rows,
+            overwrite,
+        )
+
+    @staticmethod
+    def _resolve_plan_number_hdf(plan_number, ras_object=None) -> Path:
+        """Resolve a plan number to its results HDF through ``plan_df``."""
+        from ..RasPrj import ras as global_ras
+
+        ras_obj = ras_object or global_ras
+        ras_obj.check_initialized()
+        number = int(str(plan_number).strip().lower().lstrip("p"))
+        plan_df = ras_obj.plan_df
+        rows = plan_df[plan_df["plan_number"].astype(str).str.lstrip("0") == str(number)]
+        if rows.empty:
+            raise ValueError(f"Plan {plan_number!r} not found in plan_df")
+        hdf_path = rows.iloc[0].get("HDF_Results_Path")
+        if hdf_path is None or pd.isna(hdf_path):
+            raise FileNotFoundError(f"Plan {plan_number!r} has no results HDF")
+        return Path(str(hdf_path))

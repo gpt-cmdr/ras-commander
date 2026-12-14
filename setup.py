@@ -9,13 +9,50 @@ from pathlib import Path
 # (manylinux_2_28) and macOS arm64, so the marker limits the dependency to those
 # platforms and pip never tries to compile the Rust source distribution
 # elsewhere. Where the extension is not installed, every read uses h5py.
-FAST_HDF_REQUIREMENT = 'ras-commander-fast-hdf>=0.2,<0.3'
+FAST_HDF_REQUIREMENT = 'ras-commander-fast-hdf>=0.5.0,<0.6'
+FAST_MAP_REQUIREMENT = 'ras-commander-fast-map>=0.23.0,<0.24'
+FAST_MAP_WHEEL_MARKER = (
+    '(platform_system == "Windows" and platform_machine == "AMD64")'
+    ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+)
 FAST_HDF_WHEEL_MARKER = (
     'platform_python_implementation == "CPython" and ('
     '(platform_system == "Windows" and platform_machine == "AMD64")'
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     ' or (platform_system == "Darwin" and platform_machine == "arm64"))'
 )
+# The native DSS engine (FAST-DSS) is optional: the default DSS backend is
+# "java". Release 0.1.2 is published as abi3 wheels for CPython 3.10+ on
+# Windows x64 and Linux x86_64/aarch64 (manylinux and musllinux) only, so the
+# marker keeps pip from compiling the Rust source distribution elsewhere.
+# There are no macOS wheels; macOS users can build it from the sdist with
+# `pip install ras-commander-fast-dss` and a Rust toolchain.
+FAST_DSS_REQUIREMENT = 'ras-commander-fast-dss>=0.1.2,<0.2'
+# taudem-fast (Rust TauDEM) is RasTauDem's default engine. Its wheels carry the
+# executable for Windows x64 and Linux x86_64 only (no sdist), so the marker
+# matches FAST_MAP_WHEEL_MARKER. Elsewhere RasTauDem uses C++ TauDEM.
+TAUDEM_FAST_REQUIREMENT = 'taudem-fast>=0.1.1,<0.2'
+FAST_DSS_WHEEL_MARKER = (
+    'platform_python_implementation == "CPython" and ('
+    '(platform_system == "Windows" and platform_machine == "AMD64")'
+    ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+    ' or (platform_system == "Linux" and platform_machine == "aarch64"))'
+)
+FAST_DSS_DEPENDENCY = f'{FAST_DSS_REQUIREMENT}; {FAST_DSS_WHEEL_MARKER}'
+# The opt-in mesh engine (fast-mesh) is an optional external executable
+# that RAS Commander drives as a subprocess; HEC-RAS stays the default mesh
+# engine. Release 0.1.1 is published on PyPI as wheels for Windows x64 and
+# Linux x86_64 (manylinux_2_28), so the marker keeps pip from requesting a
+# source build on unsupported platforms. With FAST_MESH_PUBLISHED = True, the
+# broad ``full``/``all`` extras also include the wheel on supported platforms.
+FAST_MESH_REQUIREMENT = 'ras-commander-fast-mesh>=0.1.1,<0.2'
+FAST_MESH_WHEEL_MARKER = (
+    '(platform_system == "Windows" and platform_machine == "AMD64")'
+    ' or (platform_system == "Linux" and platform_machine == "x86_64")'
+)
+FAST_MESH_DEPENDENCY = f'{FAST_MESH_REQUIREMENT}; {FAST_MESH_WHEEL_MARKER}'
+FAST_MESH_PUBLISHED = True
+FAST_MESH_IN_BROAD_EXTRAS = [FAST_MESH_DEPENDENCY] if FAST_MESH_PUBLISHED else []
 
 # Keep the default installation import-safe and suitable for inventory/HDF work.
 # Feature groups are additive so batch runners can install only what they use.
@@ -24,14 +61,16 @@ CORE_DEPENDENCIES = [
     'numpy',
     'pandas',
     f'{FAST_HDF_REQUIREMENT}; {FAST_HDF_WHEEL_MARKER}',
+    f'{TAUDEM_FAST_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
 ]
 
 COMPUTE_DEPENDENCIES = [
-    'psutil>=5.6.6',  # Process supervision and the default dialog watchdog
+    'psutil>=5.7.0',  # Process supervision and the default dialog watchdog
     'pywin32>=227; sys_platform == "win32"',  # Windows dialog watchdog primitives
 ]
 
 FULL_FEATURE_DEPENDENCIES = [
+    f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
     'requests',
     'tqdm',
     'scipy',
@@ -40,6 +79,7 @@ FULL_FEATURE_DEPENDENCIES = [
     'matplotlib',
     'shapely>=2.0',
     'rasterio',
+    'affine>=3',  # ras_commander.fim composes transforms with Affine @ Affine
     'rioxarray',
     'cfgrib>=0.9.10',
     'eccodes>=2.28',
@@ -83,7 +123,7 @@ class CustomBuildPy(build_py):
 
 setup(
     name="ras-commander",
-    version="0.108.1",
+    version="0.126.0",
     packages=find_packages(include=['ras_commander', 'ras_commander.*']),
     include_package_data=True,
     package_data={
@@ -108,15 +148,39 @@ setup(
     python_requires='>=3.10',
     author="William M. Katzenmeyer, P.E., C.F.M.",
     author_email="info@clbengineering.com",
-    description="A Python library for automating HEC-RAS 6.x operations",
+    description="A Python library for automating HEC-RAS 5.x-7.x operations",
     long_description=open('README.md').read(),
     long_description_content_type="text/markdown",
     url="https://github.com/gpt-cmdr/ras-commander",
+    license="MIT",
+    # Ship the MIT license and third-party notices in the wheel's .dist-info/licenses.
+    license_files=[
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "ras_commander/fim/THIRD_PARTY_NOTICES.md",
+    ],
+    classifiers=[
+        "Development Status :: 4 - Beta",
+        "Intended Audience :: Science/Research",
+        "Intended Audience :: Developers",
+        "Operating System :: Microsoft :: Windows",
+        "Operating System :: POSIX :: Linux",
+        "Operating System :: MacOS",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Topic :: Scientific/Engineering",
+        "Topic :: Scientific/Engineering :: Hydrology",
+        "Topic :: Scientific/Engineering :: GIS",
+    ],
     project_urls={
         "Documentation": "https://rascommander.info/ras/",
         "AI Agent Guide": "https://rascommander.info/ras/llms.txt",
         "Citation": "https://rascommander.info/ras/cite/",
         "Changelog": "https://rascommander.info/ras/development/release-notes/",
+        "Issue Tracker": "https://github.com/gpt-cmdr/ras-commander/issues",
         "Source": "https://github.com/gpt-cmdr/ras-commander",
     },
     cmdclass={
@@ -138,7 +202,7 @@ setup(
         'execution': COMPUTE_DEPENDENCIES,
         # Preserve the historical default feature dependency surface for
         # users who need every ras-commander module.
-        'full': FULL_FEATURE_DEPENDENCIES + COMPUTE_DEPENDENCIES,
+        'full': FULL_FEATURE_DEPENDENCIES + COMPUTE_DEPENDENCIES + FAST_MESH_IN_BROAD_EXTRAS,
         # Remote execution backends (PsExec worker has no extra deps)
         'remote': [],  # Base remote - PsExec only, no additional deps
         'remote-docker': ['docker>=6.0'],
@@ -150,14 +214,20 @@ setup(
         # GUI automation and screenshot capture (Windows only)
         'gui': [
             'Pillow>=9.0',
-            'psutil>=5.6.6',
+            'psutil>=5.7.0',
             'comtypes>=1.4.0; sys_platform == "win32"',
         ],
-        # Optional ras2fim-2D FIM mapping (RasFim). The ras2fim-batch engine
-        # executable is separate and is never installed by this extra.
-        'fim': ['scipy', 'geopandas', 'shapely>=2.0', 'rasterio', 'pyproj'],
+        # Optional mapping engine and Python preparation/delivery stack.
+        # Runtime calls never download or compile the engine.
+        'fast-map': [f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],
+        # Experimental Rust mesh engine (PyPI wheels on Windows x64 and Linux
+        # x86_64; see FAST_MESH_PUBLISHED). HEC-RAS remains the default mesh
+        # engine.
+        'fast-mesh': [FAST_MESH_DEPENDENCY],
+        'fim': ['scipy', 'geopandas', 'shapely>=2.0', 'rasterio', 'affine>=3', 'pyproj',
+                f'{FAST_MAP_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}'],
         # USGS gauge data integration
-        'usgs': ['dataretrieval>=1.0'],
+        'usgs': ['dataretrieval>=1.4'],
         # FEMA eBFE archives that use Deflate64 compression (ZIP method 9).
         # Upstream publishes wheels only through CPython 3.10; keep this out of
         # the broad ``all`` extra so current Python installs do not require an
@@ -188,7 +258,7 @@ setup(
             'eccodes>=2.28',
             'pyproj',
             'aiohttp',
-            'dataretrieval>=1.0',
+            'dataretrieval>=1.4',
             'zarr>=2.14.0',
             's3fs>=2023.0.0',
             'netCDF4>=1.6.0',
@@ -198,17 +268,22 @@ setup(
         # polyline profile queries for velocity, WSE, flow, time-series,
         # pipe-network, and plan-difference renderers (Windows HEC-RAS install required)
         'mesh': ['pythonnet>=3.0.5'],
-        # DSS file operations (requires Java JRE/JDK 8+)
-        'dss': ['pyjnius'],
-        # Native direct NumPy -> DSS7 grids, without Java/Vortex (optional wheels).
-        'dss-native': ['pydsstools>=3.1.0,<4', 'pyproj', 'affine'],
+        # DSS file operations. The default "java" backend needs pyjnius and a
+        # Java JRE/JDK 8+; the optional native engine (FAST-DSS) serves the
+        # "native" and "shadow" backends without Java.
+        'dss': ['pyjnius', FAST_DSS_DEPENDENCY],
+        # pydsstools writes NumPy grids directly to DSS7 for
+        # write_precip_grid_arrays on the "java" backend; FAST-DSS serves the
+        # "native" backend.
+        'dss-native': ['pydsstools>=3.1.0,<4', 'pyproj', 'affine',
+                       FAST_DSS_DEPENDENCY],
         # Everything (all optional dependencies)
         'all': FULL_FEATURE_DEPENDENCIES + COMPUTE_DEPENDENCIES + [
             'paramiko>=3.0',
             'docker>=6.0',
             'Pillow>=9.0',
             'comtypes>=1.4.0; sys_platform == "win32"',
-            'dataretrieval>=1.0',
+            'dataretrieval>=1.4',
             'zarr>=2.14.0',
             's3fs>=2023.0.0',
             'netCDF4>=1.6.0',
@@ -221,7 +296,8 @@ setup(
             'aiohttp',
             'pythonnet>=3.0.5',
             'pyjnius',
-        ],
+            FAST_DSS_DEPENDENCY,
+        ] + FAST_MESH_IN_BROAD_EXTRAS,
     })
 
 """

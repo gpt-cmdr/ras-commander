@@ -14,8 +14,8 @@ native solver-ready artifacts for one unsteady plan per allocation.
   and an immutable `container_identity` shared by the site and requests.
 - An image with Python, the portable executor
   (`ras_commander.remote.execute_request`), and the requested HEC-RAS runtime.
-  For Windows HEC-RAS under Wine, build the
-  [Wine executor image](apptainer-images.md#wine-executor-image), which sets the
+  For Windows HEC-RAS under Wine, pull the published
+  [Wine executor SIF](apptainer-images.md#use-a-local-or-cached-image), which sets the
   Wine seed, Windows Python, and CPU-shim variables described in
   [Portable Plan Execution](../api/remote.md#portable-plan-execution).
 - Slurm commands and Apptainer on the cluster. The allocation launcher needs
@@ -23,10 +23,10 @@ native solver-ready artifacts for one unsteady plan per allocation.
 - For SSH mode, verified SSH access and rsync or scp on the transfer hosts.
   Remote scratch and the SIF must be visible to login and compute nodes.
 
-The [published Wine/native pairs](container-images.md) are qualified for
-`RasDocker`; the Wine pre-compute image by itself is not a portable executor.
-Derive an executor from it as described in [Apptainer images](apptainer-images.md)
-rather than substituting an image by name.
+Use the `wine-executor` role from the [published catalog](container-images.md)
+for portable requests. The `wine-precompute` image is the Docker preprocessing
+controller and does not expose the portable executor entry point. Custom executor
+builds are described in [Apptainer images](apptainer-images.md#wine-executor-image).
 
 !!! info "Production evidence"
     CLB ran 436 one-core HEC-RAS 6.6 steady requests through `RasSlurm` (ras-commander
@@ -104,13 +104,25 @@ site = SlurmSiteConfig(
     slurm_memory="3G",  # Per-request step limit; pool mode reserves this times slots.
     time_limit="02:00:00",
     node_scratch_root="/scratch",  # Node-local disk for each step's private /tmp.
-    # Add account, partition, qos, and modules required by your site.
+    # Add account, partition, qos, cluster, exclude, nice, and modules
+    # required by your site.
 )
 submission = RasSlurm.render_submission(
     [request_path], "submissions/reach-001", site=site,
 )
 print(submission.submission_directory)
 ```
+
+Scheduling policy is fixed when the job is submitted. `partition`, `account`,
+`qos`, `cluster`, `exclude` (a Slurm node list such as `n04,gpu[1-2]`), `nice`,
+and `time_limit` are written as `#SBATCH` directives in `submit.sbatch`, so
+none of them has to be applied to a job that may already be running.
+`cluster` names one cluster (not `all`); it is also passed to `sbatch`,
+`sacct`, `squeue`, and `scancel` as `--clusters`.
+`sbatch_executable` and the other scheduler commands accept a command name or a
+safe absolute POSIX path, such as a site `sbatch` wrapper. The client-side
+commands (`sbatch`, `sacct`, `squeue`, `scancel`) also accept a drive-absolute
+Windows path with the local transport.
 
 Rendering creates self-contained `bundles/`, `slurm_batch.json`,
 `portable_slurm_launcher.py`, `submit.sbatch`, and `slurm_submission.json`.

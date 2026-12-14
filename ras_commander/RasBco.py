@@ -17,9 +17,18 @@ import subprocess
 import time
 import re
 from .LoggingConfig import get_logger
+from ._time_budget import validate_time_limit
 from ._ras_text import _write_ras_text
 
 logger = get_logger(__name__)
+
+# Errors from a probe that mean the probe itself is wrong (a bad signature, a
+# missing attribute, an undefined name), not that the observed process is in a
+# transient state. These are raised to the caller instead of being logged once
+# and ignored: a probe that fails on every poll would otherwise disable its
+# readiness signal silently. Process-owning callers stop their launch in a
+# ``finally`` block, so raising does not leave HEC-RAS running.
+_PROBE_PROGRAMMING_ERRORS = (TypeError, AttributeError, NameError)
 
 
 @dataclass
@@ -42,13 +51,20 @@ class BcoMonitor:
         project_name: Project name (without extension)
         signal_string: String to detect in .bco for early termination
         check_interval: Seconds between .bco file polls (default: 0.5)
-        max_wait_seconds: Maximum wait time before timeout (default: 300)
+        max_wait_seconds: Optional maximum wait time in seconds. ``None``
+            (default) sets no time limit; monitoring ends when the signal
+            appears, the process exits, or a blocking condition is found.
         message_callback: Optional callback for new messages
         blocking_condition: Optional callback returning a diagnostic when a
             known modal condition prevents progress
         alternate_signal_condition: Optional callback for an equivalent,
             job-scoped readiness signal when the .bco file remains empty
         alternate_signal_description: Human-readable alternate signal name
+
+    A probe that raises ``TypeError``, ``AttributeError`` or ``NameError`` is
+    treated as a programming error: it is logged at ERROR and re-raised from
+    :meth:`monitor_until_signal`. Other probe exceptions are logged once as a
+    warning and the probe is retried on the next poll.
 
     Example:
         >>> monitor = BcoMonitor(
@@ -67,7 +83,7 @@ class BcoMonitor:
     project_name: str
     signal_string: str = "Starting Unsteady Flow Computations"
     check_interval: float = 0.5
-    max_wait_seconds: float = 300.0
+    max_wait_seconds: Optional[float] = None
 
     # Optional callback for streaming messages
     message_callback: Optional[Callable[[str], None]] = None
@@ -89,6 +105,11 @@ class BcoMonitor:
 
     def __post_init__(self):
         """Initialize paths and validate configuration."""
+        # None means no time limit; reject invalid explicit limits up front
+        # rather than reporting an immediate (or never-ending) timeout later.
+        self.max_wait_seconds = validate_time_limit(
+            self.max_wait_seconds, "max_wait_seconds"
+        )
         self.bco_file = self.project_path / f"{self.project_name}.bco{self.plan_number}"
         logger.debug(f"BcoMonitor initialized for {self.bco_file.name}")
 
@@ -163,7 +184,11 @@ class BcoMonitor:
             - File is read incrementally to minimize I/O overhead
         """
         self.execution_start_time = time.time()
-        deadline = time.monotonic() + float(self.max_wait_seconds)
+        deadline = (
+            float("inf")
+            if self.max_wait_seconds is None
+            else time.monotonic() + float(self.max_wait_seconds)
+        )
 
         logger.info(f"Monitoring {self.bco_file.name} for '{self.signal_string}' signal...")
 
@@ -191,6 +216,12 @@ class BcoMonitor:
             if self.blocking_condition is not None:
                 try:
                     blocked_reason = self.blocking_condition()
+                except _PROBE_PROGRAMMING_ERRORS as e:
+                    logger.error(
+                        f"Blocking-condition probe raised {type(e).__name__}, "
+                        f"a programming error; stopping the monitor: {e}"
+                    )
+                    raise
                 except Exception as e:
                     if not self._blocking_probe_error_logged:
                         logger.warning(f"Blocking-condition probe failed: {e}")
@@ -204,6 +235,12 @@ class BcoMonitor:
             if self.alternate_signal_condition is not None:
                 try:
                     alternate_detected = self.alternate_signal_condition()
+                except _PROBE_PROGRAMMING_ERRORS as e:
+                    logger.error(
+                        f"Alternate signal probe raised {type(e).__name__}, "
+                        f"a programming error; stopping the monitor: {e}"
+                    )
+                    raise
                 except Exception as e:
                     if not self._alternate_probe_error_logged:
                         logger.warning(f"Alternate signal probe failed: {e}")

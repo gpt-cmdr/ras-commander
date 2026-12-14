@@ -31,6 +31,31 @@ uv pip install -e ".[precip]"
 
 DSS product conversion may additionally need HEC-Vortex, HEC-MetVue, or the optional dependencies listed in the product notebook.
 
+`PrecipMrms.to_dss` runs HEC-Vortex by default. The `backend` argument selects the optional `ras-commander-fast-dss` importer (FAST-DSS), which needs no Java or HEC-Vortex install. Install it first with `pip install ras-commander-fast-dss` (published on PyPI from 0.1.0; see [Installation](../native-engine.md#dss-installation)):
+
+```python
+from ras_commander.precip import PrecipMrms
+
+PrecipMrms.to_dss(grib_files, "storm.dss", clip_shp="basin.shp", backend="native")
+```
+
+The native route writes one-hour QPE only, each record PER-CUM with a one-hour period in its D and E parts. Other durations raise `DssUnsupportedRecordError` and write nothing. MRMS GRIB2 states an instant, so the file gives no period for them. `backend="shadow"` returns HEC-Vortex's output and compares it with the native result on a temporary copy, logging any difference.
+
+The HEC-Vortex route refuses the same durations (15M and 03H to 72H) by default, with a `ValueError` and nothing written. HEC-Vortex 0.13.3 stored them as PRECIPITATION, MM, INST-VAL with a D part only, and HEC-HMS has read this shape as no rain. To write that shape anyway, on the `java` and `shadow` backends only:
+
+```python
+PrecipMrms.to_dss(grib_files, "storm.dss", product="MultiSensor_QPE_24H_Pass2_00.00", allow_instantaneous_precip=True)
+```
+
+The call logs a warning. These rules apply to MRMS QPE: a file name, a stated variable or a non-default `product` that names one. Another GRIB2 with its variable stated, such as HRRR, goes to HEC-Vortex as before. `VortexCli.import_gridded` called directly is not guarded by any of this, as it is a general converter.
+
+Further points on this route:
+
+- **File names.** HEC-Vortex gives a one-hour period when the whole lower-cased file name matches `.*gaugecorr.*qpe.*01h.*grib2`, or the same with `radaronly` or `multisensor`. A one-hour MRMS file named `storm.grib2` or `RadarOnly_QPE_01H.grib2.backup` was stored as INST-VAL, so it is refused too. Keep the archive names. A duration elsewhere in a name is a label: `24H_RadarOnly_QPE_01H.grib2` is a one-hour file.
+- **Conflicting durations.** If a file's name would get a one-hour period while its accumulation is stated to be otherwise, the call is refused, and `allow_instantaneous_precip=True` does not change that. HEC-Vortex stamped a real 24H file renamed `01H`, with its own variable stated, with a one-hour period on the 24-hour total. The override allows instantaneous output, not relabelling a depth.
+- **What cannot be detected without the wheel.** With the `ras-commander-fast-dss` wheel, each file's own variables are read before Vortex starts. Without it, a conflict shows only through the product, the file name or a stated variable. So a 24H file renamed `01H`, with no variable stated, passes the check, unless it is RadarOnly. HEC-Vortex 0.13.3 then found no matching variable and raised `RuntimeError` with no file written. Without the wheel, a non-MRMS file with no variable stated counts as the default MRMS selection and is refused, so state its variable.
+- **RadarOnly variable name.** With no variable stated, the name is read through HEC-Vortex, which starts Java to list the first and last files, then through the wheel. If neither can list the file, `RadarOnly_QPE_<hours>H_altitude_above_msl` is used, which every public file inspected holds, and the warning gives the reader's reason. An import that then fails says that the listing failed earlier.
+
 ## Check version and route qualification
 
 ```python
@@ -63,7 +88,10 @@ Met BC=Air Pressure|Mode=Constant
 
 The API also keeps the complete `Met BC=` block contiguous and immediately
 after the top-level meteorology headers. This applies equally to imported
-raster, GeoTIFF/GRIB translation, and DSS configuration. It does not remove the
+raster, GeoTIFF/GRIB translation, and DSS configuration. Constant precipitation
+has the same requirement in HEC-RAS 6.6 and 7.0.1, so
+`set_constant_precipitation()` and `set_met_precipitation_mode("Constant")`
+complete the same records. It does not remove the
 need to inspect HEC-RAS runtime messages: a zero exit code alone is not proof
 that event conditions were accepted.
 
@@ -75,7 +103,24 @@ remains documentation-backed. `netcdf_hdf_qualification` and
 receipt can mean either a blocked qualification run or an unresolved version;
 inspect `hec_ras_version` and the accompanying warnings.
 
-WPC QPF GRIB2 compression is not accepted by native HEC-RAS import through 7.0.1. Use DSS translation as demonstrated in notebook 926. `qpkit 0.1.0`'s `QPFGridOptions.extents` path produced an undersized 2-by-2 grid during qualification, so the notebook crops each source GRIB in its native projection, reopens and verifies it, and calls `kit.qpf_dss.write()` without `extents`. Generic GRIB ingestion requires an installed GDAL reader capable of decoding the selected bands and a grid meeting the requirements below.
+WPC QPF GRIB2 compression is not accepted by native HEC-RAS import through 7.0.1. Translate it to DSS with `RasDssGrid.import_gridded`, as notebook 926 does (see below). Notebook 926 previously used `qpkit` 0.1.0 on GDAL crops of the WPC files; on its committed cycle those grids left 126 cells missing in every frame, so that route failed spatial qualification and is kept only as a disclosed comparison. Generic GRIB ingestion requires an installed GDAL reader capable of decoding the selected bands and a grid meeting the requirements below.
+
+### WPC QPF to DSS with FAST-DSS
+
+The FAST-DSS gridded importer decodes WPC's published GRIB2 itself, so the DSS translation needs neither `qpkit` nor HEC-Vortex, Java or GDAL. Pass the downloaded `p06m_<cycle>f<hour>.grb` files with the `total_precipitation` product (or the variable `list_variables()` reports, `Total_precipitation_surface_layer_6_Hour_Accumulation`) and an SHG envelope around the model:
+
+```python
+from ras_commander_fast_dss import gridded
+
+result = gridded.import_gridded(
+    wpc_files, "wpc_qpf.dss", product="total_precipitation",
+    envelope=(1494000, 2120000, 1564000, 2188000),   # SHG metres: west, south, east, north
+    target_crs="SHG", cell_size=2000, method="bilinear",
+    parts={"A": "SHG", "B": "BALD_EAGLE", "F": "WPC-QPF"},
+)
+```
+
+Each forecast file becomes one `PER-CUM` record in millimetres whose D and E parts state its six-hour window. On the 2026-11-07 00Z cycle (f006 to f168), this wrote the 28 records with consecutive six-hour windows. `envelope_crs` takes WKT, not an EPSG code, so state the envelope in the target CRS, as above. Then attach the DSS with `RasUnsteady.configure_gridded_dss_precipitation()` and review the precomputed forcing. Notebook 926 runs this route through `RasDssGrid.import_gridded` and HEC-RAS 7.0: it checks every frame against a full-source GDAL warp and stops if a forcing cell is missing or a mesh cell samples none. See [Gridded import and tools](../native-engine.md#gridded-import-and-tools) for the importer's agreement with HEC-Vortex and its refusals.
 
 ## Direct GeoTIFF and GRIB ingestion
 
@@ -287,9 +332,10 @@ original source intervals for forcing or water-balance calculations.
 | 900 / 901 | AORC catalog and plan creation with precompute checks |
 | 914 | Archived 48-hour AORC event with source-to-temporary/final-HDF checks, hydraulic diagnostics, and a timezone-correct USGS stage comparison; explicitly diagnostic rather than calibration validation because historical boundaries and operations are not bundled |
 | 915 | Executed forecast orchestration/readiness guide with a timezone-explicit cycle manifest, current API-signature checks, and a visual audit of the canonical HRRR, STOFS-3D, MRMS, and WPC artifacts; not independent format/version qualification |
-| 916 | Archived HRRR 15Z forecast to 18 native DSS grids; no-rain/forecast compute, temporary and final HDF forcing checks, active-cell spatial comparison, hydraulic response, convergence map, and manual diagnostics |
-| 917 | Two archived MRMS events: inspect spatial DSS grids, apply the arithmetic mean of a rectangular source clip as a uniform boundary, and compare every native cumulative rainfall timestamp and physical cell on the absolute model clock. Retained baseline/event evidence, HDF-based diagnostic maps, pump plots and interval-aligned animations; not spatial rain-on-grid qualification |
+| 916 | Archived HRRR 15Z forecast: the 18 one-hour APCP messages imported with `RasDssGrid` to hourly DSS grids, each validated against a full-source GDAL warp with a coverage gate (the earlier qpkit route is kept as a disclosed comparison that fails spatial qualification); a Stage IV analysis for context; no-rain/forecast compute, temporary and final HDF forcing checks, active-cell spatial comparison, hydraulic response, convergence map, and manual diagnostics |
+| 732 | `RasDssGrid` (FAST-DSS) import of real AORC Zarr/NetCDF, IMERG HDF5, Stage IV GRIB1/GRIB2 and MRMS GRIB2, then every grid tool and the eight zonal statistics over the NewOrleansMetro 2D area; no HEC-RAS run |
+| 917 | Two archived MRMS events: inspect spatial DSS grids, apply the arithmetic mean of a rectangular source clip as a uniform boundary, and compare every native cumulative rainfall timestamp and physical cell on the absolute model clock. Retained baseline/event evidence, HDF-based diagnostic maps, pump plots and interval-aligned animations; not spatial rain-on-grid qualification. A native preprocessing section shows `RasDssGrid` accumulation windows from 1 to 72 hours, overlap and gap reports, shapefile clipping and thread-count equality |
 | 924 | MRMS NetCDF rain-on-grid with precompute and final model checks |
-| 926 | Complete current WPC cycle, verified native-projection crop, 28-grid DSS catalog, objective wettest 24-hour window, temporary/final HDF forcing checks, no-rain/event HEC-RAS 7.0 runs, hydraulic/convergence figures, and manual diagnostics |
+| 926 | Complete WPC cycle (live or fixed) imported with `RasDssGrid` to 28 six-hour DSS grids, each validated against a full-source GDAL warp with a coverage gate (the earlier qpkit route is kept as a disclosed comparison that fails spatial qualification); objective wettest 24-hour window, temporary/final HDF forcing checks, no-rain/event HEC-RAS 7.0 runs, hydraulic/convergence figures, and manual diagnostics |
 
 Notebook 722 directs readers to the implemented Atlas 14 workflow instead of obsolete placeholders and raw meteorology edits. Updated source cells do not imply every live product was rerun on every HEC-RAS release; the version matrix records actual evidence.
