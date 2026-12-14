@@ -17,6 +17,7 @@ import importlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -569,3 +570,36 @@ def test_accept_option_type_and_engine_are_checked(source):
         RasCmdr.compute_plan(
             PLAN, ras_object=source, rust_accept_omitted_outputs=["dss_output"]
         )
+
+
+@pytest.mark.integration
+def test_native_chippewa_reference_point_omission(tmp_path):
+    """Exercise a real Chippewa p02 pre-solve bundle with an authored reference point."""
+    path = os.environ.get("RAS_FAST_UNSTEADY_CHIPPEWA_REFERENCE_BUNDLE")
+    executable = os.environ.get("RAS_FAST_UNSTEADY_EXECUTABLE", "fast-unsteady")
+    if not path or not shutil.which(executable):
+        pytest.skip("Requires fast-unsteady and a Chippewa p02 reference-point pre-solve bundle")
+
+    plan_hdf = Path(path).resolve()
+    report = fu.RasFastUnsteady.check_bundle(plan_hdf, executable=executable, execution_sidecar="x01")
+    assert report["verdict"] == "supported"
+    assert fu._exit_code(report) == 4
+    assert any(
+        item["family"] == "reference_output" and item["output"] == "reference_points"
+        for item in fu._read_omitted_outputs(report)["entries"]
+    )
+
+    candidate = tmp_path / "chippewa.p02.hdf"
+    solve = fu._cli_json(
+        [executable, "solve", plan_hdf, "--x", "x01", "--out", candidate],
+        os.environ, 180, "fast-unsteady-solve/v1", ok_codes=fu._WRITTEN_EXIT_CODES,
+    )
+    assert fu._exit_code(solve) == 4 and solve["solution"] == "computed"
+    fu._verify_output(candidate)
+    record = fu._read_omitted_outputs(solve, candidate)
+    with pytest.raises(fu._CliError, match="reference_output/reference_points"):
+        fu._assess_omitted_outputs(record, 4, {"dss_output/dss_file"})
+    summary = fu._assess_omitted_outputs(
+        record, 4, {"dss_output/dss_file", "reference_output/reference_points"}
+    )
+    assert "reference_output/reference_points" in summary["accepted"]
