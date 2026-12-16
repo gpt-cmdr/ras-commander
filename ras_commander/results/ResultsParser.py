@@ -51,6 +51,12 @@ class ResultsParser:
             r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?\s+"
             r"[^:\r\n]+\s+\d+(?:\.\d+)?\*?$"
         ),
+        # HEC-RAS 6.4.1 banner after the run when a 2D bridge's flow went above or
+        # beyond its rating curve; the bridge names follow on their own lines and
+        # the simulation completes.  Results at those bridges deserve review.
+        "hec_ras_2d_bridge_rating_curve_extrapolated": (
+            r"^\*+\s*Error!\s*Extrapolated above/beyond 2D Bridge Rating Curve\s*\*+$"
+        ),
     }
 
     # Observed fatal records take precedence over generic metric exclusions.
