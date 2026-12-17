@@ -71,6 +71,17 @@ class ResultsParser:
         ),
     }
 
+    # Records Ras.exe writes when RasProcess stops while preparing a plan
+    # (HEC-RAS 6.4.1), before any simulation runs. The plan HDF it leaves
+    # holds only these messages, which still end with a timing footer and a
+    # ``Complete Process`` record. The cause is in the error lines before
+    # the marker, for example ``Error: No projection set, so HEC-RAS cannot
+    # reproject these DSS rasters. ...``.
+    PREPROCESS_FAILURE_PATTERNS = {
+        "hec_ras_geometry_processing_failed": r"^Error Processing Geometry$",
+        "hec_ras_event_conditions_failed": r"^Error processing event conditions$",
+    }
+
     # Configurable keyword sets for error/warning detection
     # More specific patterns to avoid false positives from metric names
     ERROR_PATTERNS = [
@@ -316,6 +327,52 @@ class ResultsParser:
             'first_error_line': first_error_line,
             'diagnostics': diagnostics,
         }
+
+    @staticmethod
+    def preprocessing_failure(messages: str) -> Optional[Dict]:
+        """Return why HEC-RAS stopped while preparing a plan, or None.
+
+        HEC-RAS (Ras.exe) runs RasProcess to write the geometry and event
+        conditions before the simulation. When that step fails, the plan HDF
+        holds only the compute messages, and the cause is written there and
+        nowhere else that ``compute_plan`` reads. The run is a preprocessing
+        failure only when a ``PREPROCESS_FAILURE_PATTERNS`` record is present.
+
+        Returns:
+            dict or None: ``reason_code`` (the first marker found) and
+            ``messages``, the error lines in the order HEC-RAS wrote them,
+            for example ``["Error: No projection set, so HEC-RAS cannot
+            reproject these DSS rasters. ...", "Error processing
+            Precipitation data, exiting...", "Error processing event
+            conditions"]``. Labeled warning blocks and the echoed plan header
+            are not error lines.
+        """
+        if not messages:
+            return None
+        markers = {
+            code: re.compile(pattern, re.IGNORECASE)
+            for code, pattern in ResultsParser.PREPROCESS_FAILURE_PATTERNS.items()
+        }
+        error_patterns = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_PATTERNS]
+        exclusions = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_EXCLUSIONS]
+        reason_code = None
+        lines = []
+        for line, warning_block in iter_native_lines(messages):
+            if not line or warning_block is not None:
+                continue
+            if ResultsParser._is_plan_header_line(line):
+                continue
+            code = next((c for c, p in markers.items() if p.fullmatch(line)), None)
+            if code is not None:
+                reason_code = reason_code or code
+                lines.append(line)
+            elif any(p.search(line) for p in error_patterns) and not any(
+                p.search(line) for p in exclusions
+            ):
+                lines.append(line)
+        if reason_code is None:
+            return None
+        return {"reason_code": reason_code, "messages": lines}
 
     @staticmethod
     @log_call
