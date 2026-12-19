@@ -822,6 +822,13 @@ class HdfBndry:
         -------
         gpd.GeoDataFrame
             A GeoDataFrame containing the boundary condition lines and their attributes.
+            When the file has no boundary condition line group, an empty frame
+            with the ``Name``, ``SA-2D``, ``Type``, ``geometry`` and
+            ``bc_line_id`` columns, the file's CRS, and
+            ``attrs["boundary_condition_lines"]`` with status
+            ``not_present_in_hdf`` and the group path. Absence from a compiled
+            HDF does not show that the geometry text has no boundary condition
+            lines; see ``GeomBcLines.inspect_bc_line_blocks``.
         """
         bc_lines_path = "Geometry/Boundary Condition Lines"
         try:
@@ -832,7 +839,17 @@ class HdfBndry:
                         bc_lines_path,
                         hdf_path.name,
                     )
-                    return gpd.GeoDataFrame()
+                    empty = gpd.GeoDataFrame(
+                        {name: pd.Series(dtype=object) for name in ("Name", "SA-2D", "Type")},
+                        geometry=[],
+                        crs=HdfBase.get_projection(hdf_file),
+                    )
+                    empty["bc_line_id"] = pd.Series(dtype="int64")
+                    empty.attrs["boundary_condition_lines"] = {
+                        "status": "not_present_in_hdf",
+                        "dataset_path": bc_lines_path,
+                    }
+                    return empty
                 
                 # Get geometries
                 bc_line_data = hdf_file[bc_lines_path]
