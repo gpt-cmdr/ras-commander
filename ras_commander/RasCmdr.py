@@ -7882,7 +7882,7 @@ class RasCmdr:
     def compute_plan_precompiled(
         plan_number: Union[str, Number],
         dest_folder: Union[str, Path],
-        ras_object=None,
+        ras_object: Optional['RasPrj'] = None,
         *,
         num_cores: Optional[int] = None,
         max_runtime: Optional[float] = None,
