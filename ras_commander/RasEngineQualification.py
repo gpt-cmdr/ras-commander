@@ -285,8 +285,9 @@ def _register_builtin() -> None:
         name="fast-map", family="map", status="optional",
         description="Rust mapping engine behind explicit RasFim calls (unchanged).")
     _REGISTRY["fast-dss"] = EngineSpec(
-        name="fast-dss", family="dss", status="optional",
-        description="Native DSS backend; RasDss.backend='java' stays the default (unchanged).")
+        name="fast-dss", family="dss", status="default",
+        description=("Native DSS backend; RasDss.backend='auto' uses it when it is installed and "
+                     "ready, otherwise Java. RasDss.get_backend() returns the backend in use."))
     _REGISTRY["fast-preprocess"] = EngineSpec(
         name="fast-preprocess", family="preprocess", status="optional",
         description=("Released, opt-in Rust geometry preprocessor behind GeomPreprocessor and "
@@ -1179,6 +1180,13 @@ class RasEngineQualification:
         if family not in NATIVE_ENGINES:
             raise ValueError(f"family must be one of {sorted(NATIVE_ENGINES)}, got {family!r}")
         specs = [s for s in _REGISTRY.values() if s.family == family]
+        if family == "dss":
+            # RasDss decides its own default; report that decision, never change it.
+            from .dss import _backend as dss_backend
+
+            backend, reason = dss_backend.default_backend(announce=False)
+            return {"engine": "fast-dss" if backend == "native" else backend,
+                    "reason": f"RasDss automatic default: {reason}"}
         for spec in specs:
             if spec.platform_default:
                 return {"engine": spec.name, "reason": "platform default"}

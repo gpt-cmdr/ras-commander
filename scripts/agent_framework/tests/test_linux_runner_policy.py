@@ -16,9 +16,12 @@ class LinuxRunnerPolicyTests(unittest.TestCase):
                 self.assertTrue(
                     "self-hosted" in route
                     or route == "${{ fromJSON(matrix.self_hosted) }}"
-                    or (workflow.name == "fast-hdf-macos.yml" and route == "macos-15"),
+                    or (workflow.name == "fast-hdf-macos.yml" and route == "macos-15")
+                    or (workflow.name == "native-dss-macos.yml" and route == "${{ matrix.runner }}"),
                     (workflow.name, route),
                 )
+            for runner in re.findall(r"(?m)^\s+- runner: (.+)$", text):
+                self.assertIn(runner, ("macos-15", "macos-15-intel"), workflow.name)
             for mapping in re.findall(r"(?m)^\s+self_hosted: '([^']+)'$", text):
                 self.assertIn("self-hosted", mapping, workflow.name)
 
