@@ -91,6 +91,7 @@ from .RasPlan import RasPlan
 from .RasPrj import (
     RasPrj,
     _copied_prj_init_kwargs,
+    _inherit_ras_version,
     _matching_copied_prj_file,
     init_ras_project,
     ras,
@@ -4292,6 +4293,7 @@ class RasCmdr:
                 source_ras.ras_exe_path,
                 **_copied_prj_init_kwargs(project_path.parent, source_ras.prj_file),
             )
+            _inherit_ras_version(compute_ras, source_ras)
         record: Dict[str, Any] = {
             "failure_form": failure_form,
             "first_attempt": {
@@ -4796,6 +4798,7 @@ class RasCmdr:
                             dest_folder, ras_obj.prj_file
                         ),
                     )
+                    _inherit_ras_version(compute_ras, ras_obj)
                     compute_prj_path = compute_ras.prj_file
             if dest_folder is None:
                 compute_ras = ras_obj
@@ -6659,6 +6662,7 @@ class RasCmdr:
                         ras_object=worker_ras,
                         hide_intro=True,
                     )
+                    _inherit_ras_version(worker_ras_object, ras_obj)
                     worker_ras_objects[worker_id] = worker_ras_object
                 except Exception as e:
                     logger.critical(f"Failed to initialize RAS project for worker {worker_id}: {str(e)}")
@@ -7517,6 +7521,7 @@ class RasCmdr:
                         compute_folder, ras_obj.prj_file
                     ),
                 )
+                _inherit_ras_version(compute_ras, ras_obj)
                 compute_prj_path = compute_ras.prj_file
                 execution_result_format = infer_execution_result_format(
                     compute_ras
