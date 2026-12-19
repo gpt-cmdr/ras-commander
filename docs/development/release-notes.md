@@ -17,8 +17,11 @@ alone does not identify a development checkout.
   for the run's own process tree, closes them, and `compute_plan()` cancels the
   plan and returns a failure with `failure_type="RasBlockingDialogError"` and the
   form text in `execution_details["blocking_dialogs"]`. Before this change the
-  run waited until `max_runtime` (or indefinitely). The classifier is
-  `ras_commander.RasDialogWatchdog.classify_ras_dialog()`.
+  run waited until `max_runtime` (or indefinitely). A form shown by a child
+  process after the launcher exits is reported the same way. Detection needs
+  pywin32; pass `require_dialog_watchdog=True` to refuse a launch without it.
+  `DialogWatchdog.get_blocking_errors()` returns the recorded forms, and the
+  classifier is `ras_commander.RasDialogWatchdog.classify_ras_dialog()`.
 
 ### 0.127.0 — 2026-12-14
 

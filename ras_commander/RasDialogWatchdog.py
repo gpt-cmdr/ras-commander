@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from .Decorators import log_call
 from .LoggingConfig import get_logger
 
 try:
@@ -95,6 +96,12 @@ _TEXT_CONTROL_CLASSES = frozenset(
 )
 _LISTBOX_CLASSES = frozenset({"listbox", "thunderrt6listbox", "thunderlistbox"})
 _VB6_DISMISS_LABELS = ("close", "ok")
+# Buttons that only save or copy the report text. HEC-RAS error forms show them
+# beside Close; they offer no choice about the run.
+_VB6_REPORT_BUTTONS = frozenset({"file", "print", "clipboard"})
+# Scans allowed for a recognized form to finish drawing its text and Close
+# button before it is recorded as it stands.
+_VB6_FORM_READY_SCANS = 3
 # Buttons that identify a progress or interactive form rather than an error
 # report. A form exposing any of these is never treated as a blocking error.
 _VB6_NON_ERROR_BUTTONS = frozenset({"pause", "stop", "cancel", "compute", "abort"})
@@ -125,6 +132,11 @@ def _is_vb6_form_class(window_class: str) -> bool:
     return str(window_class or "").casefold().startswith(_VB6_FORM_CLASS_PREFIXES)
 
 
+def _normalized_button_label(label) -> str:
+    return str(label or "").replace("&", "").strip(" .\u2026").casefold()
+
+
+@log_call
 def classify_ras_dialog(
     window_class: str,
     title: str,
@@ -142,18 +154,22 @@ def classify_ras_dialog(
     Returns:
         ``"unsteady_flow_preparation_error"`` or another reviewed phrase
         classification for known HEC-RAS error forms, ``"blocking_error"`` for
-        other VB6 error forms that offer only a Close/OK style dismissal, or
-        ``None`` when the window is not a blocking error form. Win32
+        other VB6 error forms whose only buttons are Close/OK and, optionally,
+        File, Print, or Clipboard, or ``None`` when the window is not a
+        blocking error form. Win32
         ``#32770`` message boxes return ``None``; :class:`DialogWatchdog`
         keeps dismissing those so the run can continue.
     """
+    return _classify_ras_dialog(window_class, title, body, button_labels)
+
+
+def _classify_ras_dialog(window_class, title, body="", button_labels=()):
+    """Classify without call logging, for the watchdog's polling thread."""
     if not _is_vb6_form_class(window_class):
         return None
     normalized_title = " ".join(str(title or "").split()).casefold()
     normalized_body = " ".join(str(body or "").split()).casefold()
-    labels = {
-        str(label).replace("&", "").strip().casefold() for label in button_labels
-    }
+    labels = {_normalized_button_label(label) for label in button_labels}
     if labels & _VB6_NON_ERROR_BUTTONS:
         return None
     for classification, phrase in _KNOWN_BLOCKING_ERROR_PHRASES:
@@ -162,6 +178,9 @@ def classify_ras_dialog(
     if normalized_title in _VB6_NON_ERROR_TITLES:
         return None
     if not labels.intersection(_VB6_DISMISS_LABELS):
+        return None
+    if labels - set(_VB6_DISMISS_LABELS) - _VB6_REPORT_BUTTONS:
+        # Another action is offered, so the form may be asking a question.
         return None
     if _GENERIC_ERROR_PATTERN.search(normalized_title):
         return "blocking_error"
@@ -898,6 +917,7 @@ class DismissedDialog:
         """True when dismissing this dialog does not let the run continue."""
         return self.classification is not None
 
+    @log_call
     def to_dict(self) -> dict:
         """Return a JSON-safe record for execution diagnostics."""
         return {
@@ -954,6 +974,13 @@ class DialogWatchdog:
         With ``allowed_dialog``, keep dismissing every other dialog of a
         watched process as usual, so one watchdog both acknowledges the
         exact dialog and dismisses the rest. Default ``False``.
+
+    Notes
+    -----
+    VB6 error forms are inspected only for registered PIDs and their
+    descendants, in every mode, and never when ``allowed_dialog`` restricts
+    the watchdog to one exact dialog. They need psutil, which verifies each
+    process identity.
     """
 
     def __init__(
@@ -977,9 +1004,8 @@ class DialogWatchdog:
         # every process observed as a child of a live owned process.
         self._root_identities: Dict[int, float] = {}
         self._descendants: Dict[int, tuple] = {}
-        if self._owned_only:
-            for pid in self._pids:
-                self._register_owned_root(pid, _process_create_time(pid))
+        for pid in self._pids:
+            self._register_owned_root(pid, _process_create_time(pid))
         self._poll_interval = poll_interval
         self._process_names = process_names or _RAS_PROCESS_NAMES
         self._stop = threading.Event()
@@ -988,7 +1014,10 @@ class DialogWatchdog:
         self._dismissed: List[DismissedDialog] = []
         self._lock = threading.Lock()
         self._seen_hwnds: Set[int] = set()
+        # VB6 forms already recorded, and scans spent waiting for a recognized
+        # form to finish drawing. Keys are (hwnd, pid, title).
         self._seen_forms: Set[tuple] = set()
+        self._pending_forms: Dict[tuple, int] = {}
         # Owned dialogs seen in consecutive scans: hwnd -> (scan count, pid,
         # title, body). Counted per scan, never timed, so a dialog that keeps
         # surviving dismissal is reported without a wall-clock limit.
@@ -1044,11 +1073,10 @@ class DialogWatchdog:
             logger.debug("DialogWatchdog stopped — no dialogs encountered")
 
     def add_pid(self, pid: int) -> None:
-        create_time = _process_create_time(pid) if self._owned_only else None
+        create_time = _process_create_time(pid)
         with self._lock:
             self._pids.add(pid)
-            if self._owned_only:
-                self._register_owned_root(pid, create_time)
+            self._register_owned_root(pid, create_time)
 
     def remove_pid(self, pid: int) -> None:
         with self._lock:
@@ -1065,7 +1093,10 @@ class DialogWatchdog:
         with self._lock:
             return list(self._dismissed)
 
-    def blocking_errors(self, pids: Optional[Set[int]] = None) -> List[DismissedDialog]:
+    @log_call
+    def get_blocking_errors(
+        self, pids: Optional[Set[int]] = None
+    ) -> List[DismissedDialog]:
         """Return blocking error dialogs seen so far, optionally for given PIDs.
 
         A blocking error dialog is a HEC-RAS error form (for example the
@@ -1074,11 +1105,15 @@ class DialogWatchdog:
         Only processes registered with :meth:`add_pid`, and their child
         processes, are inspected for these forms.
         """
-        records = [record for record in self.dismissed if record.is_blocking_error]
+        records = self._blocking_error_records()
         if pids is None:
             return records
         wanted = {int(pid) for pid in pids}
         return [record for record in records if int(record.pid) in wanted]
+
+    def _blocking_error_records(self) -> List[DismissedDialog]:
+        """Blocking records without call logging, for polling loops."""
+        return [record for record in self.dismissed if record.is_blocking_error]
 
     def summary(self) -> str:
         records = self.dismissed
@@ -1261,27 +1296,27 @@ class DialogWatchdog:
                 logger.debug("DialogWatchdog scan error: %s", exc)
             self._stop.wait(self._poll_interval)
 
-    def _collect_tracked_pids(self) -> Set[int]:
-        """Return explicitly registered PIDs and their descendant processes.
+    def _collect_tracked_pids(self, ras_pids: Set[int]) -> Set[int]:
+        """Return the registered processes and all of their live descendants.
 
         VB6 error forms are inspected only for these processes, never for
-        auto-discovered Ras.exe instances belonging to other runs.
+        auto-discovered Ras.exe instances belonging to other runs. Identities
+        are verified as for ``owned_only``, so a descendant stays tracked
+        after its launcher exits and a reused PID is never trusted.
         """
-        with self._lock:
-            tracked = set(self._pids)
         if not _PSUTIL:
-            return tracked
-        for pid in list(tracked):
-            try:
-                for child in psutil.Process(pid).children(recursive=True):
-                    tracked.add(child.pid)
-            except Exception:
-                pass
-        return tracked
+            return set()
+        # ``owned_only`` already walked the tree for ``ras_pids``. Walking it
+        # again would replace the identities those PIDs were verified against.
+        tracked = ras_pids if self._owned_only else self._collect_owned_pids()
+        with self._lock:
+            return tracked | set(self._descendants)
 
     def _scan_and_dismiss(self) -> None:
         ras_pids = self._collect_ras_pids()
-        tracked_pids = self._collect_tracked_pids()
+        tracked_pids: Set[int] = set()
+        if self._allowed_dialog is None or self._dismiss_others:
+            tracked_pids = self._collect_tracked_pids(ras_pids)
         if not ras_pids and not tracked_pids:
             return
 
@@ -1322,8 +1357,15 @@ class DialogWatchdog:
             self._dismiss(hwnd, pid)
         self._forget_closed_dialogs(present)
 
+        open_forms: Set[tuple] = set()
         for hwnd, pid, window_class in forms:
-            self._inspect_vb6_form(hwnd, pid, window_class)
+            if self._owned_identity_current(pid):
+                open_forms.add(self._inspect_vb6_form(hwnd, pid, window_class))
+        # A closed form is forgotten, so a later form that reuses its window
+        # handle is inspected.
+        self._seen_forms &= open_forms
+        for key in set(self._pending_forms) - open_forms:
+            del self._pending_forms[key]
 
     def _note_dialog_present(self, hwnd: int, pid: int) -> None:
         previous = self._persistent_dialogs.get(hwnd)
@@ -1366,9 +1408,26 @@ class DialogWatchdog:
     def _send_message_timeout(hwnd, message, wparam, lparam, timeout_ms=1000):
         """Send a message without hanging on an unresponsive window."""
         import ctypes
+        from ctypes import wintypes
 
+        # A private WinDLL instance keeps these prototypes out of the shared
+        # ``ctypes.windll.user32``. Without them ctypes passes handles and
+        # LPARAM values as 32-bit integers.
+        send = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
+        send.argtypes = (
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        )
+        send.restype = wintypes.LPARAM  # LRESULT
+        if isinstance(lparam, ctypes.Array):
+            lparam = ctypes.addressof(lparam)
         result = ctypes.c_size_t()
-        ok = ctypes.windll.user32.SendMessageTimeoutW(
+        ok = send(
             hwnd,
             message,
             wparam,
@@ -1433,52 +1492,60 @@ class DialogWatchdog:
                 continue
         return " | ".join(body_parts)[:_MAX_DIALOG_TEXT_CHARS], buttons
 
-    def _inspect_vb6_form(self, hwnd: int, pid: int, window_class: str) -> None:
-        """Record and dismiss a blocking HEC-RAS VB6 error form."""
+    def _inspect_vb6_form(self, hwnd: int, pid: int, window_class: str) -> tuple:
+        """Record and dismiss a blocking HEC-RAS VB6 error form.
+
+        Returns the form's ``(hwnd, pid, title)`` key. Only a recorded form is
+        marked as seen. Any other form is read again at the next scan, because
+        a form can be visible before its controls and text exist.
+        """
+        key = (hwnd, pid, "")
         try:
             title = win32gui.GetWindowText(hwnd)
-            key = (hwnd, title)
+            key = (hwnd, pid, title)
             if key in self._seen_forms:
-                return
-            self._seen_forms.add(key)
+                return key
             # Check buttons first so progress and interactive forms (Pause,
             # Cancel, ...) are never read in depth or clicked.
             labels = {
-                label.replace("&", "").strip().casefold()
+                _normalized_button_label(label)
                 for _, label in self._read_form_buttons(hwnd)
             }
-            if labels & _VB6_NON_ERROR_BUTTONS or not labels & set(_VB6_DISMISS_LABELS):
-                return
+            if labels & _VB6_NON_ERROR_BUTTONS:
+                return key
+            if (
+                not labels.intersection(_VB6_DISMISS_LABELS)
+                and _classify_ras_dialog(window_class, title, "", labels) is None
+            ):
+                return key
             body, buttons = self._read_form(hwnd)
-            if not body:
-                # The form can be shown before its list is filled.
-                time.sleep(0.3)
-                body, buttons = self._read_form(hwnd)
-            labels = [label for _, label in buttons]
-            classification = classify_ras_dialog(window_class, title, body, labels)
+            classification = _classify_ras_dialog(
+                window_class, title, body, [label for _, label in buttons]
+            )
             if classification is None:
-                return
-            pname = self._process_name(pid)
+                return key
             button_hwnd = None
             button_text = "none"
             for wanted in _VB6_DISMISS_LABELS:
                 for candidate_hwnd, candidate_text in buttons:
-                    if candidate_text.replace("&", "").strip().casefold() == wanted:
+                    if _normalized_button_label(candidate_text) == wanted:
                         button_hwnd, button_text = candidate_hwnd, candidate_text
                         break
                 if button_hwnd:
                     break
+            if not body or not button_hwnd:
+                # Still drawing: give the text and Close button a few scans,
+                # then record what is there so the run still fails.
+                scans = self._pending_forms.get(key, 0) + 1
+                self._pending_forms[key] = scans
+                if scans < _VB6_FORM_READY_SCANS:
+                    return key
+            pname = self._process_name(pid)
             logger.error(
                 "DialogWatchdog: HEC-RAS blocking error dialog — process=%s "
                 "PID=%d title=%r body=%r",
                 pname, pid, title, body,
             )
-            if button_hwnd:
-                try:
-                    self._send_message_timeout(button_hwnd, _BM_CLICK, 0, 0)
-                except Exception as exc:
-                    logger.debug("DialogWatchdog: could not click %r: %s", button_text, exc)
-                    button_text = f"{button_text} (click failed)"
             record = DismissedDialog(
                 pid,
                 pname,
@@ -1488,10 +1555,20 @@ class DialogWatchdog:
                 window_class=window_class,
                 classification=classification,
             )
+            # Record before clicking: Ras.exe can exit as soon as the form
+            # closes, and the launcher wait then looks for this record.
             with self._lock:
                 self._dismissed.append(record)
+            self._seen_forms.add(key)
+            if button_hwnd and self._owned_identity_current(pid):
+                try:
+                    self._send_message_timeout(button_hwnd, _BM_CLICK, 0, 0)
+                except Exception as exc:
+                    logger.debug("DialogWatchdog: could not click %r: %s", button_text, exc)
+                    record.button = f"{button_text} (click failed)"
         except Exception as exc:
             logger.debug("DialogWatchdog: failed to inspect form hwnd %s: %s", hwnd, exc)
+        return key
 
     def _read_form_buttons(self, hwnd) -> List[tuple]:
         buttons: List[tuple] = []
