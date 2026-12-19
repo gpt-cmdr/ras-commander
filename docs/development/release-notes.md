@@ -7,6 +7,16 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**

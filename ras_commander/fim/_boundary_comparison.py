@@ -420,7 +420,7 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
         aoi_crs=None, engine_path=None, threads=1, max_inflight_profiles=1,
         max_working_mib=1024, max_prepared_mib=1024, timeout=None,
         terrain_crs_fnv1a64=None, method="deterministic", allow_unqualified=False,
-        preserve_raw_geometry=False):
+        preserve_raw_geometry=False, crs_datum_realization="refuse"):
     """Compare complete vector geometry; native vector parity is not presumed."""
     import rasterio
     from .RasFim import RasFim, _prepare_output_folder, _require_path, _positive_int
@@ -429,7 +429,7 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
     from . import _boundary_raw
     _boundary_raw.validate_options(preserve_raw_geometry, method=method,
         allow_unqualified=allow_unqualified, bbox=bbox, polygon=polygon,
-        polygon_layer=polygon_layer, aoi_crs=aoi_crs)
+        polygon_layer=polygon_layer, aoi_crs=aoi_crs, crs_datum_realization=crs_datum_realization)
     if method not in ("deterministic", "native_serial"):
         raise ValueError("boundary method must be deterministic or native_serial")
     if not isinstance(allow_unqualified, bool):
@@ -466,9 +466,16 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
         crs = source.crs
     if crs is None:
         raise ValueError("Terrain requires a CRS")
+    relabel = None
+    if crs_datum_realization != "refuse":
+        from ._crs_realization import admit
+        relabel = admit(hdf, crs, crs_datum_realization)
+        if relabel is not None:
+            crs = relabel.model_crs
     constraint = _aoi.resolve_aoi(bbox=bbox, polygon=polygon, polygon_layer=polygon_layer,
                                  aoi_crs=aoi_crs, default_crs=crs)
-    clip = _aoi.geometry_in_crs(constraint, crs) if constraint is not None else None
+    clip_crs = relabel.aoi_grid_crs(constraint) if relabel is not None else crs
+    clip = _aoi.geometry_in_crs(constraint, clip_crs) if constraint is not None else None
     references = None
     if native_boundaries is not None:
         references = dict(native_boundaries)
@@ -491,6 +498,8 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
         issue="https://github.com/gpt-cmdr/ras-commander-fast-map/issues/4",
         profiles=selected, aoi=constraint.describe() if constraint is not None else None)
     state["preserve_raw_geometry"] = preserve_raw_geometry
+    state["crs_datum_realization"] = crs_datum_realization
+    state["crs_relabel"] = relabel.record if relabel is not None else None
     state["native_performance_requested"] = native_performance.to_dict() if native_performance else None
     identities = {str(p): _identity(p) for p in sorted(watched)}
     state["sources"] = identities
@@ -532,7 +541,8 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
                 engine_path=engine_path, threads=threads, max_inflight_profiles=max_inflight_profiles,
                 max_working_mib=max_working_mib, max_prepared_mib=max_prepared_mib, timeout=timeout,
                 terrain_crs_fnv1a64=terrain_crs_fnv1a64, method=method, allow_unqualified=allow_unqualified,
-                preserve_raw_geometry=preserve_raw_geometry)
+                preserve_raw_geometry=preserve_raw_geometry,
+                crs_datum_realization=crs_datum_realization)
         except FimGeometryError as exc:
             if not preserve_raw_geometry:
                 raise
@@ -627,7 +637,8 @@ def run(hdf_path, terrain_path, output_folder, *, terrain_hdf, profiles=None,
                 "input_file_multiplier": 8, "bytes_per_feature": 4096,
                 "scope": "both full input geometries, parsing, GIS overlay and canonical/metrics scratch; planned estimate, not a hard RSS cap",
                 "gpkg_large_vector_extension": False}
-        result.attrs.update(performance=performance, comparison_report=str(report), native_vector_parity=False)
+        result.attrs.update(performance=performance, comparison_report=str(report), native_vector_parity=False,
+            crs_relabel=state["crs_relabel"])
         from ._manifest_json import records
         state.update(status="complete", performance=performance, rows=records(result))
         result.to_csv(folder / "boundary_comparison.csv", index=False)
