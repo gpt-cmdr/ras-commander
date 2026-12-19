@@ -1426,7 +1426,14 @@ def validate(
             if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
                 missing.append(path)
     if expected["areas"]:
-        changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
+        # Cell centers are regenerated products. _mesh_binding_issues already
+        # binds them to the authored computation points and reports a mismatch
+        # as an incomplete product, not as a changed input.
+        changed.extend(
+            _mesh_hdf_consistency_issues(
+                geometry_path, hdf_path, compare_seed_coordinates=False
+            )
+        )
     evidence.update(
         inputs_preserved=not changed,
         products_complete=not missing,
