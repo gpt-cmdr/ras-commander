@@ -2014,6 +2014,47 @@ class RasCmdr:
         return terminal
 
     @staticmethod
+    def _record_preprocess_failure(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach the reason HEC-RAS stopped while preparing the plan. Never raises.
+
+        When RasProcess fails while writing the geometry or event conditions
+        (for example a gridded DSS precipitation record with no project
+        projection), Ras.exe leaves a partial plan HDF whose compute messages
+        are the only record of the cause; its console output and the ``.bco``
+        file do not contain it. The error lines of messages this run wrote
+        (``ResultsParser.preprocessing_failure``) are added to
+        ``execution_details["preprocess_errors"]`` and ``failure_detail`` and
+        logged at ERROR.
+        """
+        from .results.ResultsParser import ResultsParser
+
+        messages = RasCmdr._fresh_compute_messages(
+            compute_ras, plan_number, start_time, prior_result_snapshot
+        )
+        if not messages:
+            return []
+        try:
+            failure = ResultsParser.preprocessing_failure(messages)
+        except Exception as exc:
+            logger.debug("Could not parse compute messages: %s", exc)
+            return []
+        if not failure:
+            return []
+        lines = list(failure["messages"])
+        summary = "HEC-RAS stopped while preparing the plan: " + "; ".join(lines)
+        logger.error("Plan %s: %s", RasUtils.normalize_ras_number(plan_number), summary)
+        execution_details["preprocess_errors"] = lines
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return lines
+
+    @staticmethod
     def _snapshot_data_errors(
         compute_ras: 'RasPrj', plan_number: Union[str, Number]
     ) -> Optional[tuple]:
@@ -6095,6 +6136,24 @@ class RasCmdr:
                     _success = False
                     _set_hec_ras_diagnosis(
                         "hec_ras_simulation_terminated", "HecRasSimulationTerminated"
+                    )
+                # A failed preprocessing step leaves a partial plan HDF whose
+                # messages are the only record of the cause. Report them for
+                # a run that already failed; success is never changed here.
+                if (
+                    not _success
+                    and RasCmdr._record_preprocess_failure(
+                        compute_ras,
+                        plan_number,
+                        start_time,
+                        _execution_details,
+                        prior_result_snapshot=_prior_result_artifact_snapshot,
+                    )
+                    and _execution_details.get("failure_stage")
+                    in (None, "result_completion")
+                ):
+                    _set_hec_ras_diagnosis(
+                        "hec_ras_preprocessing_failed", "HecRasPreprocessingError"
                     )
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
