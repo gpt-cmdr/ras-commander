@@ -319,3 +319,42 @@ def test_two_dimensional_preparation_receives_the_relabel(tmp_path, monkeypatch)
                 relabel=relabel):
             pass
     assert seen["_crs_relabel"] is relabel
+
+
+def test_two_dimensional_preparation_passes_the_terrain_identity_check(tmp_path, monkeypatch):
+    """Run the real constructor; only engine calls and mesh staging are simulated."""
+    import geopandas as gpd
+    from shapely.geometry import box
+    from ras_commander.fim import _engine, _invalid_cells, _sloping
+    from ras_commander.fim._sloping_context import FimPreparedSlopingModel
+
+    hdf, terrain, engine = (tmp_path / name for name in ("model.p01.hdf", "terrain.tif", "engine"))
+    engine.write_bytes(b"engine")
+    with h5py.File(hdf, "w") as stream:
+        stream.attrs["Projection"] = CRS.from_epsg(2278).to_wkt()
+    transform = rasterio.transform.from_origin(0, 256, 1, 1)
+    with rasterio.open(terrain, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32",
+                       crs="EPSG:6588", transform=transform, nodata=-9999) as target:
+        target.write(np.zeros((1, 256, 256), "float32"))
+    cells = gpd.GeoDataFrame({"mesh_name": ["Area"], "cell_id": [0]}, geometry=[box(1, 2, 30, 40)], crs=2278)
+    info = {"width": 256, "height": 256, "geo_transform": list(transform.to_gdal()), "epsg": 6588,
+            "crs": {"epsg": 6588, "wkt": CRS.from_epsg(6588).to_wkt()}, "crs_wkt_fnv1a64": "0" * 16}
+    monkeypatch.setattr(RasFim, "validate_2d_model", staticmethod(lambda _: {}))
+    monkeypatch.setattr(_engine, "find_engine", lambda _: engine)
+    monkeypatch.setattr(_engine, "engine_method", lambda _: {"sloping": {}})
+    monkeypatch.setattr(_engine, "run_engine", lambda *a, **k: json.dumps(info).encode())
+    monkeypatch.setattr(_engine, "_json_stdout", lambda raw, *a: json.loads(raw))
+    monkeypatch.setattr(_invalid_cells, "load_cells", lambda *a, **k: (cells, []))
+    monkeypatch.setattr(_sloping, "_validate_method", lambda *a: None)
+    monkeypatch.setattr(_sloping, "write_binary_mesh_inputs", lambda *a, **k: ([], [], {}))
+    monkeypatch.setattr(_sloping, "_stage_profiles", lambda *a, **k: ([], 0, 0))
+
+    with pytest.raises(FimUnsupportedError, match="results CRS must equal the terrain CRS"):
+        FimPreparedSlopingModel(hdf, terrain, profiles={"max": "Max"})
+    relabel = admit(hdf, CRS.from_epsg(6588), "use_model_crs")
+    with FimPreparedSlopingModel(hdf, terrain, profiles={"max": "Max"}, _crs_relabel=relabel) as prepared:
+        assert prepared._cells.crs == CRS.from_epsg(6588)
+        assert prepared._cells.geometry.iloc[0].equals(cells.geometry.iloc[0])
+        assert prepared._terrain_identity["epsg"] == 6588
+        assert prepared.info["physical_cells"] == 1
+    assert cells.crs == CRS.from_epsg(2278)
