@@ -1202,8 +1202,8 @@ preprocesses. The contract compares override values by class and column, where
 NaN means no override. It accepts a dropped blank-name row, reordered rows,
 class names with `/` or `\` replaced by `-`, and added all-NaN rows, and records
 them in `completion_contract["calibration_table"]`. A removed named class, or a
-changed, lost or added base
-or regional override, fails with the reason in `calibration_table["issues"]`.
+changed, lost or added base or regional override, fails with the reason in
+`calibration_table["issues"]`.
 Classes whose names collide after that replacement are compared by exact name
 and never merged. A table that existed before and is absent afterwards is
 reported as both a changed input and a missing product.
