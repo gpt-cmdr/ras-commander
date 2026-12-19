@@ -7,6 +7,22 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **`compute_plan()` fails fast on HEC-RAS blocking error forms.** HEC-RAS 6.x
+  reports fatal unsteady-flow input errors, such as a missing boundary DSS file,
+  in a VB6 form ("The following errors were found preparing unsteady flow data
+  for simulation:") rather than a Win32 message box, and Ras.exe does not
+  continue after the form is closed. The dialog watchdog now reads these forms
+  for the run's own process tree, closes them, and `compute_plan()` cancels the
+  plan and returns a failure with `failure_type="RasBlockingDialogError"` and the
+  form text in `execution_details["blocking_dialogs"]`. Before this change the
+  run waited until `max_runtime` (or indefinitely). A form shown by a child
+  process after the launcher exits is reported the same way. Detection needs
+  pywin32; pass `require_dialog_watchdog=True` to refuse a launch without it.
+  `DialogWatchdog.get_blocking_errors()` returns the recorded forms, and the
+  classifier is `ras_commander.RasDialogWatchdog.classify_ras_dialog()`.
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
