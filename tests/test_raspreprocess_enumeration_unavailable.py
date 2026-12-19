@@ -223,6 +223,25 @@ def test_failure_during_cleanup_names_enumeration_not_a_pid(tmp_path, monkeypatc
     assert result.shutdown_confirmed is False
 
 
+@pytest.mark.parametrize("failure", [WINERROR_6, psutil.AccessDenied(4242)])
+def test_process_that_refuses_termination_is_a_survivor(tmp_path, monkeypatch, failure):
+    writer = _writer(tmp_path)
+
+    def refuse():
+        raise failure
+
+    writer.terminate = refuse
+    monkeypatch.setattr(psutil, "process_iter", ProcessTable(lambda _scan: False, [writer]))
+    monkeypatch.setattr(psutil, "wait_procs", _wait_procs)
+    arguments = (
+        tmp_path / "fixture.prj", tmp_path / "fixture.p01",
+        tmp_path / "fixture.p01.tmp.hdf", 1000.0,
+    )
+    assert RasPreprocess._terminate_exact_preprocess_residue(*arguments) == ((), (4242,))
+    writer.running = False
+    assert RasPreprocess._terminate_exact_preprocess_residue(*arguments) == ((4242,), ())
+
+
 def test_unreadable_list_is_never_reported_as_no_processes(tmp_path, monkeypatch):
     monkeypatch.setattr(psutil, "process_iter", ProcessTable(lambda _scan: True))
     assert RasPreprocess._terminate_exact_preprocess_residue(

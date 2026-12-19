@@ -3384,6 +3384,7 @@ class RasPreprocess:
             reverse=True,
         )
         requested = []
+        refused = []
         stopped = []
         for (pid, create_time), target in ordered:
             try:
@@ -3394,6 +3395,8 @@ class RasPreprocess:
             except psutil.NoSuchProcess:
                 stopped.append(pid)
             except (psutil.AccessDenied, OSError):
+                # Not waited on, but still checked as a survivor below.
+                refused.append(target)
                 logger.warning(
                     "Could not stop preprocessing PID %s",
                     pid,
@@ -3423,7 +3426,7 @@ class RasPreprocess:
             stopped.extend(int(item.pid) for item in gone)
 
         survivors = []
-        for target in alive:
+        for target in [*alive, *refused]:
             try:
                 if target.is_running():
                     survivors.append(int(target.pid))
@@ -3431,6 +3434,8 @@ class RasPreprocess:
                     stopped.append(int(target.pid))
             except psutil.NoSuchProcess:
                 stopped.append(int(target.pid))
+            except (psutil.AccessDenied, OSError):
+                survivors.append(int(target.pid))
         if unverified:
             survivors.append(-1)
 
