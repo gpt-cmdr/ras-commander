@@ -22,6 +22,8 @@ diagnose_mesh_cell_polygons()
     Reports omitted, ambiguous, and boundary-only native cell IDs
 get_mesh_cell_points()
     Returns 2D flow mesh cell center points
+get_mesh_cell_areas()
+    Returns stored 2D flow mesh cell surface areas
 get_mesh_cell_faces()
     Returns 2D flow mesh cell faces
 get_mesh_perimeter_faces()
@@ -95,6 +97,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -530,6 +533,74 @@ class HdfMesh:
             reraise_required(e)
             logger.error(f"Error reading mesh area names from {hdf_path}: {str(e)}")
             return list()
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def get_mesh_cell_areas(
+        hdf_path: Path,
+        include_ghost_cells: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Return the stored surface area of every 2D mesh cell.
+
+        Reads ``Geometry/2D Flow Areas/<mesh>/Cells Surface Area`` in the same
+        row order as :meth:`get_mesh_cell_points` and the ghost-free
+        ``HdfResultsMesh`` cell results, so the rows align with result columns
+        by ``(mesh_name, cell_id)``. Areas are in squared model length units.
+
+        Parameters
+        ----------
+        hdf_path : Path
+            Path to the HEC-RAS geometry (or plan) HDF file.
+        include_ghost_cells : bool, optional
+            Keep the ghost cells HEC-RAS stores after the physical cells
+            (default False).
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``mesh_name`` (str), ``cell_id`` (int64), ``cell_area``
+            (float64). Empty when the file has no 2D flow areas.
+
+        Raises
+        ------
+        ValueError
+            If a mesh has no ``Cells Surface Area`` dataset or fewer stored
+            areas than physical cells.
+        """
+        columns = ["mesh_name", "cell_id", "cell_area"]
+        names = HdfMesh.get_mesh_area_names(hdf_path)
+        if not names:
+            return pd.DataFrame({
+                "mesh_name": pd.Series(dtype=str),
+                "cell_id": pd.Series(dtype=np.int64),
+                "cell_area": pd.Series(dtype=np.float64),
+            })[columns]
+        frames = []
+        with h5py.File(hdf_path, 'r') as hdf_file:
+            physical_counts = (
+                {} if include_ghost_cells else HdfMesh._physical_cell_counts(hdf_file)
+            )
+            for mesh_name in names:
+                path = f"Geometry/2D Flow Areas/{mesh_name}/Cells Surface Area"
+                if path not in hdf_file:
+                    raise ValueError(f"Cells Surface Area not found at {path} in {hdf_path}")
+                areas = np.asarray(read_typed(hdf_file[path]), dtype=np.float64).reshape(-1)
+                if mesh_name in physical_counts:
+                    count = physical_counts[mesh_name]
+                    if areas.shape[0] < count:
+                        raise ValueError(
+                            f"Mesh '{mesh_name}' stores {areas.shape[0]} cell areas "
+                            f"but {count} physical cells"
+                        )
+                    areas = areas[:count]
+                frames.append(pd.DataFrame({
+                    "mesh_name": [str(mesh_name)] * areas.shape[0],
+                    "cell_id": np.arange(areas.shape[0], dtype=np.int64),
+                    "cell_area": areas,
+                }))
+        return pd.concat(frames, ignore_index=True)[columns]
 
     @staticmethod
     def _mesh_area_names(hdf_file: h5py.File) -> List[str]:
@@ -2715,6 +2786,66 @@ class HdfMesh:
             reraise_required(e)
             logger.error(f"Error extracting cell property tables from {hdf_path}: {str(e)}")
             return {}
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def iter_mesh_cell_property_tables(
+        hdf_path: Union[Path, str],
+        mesh_name: Optional[str] = None,
+        *,
+        batch_cells: int = 65536,
+    ) -> Iterator[Tuple[str, pd.DataFrame]]:
+        """Read stored cell elevation-volume rows in bounded cell batches.
+
+        Args:
+            hdf_path: Geometry or plan HDF containing the stored geometry.
+                Accepts a path string or ``Path``; the file is read only.
+            mesh_name: Exact mesh name to read, or ``None`` for all meshes in
+                stored inventory order. An absent name yields no batches.
+            batch_cells: Positive number of source cells per batch (default
+                65536). A single cell's table is indivisible and may contain
+                many rows.
+
+        Returns:
+            Iterator yielding ``(mesh_name, DataFrame)`` pairs in original cell
+            and point order. Nonempty frames have the legacy getter's columns
+            and dtypes: ``Cell ID`` (zero-based int64), ``Elevation`` and
+            ``Volume`` (float64). Values retain source length/volume units and
+            vertical datum; no transformation occurs. Missing datasets yield
+            the legacy empty three-column frame; present tables with no rows
+            yield its empty frame without columns. Empty cell batches within
+            a nonempty mesh are omitted. No HDF or native session remains open
+            between yields. Inputs must remain unchanged during iteration.
+
+        Raises:
+            ValueError: ``batch_cells`` is not a positive integer, or table
+                datasets have an incompatible shape.
+            OSError: A source read fails. Other read/backend errors propagate
+                rather than returning a silently truncated iterator; required
+                native mode preserves ``FastHdfError``.
+
+        Notes:
+            Each batch reads only referenced Info/Values ranges through the
+            existing backend adapter. Memory scales with its cell tables and
+            one indivisible cell, rather than all model rows. The existing
+            full-table getter and its return/failure policy are unchanged.
+        """
+        if (
+            isinstance(batch_cells, bool)
+            or not isinstance(batch_cells, (int, np.integer))
+            or batch_cells < 1
+        ):
+            raise ValueError("batch_cells must be a positive integer")
+        from ._cell_property_batches import _source_file, iter_cell_property_batches
+
+        # The legacy inventory getter deliberately logs ordinary read failures
+        # and returns []; a streaming iterator must not disguise them as EOF.
+        with _source_file(Path(hdf_path)) as source:
+            names = HdfMesh._mesh_area_names(source)
+        if mesh_name is not None:
+            names = [mesh_name] if mesh_name in names else []
+        return iter_cell_property_batches(Path(hdf_path), names, int(batch_cells))
 
     # =========================================================================
     # Spatial Query Utilities

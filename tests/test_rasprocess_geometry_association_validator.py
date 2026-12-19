@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 import h5py
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -24,9 +25,14 @@ def _touch(path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize(
+    "stderr,passed", [("", True), ("Error: invalid argument", False)]
+)
 def test_validate_geometry_association_cli_reports_native_mutation(
     monkeypatch,
     tmp_path,
+    stderr,
+    passed,
 ):
     geom_hdf = _make_geometry_hdf(tmp_path / "Model.g01.hdf")
     terrain = _touch(tmp_path / "Terrain" / "Terrain50.hdf")
@@ -45,7 +51,7 @@ def test_validate_geometry_association_cli_reports_native_mutation(
             project_folder=Path(arg_map["GeometryFilename"]).parent,
             validate=False,
         )
-        return subprocess.CompletedProcess(args, 0, "terrain set\n", "")
+        return subprocess.CompletedProcess(args, 0, "terrain set\n", stderr)
 
     monkeypatch.setattr(
         RasProcess,
@@ -61,7 +67,8 @@ def test_validate_geometry_association_cli_reports_native_mutation(
         timeout=42,
     )
 
-    assert result["passed"] is True
+    assert result["passed"] is passed
+    assert result["stderr"] == stderr
     assert result["mismatches"] == []
     assert result["return_code"] == 0
     assert result["stdout"] == "terrain set\n"

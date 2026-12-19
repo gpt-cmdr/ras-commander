@@ -653,7 +653,9 @@ class HdfUtils:
         Parse a datetime string from a RAS simulation window into a datetime object.
 
         HEC-RAS writes the end of a day as ``2400`` (``02JAN1900 2400``), which
-        is midnight at the start of the next day.
+        is midnight at the start of the next day.  Plan files written by some
+        HEC-RAS versions use ``HH:MM`` (``01JAN2000 00:00``, ``24:00``); both
+        forms are accepted.
 
         Args:
             datetime_str (str): The datetime string to parse.
@@ -662,6 +664,9 @@ class HdfUtils:
             datetime: The parsed datetime object.
         """
         text = datetime_str.strip()
+        match = re.fullmatch(r"(\S+)\s+(\d{2}):(\d{2})", text)
+        if match:
+            text = f"{match.group(1)} {match.group(2)}{match.group(3)}"
         if text.endswith(" 2400"):
             return datetime.strptime(text[:-5], "%d%b%Y") + timedelta(days=1)
         return datetime.strptime(text, "%d%b%Y %H%M")

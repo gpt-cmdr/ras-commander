@@ -2,6 +2,23 @@
 
 This file is the canonical shared instruction contract for repository-local coding agents.
 
+## GitHub Actions runner policy (user directive, 2026-11-16)
+
+- Every Linux job runs on CLB self-hosted runners, including releases and publishing.
+  GitHub-hosted Linux runners are never used. There is no exception path.
+- Use CLB self-hosted runners for Windows checks as well. Never add hosted fallbacks
+  for forks, missing labels, unavailable capacity, or failures.
+- Local CLB self-hosted CI may run automatically on pushes and pull requests.
+- Only occasional macOS qualification CI may use GitHub-hosted runners, after the
+  user explicitly approves the specific run and scope. Describe the workflow,
+  runner type, expected runtime/cost, and job count before approval. Approval for
+  one run does not authorize retries, reruns, or subsequent runs.
+- Keep hosted macOS qualification manual and approval-gated. Do not add automatic
+  hosted execution on push, pull_request, schedules, or workflow chaining.
+- A request to implement, test, commit, open a pull request, or release does not
+  approve hosted macOS execution. Stop before an unapproved hosted macOS action.
+  User approval cannot authorize GitHub-hosted Linux jobs under this policy.
+
 ## Harness Loading
 
 - Codex reads this file directly.
@@ -84,6 +101,81 @@ This file is the canonical shared instruction contract for repository-local codi
 - If a useful RAS capability is only available through a manual GUI action, command-line experiment, external script, or native HEC-RAS behavior, bring that capability back into the ras-commander API layer before relying on it as a repeatable workflow.
 - If ras-commander lacks the needed API, add or repair the API rather than bypassing it.
 
+## Experimental Engines (Native By Default)
+
+- Native engines stay the default. HEC-RAS builds 2D meshes unless the caller
+  explicitly opts in to the released, opt-in fast-mesh engine
+  (`GeomMeshEngine.build_mesh(engine="fast-mesh")`), or the project holds a valid
+  approval and the caller uses `engine="auto"`. fast-mesh is independent of HEC and is not
+  official HEC software; say so when recommending it.
+- Before recommending or relying on a Rust engine for a project, recommend running the
+  validation API on that project: `RasEngineQualification.validate_mesh(project, geometry)`
+  for fast-mesh. Report its status and table summary. Do not describe an engine as
+  equivalent for a project without that evidence.
+- Saving an approval (`report.approve()`) changes what `engine="auto"` runs for the
+  project. Approve only a report whose status is `equivalent`, and only with the user's
+  agreement. An approval is invalid once the geometry text, the geometry HDF, the `.prj`
+  or the engine version, commit or executable digest changes, and `auto` then runs native again. Never edit
+  `.ras-commander/engine_approvals.json` by hand.
+- When validation finds a gap, suggest filing an issue or preparing a PR with
+  `RasEngineQualification.write_gap_report` (default: no project data). The engine's
+  public repository is `gpt-cmdr/ras-commander-fast-mesh`, created after the v0.1.0
+  release. Never post for the user, and keep private project data out.
+- Do not change the default behavior of fast-hdf, fast-map or fast-dss through the
+  engine registry. A new engine adds its equivalence check with
+  `RasEngineQualification.register_engine`.
+- From `ras-commander-fast-mesh 0.1.1`, fast-mesh defaults to `min(4, logical CPUs)` when
+  `FAST_MESH_THREADS` is unset; pass `threads=N` to `GeomMeshEngine.build_mesh`
+  (subprocess-only) or set `FAST_MESH_THREADS` to override it (on `0.1.0`, set
+  `FAST_MESH_THREADS=4` on hosts with 4 or more cores, fewer on smaller hosts). Four threads
+  is typically the best balance of performance and efficiency (typical, not universal;
+  measured on an 8-core Windows host: `84%–98%` of 8-thread speed, `36%–44%` parallel
+  efficiency vs `19%–26%` at 8 threads, limited beyond 4 threads by single-threaded
+  triangulation and serialized HDF5 writes). The 15 geometry HDF mesh tables are
+  deterministic across thread counts (verified byte-identical across 1, 2, 4, 6, and 8
+  threads on the 6-area eBFE benchmark; HDF5 timestamps vary per run).
+- When running `ras-commander-fast-preprocess` (`ras-preprocess` directly via `--threads N`,
+  or through `GeomPreprocessor.compute_rust_experimental(..., threads=N)` /
+  `GeomPreprocessor.validate_rust_equivalence(..., threads=N)`; note
+  `run_geometry_preprocessor(engine="rust"|"auto")` does not accept `threads` and uses the
+  engine default), use `threads=6` (`--threads 6`) as the typical single-job setting on hosts
+  with 8 or more cores (scale down on smaller hosts), and `threads=4` for concurrent
+  multi-model batches, small (`< 50k`-cell) models, or modification/region-heavy models. This
+  guidance is **typical, not universal** (measured on an 8-core Windows host across 8 public
+  2D models `18k–1.51M` cells vs HEC-RAS 7.0.1, plus 2 HEC-RAS 7.0.2 models: on the 6
+  standard 2D eBFE models, `6` threads retains `61%–77%` parallel efficiency and captures
+  `82%–93%` of 8-thread speed while leaving 2 cores for OS/I/O, whereas modification-heavy
+  Upper Guadalupe 3 reaches `30%` efficiency and `96%` of 8-thread speed at `6` threads; all
+  10 benchmarked models were verified `100%` cross-thread byte-deterministic across tested
+  counts `1, 2, 4, 6, 8`; peak working set was `29%–60%` lower across the 8 2D models vs
+  HEC-RAS 7.0.1 and `67%–94%` lower on the 2 HEC-RAS 7.0.2 models).
+- Details: `docs/native-engine.md#mesh-engine`, `docs/native-engine.md#preprocess-engine`,
+  `docs/user-guide/fast-mesh-validation.md`,
+  `docs/user-guide/experimental-rust-geometry-preprocessing.md`, `ras_commander/geom/AGENTS.md`.
+
+## TauDEM Delineation (taudem-fast By Default)
+
+- `RasTauDem` runs TauDEM's D8 tools on taudem-fast (gpt-cmdr/TauDEM-fast, a Rust
+  port; `taudem-fast` PyPI dependency on Windows x64 and Linux x86_64) when it can,
+  and on C++ TauDEM otherwise. Unlike fast-mesh, taudem-fast is the default
+  (`engine="auto"`), because its outputs match C++ TauDEM on the qualified cases.
+- Before running TauDEM, read the shared
+  [.claude/skills/taudem-fast/SKILL.md](.claude/skills/taudem-fast/SKILL.md) skill:
+  supported tools and options, rank emulation, memory modes and receipts.
+- Before relying on taudem-fast for a project, or when a delineation looks wrong,
+  follow [.claude/skills/taudem-fast-validation/SKILL.md](.claude/skills/taudem-fast-validation/SKILL.md):
+  run the project's DEM through `engine="taudem"` and `engine="taudem-fast"` and
+  compare, and report the status with its accepted differences.
+- Thread tuning (`RAYON_NUM_THREADS`): on 8+ core hosts, `RAYON_NUM_THREADS=6`
+  is typically the best single-job balance of speed and parallel efficiency
+  (`88%–91%` of 8T fused-pipeline speed at `65%–83%` efficiency on `36 M–608 M`
+  DEMs, flat fused-pipeline peak RAM); as a practical heuristic (concurrent
+  batches were not directly benchmarked), `RAYON_NUM_THREADS=4` is typically
+  preferred for concurrent multi-terrain batches or `< 5 M`-cell DEMs. Treat
+  this as typical, not universal (`docs/api/terrain.md`).
+- Both skills are identical copies of the canonical files in gpt-cmdr/TauDEM-fast.
+  Change them there first, then copy them here unchanged.
+
 ## Controlled CLB runtime qualification
 
 On 2026-09-11, the maintainer explicitly authorized accepting the HEC-RAS
@@ -165,6 +257,10 @@ that did not occur. Preserve source profiles and unrelated registry state.
 - `.claude/` - Claude-native rules, skills, agents, commands, and manifests.
 - `.codex/` - Codex-native hook configuration only. Shared Codex instructions still live in `AGENTS.md`; Codex skills use `.agents/`.
 - `scripts/agent_hooks/` - shared cross-harness hook dispatcher used by Claude Code and Codex.
+
+## Cardinal rule: specification-based model revisions
+
+For professional model revisions and production deliverables, work with the engineer or flood scientist to prepare a Markdown, HTML, or PDF specification before implementation, including relevant professional, report-quality figures and maps that have actually been visually reviewed. The engineer may explicitly defer this preferred step; record that choice and proceed within the authorized scope. For research and experimentation, use **proceed with approval and document**: establish the approved experiment envelope, then work autonomously within it and preserve durable evidence. Existing authorization counts; do not repeatedly ask permission for routine work inside that envelope. Follow [the shared specification workflow](.claude/references/model-revisions/specification.md), including ras2cng-assisted reporting where useful. This model-revision rule does not turn ordinary repository maintenance into an engineering-specification task.
 
 ## Working Rules
 
@@ -273,3 +369,7 @@ A skills-only plugin grants no Python/runtime/project access and does not enforc
 PyPI discovery automation proposes review PRs, not unattended installs or publication.
 Repository writing standards govern repository content and contributions only, including packaged
 instructions; they do not govern external user deliverables produced with these workflows.
+
+## CI efficiency purpose and goals
+
+See [.github/CI-EFFICIENCY.md](.github/CI-EFFICIENCY.md) for the owner-requested CI efficiency work: remove redundant setup and irrelevant executions, shorten feedback, and release burst capacity to engineering. Preserve required behavioral, native-platform and release checks; uncertain selection runs broad validation. Record timing/cache evidence rather than claiming savings from job count alone. This note documents the authorized CI change, not new authority to change runner profiles, credentials or engineering acceptance.

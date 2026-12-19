@@ -1,26 +1,19 @@
 @software{rascommander,
   author  = {Katzenmeyer, William M.},
-  title   = {ras-commander: Python automation for HEC-RAS},
+  title   = {{ras-commander}: Reproducible hydraulic modeling workflows with {HEC-RAS}},
   year    = {2026},
-  version = {0.98.2},
-  url     = {https://github.com/gpt-cmdr/ras-commander}
+  version = {0.126.0},
+  license = {MIT},
+  url     = {https://pypi.org/project/ras-commander/0.126.0/}
 }
 
-@manual{hecras66,
+@manual{hecras70ref,
   author       = {{U.S. Army Corps of Engineers, Hydrologic Engineering Center}},
-  title        = {{HEC-RAS} River Analysis System: Hydraulic Reference Manual, Version 6.6},
+  title        = {{HEC-RAS} Hydraulic Reference Manual, Version 7.0},
   organization = {U.S. Army Corps of Engineers, Hydrologic Engineering Center},
   address      = {Davis, California, United States},
-  year         = {2024},
-  url          = {https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS_Hydraulic_Reference_Manual_v6.6.pdf}
-}
-
-@book{goodell2014,
-  author    = {Goodell, Christopher R.},
-  title     = {Breaking the {HEC-RAS} Code: A User's Guide to Automating {HEC-RAS}},
-  publisher = {h2ls},
-  address   = {Portland, Oregon, United States},
-  year      = {2014}
+  year         = {2026},
+  url          = {https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/7.0}
 }
 
 @article{dysarz2018,
@@ -34,21 +27,6 @@
   doi     = {10.3390/w10101382}
 }
 
-@software{rashdf,
-  author  = {{FEMA Future of Flood Risk Data}},
-  title   = {rashdf: Read data from {HEC-RAS} {HDF} files},
-  year    = {2024},
-  url     = {https://github.com/fema-ffrd/rashdf}
-}
-
-@software{pyhmt2d,
-  author  = {Liu, Xiaofeng},
-  title   = {{pyHMT2D}: Python-based Hydraulic Modeling Tools},
-  year    = {2026},
-  version = {2.0.0},
-  url     = {https://github.com/psu-efd/pyHMT2D}
-}
-
 @inproceedings{mckinney2010,
   author    = {McKinney, Wes},
   title     = {Data Structures for Statistical Computing in {Python}},
@@ -58,20 +36,114 @@
   doi       = {10.25080/Majora-92bf1922-00a}
 }
 
-@software{geopandas,
-  author  = {Jordahl, Kelsey and Van den Bossche, Joris and Fleischmann, Martin and others},
-  title   = {{GeoPandas}: Python tools for geographic data},
-  year    = {2020},
-  version = {0.8.1},
-  doi     = {10.5281/zenodo.3946761},
-  url     = {https://geopandas.org/}
+@article{tarboton1997,
+  author  = {Tarboton, David G.},
+  title   = {A new method for the determination of flow directions and upslope areas in grid digital elevation models},
+  journal = {Water Resources Research},
+  year    = {1997},
+  volume  = {33},
+  number  = {2},
+  pages   = {309--319},
+  doi     = {10.1029/96WR03137}
 }
 
-@inproceedings{katzenmeyer2024,
-  author    = {Katzenmeyer, William M.},
-  title     = {Leveraging AI-Assisted Scripting for {HEC-RAS} and {HEC-HMS} Automation},
-  booktitle = {Association of State Floodplain Managers Annual Conference},
-  address   = {Salt Lake City, Utah, United States},
-  year      = {2024},
-  url       = {https://www.floods.org/conference/2024-asfpm-conference/2024-conference-plenaries-and-concurrent-presentations/}
+@article{fall2023,
+  author  = {Fall, Greg and Kitzmiller, David and Pavlovic, Sandra and Zhang, Ziya and Patrick, Nathan and St. Laurent, Michael and others},
+  title   = {The {Office of Water Prediction}'s {Analysis of Record for Calibration}, version 1.1: Dataset description and precipitation evaluation},
+  journal = {JAWRA Journal of the American Water Resources Association},
+  year    = {2023},
+  volume  = {59},
+  number  = {6},
+  pages   = {1246--1272},
+  doi     = {10.1111/1752-1688.13143}
+}
+
+@article{zhang2016,
+  author  = {Zhang, Jian and Howard, Kenneth and Langston, Carrie and Kaney, Brian and Qi, Youcun and Tang, Lin and others},
+  title   = {Multi-Radar Multi-Sensor ({MRMS}) Quantitative Precipitation Estimation: Initial Operating Capabilities},
+  journal = {Bulletin of the American Meteorological Society},
+  year    = {2016},
+  volume  = {97},
+  number  = {4},
+  pages   = {621--638},
+  doi     = {10.1175/BAMS-D-14-00174.1}
+}
+
+@article{dowell2022,
+  author  = {Dowell, David C. and Alexander, Curtis R. and James, Eric P. and Weygandt, Stephen S. and Benjamin, Stanley G. and Manikin, Geoffrey S. and others},
+  title   = {The {High-Resolution Rapid Refresh} ({HRRR}): An Hourly Updating Convection-Allowing Forecast Model. {Part I}: Motivation and System Description},
+  journal = {Weather and Forecasting},
+  year    = {2022},
+  volume  = {37},
+  number  = {8},
+  pages   = {1371--1395},
+  doi     = {10.1175/WAF-D-21-0151.1}
+}
+
+@software{rashdf,
+  author  = {{FEMA Future of Flood Risk Data}},
+  title   = {{rashdf}: Read data from {HEC-RAS} {HDF} files},
+  url     = {https://github.com/fema-ffrd/rashdf}
+}
+
+@software{pyhmt2d,
+  author  = {Liu, Xiaofeng},
+  title   = {{pyHMT2D}: Python-based Hydraulic Modeling Tools - {2D}},
+  url     = {https://github.com/psu-efd/pyHMT2D}
+}
+
+@software{ras2fim,
+  author  = {{NOAA Office of Water Prediction}},
+  title   = {{ras2fim}: Creation of flood inundation raster libraries and rating curves from {HEC-RAS} models},
+  url     = {https://github.com/NOAA-OWP/ras2fim}
+}
+
+@software{ripple1d,
+  author  = {{Dewberry}},
+  title   = {{ripple1d}: Utilities for reuse of {HEC-RAS} models for the {National Water Model}},
+  url     = {https://github.com/Dewberry/ripple1d}
+}
+
+@software{pydsstools,
+  author  = {Basyal, Gyan},
+  title   = {{pydsstools}: Python library for simple {HEC-DSS} functions},
+  url     = {https://github.com/gyanz/pydsstools}
+}
+
+@software{dssrip2,
+  author  = {Koohafkan, Michael},
+  title   = {{dssrip2}: Read and write {HEC-DSS} files},
+  url     = {https://github.com/mkoohafkan/dssrip2}
+}
+
+@dataset{hdfcorpus,
+  author    = {Katzenmeyer, William},
+  title     = {{HEC-RAS} {HDF} Test Corpus},
+  year      = {2026},
+  version   = {1.0.1},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.23641996}
+}
+
+@dataset{blesample,
+  author    = {Katzenmeyer, William},
+  title     = {Sample {BLE} Dataset, Upper San Antonio (Duplicate Effective, Re-run in {HEC-RAS} 6.6)},
+  year      = {2025},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.15039910}
+}
+
+@misc{llmforward,
+  author       = {Katzenmeyer, William M.},
+  title        = {{LLM Forward}: Words Matter More than Ever},
+  howpublished = {CLB Engineering Corporation},
+  year         = {2026},
+  url          = {https://clbengineering.com/llm-forward}
+}
+
+@software{taudemfast,
+  author  = {Katzenmeyer, William M.},
+  title   = {{TauDEM-fast}: {Rust} terrain analysis and watershed delineation},
+  year    = {2026},
+  url     = {https://pypi.org/project/taudem-fast/}
 }
