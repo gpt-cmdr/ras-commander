@@ -7897,7 +7897,13 @@ class RasCmdr:
         Use a portable clear-water plan with output paths relative to the
         project folder. The result contains the unsteady solver output. Use
         standard plan execution for detailed 1D post-processed profiles and
-        launcher-level compute records. A failed run retains its staging directory.
+        launcher-level compute records.
+
+        Inputs are checked before anything is copied, and a failed check raises.
+        Once the isolated copy starts, a failure in staging, the solver, its
+        verification, or publication returns an unsuccessful result instead.
+        `execution_details` then names the `failure_stage` and the retained
+        staging directory (`work_dir`).
 
         Args:
             plan_number: Unsteady plan number in the initialized project.
@@ -7912,12 +7918,15 @@ class RasCmdr:
 
         Returns:
             ComputeResult: Solver completion status, with the engine identity,
-            result path, and log path in `execution_details`.
+            result path, and log path in `execution_details`. `failure_stage`
+            is `project_staging`, `unsteady_solver`, or `result_publication`.
 
         Raises:
-            OSError: The Windows solver or a required input file is unavailable.
-            ValueError: The destination exists, the runtime is unsupported,
-                or the compiled bundle is incomplete or invalid.
+            OSError: The Windows solver or a required input file is unavailable,
+                or the staging directory cannot be created.
+            ValueError: An argument is invalid, the destination exists, the
+                runtime is unsupported, or the compiled bundle is incomplete
+                or invalid.
         """
         import h5py
 
@@ -7930,6 +7939,7 @@ class RasCmdr:
             raise OSError("The compiled Windows solver requires Windows or Windows Python under Wine")
         timeout = RasCmdr._normalize_max_runtime(max_runtime)
         environment = RasCmdr._openmp_subprocess_env(None, disable_omp_affinity)
+        cores = None if num_cores is None else RasCmdr._effective_linux_core_count(num_cores)
         project = ras_object if ras_object is not None else ras
         project.check_initialized()
         ras_exe = Path(project.ras_exe_path)
@@ -7982,17 +7992,23 @@ class RasCmdr:
             geom_name = f"{name}.g{geometry}"
             if info.attrs.get("Geometry Filename") not in (geom_name, geom_name.encode()):
                 raise ValueError(f"{compiled.name} does not identify the selected geometry")
-            if "Plan Data/Plan Parameters" not in hdf:
+            parameters = hdf.get("Plan Data/Plan Parameters")
+            if parameters is None:
                 raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
-        problems = check_solver_ready(compiled)
+            if cores is not None and not any(
+                name in parameters.attrs for name in ("1D Cores", "2D Cores (per mesh)")
+            ):
+                raise ValueError(f"{compiled.name} has no solver core settings for num_cores to change")
+        try:
+            problems = check_solver_ready(compiled)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f"{compiled.name} is not a readable compiled plan: {exc}") from exc
         if problems:
             raise ValueError(f"{compiled.name} is not ready for the unsteady solver: " + "; ".join(problems))
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix=".ras-pre-", dir=destination.parent))
-        shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
         result_hdf = work_dir / f"{plan.name}.hdf"
-        result_hdf.unlink(missing_ok=True)
         staged = work_dir / compiled.name
         log = work_dir / f"_compute_precompiled_p{number}.log"
         details = {
@@ -8002,16 +8018,22 @@ class RasCmdr:
             "log_path": str(log),
             "work_dir": str(work_dir),
         }
-        if num_cores is not None:
-            details["compiled_cores"] = RasCmdr._set_linux_hdf_num_cores(
-                staged, RasCmdr._effective_linux_core_count(num_cores)
+
+        stage = "project_staging"
+        try:
+            shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+            result_hdf.unlink(missing_ok=True)
+            if cores is not None:
+                details["compiled_cores"] = RasCmdr._set_linux_hdf_num_cores(staged, cores)
+            solver_arguments = RasCmdr._native_solver_arguments(
+                RasCmdr._linux_solver_arguments_for_release(release),
+                tmp_hdf=staged, project_name=name, plan_number=number, geom_number=geometry,
             )
 
-        stage = "unsteady_solver"
-        try:
+            stage = "unsteady_solver"
             with log.open("wb") as output:
                 completed = subprocess.run(
-                    [str(executable), str(staged), f"x{geometry}"],
+                    [str(executable), *solver_arguments],
                     cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
                     stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
                 )
@@ -8035,11 +8057,14 @@ class RasCmdr:
             release_native_sessions(work_dir)
             staged.replace(result_hdf)
             work_dir.rename(destination)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, exc)
-            details.update(failure_stage=stage, failure_detail=str(exc))
+        except (OSError, RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
+            detail = f"Missing entry {exc}" if isinstance(exc, KeyError) else str(exc)
+            logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, detail)
+            details.update(failure_stage=stage, failure_detail=detail)
             return ComputeResult(False, completion_verified=False, execution_details=details)
 
+        if "compiled_cores" in details:
+            details["compiled_cores"]["path"] = str(destination / result_hdf.name)
         details.update(
             result_hdf=str(destination / result_hdf.name),
             log_path=str(destination / log.name),
@@ -8403,14 +8428,13 @@ class RasCmdr:
 
             try:
                 start_time = time.time()
-                # Argument convention differs by release (CLB-886):
-                #   cfile  (<6.3.1, e.g. 5.0.7, 6.1): <engine> {proj}.c{geom} b{plan}
-                #                                     (cwd-relative basenames)
-                #   tmphdf (6.3.1+):                  RasUnsteady {proj}.p{plan}.tmp.hdf x{geom}
-                if solver_arguments == "cfile":
-                    ras_args = [c_file.name, f"b{plan_num_str}"]
-                else:
-                    ras_args = [str(tmp_hdf), f"x{geom_num}"]
+                ras_args = RasCmdr._native_solver_arguments(
+                    solver_arguments,
+                    tmp_hdf=tmp_hdf,
+                    project_name=project_name,
+                    plan_number=plan_num_str,
+                    geom_number=geom_num,
+                )
                 with open(log_path, "w") as log_fh:
                     # Reassert modern result ownership immediately before
                     # every solver attempt, after log creation succeeds.
@@ -8624,6 +8648,32 @@ class RasCmdr:
             return None
         padded = (tuple(parsed) + (0, 0, 0))[:3]
         return "cfile" if padded < RasCmdr._LINUX_TMPHDF_FIRST_RELEASE else "tmphdf"
+
+    @staticmethod
+    def _native_solver_arguments(
+        convention: str,
+        *,
+        tmp_hdf: Union[str, Path],
+        project_name: str,
+        plan_number: str,
+        geom_number: str,
+    ) -> List[str]:
+        """Return the arguments that follow the native unsteady solver executable.
+
+        ``cfile`` (before 6.3.1, e.g. 5.0.7, 6.1) takes the computed-geometry file
+        and the boundary token, both relative to the project folder (CLB-886).
+        ``tmphdf`` (6.3.1 and later) takes the compiled plan HDF and the geometry
+        token. Select ``convention`` with :meth:`_linux_solver_arguments_for_release`
+        or :meth:`_select_linux_solver_arguments`.
+
+        Raises:
+            ValueError: If ``convention`` is not a known convention.
+        """
+        if convention == "cfile":
+            return [f"{project_name}.c{geom_number}", f"b{plan_number}"]
+        if convention == "tmphdf":
+            return [str(tmp_hdf), f"x{geom_number}"]
+        raise ValueError(f"Unknown native solver argument convention: {convention!r}")
 
     @staticmethod
     def _tmp_hdf_ras_release(tmp_hdf: Union[str, Path]) -> Optional[tuple]:
@@ -9696,13 +9746,13 @@ printf '__RAS_COMMANDER_WSL_RECOVERY__ status=%s term=%s kill=%s pid=%s start=%s
         project_name_q = shlex.quote(project_name)
         ras_exe_q = shlex.quote(ras_exe)
         ras_exe_dir_q = shlex.quote(ras_exe_dir)
-        if solver_arguments == "cfile":
-            # Pre-6.3.1: cwd-relative computed geometry and boundary tokens.
-            tmp_hdf_q = shlex.quote(f"{project_name}.c{geom_num}")
-            geom_arg_q = shlex.quote(f"b{plan_number}")
-        else:
-            tmp_hdf_q = shlex.quote(tmp_hdf_wsl)
-            geom_arg_q = shlex.quote(f"x{geom_num}")
+        tmp_hdf_q, geom_arg_q = map(shlex.quote, RasCmdr._native_solver_arguments(
+            solver_arguments,
+            tmp_hdf=tmp_hdf_wsl,
+            project_name=project_name,
+            plan_number=plan_number,
+            geom_number=geom_num,
+        ))
         log_path_q = shlex.quote(log_path_wsl)
         state_file_q = shlex.quote(state_path.name)
         lease_token_q = shlex.quote(str(wsl_plan_lease["token"]))
