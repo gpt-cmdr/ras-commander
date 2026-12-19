@@ -39,36 +39,26 @@ def test_force_geompre_guards_remote_702_despite_patched_controller_exe(
     )
     assert not single_plan.single_plan_project_required(ras_exe_path=controller_exe)
 
-    guards = []
+    launched = _run_force_geompre(
+        monkeypatch, tmp_path, str(controller_exe),
+        project="Proj Title=Test\nCurrent Plan=p02\nPlan File=p02\nPlan File=p01\n",
+    )
 
-    class Guard:
-        applied = False
-
-        def __init__(self, prj_file, plan_number, **kwargs):
-            guards.append(plan_number)
-
-        def apply(self):
-            self.applied = True
-
-        def restore(self, *, owned_quiescent=True):
-            return SimpleNamespace(ok=True, detail="")
-
-    monkeypatch.setattr(psexec_module, "SinglePlanProjectTransaction", Guard)
-
-    _run_force_geompre(monkeypatch, tmp_path, str(controller_exe))
-
-    assert guards == ["01"]
+    assert launched == [b"Proj Title=Test\nCurrent Plan=p01\nPlan File=p01\n"]
 
 
-def _run_force_geompre(monkeypatch, tmp_path, ras_exe_path):
+def _run_force_geompre(
+    monkeypatch, tmp_path, ras_exe_path,
+    project="Proj Title=Test\nCurrent Plan=p01\nPlan File=p01\n",
+):
+    """Run one forced launch and return the staged project bytes it exposed."""
     source = tmp_path / "source"
     source.mkdir()
     share = tmp_path / "share"
     share.mkdir()
 
-    (source / "TestProject.prj").write_text(
-        "Proj Title=Test\nCurrent Plan=p01\nPlan File=p01\n", encoding="utf-8"
-    )
+    (source / "TestProject.prj").write_bytes(project.encode("utf-8"))
+    launched = []
     original_plan = (
         b"Plan Title=Test\r\nGeom File=g01\r\nRun HTab=0\r\n"
         b"UNET Use Existing IB Tables=-1\r\n"
@@ -115,6 +105,7 @@ def _run_force_geompre(monkeypatch, tmp_path, ras_exe_path):
         staged_projects = list(share.glob("TestProject_01_SW1_*/TestProject"))
         assert len(staged_projects) == 1
         staged = staged_projects[0]
+        launched.append((staged / "TestProject.prj").read_bytes())
         assert (staged / "TestProject.g01.hdf").read_text(
             encoding="utf-8"
         ) == "source geometry association"
@@ -199,3 +190,5 @@ def _run_force_geompre(monkeypatch, tmp_path, ras_exe_path):
     assert not cleared["plan"].with_name("TestProject.O01").exists()
     assert source_geom.read_text(encoding="utf-8") == "source geometry association"
     assert source_geompre.read_text(encoding="utf-8") == "source preprocessor"
+    assert (source / "TestProject.prj").read_bytes() == project.encode("utf-8")
+    return launched

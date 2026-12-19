@@ -2,6 +2,53 @@
 
 Classes for parsing and modifying HEC-RAS geometry files.
 
+## Removing a Manning's n calibration region
+
+`GeomLandCover.remove_mannings_region(geom_file, region_name)` deletes one
+`LCMann Region Name=` block from a `.g##` file: the name record, its
+`LCMann Region Table=` override rows and its `LCMann Region Polygon=` block.
+Other regions, the base `LCMann Table` and all other records keep their exact
+bytes and line endings. The `LCMann Region Time=` stamp is set to the current
+time, as the other region setters do. A missing or duplicated region name raises
+`ValueError`, and `create_backup=True` (the default) writes a `.bak` copy first.
+
+```python
+from ras_commander import GeomLandCover, RasMap
+
+GeomLandCover.remove_mannings_region("study.g01", "Calibration Area")
+RasMap.recompute_property_tables("study.prj", "study.g01", hecras_version="7.0")
+```
+
+The edit changes only the text geometry. The compiled `.g##.hdf` keeps the old
+region polygon and calibration row until HEC-RAS preprocesses the geometry
+again, so rebuild it before computing. Then confirm the region is gone with
+`HdfLandCover.get_mannings_region_polygons()` and
+`HdfLandCover.get_mannings_calibration_table()`.
+
+## Clearing a percent-impervious association
+
+Use [`RasMap.clear_geometry_percent_impervious()`](rasmapper/index.md#ras_commander.RasMap.RasMap.clear_geometry_percent_impervious)
+on an independent copy of a compiled geometry HDF. RAS Mapper stores the
+percent-impervious and Manning's n associations separately, even when both
+refer to the same land-cover layer. See the [HEC-RAS 7.0 2D User's Manual](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/developing-a-terrain-model-and-geospatial-layers/creating-land-cover-mannings-n-values-and-impervious-layers).
+
+```python
+from ras_commander import RasMap
+
+geometry = "Child.g09.hdf"
+RasMap.clear_geometry_infiltration(geometry)
+cleared = RasMap.clear_geometry_percent_impervious(geometry)
+print(cleared["before"])
+```
+
+`RasMap.set_geometry_association(..., percent_impervious_hdf_path=...)` sets
+the same association; after the clear, `get_geometry_association()` reports no
+`percent_impervious_hdf_path`.
+The return value lists the removed attributes by HDF group in `before`.
+An empty `after` confirms that the percent-impervious association was cleared.
+The existing property tables still contain values from the previous associations.
+Rebuild the native property tables before using the edited geometry.
+
 ## Native property tables and regional mapping recovery
 
 Use `RasMap.recompute_property_tables(project, geometry, hecras_version="6.6")`
@@ -14,7 +61,7 @@ share reference-count changes with that exact DLL; version and thread-safety
 checks also run before computation. Installation, geometry, and recovery-source
 paths become absolute in the caller before the worker changes directories;
 mapped drive letters are preserved.
-The call raises on a native process failure or a 1,800-second timeout, then
+The call raises on a native process failure (it has no time limit), then
 checks the existing complete-geometry and nonempty table-pair postconditions.
 It preserves the geometry's source CRS and units and does not establish
 hydraulic acceptance. The HEC-RAS 5.x route is unchanged.
@@ -416,6 +463,17 @@ Inline structures are exposed through the public `GeomInlineWeir`,
 - `GeomInlineWeir.get_weirs(geom, river=None, reach=None)` - List inline weirs
 - `GeomInlineWeir.get_profile(geom, river, reach, station)` - Get weir profile
 - `GeomInlineWeir.get_gates(geom, river, reach, station)` - Get gate data
+- `GeomInlineWeir.delete_inline_structures(geom, river, reach, stations)` -
+  Remove Type 5 inline structure nodes (weir, gates, culverts) at exact station
+  strings in one reach. It raises before writing when a block contains a record
+  outside inline-structure grammar, or when an unsteady flow record (for example
+  a gate-opening boundary condition) or a non-breach plan record used with this
+  geometry names a removed station. After the geometry write, it removes plan
+  breach blocks at those stations and leaves a unique `.bak` of each edited
+  plan. `Initial RRR Elev=` records name a cross section and are not edited.
+  The geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+  file comes back as CRLF; plan files keep every byte outside the removed
+  blocks.
 
 ### Bridge Methods
 
@@ -639,6 +697,13 @@ Bridge geometry authoring (deck profiles, piers, abutments, approach sections).
 - `get_bridges(geom_file, river=None, reach=None)` - List bridges
 - `get_deck(geom_file, river, reach, rs)` - Read bridge deck profile
 - `set_deck(geom_file, river, reach, rs, deck_data, ...)` - Write bridge deck profile
+- `delete_bridges(geom_file, river, reach, stations)` - Remove Type 3
+  bridge/culvert nodes at exact station strings in one reach; the bounding
+  cross sections stay. It raises before writing when a block contains a record
+  outside bridge/culvert grammar or when any record of a plan or unsteady flow
+  file used with this geometry names a removed station. Plan and unsteady files
+  are not edited. Returns the geometry backup path. The geometry is rewritten
+  with CRLF line endings, so an LF or mixed-ending file comes back as CRLF.
 
 ## GeomBcLines
 
@@ -845,6 +910,22 @@ Lateral structure parsing and modification.
 
 - `get_lateral_structures(geom_file)` - List lateral structures
 - `get_lateral_weir_profile(geom_file, name)` - Get weir profile data
+- `delete_lateral_structures(geom_file, river, reach, stations)` - Remove Type 6
+  lateral weir blocks at the exact station identifiers in one reach. Pass a
+  sequence of station strings. The method validates every station before it
+  replaces the geometry file and returns the backup path. It raises when a
+  removed block contains a record outside lateral-structure grammar, or when an
+  unsteady flow file used with this geometry has a boundary condition at a
+  removed lateral. After the geometry write, it removes plan breach blocks at
+  the removed stations and leaves a unique `.bak` backup of each edited plan.
+  Description text is never read as records, and an unterminated description
+  is refused. The geometry is rewritten with CRLF line endings.
+- `delete_connection(geom_file, connection_name, create_backup=True)` - Remove
+  one SA/2D connection block. It raises before writing when the name is absent
+  or not unique, or when an unsteady `Boundary Location=` or a plan
+  `Breach Loc=` used with this geometry names the connection. Description text
+  is never read as records. The geometry is rewritten with CRLF line endings
+  and compared in full with the expected result.
 
 ## GeomStorage
 
@@ -853,6 +934,31 @@ Storage area and 2D flow area geometry parsing and writing.
 ### Methods
 
 - `get_storage_areas(geom_file)` - List storage areas with elevation-volume data
+- `delete_storage_areas(geom_file, names)` - Remove named storage area blocks
+  after removing their geometry references. Each area must have an explicit
+  non-2D flag. The method rejects references from lateral weirs, reach ends,
+  SA/2D connections, and associated geometry lines and points. Geometries with
+  pump stations are outside its scope. It also raises before writing when an
+  unsteady file used with this geometry names an area in a
+  `Boundary Location=`, `Initial Storage Elev=` or
+  `Elev Controlled Gate Stage Diff=` record; remove those with
+  `RasUnsteady.delete_boundary` or `RasUnsteady.set_initial_conditions` first.
+  Description text is never read as records. The geometry is rewritten with
+  CRLF line endings and compared in full with the expected result. The method
+  returns the backup path.
+- `delete_2d_flow_areas(geom_file, names, *, delete_breaklines=False)` - Remove
+  2D flow area blocks (`Storage Area Is2D=-1`: perimeter, computation points,
+  2D settings). It raises before writing on the same geometry references as
+  `delete_storage_areas`, on an unsteady `Boundary Location=` or
+  `Initial Storage Elev=` that names an area, and on breaklines that intersect a
+  removed perimeter unless `delete_breaklines=True`. A breakline that also
+  intersects a remaining 2D area is always refused. After the geometry write, it
+  removes the areas' `UNET D2 Name=` option sections from plans that use the
+  geometry and leaves a unique `.bak` of each edited plan. A section runs over
+  every following `UNET D2` record; an unknown record there is refused with
+  its file and line. The geometry is rewritten with CRLF line endings, so an
+  LF or mixed-ending file comes back as CRLF; plan files keep every byte
+  outside the removed sections.
 - `get_2d_flow_areas(geom_file)` - List 2D flow areas with settings
 - `get_2d_flow_area_settings(geom_file)` - Read 2D flow area computation settings
 - `set_2d_flow_area_settings(geom_file, area_name, **settings)` - Write 2D flow area settings (subgrid sampling, composite classification)
@@ -1180,6 +1286,7 @@ with the other `GeomPreprocessor` methods above.
         - get_base_mannings_n
         - get_region_mannings_n
         - override_2d_mannings_n
+        - remove_mannings_region
         - replace_base_mannings_n
         - set_base_mannings_n
         - set_mannings_region_polygons
@@ -1282,6 +1389,8 @@ with the other `GeomPreprocessor` methods above.
       show_source: false
       members:
         - clip_2d_flow_area
+        - delete_2d_flow_areas
+        - delete_storage_areas
         - get_2d_flow_area_settings
         - get_elevation_volume
         - get_storage_area_polygons
@@ -1316,6 +1425,7 @@ with the other `GeomPreprocessor` methods above.
         - get_connection_gate_lines
         - remap_connection_areas
         - delete_connection
+        - delete_lateral_structures
         - get_bridge_approach_xs
         - get_bridge_data
         - get_bridge_deck
@@ -1349,6 +1459,7 @@ with the other `GeomPreprocessor` methods above.
       heading_level: 3
       show_source: false
       members:
+        - delete_inline_structures
         - get_gates
         - get_profile
         - get_weirs
@@ -1361,6 +1472,7 @@ with the other `GeomPreprocessor` methods above.
       heading_level: 3
       show_source: false
       members:
+        - delete_bridges
         - get_abutment
         - get_approach_sections
         - get_bridge_opening_xs
@@ -1488,6 +1600,26 @@ with the other `GeomPreprocessor` methods above.
       members:
         - set_conduit_dimensions
         - set_pump_group_hq_curve
+
+### GeomPump source reference
+
+`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks in HEC-RAS
+`.g##` geometry files, including standalone 2D-to-2D and 1D-cross-section-to-2D
+stations with 16-character fixed-width GIS centerlines
+(`Pump Station Group Pump Centerline=`) and 8-character fixed-width HQ curves
+(`Pump Station Group HQ=`). Methods operate on plain-text geometry records only;
+they do not invoke HEC-RAS or RAS Mapper and do not establish native preprocessing
+or hydraulic acceptance.
+
+::: ras_commander.geom.GeomPump.GeomPump
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+      members:
+        - get_pump_stations
+        - add_pump_station
+        - remove_pump_station
 
 
 ### RasGeometry source reference
@@ -1646,6 +1778,34 @@ Kept breaklines and complete connection footprints must remain contained, and
 boundary-condition line ends must still touch the repaired perimeter (within
 1e-6 model unit for text serialization). Breakout also audits compiled feature
 containment and connection/BC geometry after native preprocessing.
+
+#### Seed-only mode
+
+Pass `seed_only=True` when only computation points may change, for example to let
+HEC-RAS 7.0.x regenerate a mesh authored in an earlier version. It previews at
+the area's own face-length ratio (`2D Face Min Length Ratio` in the geometry
+text, or 0.05 when the text sets none). It never edits the perimeter.
+
+- **MaxFaces:** repairs add midpoint seeds as in the default mode.
+- **Perimeter connection:** a `FacePerimeterConnectionError` removes the supplied
+  seeds that native RasMapper reports in `BadIndexes`, and fails when it reports
+  none.
+- **Evidence:** removed seeds count toward `max_parent_seed_loss_fraction`. The
+  evidence records `mode`, `validation_ratios`, `ratio_source` and each round's
+  `removed_seeds`.
+- **Containment audit:** because the perimeter is unchanged, the breakline and
+  connection audit is recorded as skipped. A breakline that already crosses the
+  authored perimeter does not block the repair.
+
+```python
+plan = GeomMesh.plan_computation_point_repair(
+    geometry, existing_points, mesh_name="Area", ras_object=project, seed_only=True,
+)
+```
+
+The single-ratio validation is narrower than the default three-ratio ladder. It
+establishes that the selected runtime builds the mesh at the area's setting, not
+that the mesh is robust to other ratios.
 
 The default loss limits are 0.001 of supplied parent seeds and 0.001 of the
 original perimeter area. Set `max_parent_seed_loss_fraction` and

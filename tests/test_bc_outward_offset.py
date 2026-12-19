@@ -98,7 +98,10 @@ def test_public_dry_run_apply_hash_guard_and_idempotence(tmp_path):
         text_only=True,
     )
     assert applied["lines"][0]["minimum_outward_clearance"] == pytest.approx(1)
-    assert GeomBcLines.get_bc_lines(path).iloc[0].to_dict() == original_internal
+    # add_bc_lines(replace_existing=True) replaces in place, so BC line order is kept.
+    ordered = GeomBcLines.get_bc_lines(path)
+    assert list(ordered["name"]) == ["External", "Internal"]
+    assert ordered.iloc[1].to_dict() == original_internal
     after = path.read_bytes()
     mtime = path.stat().st_mtime_ns
     GeomBcLines.offset_external_bc_lines(

@@ -39,6 +39,8 @@ sys.meta_path.insert(0, Blocker())
 
 import ras_commander
 import ras_commander.hdf
+import ras_commander.terrain
+import ras_commander.RasterPerformance
 from ras_commander import RasCmdr
 from ras_commander._optional_deps import OptionalDependencyError
 
@@ -53,7 +55,12 @@ def capture(fn):
 
 print(json.dumps({
     "RasControl": capture(lambda: ras_commander.RasControl),
+    # RasTerrain and RasTauDem import without psutil (issue #942); raster
+    # memory snapshots and profiling name the extra when they are used.
     "RasTerrain": capture(lambda: ras_commander.RasTerrain),
+    "RasTauDem": capture(lambda: ras_commander.terrain.RasTauDem),
+    "memory snapshot": capture(
+        lambda: ras_commander.RasterPerformance.get_system_memory_snapshot()),
     "HdfBndry": capture(lambda: ras_commander.hdf.HdfBndry),
     # The class imports without geopandas; building geometry names the extra.
     "HdfBndry geometry": capture(
@@ -73,7 +80,9 @@ def test_missing_packages_name_the_extra():
     assert completed.returncode == 0, completed.stderr[-4000:]
     messages = json.loads(completed.stdout.strip().splitlines()[-1])
 
-    for label in ("RasControl", "RasTerrain", "compute_plan"):
+    assert messages["RasTerrain"] is None
+    assert messages["RasTauDem"] is None
+    for label in ("RasControl", "memory snapshot", "compute_plan"):
         message = messages[label]
         assert message is not None, label
         assert not message.startswith("WRONG TYPE"), message

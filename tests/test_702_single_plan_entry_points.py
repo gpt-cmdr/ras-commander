@@ -128,6 +128,7 @@ def test_geometry_preprocessor_timeout_restores_project(tmp_path, monkeypatch):
 
 def test_geometry_preprocessor_invalid_declaration_fails_before_launch(tmp_path, monkeypatch):
     project = PROJECT_BYTES.replace(b"Plan File=p01\r\n", b"")
+    monkeypatch.setattr(single_plan, "ras_release_tuple", lambda **_kwargs: (7, 1, 0))
     result, killed, prj, _gate_calls, launches = _run_geometry_preprocessor(
         tmp_path, monkeypatch, guard=True, project=project
     )
@@ -135,6 +136,7 @@ def test_geometry_preprocessor_invalid_declaration_fails_before_launch(tmp_path,
     assert result.success is False
     assert launches == [] and killed == []
     assert "does not declare 'Plan File=p01'" in result.error
+    assert "HEC-RAS 7.1.0 project plan" in result.error
     assert prj.read_bytes() == project
     assert _residue(prj) == []
 
@@ -155,12 +157,18 @@ def test_geometry_preprocessor_unguarded_release_leaves_project_untouched(tmp_pa
 
 # ------------------------------------------------------------ PsExec worker
 
-def _run_psexec(tmp_path, monkeypatch, ras_exe_path):
+def _run_psexec(
+    tmp_path, monkeypatch, ras_exe_path, *,
+    project=PROJECT_BYTES, read_only=False,
+):
     source = tmp_path / "source"
     source.mkdir()
     share = tmp_path / "share"
     share.mkdir()
-    (source / "TestProject.prj").write_bytes(PROJECT_BYTES)
+    source_prj = source / "TestProject.prj"
+    source_prj.write_bytes(project)
+    if read_only:
+        source_prj.chmod(0o444)
     for number in ("01", "02", "03"):
         (source / f"TestProject.p{number}").write_text("Plan Title=Test\n", encoding="utf-8")
 
@@ -245,3 +253,23 @@ def test_psexec_prior_release_stages_project_unchanged(tmp_path, monkeypatch):
     assert success is True
     assert launches[0]["project_bytes"] == PROJECT_BYTES
     assert source_prj.read_bytes() == PROJECT_BYTES
+
+
+def test_psexec_guard_handles_read_only_project(tmp_path, monkeypatch):
+    success, source_prj, launches = _run_psexec(
+        tmp_path, monkeypatch, r"C:\HEC-RAS\7.0.2\Ras.exe", read_only=True
+    )
+    source_prj.chmod(0o644)
+
+    assert success is True
+    assert launches[0]["project_bytes"] == FILTERED_BYTES
+
+
+def test_psexec_undeclared_plan_fails_before_launch(tmp_path, monkeypatch):
+    success, _source_prj, launches = _run_psexec(
+        tmp_path, monkeypatch, r"C:\HEC-RAS\7.0.2\Ras.exe",
+        project=PROJECT_BYTES.replace(b"Plan File=p01\r\n", b""),
+    )
+
+    assert success is False
+    assert launches == []

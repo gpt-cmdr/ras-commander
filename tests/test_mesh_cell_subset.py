@@ -429,6 +429,48 @@ def test_native_serialization_failure_preserves_both_owned_inputs(
     assert not list(tmp_path.glob(".ras-cell-subset-*"))
 
 
+def test_cell_subset_worker_gets_hecras_gdal_but_caller_keeps_its_own(
+    tmp_path, monkeypatch
+):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    import ras_commander._gdal_runtime as gdal
+
+    plan, _, _ = planned(tmp_path)
+    _fake_native_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("GDAL_DATA", "caller-gdal-data")
+    monkeypatch.delenv("PROJ_LIB", raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    def configure(install):
+        # Stand-in for the real bridge: point this process at HEC-RAS GDAL.
+        os.environ["GDAL_DATA"] = str(install / "GDAL" / "common" / "data")
+        os.environ["PROJ_LIB"] = os.environ["GDAL_DATA"]
+        sys.path.insert(0, str(install))
+
+    monkeypatch.setattr(gdal, "configure_rasmapper_gdal_bridge", configure)
+    environment_before = gdal.capture_gdal_process_environment()
+    sys_path_before = list(sys.path)
+    launched = {}
+
+    def worker(argv, **kwargs):
+        launched["env"] = {key.upper(): value for key, value in kwargs["env"].items()}
+        return SimpleNamespace(returncode=1, stderr="stop after launch", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    with pytest.raises(RuntimeError, match="stop after launch"):
+        GeomMesh.apply_cell_subset(plan)
+
+    hecras_data = str(tmp_path / "GDAL" / "common" / "data")
+    assert launched["env"]["GDAL_DATA"] == hecras_data
+    assert launched["env"]["PROJ_LIB"] == hecras_data
+    assert gdal.capture_gdal_process_environment() == environment_before
+    assert sys.path == sys_path_before
+
+
 def test_second_pair_replacement_failure_restores_exact_original_bytes(
     tmp_path, monkeypatch
 ):

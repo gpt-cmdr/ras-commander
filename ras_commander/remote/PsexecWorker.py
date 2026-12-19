@@ -9,6 +9,7 @@ IMPLEMENTATION STATUS: ✓ FULLY IMPLEMENTED
 
 import subprocess
 import shutil
+import stat
 import time
 import uuid
 import urllib.request
@@ -38,7 +39,7 @@ from ..RasPrj import _matching_copied_prj_file
 from ..RasUtils import RasUtils
 from .._single_plan_project import (
     SinglePlanProjectError,
-    SinglePlanProjectTransaction,
+    _write_file_atomically,
     filter_project_declaration,
     single_plan_project_required,
 )
@@ -572,8 +573,9 @@ def execute_psexec_plan(
         # HEC-RAS 7.0.2+ ignores the plan argument and computes every listed
         # plan. The staged project is a disposable worker copy whose .prj is
         # never copied back, so declare only the requested plan in it. PsExec
-        # runs the worker's Ras.exe pathname, so decide from its release
-        # folder alone (a controller file at that path proves nothing).
+        # runs this pathname on the worker host. A controller file at the same
+        # path proves nothing about the remote bytes, so decide from the
+        # release folder alone, without the patched-executable exemption.
         if single_plan_project_required(
             ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
         ):
@@ -581,7 +583,10 @@ def execute_psexec_plan(
                 filtered_prj, summary = filter_project_declaration(
                     prj_file.read_bytes(), plan_number, project_name=prj_file.name
                 )
-                prj_file.write_bytes(filtered_prj)
+                # The staged copy inherits a read-only source attribute.
+                _write_file_atomically(
+                    prj_file, filtered_prj, stat.S_IMODE(prj_file.stat().st_mode)
+                )
             except (SinglePlanProjectError, OSError) as e:
                 logger.error(
                     "Could not expose plan %s as the only staged project plan: %s",
@@ -663,23 +668,11 @@ def execute_psexec_plan(
         # and verification phase, not merely after the PsExec parent returns.
         result_complete = False
         original_plan = None
-        single_plan_guard = None
         execution_deadline = (
             time.monotonic() + worker.max_runtime_minutes * 60
         )
         try:
             if force_geompre:
-                # PsExec runs this pathname on the worker host. A controller
-                # file at the same path proves nothing about the remote bytes,
-                # so decide from the release folder alone, without the
-                # patched-executable exemption.
-                if single_plan_project_required(
-                    ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
-                ):
-                    single_plan_guard = SinglePlanProjectTransaction(
-                        prj_file, plan_number, launch_owner="execute_psexec_plan",
-                    )
-                    single_plan_guard.apply()
                 original_plan = plan_file.read_bytes()
                 RasPlan._update_geom_preprocessor_file(
                     plan_file, run_htab=-1, use_ib_tables=0,
@@ -754,14 +747,8 @@ def execute_psexec_plan(
                 return False
         finally:
             safe_to_restore = result_complete or not psexec_launch_attempted
-            try:
-                if original_plan is not None and safe_to_restore:
-                    GeomPreprocessor._restore_plan_file(plan_file, original_plan)
-            finally:
-                if single_plan_guard is not None and single_plan_guard.applied:
-                    restored = single_plan_guard.restore(owned_quiescent=safe_to_restore)
-                    if not restored.ok and safe_to_restore:
-                        raise RuntimeError(restored.detail)
+            if original_plan is not None and safe_to_restore:
+                GeomPreprocessor._restore_plan_file(plan_file, original_plan)
             if result_complete:
                 # Run only after result waiting/verification confirms the
                 # asynchronous solver reached a completed output state.

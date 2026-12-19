@@ -43,6 +43,9 @@ def test_read_families_and_unknown_family(native):
     # Engine 0.2.3 adds mesh corner elevations; 0.2.2 (same API 11) does not have it.
     if hasattr(native, "mesh_corner_elevations"):
         families.append("mesh_corner_elevations")
+    # Engine 0.5.2 adds the HEC-RAS 2025 (Ras8) result tables; 0.5.1 (same API 12) does not.
+    if hasattr(getattr(native, "HdfSession", None), "read_ras8_face_lines"):
+        families.append("ras8_results")
     assert native.read_families() == families
     with pytest.raises(ValueError, match="unknown read family"):
         native.read_family_inventory(_fixture("DavisStormSystem.p02"), "pipes")

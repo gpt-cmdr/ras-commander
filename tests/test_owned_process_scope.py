@@ -122,12 +122,16 @@ def test_compute_plan_uses_an_owned_only_watchdog(tmp_path, monkeypatch):
         def start(self):
             pass
 
+        def _is_running(self):
+            return True
+
         def stop(self):
             pass
 
         def add_pid(self, pid):
             self.pids.add(pid)
 
+    monkeypatch.setattr("ras_commander.RasDialogWatchdog._WIN32", True)
     monkeypatch.setattr("ras_commander.RasDialogWatchdog.DialogWatchdog", RecordingWatchdog)
     source = tmp_path / "source"
     harness._write_project(source)
@@ -172,6 +176,9 @@ def test_geometry_only_launch_exposes_only_the_requested_plan_on_702(tmp_path, m
         def start(self):
             pass
 
+        def _is_running(self):
+            return True
+
         def stop(self):
             pass
 
@@ -183,6 +190,7 @@ def test_geometry_only_launch_exposes_only_the_requested_plan_on_702(tmp_path, m
         seen["command"] = command
         raise _LaunchIntercepted("launch intercepted by test")
 
+    monkeypatch.setattr("ras_commander.RasDialogWatchdog._WIN32", True)
     monkeypatch.setattr("ras_commander.RasDialogWatchdog.DialogWatchdog", RecordingWatchdog)
     geompre_module = sys.modules[GeomPreprocessor.__module__]
     monkeypatch.setattr(geompre_module.subprocess, "Popen", intercept)

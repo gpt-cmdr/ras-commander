@@ -5,7 +5,7 @@ the project's ``Current Plan=`` declaration and computes the project's
 ``Plan File=`` entries in listed order (qualified on the installed release,
 bounded Windows qualification, 2026-10-29). The 7.0.1 control honoured the plan
 argument. Older releases keep their existing version-specific launch paths.
-Releases after 7.0.2 keep the guard until one is qualified as honouring the
+Releases after 7.0.2 keep the guard until one is qualified as honoring the
 plan argument (see :data:`PLAN_ARGUMENT_QUALIFIED_RELEASES`).
 
 This module exposes exactly one requested ``Plan File=`` entry (and the matching
@@ -36,7 +36,7 @@ from ._ras_text import _split_ras_records
 logger = get_logger(__name__)
 
 #: First release whose command-line launcher ignores the requested plan.
-#: Releases from 7.0.1 back honour the plan argument (or use the legacy 5.x
+#: Releases from 7.0.1 back honor the plan argument (or use the legacy 5.x
 #: ``Current Plan=`` launch) and never need the guard.
 FIRST_SINGLE_PLAN_PROJECT_RELEASE = (7, 0, 2)
 
@@ -44,7 +44,7 @@ FIRST_SINGLE_PLAN_PROJECT_RELEASE = (7, 0, 2)
 #: launch has qualified as computing only the requested plan.  The guard stays
 #: on for every later release (7.0.3, 7.1, ...) until it is listed here:
 #: hiding the other ``Plan File=`` entries for one owned launch is harmless on
-#: a release that honours the plan argument, whereas assuming a fix that is
+#: a release that honors the plan argument, whereas assuming a fix that is
 #: not there silently computes and overwrites every plan in the project.
 PLAN_ARGUMENT_QUALIFIED_RELEASES: frozenset = frozenset()
 
@@ -575,7 +575,7 @@ class SinglePlanProjectTransaction:
                 f"HEC-RAS is already using {project.name}: "
                 + ", ".join(conflicts)
                 + ". Wait for or stop that launch before requesting plan "
-                f"{self.plan_number} on HEC-RAS 7.0.2; the project file was not "
+                f"{self.plan_number}; the project file was not "
                 "modified",
                 kind="active_launch",
             )
@@ -664,7 +664,7 @@ class SinglePlanProjectTransaction:
         self._applied = True
         self._applied_at = time.time()
         logger.info(
-            "Exposing only plan %s in %s for this HEC-RAS 7.0.2 launch "
+            "Exposing only plan %s in %s for this HEC-RAS launch "
             "(%d other plan declaration(s) hidden until restoration)",
             self.plan_number,
             project.name,
@@ -978,7 +978,7 @@ class SinglePlanProjectTransaction:
         if not restored:
             detail = (
                 f"Could not restore the original declaration of {project.name} "
-                f"after the HEC-RAS 7.0.2 launch ({failure}). The original bytes "
+                f"after the HEC-RAS launch ({failure}). The original bytes "
                 f"are retained in {self.backup_path}; copy that file over "
                 f"{project}, then delete {self.claim_path}"
             )
@@ -1021,7 +1021,7 @@ class SinglePlanProjectTransaction:
         if rewrite_path is not None:
             detail += f"; an unexpected rewrite was preserved in {rewrite_path}"
         logger.info(
-            "Restored the full plan list of %s after the HEC-RAS 7.0.2 launch "
+            "Restored the full plan list of %s after the HEC-RAS launch "
             "of plan %s",
             project.name,
             self.plan_number,

@@ -20,6 +20,7 @@ Classes:
     GeomHtab - Unified HTAB optimization for all geometry elements
     GeomMetadata - Efficient geometry element count extraction
     GeomNetwork - 1D reach and junction authoring
+    GeomPump - Plain-text pump station operations
     GeomMeshEngine - 2D mesh generation: native HEC-RAS (default) or experimental fast-mesh
 
 Example:
@@ -91,6 +92,7 @@ from .GeomMeshEngine import (
 )
 from ._seed_repair import ComputationPointRepairPlan
 from .GeomPipeNetwork import GeomPipeNetwork
+from .GeomPump import GeomPump
 from .GeomMeshDataclasses import (
     BCConflict,
     BCFixResult,
@@ -142,6 +144,7 @@ __all__ = [
     'FastMeshEngineError',
     'FastMeshNotFoundError',
     'GeomPipeNetwork',
+    'GeomPump',
     'MeshResult',
     'MeshCellSubsetPlan',
     'MeshSeedRepairResult',

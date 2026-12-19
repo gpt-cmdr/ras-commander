@@ -22,7 +22,7 @@ def test_hosted_versions_download_their_own_asset(tmp_path, monkeypatch, version
     class Stop(Exception):
         pass
 
-    def get(url, stream=False):
+    def get(url, stream=False, timeout=None):
         requested.append(url)
         raise Stop
 

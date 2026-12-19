@@ -74,6 +74,8 @@ def _write_project(folder: Path, *, name="Demo", data=PROJECT_BYTES, mode=0o640)
     prj.write_bytes(data)
     (folder / f"{name}.p03").write_bytes(PLAN_BYTES)
     (folder / f"{name}.p13").write_bytes(PLAN_BYTES)
+    (folder / f"{name}.g03").write_text("Geom Title=fixture\n", encoding="utf-8")
+    (folder / f"{name}.u07").write_text("Flow Title=fixture\n", encoding="utf-8")
     os.chmod(prj, mode)
     os.utime(prj, ns=OLD_TIMES_NS)
     return prj
