@@ -57,11 +57,11 @@
 
 <!-- How was this tested? Which example project? -->
 
-## Engine equivalence receipt submissions
+## Engine parity receipt submissions
 
 <!-- For receipt PRs, list the public model source and revision, plan, engine and
 HEC-RAS versions, result, and units and rationale for any tolerances. Include the
-validated receipt and regenerated engine-equivalence-interim.md. Confirm that
+validated receipt and the regenerated table in docs/engine-parity.md. Confirm that
 the model is publicly shareable and that the PR contains no private data, local
 paths, client names, model files, native logs, or raw engine reports. -->
 

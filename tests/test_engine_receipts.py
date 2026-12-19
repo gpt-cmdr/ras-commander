@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import sys
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,10 +11,10 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 import pytest
-from jsonschema import Draft202012Validator
 
-from ras_commander import RasEngineValidation, RasExamples, RasPrj, get_ras_exe, init_ras_project
-from ras_commander._engine_validation_compare import compare_artifacts
+from ras_commander import RasExamples, RasPrj, get_ras_exe, init_ras_project
+from ras_commander.RasValidate import RasValidate
+from ras_commander._engine_receipt_compare import compare_artifacts
 
 ROOT = Path(__file__).resolve().parents[1]
 ROLE = "results_hdf"
@@ -134,6 +135,7 @@ def test_incomplete_results_are_errors(tmp_path):
 
 @pytest.fixture
 def submission():
+    Draft202012Validator = pytest.importorskip("jsonschema").Draft202012Validator
     script = ROOT / "scripts" / "validate_engine_receipts.py"
     spec = importlib.util.spec_from_file_location("validate_engine_receipts", script)
     module = importlib.util.module_from_spec(spec)
@@ -174,9 +176,21 @@ def test_receipt_and_generated_cells(tmp_path, submission):
     assert mod.read_receipt(path, validator) == (receipt, name, canonical)
     assert b"\r\n" not in canonical
     assert name.endswith(".json")
-    row = mod.render_tracking([(name, receipt)])
-    assert "| ⬜ not run | ⬜ not run | 🟢 L2" in row
+    row = mod.render_table([(name, receipt)])
+    assert "| not run | not run | L2 (" in row
     assert name in row
+    page = f"before\n{mod.BEGIN}\nstale\n{mod.END}\nafter\n"
+    updated = mod.update_page(page, row)
+    assert updated.startswith("before\n") and updated.endswith("\nafter\n")
+    assert row in updated and "stale" not in updated
+    assert mod.update_page(updated, row) == updated
+    with pytest.raises(ValueError, match="generated receipt section"):
+        mod.update_page("no markers", row)
+
+
+def test_published_table_matches_the_submissions(submission):
+    mod, _ = submission
+    assert mod.main(["--check"]) == 0
 
 
 @pytest.mark.parametrize("defect", ["private_field", "wrong_count", "wrong_bound", "wrong_stage", "nan"])
@@ -200,7 +214,7 @@ def test_invalid_submission(tmp_path, submission, defect):
 
 
 def test_precompute_v1_written_and_refused(monkeypatch, tmp_path):
-    from ras_commander.RasEngineValidation import _precompute_report
+    from ras_commander._engine_receipt import _precompute_report
 
     def respond(_, args, __):
         command = args[0]
@@ -213,76 +227,235 @@ def test_precompute_v1_written_and_refused(monkeypatch, tmp_path):
             "output_written": False, "features": [{"key": "profile.unqualified", "support": "refused"}],
         }))
 
-    module = importlib.import_module("ras_commander.RasEngineValidation")
+    module = importlib.import_module("ras_commander._engine_receipt")
     monkeypatch.setattr(module, "_engine_command", respond)
     assert _precompute_report("cli", "build", tmp_path / "model.p01", 1) == []
     assert _precompute_report("cli", "capabilities", tmp_path / "model.p01", 1) == ["profile.unqualified"]
 
 
-def test_missing_precompute_cli_writes_no_run_receipt(tmp_path, submission, monkeypatch):
-    mod, validator = submission
-    module = importlib.import_module("ras_commander.RasEngineValidation")
-    source_path = tmp_path / "source"
-    source_path.mkdir()
-    source = SimpleNamespace(project_folder=source_path, check_initialized=lambda: None)
-    model = _receipt()["model"]
-    monkeypatch.setattr(module, "_source_plan", lambda *_: ("01", "u"))
-    monkeypatch.setattr(module, "_project_identity", lambda *_: model)
-
-    def unavailable(*_):
-        raise FileNotFoundError("unavailable")
-
-    monkeypatch.setattr(module, "_resolve_engine", unavailable)
-    monkeypatch.setattr(module, "_runtime", unavailable)
-    result = RasEngineValidation.validate_precompute(
-        "01", ras_object=source, output_folder=tmp_path / "validation",
-    )
-    assert result.status == "not_run" and not result.differences
-    receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
-    assert receipt["hecras"]["ras_sha256"] is None
-    assert not list(source_path.iterdir())
-
-
-@pytest.mark.parametrize(("runtime_timed_out", "verified", "expected"), [
-    (True, True, "timeout"),
-    (False, False, "execution_unverified"),
-])
-def test_native_incomplete_skips_comparison(
-    tmp_path, submission, monkeypatch, runtime_timed_out, verified, expected,
-):
-    from ras_commander.ComputeResults import ComputeResult
-
-    mod, validator = submission
-    module = importlib.import_module("ras_commander.RasEngineValidation")
-    source_path = tmp_path / "source"
-    source_path.mkdir()
-    source = SimpleNamespace(project_folder=source_path, check_initialized=lambda: None)
+@pytest.fixture
+def stub_source(tmp_path, monkeypatch):
+    """Initialized-project stand-in with a fixed identity, runtime and CLI."""
+    module = importlib.import_module("ras_commander._engine_receipt")
+    folder = tmp_path / "source"
+    folder.mkdir()
+    source = SimpleNamespace(project_folder=folder, project_name="Example")
     evidence = _receipt()
-    monkeypatch.setattr(module, "_source_plan", lambda *_: ("01", "u"))
+    # ras_commander exposes the RasValidate class under its module name.
+    validate = sys.modules["ras_commander.RasValidate"]
+    monkeypatch.setattr(validate, "_source_plan", lambda *_: ("01", "u"))
     monkeypatch.setattr(module, "_project_identity", lambda *_: evidence["model"])
     monkeypatch.setattr(module, "_resolve_engine", lambda *_: (tmp_path / "cli", "0.1.1", "1" * 64))
     monkeypatch.setattr(module, "_runtime", lambda *_: evidence["hecras"])
     monkeypatch.setattr(module, "_hash", lambda *_: "1" * 64)
-    monkeypatch.setattr(module, "_source_input_paths", lambda *_: [source_path / "model.u01"])
+    monkeypatch.setattr(module, "_source_input_paths", lambda *_: [folder / "model.u01"])
     monkeypatch.setattr(module, "_require_local_output", lambda *_: None)
+    script = tmp_path / "compare.py"
+    script.write_text("")
+    return SimpleNamespace(module=module, validate=validate, source=source, script=script)
 
-    def compute_plan(*_, engine, **__):
+
+def test_missing_precompute_cli_writes_no_run_receipt(tmp_path, submission, stub_source, monkeypatch):
+    mod, validator = submission
+
+    def unavailable(*_):
+        raise FileNotFoundError("unavailable")
+
+    monkeypatch.setattr(stub_source.module, "_resolve_engine", unavailable)
+    monkeypatch.setattr(stub_source.module, "_runtime", unavailable)
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "validation", stage="precompute",
+    )
+    assert result.status == result.receipt_status == "not_run" and not result.differences
+    assert not result.at_parity and "unavailable" in result.failure
+    receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
+    assert receipt["hecras"]["ras_sha256"] is None
+    assert "| Stage | precompute |" in result.report_path.read_text(encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        RasValidate.compare_engines(
+            "01", ras_object=stub_source.source, output_folder=tmp_path / "explicit",
+            stage="precompute", rust_executable="missing",
+        )
+    assert not (tmp_path / "explicit").exists()
+
+
+@pytest.mark.parametrize(("runtime_timed_out", "verified", "expected"), [
+    (True, False, "timeout"),
+    (False, False, "execution_unverified"),
+    ("raised", False, "timeout"),
+])
+def test_native_incomplete_skips_comparison(
+    tmp_path, submission, stub_source, monkeypatch, runtime_timed_out, verified, expected,
+):
+    from ras_commander.ComputeResults import ComputeResult
+
+    mod, validator = submission
+
+    def compute_plan(*_, engine="native", **__):
         if engine == "rust":
-            return ComputeResult(True, completion_verified=True)
+            return ComputeResult(True, completion_verified=True, execution_details={
+                "solver_report": {"engine_report": {"run_s": 1.0}}, "result_hdf": "rust.hdf",
+            })
+        if runtime_timed_out == "raised":
+            raise TimeoutError("deadline")
         return ComputeResult(verified, completion_verified=verified,
                              execution_details={"runtime_timed_out": runtime_timed_out})
 
     def forbidden(*_, **__):
         pytest.fail("Native output without verified completion must not be compared")
 
-    monkeypatch.setattr(module.RasCmdr, "compute_plan", compute_plan)
-    monkeypatch.setattr(module, "compare_artifacts", forbidden)
-    result = RasEngineValidation.validate_unsteady(
-        "01", ras_object=source, output_folder=tmp_path / "validation",
+    monkeypatch.setattr(stub_source.validate.RasCmdr, "compute_plan", compute_plan)
+    monkeypatch.setattr(stub_source.module, "compare_artifacts", forbidden)
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "validation",
+        compare_script=stub_source.script, receipt=True,
     )
-    assert result.status == "native_incomplete" and result.native_issue == expected
+    assert result.status == "failed" and result.failure
+    assert result.receipt_status == "native_incomplete" and result.native_issue == expected
     receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
     assert receipt["files_compared"] == 0 and receipt["differences"] == []
+
+
+def _solved(tmp_path, stub_source, monkeypatch, rust_data):
+    """Simulate both solver runs and an L1 harness verdict."""
+    from ras_commander.ComputeResults import ComputeResult
+
+    _hdf(tmp_path / "native.hdf")
+    _hdf(tmp_path / "rust.hdf", data=rust_data)
+
+    def compute_plan(*_, engine="native", **__):
+        details = {"solver_report": {"engine_report": {"run_s": 1.0}},
+                   "result_hdf": str(tmp_path / "rust.hdf")} if engine == "rust" else {}
+        return ComputeResult(True, completion_verified=True, execution_details=details)
+
+    level = {"pass": True, "reasons": []}
+    metrics = {"wse": {"max_abs": 0}, "flow": {"max_abs": 0, "max_rel": 0},
+               "volume": {"baseline_error_acre_ft": 0, "candidate_error_acre_ft": 0}}
+    report = {"l1": dict(level), "l2": {**level, "metrics": metrics}, "datasets": [],
+              "baseline": {"program_version": "7.0.2"}}
+    validate = stub_source.validate
+    monkeypatch.setattr(validate.RasCmdr, "compute_plan", compute_plan)
+    monkeypatch.setattr(validate, "get_plan_result_artifact_paths",
+                        lambda *_, **__: SimpleNamespace(hdf=tmp_path / "native.hdf"))
+    monkeypatch.setattr(validate.HdfResultsPlan, "get_runtime_data", lambda *_: None)
+    monkeypatch.setattr(validate, "run_harness", lambda *_: report)
+    monkeypatch.setattr(validate, "collect_evidence", lambda *_: True)
+
+
+def test_unsteady_receipt_uses_the_compare_engines_runs(tmp_path, submission, stub_source, monkeypatch):
+    mod, validator = submission
+    _solved(tmp_path, stub_source, monkeypatch, (240.0, 241.125))
+
+    def compare(name, **kwargs):
+        return RasValidate.compare_engines(
+            "01", ras_object=stub_source.source, output_folder=tmp_path / name,
+            compare_script=stub_source.script, **kwargs,
+        )
+
+    plain = compare("plain")
+    assert plain.parity_level == "L1" and plain.receipt_path is None
+    assert not (tmp_path / "plain" / "receipt.json").exists()
+
+    strict = compare("strict", receipt=True)
+    assert strict.parity_level == "L1" and strict.status == "at_parity"
+    assert strict.receipt_status == "mismatch"
+    assert f"| results_hdf | {WSE} | values | 0.125 |" in strict.report_path.read_text(encoding="utf-8")
+
+    bounded = compare("bounded", receipt=True, receipt_tolerances={ROLE: {WSE: 0.125}})
+    assert bounded.receipt_status == "L2"
+    for result in (strict, bounded):
+        receipt, _, _ = mod.read_receipt(result.receipt_path, validator)
+        assert receipt["status"] == result.receipt_status
+        text = result.receipt_path.read_text(encoding="utf-8")
+        assert "Water Surface" not in text and "source" not in text
+
+
+def test_receipt_failure_keeps_the_parity_result(tmp_path, stub_source, monkeypatch):
+    _solved(tmp_path, stub_source, monkeypatch, (240.0, 241.0))
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "out",
+        compare_script=stub_source.script, receipt=True,
+        receipt_tolerances={ROLE: {RESULTS + "/Invalid": 0.1}},
+    )
+    assert result.parity_level == "L1" and result.failure is None
+    assert result.receipt_path is None and "tolerance path" in result.receipt_failure
+    assert "No receipt was written" in result.report_path.read_text(encoding="utf-8")
+
+
+def test_unsteady_refusal_is_recorded(tmp_path, submission, stub_source, monkeypatch):
+    from ras_commander.ComputeResults import ComputeResult
+
+    mod, validator = submission
+    monkeypatch.setattr(stub_source.validate.RasCmdr, "compute_plan", lambda *_, **__: ComputeResult(
+        False, completion_verified=False, execution_details={
+            "status": "refused", "failure_detail": "refused",
+            "capabilities": {"features": [{"key": "sediment", "support": "refused"},
+                                          {"key": "flow.1d", "support": "supported"}]},
+        }))
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "out",
+        compare_script=stub_source.script, receipt=True,
+    )
+    assert result.status == result.receipt_status == "refused"
+    assert mod.read_receipt(result.receipt_path, validator)[0]["refusal_keys"] == ["sediment"]
+
+
+@pytest.mark.parametrize(("change", "partial", "receipt_status", "status", "level"), [
+    (None, False, "L1", "at_parity", "L1"),
+    (None, True, "partial", "not_at_parity", None),
+    ((240.0, 242.0), False, "mismatch", "not_at_parity", None),
+])
+def test_geometry_stage_uses_validate_rust_equivalence(
+    tmp_path, submission, stub_source, monkeypatch, change, partial, receipt_status, status, level,
+):
+    from ras_commander.geom.GeomPreprocessor import GeomPreprocessor
+
+    mod, validator = submission
+    _hdf(tmp_path / "native.g01.hdf")
+    _hdf(tmp_path / "rust.g01.hdf", **({"data": change} if change else {}))
+    with h5py.File(tmp_path / "rust.g01.hdf", "r+") as hdf:
+        hdf.create_group("Geometry/2D Flow Areas/Area").attrs["Property Tables Last Computed"] = "now"
+    with h5py.File(tmp_path / "native.g01.hdf", "r+") as hdf:
+        hdf.create_group("Geometry/2D Flow Areas/Area").attrs["Property Tables Last Computed"] = "then"
+    stub_source.source.prj_file = tmp_path / "source" / "model.prj"
+    monkeypatch.setattr(stub_source.module, "_source_input_paths",
+                        lambda *_: [None, None, "model.g01", None, "model.u01"])
+    calls = []
+
+    def equivalence(*_, **kwargs):
+        calls.append(kwargs)
+        rows = [SimpleNamespace(category="product", status="bitwise")]
+        if partial:
+            rows.append(SimpleNamespace(category="product", status="not_compared"))
+        return SimpleNamespace(
+            verdict="equivalent", comparisons=rows,
+            native_geometry_hdfs=[tmp_path / "native.g01.hdf"],
+            rust_geometry_hdf=tmp_path / "rust.g01.hdf",
+        )
+
+    monkeypatch.setattr(GeomPreprocessor, "validate_rust_equivalence", staticmethod(equivalence))
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "out", stage="geometry",
+    )
+    assert (result.receipt_status, result.status, result.parity_level) == (receipt_status, status, level)
+    assert calls[0]["timeout"] is None and calls[0]["threads"] == 1
+    assert mod.read_receipt(result.receipt_path, validator)[0]["stage"] == "geometry"
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({}, "compare_script"),
+    ({"stage": "mesh"}, "stage must be"),
+    ({"stage": "geometry", "check_l3": True}, "only to the unsteady stage"),
+    ({"stage": "geometry", "compare_script": "compare.py"}, "only to the unsteady stage"),
+    ({"stage": "precompute", "num_cores": 2}, "num_cores=1"),
+    ({"stage": "precompute", "receipt_tolerances": {"plan_hdf": {"/x": 0}}}, "positive"),
+])
+def test_invalid_stage_options_raise_before_execution(tmp_path, stub_source, options, message):
+    with pytest.raises(ValueError, match=message):
+        RasValidate.compare_engines(
+            "01", ras_object=stub_source.source, output_folder=tmp_path / "out", **options,
+        )
+    assert not (tmp_path / "out").exists()
 
 
 def test_missing_standard_dataset_alias_is_named(tmp_path, submission):
@@ -312,7 +485,7 @@ def test_missing_standard_dataset_alias_is_named(tmp_path, submission):
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
     data, name, _ = mod.read_receipt(path, validator)
-    assert "missing dataset alias Cross Section Only" in mod.render_tracking([(name, data)])
+    assert "missing dataset alias Cross Section Only" in mod.render_table([(name, data)])
 
     receipt["differences"][0]["path_sha256"] = "1" * 64
     path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -323,7 +496,7 @@ def test_missing_standard_dataset_alias_is_named(tmp_path, submission):
 def test_precompute_compares_geometry_numbered_execution_sidecar(tmp_path, monkeypatch):
     import pandas as pd
 
-    module = importlib.import_module("ras_commander.RasEngineValidation")
+    module = importlib.import_module("ras_commander._engine_receipt")
     paths = {"plan_hdf": "Example.p06.tmp.hdf", "boundary_sidecar": "Example.b06",
              "execution_sidecar": "Example.x09"}
 
@@ -376,11 +549,11 @@ def test_precompute_compares_geometry_numbered_execution_sidecar(tmp_path, monke
 def test_real_public_example(tmp_path, stage, plan):
     if os.environ.get("RAS_COMMANDER_TEST_ENGINE_VALIDATION") != "1":
         pytest.skip("Set RAS_COMMANDER_TEST_ENGINE_VALIDATION=1 for native and Rust execution")
-    from ras_commander.RasEngineValidation import _resolve_engine
+    from ras_commander._engine_receipt import _resolve_engine
 
     executable = os.environ.get(f"RAS_COMMANDER_TEST_ENGINE_{stage.upper()}")
     try:
-        binary, _, _ = _resolve_engine(stage, executable, 15)
+        binary, _, _ = _resolve_engine(stage, executable)
     except FileNotFoundError as error:
         pytest.skip(str(error))
     if stage == "geometry":
@@ -403,13 +576,16 @@ def test_real_public_example(tmp_path, stage, plan):
     plans = project.plan_df[project.plan_df["flow_file_prefix"] == "u"]
     assert plan in set(plans["plan_number"])
     before = {path: sha256(path.read_bytes()).digest() for path in Path(extracted).rglob("*") if path.is_file()}
-    result = getattr(RasEngineValidation, f"validate_{stage}")(
-        plan, ras_object=project, executable=executable,
-        output_folder=tmp_path / "evidence", timeout=180,
+    compare_script = os.environ.get("FAST_UNSTEADY_COMPARE") if stage == "unsteady" else None
+    if stage == "unsteady" and not compare_script:
+        pytest.skip("Set FAST_UNSTEADY_COMPARE to the fast-unsteady comparison script")
+    result = RasValidate.compare_engines(
+        plan, ras_object=project, rust_executable=executable, stage=stage, receipt=True,
+        compare_script=compare_script, output_folder=tmp_path / "evidence", max_runtime=180,
     )
-    assert result.status in {"bitwise", "L1", "L2", "partial", "mismatch", "refused"}
+    assert result.receipt_status in {"bitwise", "L1", "L2", "partial", "mismatch", "refused"}
     data = json.loads(result.receipt_path.read_text(encoding="utf-8"))
-    assert data["cores"] == 1 and data["status"] == result.status
-    assert result.refusal_keys if result.status == "refused" else result.differences
+    assert data["cores"] == 1 and data["status"] == result.receipt_status
+    assert result.refusal_keys if result.receipt_status == "refused" else result.differences
     after = {path: sha256(path.read_bytes()).digest() for path in Path(extracted).rglob("*") if path.is_file()}
     assert before == after

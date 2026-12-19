@@ -259,6 +259,7 @@ def format_report(result, native_cores):
         "",
         "| Run | Value |",
         "|---|---|",
+        f"| Stage | {result.stage} |",
         f"| Verdict | {result.parity_level or result.status.replace('_', ' ')} |",
         f"| Native HEC-RAS cores requested | {native_cores} |",
         "",
@@ -286,6 +287,20 @@ def format_report(result, native_cores):
                 lines.append(f"- {key.replace('_', ' ')} {run[key]}")
     if result.failure:
         lines.extend(("", result.failure))
+    if result.receipt_failure:
+        lines.extend(("", f"No receipt was written. {result.receipt_failure}"))
+    if result.receipt_status:
+        rows = [row for row in result.differences if row.issues]
+        lines.extend(("", f"## Receipt {result.receipt_status.replace('_', ' ')}", ""))
+        lines.append(f"- objects compared {len(result.differences)}, with a recorded issue {len(rows)}")
+        lines.extend(f"- refused {key}" for key in result.refusal_keys)
+        if rows:
+            lines.extend(("", "| Artifact | Path | Issues | Max absolute difference |", "|---|---|---|---:|"))
+            lines.extend(
+                f"| {row.artifact} | {row.path} | {', '.join(row.issues)} | "
+                f"{'' if row.max_abs_diff is None else row.max_abs_diff} |"
+                for row in rows
+            )
     if not result.comparison:
         return "\n".join(lines) + "\n"
 

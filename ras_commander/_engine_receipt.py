@@ -1,4 +1,8 @@
-"""Validate individual Rust engine stages against a native HEC-RAS reference."""
+"""Shareable receipts for RasValidate.compare_engines.
+
+A receipt records one engine stage on one plan as hashes, versions and a typed
+comparison against native HEC-RAS. It holds no paths, names or model values.
+"""
 
 from __future__ import annotations
 
@@ -10,32 +14,27 @@ import re
 import shutil
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
-from tempfile import gettempdir, mkdtemp
 from typing import Literal
 
 import h5py
 import numpy as np
 
 from . import __version__
-from ._engine_validation_compare import Difference, NativeIncomplete, compare_artifacts
+from ._engine_receipt_compare import NativeIncomplete, compare_artifacts
 from ._preprocess_validation import _event_condition_errors
-from .Decorators import log_call
-from .ExecutionArtifacts import get_plan_result_artifact_paths, remove_plan_execution_artifacts
+from .ExecutionArtifacts import remove_plan_execution_artifacts
 from .LoggingConfig import get_logger
 from .RasCmdr import RasCmdr
-from .RasFastUnsteady import _contains, _copy_project, _resolve_cli, _source_input_paths, _source_plan
+from .RasFastUnsteady import _contains, _copy_project, _resolve_cli, _source_input_paths
 from .RasPlan import RasPlan
 from .RasPreprocess import RasPreprocess
-from .RasPrj import RasPrj, get_ras_exe, ras, read_file_with_fallback_encoding
-from .RasUtils import RasUtils
+from .RasPrj import get_ras_exe, read_file_with_fallback_encoding
 
 logger = get_logger(__name__)
 
 Stage = Literal["geometry", "precompute", "unsteady"]
-Status = Literal["bitwise", "L1", "L2", "partial", "refused", "mismatch", "native_incomplete", "not_run"]
 Tolerances = Mapping[str, Mapping[str, float]]
 
 _ENGINE = {
@@ -50,24 +49,8 @@ _ARTIFACTS = {
 }
 _VERSION = re.compile(r"\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b")
 _NATIVE_NAMES = {"ras.exe", "rasprocess.exe", "rasunsteady.exe", "rasgeompreprocess.exe"}
+_PROBE_SECONDS = 60  # --version and --help only
 _REFUSAL_KEY = re.compile(r"[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*")
-
-
-@dataclass
-class EngineValidationResult:
-    """Local stage result and the path to its shareable-format JSON receipt.
-
-    Local differences include logical HDF paths. The receipt hashes those
-    paths, including user-defined area and reach names, and stores no values
-    from model tables or attributes.
-    """
-
-    stage: Stage
-    status: Status
-    receipt_path: Path
-    differences: list[Difference] = field(default_factory=list)
-    refusal_keys: list[str] = field(default_factory=list)
-    native_issue: str | None = None
 
 
 def _hash(path):
@@ -226,7 +209,7 @@ def _precompute(source, number, output, cli, timeout):
     )
     try:
         result = RasPreprocess.preprocess_plan(
-            number, ras_object=native, max_wait=math.ceil(timeout), fix_line_endings=False,
+            number, ras_object=native, max_wait=None if timeout is None else math.ceil(timeout), fix_line_endings=False,
             require_linux_solver_ready=False,
         )
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
@@ -266,42 +249,27 @@ def _precompute(source, number, output, cli, timeout):
     return reference, built, [], False
 
 
-def _unsteady(source, number, output, cli, timeout):
-    native_folder, rust_folder = output / "native", output / "engine"
-    candidate = RasCmdr.compute_plan(
-        number, ras_object=source, dest_folder=rust_folder, num_cores=1,
-        force_rerun=True, verify=True, engine="rust", rust_executable=cli, max_runtime=timeout,
-    )
-    if not candidate or not candidate.completion_verified:
-        details = candidate.execution_details or {}
-        if details.get("status") == "refused":
-            report = details.get("cli_diagnostic") or details.get("capabilities") or {}
-            return {}, {}, _refusal_keys(report.get("refusals"), report.get("features")), False
-        if details.get("failure_stage") == "preprocessing":
-            raise NativeIncomplete(
-                "precompute_unverified", "Native preparation of the fast-unsteady bundle did not complete",
-            )
-        raise RuntimeError("Fast-unsteady did not produce verified results")
-    try:
-        native = RasCmdr.compute_plan(
-            number, ras_object=source, dest_folder=native_folder, num_cores=1,
-            force_rerun=True, verify=True, engine="native", max_runtime=timeout,
+def _unsteady_artifacts(runs):
+    """Return the artifacts that compare_engines already computed for both solvers."""
+    rust, native = runs.get("Rust") or {}, runs.get("Native")
+    if rust.get("status") == "refused":
+        report = rust.get("cli_diagnostic") or rust.get("capabilities") or {}
+        return {}, {}, _refusal_keys(report.get("refusals"), report.get("features")), False
+    if rust.get("failure_stage") == "preprocessing":
+        raise NativeIncomplete(
+            "precompute_unverified", "Native preparation of the fast-unsteady bundle did not complete",
         )
-    except (TimeoutError, subprocess.TimeoutExpired) as exc:
-        raise NativeIncomplete("timeout", "Native unsteady computation timed out") from exc
-    if (native.execution_details or {}).get("runtime_timed_out") is True:
-        raise NativeIncomplete("timeout", "Native unsteady computation timed out")
-    if not native or native.completion_verified is not True:
+    if native is None:
+        raise RuntimeError("Fast-unsteady did not produce verified results")
+    if "result_hdf" not in native:
+        if native.get("runtime_timed_out") is True:
+            raise NativeIncomplete("timeout", "Native unsteady computation timed out")
         raise NativeIncomplete(
             "execution_unverified", "Native unsteady computation did not verify completion",
         )
     return (
-        {"results_hdf": get_plan_result_artifact_paths(
-            number, project_folder=native_folder, project_name=source.project_name,
-        ).hdf},
-        {"results_hdf": get_plan_result_artifact_paths(
-            number, project_folder=rust_folder, project_name=source.project_name,
-        ).hdf},
+        {"results_hdf": Path(native["result_hdf"])},
+        {"results_hdf": Path(rust["result_hdf"])},
         [], False,
     )
 
@@ -333,7 +301,7 @@ def _geometry(source, number, output, cli, timeout, version):
     )
 
 
-def _resolve_engine(stage, executable, timeout):
+def _resolve_engine(stage, executable):
     if executable is not None and Path(executable).resolve().name.lower() in _NATIVE_NAMES:
         raise ValueError("executable must identify the Rust engine CLI")
     if stage == "geometry":
@@ -342,7 +310,7 @@ def _resolve_engine(stage, executable, timeout):
         for variable in (ENGINE_ENV_VAR, LEGACY_ENGINE_ENV_VAR):
             if os.environ.get(variable) and Path(os.environ[variable]).name.lower() in _NATIVE_NAMES:
                 raise ValueError("The geometry engine environment variable must identify the Rust CLI")
-        engine = resolve_engine(executable, timeout=timeout)
+        engine = resolve_engine(executable, timeout=_PROBE_SECONDS)
         return engine.path, _version(engine.version), engine.sha256
     if stage == "unsteady":
         cli = _resolve_cli(executable)
@@ -355,178 +323,129 @@ def _resolve_engine(stage, executable, timeout):
         cli = Path(found).resolve()
     if cli.name.lower() in _NATIVE_NAMES:
         raise ValueError("executable must identify the Rust engine CLI")
-    run = _engine_command(cli, ("--version",), timeout)
+    run = _engine_command(cli, ("--version",), _PROBE_SECONDS)
     if run.returncode:
         if stage != "unsteady":
             raise RuntimeError(f"{_ENGINE[stage]} --version failed")
-        help_run = _engine_command(cli, ("--help",), timeout)
+        help_run = _engine_command(cli, ("--help",), _PROBE_SECONDS)
         if help_run.returncode or "fast-unsteady solve" not in help_run.stdout:
             raise RuntimeError("The executable does not identify the fast-unsteady CLI")
         return cli, "unreported", _hash(cli)
     return cli, _version(run.stdout or run.stderr), _hash(cli)
 
 
-def _run(stage, plan_number, output_folder, ras_object, executable, tolerances, timeout):
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be finite and positive")
-    if tolerances and any(
-        isinstance(value, bool) or not math.isfinite(value) or value <= 0
-        for datasets in tolerances.values() for value in datasets.values()
-    ):
-        raise ValueError("Absolute tolerances must be finite and positive")
-    source = ras_object if ras_object is not None else ras
-    source.check_initialized()
-    number, flow_prefix = _source_plan(plan_number, source)
-    if stage != "geometry" and flow_prefix != "u":
-        raise ValueError("Plan pre-compute and unsteady solve require an unsteady plan")
-    model = _project_identity(source, number, flow_prefix)
-    if output_folder is None:
-        if _contains(Path(source.project_folder), Path(gettempdir())):
-            raise ValueError("Set output_folder outside the source project")
-        output = Path(mkdtemp(prefix="ras-verify-"))
-    else:
-        output = RasUtils.safe_resolve(Path(output_folder))
-        if _contains(Path(source.project_folder), output):
-            raise ValueError("output_folder must be outside the source project")
-        output.mkdir(parents=True)
-    result = EngineValidationResult(stage, "not_run", output / "receipt.json")
-    engine = {"name": _ENGINE[stage], "version": None, "sha256": None}
+class ReceiptSession:
+    """Identify one comparison before it runs and write its receipt afterwards.
 
-    try:
-        cli, engine["version"], engine["sha256"] = _resolve_engine(stage, executable, timeout)
-    except FileNotFoundError:
-        if executable is not None:
-            raise
-        logger.info("%s is unavailable. No HEC-RAS stage was run.", _ENGINE[stage])
+    ``cli`` is None when engine discovery found no executable. The stage then
+    must not run, and the receipt records ``not_run``.
+    """
+
+    def __init__(self, stage: Stage, source, number, flow_prefix, *, executable=None,
+                 tolerances: Tolerances | None = None):
+        if stage != "geometry" and flow_prefix != "u":
+            raise ValueError("Plan pre-compute and unsteady solve require an unsteady plan")
+        if tolerances and any(
+            isinstance(value, bool) or not math.isfinite(value) or value <= 0
+            for datasets in tolerances.values() for value in datasets.values()
+        ):
+            raise ValueError("Absolute tolerances must be finite and positive")
+        self.stage, self.source, self.number = stage, source, number
+        self.flow_prefix, self.tolerances = flow_prefix, tolerances
+        self.model = _project_identity(source, number, flow_prefix)
+        self.engine = {"name": _ENGINE[stage], "version": None, "sha256": None}
+        self.cli = None
         try:
-            runtime = _runtime(source, stage)
+            self.cli, self.engine["version"], self.engine["sha256"] = _resolve_engine(stage, executable)
         except FileNotFoundError:
-            runtime = {"version": None, "ras_sha256": None}
-    else:
-        runtime = _runtime(source, stage)
-        _require_local_output(_source_input_paths(source, number)[-1])
-        try:
-            if stage == "geometry":
-                reference, candidate, keys, partial = _geometry(
-                    source, number, output, cli, timeout, runtime["version"],
-                )
-            else:
-                run = _precompute if stage == "precompute" else _unsteady
-                reference, candidate, keys, partial = run(source, number, output, cli, timeout)
-            if keys:
-                result.status, result.refusal_keys = "refused", keys
-            else:
-                result.status, result.differences = compare_artifacts(
-                    reference, candidate, _ARTIFACTS[stage], tolerances=tolerances,
-                )
-                if partial:
-                    result.differences[0].issues.append("coverage")
-                    if result.status != "mismatch":
-                        result.status = "partial"
-        except NativeIncomplete as exc:
-            result.status, result.native_issue = "native_incomplete", exc.issue
-            logger.warning("%s", exc)
-        if _hash(cli) != engine["sha256"] or _runtime(source, stage) != runtime:
-            raise RuntimeError("An engine binary changed during validation")
-    if _project_identity(source, number, flow_prefix) != model:
-        raise RuntimeError("Project inputs changed during validation")
-    machine = platform.machine().lower()
-    system = platform.system()
-    release = re.match(r"[0-9]+(?:\.[0-9]+){0,3}", platform.release())
-    data = {
-        "schema": "ras-engine-validation/v1",
-        "stage": stage,
-        "status": result.status,
-        "engine": engine,
-        "hecras": runtime,
-        "tools": {
-            "ras_commander": _version(__version__),
-            "python": platform.python_version(),
-            "h5py": _version(h5py.__version__),
-            "numpy": _version(np.__version__),
-        },
-        "os": {
-            "system": system if system in {"Windows", "Linux", "Darwin"} else "other",
-            "release": release.group() if release else "unknown",
-            "machine": machine if machine in {"amd64", "x86_64", "arm64", "aarch64", "x86"} else "other",
-        },
-        "cores": 1,
-        "model": model,
-        "files_compared": len({row.artifact for row in result.differences}),
-        "differences": [
-            {"artifact": row.artifact, "path_sha256": row.path_sha256,
-             "object_kind": row.object_kind,
-             "issues": row.issues, "max_abs_diff": row.max_abs_diff,
-             "abs_tolerance": row.abs_tolerance,
-             **({"dataset_name": row.dataset_name} if row.dataset_name is not None else {})}
-            for row in result.differences
-        ],
-        "refusal_keys": result.refusal_keys,
-    }
-    if result.native_issue is not None:
-        data["native_issue"] = result.native_issue
-    with result.receipt_path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
-    logger.info("Engine validation for %s returned %s.", stage, result.status)
-    return result
+            if executable is not None:
+                raise
+            logger.info("%s is unavailable. No HEC-RAS stage was run.", _ENGINE[stage])
+            try:
+                self.runtime = _runtime(source, stage)
+            except FileNotFoundError:
+                self.runtime = {"version": None, "ras_sha256": None}
+        else:
+            self.runtime = _runtime(source, stage)
+            _require_local_output(_source_input_paths(source, number)[-1])
 
+    def _artifacts(self, output, runs, timeout):
+        if self.stage == "unsteady":
+            return _unsteady_artifacts(runs)
+        if self.stage == "precompute":
+            return _precompute(self.source, self.number, output, self.cli, timeout)
+        return _geometry(self.source, self.number, output, self.cli, timeout, self.runtime["version"])
 
-class RasEngineValidation:
-    """Write a comparison receipt for one stage of one HEC-RAS plan."""
+    def issue(self, result, output, *, timeout=None):
+        """Compare the stage artifacts and record the receipt on ``result``.
 
-    @staticmethod
-    @log_call
-    def validate_geometry(
-        plan_number: str | int | Path, *, ras_object: RasPrj | None = None,
-        output_folder: str | Path | None = None, executable: str | Path | None = None,
-        tolerances: Tolerances | None = None, timeout: float = 1800,
-    ) -> EngineValidationResult:
-        """Rebuild and compare the selected plan's geometry HDF on isolated copies.
-
-        Args:
-            plan_number: Plan number or path identifying the geometry to rebuild.
-            ras_object: Initialized project. Defaults to the active project.
-            output_folder: New directory outside the source project.
-            executable: Explicit ras-preprocess CLI path. Defaults to discovery.
-            tolerances: Per-artifact, per-dataset absolute float tolerances.
-            timeout: Maximum seconds per operation.
-
-        Returns:
-            Stage verdict, local comparison rows, and JSON receipt path.
-
-        Raises:
-            ValueError: Comparison inputs or artifacts are incomplete or invalid.
-            RuntimeError: A stage execution or evidence check failed.
+        The geometry and pre-compute stages run here. The unsteady stage reads
+        the two runs already recorded in ``result.runs``.
         """
-        return _run("geometry", plan_number, output_folder, ras_object, executable, tolerances, timeout)
+        status, differences, refusals, native_issue = "not_run", [], [], None
+        if self.cli is not None:
+            try:
+                reference, candidate, refusals, partial = self._artifacts(output, result.runs, timeout)
+                if refusals:
+                    status = "refused"
+                else:
+                    status, differences = compare_artifacts(
+                        reference, candidate, _ARTIFACTS[self.stage], tolerances=self.tolerances,
+                    )
+                    if partial:
+                        differences[0].issues.append("coverage")
+                        if status != "mismatch":
+                            status = "partial"
+            except NativeIncomplete as exc:
+                status, native_issue = "native_incomplete", exc.issue
+                logger.warning("%s", exc)
+            if _hash(self.cli) != self.engine["sha256"] or _runtime(self.source, self.stage) != self.runtime:
+                raise RuntimeError("An engine binary changed during validation")
+        if _project_identity(self.source, self.number, self.flow_prefix) != self.model:
+            raise RuntimeError("Project inputs changed during validation")
+        data = self._document(status, differences, refusals, native_issue)
+        path = output / "receipt.json"
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
+        result.receipt_path, result.receipt_status = path, status
+        result.differences, result.refusal_keys = differences, refusals
+        result.native_issue = native_issue
+        logger.info("Engine receipt for %s records %s.", self.stage, status)
 
-    @staticmethod
-    @log_call
-    def validate_precompute(
-        plan_number: str | int | Path, *, ras_object: RasPrj | None = None,
-        output_folder: str | Path | None = None, executable: str | Path | None = None,
-        tolerances: Tolerances | None = None, timeout: float = 1800,
-    ) -> EngineValidationResult:
-        """Compare the temporary plan HDF and both native pre-solve sidecars.
-
-        The arguments and errors follow validate_geometry. Set executable to
-        the fast-precompute CLI, which must provide capabilities and build.
-        Automatic discovery returns the not_run receipt when the CLI is absent.
-        """
-        return _run("precompute", plan_number, output_folder, ras_object, executable, tolerances, timeout)
-
-    @staticmethod
-    @log_call
-    def validate_unsteady(
-        plan_number: str | int | Path, *, ras_object: RasPrj | None = None,
-        output_folder: str | Path | None = None, executable: str | Path | None = None,
-        tolerances: Tolerances | None = None, timeout: float = 1800,
-    ) -> EngineValidationResult:
-        """Compare the complete Results/Unsteady tree from verified solver runs.
-
-        Both solvers use the native plan preprocessor. A failed or timed-out
-        native run returns a native_incomplete receipt with no comparisons.
-        The arguments follow validate_geometry. Set executable to the
-        fast-unsteady CLI to override discovery.
-        """
-        return _run("unsteady", plan_number, output_folder, ras_object, executable, tolerances, timeout)
+    def _document(self, status, differences, refusals, native_issue):
+        machine = platform.machine().lower()
+        system = platform.system()
+        release = re.match(r"[0-9]+(?:\.[0-9]+){0,3}", platform.release())
+        data = {
+            "schema": "ras-engine-validation/v1",
+            "stage": self.stage,
+            "status": status,
+            "engine": self.engine,
+            "hecras": self.runtime,
+            "tools": {
+                "ras_commander": _version(__version__),
+                "python": platform.python_version(),
+                "h5py": _version(h5py.__version__),
+                "numpy": _version(np.__version__),
+            },
+            "os": {
+                "system": system if system in {"Windows", "Linux", "Darwin"} else "other",
+                "release": release.group() if release else "unknown",
+                "machine": machine if machine in {"amd64", "x86_64", "arm64", "aarch64", "x86"} else "other",
+            },
+            "cores": 1,
+            "model": self.model,
+            "files_compared": len({row.artifact for row in differences}),
+            "differences": [
+                {"artifact": row.artifact, "path_sha256": row.path_sha256,
+                 "object_kind": row.object_kind,
+                 "issues": row.issues, "max_abs_diff": row.max_abs_diff,
+                 "abs_tolerance": row.abs_tolerance,
+                 **({"dataset_name": row.dataset_name} if row.dataset_name is not None else {})}
+                for row in differences
+            ],
+            "refusal_keys": refusals,
+        }
+        if native_issue is not None:
+            data["native_issue"] = native_issue
+        return data
