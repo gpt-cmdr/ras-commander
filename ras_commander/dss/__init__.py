@@ -66,9 +66,10 @@ See Also:
 
 from .RasDss import RasDss
 from .RasDssGrid import RasDssGrid
+from .RasDssPlanExport import RasDssPlanExport
 from . import _errors
 
-__all__ = ['RasDss', 'RasDssGrid', *_errors.ERROR_NAMES]
+__all__ = ['RasDss', 'RasDssGrid', 'RasDssPlanExport', *_errors.ERROR_NAMES]
 
 
 def __getattr__(name):

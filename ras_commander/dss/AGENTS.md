@@ -11,7 +11,14 @@ This file is the canonical local instruction file for `ras_commander/dss/`.
 
 ## Architecture
 
-- Public API: `RasDss`, `RasDssGrid`
+- Public API: `RasDss`, `RasDssGrid`, `RasDssPlanExport`
+- `RasDssPlanExport` derives DSS records from a plan HDF's `Output Blocks` and writes them
+  with FAST-DSS `write_batch` into an existing run-folder DSS copy (opt-in, never creates a
+  file, replaces by pathname for the plan Short Identifier F part only, never prunes, refuses
+  a locked file and unmeasured DSS versions). It contains no DSS encoder or format code. This
+  release derives 1D cross-section `STAGE`/`FLOW` only; `compare_native()` lists every other
+  native record as `not_derived`. Add a family only after `compare_native()` shows bit-equal
+  records against a retained native run.
 - Private support: `_hec_monolith.py`, `_backend.py`, `_errors.py`, `_native_grid.py`
 - Backends (`_backend.py`): `RasDss.backend` = `"java"` (default this
   release) | `"native"` | `"shadow"`; the environment variable

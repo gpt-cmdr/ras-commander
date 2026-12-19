@@ -128,6 +128,7 @@ Classes for reading and writing DSS files:
 
 - [`RasDss`](dss.md#rasdss) - DSS file operations
 - [`RasDssGrid`](dss.md#rasdssgrid) - Gridded import and grid tools for DSS files
+- [`RasDssPlanExport`](dss.md#rasdssplanexport) - Export plan HDF hydrograph results into the plan DSS file
 
 ## Containers and Slurm
 
