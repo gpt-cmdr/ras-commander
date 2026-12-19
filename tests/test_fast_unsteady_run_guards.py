@@ -74,7 +74,7 @@ def _fake_pipeline(monkeypatch, *, during_solve=None):
             error=None,
         )
 
-    def solve(argv, env, timeout, schema):
+    def solve(argv, env, timeout, schema, ok_codes=(0,)):
         candidate = Path(argv[argv.index("--out") + 1])
         candidate.write_bytes(b"rust result")
         if during_solve is not None:

@@ -44,11 +44,18 @@ jobs:
           tests/test_geometry_association_inventory.py
           tests/test_area_association_sync.py
           tests/test_property_tables_worker.py
+          tests/test_classification_null_readback.py
           tests/test_rasprocess_geometry_completion_markers.py
           tests/test_mesh_quality_coverage.py
           tests/test_geom_mesh_fix_bc_conflicts_global.py
           tests/test_geom_mesh.py
           tests/test_geom_mesh_premesh_policy.py
+          tests/test_geom_mesh_seed_hdf_replacement.py
+          tests/test_geom_mesh_preprocess_timeout.py
+          tests/test_geom_mesh_empty_refresh.py
+          tests/test_geom_mesh_perimeter_repair.py
+          tests/test_geom_mesh_containment_other_area_breakline.py
+          tests/test_geom_mesh_constrained_seed_repair.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py
@@ -68,6 +75,8 @@ jobs:
           tests/test_subdomain_split_lines.py
           tests/test_subdomain_breakouts.py
           tests/test_mesh_cell_subset_native.py
+          tests/test_mesh_results_subset.py
+          tests/test_mesh_results_subset_native.py
           tests/test_fast_hdf_packed_fallback.py
           tests/test_geom_preprocessor_contract.py
           tests/test_geom_mesh_1d_storage_area_metadata.py
@@ -99,12 +108,31 @@ jobs:
           tests/test_hdf_coastal_native_contract.py
           tests/test_resultsparser_write_attr_precheck.py
           tests/test_results_parser_fatal_records.py
-          tests/terrain_export_host_test.py -q
+          tests/test_rasdocker.py
+          tests/test_fast_unsteady_omitted_outputs.py
+          tests/test_fast_unsteady_run_guards.py
+          tests/test_rasexamples_assets.py
+          tests/test_rasexamples_atomic_download.py
+          tests/test_file_description_blocks.py
+          tests/test_hdf_xsec_legacy_schema.py
+          tests/test_ras_terrain_create_hdf.py
+          tests/test_rasbco_logging.py
+          tests/test_geom_text_footprint.py
+          tests/test_create_project_from_template.py
+          tests/terrain_export_host_test.py
+          tests/test_hdf_stored_data_readers.py
+          tests/test_safe_resolve_mapped_drive.py
+          tests/test_dest_folder_identity.py
+          tests/test_geom_preprocessor_child_exit.py -q
       - name: Check USGS Water Data translation without live HTTP
         run: >-
           python -m pytest tests/test_usgs_waterdata_migration.py
           tests/test_usgs_study.py tests/test_usgs_catalog_logging.py
           tests/test_usgs_spatial.py -q
+      - name: Check Alabama BLE and flood source adapters without live HTTP
+        run: >-
+          python -m pytest tests/test_alabama_ble_models.py
+          tests/test_alabama_flood_models.py -m "not integration" -q
       - name: Check DSS read contracts without optional runtimes
         run: >-
           python -m pytest tests/test_rasdss_java_read_fixes.py

@@ -12,6 +12,9 @@ logger = get_logger(__name__)
 _COMPONENT = re.compile(r"[a-z]\d{1,3}", re.IGNORECASE)
 _UNSTEADY = re.compile(r"\.u\d{1,3}", re.IGNORECASE)
 _ENABLED = {"true", "1", "-1", "yes"}
+# Plain, geometry (.g##) and unsteady flow (.u##) description markers.
+_DESCRIPTION_BEGIN = {"BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "BEGIN FILE DESCRIPTION:"}
+_DESCRIPTION_END = {"END DESCRIPTION:", "END GEOM DESCRIPTION:", "END FILE DESCRIPTION:"}
 _ADVISORY_INPUTS = {
     "ic file", "initial conditions file",
     "dss import file", "dss import filename", "dss input file", "dss input filename",
@@ -31,9 +34,9 @@ def _file_records(lines):
     in_description = False
     for line in lines:
         line = line.strip()
-        if line == "BEGIN DESCRIPTION:":
+        if line in _DESCRIPTION_BEGIN:
             in_description = True
-        elif line == "END DESCRIPTION:":
+        elif line in _DESCRIPTION_END:
             in_description = False
         elif not in_description:
             label, separator, value = line.partition("=")

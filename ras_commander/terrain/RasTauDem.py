@@ -42,6 +42,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..LoggingConfig import get_logger, log_call
@@ -109,6 +110,7 @@ class TauDemDelineation:
         edge_contamination_check: Whether AreaD8 checked edge contamination.
         engine: ``"taudem-fast"`` or ``"taudem"`` (C++ TauDEM): the engine that ran.
         tool_engines: Engine per tool, keyed by TauDEM tool name.
+        stage_seconds: Elapsed seconds per TauDEM command and for polygonizing catchments.
     """
 
     streams: Any
@@ -123,6 +125,7 @@ class TauDemDelineation:
     engine: str = ENGINE_TAUDEM
     tool_engines: Dict[str, str] = field(default_factory=dict)
     schema: str = field(default="ras-taudem-delineation/1")
+    stage_seconds: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-ready summary (frames are summarized by row count)."""
@@ -135,6 +138,7 @@ class TauDemDelineation:
             "edge_contamination_check": self.edge_contamination_check,
             "engine": self.engine,
             "tool_engines": dict(self.tool_engines),
+            "stage_seconds": dict(self.stage_seconds),
             "stream_count": int(len(self.streams)),
             "catchment_count": int(len(self.catchments)),
             "raster_paths": {k: str(v) for k, v in self.raster_paths.items()},
@@ -523,11 +527,13 @@ class RasTauDem:
                 "-src", p("src.tif"), "-ord", p("ord.tif"), "-tree", p("tree.dat"),
                 "-coord", p("coord.dat"), "-net", p("streams.shp"), "-w", p("w.tif")),
         )
+        stage_seconds = {}
         log_path = dest / "taudem.log"
         with log_path.open("w", encoding="utf-8") as log:
             log.write(f"# engine: {info['engine']} (requested {info['requested_engine']})\n")
             for tool, argv in zip(TAUDEM_TOOLS, commands):
                 log.write("$ " + subprocess.list2cmdline(argv) + "\n")
+                started = perf_counter()
                 try:
                     proc = subprocess.run(list(argv), cwd=dest, capture_output=True, text=True,
                                           check=False, timeout=timeout)
@@ -535,6 +541,7 @@ class RasTauDem:
                     raise TauDemError(f"{tool} ({info['engine']}): did not finish within {timeout} s") from exc
                 except OSError as exc:
                     raise TauDemNotFoundError(f"cannot execute {argv[0]}: {exc}") from exc
+                stage_seconds[tool] = perf_counter() - started
                 log.write(proc.stdout)
                 log.write(proc.stderr)
                 log.flush()
@@ -575,6 +582,7 @@ class RasTauDem:
         streams["contributing_area_sqmi"] = (streams["DSContArea"].astype(float)
                                              * ft_per_unit ** 2 / SQFT_PER_SQMI)
 
+        started = perf_counter()
         with rasterio.open(dest / "w.tif") as src:
             labels = src.read(1, masked=True)
             wt = src.transform
@@ -590,6 +598,8 @@ class RasTauDem:
         catchments["area_sqmi"] = catchments["area"] * ft_per_unit ** 2 / SQFT_PER_SQMI
         catchments = catchments[["LINKNO", "DSLINKNO", "strmOrder", "area", "area_sqmi", "geometry"]]
 
+        stage_seconds["Polygonize catchments"] = perf_counter() - started
+
         raster_paths = {"dem": dest / "dem.tif", "filled_dem": dest / "fel.tif",
                         "d8": dest / "p.tif", "d8_slope": dest / "sd8.tif",
                         "ad8": dest / "ad8.tif", "src": dest / "src.tif", "w": dest / "w.tif"}
@@ -602,4 +612,5 @@ class RasTauDem:
             stream_threshold_cells=float(threshold_cells), commands=commands,
             edge_contamination_check=bool(edge_contamination_check),
             engine=info["engine"], tool_engines=dict(info["tool_engines"]),
+            stage_seconds=stage_seconds,
         )

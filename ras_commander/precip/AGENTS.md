@@ -30,6 +30,18 @@ This file is the canonical local instruction file for `ras_commander/precip/`.
   for exact-release and route evidence. NetCDF `native_hdf` qualification describes
   library-authored HDF; `native` describes vendor GDAL ingestion. Never conflate them.
 
+- Use `PrecipQc.scan()` before converting observed radar/gridded depth cubes to hyetographs or
+  NetCDF. It returns a frozen `PrecipQcReport` that flags (never alters) missing/negative/sentinel
+  cells, empty frames, duplicate/out-of-order stamps, gaps, rate spikes against a caller-supplied
+  `max_rate_per_hour`, and cumulative non-monotonicity. `PrecipQc.check_accumulation_alignment()`
+  flags interval-ending (`PER-CUM`) frames stamped at or before the simulation start;
+  `PrecipQc.gauge_bias()` summarizes radar-versus-gauge totals. numpy/pandas only.
+- `PrecipMrms.to_hyetograph()`, `PrecipMrms.to_ras_netcdf()` and
+  `RasPrecipHdf.convert_to_cumulative()` take `nan_policy`. The default raises on an entirely
+  missing frame (it is never reported as dry); `"zero"`, `"propagate"` and `"raise"` are explicit.
+  Negative values, including MRMS `-3`/`-9999`, are masked as missing. `to_hyetograph()` also
+  rejects duplicate, out-of-order and irregular timestamps.
+
 ## Critical Rules
 
 - Keep units explicit. Depth, duration, timestep, and interval handling must stay unambiguous.

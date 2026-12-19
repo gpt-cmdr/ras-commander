@@ -60,6 +60,40 @@ _GEOMETRY_ASSOCIATION_COLUMNS = [
 ]
 
 DATAFRAME_SCHEMAS = {
+    "geometry_pump_stations": {
+        "description": (
+            "Plain-text HEC-RAS Pump Station= records parsed from a .g## geometry file, "
+            "including endpoints, TWMin, group/pump counts, and per-group pump/centerline/HQ dicts."
+        ),
+        "accessor": "GeomPump.get_pump_stations(geom_file)",
+        "source": "ras_commander.geom.GeomPump.GeomPump.get_pump_stations()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "Name", "dtype": "str", "description": "Unpadded pump station name (up to 16 characters)."},
+            {"name": "X", "dtype": "float | None", "description": "Station schematic X coordinate."},
+            {"name": "Y", "dtype": "float | None", "description": "Station schematic Y coordinate."},
+            {"name": "FromRiver", "dtype": "str", "description": "Inlet 1D river name, or empty string."},
+            {"name": "FromReach", "dtype": "str", "description": "Inlet 1D reach name, or empty string."},
+            {"name": "FromRS", "dtype": "str", "description": "Inlet 1D river station, or empty string."},
+            {"name": "FromArea", "dtype": "str", "description": "Inlet storage area or 2D flow area name, or empty string."},
+            {"name": "FromPipeNode", "dtype": "str", "description": "Inlet pipe network node name, or empty string."},
+            {"name": "ToRiver", "dtype": "str", "description": "Outlet 1D river name, or empty string."},
+            {"name": "ToReach", "dtype": "str", "description": "Outlet 1D reach name, or empty string."},
+            {"name": "ToRS", "dtype": "str", "description": "Outlet 1D river station, or empty string."},
+            {"name": "ToArea", "dtype": "str", "description": "Outlet storage area or 2D flow area name, or empty string."},
+            {"name": "ToPipeNode", "dtype": "str", "description": "Outlet pipe network node name, or empty string."},
+            {"name": "ReferenceRiver", "dtype": "str", "description": "Reference 1D river name, or empty string."},
+            {"name": "ReferenceReach", "dtype": "str", "description": "Reference 1D reach name, or empty string."},
+            {"name": "ReferenceRS", "dtype": "str", "description": "Reference 1D river station, or empty string."},
+            {"name": "ReferenceArea", "dtype": "str", "description": "Reference storage or 2D area name, or empty string."},
+            {"name": "ReferencePipeNode", "dtype": "str", "description": "Reference pipe network node name, or empty string."},
+            {"name": "TWMin", "dtype": "float | None", "description": "Optional minimum tailwater elevation."},
+            {"name": "NumGroups", "dtype": "int", "description": "Number of Pump Station Group= blocks in the station."},
+            {"name": "NumPumps", "dtype": "int", "description": "Total number of Pump Station Group Pump= entries across all groups."},
+            {"name": "Groups", "dtype": "list[dict]", "description": "Parsed pump group dicts with name, widths, pumps (including 16-char XY centerlines), and 8-char HQ curves."},
+        ],
+    },
     "mesh_cell_property_batch": {
         "description": (
             "Frame in each (mesh_name, frame) cell-property iterator pair, in source "
@@ -2496,3 +2530,106 @@ DATAFRAME_SCHEMAS["engine_registry"] = {
         )
     ],
 }
+
+# Stored HDF samples and interval records. These readers do not change project metadata.
+for _name, _accessor, _description, _columns, _dynamic in (
+    (
+        "hdf_observed_timeseries",
+        "HdfResultsPlan.get_observed_timeseries()",
+        "Stored observation samples in source dataset order, including duplicate dates.",
+        (
+            ("variable", "str", "Flow or Stage source group."),
+            (
+                "site_name",
+                "str",
+                "Exact source dataset name including feature type prefix.",
+            ),
+            (
+                "sample_index",
+                "int64",
+                "Zero-based stored sample row within that dataset.",
+            ),
+            ("date_text", "str", "Stored date text with NUL padding removed."),
+            (
+                "time",
+                "datetime64[us] | datetime64[ns]",
+                "Parsed civil observation date; no inferred timezone.",
+            ),
+            (
+                "simulation_time",
+                "float32 | float64",
+                "Literal stored elapsed value, or NaN when absent; metadata retains units evidence.",
+            ),
+            (
+                "value",
+                "float32 | float64",
+                "Stored observation value without conversion or deduplication.",
+            ),
+        ),
+        False,
+    ),
+    (
+        "hdf_initial_condition_points",
+        "HdfBndry.get_initial_condition_points()",
+        "Stored 2D initial-condition points and exact cell assignments.",
+        (
+            ("point_id", "int64", "Zero-based stored Attributes row."),
+            ("Name", "str", "Stored point name."),
+            ("SA/2D", "str", "Stored mesh name."),
+            ("Cell Index", "integer", "Stored cell index within that mesh."),
+            (
+                "geometry",
+                "geometry",
+                "Stored XY Point; CRS from source evidence or unset.",
+            ),
+        ),
+        False,
+    ),
+    (
+        "hdf_steady_cross_section_results",
+        "HdfResultsPlan.get_steady_cross_section_results()",
+        "One named steady XS dataset in profile-major and stored-section order.",
+        (
+            ("river", "str", "Stored river identity."),
+            ("reach", "str", "Stored reach identity."),
+            ("node_id", "str", "Stored river station identity."),
+            ("xs_id", "int64", "Zero-based stored XS ordinal."),
+            ("profile", "str", "Stored profile label."),
+            ("profile_index", "int64", "Zero-based stored profile ordinal."),
+            ("variable", "str", "Literal dataset path relative to Cross Sections."),
+            (
+                "value",
+                "integer | float32 | float64",
+                "Exact stored numeric values, without rounding or substitution.",
+            ),
+        ),
+        False,
+    ),
+    (
+        "hdf_blocked_obstructions",
+        "HdfXsec.get_blocked_obstructions()",
+        "Raw stored XS obstruction intervals; no inferred geometry or permanent flag.",
+        (
+            ("xs_id", "int64", "Zero-based stored XS Attributes row."),
+            ("block_id", "int64", "Absolute stored Obstruction Blocks row."),
+            ("River", "str", "Stored river identity."),
+            ("Reach", "str", "Stored reach identity."),
+            ("RS", "str", "Stored station identity."),
+            ("Left Sta", "numeric", "Stored left station."),
+            ("Right Sta", "numeric", "Stored right station."),
+            ("Elevation", "numeric", "Stored obstruction elevation."),
+        ),
+        True,
+    ),
+):
+    DATAFRAME_SCHEMAS[_name] = {
+        "description": _description,
+        "accessor": _accessor,
+        "source": _accessor,
+        "extra_columns": _dynamic,
+        "dynamic": _dynamic,
+        "columns": [
+            {"name": name, "dtype": dtype, "description": description}
+            for name, dtype, description in _columns
+        ],
+    }

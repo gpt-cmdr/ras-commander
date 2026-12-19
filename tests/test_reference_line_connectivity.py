@@ -778,3 +778,151 @@ def test_recovery_inspection_time_reduces_the_relaunch_budget(failed_project, mo
 
     assert result.success is True
     assert attempts[1]["max_runtime"] == pytest.approx(6.0)  # 60 - 50 - 4
+
+
+def _partial_wine_geometry(path):
+    _write_geometry_hdf(path, faces=True, areas=("Area1", "Area1", ""))
+    with h5py.File(path, "r+") as hdf:
+        group = hdf[rlc.REFERENCE_LINES_GROUP]
+        # One good 2D line, one truncated 2D line, and a 1D line.
+        group["Polyline Info"] = [[0, 2, 0, 1], [2, 0, 1, 1], [2, 0, 2, 1]]
+        group["Polyline Points"] = [[1., 2.], [3., 4.]]
+        faces = group["Internal Faces"][:1]
+        del group["Internal Faces"]
+        group["Internal Faces"] = faces
+    return path
+
+
+@pytest.mark.parametrize("worker_repairs", [True, False])
+def test_guarded_completion_checks_each_line_before_replacing_hdf(
+    tmp_path, monkeypatch, worker_repairs
+):
+    from ras_commander import _landcover_native
+
+    path = _partial_wine_geometry(tmp_path / "Model.p01.tmp.hdf")
+    source_bytes = path.read_bytes()
+    geom = tmp_path / "Model.g01"
+    executable = tmp_path / "7.0.2" / "Ras.exe"
+
+    def worker(install, operation, arguments, **kwargs):
+        assert install == executable.parent
+        assert operation == "complete_reference_lines"
+        assert 0 < kwargs["timeout"] <= 10
+        candidate = Path(arguments["geometry_hdf_path"])
+        assert candidate != path and candidate.parent == path.parent
+        assert path.read_bytes() == source_bytes
+        if worker_repairs:
+            with h5py.File(candidate, "r+") as hdf:
+                group = hdf[rlc.REFERENCE_LINES_GROUP]
+                group["Polyline Info"][1] = [0, 2, 1, 1]
+                dtype = group["Internal Faces"].dtype
+                del group["Internal Faces"]
+                group["Internal Faces"] = np.array([(0, 20), (1, 21)], dtype=dtype)
+        return {"completed": True}
+
+    monkeypatch.setattr(_landcover_native, "run_rasmapper_request", worker)
+    report = rlc.complete_wine_reference_lines(path, geom, executable, timeout=10)
+    assert report["attempted"]
+    assert len(report["before_errors"]) == 2
+    assert all("RL_1" in error for error in report["before_errors"])
+    assert (report["after_errors"] == []) is worker_repairs
+    assert (path.read_bytes() != source_bytes) is worker_repairs
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_wine_validation_detects_reference_line_missing_entirely(tmp_path):
+    hdf_path = tmp_path / "Model.p01.tmp.hdf"
+    with h5py.File(hdf_path, "w") as hdf:
+        hdf["Geometry/2D Flow Areas/Attributes"] = np.array(
+            [(b"Area1",)], dtype=[("Name", "S16")],
+        )
+    assert rlc._reference_line_errors(
+        hdf_path, [{"name": "Transect", "storage_area": "Area1"}]
+    ) == ["'Transect': reference line missing"]
+
+
+def test_linux_staging_reports_missing_faces_before_submission(tmp_path):
+    from ras_commander.RasApptainer import check_solver_ready
+
+    path = _partial_wine_geometry(tmp_path / "Model.p01.tmp.hdf")
+    assert "'RL_1': missing Internal Faces records" in check_solver_ready(path)
+
+
+def test_plan_hdf_with_missing_faces_is_incomplete_even_without_compute_messages(tmp_path):
+    path = _partial_wine_geometry(tmp_path / "Model.p01.hdf")
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_group("Plan Data/Plan Information")
+    evidence = RasCmdr._inspect_hdf_completion_evidence(path)
+    assert evidence["complete"] is False
+    assert evidence["failure_reason"] == "reference_line_connectivity_incomplete"
+    assert "'RL_1': missing Internal Faces records" in evidence["failure_detail"]
+
+
+def test_ras_cmdr_recovers_incomplete_faces_without_solver_signature(failed_project, monkeypatch):
+    plan_hdf = _partial_wine_geometry(failed_project / f"{STEM}.p01.hdf")
+    with h5py.File(plan_hdf, "r+") as hdf:
+        hdf.create_group("Plan Data/Plan Information")
+    attempts = iter((
+        _failed_attempt(failed_project,
+                        completion_evidence=RasCmdr._inspect_hdf_completion_evidence(plan_hdf)),
+        ComputeResult(success=True, completion_verified=True, execution_details={}),
+    ))
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", lambda *a, **k: next(attempts))
+    completed = _patch_completion(monkeypatch, failed_project / f"{STEM}.g01.hdf")
+
+    result = RasCmdr.compute_plan("01", ras_object=_Project())
+    assert result.success
+    assert len(completed) == 1
+    assert result.execution_details["reference_line_connectivity"]["completion_evidence_triggered"]
+
+
+@pytest.mark.parametrize("selection", ["global", "version", "install"])
+def test_direct_completion_selects_guarded_wine_runtime(tmp_path, monkeypatch, selection):
+    import importlib
+    from types import SimpleNamespace
+
+    project_module = importlib.import_module("ras_commander.RasPrj")
+    geometry = _partial_wine_geometry(tmp_path / "Model.g01.hdf")
+    install = tmp_path / "7.0.2"
+    install.mkdir()
+    executable = install / "Ras.exe"
+    monkeypatch.setattr(
+        rlc, "uses_guarded_wine_completion",
+        lambda path: path is not None and Path(path) == executable,
+    )
+    monkeypatch.setattr(
+        project_module, "get_ras_exe",
+        lambda version: str(executable) if version == "7.0.2" else None,
+    )
+    monkeypatch.setattr(
+        project_module, "ras",
+        SimpleNamespace(ras_exe_path=str(executable) if selection == "global" else None),
+    )
+    calls = []
+
+    def complete(hdf, geom, selected, *, timeout):
+        calls.append(selected)
+        return {"attempted": True, "after_errors": ["sentinel for guarded path"]}
+
+    monkeypatch.setattr(rlc, "complete_wine_reference_lines", complete)
+    kwargs = {}
+    if selection != "global":
+        kwargs["ras_object"] = SimpleNamespace(ras_exe_path="other/Ras.exe")
+        kwargs["ras_version"] = "7.0.2" if selection == "version" else str(install)
+    result = GeomReferenceFeatures.complete_reference_line_connectivity(geometry, **kwargs)
+    assert calls == [executable]
+    assert result["native_error"] == "sentinel for guarded path"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_read_reference_lines_in_supported_geometry_encodings(tmp_path, encoding):
+    from ras_commander.geom.GeomReferenceFeatures import _build_reference_line_block
+
+    path = tmp_path / "Model.g01"
+    coordinates = [(100., 200.), (300., 400.)]
+    block = _build_reference_line_block("Transect", "Area1", coordinates)
+    text = "\r\n".join(["Geom Title=Caf\u00e9", *block, ""])
+    path.write_bytes(text.encode(encoding))
+    assert GeomReferenceFeatures.get_reference_lines(path) == [
+        {"name": "Transect", "storage_area": "Area1", "coordinates": coordinates}
+    ]

@@ -260,10 +260,20 @@ def _feature_issues(
             ):
                 issues.append(f"{path}/{index}: unsupported polygon part ranges")
         coords = read_typed(points, slice(start, start + count))
+        # HEC-RAS 7.0.1 stores an authored 1-point breakline verbatim (one
+        # point, same coordinates); BLE San Gabriel areas carry 4-13 of them.
+        # Accept a single point only for breaklines, and only when the text
+        # also authors exactly one point; the coordinate check still applies.
+        minimum = (
+            1
+            if path == "Geometry/2D Flow Area Break Lines"
+            and feature["coordinates"].shape[0] == 1
+            else 2
+        )
         if (
             name != feature["name"]
             or start < 0
-            or count < 2
+            or count < minimum
             or coords.shape != feature["coordinates"].shape
             or not np.allclose(coords, feature["coordinates"], rtol=0, atol=1e-6)
         ):
@@ -995,6 +1005,7 @@ def validate(
         return changed, ["geometry HDF"], evidence
     if hdf_path.stat().st_mtime < started - 2:
         missing.append("geometry HDF not freshly written")
+    projection_cleared: list[str] = []
     with h5py.File(hdf_path, "r") as hdf:
         if "calibration_skeleton_dtype" in expected:
             if (
@@ -1016,6 +1027,17 @@ def validate(
                 changed.append(path)
         for key, digest in expected["attributes"].items():
             path, name = key.rsplit("@", 1)
+            if name == "Projection" and (
+                path not in hdf or name not in hdf[path].attrs
+            ):
+                # HEC-RAS derives Projection attributes from the project's
+                # projection when it preprocesses. HEC-RAS 7.0.1 removes the
+                # attribute when that projection is unavailable, for example
+                # when the .rasmap names a missing .prj. A removed attribute is
+                # HEC-owned output, not an authored input change. A remaining
+                # attribute must still describe the same CRS (checked below).
+                projection_cleared.append(key)
+                continue
             if (
                 path not in hdf
                 or name not in hdf[path].attrs
@@ -1405,5 +1427,9 @@ def validate(
                 missing.append(path)
     if expected["areas"]:
         changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
-    evidence.update(inputs_preserved=not changed, products_complete=not missing)
+    evidence.update(
+        inputs_preserved=not changed,
+        products_complete=not missing,
+        projection_attributes_cleared=sorted(projection_cleared),
+    )
     return sorted(set(changed)), sorted(set(missing)), evidence

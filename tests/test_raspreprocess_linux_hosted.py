@@ -545,3 +545,121 @@ def test_tcu_detector_is_scoped_and_never_automates_assent(monkeypatch):
         RasPreprocess._TCU_BLOCKING_ERROR
     )
     assert observed == [777]
+
+
+def _patch_owned_launch(monkeypatch, tmp_path, process, terminated):
+    """Patch only the process boundary; keep the real BcoMonitor and probe."""
+
+    def popen(command, **kwargs):
+        # The launched HEC-RAS writes its preprocessing artifacts after the
+        # baseline is captured, then starts RasUnsteady as a child.
+        _write_preprocess_outputs(tmp_path)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(RasPreprocess, "_preprocess_process_inventory", staticmethod(lambda: []))
+    monkeypatch.setattr(
+        RasPreprocess,
+        "_tcu_supervision_availability_error",
+        staticmethod(lambda: None),
+    )
+    monkeypatch.setattr(
+        RasPreprocess,
+        "_terminate_process_tree",
+        staticmethod(lambda child: terminated.append(child)),
+    )
+    # The legal-dialog probe inspects real windows; no dialog is present.
+    monkeypatch.setattr(
+        RasPreprocess,
+        "_preprocessing_tcu_probe",
+        staticmethod(lambda *_args, **_kwargs: None),
+    )
+
+
+class _OwnedRasUnsteadyRoot:
+    class _Child:
+        def name(self):
+            return "RasUnsteady.exe"
+
+        def cmdline(self):
+            return [r"C:\HEC-RAS\x64\RasUnsteady.exe"]
+
+    def children(self, recursive):
+        assert recursive is True
+        return [self._Child()]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("require_linux_solver_ready", [True, False])
+def test_non_gridded_solver_start_signal_fires_through_real_monitor(
+    tmp_path,
+    monkeypatch,
+    require_linux_solver_ready,
+):
+    # Regression: the non-gridded alternate probe once passed
+    # ``defer_stat_quiescence=`` to ``_unsteady_compute_started``, which does
+    # not accept it. BcoMonitor logged the TypeError and ignored it on every
+    # poll, so the owned solver-start signal never fired. Drive the real
+    # monitor and the real probe; mock only psutil and the launch.
+    import psutil
+
+    ras_obj = _seed_project(tmp_path)
+    process = _RunningProcess()
+    terminated = []
+    _patch_owned_launch(monkeypatch, tmp_path, process, terminated)
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _OwnedRasUnsteadyRoot())
+
+    result = RasPreprocess.preprocess_plan(
+        "01",
+        ras_object=ras_obj,
+        clear_existing=False,
+        fix_line_endings=False,
+        require_linux_solver_ready=require_linux_solver_ready,
+        dialog_watchdog=False,
+        max_wait=30,
+    )
+
+    assert result, result.error
+    assert result.signal_source == "owned_process_artifacts"
+    assert terminated and terminated[0] is process
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_non_gridded_probe_signature_error_raises_and_stops_launch(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    # A probe that cannot be called is a programming error. It must surface
+    # instead of being logged once and ignored, and the owned launch must
+    # still be stopped by the lifecycle cleanup.
+    import logging
+
+    ras_obj = _seed_project(tmp_path)
+    process = _RunningProcess()
+    terminated = []
+    _patch_owned_launch(monkeypatch, tmp_path, process, terminated)
+
+    def stale_probe(root_pid, tmp_hdf, b_file, x_file):
+        raise AssertionError("not reached: the call itself must fail")
+
+    monkeypatch.setattr(
+        RasPreprocess, "_unsteady_compute_started", staticmethod(stale_probe)
+    )
+
+    with caplog.at_level(logging.ERROR, logger="ras_commander.RasBco"):
+        with pytest.raises(TypeError, match="artifact_baseline"):
+            RasPreprocess.preprocess_plan(
+                "01",
+                ras_object=ras_obj,
+                clear_existing=False,
+                fix_line_endings=False,
+                dialog_watchdog=False,
+                max_wait=30,
+            )
+
+    assert any(
+        "Alternate signal probe raised TypeError" in record.getMessage()
+        for record in caplog.records
+    )
+    assert terminated and terminated[0] is process

@@ -1230,9 +1230,12 @@ class RasPrj:
                 if match:
                     unsteady_info[key] = match.group(1).strip()
 
-            # Extract description (case-insensitive, handles optional colon)
-            description_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-            unsteady_info['description'] = description_match.group(1).strip() if description_match else ''
+            # File-level description: BEGIN FILE DESCRIPTION:, or a legacy
+            # plain header block written by earlier ras-commander releases.
+            from .RasUtils import RasUtils
+            unsteady_info['description'] = RasUtils._description_from_text(
+                content, unsteady_file_path
+            ).strip()
 
         except Exception as e:
             logger.error(f"Error parsing unsteady file {unsteady_file_path}: {e}")
@@ -1330,10 +1333,12 @@ class RasPrj:
         return []
 
     def _resolve_candidate_path(self, path_value: Path) -> Path:
-        """Resolve project-relative paths without requiring the target to exist."""
+        """Resolve project-relative paths, keeping the caller's drive letter."""
+        from .RasUtils import RasUtils
+
         if path_value.is_absolute():
-            return path_value.resolve(strict=False)
-        return (self.project_folder / path_value).resolve(strict=False)
+            return RasUtils.safe_resolve(path_value)
+        return RasUtils.safe_resolve(self.project_folder / path_value)
 
     def _get_rasmap_scalar_path(self, column: str) -> Optional[Path]:
         if not rasmap_dataframe_is_usable(getattr(self, 'rasmap_df', None)):
@@ -1362,6 +1367,8 @@ class RasPrj:
         self,
         terrain_hdf_paths: List[Path],
     ) -> List[Path]:
+        from .RasUtils import RasUtils
+
         raster_paths = []
         seen = set()
 
@@ -1375,7 +1382,7 @@ class RasPrj:
                 terrain_hdf_path.with_suffix('.vrt'),
             ]
             for candidate in preferred_candidates:
-                resolved = candidate.resolve(strict=False)
+                resolved = RasUtils.safe_resolve(candidate)
                 candidate_key = str(resolved).lower()
                 if candidate_key in seen or not resolved.exists():
                     continue
@@ -1939,9 +1946,14 @@ class RasPrj:
                             title_match = re.search(r'Geom Title=(.+)', content)
                             if title_match:
                                 geom_df.at[idx, 'geom_title'] = title_match.group(1).strip()
-                            desc_match = re.search(r'BEGIN DESCRIPTION:?\s*\n(.*?)\nEND DESCRIPTION', content, re.DOTALL | re.IGNORECASE)
-                            if desc_match:
-                                geom_df.at[idx, 'description'] = desc_match.group(1).strip()
+                            # File-level description (BEGIN GEOM DESCRIPTION:);
+                            # plain blocks belong to cross sections/structures.
+                            from .RasUtils import RasUtils
+                            description = RasUtils._description_from_text(
+                                content, geom_path
+                            ).strip()
+                            if description:
+                                geom_df.at[idx, 'description'] = description
                 except Exception as e:
                     logger.debug(f"Failed to extract title/description for {row['geom_file']}: {e}")
 
@@ -3064,11 +3076,11 @@ def init_ras_project(
             "  Plan Files:   RasPlan.clone_plan() / clone_geom() / set_geom()\n"
             "  Unsteady:     RasUnsteady — IC/BC management, gate openings, precipitation\n"
             "  Geometry:     GeomCrossSection, GeomBridge, GeomStorage, GeomLateral, GeomMesh\n"
-            "  HDF Results:  HdfResultsPlan.get_wse() / get_compute_messages()\n"
+            "  HDF Results:  HdfResultsPlan.get_steady_wse() / get_compute_messages()\n"
             "                HdfResultsMesh.get_mesh_max_ws() / get_mesh_cells_timeseries()\n"
             "                HdfMesh.get_mesh_cell_points()\n"
-            "  QA/QC:        RasCheck.run_check() / RasFixit (geometry repair)\n"
-            "  DSS:          RasDss.get_timeseries() / check_pathname()\n"
+            "  QA/QC:        RasCheck.run_all() / RasFixit (geometry repair)\n"
+            "  DSS:          RasDss.read_timeseries() / check_pathname()\n"
             "  USGS:         UsgsGaugeSpatial, GaugeMatcher, RasUsgsBoundaryGeneration\n"
             "  Precipitation: StormGenerator, Atlas14Storm, PrecipAorc, Atlas14Variance\n"
             "  Terrain:      RasTerrain.create_terrain_hdf() / RasTerrainMod\n"
@@ -3280,12 +3292,15 @@ def get_ras_exe(ras_version=None):
 AVAILABLE_TEMPLATE_VERSIONS = ("6.6", "7.0")
 
 
+@log_call
 def create_project_from_template(
     dest_dir: Union[str, Path],
     project_name: str = "Project",
     version: str = "7.0",
     target_crs: Optional[Any] = None,
     overwrite: bool = False,
+    *,
+    include_unsteady_plan: bool = False,
 ) -> Path:
     """
     Create a new HEC-RAS project from a bundled, terrain-stripped seed template.
@@ -3321,6 +3336,9 @@ def create_project_from_template(
             the template default.
         overwrite: If False (default) and ``{project_name}.prj`` already exists in
             ``dest_dir``, raise ``FileExistsError``.
+        include_unsteady_plan: Include plan 01 with an empty unsteady-flow
+            file for geometry 01. Available for the 7.0 template. Set the
+            simulation dates, intervals, and boundary conditions for your run.
 
     Returns:
         Path to the created HEC-RAS project (``.prj``) file.
@@ -3346,6 +3364,9 @@ def create_project_from_template(
             f"Bundled template directory not found: {template_dir}"
         )
 
+    if include_unsteady_plan and version != "7.0":
+        raise ValueError("The unsteady plan seed requires template version 7.0")
+
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3355,6 +3376,12 @@ def create_project_from_template(
             f"Project '{project_name}.prj' already exists in {dest_dir}. "
             f"Pass overwrite=True to replace it."
         )
+
+    if include_unsteady_plan and not overwrite:
+        for suffix in ("p01", "u01"):
+            destination = new_prj.with_suffix(f".{suffix}")
+            if destination.exists():
+                raise FileExistsError(f"Unsteady seed destination exists: {destination}")
 
     # 1. Copy + rename the TEMPLATE.* component files (.prj/.g01/.g01.hdf/.rasmap).
     #    HEC-RAS references components by extension (g01, p01), so a shared
@@ -3384,6 +3411,19 @@ def create_project_from_template(
     if hec_prj and hec_prj.exists():
         txt = hec_prj.read_text(encoding="utf-8", errors="replace")
         txt = txt.replace("Proj Title=TEMPLATE", f"Proj Title={project_name}", 1)
+        if include_unsteady_plan:
+            for suffix in ("p01", "u01"):
+                source = template_dir / f"UNSTEADY.{suffix}"
+                _write_ras_text(
+                    dest_dir / f"{project_name}.{suffix}",
+                    source.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            txt = txt.replace(
+                "Geom File=g01\n",
+                "Current Plan=p01\nGeom File=g01\nUnsteady File=u01\nPlan File=p01\n",
+                1,
+            )
         _write_ras_text(hec_prj, txt, encoding="utf-8")
 
     # 4. Rewrite the .rasmap geometry filename references so RASMapper resolves

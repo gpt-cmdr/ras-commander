@@ -48,6 +48,8 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
   before moving or deleting files and before running HEC-RAS.
 - `RAS_COMMANDER_FAST_TEXT` is the same policy switch for `ras_commander.fast_text`
   (not used by any existing `Geom*`/`Ras*` method).
+- `RAS_COMMANDER_FAST_MESH_EXE` locates the experimental fast-mesh executable for
+  `GeomMeshEngine` (see `ras_commander/geom/AGENTS.md`); HDF readers do not use it.
 - Public `fast_hdf` names are those in its `__all__`. `read_typed`, `read_attr(s)`, `read_dataset(s)`,
   `mesh_series_domain`, `trace_reads`, `native_required`, `reraise_required`, `backend_scope`,
   `release_native_sessions`, `fast_results`, `hdf/HdfFluvialNative` and `_fast_hdf_typed` are
@@ -129,6 +131,7 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
   `HdfMesh.get_mesh_cell_points()` still returns every center unless `include_ghost_cells=False`.
   Never pair cell results with the full `Cells Center Coordinate` array by position.
 - 2D cell geometry and face geometry: `HdfMesh`
+- `HdfMesh.get_mesh_cell_areas()` returns stored `Cells Surface Area` as `mesh_name`, `cell_id`, `cell_area` (physical cells by default, in result-column order); `RasEnsembleFields` uses it for area-weighted PCA/EOF.
 - HEC-RAS 7.0 Linux solver-temporary face property-table recovery:
   `HdfMesh.write_linux_tmp_face_property_tables()`,
   `extend_linux_tmp_face_property_tables()`,

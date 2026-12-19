@@ -42,7 +42,8 @@ _REFERENCE_LINE_HEADER_PREFIXES = (
 
 
 def _validate_reference_line_field(
-    value: Any, field_name: str, max_bytes: int, *, allow_commas: bool = False
+    value: Any, field_name: str, max_bytes: int, *, allow_commas: bool = False,
+    encoding: str = "utf-8",
 ) -> str:
     """Normalize a fixed-width reference-line field without truncating it."""
     normalized = str(value).strip()
@@ -54,10 +55,10 @@ def _validate_reference_line_field(
         raise ValueError(
             f"{field_name} contains invalid characters {invalid!r}: {normalized!r}"
         )
-    encoded_length = len(normalized.encode("utf-8"))
+    encoded_length = len(normalized.encode(encoding))
     if encoded_length > max_bytes:
         raise ValueError(
-            f"{field_name} must be at most {max_bytes} UTF-8 bytes; "
+            f"{field_name} must be at most {max_bytes} {encoding.upper()} bytes; "
             f"got {encoded_length}"
         )
     return normalized
@@ -115,7 +116,7 @@ def _parse_reference_line_coordinates(
     return coordinates, start + coordinate_line_count
 
 
-def _reference_line_blocks(file_lines: List[str]) -> List[dict]:
+def _reference_line_blocks(file_lines: List[str], *, encoding: str = "utf-8") -> List[dict]:
     """Strictly parse reference-line blocks and return their exact extents."""
     blocks: List[dict] = []
     idx = 0
@@ -145,11 +146,13 @@ def _reference_line_blocks(file_lines: List[str]) -> List[dict]:
             "reference line name",
             _REFERENCE_LINE_NAME_BYTES,
             allow_commas=True,
+            encoding=encoding,
         )
         storage_area = _validate_reference_line_field(
             header_values[1],
             "reference line storage area",
             _REFERENCE_LINE_STORAGE_AREA_BYTES,
+            encoding=encoding,
         )
         try:
             point_count = int(header_values[5])
@@ -1431,8 +1434,15 @@ class GeomReferenceFeatures:
     def get_reference_lines(geom_file: Union[str, Path]) -> List[dict]:
         """Read named area-associated lines; reject malformed coordinate blocks."""
         geom_file = Path(geom_file)
-        with open(geom_file, "r", encoding="utf-8", newline="") as f:
-            blocks = _reference_line_blocks(f.readlines())
+        encoding = "utf-8"
+        try:
+            with geom_file.open(encoding=encoding, newline="") as f:
+                lines = f.readlines()
+        except UnicodeDecodeError:
+            encoding = "cp1252"
+            with geom_file.open(encoding=encoding, newline="") as f:
+                lines = f.readlines()
+        blocks = _reference_line_blocks(lines, encoding=encoding)
         return [dict(name=b['name'], storage_area=b['storage_area'], coordinates=b['coordinates']) for b in blocks]
 
     @staticmethod

@@ -122,6 +122,7 @@ other groups or establish which model run used a snapshot.
 - `get_plan_information(hdf_path)` - Get plan metadata
 - `get_plan_start_time(hdf_path)` / `get_plan_end_time(hdf_path)` - Get start/end times
 - `get_plan_parameters(hdf_path)` - Get computation parameters
+- `get_plan_parameters_typed(hdf_path)` - Get computation parameters as typed Python values, with per-area 2D values keyed by area name
 - `get_2d_flow_options(hdf_path)` - Get 2D equation set, initial condition time, tolerances, and solver options from computed HDF output
 
 ### HdfProject
@@ -398,6 +399,12 @@ removed before v1.2.0:
 - `get_mesh_timeseries_availability(hdf_path, mesh_name=None)` - Metadata-only
   report of whether each Base Output mesh dataset is readable as a series
   (`status`, `rows`, `time_rows`, `stored_bytes`, `reason`)
+- `write_cell_subset(parent_plan_hdf, child_plan_hdf, parent_cell_ids, mesh_name,
+  *, output_rows=None, overwrite=False, ras_object=None)` - Write a mapping-only child plan HDF
+  that keeps exact parent cells and their results for stored maps; see
+  [Cut a plan HDF to the same cells](meshing.md#cut-a-plan-hdf-to-the-same-cells-for-stored-maps).
+  Returns a `MeshResultsSubset` record; `parent_plan_hdf` may be a plan number
+  resolved through `ras_object.plan_df`.
 
 The canonical profile-line methods above require pythonnet/RasMapperLib. They
 may return a native-associated precomputed hydrograph of unqualified provenance
@@ -977,6 +984,8 @@ Land-cover sidecar and final Manning's n extraction.
 - `audit_final_mannings_n(hdf_path, ...)` - Strictly audit solver-owned final cell/face Manning arrays
 - `estimate_final_mannings_raster(hdf_path, ...)` - Build a non-authoritative visualization estimate
 - `export_final_mannings_raster(hdf_path, output_tif_path, ...)` - Write RAS Mapper's Final n Values raster without HEC-RAS (fast-hdf engine; pure 2D geometries, other layouts are refused)
+- `capture_landcover_association(hdf_path, rasmap_path=None)` - Record a geometry's land-cover association before an operation that can rebuild its geometry HDF. A missing geometry HDF falls back to land-cover layers registered in the `.rasmap`: the `rasmap_path` argument when given, otherwise `<project>.rasmap` beside the geometry HDF (the name with only its `.g##.hdf` suffix removed). No other `.rasmap` is read
+- `check_landcover_association_retained(before, hdf_path)` - Compare the rebuilt geometry HDF with that record; logs a warning, without raising, when `Land Cover Filename` was dropped. It checks only that `Land Cover Filename` is nonempty; it does not compare the filename or layer name with the captured association. Both methods are warn-only: they read the two attributes with h5py, so they never raise `FastHdfError` (even with `RAS_COMMANDER_FAST_HDF=required` or a variable-length `Land Cover Layername`), they open no native session, and they release any cached native session on the geometry HDF before returning. An unreadable file yields `None`
 
 Compatibility mappings are retained through v1.1.x and will not be removed
 before v1.2.0:
@@ -1161,6 +1170,7 @@ The exporter retains source geometry in memory and spools encoded tile batches.
 | `RAS_COMMANDER_FAST_HDF` | see the table in the next section | Backend policy for every routed reader. An **unrecognised value** (for example `yes`) is treated as `auto` and logs one warning per value, so a typo can never turn reads into empty results. |
 | `RAS_COMMANDER_HDF_SESSION_CACHE` | unset or `1` (default), `0`/`off`/`false`, `persist` | Native session policy, below. |
 | `RAS_COMMANDER_FAST_TEXT` | `0`/`off`/`false`/`python`, `auto` (default), `required`/`rust` | Same policy for the optional native plain-text index in `ras_commander.fast_text`. It is not wired into any existing `Geom*`/`Ras*` method; only code that calls `fast_text` directly is affected, and there an unrecognised value raises `ValueError`. |
+| `RAS_COMMANDER_FAST_MESH_EXE` | path to a `ras-commander-fast-mesh` executable | Used by the experimental fast-mesh engine (`GeomMeshEngine`), not by HDF readers. Searched after an explicit `engine_path` and before the installed wheel and `PATH`. |
 
 **Native sessions and open files.** The native engine reads through a session
 that keeps the HDF open. By default a session is opened inside the first public
@@ -1434,6 +1444,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
         - get_plan_met_precip
         - get_plan_met_precip_values
         - get_plan_parameters
+        - get_plan_parameters_typed
         - get_plan_start_time
         - get_plan_timestamps_list
         - get_starting_wse_method
