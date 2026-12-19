@@ -529,6 +529,7 @@ class TestAlternatingBlockTextbookValidation:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HMS_AVAILABLE, reason="hms-commander not installed")
+@pytest.mark.usefixtures("offline_atlas14_temporal")
 class TestCrossMethodComparison:
     """
     Compare all four precipitation methods on the same storm parameters.
@@ -883,6 +884,7 @@ class TestApplicabilityDocumentation:
             )
 
     @pytest.mark.skipif(not HMS_AVAILABLE, reason="hms-commander not installed")
+    @pytest.mark.usefixtures("offline_atlas14_temporal")
     def test_atlas14_probability_column_conserves_depth(self):
         """All probability columns must conserve the specified total depth."""
         target = 13.3
@@ -899,6 +901,7 @@ class TestApplicabilityDocumentation:
             )
 
     @pytest.mark.skipif(not HMS_AVAILABLE, reason="hms-commander not installed")
+    @pytest.mark.usefixtures("offline_atlas14_temporal")
     def test_atlas14_probability_column_changes_temporal_shape(self):
         """
         Different probability columns produce different temporal distributions.
@@ -930,6 +933,7 @@ class TestApplicabilityDocumentation:
         )
 
     @pytest.mark.skipif(not HMS_AVAILABLE, reason="hms-commander not installed")
+    @pytest.mark.usefixtures("offline_atlas14_temporal")
     def test_atlas14_probability_column_rejects_invalid(self):
         """Invalid probability_column values must raise ValueError."""
         with pytest.raises(ValueError, match="not valid"):
@@ -941,6 +945,7 @@ class TestApplicabilityDocumentation:
             )
 
     @pytest.mark.skipif(not HMS_AVAILABLE, reason="hms-commander not installed")
+    @pytest.mark.usefixtures("offline_atlas14_temporal")
     def test_all_methods_include_sentinel_row(self, houston_ddf):
         """All HMS methods include a t=0 sentinel row with zero depth."""
         a14 = Atlas14Storm.generate_hyetograph(
