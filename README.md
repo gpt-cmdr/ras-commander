@@ -12,7 +12,7 @@
 
 ---
 
-RAS Commander is a Python library for automating HEC-RAS operations, providing a set of tools to interact with HEC-RAS project files, execute simulations, and manage project data. Within two years, CLB Engineering built the **most robust and feature-complete HEC-RAS and HEC-HMS automation solution on the open internet** using LLM Forward approaches -- proving that licensed professional engineers working alongside Large Language Models can create extraordinary value in compressed timeframes.
+RAS Commander is a Python library for automating HEC-RAS operations, providing a set of tools to interact with HEC-RAS project files, execute simulations, and manage project data. CLB Engineering has developed it in public since 2024 using the LLM Forward approach, in which licensed professional engineers work with Large Language Models while remaining in responsible charge of the results.
 
 This library was initially conceptualized in the Australian Water School course "AI Tools for Modelling Innovation", and subsequently expanded to cover much of the basic functionality of the HECRASController COM32 interface using open-source python libraries and extend python tooling to the 6.x series of HEC-RAS. This library uses a Test Driven Development strategy, leveraging the publicly-available HEC-RAS Example projects to create repeatable demonstration examples. The "Commander" moniker is inspired by the "Command Line is All You Need" approach to HEC-RAS automation that was first implemented in the HEC-Commander Tools repository.
 
@@ -32,12 +32,17 @@ Linux x64 and macOS arm64; no extra and no code changes are needed.
   implementation. On Windows and Linux this was checked on 201 public method
   cases across 137 HEC-RAS 5.x–7.x files (3,800 method × file pairs).
 - **Faster on large models.** Against ras-commander 0.106.1 (before the
-  engine), ras-commander 0.110.1 is 46× faster at building 2D cell polygons,
-  10–16× faster at per-cell and per-face summaries, 7–8× faster at mesh time
-  series on the largest test models, and over 700× faster at the
-  fluvial-pluvial boundary on an 18,066-cell mesh; small calls stay within a few milliseconds
-  ([Performance](https://rascommander.info/fasthdf/performance/)). This makes it practical to extract results from many
-  large 2D models for flood science, research and new kinds of analysis.
+  engine), ras-commander 0.112.0 with ras-commander-fast-hdf 0.2.5 is 41.8×
+  faster at building 2D cell polygons on a 582,931-cell mesh, 10–16× faster at
+  per-cell and per-face summaries, 7–8× faster at mesh time series on the
+  largest test models, and 690× faster at the fluvial-pluvial boundary on an
+  18,066-cell mesh; small calls stay within a few milliseconds. The method,
+  software versions, commits, machine and full tables are in the
+  [release benchmark](https://rascommander.info/ras/native-engine/#release-benchmark-public-methods)
+  (source: [`docs/native-engine.md`](docs/native-engine.md#release-benchmark-public-methods))
+  and on the [Performance](https://rascommander.info/fasthdf/performance/) page.
+  This makes it practical to extract results from many large 2D models for
+  flood science, research and new kinds of analysis.
 - **h5py fallback.** In the default `auto` mode, any read the engine refuses,
   and any method not yet proven on the test corpus, uses h5py. Set
   `RAS_COMMANDER_FAST_HDF=h5py` to turn the engine off. On platforms without
@@ -67,10 +72,10 @@ for installation, per-model comparisons, exact-match scopes and terrain-layout
 requirements. The engine's numerical modules are unchanged by this packaging
 extraction; existing timing observations are not new distribution benchmarks.
 
-## Experimental mesh engine (fast-mesh)
+## Mesh engine (fast-mesh, opt-in)
 
 HEC-RAS stays the default 2D mesh engine. `GeomMeshEngine.build_mesh(engine="fast-mesh")`
-opts in to the experimental `ras-commander-fast-mesh` engine, which reproduces the
+opts in to the released `ras-commander-fast-mesh` engine, which reproduces the
 HEC-RAS 7.0.1 or RAS2025 mesher rules. It is independent of HEC and is not official
 HEC software. `engine="auto"` uses it only for a project that has been qualified and
 approved:
@@ -85,8 +90,11 @@ if report.equivalent:
 
 Run the validation on your own project before relying on the engine. If it finds a
 gap, file an issue or PR with the gap report it writes; the report holds no project
-data by default. The `fast-mesh` extra is pending the package's first PyPI release. See
-[Experimental mesh engine](https://rascommander.info/ras/native-engine/#mesh-engine).
+data by default. Install it with `pip install "ras-commander[fast-mesh]"` (published on
+[PyPI](https://pypi.org/project/ras-commander-fast-mesh/) and
+[crates.io](https://crates.io/crates/ras-commander-fast-mesh), source at
+[gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)). See
+[Mesh engine (fast-mesh)](https://rascommander.info/ras/native-engine/#mesh-engine).
 
 ## Docker, Slurm, and Apptainer
 
@@ -126,7 +134,7 @@ See [LLM Forward Development](https://rascommander.info/ras/development/llm-deve
 
 ## Repository Author
 
-**[William Katzenmeyer, P.E., C.F.M.](https://engineeringwithllms.info)**
+**[William Katzenmeyer, P.E., C.F.M.](https://clbengineering.com/llm-forward)**
 Owner & Vice President, [CLB Engineering Corporation](https://clbengineering.com/)
 
 This library demonstrates the **LLM Forward** approach to engineering software development -- a framework emphasizing professional responsibility first while leveraging large language models to accelerate insight and automation.
@@ -285,6 +293,7 @@ Install only what you need using pip extras:
 | `usgs` | USGS gauge data (dataretrieval) | `pip install ras-commander[usgs]` |
 | `notebooks` | Example notebook deps (rasterio, pyproj, aiohttp, dataretrieval) | `pip install ras-commander[notebooks]` |
 | `dss` | DSS file operations (pyjnius; requires Java JRE/JDK 8+) | `pip install ras-commander[dss]` |
+| `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.1,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
 | `precip-huc12` | HUC12 watershed boundaries (pygeohydro) | `pip install ras-commander[precip-huc12]` |
 
 Combine extras as needed: `pip install ras-commander[notebooks,usgs,dss]`
@@ -751,6 +760,7 @@ contributors and help sustain continued open-source development.
 
 - [Citation, acknowledgment, and sharing guidance](https://rascommander.info/ras/cite/)
 - [Structured citation metadata](CITATION.cff)
+- [Release notes](docs/development/release-notes.md) (also summarized in [CHANGELOG.md](CHANGELOG.md))
 - [Contribute reusable improvements upstream](CONTRIBUTING.md)
 
 ## Acknowledgments
@@ -759,7 +769,7 @@ RAS Commander is based on the HEC-Commander project's "Command Line is All You N
 
 Additionally, we would like to acknowledge the following notable contributions and attributions for open source projects which significantly influenced the development of RAS Commander:
 
-1. Contributions: Sean Micek's [`funkshuns`](https://github.com/openSourcerer9000/funkshuns), [`TXTure`](https://github.com/openSourcerer9000/TXTure), and [`RASmatazz`](https://github.com/openSourcerer9000/RASmatazz) libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. Sean has also contributed heavily to 
+1. Contributions: Sean Micek's `funkshuns`, `TXTure`, and `RASmatazz` libraries provided inspiration, code examples and utility functions which were adapted with LLM assistance for use in RAS Commander. `funkshuns` 0.1.2 on PyPI carries no separate license file; Sean granted explicit permission to adapt and redistribute the helper under RAS Commander's MIT license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Sean has also contributed heavily to:
 
 - Development of additional HDF functions for detailed analysis and mapping of HEC-RAS results within the RasHdf class.
 - Development of the prototype `RasCmdr` class for executing HEC-RAS simulations.
@@ -771,17 +781,17 @@ Additionally, we would like to acknowledge the following notable contributions a
 
 3. Attribution: The [ffrd\rashdf'](https://github.com/fema-ffrd/rashdf) project by FEMA-FFRD (FEMA Future of Flood Risk Data) was incorporated, revised, adapted and extended in rascommander's RasHDF libaries (where noted). 
 
-These acknowledgments recognize the contributions and inspirations that have helped shape RAS Commander, ensuring proper attribution for the ideas and code that have influenced its development.
+These acknowledgments recognize the contributions and inspirations that have helped shape RAS Commander, ensuring proper attribution for the ideas and code that have influenced its development. License texts and notices for each adapted third-party source (`rashdf`, `pyHMT2D`, `pydsstools`, `rivia`, `dssrip2`, ras2fim-2D, and `funkshuns`) are reproduced in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 4. Chris Goodell, "Breaking the HEC-RAS Code" - Studied and used as a reference for understanding the inner workings of HEC-RAS, providing valuable insights into the software's functionality and structure.
 
 5. [HEC-Commander Tools](https://github.com/gpt-cmdr/HEC-Commander) - Inspiration and initial code base for the development of RAS Commander.
 
-6. Attribution: Glenn Heistand's [`ras-agent`](https://github.com/gheistand/ras-agent) (CHAMP -- Illinois State Water Survey) -- an automated HEC-RAS pipeline that converts pour points into flood maps. The ras-agent pipeline's Linux execution patterns (`runner.py`), HDF results extraction (`results.py`), and Cloud-Optimized GeoTIFF rasterization directly informed the development of several ras-commander methods including `RasCmdr.compute_plan_linux()`, `HdfResultsMesh.get_mesh_max_depth()`, `HdfResultsMesh.export_max_depth_raster()`, `RasUtils.dos2unix()`, and `HdfBase.strip_results()`.
+6. Attribution: Glenn Heistand's `ras-agent` (CHAMP -- Illinois State Water Survey) -- an automated HEC-RAS pipeline that converts pour points into flood maps. The ras-agent pipeline's Linux execution patterns (`runner.py`), HDF results extraction (`results.py`), and Cloud-Optimized GeoTIFF rasterization directly informed the development of several ras-commander methods including `RasCmdr.compute_plan_linux()`, `HdfResultsMesh.get_mesh_max_depth()`, `HdfResultsMesh.export_max_depth_raster()`, `RasUtils.dos2unix()`, and `HdfBase.strip_results()`.
 
-7. Attribution and Contribution: Gyan Basyal's [`pydsstools`](https://github.com/gyanz/pydsstools) and [`rivia`](https://github.com/gyanz/rivia) packages. Gyan's pydsstools was particularly influential in ras-commander's DSS handling approach -- its cross-version DSS6/DSS7 support philosophy, HEC epoch time conversion pattern, catalog-based lazy loading design, and TimeSeriesContainer wrapping informed the architecture of ras-commander's `RasDss` module. Gyan's rivia package is the source of the StoreAllMaps approach implemented in the ras-commander RasProcess module. Rivia's elegant spatial, profile, velocity, and flow query functions also provided the conceptual basis for `HdfResultsQuery`. We gratefully acknowledge Gyan and WEST Consultants, Inc., credited by Rivia's license. See [Related Hydraulic Python Libraries](https://rascommander.info/ras/about/related-libraries/) for comparisons and companion-library examples.
+7. Attribution and Contribution: Gyan Basyal's [`pydsstools`](https://github.com/gyanz/pydsstools) and [`rivia`](https://github.com/gyanz/rivia) packages. Gyan's pydsstools was particularly influential in ras-commander's DSS handling approach -- its cross-version DSS6/DSS7 support philosophy, HEC epoch time conversion pattern, catalog-based lazy loading design, and TimeSeriesContainer wrapping informed the architecture of ras-commander's `RasDss` module. Gyan's rivia package (licensed **Apache-2.0**; used with the author's explicit permission) is the source of the StoreAllMaps approach implemented in the ras-commander RasProcess module. Rivia's elegant spatial, profile, velocity, and flow query functions also provided the conceptual basis for `HdfResultsQuery`. We gratefully acknowledge Gyan and WEST Consultants, Inc., credited by Rivia's license. See [Related Hydraulic Python Libraries](https://rascommander.info/ras/about/related-libraries/) for comparisons and companion-library examples.
 
-8. Attribution: Michael Koohafkan's [`dssrip2`](https://github.com/mkoohafkan/dssrip2) -- an R package for reading and writing HEC-DSS files. The dssrip2 project's HEC Monolith JAR download and management approach was directly replicated in ras-commander's `_hec_monolith.py` module, including the Maven artifact specifications, platform-specific native library handling, and automatic download/cache strategy. This enabled ras-commander to provide a pure-Python DSS reading capability via the same Java bridge architecture that dssrip2 pioneered for R.
+8. Attribution: Michael Koohafkan's [`dssrip2`](https://github.com/mkoohafkan/dssrip2) (MIT) -- an R package for reading and writing HEC-DSS files. The dssrip2 project's HEC Monolith JAR download and management approach was directly replicated in ras-commander's `_hec_monolith.py` module, including the Maven artifact specifications, platform-specific native library handling, and automatic download/cache strategy. This enabled ras-commander to provide a pure-Python DSS reading capability via the same Java bridge architecture that dssrip2 pioneered for R.
 
 ## Official RAS Commander AI-Generated Songs:
 
@@ -798,9 +808,9 @@ Youtube Tutorials for HEC-Commander Tools and RAS-Commander: [GPT-Commander on Y
 
 ## Partner with CLB Engineering
 
-**For Agencies & Government Organizations:** Looking to modernize your HEC-RAS workflows? CLB Engineering Corporation created ras-commander and pioneered LLM Forward engineering. As early LLM pioneers in civil engineering, CLB delivers extraordinary value in compressed timeframes. [Contact CLB](https://clbengineering.com/) to bring this expertise to your organization's toughest H&H challenges.
+**For Agencies & Government Organizations:** CLB Engineering Corporation created ras-commander and developed the LLM Forward approach. [Contact CLB](https://clbengineering.com/) about HEC-RAS workflow automation for your organization.
 
-**For Engineering Firms:** Need a technology partner for your next H&H proposal or joint venture? CLB Engineering brings unmatched HEC-RAS automation expertise. With the ras-commander and hms-commander libraries, CLB can dramatically accelerate model development, calibration, and QA/QC workflows. Partner with the engineers who wrote the automation.
+**For Engineering Firms:** CLB Engineering partners on H&H proposals and joint ventures, using the ras-commander and hms-commander libraries for model development, calibration, and QA/QC workflows.
 
 **Building on RAS Commander?** Please consider acknowledging the library in
 products and workflows, citing it in published work, or mentioning it when
@@ -815,6 +825,25 @@ We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) f
 ## LICENSE
 
 This software is released under the MIT license. RAS Commander is a free and open-source project of [CLB Engineering Corporation](https://clbengineering.com/).
+
+### License and third-party dependencies
+
+RAS Commander's own code is MIT-licensed. On Windows x64 and Linux x86_64, the
+default installation also installs [`taudem-fast`](https://github.com/gpt-cmdr/TauDEM-fast),
+which is licensed **GPL-3.0-only**. `RasTauDem` runs the `taudem-fast`
+executable only as a separate subprocess; RAS Commander never imports, links,
+or vendors its code. Run `pip uninstall taudem-fast` if you do not want it;
+only TauDEM-based delineation (`RasTauDem`) depends on it. The native engines
+(`ras-commander-fast-*`) are separate MIT-licensed packages; `ras-commander-fast-map`
+and `ras-commander-fast-dss` also include BSD-licensed components, and
+`ras-commander-fast-map` a BSL-1.0 component. Adapted code
+from `rashdf`, `pyHMT2D`, and `dssrip2` (MIT), ras2fim-2D (BSD-3-Clause), and
+`funkshuns` (used with the author's permission), and design influences from
+`rivia` (Apache-2.0) and `pydsstools` (MIT), are credited in
+[Acknowledgments](#acknowledgments), with license texts in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See
+[Third-Party Licenses](https://rascommander.info/ras/development/third_party_licenses/)
+for the full list.
 
 ## Contact
 

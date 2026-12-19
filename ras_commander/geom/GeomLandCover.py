@@ -14,6 +14,7 @@ List of Functions:
 - get_region_mannings_n() - Read Manning's n region overrides
 - set_region_mannings_n() - Write regional Manning's n overrides
 - set_mannings_region_polygons() - Write regional Manning's n polygon geometry
+- remove_mannings_region() - Delete one regional Manning's n calibration region
 - override_2d_mannings_n() - Fail-closed legacy name; use durable text
   setters, native property-table recomputation, and final-result auditing
 
@@ -1096,6 +1097,107 @@ class GeomLandCover:
             "Updated Manning's n region polygons in %s for %d region(s)",
             geom_file_path,
             len(regions_df),
+        )
+        return True
+
+    @staticmethod
+    @log_call
+    def remove_mannings_region(
+        geom_file: Union[str, Path],
+        region_name: str,
+        create_backup: bool = True,
+    ) -> bool:
+        """
+        Remove one Manning's n calibration region from a geometry file.
+
+        Deletes the ``LCMann Region Name=<region_name>`` record, its
+        ``LCMann Region Table=`` override rows, and its
+        ``LCMann Region Polygon=`` coordinate block from the plain-text
+        ``.g##`` file. Other regions, the base ``LCMann Table``, and every
+        other record keep their exact bytes and line endings. The
+        ``LCMann Region Time=`` stamp is set to the current time, as the
+        other region setters do, so HEC-RAS sees that the regions changed.
+
+        The geometry HDF still holds the old region until HEC-RAS
+        preprocesses the geometry again. Rebuild it, for example with
+        ``RasMap.recompute_property_tables()`` or
+        ``RasCmdr.compute_plan(..., force_geompre=True)``, before running.
+
+        Args:
+            geom_file: Path to the HEC-RAS geometry text file (``.g##``).
+            region_name: Exact region name from ``LCMann Region Name=``.
+                Surrounding whitespace is ignored; the match is case-sensitive.
+            create_backup: If True, copy the original file to ``.bak``
+                (or ``.bak1``, ``.bak2``, ... when one exists) before writing.
+
+        Returns:
+            True when the region was removed and the file was written.
+
+        Raises:
+            FileNotFoundError: If ``geom_file`` does not exist.
+            ValueError: If ``region_name`` is empty, absent from the file, or
+                names more than one region block.
+
+        Example:
+            >>> from ras_commander import GeomLandCover
+            >>> GeomLandCover.get_region_mannings_n("Muncie.g04")["Region Name"].unique()
+            array(['Flat Area'], dtype=object)
+            >>> GeomLandCover.remove_mannings_region("Muncie.g04", "Flat Area")
+            True
+            >>> GeomLandCover.get_region_mannings_n("Muncie.g04").empty
+            True
+        """
+        import datetime
+        import io
+
+        from .._ras_text import _replace_ras_bytes
+
+        geom_file_path = Path(geom_file)
+        if not geom_file_path.exists():
+            raise FileNotFoundError(f"Geometry file not found: {geom_file_path}")
+
+        region_name = str(region_name).strip()
+        if not region_name:
+            raise ValueError("region_name cannot be empty")
+
+        # surrogateescape round-trips any byte; newline='' keeps CRLF/LF/CR.
+        text = geom_file_path.read_bytes().decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+
+        block = GeomLandCover._find_region_block(lines, region_name)
+        if block is None:
+            available = [b["name"] for b in GeomLandCover._find_region_blocks(lines)]
+            raise ValueError(
+                f"Manning's n region {region_name!r} not found in "
+                f"{geom_file_path.name}; regions present: {available}"
+            )
+
+        start_idx = block["start_idx"]
+        end_idx = block["end_idx"]
+        # Blank separator lines after the block belong to the surrounding file.
+        while end_idx > start_idx + 1 and not lines[end_idx - 1].strip():
+            end_idx -= 1
+        lines = lines[:start_idx] + lines[end_idx:]
+
+        current_time = datetime.datetime.now().strftime("%b/%d/%Y %H:%M:%S")
+        for idx, line in enumerate(lines):
+            if line.strip().startswith("LCMann Region Time="):
+                ending = line[len(line.rstrip("\r\n")):]
+                lines[idx] = f"LCMann Region Time={current_time}{ending}"
+                break
+
+        if create_backup:
+            GeomParser.create_backup(geom_file_path)
+        _replace_ras_bytes(
+            geom_file_path,
+            "".join(lines).encode("utf-8", errors="surrogateescape"),
+        )
+
+        logger.info(
+            "Removed Manning's n region %r (%d lines) from %s",
+            region_name,
+            end_idx - start_idx,
+            geom_file_path,
         )
         return True
 

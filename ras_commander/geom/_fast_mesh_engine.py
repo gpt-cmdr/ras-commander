@@ -1,4 +1,4 @@
-"""Subprocess adapter for the experimental ``ras-commander-fast-mesh`` engine.
+"""Subprocess adapter for the opt-in ``ras-commander-fast-mesh`` engine.
 
 fast-mesh is an independent Rust reimplementation of HEC-RAS 2D mesh
 generation. It is not HEC software and is not endorsed by HEC. RAS Commander
@@ -26,7 +26,7 @@ import shutil
 import subprocess
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from ..LoggingConfig import get_logger
 
@@ -36,17 +36,16 @@ ENGINE_NAME = "fast-mesh"
 DISTRIBUTION = "ras-commander-fast-mesh"
 EXECUTABLE = DISTRIBUTION + (".exe" if os.name == "nt" else "")
 ENV_VAR = "RAS_COMMANDER_FAST_MESH_EXE"
+THREADS_ENV_VAR = "FAST_MESH_THREADS"
 MANIFEST_SCHEMA = "fast-mesh-run-manifest/v1"
 CAPABILITIES_SCHEMA = "fast-mesh-capabilities/v1"
 ERROR_SCHEMA = "fast-mesh-error/v1"
 ISSUES_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh/issues/new"
 REPOSITORY_URL = "https://github.com/gpt-cmdr/ras-commander-fast-mesh"
-#: The public repository is created after the v0.1.0 release; until then the
-#: links above do not resolve.
+#: Public repository status included in generated gap reports.
 REPOSITORY_STATUS = (
-    "pending: the public repository is created after the fast-mesh v0.1.0 release. Until it "
-    "exists, open the issue at https://github.com/gpt-cmdr/ras-commander/issues and say it "
-    "concerns fast-mesh."
+    "public: https://github.com/gpt-cmdr/ras-commander-fast-mesh (open fast-mesh "
+    "engine issues there; wrapper issues belong in https://github.com/gpt-cmdr/ras-commander/issues)."
 )
 
 #: Profiles the engine reports as official-equivalent. ``hec701-exact`` is the
@@ -107,9 +106,9 @@ def find_executable(engine_path: Optional[Union[str, Path]] = None) -> Path:
     found = _installed_executable() or shutil.which(EXECUTABLE)
     if found is None:
         raise FastMeshNotFoundError(
-            "The experimental fast-mesh engine was not found. Install it with "
-            "`pip install \"ras-commander[fast-mesh]\"` once ras-commander-fast-mesh is "
-            f"published, set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
+            "The fast-mesh engine was not found. Install it with "
+            "`pip install \"ras-commander[fast-mesh]\"` (or `pip install ras-commander-fast-mesh`), "
+            f"set {ENV_VAR} to the executable, or pass engine_path. RAS Commander "
             "never builds or downloads the engine. HEC-RAS (engine='native') remains the "
             "default mesh engine."
         )
@@ -140,17 +139,25 @@ def is_available(engine_path: Optional[Union[str, Path]] = None) -> bool:
 
 
 def run(args: Sequence[str], *, engine_path: Optional[Union[str, Path]] = None,
-        timeout: Optional[float] = None, what: str = "fast-mesh") -> subprocess.CompletedProcess:
+        timeout: Optional[float] = None, what: str = "fast-mesh",
+        env_overrides: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess:
     """Run the engine with ``--json-errors`` and no shell; raise typed errors.
 
     Exit 0 and 1 are returned (1 only occurs with ``--force``); exit 2 raises
     the parsed ``fast-mesh-error/v1``; anything else raises ``crash``.
+    When ``env_overrides`` is given, it is merged onto a copy of ``os.environ``
+    for the subprocess only without mutating the current process environment.
     """
     exe = find_executable(engine_path)
     command = [str(exe), "--json-errors", *[str(a) for a in args]]
+    proc_env: Optional[Dict[str, str]] = None
+    if env_overrides:
+        proc_env = os.environ.copy()
+        proc_env.update({str(k): str(v) for k, v in env_overrides.items()})
     try:
         proc = subprocess.run(command, capture_output=True, text=True, check=False,
-                              timeout=timeout, encoding="utf-8", errors="replace")
+                              timeout=timeout, encoding="utf-8", errors="replace",
+                              env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise FastMeshEngineError("timeout", f"{what} did not finish within {timeout} s",
                                   command=command) from exc

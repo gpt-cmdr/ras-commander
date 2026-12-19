@@ -7,6 +7,9 @@ from typing import Iterator, List, Optional, Tuple
 _FAILURE_LINE = re.compile(
     r"^(?:(?:fatal )?error(?:\s*:|$)|"
     r"error\(s\) found\b|layer\s*=\s*error\s*$|"
+    # RasProcess reports an aborted operation as progress -100, for example
+    # after ``LAYER=Error``, even when the process exit code is zero.
+    r"progress\s*=\s*-100(?:\.0*)?\s*$|"
     r"error (?:processing geometry|completing geometry|writing geometry|"
     r"while writing file|cutting from terrain)\b|"
     r"(?:geometry|plan GIS data) writer failed\b|"
@@ -28,9 +31,19 @@ _FAILURE_LINE = re.compile(
 _WARNING_LABEL = re.compile(r"^warning\s*:", re.IGNORECASE)
 
 
+# Host-runtime notices that are not HEC-RAS output. Under Wine on Linux, an
+# ``error: XDG_RUNTIME_DIR is invalid or not set`` line can come before the
+# real HEC-RAS failure; it must not be reported as that failure.
+_HOST_RUNTIME_NOTICE = re.compile(r"^error\s*:\s*XDG_RUNTIME_DIR\b", re.IGNORECASE)
+
+
 def is_native_failure_line(line: str) -> bool:
     """Return whether one stripped line is an explicit native failure."""
-    return line.casefold() != "error: (none)" and _FAILURE_LINE.match(line) is not None
+    return (
+        line.casefold() != "error: (none)"
+        and _HOST_RUNTIME_NOTICE.match(line) is None
+        and _FAILURE_LINE.match(line) is not None
+    )
 
 
 def iter_native_lines(text: str) -> Iterator[Tuple[str, Optional[int]]]:

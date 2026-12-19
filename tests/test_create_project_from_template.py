@@ -73,3 +73,25 @@ def test_overwrite_guard(tmp_path):
     create_project_from_template(
         tmp_path / "p", project_name="Burn", version="7.0", overwrite=True
     )
+
+
+def test_unsteady_seed_round_trips_through_project_readers(tmp_path):
+    from ras_commander import RasPrj
+
+    prj = create_project_from_template(
+        tmp_path / "project", project_name="Headwater", include_unsteady_plan=True,
+    )
+    project = RasPrj()
+    project.initialize(prj.parent, "Ras.exe", prj_file=prj, load_hdf_metadata=False)
+    plan = project.plan_df.iloc[0]
+    assert plan["plan_number"] == "01"
+    assert plan["geometry_number"] == "01"
+    assert plan["unsteady_number"] == "01"
+    assert project.get_unsteady_entries().iloc[0]["unsteady_number"] == "01"
+    assert "Current Plan=p01" in prj.read_text()
+
+
+def test_default_template_omits_unsteady_seed(tmp_path):
+    project = create_project_from_template(tmp_path / "default")
+    assert not project.with_suffix(".p01").exists()
+    assert not project.with_suffix(".u01").exists()

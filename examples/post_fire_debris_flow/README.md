@@ -83,7 +83,7 @@ piles water artificially). Aligning cell faces to the channel centerline with **
 resolves the cross-section and removes that artifact.
 
 ```bash
-# 1. delineate channel centerlines with TauDEM (run where TauDEM is installed; see below)
+# 1. delineate channel centerlines with taudem-fast or TauDEM (run where one is installed; see below)
 python delineate_channels.py --dem ether_hollow_proj/EtherHollow_terrain_ft.tif \
        --domain prep/basin_perimeter_ft.json --out data/ether_hollow/channel_breakline_ft.json \
        --stream-area-km2 0.04 --simplify-ft 3 --plot taudem_centerlines.png
@@ -145,10 +145,16 @@ modestly (17.3 → 20.0 fps), mesh 10,647 → 15,546 cells.
 33 ft mesh gave the same peaks at 0.5 s and 1 s) — at 1 s the refined mesh runs Courant ≈ 2 and
 inflates peak velocity to ~25 fps.
 
-**Extra prerequisite for delineation:** **TauDEM 5.x** binaries (`PitRemove`, `D8FlowDir`,
-`AreaD8`, `Threshold`, `StreamNet`) on PATH, and **MS-MPI** (`mpiexec`) for multi-process runs
-(optional — falls back to a single process). Delineation is CPU-only and can run off the
-HEC-RAS host; stage the resulting JSON to the build machine.
+**Extra prerequisite for delineation:** **taudem-fast** (the default when found) or C++
+**TauDEM 5.x**. taudem-fast is a Rust port of the five tools that runs each one in a single
+multithreaded process without MPI. On Windows x64 and Linux x86_64 it installs with
+ras-commander ([`taudem-fast` on PyPI](https://pypi.org/project/taudem-fast/)); elsewhere put
+it on PATH, set `TAUDEM_FAST_EXE`, or pass `--taudem-fast`.
+Without it, the script uses the C++ binaries (`PitRemove`, `D8FlowDir`, `AreaD8`, `Threshold`,
+`StreamNet`) on PATH or in `--taudem-dir`, with **MS-MPI** (`mpiexec`) for multi-process runs
+(optional — falls back to a single process). `--engine taudem-fast` or `--engine taudem`
+selects one. Delineation is CPU-only and can run off the HEC-RAS host; stage the resulting
+JSON to the build machine.
 
 ## Notes
 

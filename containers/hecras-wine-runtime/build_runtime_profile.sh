@@ -140,6 +140,22 @@ cp "/payload/$WHEEL" "$runtime/$WHEEL"
 xvfb-run -a wine "$py" -m pip install -q --disable-pip-version-check --no-index --no-deps \
     --force-reinstall --no-compile "C:\\ras-commander-runtime\\$WHEEL"
 xvfb-run -a wine "$py" -c "import ras_commander, sys; print(\"windows ras_commander\", ras_commander.__version__)"
+if [ "$VERSION" = 7.0.2 ]; then
+    echo "== Python.NET and GDAL for guarded reference-line completion"
+    xvfb-run -a wine "$py" -m pip install -q --disable-pip-version-check --only-binary=:all: pythonnet==3.2.1
+    # RasMapperLib resolves GDAL beside Windows Python. Keep the target relative
+    # so the bridge works after either image copies the seed into task scratch.
+    ln -s "../Program Files (x86)/HEC/HEC-RAS/$VERSION/GDAL" /build/prefix/drive_c/Python311/GDAL
+    xvfb-run -a wine "$py" - "$ras_win" <<"PY"
+import clr
+import sys
+from ras_commander._gdal_runtime import python_gdal_bridge_is_usable
+from ras_commander.geom._reference_line_connectivity import uses_guarded_wine_completion
+
+assert uses_guarded_wine_completion(sys.argv[1])
+assert python_gdal_bridge_is_usable(), "RasMapperLib GDAL bridge is missing or incomplete"
+PY
+fi
 echo "== terms and conditions"
 # <= 6.0 keeps TCU state per machine: the dialog run here proves the flow works,
 # but tasks accept again in their own prefix (RAS_COMMANDER_WINE_ACCEPT_TCU=1).

@@ -688,7 +688,7 @@ class RasBreakout2D:
         refresh_method: str = "rasmapper",
         remesh: bool = True,
         compute_property_tables: bool = False,
-        timeout: int = 600,
+        timeout: Optional[int] = None,
         max_mesh_iterations: int = 8,
         disable_meteorology: bool = False,
         require_complete_products: bool = False,
@@ -743,7 +743,10 @@ class RasBreakout2D:
             remesh: Regenerate computation cells with :meth:`GeomMesh.generate`.
             compute_property_tables: Compute 2D property tables afterwards.
                 Requires a terrain association on the geometry.
-            timeout: Seconds allowed for the text-to-HDF import.
+            timeout: Optional seconds allowed for native geometry preprocessing
+                and the text-to-HDF import. ``None`` (default) sets no time limit
+                on geometry preprocessing; the cell-subset serializer and the
+                RASMapper refresh then keep their previous 600-second limit.
             native_worker_threads: Positive managed geometry worker-pool limit
                 for headless refreshes, including a containment repair retry.
                 Defaults to one; None retains inherited pool settings. This
@@ -962,7 +965,7 @@ class RasBreakout2D:
                 )
                 mesh_result = GeomMesh.apply_cell_subset(
                     subset_plan,
-                    timeout=timeout,
+                    timeout=timeout if timeout is not None else 600,
                     ras_object=ras_object,
                 )
                 points = mesh_result
@@ -1021,7 +1024,7 @@ class RasBreakout2D:
                         geom_number=clone.geometry_number,
                         flow_area_name=preflight.spec.source_2d_area,
                         ras_object=ras_object,
-                        timeout=timeout,
+                        timeout=timeout if timeout is not None else 600,
                     )
                 )
             except Exception as exc:

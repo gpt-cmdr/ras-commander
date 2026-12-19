@@ -83,6 +83,7 @@ for _name in ("HdfSlim", "HdfSlimPolicy", "HdfSlimError"):
     _LAZY_EXPORTS[_name] = (".HdfSlim", _name)
 _LAZY_EXPORTS["MeshCellPolygonError"] = (".HdfMesh", "MeshCellPolygonError")
 _LAZY_EXPORTS["MeshSeriesAvailabilityError"] = (".HdfResultsMesh", "MeshSeriesAvailabilityError")
+_LAZY_EXPORTS["MeshResultsSubset"] = ("._results_subset", "MeshResultsSubset")
 for _name in ("MeshCornerElevations", "CornerElevationSource", "CornerElevationCheck",
               "CornerElevationError"):
     _LAZY_EXPORTS[_name] = ("._corner_elevations", _name)
@@ -133,7 +134,7 @@ __all__ = [
     # Geometry
     'HdfMesh', 'MeshCellPolygonError', 'HdfXsec', 'HdfBndry', 'HdfStruc', 'HdfStorageArea', 'HdfStruc1D', 'HdfHydraulicTables',
     # Results
-    'HdfResultsPlan', 'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'HdfResultView', 'HdfResultsQuery',
+    'HdfResultsPlan', 'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'MeshResultsSubset', 'HdfResultView', 'HdfResultsQuery',
     'HdfResultsXsec', 'HdfResultsBreach',
     'HdfResultsSediment', 'HdfResultsProducts',
     'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
