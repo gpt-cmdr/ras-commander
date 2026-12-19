@@ -47,6 +47,7 @@ from ..Decorators import standardize_input, log_call
 from . import _HdfXsecSchema
 from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
+from ._stored_data import _stored_label
 from ..fast_hdf import read_attrs, read_typed, reraise_required
 from ..LoggingConfig import get_logger
 
@@ -92,6 +93,131 @@ class HdfXsec:
         f"{CROSS_SECTION_GROUP}/Polyline Parts",
         f"{CROSS_SECTION_GROUP}/Polyline Points",
     )
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type="geom_hdf")
+    def get_blocked_obstructions(
+        hdf_path: Union[str, Path], *, ras_object=None
+    ) -> pd.DataFrame:
+        """Read raw XS obstruction intervals without deriving map footprints.
+
+        Args:
+            hdf_path: Geometry HDF path or supported geometry selector.
+            ras_object: Optional project context for geometry selectors.
+
+        Returns:
+            DataFrame with xs_id, block_id, River, Reach, RS, Left Sta, Right Sta
+            and Elevation. Additional stored compound members remain columns.
+            block_id is the absolute stored Blocks row. No geometry, permanent
+            flag, unit conversion or elevation is fabricated. An absent pair
+            returns an empty frame; malformed partial pairs raise.
+
+        Raises:
+            ValueError: Info/Blocks or XS identities are incomplete or inconsistent.
+            FileNotFoundError: The input file is absent.
+        """
+        columns = [
+            "xs_id",
+            "block_id",
+            "River",
+            "Reach",
+            "RS",
+            "Left Sta",
+            "Right Sta",
+            "Elevation",
+        ]
+        empty = pd.DataFrame(
+            {
+                name: pd.Series(
+                    dtype=(
+                        "int64"
+                        if name in ["xs_id", "block_id"]
+                        else "float64"
+                        if name in ["Left Sta", "Right Sta", "Elevation"]
+                        else "str"
+                    )
+                )
+                for name in columns
+            }
+        )
+        with h5py.File(hdf_path, "r") as hdf:
+            group = hdf.get("Geometry/Cross Sections")
+            if group is None:
+                return empty
+            if not isinstance(group, h5py.Group):
+                raise ValueError("Cross Sections must be a group")
+            if not ({"Obstruction Info", "Obstruction Blocks"} & set(group)):
+                return empty
+            if not isinstance(group, h5py.Group) or not {
+                "Obstruction Info",
+                "Obstruction Blocks",
+                "Attributes",
+            } <= set(group):
+                raise ValueError("Obstructions require Info, Blocks and XS Attributes")
+            if not all(
+                isinstance(group[name], h5py.Dataset)
+                for name in ["Obstruction Info", "Obstruction Blocks", "Attributes"]
+            ):
+                raise ValueError(
+                    "Obstruction tables and XS Attributes must be datasets"
+                )
+            info = read_typed(group["Obstruction Info"])
+            blocks = read_typed(group["Obstruction Blocks"])
+            attributes = read_typed(group["Attributes"])
+            fields = blocks.dtype.names or ()
+            if (
+                attributes.ndim != 1
+                or info.shape != (len(attributes), 2)
+                or info.dtype.kind not in "iu"
+            ):
+                raise ValueError(
+                    "Obstruction Info must have one integer start/count row per XS"
+                )
+            if blocks.ndim != 1 or not {"Left Sta", "Right Sta", "Elevation"} <= set(
+                fields
+            ):
+                raise ValueError(
+                    "Obstruction Blocks requires stored interval/elevation fields"
+                )
+            if any(
+                blocks.dtype[name].kind not in "iuf"
+                for name in ["Left Sta", "Right Sta", "Elevation"]
+            ):
+                raise ValueError("Obstruction stations and elevations must be numeric")
+            if attributes.ndim != 1 or not {"River", "Reach", "RS"} <= set(
+                attributes.dtype.names or ()
+            ):
+                raise ValueError("XS Attributes requires River, Reach and RS")
+            if set(fields) & set(columns[:5]):
+                raise ValueError(
+                    "Obstruction fields collide with source identity columns"
+                )
+            frames = []
+            for xs_id, (start, count) in enumerate(info):
+                start, count = int(start), int(count)
+                if start < 0 or count < 0 or start + count > len(blocks):
+                    raise ValueError("Obstruction range outside stored Blocks")
+                frame = pd.DataFrame.from_records(blocks[start : start + count])
+                for name in ["River", "Reach", "RS"]:
+                    frame[name] = _stored_label(attributes[xs_id][name])
+                frame["xs_id"] = xs_id
+                frame["block_id"] = np.arange(start, start + count, dtype=np.int64)
+                frames.append(frame)
+            if frames:
+                result = pd.concat(frames, ignore_index=True)
+            else:
+                result = empty.copy()
+                for field in fields:
+                    result[field] = pd.Series(dtype=blocks.dtype[field])
+            result = result[
+                columns + [field for field in fields if field not in columns]
+            ]
+            result.attrs.update(
+                hdf_path=group["Obstruction Blocks"].name,
+                dataset_attributes=read_attrs(group["Obstruction Blocks"]),
+            )
+            return result
 
     @staticmethod
     def _cross_section_group(hdf: h5py.File) -> h5py.Group:
@@ -239,9 +365,14 @@ class HdfXsec:
     def _attribute_columns(
         group: h5py.Group,
         row_count: int,
+        layout: Optional[str] = None,
     ) -> Dict[str, np.ndarray]:
-        """Return normalized attribute columns for either supported XS schema."""
-        if "Attributes" not in group:
+        """Return normalized attribute columns for any supported XS schema.
+
+        A ``"hybrid"`` layout reads the separated datasets and never the stale
+        compound ``Attributes`` table.
+        """
+        if layout == "hybrid" or "Attributes" not in group:
             return HdfXsec._legacy_cross_section_attributes(group, row_count)
         attributes = HdfXsec._dataset(group, "Attributes")
         if len(attributes) != row_count or not attributes.dtype.names:
@@ -732,6 +863,12 @@ class HdfXsec:
         The returned GeoDataFrame includes the coordinate system from the HDF file
         when available. All byte strings are converted to regular strings.
 
+        Some HEC-RAS 5.0.3 geometry files carry a compound ``Attributes`` table
+        with fewer rows than the separated datasets next to it. These hybrid
+        files are read from the separated datasets, preferring
+        ``Station Manning's n`` and ``Blocked Ineffective``, and a warning
+        names the ignored compound datasets.
+
         Raises
         ------
         FileNotFoundError
@@ -772,9 +909,21 @@ class HdfXsec:
                     return gpd.GeoDataFrame()
 
                 group = HdfXsec._cross_section_group(hdf)
-                row_count = HdfXsec._get_cross_section_count(hdf)
+                layout, row_count, stale = (
+                    _HdfXsecSchema.validated_cross_section_layout(group)
+                )
                 if row_count == 0:
                     return gpd.GeoDataFrame()
+                hybrid = layout == "hybrid"
+                if hybrid:
+                    logger.warning(
+                        "Ignoring stale compound cross-section datasets in %s "
+                        "(%s; Attributes=%d rows) in favour of %d separated-layout rows.",
+                        HdfXsec._filename(hdf_path),
+                        ", ".join(sorted(stale)),
+                        int(group["Attributes"].shape[0]),
+                        row_count,
+                    )
 
                 geometries = HdfXsec._polyline_geometries(
                     group,
@@ -790,14 +939,22 @@ class HdfXsec:
                     row_count,
                     value_columns=2,
                 )
+                mann_names = (
+                    ("Manning's n Info", "Manning's n Values"),
+                    ("Station Manning's n Info", "Station Manning's n Values"),
+                )
+                if hybrid:
+                    mann_names = tuple(
+                        pair for pair in reversed(mann_names) if pair[0] not in stale
+                    )
                 mann_info, mann_values = HdfXsec._info_values_pair(
                     group,
-                    ("Manning's n Info", "Station Manning's n Info"),
-                    ("Manning's n Values", "Station Manning's n Values"),
+                    tuple(info for info, _ in mann_names),
+                    tuple(values for _, values in mann_names),
                     row_count,
                     value_columns=2,
                 )
-                attributes = HdfXsec._attribute_columns(group, row_count)
+                attributes = HdfXsec._attribute_columns(group, row_count, layout)
 
                 modern_ineff = ("Ineffective Info", "Ineffective Blocks")
                 legacy_ineff = (
@@ -805,7 +962,14 @@ class HdfXsec:
                     "Blocked Ineffective Values",
                 )
                 ineff_info = ineff_values = None
-                for info_name, value_name in (modern_ineff, legacy_ineff):
+                ineff_names = (
+                    (legacy_ineff, modern_ineff)
+                    if hybrid
+                    else (modern_ineff, legacy_ineff)
+                )
+                for info_name, value_name in ineff_names:
+                    if info_name in stale:
+                        continue
                     if info_name in group or value_name in group:
                         ineff_info, ineff_values = HdfXsec._info_values_pair(
                             group,

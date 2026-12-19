@@ -20,7 +20,7 @@ description: |
 
 ## Mesh Engines
 
-HEC-RAS is the default mesh engine. The experimental fast-mesh engine (`GeomMeshEngine`) is used only by explicit request, or with a valid approval through `engine="auto"`. Recommend `RasEngineQualification.validate_mesh` before relying on it, and suggest an issue or PR, with the gap report, for any gap. Follow the root `AGENTS.md`, "Experimental Engines".
+HEC-RAS is the default mesh engine. The experimental fast-mesh engine (`GeomMeshEngine`) is used only by explicit request, or with a valid approval through `engine="auto"`. Recommend `RasEngineQualification.validate_mesh` before relying on it, default to `FAST_MESH_THREADS=4` on hosts with 4 or more cores (fewer on smaller hosts; the 15 mesh tables are verified byte-identical across 1, 2, 4, 6, and 8 threads on the 6-area eBFE benchmark, while HDF5 timestamps vary per run), and suggest an issue or PR, with the gap report, for any gap. For experimental Rust geometry preprocessing (`ras-preprocess` via `GeomPreprocessor`), qualify each model with `GeomPreprocessor.validate_rust_equivalence` first and follow the canonical thread-count guidance in root `AGENTS.md` ("Experimental Engines"). Follow the root `AGENTS.md`, "Experimental Engines".
 
 ## CRITICAL: API-First Mandate
 

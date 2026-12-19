@@ -194,15 +194,21 @@ class RasPlan:
         "SWE": 1,
         "SWE-ELM": 1,
         "SWE ELM": 1,
+        "SWE-ELM (ORIGINAL/FASTER)": 1,
         "SHALLOW WATER": 1,
         "SHALLOW WATER EQUATIONS": 1,
         "SHALLOW WATER EQUATION": 1,
         "FULL MOMENTUM": 1,
+        "2": 2,
+        "SWE-EM": 2,
+        "SWE EM": 2,
+        "SWE-EM (STRICTER MOMENTUM)": 2,
     }
 
     TWO_D_EQUATION_CODE_TO_NAME = {
         0: "DWE",
         1: "SWE-ELM",
+        2: "SWE-EM",
     }
 
     TWO_D_FLOW_AREA_OPTION_KEYS = {
@@ -245,6 +251,73 @@ class RasPlan:
         "UNET D2 Cores",
         "UNET D2 SolverType",
     ]
+
+    # Per-area 2D records that get_2d_flow_options reads but set_2d_flow_options
+    # does not write. HEC-RAS 6.6 example plans write them after
+    # "UNET D2 Advanced Convergence"; the plan HDF stores them as
+    # "2D WS Max Tolerance", "2D WS RMS Tolerance" and "2D WS Stalling Tolerance".
+    TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS = {
+        "water_surface_max_tolerance": {"plan_key": "UNET D2 WS Max Tol", "type": "float", "min_version": 5.0},
+        "water_surface_rms_tolerance": {"plan_key": "UNET D2 WS RMS Tol", "type": "float", "min_version": 5.0},
+        "water_surface_stalling_tolerance": {"plan_key": "UNET D2 WS Stall Tol", "type": "float", "min_version": 5.0},
+    }
+
+    # Plan records that end a named 2D flow area option section.
+    _TWO_D_SECTION_FOLLOWER_PREFIXES = ("UNET D1D2 ", "PS ")
+
+    # 1D unsteady computation options (plan-level "UNET" records). The plan HDF
+    # stores the same settings under "Plan Data/Plan Parameters" with the
+    # attribute names in "hdf_key".
+    ONE_D_UNSTEADY_OPTION_KEYS = {
+        "water_surface_tolerance": {
+            "plan_key": "UNET ZTol", "type": "float",
+            "hdf_key": "1D Water Surface Elevation Tolerance",
+        },
+        "storage_area_tolerance": {
+            "plan_key": "UNET ZSATol", "type": "float",
+            "hdf_key": "1D Storage Area Elevation Tolerance",
+        },
+        "flow_tolerance": {
+            "plan_key": "UNET QTol", "type": "float",
+            "hdf_key": "1D Flow Tolerance",
+        },
+        "max_iterations": {
+            "plan_key": "UNET MxIter", "type": "int",
+            "hdf_key": "1D Maximum Iterations",
+        },
+        "max_iterations_without_improvement": {
+            "plan_key": "UNET Max Iter WO Improvement", "type": "int",
+            "hdf_key": "1D Maximum Iterations Without Improvement",
+        },
+        "theta": {
+            "plan_key": "UNET Theta", "type": "float",
+            "hdf_key": "1D Theta",
+        },
+        "theta_warmup": {
+            "plan_key": "UNET Theta Warmup", "type": "float",
+            "hdf_key": "1D Theta Warmup",
+        },
+    }
+
+    # 1D-2D coupling iteration options (plan-level "UNET D1D2" records).
+    ONE_D_TWO_D_COUPLING_OPTION_KEYS = {
+        "water_surface_tolerance": {
+            "plan_key": "UNET D1D2 ZTol", "type": "float",
+            "hdf_key": "1D-2D Water Surface Tolerance",
+        },
+        "flow_tolerance": {
+            "plan_key": "UNET D1D2 QTol", "type": "float",
+            "hdf_key": "1D-2D Flow Tolerance",
+        },
+        "min_flow_tolerance": {
+            "plan_key": "UNET D1D2 MinQTol", "type": "float",
+            "hdf_key": "1D-2D Minimum Flow Tolerance",
+        },
+        "max_iterations": {
+            "plan_key": "UNET D1D2 MaxIter", "type": "int",
+            "hdf_key": "1D-2D Maximum Iterations",
+        },
+    }
 
     TWO_D_PLAN_OPTION_KEYS = {
         "computation_interval": {"plan_key": "Computation Interval", "type": "interval", "min_version": 5.0},
@@ -328,12 +401,28 @@ class RasPlan:
         *HDF_OUTPUT_VARIABLE_MIN_VERSIONS,
     ]
 
-    # HEC-RAS silently drops these short tokens; write their full UI labels.
+    # Short tokens that the default (normalizing) path rewrites as their full
+    # UI labels, with a warning.
     HDF_OUTPUT_VARIABLE_ALIASES = {
         "Cell Flow Balance": "Cell Flow Balance (inflows - outflows)",
         "Cell Invert Depth": "Cell Invert Depth (WSE - Cell Min Elev)",
         "Face Tangential Velocity": "Face Tangential Velocity (Both sides of each face)",
         "Cell Cumulative Precipitation": "Cell Cumulative Precipitation Depth",
+    }
+
+    # Short forms that HEC-RAS example plan files store in place of a full
+    # label, mapped to that label. Only ``literal=True`` writes them as given.
+    # Source: a scan of every plan file in the HEC-RAS 6.6 and 7.0 example
+    # project archives. The key appears only in
+    # 2D Unsteady Flow Hydraulics/BaldEagleCrkMulti2D/BaldEagleDamBrk.p06
+    # (lines 142-150 in both releases); these four of its nine names are short.
+    # This table records what plan files hold; which form HEC-RAS honours when
+    # writing output is not established here.
+    HDF_OUTPUT_VARIABLE_SHORT_FORMS = {
+        "Cell Invert Depth": "Cell Invert Depth (WSE - Cell Min Elev)",
+        "Cell Flow Balance": "Cell Flow Balance (inflows - outflows)",
+        "Face Tangential Velocity": "Face Tangential Velocity (Both sides of each face)",
+        "Face Point (Node) Velocities": "Face Point (Node) Velocities*",
     }
 
     # Observed label -> one/many dataset basenames in Base Output/Unsteady Time
@@ -684,7 +773,8 @@ class RasPlan:
         num_cores (int): Maximum number of cores to use
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh project dataframes after updating the plan.
-            Defaults to True. Set to False when modifying an isolated plan copy.
+            Defaults to True. Set to False when modifying an isolated plan copy: with
+            an explicit plan path, no initialized project is then required.
         
         Returns:
         None
@@ -725,9 +815,12 @@ class RasPlan:
         num_cores = int(num_cores)
 
         ras_obj = ras_object or ras
-        ras_obj.check_initialized()
-        
-        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if refresh_dataframes:
+            ras_obj.check_initialized()
+
+        # An explicit plan path needs no initialized project; a plan number
+        # is resolved against the project.
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number, ras_obj)
         if not plan_file_path:
             raise FileNotFoundError(
                 f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
@@ -812,8 +905,11 @@ class RasPlan:
         refresh_dataframes: bool,
     ) -> None:
         ras_obj = ras_object or ras
-        ras_obj.check_initialized()
-        plan_file_path = RasUtils.get_plan_path(plan_number, ras_obj)
+        if refresh_dataframes:
+            ras_obj.check_initialized()
+        # An explicit plan path needs no initialized project; a plan number
+        # is resolved against the project.
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number, ras_obj)
         if not plan_file_path:
             raise FileNotFoundError(
                 f"Plan file not found: {plan_number}. Please provide a valid plan number or path. "
@@ -852,6 +948,7 @@ class RasPlan:
         methodology (str): ``"Finite Difference"`` or ``"Finite Volume"`` (case-insensitive)
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+            With False and an explicit plan path, no initialized project is required.
 
         Returns:
         None
@@ -914,6 +1011,7 @@ class RasPlan:
         mode (int): 0, 1 or 2
         ras_object (RasPrj, optional): Specific RAS object to use. If None, uses the global ras instance.
         refresh_dataframes (bool, optional): Refresh ``plan_df`` after updating the plan. Defaults to True.
+            With False and an explicit plan path, no initialized project is required.
 
         Returns:
         None
@@ -3050,19 +3148,19 @@ class RasPlan:
         Normalize a 2D equation-set value to the plan-file integer code.
         """
         if pd.api.types.is_bool(equation_set):
-            raise ValueError("equation_set must be DWE, SWE-ELM, 0, or 1")
+            raise ValueError("equation_set must be DWE, SWE-ELM, SWE-EM, 0, 1, or 2")
         if isinstance(equation_set, Number):
             try:
                 code = int(equation_set)
             except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError("equation_set must be DWE, SWE-ELM, 0, or 1") from exc
+                raise ValueError("equation_set must be DWE, SWE-ELM, SWE-EM, 0, 1, or 2") from exc
             if equation_set == code and code in RasPlan.TWO_D_EQUATION_CODE_TO_NAME:
                 return code
         normalized = str(equation_set).strip().upper().replace("_", "-")
         normalized = re.sub(r"\s+", " ", normalized)
         if normalized in RasPlan.TWO_D_EQUATION_SET_ALIASES:
             return RasPlan.TWO_D_EQUATION_SET_ALIASES[normalized]
-        valid = ", ".join(sorted({"DWE", "SWE-ELM", "Diffusion Wave", "Shallow Water"}))
+        valid = ", ".join(sorted({"DWE", "SWE-ELM", "SWE-EM", "Diffusion Wave", "Shallow Water"}))
         raise ValueError(f"Unknown 2D equation set '{equation_set}'. Valid values include: {valid}")
 
     @staticmethod
@@ -3107,6 +3205,7 @@ class RasPlan:
         meta = (
             RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS.get(api_key)
             or RasPlan.TWO_D_PLAN_OPTION_KEYS.get(api_key)
+            or RasPlan.TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS.get(api_key)
         )
         if not meta:
             raise ValueError(f"Unknown 2D flow option '{api_key}'")
@@ -3214,12 +3313,28 @@ class RasPlan:
     def _collect_2d_sections(lines: List[str]) -> List[Dict[str, Any]]:
         """
         Identify default and named 2D option sections in plan-file lines.
+
+        The default section holds the ``UNET D2`` records before the first
+        ``UNET D2 Name=`` line. A named section is the name line and the
+        records after it; it ends at the next ``UNET D2 Name=`` line, at the
+        end of the file, or at the first ``UNET D1D2``/``PS`` record.
+        ``UNET D2`` records after a named section has ended belong to no
+        section.
+
+        Each section maps every table key to the list of line indices that
+        hold it, so duplicated keys keep all their copies, and lists the line
+        indices of ``UNET D2`` keys outside the option table in
+        ``"unmodeled"``. ``start`` and ``end`` bound the section (end
+        exclusive).
         """
         default_section = {
             "name": None,
             "name_index": None,
+            "start": 0,
+            "end": None,
             "indices": {},
             "last_index": None,
+            "unmodeled": [],
         }
         sections = [default_section]
         current = default_section
@@ -3231,18 +3346,38 @@ class RasPlan:
         for index, line in enumerate(lines):
             key, value = RasPlan._split_plan_key_value(line)
             if key == "UNET D2 Name":
+                if current is not None:
+                    current["end"] = index
+                if default_section["end"] is None:
+                    default_section["end"] = index
                 current = {
                     "name": value.strip(),
                     "name_index": index,
-                    "indices": {"UNET D2 Name": index},
+                    "start": index,
+                    "end": None,
+                    "indices": {"UNET D2 Name": [index]},
                     "last_index": index,
+                    "unmodeled": [],
                 }
                 sections.append(current)
                 continue
+            if current is None or key is None:
+                continue
+            if current is not default_section and key.startswith(
+                RasPlan._TWO_D_SECTION_FOLLOWER_PREFIXES
+            ):
+                current["end"] = index
+                current = None
+                continue
             if key in area_plan_keys:
-                current["indices"][key] = index
+                current["indices"].setdefault(key, []).append(index)
                 current["last_index"] = index
+            elif key.startswith("UNET D2 "):
+                current["unmodeled"].append(index)
 
+        for section in sections:
+            if section["end"] is None:
+                section["end"] = len(lines)
         return sections
 
     @staticmethod
@@ -3295,7 +3430,7 @@ class RasPlan:
         target_index = ordered_keys.index(plan_key)
         for previous_key in reversed(ordered_keys[:target_index]):
             if previous_key in section["indices"]:
-                return section["indices"][previous_key] + 1
+                return max(section["indices"][previous_key]) + 1
         if section.get("name_index") is not None:
             return section["name_index"] + 1
         if section.get("last_index") is not None:
@@ -3311,14 +3446,19 @@ class RasPlan:
         """
         Adjust cached line indices after inserting one line.
         """
+        def shifted(index):
+            return index + 1 if index is not None and index >= insert_index else index
+
         for section in sections:
-            if section.get("name_index") is not None and section["name_index"] >= insert_index:
-                section["name_index"] += 1
-            if section.get("last_index") is not None and section["last_index"] >= insert_index:
-                section["last_index"] += 1
-            for key, index in list(section["indices"].items()):
-                if index >= insert_index:
-                    section["indices"][key] = index + 1
+            for field in ("name_index", "last_index"):
+                section[field] = shifted(section.get(field))
+            if section.get("name_index") is not None:
+                section["start"] = section["name_index"]
+            # An insertion at the end of a section extends it.
+            section["end"] = shifted(section.get("end"))
+            for key, indices in section["indices"].items():
+                section["indices"][key] = [shifted(index) for index in indices]
+            section["unmodeled"] = [shifted(index) for index in section.get("unmodeled", [])]
         for key, index in list(plan_indices.items()):
             if index >= insert_index:
                 plan_indices[key] = index + 1
@@ -3422,6 +3562,170 @@ class RasPlan:
         return options
 
     @staticmethod
+    def _read_typed_plan_options(
+        plan_number_or_path: Union[str, Number, Path],
+        option_keys: Dict[str, Dict[str, Any]],
+        ras_obj,
+    ) -> Dict[str, Any]:
+        """
+        Read plan-level ``Key=Value`` records named in ``option_keys`` as typed values.
+
+        Blank and absent records return ``None``. Records inside a
+        ``Begin DESCRIPTION`` block are ignored. When a record appears more
+        than once, the first copy is returned, as in :meth:`get_plan_value`;
+        a warning lists the copies when they disagree.
+        """
+        plan_file_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_obj)
+        if not plan_file_path or not Path(plan_file_path).exists():
+            raise ValueError(f"Plan file not found: {plan_number_or_path}")
+        plan_file_path = Path(plan_file_path)
+
+        with open(plan_file_path, 'r', encoding='utf-8', errors='replace') as file:
+            lines = file.read().splitlines()
+
+        plan_key_to_api_key = {meta["plan_key"]: api_key for api_key, meta in option_keys.items()}
+        found: Dict[str, List[Tuple[int, str]]] = {}
+        for index, key, raw in _iter_plan_key_lines(lines):
+            if key in plan_key_to_api_key:
+                found.setdefault(key, []).append((index, raw.strip()))
+
+        options: Dict[str, Any] = {}
+        for api_key, meta in option_keys.items():
+            plan_key = meta["plan_key"]
+            copies = found.get(plan_key, [])
+            if not copies:
+                options[api_key] = None
+                continue
+            values = []
+            for index, raw in copies:
+                if raw == "":
+                    values.append(None)
+                    continue
+                try:
+                    number = float(raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                        f"{raw!r} is not a number"
+                    ) from exc
+                if not isfinite(number):
+                    raise ValueError(
+                        f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                        f"{raw!r} is not finite"
+                    )
+                if meta["type"] == "int":
+                    if not number.is_integer():
+                        raise ValueError(
+                            f"{plan_file_path.name} line {index + 1}: {plan_key} value "
+                            f"{raw!r} is not an integer"
+                        )
+                    number = int(number)
+                values.append(number)
+            if any(value != values[0] for value in values[1:]):
+                listing = ", ".join(
+                    f"line {index + 1}: {value!r}" for (index, _), value in zip(copies, values)
+                )
+                logger.warning(
+                    "%s holds %s %d times with different values (%s); returning the "
+                    "first copy.",
+                    plan_file_path.name, plan_key, len(copies), listing,
+                )
+            options[api_key] = values[0]
+        return options
+
+    @staticmethod
+    @log_call
+    def get_1d_unsteady_options(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object=None
+    ) -> Dict[str, Any]:
+        """
+        Read the 1D unsteady computation options from a plan file as typed values.
+
+        Args:
+            plan_number_or_path: Plan number or path to the plan file.
+            ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
+
+        Returns:
+            Dict[str, Any]: One entry per key of ``ONE_D_UNSTEADY_OPTION_KEYS``:
+
+                - ``water_surface_tolerance`` (float): ``UNET ZTol``.
+                - ``storage_area_tolerance`` (float): ``UNET ZSATol``.
+                - ``flow_tolerance`` (float): ``UNET QTol``.
+                - ``max_iterations`` (int): ``UNET MxIter``.
+                - ``max_iterations_without_improvement`` (int):
+                  ``UNET Max Iter WO Improvement``.
+                - ``theta`` (float): ``UNET Theta``, the implicit weighting factor.
+                - ``theta_warmup`` (float): ``UNET Theta Warmup``.
+
+            A blank or absent record returns ``None``. Tolerances are in the
+            project's units (ft and ft³/s, or m and m³/s).
+
+        Raises:
+            ValueError: If the plan file is not found or a record holds a
+                non-numeric value.
+
+        Notes:
+            The plan HDF stores the same settings under
+            ``Plan Data/Plan Parameters``; the ``hdf_key`` entries of
+            ``ONE_D_UNSTEADY_OPTION_KEYS`` give the attribute names, and
+            :meth:`HdfPlan.get_plan_parameters_typed` reads them. The HDF
+            holds float32 values, so compare tolerances with float32 rounding.
+
+        Example:
+            >>> options = RasPlan.get_1d_unsteady_options("03", ras_object=ras)
+            >>> options["water_surface_tolerance"]
+            0.01
+        """
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        return RasPlan._read_typed_plan_options(
+            plan_number_or_path, RasPlan.ONE_D_UNSTEADY_OPTION_KEYS, ras_obj
+        )
+
+    @staticmethod
+    @log_call
+    def get_1d_2d_coupling_options(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object=None
+    ) -> Dict[str, Any]:
+        """
+        Read the 1D-2D coupling iteration options from a plan file as typed values.
+
+        Args:
+            plan_number_or_path: Plan number or path to the plan file.
+            ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
+
+        Returns:
+            Dict[str, Any]: One entry per key of ``ONE_D_TWO_D_COUPLING_OPTION_KEYS``:
+
+                - ``water_surface_tolerance`` (float): ``UNET D1D2 ZTol``.
+                - ``flow_tolerance`` (float): ``UNET D1D2 QTol``.
+                - ``min_flow_tolerance`` (float): ``UNET D1D2 MinQTol``.
+                - ``max_iterations`` (int): ``UNET D1D2 MaxIter``.
+
+            A blank or absent record returns ``None``. Tolerances are in the
+            project's units.
+
+        Raises:
+            ValueError: If the plan file is not found or a record holds a
+                non-numeric value.
+
+        Notes:
+            The plan HDF attribute names are the ``hdf_key`` entries of
+            ``ONE_D_TWO_D_COUPLING_OPTION_KEYS``.
+
+        Example:
+            >>> RasPlan.get_1d_2d_coupling_options("03", ras_object=ras)["max_iterations"]
+            0
+        """
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        return RasPlan._read_typed_plan_options(
+            plan_number_or_path, RasPlan.ONE_D_TWO_D_COUPLING_OPTION_KEYS, ras_obj
+        )
+
+    @staticmethod
     @log_call
     def get_2d_flow_options(
         plan_number_or_path: Union[str, Number, Path],
@@ -3439,7 +3743,31 @@ class RasPlan:
         Returns:
             Dict[str, Any]: Parsed options with ``plan``, ``default``, and
                 ``areas`` sections. Equation-set values are normalized to
-                ``"DWE"`` or ``"SWE-ELM"``.
+                ``"DWE"``, ``"SWE-ELM"``, or ``"SWE-EM"``.
+
+        Notes:
+            ``default`` holds the ``UNET D2`` records before the first
+            ``UNET D2 Name=`` line. A named area's section ends at the next
+            ``UNET D2 Name=`` line, at the end of the file, or at the first
+            ``UNET D1D2``/``PS`` record.
+
+            Only the keys in ``TWO_D_FLOW_AREA_OPTION_KEYS`` and
+            ``TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS`` are returned. The
+            read-only keys are the 2D water-surface maximum, RMS and stalling
+            tolerances (``water_surface_max_tolerance``,
+            ``water_surface_rms_tolerance``,
+            ``water_surface_stalling_tolerance``); they appear in a section
+            only when the plan file holds them, and
+            :meth:`set_2d_flow_options` does not write them.
+            Other ``UNET D2`` keys in a section (for example the iterative
+            solver records HEC-RAS 6.x writes) are listed in
+            one INFO log message with their line numbers. ``UNET D2``
+            records after a section has ended belong to no area and are
+            logged as a warning.
+
+            When a section holds the same key more than once, the last copy
+            is returned. If the copies disagree, a warning lists every copy
+            and its line. Which copy HEC-RAS uses has not been tested.
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -3461,34 +3789,99 @@ class RasPlan:
         }
 
         plan_options = {}
-        default_options = {}
-        areas = []
-        current_area = None
-
         for line in lines:
             key, raw_value = RasPlan._split_plan_key_value(line)
-            if key is None:
-                continue
-            if key == "UNET D2 Name":
-                current_area = {"name": raw_value.strip()}
-                areas.append(current_area)
-                continue
             if key in plan_key_to_api_key:
                 api_key = plan_key_to_api_key[key]
                 plan_options[api_key] = RasPlan._coerce_2d_option_value(api_key, raw_value)
-            elif key in area_key_to_api_key:
-                api_key = area_key_to_api_key[key]
-                target = current_area if current_area is not None else default_options
-                target[api_key] = RasPlan._coerce_2d_option_value(api_key, raw_value)
 
+        sections = RasPlan._collect_2d_sections(lines)
         if mesh_name is not None:
             normalized = mesh_name.strip().lower()
-            areas = [
-                area for area in areas
-                if area.get("name", "").strip().lower() == normalized
+            returned = [sections[0]] + [
+                section for section in sections[1:]
+                if section["name"].strip().lower() == normalized
             ]
-            if not areas:
+            if len(returned) == 1:
                 raise ValueError(f"2D flow area '{mesh_name}' not found in {plan_file_path.name}")
+        else:
+            returned = sections
+
+        read_only_key_to_api_key = {
+            meta["plan_key"]: api_key
+            for api_key, meta in RasPlan.TWO_D_FLOW_AREA_READ_ONLY_OPTION_KEYS.items()
+        }
+        area_key_to_api_key.update(read_only_key_to_api_key)
+
+        file_name = plan_file_path.name
+        default_options = {}
+        areas = []
+        unmodeled = []
+        for section in returned:
+            label = "default" if section["name"] is None else repr(section["name"])
+            options = {} if section["name"] is None else {"name": section["name"]}
+            # Read-only keys sit among the section's unmodeled records; the
+            # section bounds (and so the setter) do not depend on them.
+            section_indices = dict(section["indices"])
+            section_unmodeled = []
+            for index in section["unmodeled"]:
+                plan_key = RasPlan._split_plan_key_value(lines[index])[0]
+                if plan_key in read_only_key_to_api_key:
+                    section_indices.setdefault(plan_key, []).append(index)
+                else:
+                    section_unmodeled.append(index)
+            for plan_key, indices in section_indices.items():
+                if plan_key == "UNET D2 Name":
+                    continue
+                api_key = area_key_to_api_key[plan_key]
+                values = [
+                    RasPlan._coerce_2d_option_value(
+                        api_key, RasPlan._split_plan_key_value(lines[index])[1]
+                    )
+                    for index in indices
+                ]
+                options[api_key] = values[-1]
+                if len(indices) > 1 and any(value != values[0] for value in values[1:]):
+                    copies = ", ".join(
+                        f"line {index + 1}: {value!r}" for index, value in zip(indices, values)
+                    )
+                    logger.warning(
+                        "%s: the %s 2D section holds %s %d times with different values "
+                        "(%s); returning the last copy. Which copy HEC-RAS uses has "
+                        "not been tested.",
+                        file_name, label, plan_key, len(indices), copies,
+                    )
+            if section["name"] is None:
+                default_options = options
+            else:
+                areas.append(options)
+            unmodeled.extend(
+                f"{label} line {index + 1}: {RasPlan._split_plan_key_value(lines[index])[0]}"
+                for index in section_unmodeled
+            )
+
+        if unmodeled:
+            logger.info(
+                "%s: get_2d_flow_options does not model %d UNET D2 record(s), which are "
+                "not returned: %s",
+                file_name, len(unmodeled), "; ".join(unmodeled),
+            )
+        inside = set()
+        for section in sections:
+            inside.update(range(section["start"], section["end"]))
+        outside = [
+            f"line {index + 1}: {key}"
+            for index, key in (
+                (index, RasPlan._split_plan_key_value(line)[0]) for index, line in enumerate(lines)
+            )
+            if index not in inside and key is not None and key.startswith("UNET D2 ")
+        ]
+        if outside:
+            logger.warning(
+                "%s: UNET D2 record(s) after a 2D section ended (at a UNET D1D2 or PS "
+                "record) belong to no section and are not returned: %s",
+                file_name, "; ".join(outside),
+            )
 
         return {
             "source": "plan",
@@ -3542,13 +3935,19 @@ class RasPlan:
             mesh_name: Optional 2D flow area name. If omitted, all named
                 2D flow-area sections are updated.
             options: Optional mapping of public option names to values.
-            equation_set: ``"DWE"``/``0`` or ``"SWE-ELM"``/``1``.
+            equation_set: ``"DWE"``/``0``, ``"SWE-ELM"``/``1``, or ``"SWE-EM"``/``2``.
             initial_conditions_time_hours: 2D initial conditions ramp-up time.
             include_default: Also update the default unnamed 2D settings block.
             ras_object (RasPrj, optional): Optional RAS project object. If None, uses global ``ras``.
 
         Returns:
             bool: True when the plan file was written or already matched.
+
+        Notes:
+            Sections are bounded as in :meth:`get_2d_flow_options`. When a
+            targeted section holds an option key more than once, every copy
+            is rewritten with the new value, so no stale copy remains. A
+            missing key is inserted inside its section.
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -3649,12 +4048,22 @@ class RasPlan:
                     formatted_value = RasPlan._format_2d_option_value(api_key, value)
                     new_line = RasPlan._format_2d_plan_line(plan_key, formatted_value)
                     if plan_key in section["indices"]:
-                        lines[section["indices"][plan_key]] = new_line
+                        # Write every copy so no stale value is left behind.
+                        copies = section["indices"][plan_key]
+                        for index in copies:
+                            lines[index] = new_line
+                        if len(copies) > 1:
+                            logger.info(
+                                "%s: wrote %s to all %d copies in the %s 2D section (lines %s)",
+                                plan_file_path.name, plan_key, len(copies),
+                                "default" if section["name"] is None else repr(section["name"]),
+                                ", ".join(str(index + 1) for index in copies),
+                            )
                     else:
                         insert_index = RasPlan._find_area_option_insert_index(section, plan_key)
                         lines.insert(insert_index, new_line)
                         RasPlan._shift_2d_section_indices(sections, plan_indices, insert_index)
-                        section["indices"][plan_key] = insert_index
+                        section["indices"][plan_key] = [insert_index]
                         section["last_index"] = max(section.get("last_index") or insert_index, insert_index)
 
         if lines == original_lines:
@@ -3680,11 +4089,11 @@ class RasPlan:
         ras_object=None
     ) -> bool:
         """
-        Switch a plan's 2D equation set between DWE and SWE-ELM.
+        Switch a plan's 2D equation set between DWE, SWE-ELM, and SWE-EM.
 
         Args:
             plan_number_or_path: Plan number or path to the plan file.
-            equation_set: ``"DWE"``/``0`` or ``"SWE-ELM"``/``1``.
+            equation_set: ``"DWE"``/``0``, ``"SWE-ELM"``/``1``, or ``"SWE-EM"``/``2``.
             mesh_name: Optional 2D flow area name. If omitted, all named areas
                 are updated.
             computation_interval: Optional plan computation interval to update
@@ -3736,6 +4145,57 @@ class RasPlan:
         return list(RasPlan.HDF_ADDITIONAL_OUTPUT_VARIABLES)
 
     @staticmethod
+    def _literal_hdf_output_variable(variable: str) -> Tuple[str, str]:
+        """Validate a name for ``literal=True``; return ``(as_given, catalogue_label)``.
+
+        Accepted: a catalogue label or baseline result name, written as is, or a
+        short form in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``, written as given.
+        The name is not trimmed: leading or trailing whitespace is refused.
+        Anything else raises ``ValueError`` before any write.
+        """
+        if not isinstance(variable, str):
+            raise ValueError("HDF output variable must be a string")
+        if variable != variable.strip():
+            raise ValueError(
+                f"HDF output variable {variable!r} has leading or trailing "
+                "whitespace; literal=True writes names exactly as given and does "
+                "not trim them"
+            )
+        if variable in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
+            return variable, RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[variable]
+        if (variable in RasPlan.HDF_ADDITIONAL_OUTPUT_VARIABLES
+                or variable in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES):
+            return variable, variable
+        known = ", ".join(repr(name) for name in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS)
+        raise ValueError(
+            f"HDF output variable {variable!r} is neither a full label from "
+            "RasPlan.list_available_hdf_output_variables() nor a short form found in "
+            f"HEC-RAS plan files ({known}); refusing to write it literally"
+        )
+
+    @staticmethod
+    def _hdf_output_line_label(raw_value: str) -> str:
+        """Catalogue label that a stored plan value stands for.
+
+        Stored short forms (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``) and default
+        aliases (``HDF_OUTPUT_VARIABLE_ALIASES``) both resolve to their full
+        label whatever mode is writing, so a line is found in any spelling.
+        """
+        value = raw_value.strip()
+        if value in RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS:
+            return RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS[value]
+        return RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(value, value)
+
+    @staticmethod
+    def _warn_unresolved_node_velocity_label(label: str) -> None:
+        """Warn when the resolved label is the node-velocity token with no pilot output."""
+        if label == 'Face Point (Node) Velocities*':
+            logger.warning(
+                "HDF output label %r produced no node velocity datasets in the "
+                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", label
+            )
+
+    @staticmethod
     def _normalize_hdf_output_variable(variable: str) -> str:
         """Validate an additional-output label or recognized baseline result name."""
         if not isinstance(variable, str):
@@ -3750,11 +4210,7 @@ class RasPlan:
                 f"Unknown HDF output variable {variable!r}; use a full label from "
                 "RasPlan.list_available_hdf_output_variables()"
             )
-        if canonical == 'Face Point (Node) Velocities*':
-            logger.warning(
-                "HDF output label %r produced no node velocity datasets in the "
-                "HEC-RAS 6.6/7.0.1 pilot; the working token is unresolved", canonical
-            )
+        RasPlan._warn_unresolved_node_velocity_label(canonical)
         return canonical
 
     # A versioned HEC-RAS install folder name, e.g. "6.6", "7.0.1", "6.7 Beta 5".
@@ -4748,13 +5204,15 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Enable or disable one additional HDF output variable in a plan file.
 
         Enabling follows ``add_hdf_output_variable`` label/version validation
-        (including ``target_ras_version``); disabling follows
-        ``remove_hdf_output_variable`` legacy-token cleanup and ignores it.
+        (including ``target_ras_version`` and the ``literal`` opt-in); disabling
+        follows ``remove_hdf_output_variable`` legacy-token cleanup and ignores
+        both.
         """
         if enabled:
             return RasPlan.add_hdf_output_variable(
@@ -4762,6 +5220,7 @@ class RasPlan:
                 variable,
                 ras_object=ras_object,
                 target_ras_version=target_ras_version,
+                literal=literal,
             )
         return RasPlan.remove_hdf_output_variable(
             plan_number_or_path,
@@ -4815,6 +5274,7 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Enable or disable multiple additional HDF output variables in a plan file.
@@ -4832,12 +5292,37 @@ class RasPlan:
         ``Ras.exe`` path) to gate on the version that will actually run.
         Disabling ignores ``target_ras_version``.
 
+        Literal names (opt-in): by default, short tokens such as
+        ``Cell Invert Depth`` are rewritten as their full labels. Pass
+        ``literal=True`` to write each name exactly as given. Each name must be
+        a catalogue label or one of the short forms in
+        ``HDF_OUTPUT_VARIABLE_SHORT_FORMS`` (``Cell Invert Depth``,
+        ``Cell Flow Balance``, ``Face Tangential Velocity`` and
+        ``Face Point (Node) Velocities``), which are the short forms found in
+        the HEC-RAS 6.6 and 7.0 example plan
+        ``BaldEagleCrkMulti2D/BaldEagleDamBrk.p06``. Any other name, and any
+        name with leading or trailing whitespace (names are not trimmed),
+        raises ValueError before any write. An existing line for the same label, in
+        short or full form, is replaced at its position, so writing a plan's
+        own names back leaves the file unchanged. Disabling ignores ``literal``.
+        The version gate uses the full label a short form stands for. Writing
+        a short name does not mean HEC-RAS will produce that output; the
+        default full label is the safe choice unless an existing plan must be
+        kept as is.
+
         Example:
             >>> RasPlan.set_hdf_output_variables(
             ...     "03", ["Cell Vorticity"], target_ras_version="7.0.1")
+            >>> RasPlan.set_hdf_output_variables(
+            ...     "06", ["Cell Invert Depth", "Face Flow"], literal=True)
         """
         if enabled:
-            variables = [RasPlan._normalize_hdf_output_variable(v) for v in variables]
+            if literal:
+                labels = [RasPlan._literal_hdf_output_variable(v)[1] for v in variables]
+            else:
+                variables = labels = [
+                    RasPlan._normalize_hdf_output_variable(v) for v in variables
+                ]
             if variables:
                 ras_obj = ras_object or ras
                 ras_obj.check_initialized()
@@ -4850,7 +5335,7 @@ class RasPlan:
                     logger.error("Error reading HDF output plan %s: %s", plan_path, exc)
                     return False
                 RasPlan._check_hdf_output_versions(
-                    variables, lines, target_ras_version=target_ras_version
+                    labels, lines, target_ras_version=target_ras_version
                 )
         success = True
         for variable in variables:
@@ -4861,6 +5346,7 @@ class RasPlan:
                     enabled=enabled,
                     ras_object=ras_object,
                     target_ras_version=target_ras_version if enabled else None,
+                    literal=literal and enabled,
                 )
                 and success
             )
@@ -4874,6 +5360,7 @@ class RasPlan:
         ras_object=None,
         *,
         target_ras_version: Optional[Union[str, float, Path]] = None,
+        literal: bool = False,
     ) -> bool:
         """
         Add an HDF output variable to a HEC-RAS plan file.
@@ -4891,6 +5378,17 @@ class RasPlan:
                 declared Program Version for the version-limited labels in
                 ``HDF_OUTPUT_VARIABLE_MIN_VERSIONS``. None (default) keeps the
                 declared-version gate.
+            literal (bool): Opt-in, default False. Write ``variable`` exactly as
+                given instead of normalizing it. Accepted names are catalogue
+                labels and the short forms in ``HDF_OUTPUT_VARIABLE_SHORT_FORMS``,
+                which were found in HEC-RAS example plan files; anything else
+                raises ValueError before writing. Names are not trimmed: a name
+                with leading or trailing whitespace raises ValueError. An
+                existing line for the same label, in either form, is replaced
+                at its position. Writing a
+                short name does not mean HEC-RAS will produce that output; the
+                default full label is the safe choice unless an existing plan
+                must be kept as is.
 
         Returns:
             bool: True if added, already present, or an always-written default;
@@ -4925,7 +5423,11 @@ class RasPlan:
             >>> RasCmdr.compute_plan('02')
         """
         logger = get_logger(__name__)
-        variable = RasPlan._normalize_hdf_output_variable(variable)
+        if literal:
+            variable, label = RasPlan._literal_hdf_output_variable(variable)
+            RasPlan._warn_unresolved_node_velocity_label(label)
+        else:
+            variable = label = RasPlan._normalize_hdf_output_variable(variable)
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
 
@@ -4934,7 +5436,7 @@ class RasPlan:
             logger.error(f"Plan file not found: {plan_number_or_path}")
             return False
 
-        if variable in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES:
+        if label in RasPlan.HDF_DEFAULT_OUTPUT_VARIABLES:
             logger.info(
                 "Default 2D HDF result %r is always written for computed 2D results; "
                 "leaving the plan unchanged", variable
@@ -4947,17 +5449,18 @@ class RasPlan:
                 lines = file.readlines()
 
             RasPlan._check_hdf_output_versions(
-                [variable], lines, target_ras_version=target_ras_version
+                [label], lines, target_ras_version=target_ras_version
             )
 
             # Check only real plan keys; a Description block may contain an
-            # illustrative HDF Additional Output Variable line.
+            # illustrative HDF Additional Output Variable line. Any stored form
+            # of the same label is replaced in place by the requested text.
             target_key = "HDF Additional Output Variable"
             target_line = f"{target_key}={variable}"
             matches = [
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(raw_value.strip(), raw_value.strip()) == variable
+                and RasPlan._hdf_output_line_label(raw_value) == label
             ]
             if len(matches) == 1 and lines[matches[0]].strip() == target_line:
                 logger.debug("HDF output variable %r already exists in plan", variable)
@@ -5106,8 +5609,10 @@ class RasPlan:
         """
         Remove an HDF output variable from a HEC-RAS plan file.
 
-        Known short aliases and their full labels remove either stored form.
-        Unknown literal labels remain removable without catalogue/version checks.
+        Known short aliases and short forms found in plan files
+        (``HDF_OUTPUT_VARIABLE_SHORT_FORMS``), and their full labels, remove
+        either stored form. Unknown literal labels remain removable without
+        catalogue/version checks.
 
         Args:
             plan_number_or_path (Union[str, Number, Path]): The plan number or path to the plan file.
@@ -5122,7 +5627,9 @@ class RasPlan:
         """
         logger = get_logger(__name__)
         # Cleanup must remain possible for unknown/obsolete literal tokens.
-        variable = RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        variable = RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS.get(
+            variable, RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(variable, variable)
+        )
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
 
@@ -5141,7 +5648,7 @@ class RasPlan:
             remove_indices = {
                 i for i, key, raw_value in _iter_plan_key_lines(lines)
                 if key == target_key
-                and RasPlan.HDF_OUTPUT_VARIABLE_ALIASES.get(raw_value.strip(), raw_value.strip()) == variable
+                and RasPlan._hdf_output_line_label(raw_value) == variable
             }
             removed = bool(remove_indices)
             new_lines = [line for i, line in enumerate(lines) if i not in remove_indices]

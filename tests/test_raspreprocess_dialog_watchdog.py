@@ -49,6 +49,9 @@ class _RecordingWatchdog:
     def start(self):
         self.events.append("watchdog.start")
 
+    def _is_running(self):
+        return True
+
     def add_pid(self, pid):
         self.pids.add(pid)
         self.events.append(("watchdog.add_pid", pid))
@@ -61,6 +64,7 @@ class _RecordingWatchdog:
 def watchdog_events(monkeypatch):
     events = []
     _RecordingWatchdog.instances = []
+    monkeypatch.setattr(watchdog_module, "_WIN32", True)
     monkeypatch.setattr(
         watchdog_module,
         "DialogWatchdog",

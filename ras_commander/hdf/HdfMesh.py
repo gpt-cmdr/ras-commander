@@ -22,6 +22,8 @@ diagnose_mesh_cell_polygons()
     Reports omitted, ambiguous, and boundary-only native cell IDs
 get_mesh_cell_points()
     Returns 2D flow mesh cell center points
+get_mesh_cell_areas()
+    Returns stored 2D flow mesh cell surface areas
 get_mesh_cell_faces()
     Returns 2D flow mesh cell faces
 get_mesh_perimeter_faces()
@@ -531,6 +533,74 @@ class HdfMesh:
             reraise_required(e)
             logger.error(f"Error reading mesh area names from {hdf_path}: {str(e)}")
             return list()
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='geom_hdf')
+    def get_mesh_cell_areas(
+        hdf_path: Path,
+        include_ghost_cells: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Return the stored surface area of every 2D mesh cell.
+
+        Reads ``Geometry/2D Flow Areas/<mesh>/Cells Surface Area`` in the same
+        row order as :meth:`get_mesh_cell_points` and the ghost-free
+        ``HdfResultsMesh`` cell results, so the rows align with result columns
+        by ``(mesh_name, cell_id)``. Areas are in squared model length units.
+
+        Parameters
+        ----------
+        hdf_path : Path
+            Path to the HEC-RAS geometry (or plan) HDF file.
+        include_ghost_cells : bool, optional
+            Keep the ghost cells HEC-RAS stores after the physical cells
+            (default False).
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``mesh_name`` (str), ``cell_id`` (int64), ``cell_area``
+            (float64). Empty when the file has no 2D flow areas.
+
+        Raises
+        ------
+        ValueError
+            If a mesh has no ``Cells Surface Area`` dataset or fewer stored
+            areas than physical cells.
+        """
+        columns = ["mesh_name", "cell_id", "cell_area"]
+        names = HdfMesh.get_mesh_area_names(hdf_path)
+        if not names:
+            return pd.DataFrame({
+                "mesh_name": pd.Series(dtype=str),
+                "cell_id": pd.Series(dtype=np.int64),
+                "cell_area": pd.Series(dtype=np.float64),
+            })[columns]
+        frames = []
+        with h5py.File(hdf_path, 'r') as hdf_file:
+            physical_counts = (
+                {} if include_ghost_cells else HdfMesh._physical_cell_counts(hdf_file)
+            )
+            for mesh_name in names:
+                path = f"Geometry/2D Flow Areas/{mesh_name}/Cells Surface Area"
+                if path not in hdf_file:
+                    raise ValueError(f"Cells Surface Area not found at {path} in {hdf_path}")
+                areas = np.asarray(read_typed(hdf_file[path]), dtype=np.float64).reshape(-1)
+                if mesh_name in physical_counts:
+                    count = physical_counts[mesh_name]
+                    if areas.shape[0] < count:
+                        raise ValueError(
+                            f"Mesh '{mesh_name}' stores {areas.shape[0]} cell areas "
+                            f"but {count} physical cells"
+                        )
+                    areas = areas[:count]
+                frames.append(pd.DataFrame({
+                    "mesh_name": [str(mesh_name)] * areas.shape[0],
+                    "cell_id": np.arange(areas.shape[0], dtype=np.int64),
+                    "cell_area": areas,
+                }))
+        return pd.concat(frames, ignore_index=True)[columns]
 
     @staticmethod
     def _mesh_area_names(hdf_file: h5py.File) -> List[str]:

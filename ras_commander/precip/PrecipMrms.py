@@ -544,6 +544,7 @@ class PrecipMrms:
         bounds: Optional[Bounds] = None,
         variable: Optional[str] = None,
         depth_units: str = "in",
+        nan_policy: Optional[str] = None,
     ) -> "pd.DataFrame":
         """
         Convert MRMS QPE grids to a spatial-mean HEC-RAS hyetograph.
@@ -570,9 +571,35 @@ class PrecipMrms:
         interval: its accumulation belongs to the preceding period. Check
         absolute-time native cumulative output after writing; totals and peaks
         alone cannot detect a one-interval timing shift.
+
+        Missing data and timestamps
+        ---------------------------
+        Negative values (including the MRMS ``-3`` no-coverage and ``-9999``
+        missing sentinels) are non-physical and are masked as missing. Each
+        frame's depth is the mean over its valid pixels; a frame that is only
+        partly missing is logged. A frame with *no* valid pixel is never
+        reported as ``0.0`` unless you ask for it with ``nan_policy``:
+
+        * ``None`` (default) - raise ``ValueError`` naming the empty frames.
+        * ``"propagate"`` - keep ``incremental_depth`` as NaN for that frame;
+          ``cumulative_depth`` is then NaN from that frame onward.
+        * ``"zero"`` - treat the frame as dry (explicit opt-in, logged).
+        * ``"raise"`` - raise on any missing value, including partial holes.
+
+        Timestamps must be unique, strictly increasing and regularly spaced;
+        otherwise ``ValueError`` is raised, because ``hour`` is derived from a
+        single interval. Use ``PrecipQc.scan`` for a non-raising report.
         """
+        import warnings
+
         import numpy as np
         import pandas as pd
+
+        if nan_policy not in (None, "zero", "propagate", "raise"):
+            raise ValueError(
+                "nan_policy must be one of (None, 'zero', 'propagate', 'raise'), "
+                f"got {nan_policy!r}"
+            )
 
         precip = PrecipMrms._prepare_precipitation_data(
             grib2_files,
@@ -580,13 +607,83 @@ class PrecipMrms:
             variable=variable,
         )
         precip_depth = PrecipMrms._convert_precip_units(precip, depth_units)
-        values = np.asarray(precip_depth.values, dtype=float)
+        # Private float64 copy: masking below must never write into the caller's grid.
+        values = np.array(precip_depth.values, dtype=float)
         if values.ndim != 3:
             raise ValueError(f"MRMS hyetograph expects 3-D time/y/x data, got {values.shape}")
 
-        times = pd.to_datetime(precip_depth.coords["time"].values)
-        incremental_depth = np.nanmean(values, axis=(1, 2))
-        incremental_depth = np.nan_to_num(incremental_depth, nan=0.0)
+        times = pd.DatetimeIndex(pd.to_datetime(precip_depth.coords["time"].values))
+        if times.has_duplicates:
+            raise ValueError(
+                "MRMS hyetograph timestamps must be unique; duplicates: "
+                f"{[str(t) for t in times[times.duplicated()][:5]]}"
+            )
+        if not times.is_monotonic_increasing:
+            raise ValueError("MRMS hyetograph timestamps must be strictly increasing")
+        if len(times) > 1:
+            steps = times[1:] - times[:-1]
+            if not (steps == steps[0]).all():
+                raise ValueError(
+                    "MRMS hyetograph timestamps must be regular (one interval); found "
+                    f"{sorted({str(s) for s in steps})[:5]}. Fill or drop the gap "
+                    "frames; PrecipQc.scan reports them."
+                )
+
+        negative = values < 0
+        n_negative = int(negative.sum())
+        if n_negative:
+            logger.warning(
+                "Masked %d negative MRMS value(s) (minimum %.6g) as missing; negative "
+                "depths are non-physical (MRMS uses -3 no-coverage and -9999 missing).",
+                n_negative, float(values[negative].min()),
+            )
+            values[negative] = np.nan
+        values[~np.isfinite(values)] = np.nan
+
+        valid_counts = np.isfinite(values).reshape(values.shape[0], -1).sum(axis=1)
+        n_cells = int(np.prod(values.shape[1:]))
+        frame_missing = valid_counts == 0
+        frame_partial = (valid_counts > 0) & (valid_counts < n_cells)
+        missing_stamps = [str(t) for t in times[frame_missing]]
+
+        if nan_policy == "raise" and (frame_missing.any() or frame_partial.any()):
+            raise ValueError(
+                f"{int(n_cells * values.shape[0] - valid_counts.sum())} non-finite "
+                "value(s) found; nan_policy='raise'."
+            )
+        if frame_missing.any() and nan_policy is None:
+            more = ", ..." if len(missing_stamps) > 5 else ""
+            raise ValueError(
+                f"{len(missing_stamps)} MRMS frame(s) are entirely missing "
+                f"({', '.join(missing_stamps[:5])}{more}). Reporting them as 0.0 "
+                "would turn missing radar data into dry hours. Repair or drop the "
+                "frames, or pass nan_policy='propagate' (keep NaN) or "
+                "nan_policy='zero' (accept zero depth explicitly)."
+            )
+        if frame_partial.any():
+            logger.info(
+                "%d of %d MRMS frame(s) are partially missing (lowest coverage %.1f%%); "
+                "each depth is the mean over its valid pixels.",
+                int(frame_partial.sum()), values.shape[0],
+                100.0 * float(valid_counts[frame_partial].min()) / n_cells,
+            )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN frames handled below
+            incremental_depth = np.nanmean(values, axis=(1, 2))
+        if frame_missing.any() and nan_policy == "zero":
+            logger.warning(
+                "%d entirely missing MRMS frame(s) treated as zero depth "
+                "(nan_policy='zero'): %s",
+                len(missing_stamps), ", ".join(missing_stamps[:5]),
+            )
+            incremental_depth[frame_missing] = 0.0
+        elif frame_missing.any():
+            logger.warning(
+                "%d entirely missing MRMS frame(s) kept as NaN (nan_policy='propagate'); "
+                "cumulative_depth is NaN from the first of them onward: %s",
+                len(missing_stamps), ", ".join(missing_stamps[:5]),
+            )
 
         if len(times) > 1:
             interval_hours = float((times[1] - times[0]) / pd.Timedelta(hours=1))
@@ -615,6 +712,7 @@ class PrecipMrms:
         output_variable: str = "APCP_surface",
         first_timestep_hours: Optional[float] = None,
         end_time: Optional[Union[str, datetime]] = None,
+        nan_policy: Optional[str] = None,
     ) -> Path:
         """
         Export MRMS QPE grids to a HEC-RAS GDAL-raster NetCDF input.
@@ -629,6 +727,12 @@ class PrecipMrms:
         extend the forcing with flat cumulative frames through the plan end.
         When ``target_crs`` is provided, rioxarray reprojects the WGS84 MRMS grid
         before writing.
+
+        ``nan_policy`` is forwarded to ``RasPrecipHdf.convert_to_cumulative``:
+        the default raises on a fully missing frame, zero-fills isolated holes
+        with a counted warning, and masks negative values (including the MRMS
+        ``-3`` / ``-9999`` sentinels) as missing. Pass ``"propagate"``,
+        ``"zero"`` or ``"raise"`` to choose explicitly.
         """
         import numpy as np
         import pandas as pd
@@ -671,6 +775,7 @@ class PrecipMrms:
             source_times,
             "amount",
             first_timestep_hours=first_timestep_hours,
+            nan_policy=nan_policy,
         )
         precip_mm = xr.DataArray(
             cumulative,

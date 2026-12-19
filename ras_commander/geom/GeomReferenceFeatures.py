@@ -42,7 +42,8 @@ _REFERENCE_LINE_HEADER_PREFIXES = (
 
 
 def _validate_reference_line_field(
-    value: Any, field_name: str, max_bytes: int, *, allow_commas: bool = False
+    value: Any, field_name: str, max_bytes: int, *, allow_commas: bool = False,
+    encoding: str = "utf-8",
 ) -> str:
     """Normalize a fixed-width reference-line field without truncating it."""
     normalized = str(value).strip()
@@ -54,10 +55,10 @@ def _validate_reference_line_field(
         raise ValueError(
             f"{field_name} contains invalid characters {invalid!r}: {normalized!r}"
         )
-    encoded_length = len(normalized.encode("utf-8"))
+    encoded_length = len(normalized.encode(encoding))
     if encoded_length > max_bytes:
         raise ValueError(
-            f"{field_name} must be at most {max_bytes} UTF-8 bytes; "
+            f"{field_name} must be at most {max_bytes} {encoding.upper()} bytes; "
             f"got {encoded_length}"
         )
     return normalized
@@ -115,7 +116,7 @@ def _parse_reference_line_coordinates(
     return coordinates, start + coordinate_line_count
 
 
-def _reference_line_blocks(file_lines: List[str]) -> List[dict]:
+def _reference_line_blocks(file_lines: List[str], *, encoding: str = "utf-8") -> List[dict]:
     """Strictly parse reference-line blocks and return their exact extents."""
     blocks: List[dict] = []
     idx = 0
@@ -145,11 +146,13 @@ def _reference_line_blocks(file_lines: List[str]) -> List[dict]:
             "reference line name",
             _REFERENCE_LINE_NAME_BYTES,
             allow_commas=True,
+            encoding=encoding,
         )
         storage_area = _validate_reference_line_field(
             header_values[1],
             "reference line storage area",
             _REFERENCE_LINE_STORAGE_AREA_BYTES,
+            encoding=encoding,
         )
         try:
             point_count = int(header_values[5])
@@ -1431,9 +1434,85 @@ class GeomReferenceFeatures:
     def get_reference_lines(geom_file: Union[str, Path]) -> List[dict]:
         """Read named area-associated lines; reject malformed coordinate blocks."""
         geom_file = Path(geom_file)
-        with open(geom_file, "r", encoding="utf-8", newline="") as f:
-            blocks = _reference_line_blocks(f.readlines())
+        encoding = "utf-8"
+        try:
+            with geom_file.open(encoding=encoding, newline="") as f:
+                lines = f.readlines()
+        except UnicodeDecodeError:
+            encoding = "cp1252"
+            with geom_file.open(encoding=encoding, newline="") as f:
+                lines = f.readlines()
+        blocks = _reference_line_blocks(lines, encoding=encoding)
         return [dict(name=b['name'], storage_area=b['storage_area'], coordinates=b['coordinates']) for b in blocks]
+
+    @staticmethod
+    @log_call
+    def get_reference_line_connectivity(geom_hdf: Union[str, Path]) -> dict:
+        """Report the reference-line connectivity tables in a geometry HDF.
+
+        HEC-RAS 7.0.x opens ``Geometry/Reference Lines/Internal Faces``
+        before the first unsteady time step. A HEC-RAS 7.0.1 or 7.0.2 plan
+        computation that imports new or changed 2D reference lines can write
+        ``Internal Cells`` without ``Internal Faces`` (observed for projects
+        on a mapped network drive), and the solver then stops in
+        ``READ_UN_HDF_REF_PROF2``.
+
+        Args:
+            geom_hdf: Geometry HDF (``.g##.hdf``) to inspect. It is opened
+                read-only.
+
+        Returns:
+            dict: ``file_version``, ``line_count``, ``two_d_line_names``,
+            ``has_internal_cells``, ``has_internal_faces``,
+            ``lines_with_faces`` and ``needs_native_completion`` (True when
+            2D reference lines exist and ``Internal Faces`` is absent).
+        """
+        from ._reference_line_connectivity import reference_line_connectivity
+
+        return reference_line_connectivity(geom_hdf)
+
+    @staticmethod
+    @log_call
+    def complete_reference_line_connectivity(
+        geom_hdf: Union[str, Path],
+        ras_object=None,
+        ras_version: Optional[str] = None,
+        timeout: int = 1800,
+    ) -> dict:
+        """Ask HEC-RAS to write missing reference-line face connectivity.
+
+        When :meth:`get_reference_line_connectivity` reports
+        ``needs_native_completion``, this runs HEC-RAS's own geometry
+        completion (:meth:`RasProcess.compute_geometry`, ``RasProcess.exe
+        CompleteGeometry``) on the geometry HDF in place and reads the file
+        again. ras-commander writes no connectivity table itself. A later
+        plan computation keeps the completed table, so the plan runs.
+
+        ``RasCmdr.compute_plan`` applies this automatically after a native
+        run fails in ``READ_UN_HDF_REF_PROF2``. Call it directly to prepare
+        a geometry before a run, or to repair a geometry HDF written by an
+        earlier HEC-RAS 7.0.x computation.
+
+        Args:
+            geom_hdf: Geometry HDF (``.g##.hdf``), modified in place. Use a
+                project copy when the original must stay unchanged.
+            ras_object: Project whose HEC-RAS version and ``.rasmap`` select
+                the RasProcess executable and spatial reference.
+            ras_version: Optional HEC-RAS version override, for example
+                ``"7.0.2"``.
+            timeout: Native completion time limit in seconds.
+
+        Returns:
+            dict: JSON-safe report with ``attempted``, ``success``,
+            ``native_success``, ``native_error`` and the ``before`` and
+            ``after`` connectivity reports. ``success`` is True when no
+            completion was needed, or when HEC-RAS wrote ``Internal Faces``.
+        """
+        from ._reference_line_connectivity import complete_reference_line_connectivity
+
+        return complete_reference_line_connectivity(
+            geom_hdf, ras_object=ras_object, ras_version=ras_version, timeout=timeout
+        )
 
     @staticmethod
     @log_call

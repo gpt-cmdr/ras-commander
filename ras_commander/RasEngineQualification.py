@@ -5,7 +5,7 @@ An engine runs by default for a project only when it is the platform default
 still-valid qualification for it. This module provides:
 
 - an engine registry (:class:`EngineSpec`), with a fully implemented
-  equivalence check for the experimental fast-mesh engine and documented
+  equivalence check for the opt-in fast-mesh engine and documented
   extension points for the others;
 - :meth:`RasEngineQualification.validate_mesh`, which stages copies of a
   project, builds the HEC-RAS 7.0.1 mesh natively and with fast-mesh, and
@@ -273,7 +273,7 @@ _REGISTRY: Dict[str, EngineSpec] = {}
 
 def _register_builtin() -> None:
     _REGISTRY["fast-mesh"] = EngineSpec(
-        name="fast-mesh", family="mesh", platform_default=False, status="experimental",
+        name="fast-mesh", family="mesh", platform_default=False, status="optional",
         description="Rust 2D mesh engine (HEC-RAS 7.0.1 and RAS2025 meshers); not HEC software.",
         validator=lambda project, **kwargs: RasEngineQualification.validate_mesh(project, **kwargs),
         fingerprint=_mesh_fingerprint, version_probe=_mesh_version_probe)
@@ -288,11 +288,14 @@ def _register_builtin() -> None:
         name="fast-dss", family="dss", status="optional",
         description="Native DSS backend; RasDss.backend='java' stays the default (unchanged).")
     _REGISTRY["fast-preprocess"] = EngineSpec(
-        name="fast-preprocess", family="preprocess", status="planned",
-        description="Planned geometry preprocessor engine; no equivalence check yet.")
+        name="fast-preprocess", family="preprocess", status="optional",
+        description=("Released, opt-in Rust geometry preprocessor behind GeomPreprocessor and "
+                     "compute_plan(preprocess_engine=); native stays the default. Qualify with "
+                     "GeomPreprocessor.validate_rust_equivalence (not registered here)."))
     _REGISTRY["fast-unsteady"] = EngineSpec(
-        name="fast-unsteady", family="unsteady", status="planned",
-        description="Planned unsteady solver engine; no equivalence check yet.")
+        name="fast-unsteady", family="unsteady", status="experimental",
+        description=("Experimental Rust unsteady solver behind compute_plan(engine='rust'); native "
+                     "stays the default. Compare with RasValidate.compare_engines (not registered here)."))
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +739,7 @@ class RasEngineQualification:
         workspace: Optional[Union[str, Path]] = None,
         keep_projects: bool = False,
         engine_path: Optional[Union[str, Path]] = None,
-        timeout: float = 3600,
+        timeout: Optional[float] = None,
         write_gap_report: bool = True,
         ras_object: Optional[Any] = None,
     ) -> EngineQualificationReport:
@@ -774,7 +777,8 @@ class RasEngineQualification:
                 Keep it short; HEC-RAS needs short paths.
             keep_projects: Keep the two meshed project copies after comparison.
             engine_path: Explicit fast-mesh executable.
-            timeout: Seconds allowed for each engine run.
+            timeout: Optional seconds allowed for each engine run. ``None``
+                (default) sets no time limit.
             write_gap_report: Write the gap-report bundle on non-equivalence.
             ras_object: Optional ``RasPrj`` for the source project.
 
@@ -1372,7 +1376,7 @@ def _gap_markdown(title: str, body: str, include_project_data: bool) -> str:
 
     return "\n".join([
         "# fast-mesh gap report", "",
-        "Nothing has been posted. fast-mesh is an experimental engine, independent of HEC and "
+        "Nothing has been posted. fast-mesh is an opt-in engine, independent of HEC and "
         "not official HEC software; the native HEC-RAS engine remains the default.", "",
         "## File an issue", "",
         f"Open {ISSUES_URL} and paste the title and body below. Search the existing issues "
