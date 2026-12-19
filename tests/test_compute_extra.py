@@ -36,7 +36,7 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
         ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     )
     expected = [
-        "psutil>=5.6.6",
+        "psutil>=5.7.0",
         'pywin32>=227; sys_platform == "win32"',
     ]
     assert metadata["extras_require"]["compute"] == expected
@@ -327,7 +327,7 @@ def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
     (spec,) = extras["fast-mesh"]
     requirement = Requirement(spec)
     assert requirement.name == "ras-commander-fast-mesh"
-    assert str(requirement.specifier) == "<0.2,>=0.1.0"
+    assert str(requirement.specifier) == "<0.2,>=0.1.1"
     assert requirement.marker is not None
     assert not any(dep.startswith("ras-commander-fast-mesh") for dep in metadata["install_requires"])
 
@@ -349,7 +349,7 @@ def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):
         matching = [Requirement(dep) for dep in extras[name]
                     if dep.startswith("ras-commander-fast-mesh")]
         assert len(matching) == 1, name
-        assert str(matching[0].specifier) == "<0.2,>=0.1.0"
+        assert str(matching[0].specifier) == "<0.2,>=0.1.1"
         assert matching[0].marker == requirement.marker
 
 

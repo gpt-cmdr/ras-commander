@@ -73,6 +73,19 @@ _BC_TEXT_POSITION_KEY = "BC Line Text Position="
 _TEXT_POSITION_SENTINEL = " 1.79769313486232E+308 , 1.79769313486232E+308 "
 
 
+def _arc_length_midpoint(coords: np.ndarray) -> np.ndarray:
+    """Return the point halfway along the polyline, as HEC-RAS writes ``BC Line Middle Position``."""
+    seg = np.linalg.norm(np.diff(coords, axis=0), axis=1)
+    total = float(seg.sum())
+    if total == 0.0:
+        return coords[0]
+    cum = np.concatenate(([0.0], np.cumsum(seg)))
+    half = total / 2.0
+    i = min(int(np.searchsorted(cum, half, side="right")) - 1, len(seg) - 1)
+    t = (half - cum[i]) / seg[i] if seg[i] > 0 else 0.0
+    return coords[i] + t * (coords[i + 1] - coords[i])
+
+
 def _build_bc_line_block(
     name: str,
     storage_area: str,
@@ -83,8 +96,7 @@ def _build_bc_line_block(
     n_pts = len(coords)
     x_start, y_start = coords[0]
     x_end, y_end = coords[-1]
-    mid_idx = n_pts // 2
-    x_mid, y_mid = coords[mid_idx]
+    x_mid, y_mid = _arc_length_midpoint(coords)
 
     block: List[str] = []
     block.append(f"{_BC_NAME_KEY}{name:<40s}")
@@ -929,8 +941,9 @@ class GeomBcLines:
         replace_existing : bool, default False
             When ``False`` (the default), inserting a BC line whose name
             already exists in the file raises ``ValueError``. When
-            ``True``, the existing block is removed before the new one
-            is inserted (upsert semantics).
+            ``True``, the existing block is replaced in place (upsert
+            semantics), so the order of BC lines in the file, and the BC
+            Line IDs HEC-RAS assigns from that order, do not change.
 
         Returns
         -------
@@ -941,8 +954,9 @@ class GeomBcLines:
             - ``inserted`` (List[str]): names that were newly added
             - ``replaced`` (List[str]): names whose blocks were
               overwritten (only populated when ``replace_existing=True``)
-            - ``insert_index`` (int): line index (0-based) where the new
-              blocks were placed
+            - ``insert_index`` (int): line index (0-based) where the newly
+              added blocks were placed; when every line replaced an
+              existing block, the index of the first replaced block
             - ``backup_path`` (str): absolute path of the `.bak` backup
 
         Raises
@@ -1044,12 +1058,17 @@ class GeomBcLines:
                 )
             seen.add(name)
 
-        # Detect collisions with existing blocks; remove them up-front when
-        # replace_existing=True so the insertion index is computed against
-        # the post-removal file.
+        # Detect collisions with existing blocks. With replace_existing=True,
+        # each existing block is replaced where it stands, so the BC line
+        # order (and the BC Line IDs HEC-RAS derives from it) is unchanged.
         replaced: List[str] = []
+        replaced_starts: List[int] = []
+        line_ending_blocks = {
+            name: [block_line + line_ending for block_line in block]
+            for name, _, block in prepared
+        }
         if replace_existing:
-            # Remove in descending index order to preserve earlier indices.
+            # Replace in descending index order to preserve earlier indices.
             removals: List[tuple] = []
             for name, _, _ in prepared:
                 hit = _find_bc_line_block(file_lines, name)
@@ -1058,8 +1077,10 @@ class GeomBcLines:
             for name, (start, end) in sorted(
                 removals, key=lambda r: r[1][0], reverse=True
             ):
-                del file_lines[start:end]
+                file_lines[start:end] = line_ending_blocks[name]
                 replaced.append(name)
+                replaced_starts.append(start)
+            replaced.reverse()
         else:
             for name, _, _ in prepared:
                 if _find_bc_line_block(file_lines, name) is not None:
@@ -1068,14 +1089,16 @@ class GeomBcLines:
                         f"pass replace_existing=True to overwrite"
                     )
 
-        insert_idx = _bc_line_insertion_index(file_lines)
-
         new_text_lines: List[str] = []
-        for name, storage_area, block in prepared:
-            for block_line in block:
-                new_text_lines.append(block_line + line_ending)
+        for name, _, _ in prepared:
+            if name not in replaced:
+                new_text_lines.extend(line_ending_blocks[name])
 
-        file_lines[insert_idx:insert_idx] = new_text_lines
+        if new_text_lines:
+            insert_idx = _bc_line_insertion_index(file_lines)
+            file_lines[insert_idx:insert_idx] = new_text_lines
+        else:
+            insert_idx = min(replaced_starts)
 
         backup_path = GeomParser.safe_write_geometry(
             geom_path,

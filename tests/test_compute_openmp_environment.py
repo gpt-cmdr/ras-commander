@@ -35,7 +35,8 @@ def test_rejects_non_bool_before_project_access(invalid):
 
 
 def test_launch_uses_merged_environment_and_records_override():
-    source = inspect.getsource(RasCmdr.compute_plan)
+    # compute_plan delegates each launch to _compute_plan_attempt.
+    source = inspect.getsource(RasCmdr._compute_plan_attempt)
     assert '_compute_env = RasCmdr._openmp_subprocess_env(' in source
     assert 'env=_compute_env' in source
     assert '"openmp_environment_overrides"' in source

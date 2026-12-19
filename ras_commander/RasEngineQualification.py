@@ -288,11 +288,14 @@ def _register_builtin() -> None:
         name="fast-dss", family="dss", status="optional",
         description="Native DSS backend; RasDss.backend='java' stays the default (unchanged).")
     _REGISTRY["fast-preprocess"] = EngineSpec(
-        name="fast-preprocess", family="preprocess", status="planned",
-        description="Planned geometry preprocessor engine; no equivalence check yet.")
+        name="fast-preprocess", family="preprocess", status="optional",
+        description=("Released, opt-in Rust geometry preprocessor behind GeomPreprocessor and "
+                     "compute_plan(preprocess_engine=); native stays the default. Qualify with "
+                     "GeomPreprocessor.validate_rust_equivalence (not registered here)."))
     _REGISTRY["fast-unsteady"] = EngineSpec(
-        name="fast-unsteady", family="unsteady", status="planned",
-        description="Planned unsteady solver engine; no equivalence check yet.")
+        name="fast-unsteady", family="unsteady", status="experimental",
+        description=("Experimental Rust unsteady solver behind compute_plan(engine='rust'); native "
+                     "stays the default. Compare with RasValidate.compare_engines (not registered here)."))
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +739,7 @@ class RasEngineQualification:
         workspace: Optional[Union[str, Path]] = None,
         keep_projects: bool = False,
         engine_path: Optional[Union[str, Path]] = None,
-        timeout: float = 3600,
+        timeout: Optional[float] = None,
         write_gap_report: bool = True,
         ras_object: Optional[Any] = None,
     ) -> EngineQualificationReport:
@@ -774,7 +777,8 @@ class RasEngineQualification:
                 Keep it short; HEC-RAS needs short paths.
             keep_projects: Keep the two meshed project copies after comparison.
             engine_path: Explicit fast-mesh executable.
-            timeout: Seconds allowed for each engine run.
+            timeout: Optional seconds allowed for each engine run. ``None``
+                (default) sets no time limit.
             write_gap_report: Write the gap-report bundle on non-equivalence.
             ras_object: Optional ``RasPrj`` for the source project.
 

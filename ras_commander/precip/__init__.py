@@ -14,6 +14,7 @@ from various sources for use in HEC-RAS rain-on-grid 2D models:
 - Tp40Reduction - Explicit duration-dependent point-to-area factors
 - VortexCli - HEC-Vortex CLI wrapper for converting GRIB2/NetCDF to HEC-DSS
 - PrecipMrms - MRMS QPE catalog, download, DSS conversion (HEC-Vortex, or the optional native importer), direct hyetograph/NetCDF, and MP4 animation helpers
+- PrecipQc - Non-destructive radar-rainfall QC report (missing/negative/sentinel cells, gaps, spikes, PER-CUM alignment, gauge bias)
 - RasPrecipGrid - Explicit GeoTIFF/GRIB normalization to durable HEC-RAS NetCDF
 - QPF (Quantitative Precipitation Forecast) - NWS forecasts (future)
 
@@ -218,6 +219,7 @@ from ..LoggingConfig import setup_logging as _setup_logging
 from .PrecipAorc import PrecipAorc
 from .PrecipHrrr import PrecipHrrr
 from .PrecipMrms import PrecipMrms
+from .PrecipQc import PrecipQc, PrecipQcFlag, PrecipQcReport
 from .StormGenerator import StormGenerator
 from .FrequencyStormDdf import FrequencyStormDdf
 from .Tp40Reduction import Tp40Reduction
@@ -265,6 +267,9 @@ __all__ = [
     'PrecipAorc',
     'PrecipHrrr',                  # HRRR real-time forecast download
     'PrecipMrms',                  # MRMS QPE catalog, download, DSS/direct processing, and animation
+    'PrecipQc',                    # Non-destructive radar-rainfall QC (flags, never alters data)
+    'PrecipQcFlag',
+    'PrecipQcReport',
     'StormGenerator',
     'FrequencyStormDdf',
     'Tp40Reduction',

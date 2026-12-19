@@ -95,6 +95,22 @@ def test_explicit_fast_mesh_build_warns_and_keeps_source(examples, workspace):
     assert RasQualification.project_tree_fingerprint(source) == before
 
 
+def test_explicit_fast_mesh_build_with_threads_does_not_leak_env(examples, workspace, monkeypatch):
+    import os
+
+    source = examples["Muncie"]
+    before = RasQualification.project_tree_fingerprint(source)
+    monkeypatch.delenv("FAST_MESH_THREADS", raising=False)
+    with pytest.warns(ExperimentalEngineWarning, match="OPT-IN"):
+        result = GeomMeshEngine.build_mesh("02", workspace / "Muncie_t2", engine="fast-mesh",
+                                           project=source, threads=2)
+    assert "FAST_MESH_THREADS" not in os.environ
+    assert result.engine == "fast-mesh"
+    assert result.manifest["official_equivalent"] is True
+    assert result.geometry_hdf.is_file() and result.geometry_file.is_file()
+    assert RasQualification.project_tree_fingerprint(source) == before
+
+
 @pytest.mark.real_ras
 @pytest.mark.destructive_copy
 @requires_hecras_701

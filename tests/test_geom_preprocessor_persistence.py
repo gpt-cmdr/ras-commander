@@ -172,7 +172,9 @@ def project_run(
     timeout=False,
     changed_reference=False,
     monitor_hook=None,
+    launch_hook=None,
     use_watchdog=False,
+    require_dialog_watchdog=False,
     owned_children=(),
     real_cleanup=False,
     messages="",
@@ -248,6 +250,8 @@ def project_run(
     killed = []
 
     def launch(*args, **kwargs):
+        if launch_hook is not None:
+            launch_hook()
         assert module.RasPlan.get_use_existing_ib_tables(plan) is False
         assert b"Run HTab= -1 " in plan.read_bytes()
         kwargs["stdout"].write(stdout.encode())
@@ -280,6 +284,7 @@ def project_run(
         "01",
         ras_object=obj,
         dialog_watchdog=use_watchdog,
+        require_dialog_watchdog=require_dialog_watchdog,
         clear_geompre=clear_geompre,
         require_complete_products=require_complete_products,
         max_wait=max_wait,
@@ -692,12 +697,16 @@ def test_watchdog_registration_error_keeps_launcher_identity(tmp_path, monkeypat
         def start(self):
             actions.append("start")
 
+        def _is_running(self):
+            return True
+
         def add_pid(self, pid):
             raise OSError(22, "watchdog registration failed")
 
         def stop(self):
             actions.append("stop")
 
+    monkeypatch.setattr(module, "_WIN32", True)
     monkeypatch.setattr(module, "DialogWatchdog", BrokenWatchdog)
     record, child_calls = child_record()
     original_kill = record["process"].kill
@@ -827,6 +836,9 @@ def test_child_cleanup_denial_is_retained(tmp_path, monkeypatch):
 
 
 def test_child_wait_thread_timeout_is_reported_as_timeout(tmp_path, monkeypatch):
+    # Portable psutil waiter (Wine/Linux); the Windows native-handle waiter
+    # is covered by tests/test_geom_preprocessor_child_exit.py.
+    monkeypatch.setattr(GP, "_NATIVE_EXIT_HANDLES", False)
     import threading
 
     import psutil
@@ -858,6 +870,9 @@ def test_child_wait_thread_timeout_is_reported_as_timeout(tmp_path, monkeypatch)
 
 
 def test_child_wait_raw_os_error_is_retained(monkeypatch):
+    # Portable psutil waiter (Wine/Linux); the Windows native-handle waiter
+    # is covered by tests/test_geom_preprocessor_child_exit.py.
+    monkeypatch.setattr(GP, "_NATIVE_EXIT_HANDLES", False)
     import threading
 
     class ImmediateThread:

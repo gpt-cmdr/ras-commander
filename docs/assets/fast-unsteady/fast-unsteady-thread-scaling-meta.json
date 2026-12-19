@@ -1,0 +1,3 @@
+{"title": "fast-unsteady 0.1.1-exp vs HEC-RAS 7.0.2: thread scaling and peak memory on the qualified parity cases",
+ "subtitle": "Small cases (12 cross sections to 5,391 cells). --threads acts on SWE-ELM only. n = 5 interleaved medians after a discarded warm-up, quiet 8-core Windows host",
+ "footer": "fast-unsteady time = whole solve process (read bundle, run, write HDF); HEC-RAS time = the Unsteady Flow Computations time it records (start-up, preprocessing and post-processing excluded).\nHEC-RAS default = All Available (8 cores). Every fast-unsteady configuration kept its qualified parity level against the one-core HEC-RAS 7.0.2 reference. Memory: kernel PeakWorkingSetSize (fast-unsteady) / Ras.exe process-tree peak (HEC-RAS)."}

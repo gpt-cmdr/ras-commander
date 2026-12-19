@@ -561,7 +561,9 @@ class GeomParser:
     @log_call
     def safe_write_geometry(geom_file: Union[str, Path],
                             modified_lines: List[str],
-                            create_backup: bool = True) -> Optional[Path]:
+                            create_backup: bool = True,
+                            *,
+                            errors: str = "strict") -> Optional[Path]:
         """
         Atomically write geometry file with backup.
 
@@ -580,6 +582,8 @@ class GeomParser:
             geom_file (str | Path): Path to geometry file to write
             modified_lines (List[str]): Lines to write to file
             create_backup (bool): Create .bak file before modifying (default True)
+            errors (str): UTF-8 encoding error handler. Use surrogateescape to
+                preserve original bytes read with the same handler.
 
         Returns:
             Optional[Path]: Backup file path (for rollback if needed),
@@ -618,7 +622,7 @@ class GeomParser:
                 logger.debug(f"Created backup: {backup_path}")
 
             # Step 2: Write engine records with CRLF on every platform.
-            _write_ras_text(temp_path, "".join(modified_lines), encoding="utf-8")
+            _write_ras_text(temp_path, "".join(modified_lines), encoding="utf-8", errors=errors)
 
             # Step 3: Basic validation - check temp file has content
             if temp_path.stat().st_size == 0:
