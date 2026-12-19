@@ -6,8 +6,9 @@ time in days). The live test computes HEC's Tulsa sample and needs
 ``RAS_COMMANDER_RUN_RAS8_LIVE=1`` with a Ras8 install.
 
 Every reader is compared across the h5py reference, ``auto``, and ``native``
-backends of the fast-hdf engine; ``NATIVE_GAPS`` lists any readers the engine
-still refuses in native mode (none since ras-commander-fast-hdf 0.5.2).
+backends of the fast-hdf engine. Native-only runs need an engine with the Ras8
+additions (ras-commander-fast-hdf 0.5.2); on the older engines setup.py allows,
+only the h5py and ``auto`` results are compared.
 """
 
 from __future__ import annotations
@@ -40,9 +41,14 @@ VELOCITY = np.array([[0.1, -0.2], [-1.5, 0.4], [0.3, 0.9]], dtype="float32")
 CULVERT_FLOW = np.array([[1.0, 2.0], [5.0, 4.0], [3.0, 6.0]], dtype="float32")
 
 
-# Readers whose native-only run the engine refuses. 0.5.2 added the culvert
-# barrel table (mixed text and numbers), face lines and magnitude maxima.
-NATIVE_GAPS: set = set()
+def _native_ras8() -> bool:
+    """True when the installed engine has the Ras8 additions of 0.5.2."""
+    return fast_hdf.available() and hasattr(fast_hdf._load_native()[0].HdfSession, "read_ras8_face_lines")
+
+
+needs_native_ras8 = pytest.mark.skipif(
+    not _native_ras8(), reason="needs ras-commander-fast-hdf 0.5.2 or later (Ras8 native reads)"
+)
 
 
 def _readers(path):
@@ -75,18 +81,14 @@ def _assert_same(expected, actual, name):
 
 
 def _assert_backends_agree(path, skip=()):
-    """Every reader returns exactly the h5py result under auto and native."""
+    """Every reader returns exactly the h5py result under auto, and under native when the engine has Ras8 reads."""
     with fast_hdf.backend_scope("h5py"):
         reference = {name: read() for name, read in _readers(path).items() if name not in skip}
-    for mode in ("auto", "native"):
+    for mode in ("auto", "native") if _native_ras8() else ("auto",):
         for name, read in _readers(path).items():
             if name in skip:
                 continue
             with fast_hdf.backend_scope(mode):
-                if mode == "native" and name in NATIVE_GAPS:
-                    with pytest.raises(fast_hdf.FastHdfError):
-                        read()
-                    continue
                 _assert_same(reference[name], read(), f"{name} ({mode})")
 
 
@@ -210,6 +212,37 @@ def test_max_and_statistics(result_file):
     np.testing.assert_allclose(stats["Cell Max Depth"], peak["max_value"])
 
 
+def test_cell_statistics_checks_the_flow_area(result_file):
+    whole = Ras8Results.get_cell_statistics(result_file)
+    pd.testing.assert_frame_equal(Ras8Results.get_cell_statistics(result_file, "mesh"), whole)
+    with pytest.raises(ValueError, match="'Other' not found"):
+        Ras8Results.get_cell_statistics(result_file, "Other")
+
+
+@pytest.mark.parametrize("flow_area", [None, "Mesh", "Upper"])
+def test_cell_statistics_refuses_several_flow_areas(result_file, flow_area):
+    """One table covers the whole block; nothing in it says which area a column is in."""
+    with h5py.File(result_file, "r+") as f:
+        areas = f["Geometry/2D Flow Areas"]
+        table = np.array([(b"Mesh", 2, 0), (b"Upper", 1, 0)],
+                         dtype=[("Name", "S5"), ("Cell Count", "<i4"), ("Property Tables Pinned", "u1")])
+        del areas["Attributes"]
+        areas.create_dataset("Attributes", data=table)
+        areas["Upper/Property Tables/Cell Minimum Elevation"] = CELL_MIN[2:]
+    with pytest.raises(Ras8ResultLayoutError, match=r"\['Mesh', 'Upper'\].*get_mesh_max"):
+        Ras8Results.get_cell_statistics(result_file, flow_area)
+
+
+def test_cell_statistics_refuses_a_table_of_another_width(result_file):
+    with h5py.File(result_file, "r+") as f:
+        block = f["Results/Output Blocks/Base Output"]
+        del block["Summary/Cell Statistics"]
+        stats = block.create_dataset("Summary/Cell Statistics", data=np.ones((1, 5)))
+        stats.attrs["Row Value"] = np.array([b"Cell Max Depth"])
+    with pytest.raises(Ras8ResultLayoutError, match="5 columns for the 3 cells"):
+        Ras8Results.get_cell_statistics(result_file)
+
+
 def test_culverts(result_file):
     barrels = Ras8Results.get_culvert_barrels(result_file)
     assert [(c, str(d)) for c, d in barrels.dtypes.items()] == _schema("ras8_culvert_barrels")
@@ -234,9 +267,8 @@ def test_backends_agree(result_file):
     _assert_backends_agree(result_file)
 
 
+@needs_native_ras8
 def test_native_reductions_run_natively(result_file):
-    if not fast_hdf.available():
-        pytest.skip("ras-commander-fast-hdf is not installed")
     with fast_hdf.backend_scope("native"), fast_hdf.trace_reads() as trace:
         Ras8Results.get_mesh_max(result_file, "water_surface", include_geometry=False)
     routes = {(r["path"], r["backend"], r["route"]) for r in trace}
@@ -245,10 +277,9 @@ def test_native_reductions_run_natively(result_file):
     assert all(r["backend"].startswith("native") for r in trace)
 
 
+@needs_native_ras8
 def test_native_face_lines_and_velocity_magnitude(result_file):
     pytest.importorskip("shapely")
-    if not fast_hdf.available():
-        pytest.skip("ras-commander-fast-hdf is not installed")
     with fast_hdf.backend_scope("native"), fast_hdf.trace_reads() as trace:
         speed = Ras8Results.get_mesh_max(result_file, "velocity", include_geometry=True)
     routes = {(r["path"], r["route"]) for r in trace}
@@ -315,7 +346,7 @@ def test_missing_samples_follow_reduction_rules(tmp_path: Path):
         values[:, 1] = np.nan
         values[1, 0] = np.inf
         depth[...] = values
-    for mode in ("h5py", "native") if fast_hdf.available() else ("h5py",):
+    for mode in ("h5py", "native") if _native_ras8() else ("h5py",):
         with fast_hdf.backend_scope(mode):
             peak = Ras8Results.get_mesh_max(path, "depth", include_geometry=False)
         assert np.isnan(peak.loc[1, "max_value"]) and pd.isna(peak.loc[1, "max_time"])
@@ -339,6 +370,7 @@ def _live_install():
 
 
 @pytest.mark.integration
+@pytest.mark.real_ras
 @pytest.mark.skipif(
     os.environ.get("RAS_COMMANDER_RUN_RAS8_LIVE") != "1" or _live_install() is None,
     reason="Set RAS_COMMANDER_RUN_RAS8_LIVE=1 with a Ras8 install to run",

@@ -8,12 +8,14 @@ files Ras8 0.1.0.5048 writes. Live tests run HEC samples and need
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from ras_commander.ras8 import (
     Ras8Cli,
+    Ras8CliError,
     Ras8CliResult,
     Ras8Cmdr,
     Ras8Examples,
@@ -40,7 +42,7 @@ def _result(args, returncode=0, stdout=""):
 @pytest.fixture
 def fake_cli(monkeypatch):
     """Fake prepare/solve/info. ``state`` controls failures and records calls."""
-    state = {"calls": [], "fail": None, "computed": True}
+    state = {"calls": [], "fail": None, "computed": True, "solve_writes": True}
 
     def plan_prepare(plan, output=None, **kwargs):
         state["calls"].append(("prepare", Path(plan), kwargs))
@@ -55,7 +57,8 @@ def fake_cli(monkeypatch):
         state["calls"].append(("solve", Path(plan), Path(output), kwargs))
         if state["fail"] == "solve":
             return _check(_result(["plan", "solve"], -1, "Model Unstable\nFAIL: Solve\n"))
-        Path(output).write_bytes(b"result")
+        if state["solve_writes"]:
+            Path(output).write_bytes(b"result")
         return _result(["plan", "solve"])
 
     def project_solve(project, output=None, **kwargs):
@@ -71,7 +74,6 @@ def fake_cli(monkeypatch):
         return {"ComputedSuccessfully": state["computed"], "SoftwareVersion": SUPPORTED_BUILD}
 
     def _check(result):
-        from ras_commander.ras8 import Ras8CliError
         raise Ras8CliError(result)
 
     monkeypatch.setattr(Ras8Cli, "plan_prepare", staticmethod(plan_prepare))
@@ -126,6 +128,103 @@ def test_compute_plan_reports_solve_and_result_failures(ras8, fake_cli):
     run = Ras8Cmdr.compute_plan("Plan B", ras_object=ras8)
     assert not run.success
     assert "ComputedSuccessfully" in run.error
+
+
+def test_solve_that_exits_0_without_a_file_does_not_return_the_old_result(ras8, fake_cli):
+    old = ras8.project_folder / "Results" / "Plan A.h5"
+    old.write_bytes(b"earlier run")
+    fake_cli["solve_writes"] = False
+
+    run = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+    assert not run.success
+    assert run.result_file is None and run.result_info is None
+    assert run.error == "Ras8 wrote no result file."
+    assert run.commands[-1].ok  # Ras8 itself reported success
+    # The earlier result is back under its own name.
+    assert run.previous_result_file == old
+    assert old.read_bytes() == b"earlier run"
+    assert list(old.parent.glob("*.previous-*")) == []
+
+
+def test_replaced_result_stays_recoverable(ras8, fake_cli):
+    results = ras8.project_folder / "Results"
+    (results / "Plan A.h5").write_bytes(b"run 1")
+    first = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+    assert first.success and first.result_file.read_bytes() == b"result"
+    assert first.previous_result_file == results / "Plan A.h5.previous-1"
+    assert first.previous_result_file.read_bytes() == b"run 1"
+    second = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+    assert second.previous_result_file == results / "Plan A.h5.previous-2"
+    assert first.previous_result_file.read_bytes() == b"run 1"
+    listed = second.ras_object.files_df
+    assert not listed["name"].str.contains("previous").any()
+
+
+def test_old_result_survives_failed_and_interrupted_solves(ras8, fake_cli, monkeypatch):
+    old = ras8.project_folder / "Results" / "Plan A.h5"
+    old.write_bytes(b"earlier run")
+    for step in ("prepare", "solve"):
+        fake_cli["fail"] = step
+        run = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+        assert not run.success and run.result_file is None
+        assert old.read_bytes() == b"earlier run"
+
+    def times_out(plan, output=None, **kwargs):
+        assert not Path(output).exists()
+        raise subprocess.TimeoutExpired("ras.exe", 1)
+
+    monkeypatch.setattr(Ras8Cli, "plan_solve", staticmethod(times_out))
+    with pytest.raises(subprocess.TimeoutExpired):
+        Ras8Cmdr.compute_plan("Plan A", ras_object=ras8, prepare=False, timeout=1)
+    assert old.read_bytes() == b"earlier run"
+
+    def partial(plan, output=None, **kwargs):
+        Path(output).write_bytes(b"partial")
+        raise Ras8CliError(_result(["plan", "solve"], -1, "FAIL: Solve\n"))
+
+    monkeypatch.setattr(Ras8Cli, "plan_solve", staticmethod(partial))
+    run = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+    assert not run.success and run.result_file.read_bytes() == b"partial"
+    assert run.previous_result_file.read_bytes() == b"earlier run"
+
+
+def test_result_that_cannot_be_set_aside_stops_before_the_solve(ras8, fake_cli, monkeypatch):
+    def locked(self, target):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(Path, "rename", locked)
+    run = Ras8Cmdr.compute_plan("Plan A", ras_object=ras8)
+    assert not run.success and run.result_file is None
+    assert "Could not set aside" in run.error and "in use" in run.error
+    assert run.previous_result_file.is_file()
+    assert [c[0] for c in fake_cli["calls"]] == ["prepare"]
+
+
+@pytest.mark.parametrize("name", [
+    "../other", "sub/run", "sub\\run", "C:\\other\\run", "C:run", "/abs", "..", ".", "", " ", "a:b", "run*",
+    "run.", "run ", "NUL", "com1", "nul.x", "a\x00b", Path("run"),
+])
+def test_result_name_must_be_a_plain_file_name(ras8, fake_cli, name):
+    with pytest.raises(ValueError, match="plain file name"):
+        Ras8Cmdr.compute_plan("Plan B", dest_folder="Never", ras_object=ras8, result_name=name)
+    assert fake_cli["calls"] == []
+    assert not (ras8.project_folder.parent / "Never").exists()  # refused before the copy
+
+
+def test_plain_result_names_are_accepted(ras8, fake_cli):
+    for name in ("Plan B (2)", "run-1.5 ft", "console", "Écoulement"):
+        run = Ras8Cmdr.compute_plan("Plan B", ras_object=ras8, result_name=name)
+        assert run.success and run.result_file == ras8.project_folder / "Results" / f"{name}.h5"
+
+
+def test_compute_project_does_not_report_a_result_written_since_loading(ras8, fake_cli, monkeypatch):
+    # Written after the project was loaded, and not by the project solve below.
+    (ras8.project_folder / "Results" / "Plan B.h5").write_bytes(b"earlier run")
+    monkeypatch.setattr(Ras8Cli, "project_solve", staticmethod(lambda *a, **k: _result(["project", "solve"])))
+    run = Ras8Cmdr.compute_project(ras_object=ras8)
+    assert not run.success
+    assert run.failed_plans == ["Plan A", "Plan B"]
+    assert all(plan.result_file is None for plan in run.plans)
 
 
 def test_compute_plan_argument_errors(ras8, fake_cli):
@@ -183,6 +282,7 @@ live = pytest.mark.skipif(
 
 
 @pytest.mark.integration
+@pytest.mark.real_ras
 @live
 def test_live_compute_plan_tulsa(tmp_path: Path):
     source = Ras8Examples.extract_project("Culverts Example - Tulsa", output_path=tmp_path)
@@ -198,6 +298,7 @@ def test_live_compute_plan_tulsa(tmp_path: Path):
 
 
 @pytest.mark.integration
+@pytest.mark.real_ras
 @live
 def test_live_compute_plan_reports_tabletop_failure(tmp_path: Path):
     source = Ras8Examples.extract_project("Tabletop", output_path=tmp_path)

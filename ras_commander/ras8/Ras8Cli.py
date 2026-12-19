@@ -371,8 +371,9 @@ class Ras8Cli:
                 Required for single-profile types unless ``calculation`` is set.
             calculation: ``max``, ``duration-over``, or ``arrival-time``;
                 ``context`` gives the threshold.
-            terrain, cell_size, projection: Overrides; by default inferred
-                from the parent project and terrain.
+            terrain: Terrain override; by default inferred from the parent project.
+            cell_size: Cell size override; by default inferred from the terrain.
+            projection: Projection override; by default inferred from the parent project.
             no_infer: Do not open the parent project (requires ``terrain`` and ``output``).
             dry_run: Report resolved inputs without writing.
         """

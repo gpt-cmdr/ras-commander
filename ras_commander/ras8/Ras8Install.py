@@ -41,6 +41,12 @@ ENV_ROOT = "RAS_COMMANDER_RAS8_ROOT"
 #: The only Ras8 build this API is aligned with (latest HEC beta, 2026-08-31).
 SUPPORTED_BUILD = "0.1.0.5048"
 
+#: Limit for the ``ras --version`` probe. Compute, map and migration calls have
+#: no default limit; this one starts no model work and returns in seconds, so a
+#: limit only stops a hung executable (same rule as the ``ras-preprocess``
+#: version probe in ``geom._rust_preprocess.resolve_engine``).
+VERSION_PROBE_SECONDS = 60.0
+
 INSTALL_COLUMNS = ["build", "ras_exe", "migrate_exe", "install_dir", "source"]
 
 _BUILD_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)\.(\d+)")
@@ -184,8 +190,18 @@ class Ras8Install:
 
     @staticmethod
     @log_call
-    def get_version(ras_exe: Optional[Union[str, Path]] = None, timeout: float = 60.0) -> str:
-        """Return the build string reported by ``ras --version`` (e.g. ``0.1.0.5048-dev``)."""
+    def get_version(ras_exe: Optional[Union[str, Path]] = None, timeout: Optional[float] = VERSION_PROBE_SECONDS) -> str:
+        """Return the build string reported by ``ras --version`` (e.g. ``0.1.0.5048-dev``).
+
+        Args:
+            ras_exe: Explicit ``ras.exe`` or install folder; None discovers one.
+            timeout: Seconds allowed for the version probe, which runs no
+                model work. None waits without a limit.
+
+        Raises:
+            subprocess.TimeoutExpired: The executable did not answer in time.
+            RuntimeError: The output held no version.
+        """
         from .Ras8Cli import Ras8Cli  # Ras8Cli imports this module
 
         exe = Ras8Install.resolve(ras_exe)

@@ -10,6 +10,10 @@ runs there, leaving the source untouched. Solver failures are returned as
 ``success=False`` with Ras8's ``FAIL:`` steps instead of being raised; bad
 arguments, a missing install, or a timeout still raise.
 
+``compute_plan`` moves an existing result of the same name aside before the
+solve, so a file found afterwards was written by this run. It never deletes
+the earlier result.
+
 Example:
     >>> from ras_commander.ras8 import Ras8Cmdr, Ras8Examples, init_ras8_project
     >>> ras8 = init_ras8_project(Ras8Examples.extract_project("Culverts Example - Tulsa"))
@@ -19,6 +23,7 @@ Example:
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -34,16 +39,25 @@ logger = get_logger(__name__)
 
 PathLike = Union[str, Path]
 
+# Characters Windows refuses in a file name, plus both path separators.
+_UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_NAME = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(\..*)?")
+
 
 @dataclass
 class Ras8ComputeResult:
     """Outcome of one Ras8 plan computation.
 
-    ``success`` is True only when every command exited 0 and Ras8 reports
-    ``ComputedSuccessfully`` for the result file. On failure, ``error`` holds
-    Ras8's ``FAIL:`` steps or, when it printed none (``plan prepare`` reports
-    problems as plain messages), its last output line; the full output is in
-    ``commands``. ``ras_object`` is the
+    ``success`` is True only when every command exited 0, this run wrote
+    ``result_file``, and Ras8 reports ``ComputedSuccessfully`` for it.
+    ``result_file`` is None when this run wrote no file.
+    ``previous_result_file`` is where ``compute_plan`` left an earlier result
+    of the same name: set aside as ``<name>.h5.previous-<N>`` when this run
+    wrote a new file, or back under its own name when it did not.
+
+    On failure, ``error`` holds Ras8's ``FAIL:`` steps or, when it printed
+    none (``plan prepare`` reports problems as plain messages), its last
+    output line; the full output is in ``commands``. ``ras_object`` is the
     project that ran (the copy when ``dest_folder`` was used), refreshed
     after the run.
     """
@@ -60,6 +74,7 @@ class Ras8ComputeResult:
     result_info: Optional[Dict[str, Any]] = None
     commands: List[Ras8CliResult] = field(default_factory=list)
     ras_object: Optional[Ras8Prj] = field(default=None, repr=False)
+    previous_result_file: Optional[Path] = None
 
     def __bool__(self) -> bool:
         return self.success
@@ -93,6 +108,52 @@ def _run(results: List[Ras8CliResult], method, *args, **kwargs) -> Ras8CliResult
         result = error.result
     results.append(result)
     return result
+
+
+def _check_result_name(result_name: str) -> str:
+    """Return ``result_name`` when it is a plain file name, else raise ValueError."""
+    if (
+        not isinstance(result_name, str)
+        or not result_name.strip()
+        or _UNSAFE_NAME.search(result_name)
+        or result_name[-1] in ". "
+        or _RESERVED_NAME.fullmatch(result_name)
+    ):
+        raise ValueError(
+            f"result_name must be a plain file name without folders, drive or reserved characters, got {result_name!r}"
+        )
+    return result_name
+
+
+def _set_aside(result_file: Path) -> Optional[Path]:
+    """Rename an existing result to an unused ``<name>.h5.previous-<N>``; None when there is none.
+
+    The new name does not end in ``.h5``, so neither Ras8 nor ``Ras8Prj``
+    lists it as a result.
+    """
+    if not result_file.exists():
+        return None
+    number = 1
+    while (aside := result_file.with_name(f"{result_file.name}.previous-{number}")).exists():
+        number += 1
+    result_file.rename(aside)
+    return aside
+
+
+def _restore(aside: Optional[Path], result_file: Path) -> Optional[Path]:
+    """Put a set-aside result back unless this run wrote ``result_file``; return where it is.
+
+    Runs on failure paths, so a result that cannot be renamed back stays set
+    aside and is reported instead of hiding the original failure.
+    """
+    if aside is None or result_file.exists():
+        return aside
+    try:
+        aside.rename(result_file)
+    except OSError as error:
+        logger.error("Could not restore the earlier Ras8 result; it is kept as %s: %s", aside.name, error)
+        return aside
+    return result_file
 
 
 class Ras8Cmdr:
@@ -166,6 +227,7 @@ class Ras8Cmdr:
         """Read ``result info`` and set ``success`` from ``ComputedSuccessfully``."""
         if run.result_file is None or not run.result_file.is_file():
             run.success = False
+            run.result_file = None
             run.error = run.error or "Ras8 wrote no result file."
             return
         try:
@@ -205,7 +267,13 @@ class Ras8Cmdr:
             ras_object: Initialized ``Ras8Prj`` (required).
             overwrite_dest: Replace a non-empty ``dest_folder``.
             result_name: Result file stem under ``Results/``; defaults to the
-                plan name. An existing file of that name is replaced.
+                plan name. It must be a plain file name: folders, drives and
+                characters Windows reserves raise ``ValueError``. An existing
+                file of that name is renamed to ``<name>.h5.previous-<N>``
+                before the solve and kept (see
+                ``Ras8ComputeResult.previous_result_file``); delete those
+                files when they are no longer needed. If this run writes no
+                file, the earlier result gets its name back.
             prepare: Run ``plan prepare`` before ``plan solve`` so a geometry
                 failure is reported by the prepare step. False lets
                 ``plan solve`` prepare as needed.
@@ -216,9 +284,12 @@ class Ras8Cmdr:
             timeout: Seconds allowed for each command.
 
         Returns:
-            :class:`Ras8ComputeResult`. It is falsy when the run failed.
+            :class:`Ras8ComputeResult`. It is falsy when the run failed,
+            including when Ras8 exits 0 without writing a result file.
         """
         start = time.perf_counter()
+        if result_name is not None:
+            _check_result_name(result_name)
         project = Ras8Cmdr.prepare_destination(ras_object, dest_folder, overwrite_dest)
         row = Ras8Cmdr._plan_row(project, plan)
         name = row["plan_name"]
@@ -228,27 +299,49 @@ class Ras8Cmdr:
             success=False,
             project_folder=project.project_folder,
             plan_file=plan_file,
-            result_file=project.folder("result") / f"{result_name or name}.h5",
+            result_file=project.folder("result") / f"{name if result_name is None else result_name}.h5",
             ready_to_run_file=row["ready_to_run_file"],
             ras_object=project,
         )
         if plan_file is None:
             run.error = f"Plan file for {name!r} is missing."
+            run.result_file = None
             run.elapsed_seconds = time.perf_counter() - start
             return run
         options = dict(core_count=num_cores, processor=processor, equation=equation, time_stepping=time_stepping)
 
-        previous = run.result_file.stat().st_mtime_ns if run.result_file.is_file() else None
         ok = True
         if prepare:
             result = _run(run.commands, Ras8Cli.plan_prepare, plan_file, if_exists="force",
                           ras_object=project, timeout=timeout, **options)
             ok = result.ok
         if ok:
-            run.result_file.parent.mkdir(parents=True, exist_ok=True)
-            result = _run(run.commands, Ras8Cli.plan_solve, plan_file, run.result_file, if_exists="force",
-                          ras_object=project, timeout=timeout, **options)
+            target = run.result_file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Ras8 can exit 0 without writing a result. With the earlier file
+            # out of the way, a file at the target can only come from this run.
+            try:
+                aside = _set_aside(target)
+            except OSError as error:
+                run.error = f"Could not set aside the existing result {target.name}; is it open elsewhere? {error}"
+                run.result_file = None
+                run.previous_result_file = target
+                project.refresh()
+                run.elapsed_seconds = time.perf_counter() - start
+                logger.warning("Ras8 plan %s not solved: %s", name, run.error)
+                return run
+            try:
+                result = _run(run.commands, Ras8Cli.plan_solve, plan_file, target, if_exists="force",
+                              ras_object=project, timeout=timeout, **options)
+            finally:
+                if not target.is_file():
+                    run.result_file = None
+                run.previous_result_file = _restore(aside, target)
+                if run.previous_result_file is not None and run.previous_result_file != target:
+                    logger.info("Earlier Ras8 result kept as %s", run.previous_result_file.name)
             ok = result.ok
+        else:
+            run.result_file = None
         run.failed_steps = [step for command in run.commands for step in command.failed_steps]
         run.success = ok
         if ok:
@@ -258,9 +351,6 @@ class Ras8Cmdr:
             lines = [line.strip() for line in failed.output.splitlines() if line.strip()]
             run.error = "; ".join(failed.failed_steps) or (lines[-1] if lines else
                                                             f"{' '.join(failed.args[1:3])} exited {failed.returncode}")
-            # Keep a partial result this run wrote; drop a stale one from an earlier run.
-            if not run.result_file.is_file() or run.result_file.stat().st_mtime_ns == previous:
-                run.result_file = None
         project.refresh()
         run.elapsed_seconds = time.perf_counter() - start
         if run.success:
@@ -297,6 +387,8 @@ class Ras8Cmdr:
         """
         start = time.perf_counter()
         project = Ras8Cmdr.prepare_destination(ras_object, dest_folder, overwrite_dest)
+        # A result written since the project was loaded must count as existing.
+        project.refresh()
         before = {path: path.stat().st_mtime_ns for paths in project.plan_df["result_files"] for path in paths}
         commands: List[Ras8CliResult] = []
         command = _run(commands, Ras8Cli.project_solve, project.prj_file, if_exists="force",

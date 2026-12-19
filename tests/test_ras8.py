@@ -10,6 +10,7 @@ sample through ``Ras8Examples``, solves it, and maps it; it runs only with
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import subprocess
@@ -21,6 +22,7 @@ from ras_commander.ras8 import (
     SUPPORTED_BUILD,
     Ras8Cli,
     Ras8CliError,
+    Ras8Cmdr,
     Ras8Examples,
     Ras8Install,
     Ras8NotFoundError,
@@ -115,6 +117,42 @@ def test_project_xml_and_inventory(project_folder: Path, monkeypatch):
     assert set(files.loc[files["kind"] == "surface_layer", "name"]) == {"Land Cover"}
 
 
+def test_reused_project_object_keeps_nothing_from_the_previous_project(project_folder: Path, tmp_path: Path):
+    ras8 = init_ras8_project(project_folder)
+    assert ras8.description and ras8.projection and ras8.default_terrain  # something to leak
+    bare = tmp_path / "Bare"
+    _touch(bare / "Bare.ras", b"<Project />")
+    _touch(bare / "Geometries" / "G.h5")
+
+    reused = init_ras8_project(bare, ras_object=ras8)
+    fresh = init_ras8_project(bare)
+    assert reused is ras8
+    assert set(vars(reused)) == set(vars(fresh))
+    for name, expected in vars(fresh).items():  # every attribute, so a new one is covered
+        actual = getattr(reused, name)
+        if name.endswith("_df"):
+            assert actual.equals(expected), name
+        else:
+            assert actual == expected, name
+    assert reused.description is None and reused.projection_type is None and reused.projection is None
+    assert reused.default_terrain is None
+    assert reused.geom_df.loc[0, "terrain_name"] is None  # the old default terrain is not applied
+
+
+def test_refresh_drops_elements_removed_from_the_project_file(project_folder: Path):
+    ras8 = init_ras8_project(project_folder)
+    ras8.prj_file.write_text("<Project />", encoding="utf-8")
+    ras8.refresh()
+    assert (ras8.description, ras8.projection_type, ras8.projection, ras8.default_terrain) == (None,) * 4
+    assert ras8.plan_associations == {} and ras8.geometry_associations == {}
+
+    ras8.prj_file.write_text("not xml", encoding="utf-8")
+    with pytest.raises(Exception, match="syntax error"):
+        init_ras8_project(project_folder, ras_object=ras8)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        ras8.check_initialized()
+
+
 @pytest.mark.parametrize(
     ("schema", "attr"),
     [("ras8_files", "files_df"), ("ras8_plan_df", "plan_df"), ("ras8_geom_df", "geom_df")],
@@ -168,6 +206,16 @@ def test_get_version_runs_through_ras8cli(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(Ras8Cli, "run", staticmethod(run))
     assert Ras8Install.get_version(exe, timeout=5) == f"{SUPPORTED_BUILD}-dev"
     assert calls == [(["--version"], {"ras_exe": exe, "timeout": 5, "check": False})]
+
+
+def test_only_the_version_probe_has_a_default_time_limit():
+    limited = {}
+    for cls in (Ras8Cli, Ras8Cmdr, Ras8Examples, Ras8Install):
+        for name, member in inspect.getmembers(cls, inspect.isfunction):
+            parameter = inspect.signature(member).parameters.get("timeout")
+            if parameter is not None and parameter.default not in (None, inspect.Parameter.empty):
+                limited[f"{cls.__name__}.{name}"] = parameter.default
+    assert limited == {"Ras8Install.get_version": 60.0}
 
 
 # --------------------------------------------------------------- Ras8Cli
@@ -256,6 +304,7 @@ def _live_install():
         return None
 
 
+@pytest.mark.real_ras
 @pytest.mark.skipif(_live_install() is None, reason="No Ras8 install found")
 def test_live_version_and_help():
     assert Ras8Install.get_version().startswith(SUPPORTED_BUILD)

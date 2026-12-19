@@ -22,7 +22,7 @@ beta. Only `Ras8Install.SUPPORTED_BUILD` (currently `0.1.0.5048`, HEC's
 2. Re-read the help tree (`Ras8Cli.help(...)` for every group and command)
    and change wrappers to the new forms. Delete the old forms; do not keep
    compatibility paths for earlier builds.
-3. Re-run the live test (`RAS_COMMANDER_RUN_RAS8_LIVE=1`).
+3. Re-run the live tests (`RAS_COMMANDER_RUN_RAS8_LIVE=1`, marker `real_ras`).
 
 The subpackage is not exported from the top-level `ras_commander` namespace.
 
@@ -64,11 +64,18 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   `compute_project()` wraps `project solve` and reports one result per plan.
   Solver failures return `success=False` with `error`, `failed_steps`, and
   the raw `commands`; argument errors, a missing install, and timeouts raise.
+  Ras8 can exit 0 without writing a file, so `compute_plan()` renames an
+  existing result to `<name>.h5.previous-<N>` before the solve: a file at the
+  target afterwards was written by this run. The earlier result is never
+  deleted; it is renamed back when the run writes nothing. `result_name` must
+  be a plain file name. Keep both rules when changing the compute path.
 - `Ras8Results` - reads result `.h5` files without HEC software:
   `get_result_summary`, `get_output_times`, `get_flow_areas`,
   `get_mesh_cells` / `get_mesh_faces` (optional geometry),
   `get_mesh_timeseries` and `get_mesh_max` for `depth`, `water_surface`,
-  and `velocity`, `get_cell_statistics` (Ras8's own summary table), and
+  and `velocity`, `get_cell_statistics` (Ras8's own summary table; refuses a
+  result with several flow areas, because the table does not say which columns
+  belong to which area), and
   `get_culvert_barrels` / `get_culvert_timeseries`. Methods accept a path or
   a `Ras8ComputeResult`. The module docstring records the layout read; any
   other layout raises `Ras8ResultLayoutError`. Every read goes through the
@@ -76,11 +83,12 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
   and maxima use the shared bounded reduction (`fast_results`), so
   `RAS_COMMANDER_FAST_HDF` applies as for the `Hdf*` classes with h5py as
   the reference. `tests/test_ras8_results.py` checks every reader is
-  identical under h5py, auto, and native; its `NATIVE_GAPS` lists readers the
-  engine still refuses (none on ras-commander-fast-hdf 0.5.2, which added the
-  culvert barrel table, `fast_hdf.ras8_face_lines` for face geometry, and
-  `temporal_reduce(magnitude=True)` for velocity maxima; older engines fall
-  back to h5py and Python in `auto`).
+  identical under h5py, auto, and native. Native-only reads need
+  ras-commander-fast-hdf 0.5.2, which added the culvert barrel table,
+  `fast_hdf.ras8_face_lines` for face geometry, and
+  `temporal_reduce(magnitude=True)` for velocity maxima. The package
+  requirement stays at `>=0.5.0`: older engines fall back to h5py and Python
+  in `auto`, with the same values.
 - `Ras8Prj` / `init_ras8_project()` - the Ras8 counterparts of `RasPrj` /
   `init_ras_project()`. Read the `.ras` XML and inventory `.h5` layers into
   `files_df`, `plan_df`, and `geom_df` without HEC software. Attribute names
@@ -140,6 +148,8 @@ The subpackage is not exported from the top-level `ras_commander` namespace.
 
 ## Rules
 
+- No default wall-clock limits on compute, map, migration or download calls.
+  `Ras8Install.get_version()` keeps 60 s because it only runs `--version`.
 - Never launch Ras8 executables outside `Ras8Cli`. Add a wrapper method
   when a new command is needed, using the form shown by `--help` on the
   supported build.

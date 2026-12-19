@@ -131,12 +131,17 @@ class Ras8Prj:
                 resolution to ``Ras8Install`` at call time.
             prj_file: Explicit ``.ras`` file when the folder is ambiguous.
         """
-        self.prj_file = self.find_ras8_prj(prj_file or project_folder)
+        prj_path = self.find_ras8_prj(prj_file or project_folder)
+        # From here a failure leaves the object uninitialized, not half-loaded.
+        self.initialized = False
+        self.files_df = _frame([], FILES_COLUMNS)
+        self.plan_df = _frame([], PLAN_COLUMNS)
+        self.geom_df = _frame([], GEOMETRY_COLUMNS)
+        self._reset_project_xml()
+        self.prj_file = prj_path
         self.project_folder = self.prj_file.parent
         self.project_name = self.prj_file.stem
         self.ras8_exe_path = Path(ras8_exe_path) if ras8_exe_path else None
-        self.plan_associations = {}
-        self.geometry_associations = {}
         self._parse_project_xml()
         self._load_project_data()
         self.initialized = True
@@ -170,8 +175,18 @@ class Ras8Prj:
             raise ValueError(f"More than one {PROJECT_EXTENSION} file in {path}: {[m.name for m in matches]}")
         return matches[0]
 
+    def _reset_project_xml(self) -> None:
+        """Clear every attribute read from the ``.ras`` file; its elements are optional."""
+        self.description = None
+        self.projection_type = None
+        self.projection = None
+        self.default_terrain = None
+        self.plan_associations = {}
+        self.geometry_associations = {}
+
     def _parse_project_xml(self) -> None:
         root = ET.parse(self.prj_file).getroot()
+        self._reset_project_xml()
         project = root if root.tag.lower() == "project" else _child(root, "Project")
         if project is None:
             logger.warning("No <Project> element in %s", self.prj_file)
@@ -237,8 +252,6 @@ class Ras8Prj:
     def refresh(self) -> None:
         """Re-read the ``.ras`` file and rebuild the DataFrames from disk."""
         self.check_initialized()
-        self.plan_associations = {}
-        self.geometry_associations = {}
         self._parse_project_xml()
         self._load_project_data()
 

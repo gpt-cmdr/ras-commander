@@ -37,7 +37,7 @@ with h5py as the reference, the same policy as the ``Hdf*`` classes:
 refusal), ``h5py``, or ``native`` (refusals raise ``FastHdfError``). Maxima use
 the shared bounded reduction (``ras_commander.fast_results``): values reduce
 as ``float32``, NaN and infinity are missing samples (maximum NaN, time NaT),
-and ties keep the first output time. Engine 0.5.2 reads everything natively,
+and ties keep the first output time. Engine 0.5.2 and later read everything natively,
 including the culvert barrel table, face lines and velocity-magnitude maxima;
 with an older engine those fall back to h5py and Python (``auto``).
 """
@@ -420,14 +420,41 @@ class Ras8Results:
     @log_call
     def get_cell_statistics(result: ResultInput, flow_area: Optional[str] = None, block: str = BASE_BLOCK) -> pd.DataFrame:
         """Return Ras8's own per-cell summary table, one column per statistic
-        (``Cell Max Depth`` on the supported build), indexed by ``cell_id``."""
+        (``Cell Max Depth`` on the supported build), indexed by ``cell_id``.
+
+        Ras8 stores one table per output block and does not record which
+        columns belong to which flow area, so this reads results with one 2D
+        flow area only.
+
+        Args:
+            flow_area: Name of the flow area; optional, and checked when given.
+            block: Output block (default ``Base Output``).
+
+        Raises:
+            ValueError: ``flow_area`` is not in the result.
+            Ras8ResultLayoutError: The result has several flow areas, or the
+                table does not have one column per cell. Use
+                :meth:`get_mesh_max` per flow area instead.
+        """
         with h5py.File(Ras8Results._path(result), "r") as handle:
-            Ras8Results._area(handle, flow_area)
+            areas = Ras8Results._area_names(handle)
+            if flow_area is not None:
+                Ras8Results._area(handle, flow_area)
+            if len(areas) != 1:
+                raise Ras8ResultLayoutError(
+                    f"Cell Statistics does not say which cells belong to which of the flow areas {areas}. "
+                    "Use get_mesh_max(result, 'depth', flow_area) for one area."
+                )
+            cells = len(Ras8Results._cell_minimum(handle, areas[0]))
             stats = Ras8Results._require(Ras8Results._block(handle, block), "Summary/Cell Statistics")
             names = [_text(name) for name in _attrs(stats).get("Row Value", [])]
             values = _read(stats)
         if len(names) != values.shape[0]:
             raise Ras8ResultLayoutError("Cell Statistics 'Row Value' does not match its rows.")
+        if values.shape[1] != cells:
+            raise Ras8ResultLayoutError(
+                f"Cell Statistics has {values.shape[1]} columns for the {cells} cells of {areas[0]!r}."
+            )
         return pd.DataFrame(values.T, columns=names, index=pd.Index(np.arange(values.shape[1]), name="cell_id"))
 
     @staticmethod

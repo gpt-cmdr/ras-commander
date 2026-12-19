@@ -186,6 +186,7 @@ def _live_install():
 
 
 @pytest.mark.integration
+@pytest.mark.real_ras
 @pytest.mark.network
 @pytest.mark.skipif(
     os.environ.get("RAS_COMMANDER_RUN_RAS8_LIVE") != "1" or _live_install() is None,
