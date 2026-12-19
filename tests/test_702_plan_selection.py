@@ -393,6 +393,74 @@ def test_active_project_launch_is_refused_before_mutation(tmp_path, monkeypatch)
     _assert_pristine(prj)
 
 
+def test_restore_refusal_names_matched_and_uninspectable_processes(tmp_path, monkeypatch):
+    # Issue #996: the refusal did not say which process blocked the restore.
+    import psutil
+
+    prj = _write_project(tmp_path)
+    transaction = single_plan.SinglePlanProjectTransaction(prj, "03")
+    transaction.apply()
+
+    class Process:
+        def __init__(self, pid, name, arguments):
+            self.pid, self.info, self._arguments = pid, {"pid": pid, "name": name}, arguments
+
+        def cmdline(self):
+            if self._arguments is None:
+                raise psutil.AccessDenied(self.pid)
+            return self._arguments
+
+        def cwd(self):
+            return None
+
+    # The foreign session comes first: it must not hide the later match.
+    processes = [
+        Process(900001, "Ras.exe", None),
+        Process(900002, "RasUnsteady.exe", ["RasUnsteady.exe", str(prj.with_suffix(".p03"))]),
+        Process(900003, "Ras.exe", ["Ras.exe", str(tmp_path / "Other.prj")]),
+        Process(900004, "notepad.exe", None),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: iter(processes))
+    monkeypatch.setattr(single_plan, "_process_session_id", {900001: 1}.get)
+
+    blockers, complete = single_plan.active_project_launches(prj)
+    assert complete is False
+    assert blockers == [
+        "Ras.exe (pid 900001) [session 1; could not be inspected, so its project is unknown]",
+        "RasUnsteady.exe (pid 900002) [session unavailable; matched the project]",
+    ]
+    outcome = transaction.restore(
+        owned_quiescent=False,
+        blocking_detail=single_plan.describe_launch_blockers(blockers, complete),
+    )
+
+    assert outcome.ok is False
+    assert all(blocker in outcome.detail for blocker in blockers)
+    assert "process inventory is incomplete" in outcome.detail
+    assert prj.read_bytes() == FILTERED_BYTES
+    assert transaction.backup_path.read_bytes() == PROJECT_BYTES
+    assert transaction.claim_path.exists()
+
+    # An uninspectable process still refuses a new launch.
+    with pytest.raises(single_plan.SinglePlanProjectError) as excinfo:
+        single_plan.SinglePlanProjectTransaction(prj, "03").apply()
+    assert excinfo.value.kind == "inventory_incomplete"
+
+
+def test_launch_blocker_description_covers_an_unreadable_process_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(single_plan, "_engine_process_records", lambda: None)
+    result = single_plan.active_project_launches(tmp_path / "Demo.prj")
+    assert result == ([], False)
+    assert "no blocking process could be named" in single_plan.describe_launch_blockers(*result)
+    assert single_plan.describe_launch_blockers([], True) == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows session IDs")
+def test_process_session_id_reads_this_process():
+    assert isinstance(single_plan._process_session_id(os.getpid()), int)
+    assert single_plan._process_session_id(0xFFFFFFF0) is None
+
+
 def test_restoration_failure_keeps_backup_and_claim_with_recovery_path(tmp_path, monkeypatch):
     prj = _write_project(tmp_path)
     transaction = single_plan.SinglePlanProjectTransaction(prj, "03")
