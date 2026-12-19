@@ -9,6 +9,20 @@ alone does not identify a development checkout.
 
 ### 0.127.0 — 2026-12-14
 
+- **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
+  When RasProcess fails while writing the geometry or event conditions, for
+  example gridded DSS precipitation in a project with no projection, HEC-RAS
+  6.4.1 leaves a partial plan HDF whose compute messages are the only record
+  of the cause (`Error: No projection set, so HEC-RAS cannot reproject these
+  DSS rasters. ...`, then `Error processing event conditions`). The console
+  log and `.bco` file do not contain it, so a failed run reported only a
+  partial plan HDF. The error lines of those messages are now returned in
+  `execution_details["preprocess_errors"]`, appended to `failure_detail`
+  (`ComputeResult.failure_reason`) and logged at ERROR, and
+  `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
+  `result_completion` stage. Only runs that already failed are affected.
+  `ResultsParser.preprocessing_failure()` extracts them.
+
 - **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
   RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
   connectivity, and retries the affected plan once after validating the repair.
