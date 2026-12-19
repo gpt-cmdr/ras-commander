@@ -53,6 +53,11 @@ alone does not identify a development checkout.
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
 
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
 - **The Controller watchdog no longer refuses a run on a loaded host.**
   `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
   start and identify itself, and otherwise did not start the computation. It
