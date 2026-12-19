@@ -9,6 +9,7 @@ IMPLEMENTATION STATUS: ✓ FULLY IMPLEMENTED
 
 import subprocess
 import shutil
+import stat
 import time
 import uuid
 import urllib.request
@@ -36,7 +37,12 @@ from ..RasCurrency import RasCurrency
 from ..RasPlan import RasPlan
 from ..RasPrj import _matching_copied_prj_file
 from ..RasUtils import RasUtils
-from .._single_plan_project import SinglePlanProjectTransaction, single_plan_project_required
+from .._single_plan_project import (
+    SinglePlanProjectError,
+    _write_file_atomically,
+    filter_project_declaration,
+    single_plan_project_required,
+)
 from ..geom import GeomPreprocessor
 from ..fast_hdf import release_native_sessions
 
@@ -564,6 +570,35 @@ def execute_psexec_plan(
             staged_ras = copy(ras_obj)
             staged_ras.prj_file = prj_file
             staged_ras.set_current_plan(plan_number)
+        # HEC-RAS 7.0.2+ ignores the plan argument and computes every listed
+        # plan. The staged project is a disposable worker copy whose .prj is
+        # never copied back, so declare only the requested plan in it. PsExec
+        # runs this pathname on the worker host. A controller file at the same
+        # path proves nothing about the remote bytes, so decide from the
+        # release folder alone, without the patched-executable exemption.
+        if single_plan_project_required(
+            ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
+        ):
+            try:
+                filtered_prj, summary = filter_project_declaration(
+                    prj_file.read_bytes(), plan_number, project_name=prj_file.name
+                )
+                # The staged copy inherits a read-only source attribute.
+                _write_file_atomically(
+                    prj_file, filtered_prj, stat.S_IMODE(prj_file.stat().st_mode)
+                )
+            except (SinglePlanProjectError, OSError) as e:
+                logger.error(
+                    "Could not expose plan %s as the only staged project plan: %s",
+                    plan_number,
+                    e,
+                )
+                return False
+            logger.debug(
+                "Staged project declares only %s (hid %s)",
+                summary["exposed_plan"],
+                ", ".join(summary["removed_plan_entries"]) or "nothing",
+            )
         prj_file_local = convert_unc_to_local_path(str(prj_file), worker.share_path, worker.worker_folder)
         plan_file_local = convert_unc_to_local_path(str(plan_file), worker.share_path, worker.worker_folder)
 
@@ -633,23 +668,11 @@ def execute_psexec_plan(
         # and verification phase, not merely after the PsExec parent returns.
         result_complete = False
         original_plan = None
-        single_plan_guard = None
         execution_deadline = (
             time.monotonic() + worker.max_runtime_minutes * 60
         )
         try:
             if force_geompre:
-                # PsExec runs this pathname on the worker host. A controller
-                # file at the same path proves nothing about the remote bytes,
-                # so decide from the release folder alone, without the
-                # patched-executable exemption.
-                if single_plan_project_required(
-                    ras_version=PureWindowsPath(str(worker.ras_exe_path)).parent.name,
-                ):
-                    single_plan_guard = SinglePlanProjectTransaction(
-                        prj_file, plan_number, launch_owner="execute_psexec_plan",
-                    )
-                    single_plan_guard.apply()
                 original_plan = plan_file.read_bytes()
                 RasPlan._update_geom_preprocessor_file(
                     plan_file, run_htab=-1, use_ib_tables=0,
@@ -724,14 +747,8 @@ def execute_psexec_plan(
                 return False
         finally:
             safe_to_restore = result_complete or not psexec_launch_attempted
-            try:
-                if original_plan is not None and safe_to_restore:
-                    GeomPreprocessor._restore_plan_file(plan_file, original_plan)
-            finally:
-                if single_plan_guard is not None and single_plan_guard.applied:
-                    restored = single_plan_guard.restore(owned_quiescent=safe_to_restore)
-                    if not restored.ok and safe_to_restore:
-                        raise RuntimeError(restored.detail)
+            if original_plan is not None and safe_to_restore:
+                GeomPreprocessor._restore_plan_file(plan_file, original_plan)
             if result_complete:
                 # Run only after result waiting/verification confirms the
                 # asynchronous solver reached a completed output state.

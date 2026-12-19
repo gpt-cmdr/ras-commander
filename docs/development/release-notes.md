@@ -7,6 +7,18 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **The HEC-RAS single-plan guard now covers every PsExec launch and stays on
+  for releases after 7.0.2.** HEC-RAS 7.0.2 `Ras.exe -c` computes every plan
+  listed in the project. The PsExec worker previously applied the guard only with
+  `force_geompre=True`. It now declares only the requested plan in the staged
+  project copy for every launch; that `.prj` is never copied back. The guard
+  now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a release
+  is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honoring the requested
+  plan; before, it applied to exactly 7.0.2. Releases through 7.0.1 are
+  unchanged.
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
