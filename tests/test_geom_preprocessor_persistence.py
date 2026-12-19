@@ -1136,9 +1136,12 @@ class _FailingProjectRestore:
     def apply(self):
         return None
 
-    def restore(self, *, owned_quiescent=True):
+    def restore(self, *, owned_quiescent=True, blocking_detail=""):
         self.owned_quiescent = owned_quiescent
-        return SimpleNamespace(ok=False, detail="injected project restore failure")
+        return SimpleNamespace(
+            ok=False,
+            detail=f"injected project restore failure {blocking_detail}".rstrip(),
+        )
 
     def to_dict(self):
         return {"applied": True, "restored": False}
@@ -1171,6 +1174,7 @@ def test_plan_restore_is_deferred_while_engines_remain_active(tmp_path, monkeypa
     result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
     assert not result.success
     assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "Ras.exe PID 999" in result.error
     assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in result.error
     assert result.completion_contract["plan_restored"] is False
     assert (
