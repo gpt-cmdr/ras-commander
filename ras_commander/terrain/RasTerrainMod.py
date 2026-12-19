@@ -69,6 +69,7 @@ from ..Decorators import log_call
 from .._gdal_runtime import (
     configure_hecras_gdal_runtime,
     configure_rasmapper_gdal_bridge,
+    preserved_gdal_process_environment,
 )
 from ..LoggingConfig import get_logger
 
@@ -275,23 +276,26 @@ class RasTerrainMod:
         ras_path = RasTerrainMod._find_hecras_path()
         RasTerrainMod._ras_path = ras_path
 
-        try:
-            configure_rasmapper_gdal_bridge(ras_path)
-        except (FileNotFoundError, RuntimeError) as exc:
-            raise RuntimeError(
-                f"Failed to initialize HEC-RAS GDAL runtime from {ras_path}: {exc}"
-            ) from exc
+        # HEC-RAS GDAL environment is needed only while the assembly loads;
+        # restore it so later GDAL/PROJ bindings keep their own PROJ data.
+        with preserved_gdal_process_environment():
+            try:
+                configure_rasmapper_gdal_bridge(ras_path)
+            except (FileNotFoundError, RuntimeError) as exc:
+                raise RuntimeError(
+                    f"Failed to initialize HEC-RAS GDAL runtime from {ras_path}: {exc}"
+                ) from exc
 
-        # Load RasMapperLib.dll
-        try:
-            dll_path = ras_path / "RasMapperLib.dll"
-            clr.AddReference(str(dll_path))
-            logger.info("RasMapperLib.dll loaded")
-            logger.debug("RasMapperLib.dll path: %s", dll_path)
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to load RasMapperLib.dll from {ras_path}: {e}"
-            )
+            # Load RasMapperLib.dll
+            try:
+                dll_path = ras_path / "RasMapperLib.dll"
+                clr.AddReference(str(dll_path))
+                logger.info("RasMapperLib.dll loaded")
+                logger.debug("RasMapperLib.dll path: %s", dll_path)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to load RasMapperLib.dll from {ras_path}: {e}"
+                )
 
         RasTerrainMod._initialized = True
 

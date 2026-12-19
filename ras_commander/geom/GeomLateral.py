@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from geopandas import GeoDataFrame
     from shapely.geometry.base import BaseGeometry
 
-from .._ras_text import _write_ras_text
+from .._ras_text import _replace_ras_bytes, _write_ras_text
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from .GeomParser import GeomParser
@@ -962,13 +962,18 @@ class GeomLateral:
     def _find_connection_block(lines: List[str], connection_name: str):
         """Return the connection block matching a stripped or raw connection name."""
         for start_idx, end_idx, block_lines, header_data in GeomLateral._iter_connection_blocks(lines):
-            if (
-                header_data['Name'] == connection_name
-                or header_data['RawName'] == connection_name
-                or header_data['RawName'].strip() == connection_name.strip()
-            ):
+            if GeomLateral._connection_name_matches(header_data, connection_name):
                 return start_idx, end_idx, block_lines, header_data
         return None
+
+    @staticmethod
+    def _connection_name_matches(header_data: Dict[str, Any], connection_name: str) -> bool:
+        """True when a parsed connection header carries ``connection_name``."""
+        return (
+            header_data['Name'] == connection_name
+            or header_data['RawName'] == connection_name
+            or header_data['RawName'].strip() == connection_name.strip()
+        )
 
     @staticmethod
     def _stamp_connection(lines: List[str], start: int) -> None:
@@ -1327,6 +1332,260 @@ class GeomLateral:
         except Exception as e:
             logger.error(f"Error reading lateral structures: {str(e)}")
             raise IOError(f"Failed to read lateral structures: {str(e)}")
+
+    # Records that end a lateral structure node block. The last node of the
+    # last reach can be followed directly by end-of-file geometry settings.
+    LATERAL_BLOCK_TERMINATORS = (
+        *CONNECTION_BLOCK_TERMINATORS,
+        "Reach=",
+        "BreakLine Name=",
+        "Stream Node=",
+        "Use User Specified Reach Order=",
+        "User Specified Reach Order=",
+        "GIS Ratio Cuts To Invert=",
+        "GIS Limit At Bridges=",
+        "Composite Channel Slope=",
+    )
+    # Keyed records that belong to a Type 6 lateral structure node.
+    LATERAL_RECORD_PREFIXES = ("Node ", "Lateral Weir ", "LW ")
+
+    @staticmethod
+    def _validate_lateral_block(block: List[str], station: str) -> None:
+        """Raise unless every line after a Type 6 header is lateral-structure grammar.
+
+        The block extent comes from a terminator list. This check proves the
+        extent: an unrecognized record means the list missed a top-level record,
+        so nothing is deleted.
+        """
+        in_description = False
+        in_gate_table = False
+        for line in block:
+            text = line.rstrip("\r\n")
+            if in_description:
+                in_description = not text.startswith("END DESCRIPTION")
+                continue
+            if text.startswith("BEGIN DESCRIPTION"):
+                in_description = True
+                continue
+            if not text.strip() or text[:1] in " -.0123456789":
+                continue  # blank separator or fixed-width data row
+            if text.startswith("LW Gate Name"):
+                in_gate_table = True
+                continue
+            if text.startswith(GeomLateral.LATERAL_RECORD_PREFIXES):
+                in_gate_table = False
+                continue
+            if in_gate_table and "," in text and "=" not in text:
+                continue  # gate definition row under its LW Gate Name header
+            raise ValueError(
+                f"Lateral station {station} is followed by unrecognized record "
+                f"{text[:60]!r}; refusing to infer the block extent"
+            )
+        if in_description:
+            raise ValueError(f"Lateral station {station} has an unterminated description")
+
+    @staticmethod
+    def _read_model_lines(path: Path) -> Tuple[List[bytes], List[str]]:
+        """Return exact byte lines and their record text for a plan or flow file.
+
+        Text is lossless except that description lines are blank, so free text
+        is never read as a record. Both lists share line indices.
+        """
+        from ._node_delete import visible_model_texts
+
+        raw_lines = path.read_bytes().splitlines(keepends=True)
+        texts = [
+            line.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
+            for line in raw_lines
+        ]
+        return raw_lines, visible_model_texts(texts, path)
+
+    @staticmethod
+    def _plans_for_geometry(geom_file: Path) -> List[Tuple[Path, Optional[Path]]]:
+        """Return ``(plan_file, unsteady_file)`` for sibling plans bound to a geometry."""
+        extension = geom_file.suffix[1:].lower()
+        plans = []
+        for plan_path in sorted(geom_file.parent.glob(f"{geom_file.stem}.[pP][0-9][0-9]")):
+            if not plan_path.is_file():
+                continue
+            geom_ref = flow_ref = None
+            for text in GeomLateral._read_model_lines(plan_path)[1]:
+                key, separator, value = text.partition("=")
+                if not separator:
+                    continue
+                if key == "Geom File":
+                    geom_ref = value.strip().lower()
+                elif key == "Flow File":
+                    flow_ref = value.strip()
+            if geom_ref != extension:
+                continue
+            unsteady = None
+            if flow_ref and flow_ref[:1].lower() == "u":
+                unsteady = geom_file.parent / f"{geom_file.stem}.{flow_ref}"
+            plans.append((plan_path, unsteady))
+        return plans
+
+    @staticmethod
+    @log_call
+    def delete_lateral_structures(
+        geom_file: Union[str, Path],
+        river: str,
+        reach: str,
+        stations: Sequence[str],
+    ) -> Path:
+        """Remove Type 6 lateral weir blocks from one river reach.
+
+        Every line between a removed node header and the next node, reach, or
+        top-level geometry record must be a lateral-structure record. Otherwise
+        the method raises without writing.
+
+        The method reads the plan files beside the geometry that share its
+        project name and use this geometry. It refuses the deletion when an
+        unsteady flow file referenced by one of those plans has a boundary
+        condition at a removed lateral. Remove that boundary first. After the
+        geometry write succeeds and is rechecked, the method removes plan
+        breach blocks at the removed stations. Plan bytes outside those blocks
+        are preserved, and each edited plan receives a unique ``.bak`` backup.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text. The written
+        file must equal the expected lines exactly, or the original is
+        restored and ``IOError`` is raised.
+
+        Reinitialize any loaded project to refresh its geometry metadata, and
+        preprocess the geometry again before computing.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            river: Exact river name.
+            reach: Exact reach name.
+            stations: Unique river station identifiers as strings.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: A station is missing, ambiguous, lacks a lateral weir
+                block, contains an unrecognized record, or is referenced by an
+                unsteady flow boundary condition, or a description is
+                unterminated.
+            IOError: The written geometry differs from the expected lines (the
+                original is restored).
+        """
+        if isinstance(stations, str) or not stations or any(
+            not isinstance(station, str) or not station.strip() for station in stations
+        ):
+            raise ValueError("Supply nonempty lateral station identifiers as a sequence of strings")
+        requested = set(stations)
+        if len(requested) != len(stations):
+            raise ValueError("Supply unique lateral station identifiers")
+
+        path = Path(geom_file)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
+        from ._node_delete import visible_records, write_geometry_exactly
+
+        # Description text is never read as records (it is blanked, indices kept).
+        visible = visible_records(lines, path)
+        found = GeomLateral._find_lateral_blocks(visible, river, reach, requested)
+        if missing := requested.difference(found):
+            raise ValueError(f"Lateral station(s) absent in {river}/{reach}: {sorted(missing)}")
+
+        # Collect every external reference before writing anything.
+        plans = GeomLateral._plans_for_geometry(path)
+        boundaries = []
+        for unsteady in sorted({u for _, u in plans if u is not None and u.is_file()}):
+            for number, text in enumerate(GeomLateral._read_model_lines(unsteady)[1], 1):
+                if not text.startswith("Boundary Location="):
+                    continue
+                parts = [part.strip() for part in text.split("=", 1)[1].split(",")]
+                if parts[:2] == [river, reach] and requested.intersection(parts[2:4]):
+                    boundaries.append(f"{unsteady.name} line {number}")
+        if boundaries:
+            raise ValueError(
+                f"Unsteady boundary conditions reference lateral station(s) {sorted(requested)} "
+                f"in {river}/{reach}: {'; '.join(boundaries)}. Remove them before deleting "
+                "the lateral structures."
+            )
+        from ..RasBreach import RasBreach
+
+        plan_edits = []
+        for plan_path, _ in plans:
+            raw_lines, texts = GeomLateral._read_model_lines(plan_path)
+            spans = [
+                (block.start_index, block.end_index)
+                for block in RasBreach._parse_breach_blocks(texts)
+                if (block.location.river, block.location.reach) == (river, reach)
+                and block.location.station in requested
+            ]
+            if spans:
+                for start, end in sorted(spans, reverse=True):
+                    del raw_lines[start:end]
+                plan_edits.append((plan_path, b"".join(raw_lines), len(spans)))
+
+        for start, end in sorted(found.values(), reverse=True):
+            del lines[start:end]
+        backup = write_geometry_exactly(path, lines)
+
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            written_lines = visible_records(stream.readlines(), path)
+        remaining = GeomLateral._find_lateral_blocks(written_lines, river, reach, requested)
+        if remaining:
+            GeomParser.rollback_geometry(path, backup)
+            raise IOError(f"Geometry write did not remove lateral station(s) {sorted(remaining)}")
+
+        written = []
+        try:
+            for plan_path, data, count in plan_edits:
+                plan_backup = GeomParser.create_backup(plan_path)
+                _replace_ras_bytes(plan_path, data)
+                written.append((plan_path, plan_backup))
+                logger.info(
+                    "Removed %d breach block(s) from %s (backup %s)",
+                    count, plan_path.name, plan_backup.name,
+                )
+        except Exception:
+            for plan_path, plan_backup in written:
+                _replace_ras_bytes(plan_path, plan_backup.read_bytes())
+            GeomParser.rollback_geometry(path, backup)
+            raise
+        return backup
+
+    @staticmethod
+    def _find_lateral_blocks(
+        lines: List[str], river: str, reach: str, requested: set
+    ) -> Dict[str, Tuple[int, int]]:
+        """Locate validated Type 6 blocks for the requested stations in one reach."""
+        station_key = "Type RM Length L Ch R"
+        station_prefix = f"{station_key} ="
+        reach_terminators = GeomLateral.LATERAL_BLOCK_TERMINATORS
+        block_terminators = (*reach_terminators, "Reach XS=", station_prefix)
+        found = {}
+        within_reach = False
+        for index, line in enumerate(lines):
+            location = GeomParser.extract_river_reach(line)
+            if location is not None:
+                within_reach = location == (river, reach)
+            elif line.startswith(reach_terminators):
+                within_reach = False
+            elif within_reach and line.startswith(station_prefix):
+                fields = GeomParser.extract_comma_list(line, station_key)
+                if len(fields) < 2 or fields[1] not in requested:
+                    continue
+                station = fields[1]
+                if fields[0] != "6" or station in found:
+                    raise ValueError(f"Expected one Type 6 lateral at station {station}")
+                end = next(
+                    (i for i in range(index + 1, len(lines)) if lines[i].startswith(block_terminators)),
+                    len(lines),
+                )
+                if not any(record.startswith("Lateral Weir ") for record in lines[index + 1:end]):
+                    raise ValueError(f"Missing lateral weir records at station {station}")
+                GeomLateral._validate_lateral_block(lines[index + 1:end], station)
+                found[station] = index, end
+        return found
 
     @staticmethod
     @log_call
@@ -2515,6 +2774,20 @@ class GeomLateral:
         """
         Remove a connection block entirely from a geometry file.
 
+        References are checked before anything is written. The method reads the
+        plan files beside the geometry that share its project name and use this
+        geometry, and the unsteady flow files those plans reference. It raises
+        when an unsteady ``Boundary Location=`` names the connection in its
+        structure field (remove it with :meth:`RasUnsteady.delete_boundary`) or
+        a plan ``Breach Loc=`` names it. Plan and unsteady files are not edited.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text, including
+        bytes that are not UTF-8. The written file must equal the expected
+        lines exactly, or the original is restored and ``IOError`` is raised.
+
         Parameters:
             geom_file: Path to geometry file
             connection_name: Connection name to delete
@@ -2525,25 +2798,38 @@ class GeomLateral:
 
         Raises:
             FileNotFoundError: If geometry file doesn't exist
-            ValueError: If connection not found
+            ValueError: If the connection is not found or not unique, a
+                description is unterminated, or a plan or unsteady flow record
+                references the connection
+            IOError: If the write fails or differs from the expected lines
         """
+        from ._node_delete import visible_records, write_geometry_exactly
+
         geom_file = Path(geom_file)
 
         if not geom_file.exists():
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            with open(geom_file, 'r', encoding='utf-8', errors='replace') as f:
+            with open(geom_file, 'r', encoding='utf-8', errors='surrogateescape') as f:
                 lines = f.readlines()
 
-            block = GeomLateral._find_connection_block(lines, connection_name)
-            if block is None:
+            # Description text is never read as records (it is blanked, indices kept).
+            visible = visible_records(lines, geom_file)
+            matches = [
+                block for block in GeomLateral._iter_connection_blocks(visible)
+                if GeomLateral._connection_name_matches(block[3], connection_name)
+            ]
+            if not matches:
                 raise ValueError(f"Connection not found: {connection_name}")
+            if len(matches) > 1:
+                raise ValueError(f"Multiple connection blocks named {connection_name}")
+            start_idx, end_idx, _, header = matches[0]
 
-            start_idx, end_idx, _, _ = block
+            GeomLateral._raise_if_connection_referenced(geom_file, header['Name'])
+
             del lines[start_idx:end_idx]
-
-            return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
+            return write_geometry_exactly(geom_file, lines, create_backup=create_backup)
 
         except FileNotFoundError:
             raise
@@ -2552,6 +2838,34 @@ class GeomLateral:
         except Exception as e:
             logger.error(f"Error deleting connection: {str(e)}")
             raise IOError(f"Failed to delete connection: {str(e)}")
+
+    @staticmethod
+    def _raise_if_connection_referenced(geom_file: Path, name: str) -> None:
+        """Raise when a plan or unsteady file bound to the geometry names a connection.
+
+        The connection name is field 5 (index 4) of an unsteady
+        ``Boundary Location=`` and of a plan ``Breach Loc=``, as the HEC-RAS
+        example projects write them.
+        """
+        plans = GeomLateral._plans_for_geometry(geom_file)
+        files = [(plan, "Breach Loc") for plan, _ in plans]
+        files += [(unsteady, "Boundary Location")
+                  for unsteady in sorted({u for _, u in plans if u is not None and u.is_file()})]
+        references = []
+        for model_file, key in files:
+            for number, text in enumerate(GeomLateral._read_model_lines(model_file)[1], 1):
+                record, separator, payload = text.partition("=")
+                if not separator or record != key:
+                    continue
+                parts = [part.replace("\x00", "").strip() for part in payload.split(",")]
+                if parts[4:5] == [name]:
+                    references.append(f"{model_file.name} line {number}: {key}")
+        if references:
+            raise ValueError(
+                f"Plan or unsteady flow records reference connection {name!r}: "
+                f"{'; '.join(references)}. Remove them before deleting the connection "
+                "(RasUnsteady.delete_boundary for a boundary condition)."
+            )
 
     @staticmethod
     @log_call

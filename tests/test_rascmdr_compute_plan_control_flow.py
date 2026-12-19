@@ -1261,6 +1261,53 @@ def test_execution_end_stamp_precedes_terminal_checks_and_cleanup(
     assert ended - started < 0.4
 
 
+def test_compute_plan_reports_land_cover_association_lost_by_the_run(
+    monkeypatch, tmp_path, caplog
+):
+    """A run that rebuilds the geometry HDF without its land-cover link warns.
+
+    HEC-RAS can compile a geometry whose HDF was deleted into a new file with
+    no ``Land Cover Filename``; Manning's n then falls back to defaults.
+    """
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    geom_hdf = tmp_path / "TestProject.g01.hdf"
+    geom_hdf.unlink()
+    with h5py.File(geom_hdf, "w") as handle:
+        geometry = handle.create_group("Geometry")
+        geometry.attrs["Land Cover Filename"] = rb".\Land Classification\LandCover.hdf"
+        geometry.attrs["Land Cover Layername"] = b"LandCover"
+
+    class RebuildingPopen:
+        pid = 7655
+
+        def __init__(self, argv, **kwargs):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            geom_hdf.unlink()
+            with h5py.File(geom_hdf, "w") as handle:
+                handle.create_group("Geometry")
+            _write_synthetic_plan_result(ras_obj, "01")
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "Popen", RebuildingPopen)
+
+    with caplog.at_level(logging.WARNING):
+        result = RasCmdr.compute_plan(
+            "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+        )
+
+    assert result.success is True
+    record = result.execution_details["landcover_association"]
+    assert record["retained"] is False
+    assert record["geometry_hdf"] == "TestProject.g01.hdf"
+    assert record["landcover_layer"] == "LandCover"
+    assert "Land-cover association lost" in caplog.text
+
+
 def test_compute_plan_launch_uses_drive_preserving_resolved_paths(
     monkeypatch,
     tmp_path,
@@ -2716,7 +2763,8 @@ def test_compute_plan_treats_verified_hdf_after_launcher_error_as_success(
     ]
     assert result.results_df_row["plan_number"] == "01"
     assert len(async_wait_calls) == 1
-    assert async_wait_calls[0][1]["timeout_seconds"] == 7200.0
+    # No time limit when max_runtime is omitted.
+    assert async_wait_calls[0][1]["timeout_seconds"] is None
     assert async_wait_calls[0][1]["deadline_monotonic"] is None
     assert async_wait_calls[0][1]["max_runtime_seconds"] is None
     assert result.execution_details["launcher_returncode"] == 1
@@ -5084,3 +5132,48 @@ def test_compute_plan_missing_result_delivers_failed_exec_complete(
     assert result.success is False
     assert result.execution_details["failure_stage"] == "result_missing"
     assert callback.events == [("on_exec_complete", "01", False)]
+
+
+def test_compute_plan_refuses_legacy_bridge_conversion_in_noninteractive_session(
+    monkeypatch, tmp_path, caplog
+):
+    """Ras.exe would wait forever on the HEC-RAS 7 bridge-conversion modal."""
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    before = plan_path.read_bytes()
+    monkeypatch.setattr(
+        bridge,
+        "noninteractive_session_reason",
+        lambda: "the process runs in Windows session 0",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = RasCmdr.compute_plan(
+            "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+        )
+
+    assert result.success is False
+    assert calls["ran"] is False
+    assert plan_path.read_bytes() == before
+    assert bridge.LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE in caplog.text
+
+
+def test_compute_plan_runs_bridge_conversion_plan_in_interactive_session(
+    monkeypatch, tmp_path
+):
+    from ras_commander import _legacy_bridge_preflight as bridge
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    plan_path = tmp_path / "TestProject.p01"
+    plan_path.write_bytes(plan_path.read_bytes() + b"UNET Convert EG Bridges= 1" + bytes((13, 10)))
+    monkeypatch.setattr(bridge, "noninteractive_session_reason", lambda: None)
+
+    result = RasCmdr.compute_plan(
+        "01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False
+    )
+
+    assert result.success is True
+    assert calls["ran"] is True

@@ -58,7 +58,6 @@ def _plan(geometry_hdf, mesh_names):
             (v["filename_attr"], v["layer_attr"])
             for v in GEOMETRY_ASSOCIATION_FIELDS.values()
         ]
-        families.append(("Percent Impervious Filename", "Percent Impervious Layername"))
         for filename, layer in families:
             canonical = decode_hdf_attr(geometry.attrs.get(filename))
             if not canonical:

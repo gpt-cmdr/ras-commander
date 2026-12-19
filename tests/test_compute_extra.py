@@ -36,7 +36,7 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
         ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     )
     expected = [
-        "psutil>=5.6.6",
+        "psutil>=5.7.0",
         'pywin32>=227; sys_platform == "win32"',
     ]
     assert metadata["extras_require"]["compute"] == expected

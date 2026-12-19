@@ -44,6 +44,19 @@ class ResultsParser:
         "hec_ras_write_attribute_precheck_missing_geometry_layer": (
             r"^WRITE ATTR ERROR: ERROR: Geometry/[A-Za-z ]+ not found in WriteAttributePreCheck$"
         ),
+        # HEC-RAS reports a time-step coupling residual with its river, reach,
+        # and station even when the simulation continues to completion.
+        "hec_ras_1d_2d_coupling_flow_residual": (
+            r"^\d{2}[A-Z]{3}\d{4}\s+\d{2}:\d{2}:\d{2}\s+1D/2D Flow error\s+"
+            r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?\s+"
+            r"[^:\r\n]+\s+\d+(?:\.\d+)?\*?$"
+        ),
+        # HEC-RAS 6.4.1 banner after the run when a 2D bridge's flow went above or
+        # beyond its rating curve; the bridge names follow on their own lines and
+        # the simulation completes.  Results at those bridges deserve review.
+        "hec_ras_2d_bridge_rating_curve_extrapolated": (
+            r"^\*+\s*Error!\s*Extrapolated above/beyond 2D Bridge Rating Curve\s*\*+$"
+        ),
     }
 
     # Observed fatal records take precedence over generic metric exclusions.
@@ -55,6 +68,24 @@ class ResultsParser:
         "hec_ras_pipe_solution_unstable": (
             r"^Pipe Flow Solution went unstable in system:\s*\S.*$"
         ),
+        # HEC-RAS 7.0.2 contains these two literals. The intervening text
+        # has not been observed in a native compute record.
+        "hec_ras_unsteady_warmup_termination": (
+            r"^Simulation went unstable at: "
+            r"[^\r\n]*"
+            r"\(Simulation ended in warmup period\)$"
+        ),
+    }
+
+    # Records Ras.exe writes when RasProcess stops while preparing a plan
+    # (HEC-RAS 6.4.1), before any simulation runs. The plan HDF it leaves
+    # holds only these messages, which still end with a timing footer and a
+    # ``Complete Process`` record. The cause is in the error lines before
+    # the marker, for example ``Error: No projection set, so HEC-RAS cannot
+    # reproject these DSS rasters. ...``.
+    PREPROCESS_FAILURE_PATTERNS = {
+        "hec_ras_geometry_processing_failed": r"^Error Processing Geometry$",
+        "hec_ras_event_conditions_failed": r"^Error processing event conditions$",
     }
 
     # Configurable keyword sets for error/warning detection
@@ -110,6 +141,19 @@ class ResultsParser:
         r"\d+(?:\.\d+)?(?:[xX]|(?i:\s*sec(?:ond)?s?))?))?\s*$"
     )
 
+    # HEC-RAS opens the compute messages by echoing the user-supplied plan
+    # title and the plan file name, for example
+    # ``Plan: 'Automatic Calibration - Squared Error' (Manning'snCalibra.p03)``.
+    # That record is not a diagnostic, so its text is not scanned for error or
+    # warning keywords. The title may itself contain quotes or parentheses;
+    # the record must still end with a single parenthesized identifier.
+    _PLAN_HEADER_LINE = re.compile(r"^Plan:\s*'.*'\s*\([^()\r\n]+\)$")
+
+    @staticmethod
+    def _is_plan_header_line(line: str) -> bool:
+        """Return whether one stripped line is the echoed plan-title header."""
+        return ResultsParser._PLAN_HEADER_LINE.fullmatch(line) is not None
+
     @staticmethod
     def _has_complete_process_record(messages: str) -> bool:
         """Return whether messages contain an exact completion record."""
@@ -149,6 +193,11 @@ class ResultsParser:
                   ``details`` list. Words such as "cannot" in that record do
                   not make it an error; an explicit native failure line, such
                   as ``Geometry Writer Failed``, still does.
+
+        The ``Plan: '<title>' (<plan file>)`` header that HEC-RAS echoes at
+        the start of the messages is user-supplied text. It is not scanned for
+        error or warning keywords, so a plan titled "... Squared Error" is not
+        reported as an error.
 
         Example:
             >>> result = ResultsParser.parse_compute_messages("Complete Process\\nWarning: High velocity")
@@ -196,6 +245,11 @@ class ResultsParser:
 
         for line_stripped, warning_block in iter_native_lines(messages):
             if not line_stripped:
+                continue
+
+            # The echoed plan title is user text, not a diagnostic: a title
+            # such as "Automatic Calibration - Squared Error" is not an error.
+            if ResultsParser._is_plan_header_line(line_stripped):
                 continue
 
             classified_error_code = next(
@@ -279,6 +333,52 @@ class ResultsParser:
             'first_error_line': first_error_line,
             'diagnostics': diagnostics,
         }
+
+    @staticmethod
+    def preprocessing_failure(messages: str) -> Optional[Dict]:
+        """Return why HEC-RAS stopped while preparing a plan, or None.
+
+        HEC-RAS (Ras.exe) runs RasProcess to write the geometry and event
+        conditions before the simulation. When that step fails, the plan HDF
+        holds only the compute messages, and the cause is written there and
+        nowhere else that ``compute_plan`` reads. The run is a preprocessing
+        failure only when a ``PREPROCESS_FAILURE_PATTERNS`` record is present.
+
+        Returns:
+            dict or None: ``reason_code`` (the first marker found) and
+            ``messages``, the error lines in the order HEC-RAS wrote them,
+            for example ``["Error: No projection set, so HEC-RAS cannot
+            reproject these DSS rasters. ...", "Error processing
+            Precipitation data, exiting...", "Error processing event
+            conditions"]``. Labeled warning blocks and the echoed plan header
+            are not error lines.
+        """
+        if not messages:
+            return None
+        markers = {
+            code: re.compile(pattern, re.IGNORECASE)
+            for code, pattern in ResultsParser.PREPROCESS_FAILURE_PATTERNS.items()
+        }
+        error_patterns = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_PATTERNS]
+        exclusions = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_EXCLUSIONS]
+        reason_code = None
+        lines = []
+        for line, warning_block in iter_native_lines(messages):
+            if not line or warning_block is not None:
+                continue
+            if ResultsParser._is_plan_header_line(line):
+                continue
+            code = next((c for c, p in markers.items() if p.fullmatch(line)), None)
+            if code is not None:
+                reason_code = reason_code or code
+                lines.append(line)
+            elif any(p.search(line) for p in error_patterns) and not any(
+                p.search(line) for p in exclusions
+            ):
+                lines.append(line)
+        if reason_code is None:
+            return None
+        return {"reason_code": reason_code, "messages": lines}
 
     @staticmethod
     @log_call

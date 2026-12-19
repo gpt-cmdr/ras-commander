@@ -6,7 +6,7 @@ ARG PYTHON_IMAGE=python:3.13.15-slim-trixie@sha256:cc9dffa47c8294ba9bb795a8dfaeb
 # --target cpushim-artifact --output type=local,dest=<dir>.
 FROM ${PYTHON_IMAGE} AS cpushim
 ARG GCC_VERSION=4:14.2.0-1
-ARG LIBC6_DEV_VERSION=2.41-12+deb13u4
+ARG LIBC6_DEV_VERSION=2.41-12+deb13u6
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         "gcc=${GCC_VERSION}" \

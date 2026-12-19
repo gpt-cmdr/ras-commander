@@ -2375,18 +2375,177 @@ class RasDss:
             }
         )
 
+    # HEC-DSS time-series block lengths. Regular-interval records are stored
+    # in blocks whose D part is the block start date: 1-12 minute data by day,
+    # 15 minute to 12 hour data by month, daily data by year, weekly to monthly
+    # data by decade, and yearly data by century. Irregular records name their
+    # block in the E part (IR-DAY .. IR-CENTURY).
+    _DSS_BLOCK_BY_INTERVAL = {
+        **{f"{n}SECOND": "day" for n in (1, 2, 3, 4, 5, 6, 10, 15, 20, 30)},
+        **{f"{n}MIN": "day" for n in (1, 2, 3, 4, 5, 6, 10, 12)},
+        **{f"{n}MINUTE": "day" for n in (1, 2, 3, 4, 5, 6, 10, 12)},
+        **{f"{n}MIN": "month" for n in (15, 20, 30)},
+        **{f"{n}MINUTE": "month" for n in (15, 20, 30)},
+        **{f"{n}HOUR": "month" for n in (1, 2, 3, 4, 6, 8, 12)},
+        "1DAY": "year",
+        "1WEEK": "decade",
+        "TRI-MONTH": "decade",
+        "SEMI-MONTH": "decade",
+        "1MON": "decade",
+        "1MONTH": "decade",
+        "1YEAR": "century",
+        "IR-DAY": "day",
+        "IR-MONTH": "month",
+        "IR-YEAR": "year",
+        "IR-DECADE": "decade",
+        "IR-CENTURY": "century",
+    }
+    _DSS_DATE_RE = re.compile(r"^\s*(\d{1,2}[A-Za-z]{3}\d{4})\s*$")
+    _DSS_DATE_RANGE_RE = re.compile(
+        r"^\s*(\d{1,2}[A-Za-z]{3}\d{4})\s*-\s*(\d{1,2}[A-Za-z]{3}\d{4})\s*$"
+    )
+
+    @staticmethod
+    def _pathname_parts(pathname: str) -> Optional[List[str]]:
+        """Return ``[A, B, C, D, E, F]`` for a well-formed pathname, else None."""
+        parts = str(pathname).strip().split("/")
+        if len(parts) != 8 or parts[0] or parts[7]:
+            return None
+        return parts[1:7]
+
+    @staticmethod
+    def _parse_dss_date(text: str) -> Optional[datetime]:
+        try:
+            return datetime.strptime(text.strip().upper(), "%d%b%Y")
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _dss_block_end(start: datetime, block: str) -> datetime:
+        """Exclusive end of the block that starts at ``start``."""
+        if block == "day":
+            return start + timedelta(days=1)
+        if block == "month":
+            year, month = divmod(start.month, 12)
+            return start.replace(year=start.year + year, month=month + 1)
+        span = {"year": 1, "decade": 10, "century": 100}[block]
+        return start.replace(year=start.year + span)
+
+    @staticmethod
+    def _d_part_compatible(reference_d: str, candidate_d: str, e_part: str) -> bool:
+        """Return whether a reference D part selects the candidate's block.
+
+        A blank reference D part selects every block. A date (or a
+        ``date - date`` range) selects each block whose time span covers or
+        overlaps it, using the HEC-DSS block length for the E-part interval.
+        Anything else (for example grid D parts with times) must match exactly.
+        """
+        reference_d = reference_d.strip()
+        if not reference_d:
+            return True
+        if reference_d.upper() == candidate_d.strip().upper():
+            return True
+        block = RasDss._DSS_BLOCK_BY_INTERVAL.get(e_part.strip().upper())
+        candidate_start = RasDss._parse_dss_date(candidate_d)
+        if block is None or candidate_start is None:
+            return False
+        candidate_end = RasDss._dss_block_end(candidate_start, block)
+        single = RasDss._DSS_DATE_RE.match(reference_d)
+        if single:
+            ref_start = RasDss._parse_dss_date(single.group(1))
+            ref_end = ref_start + timedelta(days=1) if ref_start else None
+        else:
+            span = RasDss._DSS_DATE_RANGE_RE.match(reference_d)
+            if not span:
+                return False
+            ref_start = RasDss._parse_dss_date(span.group(1))
+            last = RasDss._parse_dss_date(span.group(2))
+            ref_end = last + timedelta(days=1) if last else None
+        if ref_start is None or ref_end is None:
+            return False
+        return ref_start < candidate_end and candidate_start < ref_end
+
+    @staticmethod
+    def find_matching_pathnames(
+        pathname: str,
+        catalog_pathnames: Sequence[str],
+        strict_d_part: bool = False,
+    ) -> List[str]:
+        """
+        Return the catalog pathnames that a referenced pathname selects.
+
+        HEC-RAS reads a referenced DSS time series by its A, B, C, E and F
+        parts and its simulation window; the D part of the reference is
+        often blank or a date inside the data rather than a stored block
+        start date. This helper applies the same rule to a catalog:
+
+        - an exact pathname match always matches;
+        - otherwise A, B, C, E and F must match (case-insensitively);
+        - a blank reference D part matches every block;
+        - a reference date, or ``date - date`` range, matches each block whose
+          HEC-DSS block span covers or overlaps it (for example a ``1HOUR``
+          block starting ``01MAY2019`` covers ``15MAY2019``).
+
+        No file is opened: pass the ``pathname`` column of
+        :meth:`get_catalog`.
+
+        Args:
+            pathname: Referenced pathname, e.g. from an unsteady ``DSS Path=``.
+            catalog_pathnames: Pathnames stored in the DSS file.
+            strict_d_part: When True, return exact pathname matches only.
+
+        Returns:
+            Matching catalog pathnames in catalog order (empty when none).
+
+        Example:
+            >>> RasDss.find_matching_pathnames(
+            ...     "//SPR/FLOW//1HOUR/RUN1/",
+            ...     ["//SPR/FLOW/01MAY2019/1HOUR/RUN1/",
+            ...      "//SPR/STAGE/01MAY2019/1HOUR/RUN1/"],
+            ... )
+            ['//SPR/FLOW/01MAY2019/1HOUR/RUN1/']
+        """
+        catalog = [str(p) for p in catalog_pathnames]
+        if strict_d_part:
+            return [p for p in catalog if p == pathname]
+        reference = RasDss._pathname_parts(pathname)
+        if reference is None:
+            return [p for p in catalog if p == pathname]
+        key = tuple(reference[i].strip().upper() for i in (0, 1, 2, 4, 5))
+        matches = []
+        for candidate in catalog:
+            if candidate == pathname:
+                matches.append(candidate)
+                continue
+            parts = RasDss._pathname_parts(candidate)
+            if parts is None:
+                continue
+            if tuple(parts[i].strip().upper() for i in (0, 1, 2, 4, 5)) != key:
+                continue
+            if RasDss._d_part_compatible(reference[3], parts[3], parts[4]):
+                matches.append(candidate)
+        return matches
+
     @staticmethod
     @log_call
     def check_pathname_exists(
         dss_file: Union[str, Path],
-        pathname: str
+        pathname: str,
+        strict_d_part: bool = False,
     ):
         """
         Check if pathname exists in DSS file catalog.
 
+        By default the D part is matched the way HEC-RAS reads a referenced
+        record: a blank D part matches any block, and a date matches the
+        block that covers it (see :meth:`find_matching_pathnames`). The
+        A, B, C, E and F parts must still match.
+
         Args:
             dss_file: Path to DSS file (str or Path)
             pathname: DSS pathname to check
+            strict_d_part: When True, require an exact pathname match,
+                D part included (the behaviour before HEC-compatible matching).
 
         Returns:
             ValidationResult: Result with existence check outcome
@@ -2411,7 +2570,9 @@ class RasDss:
                 else:
                     catalog_paths = [str(p) for p in catalog]
 
-                if pathname in catalog_paths:
+                if RasDss.find_matching_pathnames(
+                    pathname, catalog_paths, strict_d_part=strict_d_part
+                ):
                     return {'passed': True, 'message': 'Pathname exists (validation framework not available)'}
                 else:
                     return {'passed': False, 'message': 'Pathname not found (validation framework not available)'}
@@ -2461,6 +2622,27 @@ class RasDss:
                 message="Pathname exists but case differs (DSS is case-sensitive)",
                 details={"total_paths": len(catalog_paths)}
             )
+
+        # HEC-RAS selects a block by A/B/C/E/F and its time window, so a
+        # reference whose D part is blank or a date inside a stored block is
+        # valid even though no pathname matches it exactly.
+        if not strict_d_part:
+            matched = RasDss.find_matching_pathnames(pathname, catalog_paths)
+            if matched:
+                return ValidationResult(
+                    check_name="pathname_existence",
+                    severity=ValidationSeverity.INFO,
+                    passed=True,
+                    message=(
+                        "Pathname matches stored record(s) on A/B/C/E/F with a "
+                        "compatible D part (HEC-RAS block selection)"
+                    ),
+                    details={
+                        "total_paths": len(catalog_paths),
+                        "matched_pathnames": matched[:5],
+                        "matched_count": len(matched),
+                    },
+                )
 
         # Find similar paths (match on location part - index 2)
         segments = pathname.strip('/').split('/')
@@ -2602,7 +2784,8 @@ class RasDss:
         dss_file: Union[str, Path],
         pathname: str,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        strict_d_part: bool = False,
     ):
         """
         Comprehensive DSS pathname validation.
@@ -2618,6 +2801,9 @@ class RasDss:
             pathname: DSS pathname to validate
             start_date: Optional start date for availability check
             end_date: Optional end date for availability check
+            strict_d_part: Passed to :meth:`check_pathname_exists`. The default
+                (False) accepts a blank D part or a date inside a stored block,
+                as HEC-RAS does; True requires an exact pathname match.
 
         Returns:
             ValidationReport: Result with all validation results
@@ -2645,7 +2831,9 @@ class RasDss:
             results.append(f"File: {'OK' if file_ok else 'FAIL'}")
 
             if file_ok:
-                exists_ok = RasDss.check_pathname_exists(dss_file, pathname).get('passed', False)
+                exists_ok = RasDss.check_pathname_exists(
+                    dss_file, pathname, strict_d_part=strict_d_part
+                ).get('passed', False)
                 results.append(f"Exists: {'OK' if exists_ok else 'FAIL'}")
 
             return {'results': results, 'is_valid': all('OK' in r for r in results)}
@@ -2671,7 +2859,9 @@ class RasDss:
             return report  # Stop if file doesn't exist
 
         # Check 3: Pathname existence
-        exists_result = RasDss.check_pathname_exists(dss_file, pathname)
+        exists_result = RasDss.check_pathname_exists(
+            dss_file, pathname, strict_d_part=strict_d_part
+        )
         report.results.append(exists_result)
         if not exists_result.passed:
             return report  # Stop if pathname doesn't exist
@@ -2713,7 +2903,8 @@ class RasDss:
         dss_file: Union[str, Path],
         pathname: str,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        strict_d_part: bool = False,
     ) -> bool:
         """
         Quick boolean check for pathname availability.
@@ -2723,6 +2914,7 @@ class RasDss:
             pathname: DSS pathname to check
             start_date: Optional start date
             end_date: Optional end date
+            strict_d_part: See :meth:`check_pathname`.
 
         Returns:
             True if pathname exists and has data
@@ -2731,7 +2923,9 @@ class RasDss:
             >>> if RasDss.is_pathname_available("data.dss", "//BASIN/FLOW/.../"):
             ...     print("Data is available")
         """
-        report = RasDss.check_pathname(dss_file, pathname, start_date, end_date)
+        report = RasDss.check_pathname(
+            dss_file, pathname, start_date, end_date, strict_d_part=strict_d_part
+        )
         # Handle both ValidationReport and dict return types
         if hasattr(report, 'is_valid'):
             return report.is_valid

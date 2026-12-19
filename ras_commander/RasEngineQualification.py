@@ -739,7 +739,7 @@ class RasEngineQualification:
         workspace: Optional[Union[str, Path]] = None,
         keep_projects: bool = False,
         engine_path: Optional[Union[str, Path]] = None,
-        timeout: float = 3600,
+        timeout: Optional[float] = None,
         write_gap_report: bool = True,
         ras_object: Optional[Any] = None,
     ) -> EngineQualificationReport:
@@ -777,7 +777,8 @@ class RasEngineQualification:
                 Keep it short; HEC-RAS needs short paths.
             keep_projects: Keep the two meshed project copies after comparison.
             engine_path: Explicit fast-mesh executable.
-            timeout: Seconds allowed for each engine run.
+            timeout: Optional seconds allowed for each engine run. ``None``
+                (default) sets no time limit.
             write_gap_report: Write the gap-report bundle on non-equivalence.
             ras_object: Optional ``RasPrj`` for the source project.
 

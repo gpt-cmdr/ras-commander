@@ -80,9 +80,11 @@ from uuid import uuid4
 from .._ras_text import _split_ras_records, _write_ras_text
 from ..Decorators import log_call
 from ..fast_hdf import release_native_sessions
+from .._time_budget import validate_time_limit
 from .._gdal_runtime import (
     configure_hecras_gdal_runtime,
     configure_rasmapper_gdal_bridge,
+    preserved_gdal_process_environment,
 )
 from .._geometry_association import (
     GEOMETRY_ASSOCIATION_FIELDS,
@@ -92,6 +94,7 @@ from .._geometry_association import (
     landcover_association_diagnostic,
     read_geometry_association,
     resolve_association_attr_path as _shared_resolve_association_attr_path,
+    validate_geometry_extents_for_2d_classification,
 )
 from ..LoggingConfig import get_logger
 from ._breakline_controls import _protection_radius_flag
@@ -188,23 +191,26 @@ def _load_dlls(hecras_dir: Optional[str | Path] = None) -> None:
         hecras_dir = _find_hecras_dir()
     hecras_dir = str(hecras_dir)
 
-    if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
-        raise RuntimeError(
-            "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
-            "could not be initialized."
-        )
+    # HEC-RAS GDAL environment is needed only while the assemblies load;
+    # restore it so later GDAL/PROJ bindings keep their own PROJ data.
+    with preserved_gdal_process_environment():
+        if not GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True):
+            raise RuntimeError(
+                "Cannot load RasMapperLib.dll because the HEC-RAS GDAL bridge "
+                "could not be initialized."
+            )
 
-    if hecras_dir not in sys.path:
-        sys.path.insert(0, hecras_dir)
+        if hecras_dir not in sys.path:
+            sys.path.insert(0, hecras_dir)
 
-    for dep in _DEPS:
-        dll = os.path.join(hecras_dir, f"{dep}.dll")
-        try:
-            clr.AddReference(dll)
-        except Exception as exc:
-            if dep == "RasMapperLib":
-                raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
-            logger.warning(f"Could not load {dep}.dll: {exc}")
+        for dep in _DEPS:
+            dll = os.path.join(hecras_dir, f"{dep}.dll")
+            try:
+                clr.AddReference(dll)
+            except Exception as exc:
+                if dep == "RasMapperLib":
+                    raise RuntimeError(f"Cannot load RasMapperLib.dll: {exc}") from exc
+                logger.warning(f"Could not load {dep}.dll: {exc}")
 
     _dlls_loaded = True
     logger.debug("RasMapperLib DLLs loaded")
@@ -881,21 +887,39 @@ def _dedupe_seed_points(seeds_pm, ns: dict, tolerance: float = 1e-6):
     return out, removed
 
 
-def _bad_seed_indexes(mesh, seed_count: int) -> set[int]:
-    """Return RasMapper BadIndexes that refer to generated seed points."""
+def _bad_seed_indexes(mesh, seed_count: int, *, strict: bool = False) -> set[int]:
+    """Return RasMapper BadIndexes that refer to generated seed points.
+
+    By default an unreadable list, an unreadable entry or an index outside
+    ``0 <= index < seed_count`` is skipped. With ``strict=True`` each of
+    those, and a boolean or non-integral entry, raises ``ValueError``
+    instead. The opt-in native seed repair in ``GeomMesh.generate`` needs the
+    strict form: it must prove that the planner removed the *entire* native
+    candidate set, and the lenient form would silently shrink that set to the
+    entries it can read, so a partial removal could pass verification.
+    """
     try:
         bad = mesh.BadIndexes
         count = bad.Count if hasattr(bad, "Count") else len(bad)
     except Exception as exc:
+        if strict:
+            raise ValueError(f"native BadIndexes are unreadable: {exc}") from exc
         logger.debug("Could not read mesh BadIndexes: %s", exc)
         return set()
 
     indexes: set[int] = set()
     for i in range(count):
         try:
-            idx = int(bad[i])
+            value = bad[i]
+            idx = int(value)
         except Exception:
+            if strict:
+                raise ValueError("invalid native seed index") from None
             continue
+        if strict and (
+            isinstance(value, bool) or idx != value or not 0 <= idx < seed_count
+        ):
+            raise ValueError("invalid native seed index")
         if 0 <= idx < seed_count:
             indexes.add(idx)
     return indexes
@@ -1278,7 +1302,8 @@ def _iter_bc_flow_area_groups(hf):
     Used only by :meth:`GeomMesh.fix_bc_conflicts`. HEC-RAS does not write
     per-area ``BC Lines`` groups (it keeps 2D BC lines in
     ``Geometry/Boundary Condition Lines``, read by
-    :meth:`GeomMesh.detect_bc_conflicts`), so real files yield nothing here.
+    :meth:`GeomMesh.detect_bc_conflicts`); ``fix_bc_conflicts`` rejects files
+    whose global table holds BC lines before calling this helper.
     """
     root_key = "Geometry/2D Flow Areas"
     if root_key not in hf:
@@ -1367,6 +1392,17 @@ def _read_bc_lines_by_area(hf) -> dict[str, list]:
             }
         )
     return by_area
+
+
+def _global_bc_line_count(hf) -> int:
+    """Number of BC lines in ``Geometry/Boundary Condition Lines`` (0 if absent)."""
+    if _BC_LINES_GROUP not in hf:
+        return 0
+    group = hf[_BC_LINES_GROUP]
+    if "Attributes" not in group:
+        return 0
+    shape = group["Attributes"].shape
+    return int(shape[0]) if shape else 0
 
 
 def _read_normal_depth_bc_lines(hf) -> set:
@@ -1834,7 +1870,16 @@ def _sync_breakline_spacing_text_to_hdf(
                         data["Protection Radius"][fid] = protection_flag
                         changed = True
             if changed:
-                hf[bl_key][:] = data
+                _write_compound_fields(
+                    hf[bl_key],
+                    data,
+                    (
+                        "Cell Spacing Near",
+                        "Cell Spacing Far",
+                        *(("Near Repeats",) if has_nr else ()),
+                        *(("Protection Radius",) if has_pr else ()),
+                    ),
+                )
                 logger.debug(
                     f"Synced {len(bl_spacings)} breakline spacings "
                     f"from text → HDF"
@@ -1873,10 +1918,18 @@ def _decode_hdf_text(value: Any) -> str:
 def _read_mesh_metadata_from_text(
     geom_text_path: Path,
 ) -> dict[str, dict[str, float | int | None]]:
-    """Read per-2D-area mesh seed count and spacing from geometry text."""
+    """Read per-2D-area mesh seed count and spacing from geometry text.
+
+    Only 2D flow areas are returned. A 1D storage area (``Storage Area
+    Is2D=0``) can keep point-generation data and computation points from an
+    earlier 2D definition; HEC-RAS never compiles it into
+    ``Geometry/2D Flow Areas``, so it is excluded. Blocks without an ``Is2D``
+    record keep the previous behavior.
+    """
     text = geom_text_path.read_text(encoding="utf-8", errors="replace")
     metadata: dict[str, dict[str, float | int | None]] = {}
     current_area: str | None = None
+    not_2d: set[str] = set()
 
     for line in text.splitlines():
         if line.startswith("Storage Area="):
@@ -1892,6 +1945,17 @@ def _read_mesh_metadata_from_text(
             continue
 
         if current_area is None:
+            continue
+
+        if line.startswith("Storage Area Is2D="):
+            try:
+                is_2d = int(line.split("=", 1)[1].strip()) == -1
+            except ValueError:
+                is_2d = False
+            if is_2d:
+                not_2d.discard(current_area)
+            else:
+                not_2d.add(current_area)
             continue
 
         if line.startswith("Storage Area Point Generation Data="):
@@ -1910,7 +1974,7 @@ def _read_mesh_metadata_from_text(
             except (IndexError, ValueError):
                 metadata[current_area]["seed_count"] = None
 
-    return metadata
+    return {name: area for name, area in metadata.items() if name not in not_2d}
 
 
 def _read_mesh_metadata_from_hdf(
@@ -2041,6 +2105,29 @@ def _read_cell_size_from_hdf(
     return fallback
 
 
+def _write_compound_fields(dataset, data, fields) -> None:
+    """Write selected members of a compound HDF table, leaving the others as stored.
+
+    Assigning a whole compound array back through h5py re-encodes every
+    member. A native fixed-width ``Name`` written by RASGeometry.Save() can be
+    exactly as long as its NULLTERM field, and that rewrite drops its last
+    character (for example ``Perimeter 1`` becomes ``Perimeter``). A later
+    RasMapperLib load then sees a different 2D area name. Writing only the
+    changed numeric members through a subset memory type avoids touching the
+    string members.
+    """
+    import h5py
+    import numpy as np
+
+    subset = np.dtype([(name, data.dtype[name]) for name in fields])
+    values = np.empty(data.shape, dtype=subset)
+    for name in fields:
+        values[name] = data[name]
+    dataset.id.write(
+        h5py.h5s.ALL, h5py.h5s.ALL, values, mtype=h5py.h5t.py_create(subset)
+    )
+
+
 def _sync_cell_size_to_hdf(
     hdf_path: Path, cell_size: float, mesh_name: str | None = None
 ) -> None:
@@ -2070,7 +2157,9 @@ def _sync_cell_size_to_hdf(
                     data["Spacing dy"][i] = cell_size
                     changed = True
             if changed:
-                hf[attrs_key][:] = data
+                _write_compound_fields(
+                    hf[attrs_key], data, ("Spacing dx", "Spacing dy")
+                )
                 logger.debug(f"Synced cell size {cell_size} → HDF Spacing dx/dy")
     except Exception as exc:
         logger.warning(f"Could not sync cell size to HDF: {exc}")
@@ -2157,6 +2246,7 @@ def _reseed_after_perimeter_fix(
     *,
     ras_object=None,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     """Persist a repaired perimeter and refresh its compiled HDF via Ras.exe.
 
@@ -2224,7 +2314,11 @@ def _reseed_after_perimeter_fix(
         raise RuntimeError(
             f"Repaired perimeter seed generation failed: {seeds.error_message}"
         )
-    _recompile_geometry_hdf_via_rasexe(text_path, hdf_path, ras_object=ras_object, require_complete_products=require_complete_products)
+    _recompile_geometry_hdf_via_rasexe(
+        text_path, hdf_path, ras_object=ras_object,
+        require_complete_products=require_complete_products,
+        preprocess_timeout=preprocess_timeout,
+    )
     _ensure_hdf(text_path, require_current=True, mesh_name=mesh_name, require_complete_products=require_complete_products)
     return evidence
 
@@ -2285,6 +2379,145 @@ def _format_seed_coordinate(value: float, *, strict: bool = False) -> str:
     if strict and len(text) > 16:
         raise ValueError("computation point coordinate exceeds a native 16-character field")
     return text[:16].ljust(16)
+
+
+def _replace_hdf_area_seeds(hdf_path: Path, mesh_name: str, cell_centers) -> int:
+    """Make the geometry HDF seed tables hold exactly one area's new seeds.
+
+    ``Geometry/2D Flow Areas/Cell Info`` packs one ``[start, count]`` row per
+    area into the collection-level ``Cell Points`` table. RASGeometry.Save()
+    rewrites the area mesh but can leave these seed rows unchanged, so a
+    regenerated mesh with a different seed count kept the previous seeds (and
+    any rows beyond the new count) in the HDF. This replaces the selected
+    area's block with the coordinates written to the geometry text, repacks
+    the other areas' blocks unchanged, and writes both datasets at their new
+    exact size.
+
+    Returns:
+        int: Number of seed rows written for ``mesh_name``.
+
+    Raises:
+        ValueError: If the HDF does not identify ``mesh_name`` exactly once or
+            its seed tables are malformed or incomplete (only one of
+            ``Cell Info`` and ``Cell Points`` exists).
+    """
+    import h5py
+    import numpy as np
+
+    # Store the values the 16-character text fields represent, so the HDF
+    # mirror and the authored text describe the same seeds.
+    seeds = np.asarray(
+        [
+            [float(_format_seed_coordinate(float(x))), float(_format_seed_coordinate(float(y)))]
+            for x, y in np.asarray(cell_centers, dtype=np.float64).reshape(-1, 2)
+        ],
+        dtype=np.float64,
+    ).reshape(-1, 2)
+    base = "Geometry/2D Flow Areas"
+    with h5py.File(str(hdf_path), "r+") as hdf:
+        group = hdf[base]
+        attrs = group["Attributes"][()]
+        names = [_decode_hdf_text(value) for value in attrs["Name"]]
+        if names.count(mesh_name) != 1:
+            raise ValueError(
+                f"Geometry HDF does not identify 2D flow area {mesh_name!r} exactly once"
+            )
+        index = names.index(mesh_name)
+        has_info, has_points = "Cell Info" in group, "Cell Points" in group
+        if has_info != has_points:
+            # Rebuilding from one table would treat every other area's seeds
+            # as empty and zero them in the rewritten pair.
+            present = "Cell Info" if has_info else "Cell Points"
+            absent = "Cell Points" if has_info else "Cell Info"
+            raise ValueError(
+                f"Geometry HDF seed tables are incomplete: {present!r} exists "
+                f"without {absent!r}"
+            )
+        if has_info:
+            info = np.asarray(group["Cell Info"][()], dtype=np.int64)
+            points = np.asarray(group["Cell Points"][()], dtype=np.float64)
+            if (
+                info.ndim != 2
+                or info.shape[0] != len(names)
+                or info.shape[1] < 2
+                or points.ndim != 2
+                or (len(points) and points.shape[1] != 2)
+            ):
+                raise ValueError("Geometry HDF seed tables are malformed")
+            blocks = []
+            for start, count in info[:, :2]:
+                if start < 0 or count < 0 or start + count > len(points):
+                    raise ValueError("Geometry HDF Cell Info is outside Cell Points")
+                blocks.append(points[start:start + count].reshape(-1, 2))
+            info_dtype = group["Cell Info"].dtype
+            points_dtype = group["Cell Points"].dtype
+        else:
+            blocks = [np.empty((0, 2), dtype=np.float64) for _ in names]
+            info_dtype, points_dtype = np.dtype(np.int32), np.dtype(np.float64)
+        blocks[index] = seeds
+        counts = np.array([len(block) for block in blocks], dtype=np.int64)
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        new_info = np.column_stack((starts, counts)).astype(info_dtype)
+        new_points = (
+            np.concatenate(blocks) if blocks else np.empty((0, 2))
+        ).astype(points_dtype)
+        # Stage both tables under temporary names first. A failure while
+        # writing them (for example, a full disk) then leaves the original
+        # pair intact; only the final metadata-only swap replaces them.
+        staged: list[tuple[str, str]] = []
+        try:
+            for name, values in (("Cell Info", new_info), ("Cell Points", new_points)):
+                temp = f"{name} (seed replacement)"
+                if temp in group:
+                    del group[temp]
+                dataset = group.create_dataset(
+                    temp,
+                    data=values,
+                    maxshape=(None, values.shape[1]),
+                    chunks=True if len(values) else None,
+                )
+                staged.append((name, temp))
+                if name in group:
+                    for key, value in group[name].attrs.items():
+                        dataset.attrs[key] = value
+        except BaseException:
+            for _, temp in staged:
+                if temp in group:
+                    del group[temp]
+            raise
+        # Swap with rollback: move each original aside, move the staged table
+        # into place, and delete the originals only after every move succeeds.
+        # Any failure restores the original pair under its normal names.
+        aside: list[tuple[str, str]] = []
+        placed: list[str] = []
+        try:
+            for name, temp in staged:
+                if name in group:
+                    original = f"{name} (seed replacement original)"
+                    if original in group:
+                        del group[original]
+                    group.move(name, original)
+                    aside.append((name, original))
+                group.move(temp, name)
+                placed.append(name)
+        except BaseException:
+            for name in placed:
+                if name in group:
+                    del group[name]
+            for name, original in aside:
+                if original in group and name not in group:
+                    group.move(original, name)
+            for _, temp in staged:
+                if temp in group:
+                    del group[temp]
+            raise
+        for _, original in aside:
+            if original in group:
+                del group[original]
+    # Attributes is left as RASGeometry.Save() wrote it. Rewriting a compound
+    # row through h5py re-encodes the native fixed-width Name field and can
+    # drop its last character.
+    return len(seeds)
 
 
 def _patch_text_seeds(
@@ -2557,6 +2790,7 @@ def _recompile_geometry_hdf_via_rasexe(
     *,
     ras_object=None,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> Path:
     """Refresh a compiled geometry HDF from text through HEC-RAS/Ras.exe."""
     plan_number = _find_plan_for_geometry(geom_text_path, ras_object=ras_object)
@@ -2575,6 +2809,7 @@ def _recompile_geometry_hdf_via_rasexe(
     )
     preprocess_result = GeomPreprocessor.run_geometry_preprocessor(
         plan_number,
+        max_wait=preprocess_timeout,
         ras_object=ras_object,
         clear_geompre=True,
         force=True,
@@ -2807,9 +3042,37 @@ def _hdf_polyline_features(
                 ],
                 "geometry": geometry,
                 "parse_error": parse_error,
+                "stub_xy": (
+                    (float(feature_points[0, 0]), float(feature_points[0, 1]))
+                    if point_count == 1
+                    else None
+                ),
             }
         )
     return features
+
+
+def _breakline_touches_area(feature: dict[str, Any], perimeter) -> bool:
+    """Keep intersecting lines, nearby one-point stubs and ambiguous rows."""
+    from shapely.geometry import Point
+
+    geometry = feature["geometry"]
+    if (
+        geometry is not None
+        and not feature["parse_error"]
+        and not geometry.is_empty
+        and geometry.is_valid
+    ):
+        return bool(geometry.intersects(perimeter))
+    stub_xy = feature["stub_xy"]
+    if (
+        feature["parse_error"] == "fewer_than_two_points"
+        and stub_xy is not None
+        and all(map(math.isfinite, stub_xy))
+    ):
+        return bool(perimeter.covers(Point(stub_xy)))
+    # A malformed multi-point row can cross the area between its vertices.
+    return True
 
 
 def _hdf_polygon_features(
@@ -2912,6 +3175,7 @@ def _audit_domain_containment_hdf(
     mesh_name: str,
     base_cell_spacing: float,
     strict_refinement_containment: bool = False,
+    allow_boundary_connections: bool = False,
 ) -> DomainContainmentResult:
     """Audit mesh-owned features against a one-cell inward domain buffer."""
     import h5py
@@ -2924,6 +3188,7 @@ def _audit_domain_containment_hdf(
     if perimeter.is_empty or not perimeter.is_valid or perimeter.area <= 0:
         raise RuntimeError(f"2D flow area {mesh_name!r} has an invalid HDF perimeter")
     admissible = perimeter.buffer(-spacing)
+    boundary_band = perimeter.buffer(spacing)
     if admissible.is_empty or not admissible.is_valid or admissible.area <= 0:
         raise RuntimeError(
             f"Inward buffer of {spacing:g} project units empties or invalidates "
@@ -2932,12 +3197,16 @@ def _audit_domain_containment_hdf(
 
     collections: list[tuple[str, list[dict[str, Any]]]] = []
     with h5py.File(str(hdf_path), "r") as hdf:
-        collections.append(
-            (
-                "breakline",
-                _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines"),
-            )
-        )
+        # Breaklines form one geometry-wide collection with no area column.
+        # A breakline disjoint from this perimeter belongs to another 2D area
+        # and is not a feature of this mesh. Skip a one-point stub outside
+        # the area when its location is known. Other malformed rows fail closed.
+        breaklines = [
+            feature
+            for feature in _hdf_polyline_features(hdf, "Geometry/2D Flow Area Break Lines")
+            if _breakline_touches_area(feature, perimeter)
+        ]
+        collections.append(("breakline", breaklines))
         collections.append(
             (
                 "refinement_region",
@@ -2972,6 +3241,15 @@ def _audit_domain_containment_hdf(
             if geometry is not None and not reason:
                 if geometry.is_empty or not geometry.is_valid:
                     reason = "invalid_or_empty_geometry"
+                elif (
+                    allow_boundary_connections
+                    and feature_type == "structure"
+                    and "connection" in str(feature["structure_type"]).lower()
+                ):
+                    # SA/2D connections are authored on the perimeter. When
+                    # allowed, they need only lie within one cell of the area.
+                    if not boundary_band.covers(geometry):
+                        reason = "outside_one_cell_boundary_band"
                 elif (
                     (feature_type != "refinement_region" or strict_refinement_containment)
                     and not admissible.covers(geometry)
@@ -3212,6 +3490,7 @@ def _ensure_hdf(
     recompile_via_rasexe: bool = False,
     ignore_seed_count: bool = False,
     require_complete_products: bool = False,
+    preprocess_timeout: Optional[float] = None,
 ) -> Path:
     """Return an existing compiled HDF for *geom_text_path*.
 
@@ -3227,6 +3506,7 @@ def _ensure_hdf(
                 hdf_path,
                 ras_object=ras_object,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             if hdf_path.exists():
                 return hdf_path
@@ -3252,6 +3532,7 @@ def _ensure_hdf(
                 hdf_path,
                 ras_object=ras_object,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             consistency_issues = _mesh_hdf_consistency_issues(
                 geom_text_path,
@@ -3371,6 +3652,41 @@ def _validate_omitted_geometry_associations(
                 f"on {hdf_path}: {field['filename_attr']} was {before_pair!r} "
                 f"and became {after_pair!r}."
             )
+
+
+def _set_rasgeometry_associations(
+    hdf_path: Path,
+    resolved_paths: Mapping[str, Path],
+    hecras_dir: str | Path | None = None,
+) -> None:
+    """Set associations that only RasMapperLib's ``RASGeometry`` exposes.
+
+    Runs in the isolated RASMapper worker, like
+    ``_run_geometry_association_command``: the worker opens ``RASGeometry``
+    on the geometry HDF and assigns a ``LandCoverLayer`` built from each
+    path. The setter's ``WriteParameters()`` reports write errors only to the
+    RAS Mapper status bar, so the caller must read the attributes back.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("GeomMesh requires Windows (RasMapperLib is Windows-only)")
+    from .._landcover_native import run_rasmapper_request
+
+    install = Path(hecras_dir) if hecras_dir is not None else _find_hecras_dir()
+    hdf_path = Path(hdf_path).absolute()
+    run_rasmapper_request(
+        install,
+        "set_geometry_layers",
+        {
+            "geometry_hdf_path": str(hdf_path),
+            "layers": {
+                _GEOMETRY_ASSOCIATION_FIELDS[key]["geometry_property"]: str(
+                    Path(path).absolute()
+                )
+                for key, path in resolved_paths.items()
+            },
+        },
+        cwd=hdf_path.parent,
+    )
 
 
 def _normalise_polygon_coords(polygon) -> "numpy.ndarray":
@@ -3868,6 +4184,46 @@ def _validated_computation_points(computation_points, perimeter):
     return points
 
 
+_PREMESH_POLICIES = ("strict", "warn")
+
+
+def _check_premesh_policy(premesh_policy: str) -> str:
+    """Validate a pre-mesh containment policy name."""
+    if premesh_policy not in _PREMESH_POLICIES:
+        raise ValueError(
+            f"premesh_policy must be one of {_PREMESH_POLICIES}, got {premesh_policy!r}"
+        )
+    return premesh_policy
+
+
+def _apply_premesh_policy(containment, premesh_policy: str, result, stage: str) -> bool:
+    """Return True when meshing may continue after a containment audit.
+
+    ``"strict"`` continues only on a passing audit. ``"warn"`` logs each
+    violation as a warning, records it on ``result.premesh_warnings`` and
+    continues; HEC-RAS preprocessing remains the authority on the mesh.
+    """
+    if containment:
+        return True
+    if premesh_policy != "warn":
+        return False
+    logger.warning(
+        "[%s] premesh_policy='warn': continuing past %d pre-mesh containment "
+        "violation(s) at %s",
+        containment.mesh_name, len(containment.violations), stage,
+    )
+    for violation in containment.violations:
+        record = dict(violation.to_dict(), stage=stage)
+        result.premesh_warnings.append(record)
+        logger.warning(
+            "[%s] pre-mesh %s %s (index %s): %s",
+            containment.mesh_name, violation.feature_type,
+            violation.feature_name or "<unnamed>", violation.feature_index,
+            violation.reason,
+        )
+    return True
+
+
 class GeomMesh:
     """
     Headless 2D mesh generation, repair, and BC conflict resolution.
@@ -3936,6 +4292,7 @@ class GeomMesh:
         recompile_via_rasexe: bool = False,
         strict_refinement_containment: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
     ) -> DomainContainmentResult:
         """Audit mesh features before point generation.
 
@@ -3953,6 +4310,12 @@ class GeomMesh:
         ``generate()`` removes native points outside the 2D area. Set
         ``strict_refinement_containment=True`` to apply the earlier one-cell
         inward margin to regions as well.
+
+        Breaklines are a geometry-wide collection; only those that intersect
+        the selected perimeter are audited, so another 2D area's breaklines do
+        not fail this area. ``allow_boundary_connections=True`` admits SA/2D
+        connection centerlines authored on the perimeter: they must then lie
+        within one base cell of the 2D area instead of one cell inside it.
 
         This read-only check is cross-platform and does not load RasMapperLib.
         A missing, stale, malformed, or ambiguous geometry HDF fails closed.
@@ -4010,6 +4373,7 @@ class GeomMesh:
             mesh_name,
             cell_size,
             strict_refinement_containment=strict_refinement_containment,
+            allow_boundary_connections=allow_boundary_connections,
         )
 
     @staticmethod
@@ -4083,6 +4447,178 @@ class GeomMesh:
             breakline_fid=breakline_fid,
             all_breaklines=all_breaklines,
         )
+
+    @staticmethod
+    @log_call
+    def set_breakline_parts(
+        geom_number: Union[str, Number, Path],
+        breakline_name: str,
+        parts,
+        *,
+        hecras_dir: Optional[Union[str, Path]] = None,
+        ras_object=None,
+        create_backup: bool = True,
+    ) -> Optional[Path]:
+        """Store one breakline as a multi-part polyline in the compiled HDF.
+
+        RAS Mapper keeps a breakline as one feature that can hold several
+        parts, for example a line drawn in pieces that share one name and one
+        set of spacing values. The ``.g##`` text has no field for parts: each
+        ``BreakLine Polyline=`` block holds one point list. Parts therefore
+        exist only in the compiled geometry HDF
+        (``Geometry/2D Flow Area Break Lines``).
+
+        This method replaces the named breakline's points in that HDF with
+        ``parts``, keeps its attributes (name and spacing), and leaves every
+        other breakline unchanged. RAS Mapper's seed generation and mesh
+        construction read the HDF, so ``GeomMesh.generate`` then regenerates
+        seeds and builds the mesh with the multi-part line. The ``.g##`` text
+        is not changed, and a later compile from text writes the text's
+        single-part line to the HDF again.
+
+        Args:
+            geom_number: Geometry number or path to the ``.g##`` text file.
+            breakline_name: Name of the breakline to replace. It must match
+                exactly one breakline in the HDF.
+            parts (Sequence[Sequence[tuple[float, float]]] | MultiLineString):
+                The parts in order, each with at least two finite (x, y)
+                points and a positive length, in project units. A Shapely
+                ``MultiLineString`` or ``LineString`` is also accepted.
+            hecras_dir: Optional HEC-RAS installation for HDF validation.
+            ras_object (RasPrj, optional): Optional RasPrj instance.
+            create_backup: Back up the HDF before replacing it (default True).
+
+        Returns:
+            Backup path, or None when ``create_backup`` is False.
+
+        Raises:
+            ValueError: Invalid parts, or no unique breakline of that name.
+                No file is changed.
+        """
+        import h5py
+        import numpy as np
+
+        from .GeomParser import GeomParser
+        from ..hdf.HdfBase import HdfBase
+
+        if hasattr(parts, "geoms"):
+            raw_parts = [list(g.coords) for g in parts.geoms]
+        elif hasattr(parts, "coords"):
+            raw_parts = [list(parts.coords)]
+        else:
+            raw_parts = [list(part) for part in parts]
+        if not raw_parts:
+            raise ValueError("parts must contain at least one part")
+        part_coords = []
+        for index, part in enumerate(raw_parts):
+            coords = np.asarray(part, dtype=np.float64)
+            if coords.ndim != 2 or coords.shape[1] != 2 or len(coords) < 2:
+                raise ValueError(f"parts[{index}] must hold at least two (x, y) points")
+            if not np.isfinite(coords).all():
+                raise ValueError(f"parts[{index}] has non-finite coordinates")
+            if not np.hypot(*np.diff(coords, axis=0).T).sum() > 0:
+                raise ValueError(f"parts[{index}] must have a positive length")
+            part_coords.append(coords)
+
+        geom_text_path = _resolve_geom_text_path(geom_number, ras_object)
+        hdf_path = _ensure_hdf(
+            geom_text_path,
+            hecras_dir=hecras_dir,
+            ras_object=ras_object,
+            ignore_seed_count=True,
+        )
+        group = "Geometry/2D Flow Area Break Lines"
+        keys = {name: f"{group}/{name}" for name in (
+            "Attributes", "Polyline Info", "Polyline Parts", "Polyline Points")}
+        with h5py.File(str(hdf_path), "r") as hf:
+            if any(key not in hf for key in keys.values()):
+                raise ValueError(f"{hdf_path.name} has no complete breakline group")
+            names = [
+                value.decode("utf-8", errors="replace").strip()
+                for value in hf[keys["Attributes"]]["Name"]
+            ]
+            info = hf[keys["Polyline Info"]][()]
+            old_parts = hf[keys["Polyline Parts"]][()]
+            old_points = hf[keys["Polyline Points"]][()]
+            attrs = {key: dict(hf[path].attrs) for key, path in keys.items()}
+        if len(info) != len(names):
+            raise ValueError(
+                f"Breakline Attributes ({len(names)}) and Polyline Info ({len(info)}) row counts differ"
+            )
+        matches = [fid for fid, name in enumerate(names) if name == breakline_name]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Expected one breakline named {breakline_name!r}, found {len(matches)}"
+            )
+        target = matches[0]
+
+        info_rows, part_rows, point_arrays = [], [], []
+        point_offset = 0
+        for fid, row in enumerate(info):
+            if len(row) != 4 or any(not np.isfinite(v) or int(v) != v for v in row):
+                raise ValueError(f"Breakline {fid} Polyline Info row must contain finite integers")
+            p0, pn, q0, qn = (int(v) for v in row)
+            if fid == target:
+                feature_parts = part_coords
+            else:
+                if p0 < 0 or pn < 0 or p0 + pn > len(old_points):
+                    raise ValueError(f"Breakline {fid} has out-of-bounds point slice ({p0}, {pn})")
+                if q0 < 0 or qn < 0 or q0 + qn > len(old_parts):
+                    raise ValueError(f"Breakline {fid} has out-of-bounds part slice ({q0}, {qn})")
+                points = old_points[p0 : p0 + pn]
+                if qn:
+                    local_ranges = HdfBase._feature_part_ranges(old_parts[q0 : q0 + qn], p0, pn)
+                    feature_parts = [points[start : start + count] for start, count in local_ranges]
+                else:
+                    feature_parts = [points]
+            counts = [len(c) for c in feature_parts]
+            info_rows.append([point_offset, sum(counts), len(part_rows), len(counts)])
+            start = 0
+            for count in counts:
+                part_rows.append([start, count])
+                start += count
+            point_arrays.extend(feature_parts)
+            point_offset += sum(counts)
+        new = {
+            "Polyline Info": np.asarray(info_rows, dtype=info.dtype).reshape((-1, 4)),
+            "Polyline Parts": np.asarray(part_rows, dtype=old_parts.dtype).reshape((-1, 2)),
+            "Polyline Points": np.vstack(point_arrays).astype(old_points.dtype),
+        }
+
+        temp_path = hdf_path.with_name(f".{hdf_path.name}.{uuid4().hex}.tmp")
+        backup_path = None
+        try:
+            shutil.copy2(hdf_path, temp_path)
+            with h5py.File(str(temp_path), "r+") as hf:
+                for name, data in new.items():
+                    del hf[keys[name]]
+                    _create_hdf_dataset(hf, keys[name], data)
+                    for key, value in attrs[name].items():
+                        hf[keys[name]].attrs[key] = value
+            with h5py.File(str(temp_path), "r") as hf:
+                stored = hf[keys["Polyline Info"]][()][target]
+                if int(stored[3]) != len(part_coords) or not np.array_equal(
+                    hf[keys["Polyline Points"]][int(stored[0]) : int(stored[0] + stored[1])],
+                    np.vstack(part_coords),
+                ):
+                    raise RuntimeError("Breakline part validation failed")
+                if len(hf[keys["Polyline Info"]]) != len(names):
+                    raise RuntimeError("Breakline count validation failed")
+            if create_backup:
+                backup_path = GeomParser.create_backup(hdf_path)
+            release_native_sessions(temp_path, hdf_path)
+            os.replace(temp_path, hdf_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+
+        logger.info(
+            "Stored breakline %r as %d parts in %s",
+            breakline_name,
+            len(part_coords),
+            hdf_path.name,
+        )
+        return backup_path
 
     @staticmethod
     @log_call
@@ -4490,7 +5026,7 @@ class GeomMesh:
                 raise ValueError(
                     f"Refinement region {target_desc} not found in HDF."
                 )
-            hf[rr_key][:] = data
+            _write_compound_fields(hf[rr_key], data, ("Spacing dx", "Spacing dy"))
 
         target = (
             f"FID {region_fid}" if region_fid is not None
@@ -4687,6 +5223,12 @@ class GeomMesh:
         defaults to an empty string. The replacement is built and validated in
         a same-directory temporary HDF before it is promoted over the original.
 
+        A Shapely ``MultiPolygon`` (or any object with ``geoms``) becomes one
+        multi-part region: one HDF feature whose parts are its polygons, in
+        order, each stored as a closed ring. This is how RAS Mapper stores a
+        region drawn with several parts; all parts share the region's spacing
+        and properties.
+
         Optional native properties are ``shift_dx``, ``shift_dy``,
         ``perimeter_spacing``, ``near_repeats``, ``far_spacing`` and
         ``protection_radius``. Missing floating properties default to NaN;
@@ -4743,17 +5285,28 @@ class GeomMesh:
             polygon = raw.get("polygon", raw.get("geometry"))
             if polygon is None:
                 raise ValueError(f"regions[{index}] is missing polygon or geometry")
-            if hasattr(polygon, "interiors") and polygon.interiors:
-                raise ValueError(f"regions[{index}] polygon has unsupported interior rings")
-            coords = _normalise_polygon_coords(polygon)
-            if len(coords) < 3:
-                raise ValueError(
-                    f"regions[{index}] polygon must have at least 3 vertices"
-                )
-            if not np.isfinite(coords).all():
-                raise ValueError(f"regions[{index}] polygon has non-finite coordinates")
-            if not np.allclose(coords[0], coords[-1]):
-                coords = np.vstack([coords, coords[:1]])
+            part_polygons = list(polygon.geoms) if hasattr(polygon, "geoms") else [polygon]
+            if not part_polygons:
+                raise ValueError(f"regions[{index}] polygon has no parts")
+            part_coords = []
+            for part in part_polygons:
+                if hasattr(part, "interiors") and part.interiors:
+                    raise ValueError(f"regions[{index}] polygon has unsupported interior rings")
+                coords = _normalise_polygon_coords(part)
+                if len(coords) < 3:
+                    raise ValueError(
+                        f"regions[{index}] polygon must have at least 3 vertices"
+                    )
+                if not np.isfinite(coords).all():
+                    raise ValueError(f"regions[{index}] polygon has non-finite coordinates")
+                if not np.array_equal(coords[0], coords[-1]):
+                    coords = np.vstack([coords, coords[:1]])
+                if len(coords) < 4:
+                    raise ValueError(
+                        f"regions[{index}] polygon must have at least 3 distinct ring vertices"
+                    )
+                part_coords.append(coords)
+            coords = np.vstack(part_coords)
 
             spacing_dx = float(raw.get("spacing_dx"))
             spacing_dy = float(raw.get("spacing_dy", spacing_dx))
@@ -4770,6 +5323,7 @@ class GeomMesh:
                 {
                     "name": _truncate_ras_name(str(raw.get("name", ""))),
                     "coords": np.asarray(coords, dtype=np.float64),
+                    "part_counts": [len(c) for c in part_coords],
                     "spacing_dx": spacing_dx,
                     "spacing_dy": spacing_dy,
                 }
@@ -4794,10 +5348,17 @@ class GeomMesh:
         part_rows = []
         point_arrays = []
         point_offset = 0
-        for region_index, region in enumerate(normalized):
+        for region in normalized:
             coords = region["coords"]
-            info_rows.append([point_offset, len(coords), region_index, 1])
-            part_rows.append([0, len(coords)])
+            # Info: first point, point count, first part, part count. Parts:
+            # each part's first point within the feature, and its count.
+            info_rows.append(
+                [point_offset, len(coords), len(part_rows), len(region["part_counts"])]
+            )
+            part_start = 0
+            for count in region["part_counts"]:
+                part_rows.append([part_start, count])
+                part_start += count
             point_arrays.append(coords)
             point_offset += len(coords)
         polygon_info = np.asarray(info_rows, dtype=np.int32).reshape((-1, 4))
@@ -4837,6 +5398,8 @@ class GeomMesh:
                         )
                     if len(hf[info_key]) != len(normalized):
                         raise RuntimeError("Refinement-region count validation failed")
+                    if len(hf[parts_key]) != len(polygon_parts):
+                        raise RuntimeError("Refinement-region part validation failed")
                     if len(hf[points_key]) != len(polygon_points):
                         raise RuntimeError("Refinement-region point validation failed")
                 elif rr_group_key in hf:
@@ -5346,8 +5909,9 @@ class GeomMesh:
 
         Returns:
             Dict with keys ``terrain_hdf_path``, ``landcover_hdf_path``,
-            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``, matching
-            ``*_layer_name`` keys, and ``si_units``.
+            ``infiltration_hdf_path``, ``sediment_soils_hdf_path``,
+            ``percent_impervious_hdf_path``, matching ``*_layer_name`` keys,
+            and ``si_units``.
         """
         hdf_path = _resolve_geom_hdf_path(
             geom_number,
@@ -5368,6 +5932,7 @@ class GeomMesh:
         hecras_dir: Optional[Union[str, Path]] = None,
         ras_object=None,
         validate: bool = True,
+        percent_impervious_hdf_path: Optional[Union[str, Path]] = None,
     ) -> Path:
         """
         Associate terrain / classification layers to an existing geometry HDF.
@@ -5378,6 +5943,14 @@ class GeomMesh:
         separate Python process that loads the HDF5 runtime from the HEC-RAS
         ``bin64`` folder, so an HDF5 library already loaded by h5py in the
         calling process does not affect it.
+
+        ``SetGeometryAssociationCommand`` has no % Impervious slot, so
+        ``percent_impervious_hdf_path`` is set through RasMapperLib's
+        ``RASGeometry.PercentImperviousLayer``, the property that holds RAS
+        Mapper's % Impervious association. Its setter saves every
+        ``/Geometry`` association; with ``validate=True`` the read-back
+        confirms the supplied path and that omitted associations are
+        unchanged.
 
         Args:
             geom_number: Geometry number, .g## text path, or .g##.hdf path.
@@ -5392,6 +5965,13 @@ class GeomMesh:
             ras_object (RasPrj, optional): Optional RasPrj instance for geometry-number lookup.
             validate: Re-read ``/Geometry`` attributes after execution and
                 verify supplied paths were persisted.
+            percent_impervious_hdf_path: Land-cover HDF whose
+                ``Percent Impervious`` variable supplies per-cell impervious
+                percentages. It may be the same file as
+                ``landcover_hdf_path``. HEC-RAS writes the per-cell values to
+                ``/Geometry/2D Flow Areas/<area>/Percent Impervious`` when
+                property tables are next recomputed, for example with
+                ``RasMap.recompute_property_tables()``.
 
         Returns:
             Path to the existing geometry HDF that was updated.
@@ -5407,6 +5987,7 @@ class GeomMesh:
             "landcover_hdf_path": landcover_hdf_path,
             "infiltration_hdf_path": infiltration_hdf_path,
             "sediment_soils_hdf_path": sediment_soils_hdf_path,
+            "percent_impervious_hdf_path": percent_impervious_hdf_path,
         }
         if all(path is None for path in supplied.values()):
             raise ValueError("Provide at least one geometry association path.")
@@ -5435,14 +6016,33 @@ class GeomMesh:
             resolve_paths=False,
         )
 
-        _run_geometry_association_command(
-            hdf_path,
-            {
-                _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]: resolved_path
-                for key, resolved_path in resolved_paths.items()
-            },
-            hecras_dir,
-        )
+        command_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]
+        }
+        geometry_paths = {
+            key: path
+            for key, path in resolved_paths.items()
+            if key not in command_paths
+        }
+        if geometry_paths:
+            # HEC-RAS prepares per-cell impervious values from the global
+            # /Geometry extents. Check them before anything is written, so a
+            # rejected request leaves every association unchanged.
+            validate_geometry_extents_for_2d_classification(hdf_path)
+
+        if command_paths:
+            _run_geometry_association_command(
+                hdf_path,
+                {
+                    _GEOMETRY_ASSOCIATION_FIELDS[key]["command_property"]: path
+                    for key, path in command_paths.items()
+                },
+                hecras_dir,
+            )
+        if geometry_paths:
+            _set_rasgeometry_associations(hdf_path, geometry_paths, hecras_dir)
 
         if validate:
             _validate_geometry_association(hdf_path, resolved_paths)
@@ -5983,6 +6583,11 @@ class GeomMesh:
         robustness_screening: bool = False,
         require_complete_products: bool = False,
         grid_anchor: Optional[Union[GridAnchor, Tuple[float, float]]] = None,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
+        premesh_policy: str = "strict",
+        preprocess_timeout: Optional[float] = None,
+        native_seed_removal_budget: int = 0,
     ) -> MeshResult:
         """
         Generate or regenerate a 2D mesh headlessly via text-first workflow.
@@ -6034,6 +6639,19 @@ class GeomMesh:
                 ratio is written to geometry text and the Mapper workspace.
                 Native geometry preprocessing remains the validation step.
             max_iterations: Maximum fix-and-retry attempts.
+            max_midpoint_attempts: Nonnegative integer limit on successful
+                midpoint insertion rounds across the repair loop (default 5).
+                Zero skips midpoint repair. No-point rounds can escalate the
+                ratio immediately. The overall max_iterations limit still applies.
+            preprocess_timeout: Optional time limit in seconds for each native
+                geometry preprocessing invocation, including the initial
+                refresh and each perimeter-repair refresh. ``None`` (default)
+                sets no time limit: preprocessing waits until HEC-RAS exits or
+                reports an error, because valid preprocessing of large meshes
+                can take hours. A positive number is passed to
+                ``GeomPreprocessor.run_geometry_preprocessor`` as ``max_wait``.
+                It is not an overall mesh-generation deadline and does not
+                limit in-process mesh construction.
             hecras_dir: HEC-RAS installation whose RasMapperLib to load
                 (6.0 or later). Defaults to the newest installed release
                 found, regardless of the project's version.
@@ -6058,6 +6676,18 @@ class GeomMesh:
             strict_refinement_containment: If True, retain the earlier one-cell
                 inward margin for regions. False permits valid region extents
                 across or outside the perimeter, as RAS Mapper does.
+            allow_boundary_connections: If True, SA/2D connection centerlines
+                authored on the perimeter pass the containment gate when they
+                lie within one base cell of the 2D area (default False keeps
+                the one-cell inward margin).
+            premesh_policy: What to do with features that fail the pre-mesh
+                containment gate after ``allow_boundary_connections`` is
+                applied. ``"strict"`` (default) refuses the area. ``"warn"``
+                logs every violation as a warning, records it in
+                ``MeshResult.premesh_warnings`` and continues, leaving HEC-RAS
+                to accept or reject the mesh during preprocessing. Use it for
+                geometries HEC-RAS accepts with breaklines or structures near
+                the perimeter, or with 1-point breaklines.
             robustness_screening: Opt-in ras-commander optimization (default False).
                 Screen requested/accepted ratios, 0.05 and 0.1 with saved-point,
                 region-edge and unconstrained variants. Retain region seeds and
@@ -6078,6 +6708,16 @@ class GeomMesh:
                 Requires RegenerateMeshPoints; there is no unanchored
                 fallback. Evidence is returned in ``MeshResult.grid_anchor``.
 
+            native_seed_removal_budget: Opt-in total seed-removal limit per area,
+                from 0 (disabled) to 8192; booleans are rejected. For native
+                FacePerimeterConnectionError or CellMinFaceError, remove only
+                identity-verified generated seeds and retry without changing the
+                perimeter, constraints or spacing. Stop on unverified candidates,
+                exhausted budget or no remaining retry; do not fall back to
+                perimeter repair for these errors. Individual cells can enlarge.
+                Evidence is returned in MeshResult.native_seed_repairs; indexes
+                refer to the input seed order of each recorded iteration.
+
         Returns:
             MeshResult with status, cell_count, face_count, fixes_applied, and
             the compiled geometry HDF path on success. ``perimeter_repairs``
@@ -6085,24 +6725,50 @@ class GeomMesh:
             SHA-256 hashes, maximum vertex-to-opposite-boundary displacement
             (both directions, project length units), signed area change
             (squared project units), and backup path. Coordinates retain the
-            project's CRS. Repair mutates text and HDF, with a text backup;
-            supply an initialized project with a referencing plan.
+            project's CRS. A successful repair updates the text and HDF
+            and retains a text backup. Supply an initialized project with
+            a referencing plan.
 
         Raises:
-            ValueError: The face-length ratio is not positive and finite.
-            TypeError: ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
+            ValueError: The face-length ratio is not positive and finite,
+                max_midpoint_attempts is negative, ``premesh_policy`` is not
+                ``"strict"`` or ``"warn"``, ``preprocess_timeout`` is not
+                ``None`` or a positive finite number of seconds (booleans
+                excluded), or native_seed_removal_budget is not an integer
+                from 0 to 8192. The timeout is checked before geometry changes
+                or native loading.
+            TypeError: max_midpoint_attempts is not an integer (booleans excluded),
+                or ``grid_anchor`` is not a GridAnchor or ``(x, y)`` pair.
                 (A grid anchor whose spacing differs from the cell size
                 returns ``status="exception"`` with the reason.)
             RuntimeError: A perimeter repair handoff or subsequent mesh retry
-                fails, chained to the original mesh repair reason. Retries
-                share the existing ``max_iterations`` bound.
+                fails, chained to the original mesh repair reason. The
+                geometry text and HDF are restored to their state before
+                the first perimeter repair. If a file cannot be restored,
+                the error identifies the retained backup. Retries share
+                the ``max_iterations`` bound.
         """
+        preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
+        _check_premesh_policy(premesh_policy)
+        if isinstance(max_midpoint_attempts, bool) or not isinstance(max_midpoint_attempts, int):
+            raise TypeError("max_midpoint_attempts must be a nonnegative integer")
+        if max_midpoint_attempts < 0:
+            raise ValueError("max_midpoint_attempts must be nonnegative")
+        if (
+            isinstance(native_seed_removal_budget, bool)
+            or not isinstance(native_seed_removal_budget, int)
+            or not 0 <= native_seed_removal_budget <= 8192
+        ):
+            raise ValueError("native_seed_removal_budget must be an integer from 0 to 8192")
+
         geom_path = _resolve_geom_text_path(geom_number, ras_object)
 
         result = MeshResult(
             mesh_name=mesh_name or f"<index {mesh_index}>",
             status="error",
             geom_text_path=str(geom_path),
+            max_midpoint_attempts=max_midpoint_attempts,
+            premesh_policy=premesh_policy,
         )
 
         min_face_length_ratio = _normalize_positive_value(
@@ -6134,6 +6800,8 @@ class GeomMesh:
             _coerce_grid_anchor(grid_anchor, 1.0)
 
         repair_reason = None
+        repair_backups: dict[Path, Path] = {}
+        repair_started = False
         try:
             text_path = geom_path
             if recompile_via_rasexe and _bootstrap_empty_mesh_for_refresh(
@@ -6147,6 +6815,7 @@ class GeomMesh:
                     text_path, text_path.with_suffix(text_path.suffix + ".hdf"),
                     ras_object=ras_object,
                     require_complete_products=require_complete_products,
+                    preprocess_timeout=preprocess_timeout,
                 )
 
             # ── Step 1: Validate existing compiled HDF workspace ─────
@@ -6165,6 +6834,7 @@ class GeomMesh:
                 # mandatory content-current gates.
                 ignore_seed_count=True,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
 
             # ── Step 1a: Auto-detect cell size from text if not provided ──
@@ -6199,12 +6869,15 @@ class GeomMesh:
                 or list(_read_mesh_metadata_from_hdf(hdf_path))[mesh_index],
                 float(cell_size),
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
             )
             result.domain_containment = domain_containment
             result.mesh_name = domain_containment.mesh_name
             mesh_name = domain_containment.mesh_name
             result.geom_hdf_path = str(hdf_path)
-            if not domain_containment:
+            if not _apply_premesh_policy(
+                domain_containment, premesh_policy, result, "initial"
+            ):
                 preview = ", ".join(
                     f"{item.feature_type}:{item.feature_name or item.feature_index}"
                     for item in domain_containment.violations[:5]
@@ -6359,7 +7032,7 @@ class GeomMesh:
 
             def apply_perimeter_repair(candidate, reason):
                 nonlocal geom, d2fa, fid, breaklines, current_perim, current_seeds_pm
-                nonlocal repair_reason
+                nonlocal repair_reason, repair_started
                 if repair_reason is None:
                     repair_reason = RuntimeError(reason)
                 # The loop counts mesh attempts, including the post-repair retry.
@@ -6367,6 +7040,15 @@ class GeomMesh:
                     raise RuntimeError(
                         f"Max iterations ({max_iterations}) reached before repair retry"
                     )
+                if not repair_started:
+                    # Keep the first pair across all repair attempts. The
+                    # handoff can fail before it returns its own backup path.
+                    token = uuid4().hex
+                    for path in (text_path, hdf_path):
+                        backup = path.with_name(f".{path.name}.perimeter-{token}.bak")
+                        repair_backups[path] = backup
+                        shutil.copy2(path, backup)
+                    repair_started = True
                 evidence = _reseed_after_perimeter_fix(
                     text_path,
                     hdf_path,
@@ -6376,15 +7058,19 @@ class GeomMesh:
                     hecras_dir,
                     ras_object=ras_object,
                     require_complete_products=require_complete_products,
+                    preprocess_timeout=preprocess_timeout,
                 )
                 evidence["reason"] = reason
                 result.perimeter_repairs.append(evidence)
                 containment = _audit_domain_containment_hdf(
                     hdf_path, mesh_name, float(cell_size),
                     strict_refinement_containment=strict_refinement_containment,
+                    allow_boundary_connections=allow_boundary_connections,
                 )
                 result.domain_containment = containment
-                if not containment:
+                if not _apply_premesh_policy(
+                    containment, premesh_policy, result, "after_perimeter_repair"
+                ):
                     raise RuntimeError("Repaired perimeter failed mesh-feature containment")
                 # Every object loaded from the old HDF must be replaced before
                 # computing or saving another mesh; candidate-only retries are stale.
@@ -6441,7 +7127,6 @@ class GeomMesh:
             ratio_idx = 0
             tier4_count = 0
             midpoint_attempts = 0
-            MAX_MIDPOINT_ATTEMPTS = 5
             duplicate_tolerances = [
                 max(cell_size * 1e-8, 1e-6),
                 max(cell_size * 1e-6, 1e-4),
@@ -6463,6 +7148,7 @@ class GeomMesh:
             except AttributeError:
                 points_outside_val = None
 
+            native_seed_removals = 0
             for iteration in range(max_iterations):
                 ratio = ratios[min(ratio_idx, len(ratios) - 1)]
                 logger.debug(
@@ -6532,8 +7218,10 @@ class GeomMesh:
                     if hasattr(d2fa, "SetMinFaceLengthRatio"):
                         d2fa.SetMinFaceLengthRatio(fid, float(ratio))
                     _new_seeds = None
+                    _hdf_saved = False
                     try:
                         _save_mesh(geom, d2fa, fid, mesh, ns)
+                        _hdf_saved = True
                         import h5py as _h5
                         with _h5.File(str(hdf_path), "r") as _hf:
                             _cc_path = (
@@ -6567,6 +7255,10 @@ class GeomMesh:
                     # Write to .g01 text — the only persistent output
                     _set_point_generation_data(text_path, float(cell_size), mesh_name=mesh_name)
                     _patch_text_seeds(text_path, _new_seeds, mesh_name=mesh_name)
+                    if _hdf_saved:
+                        # Keep the HDF seed mirror exactly equal to the new
+                        # text seeds; Save() can leave the previous rows.
+                        _replace_hdf_area_seeds(hdf_path, mesh_name, _new_seeds)
 
                     result.status = "complete"
                     result.mesh_state = state_name
@@ -6629,6 +7321,75 @@ class GeomMesh:
                     )
                     break
 
+                if native_seed_removal_budget and state_name in (
+                    "FacePerimeterConnectionError", "CellMinFaceError"
+                ):
+                    from .GeomMeshRepair import GeomMeshRepair
+
+                    def _refuse_seed_repair(message):
+                        # Same contract as the other stop paths: after a
+                        # persisted perimeter repair, a failed retry raises.
+                        result.error_message = message
+                        result.mesh_state = state_name
+                        if repair_reason is not None:
+                            raise RuntimeError(message)
+                        return result
+
+                    # Keep the failed mesh and its exact input seed order paired.
+                    remaining = native_seed_removal_budget - native_seed_removals
+                    reason = None
+                    if result.iterations >= max_iterations:
+                        reason = "no iteration remains to verify repaired seeds"
+                    elif remaining <= 0:
+                        reason = "cumulative seed-removal budget exhausted"
+                    if reason is not None:
+                        return _refuse_seed_repair(f"{state_name}: {reason}")
+                    try:
+                        repair = GeomMeshRepair.plan_native_seed_removal(
+                            mesh, current_seeds_pm, max_removals=remaining
+                        )
+                    except Exception as exc:
+                        return _refuse_seed_repair(f"{state_name}: seed-removal planning failed: {exc}")
+                    indexes = {p["generated_point_index"] for p in repair["removed_points"]}
+                    # The planner can omit an unverified candidate. This opt-in
+                    # route requires the entire native candidate set to match.
+                    try:
+                        if state_name == "FacePerimeterConnectionError":
+                            # Strict: an unreadable or out-of-range native
+                            # index must fail verification, not be skipped.
+                            expected = _bad_seed_indexes(
+                                mesh, int(current_seeds_pm.Count), strict=True
+                            )
+                        else:
+                            expected = {
+                                i for i in range(int(mesh.NonVirtualCellCount))
+                                if mesh.CellFacesCount(i) < 3
+                            }
+                        if indexes != expected:
+                            raise ValueError("native candidates do not all match indexed seeds")
+                    except Exception as exc:
+                        return _refuse_seed_repair(f"{state_name}: unverified seed candidates: {exc}")
+                    if not indexes:
+                        return _refuse_seed_repair(f"{state_name}: no identity-verified seeds to remove")
+                    before = int(current_seeds_pm.Count)
+                    current_seeds_pm, removed = _remove_seed_indexes(
+                        current_seeds_pm, indexes, ns
+                    )
+                    native_seed_removals += removed
+                    repair.update({
+                        "iteration": result.iterations,
+                        "index_basis": "input_seed_order_for_iteration",
+                        "seed_count_before": before,
+                        "seed_count_after": int(current_seeds_pm.Count),
+                        "cumulative_removed": native_seed_removals,
+                        "remaining_budget": native_seed_removal_budget - native_seed_removals,
+                    })
+                    result.native_seed_repairs.append(repair)
+                    fix_msg = f"{state_name}:native-seed-removal(-{removed}pts)"
+                    result.fixes_applied.append(fix_msg)
+                    logger.debug(f"[{mesh_name}] Fix applied: {fix_msg}")
+                    continue
+
                 # Remove only generated seed points that HEC-RAS identifies as
                 # outside. Never respond by mutating the authored perimeter.
                 if points_outside_val is not None and state_val == points_outside_val:
@@ -6661,7 +7422,7 @@ class GeomMesh:
                 # MaxFaces → add midpoint seeds at current ratio
                 if (
                     state_val == max_faces_val
-                    and midpoint_attempts < MAX_MIDPOINT_ATTEMPTS
+                    and midpoint_attempts < max_midpoint_attempts
                 ):
                     seeds_list = [
                         current_seeds_pm[i]
@@ -6762,13 +7523,32 @@ class GeomMesh:
 
         except Exception as exc:
             if repair_reason is not None:
-                raise RuntimeError(
-                    f"Mesh repair/retry failed after {repair_reason}: {exc}"
-                ) from repair_reason
+                message = f"Mesh repair/retry failed after {repair_reason}: {exc}"
+                if repair_started:
+                    restore_errors = []
+                    for path, backup in repair_backups.items():
+                        try:
+                            if path == hdf_path:
+                                release_native_sessions(path)
+                            os.replace(backup, path)
+                        except Exception as restore_error:
+                            restore_errors.append(
+                                f"Could not restore {path} from {backup}: {restore_error}"
+                            )
+                    if restore_errors:
+                        message = ". ".join([message, *restore_errors])
+                raise RuntimeError(message) from repair_reason
             result.status = "exception"
             result.error_message = str(exc)
             logger.error(f"[{result.mesh_name}] Exception: {exc}")
             return result
+        finally:
+            if not repair_started or result.ok:
+                for backup in repair_backups.values():
+                    try:
+                        backup.unlink(missing_ok=True)
+                    except OSError as cleanup_error:
+                        logger.warning("Could not remove %s: %s", backup, cleanup_error)
 
     @staticmethod
     @log_call
@@ -6789,6 +7569,11 @@ class GeomMesh:
         strict_refinement_containment: bool = False,
         robustness_screening: bool = False,
         require_complete_products: bool = False,
+        allow_boundary_connections: bool = False,
+        max_midpoint_attempts: int = 5,
+        premesh_policy: str = "strict",
+        preprocess_timeout: Optional[float] = None,
+        native_seed_removal_budget: int = 0,
     ) -> List[MeshResult]:
         """Generate/repair all 2D mesh areas in a geometry file.
 
@@ -6807,7 +7592,21 @@ class GeomMesh:
             near_repeats: Number of offset seed rows along breaklines.
             protection_radius: Enable 1-cell protection radius (0 or 1).
             min_face_length_ratio: Minimum face-length ratio for mesh quality.
+            native_seed_removal_budget: Opt-in total seed-removal limit per area,
+                from 0 (disabled) to 8192; booleans are rejected. For native
+                FacePerimeterConnectionError or CellMinFaceError, remove only
+                identity-verified generated seeds and retry without changing the
+                perimeter, constraints or spacing. Stop on unverified candidates,
+                exhausted budget or no remaining retry; do not fall back to
+                perimeter repair for these errors. Individual cells can enlarge.
+                Evidence is returned in MeshResult.native_seed_repairs; indexes
+                refer to the input seed order of each recorded iteration.
             max_iterations: Maximum fix-loop iterations per mesh area.
+            preprocess_timeout: Optional time limit in seconds for each native
+                preprocessing invocation, including the initial refresh and
+                each area's repair refresh. ``None`` (default) sets no time
+                limit. Not an overall deadline or a limit on in-process mesh
+                construction.
             hecras_dir: Override path to the HEC-RAS installation directory.
             ras_object (RasPrj, optional): Optional RasPrj instance for multi-project support.
             recompile_via_rasexe: If True, refresh a missing or content-stale
@@ -6818,12 +7617,35 @@ class GeomMesh:
                 constraints (RAS Mapper compatibility); defaults to False.
             strict_refinement_containment: Apply the old inward region margin;
                 defaults to False.
+            allow_boundary_connections: Forward the boundary-connection
+                allowance described by generate(); defaults to False.
+            premesh_policy: Forward the pre-mesh containment policy described
+                by generate(): ``"strict"`` (default) or ``"warn"``.
             robustness_screening: Forward the opt-in screening described by
                 generate(). Currently requires a single 2D flow area.
+            max_midpoint_attempts: Forward the midpoint repair budget
+                described by generate() to every 2D flow area (default 5).
 
         Returns:
             List of MeshResult, one per 2D flow area.
+
+        Raises:
+            ValueError: ``premesh_policy`` is not ``"strict"`` or ``"warn"``,
+                ``preprocess_timeout`` is not ``None`` or a positive finite
+                number of seconds (booleans excluded), or
+                native_seed_removal_budget is not an integer from 0 to 8192
+                (booleans excluded). Checked before native libraries load or
+                the compiled geometry HDF is refreshed, and even when the
+                geometry has no 2D flow areas.
         """
+        preprocess_timeout = validate_time_limit(preprocess_timeout, "preprocess_timeout")
+        _check_premesh_policy(premesh_policy)
+        if (
+            isinstance(native_seed_removal_budget, bool)
+            or not isinstance(native_seed_removal_budget, int)
+            or not 0 <= native_seed_removal_budget <= 8192
+        ):
+            raise ValueError("native_seed_removal_budget must be an integer from 0 to 8192")
         text_path = _resolve_geom_text_path(geom_number, ras_object=ras_object)
         _load_dlls(hecras_dir)
         ns = _imports()
@@ -6834,6 +7656,7 @@ class GeomMesh:
             ras_object=ras_object,
             recompile_via_rasexe=recompile_via_rasexe,
             require_complete_products=require_complete_products,
+            preprocess_timeout=preprocess_timeout,
         )
         geom = ns["RASGeometry"](str(hdf_path))
         d2fa = geom.D2FlowArea
@@ -6852,14 +7675,19 @@ class GeomMesh:
                 protection_radius=protection_radius,
                 min_face_length_ratio=min_face_length_ratio,
                 max_iterations=max_iterations,
+                native_seed_removal_budget=native_seed_removal_budget,
                 hecras_dir=hecras_dir,
                 ras_object=ras_object,
                 recompile_via_rasexe=recompile_via_rasexe,
                 refinement_region_constraints=refinement_region_constraints,
                 strict_refinement_containment=strict_refinement_containment,
+                allow_boundary_connections=allow_boundary_connections,
+                max_midpoint_attempts=max_midpoint_attempts,
+                premesh_policy=premesh_policy,
                 robustness_screening=robustness_screening,
                 _require_current_hdf=False,
                 require_complete_products=require_complete_products,
+                preprocess_timeout=preprocess_timeout,
             )
             results.append(r)
         return results
@@ -6953,12 +7781,14 @@ class GeomMesh:
         Detect and fix BC conflicts by trimming overlapping BC endpoints.
 
         .. warning::
-            This method reads and writes the old per-area
+            This method reads and writes only the old per-area
             ``Geometry/2D Flow Areas/<area>/BC Lines`` layout. HEC-RAS 6.x and
             7.x geometry HDFs store 2D boundary condition lines in
-            ``Geometry/Boundary Condition Lines`` instead, so on those files it
-            finds no conflicts and changes nothing (an empty ``BCFixResult``).
-            Use :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
+            ``Geometry/Boundary Condition Lines`` instead. When that table
+            holds any BC line, this method raises ``NotImplementedError``
+            before reading or writing anything, in dry-run mode too, rather
+            than return a misleading empty ``BCFixResult``. Use
+            :meth:`detect_bc_conflicts` to detect conflicts in HEC-RAS
             6.x/7.x geometry.
 
         Prefers trimming Normal Depth BCs (least sensitive to endpoint placement).
@@ -6975,6 +7805,11 @@ class GeomMesh:
 
         Returns:
             BCFixResult with conflicts_found, conflicts_fixed, unresolvable.
+
+        Raises:
+            NotImplementedError: ``Geometry/Boundary Condition Lines`` holds
+                one or more BC lines (the layout HEC-RAS writes). The file is
+                left unchanged; use :meth:`detect_bc_conflicts` for detection.
         """
         import h5py
         from math import hypot
@@ -6986,6 +7821,18 @@ class GeomMesh:
         geom_hdf_path = str(geom_hdf_path)
         area_results = []
         with h5py.File(geom_hdf_path, "r") as hf:
+            global_count = _global_bc_line_count(hf)
+            if global_count:
+                raise NotImplementedError(
+                    f"fix_bc_conflicts cannot repair {geom_hdf_path}: its "
+                    f"{global_count} BC line(s) are stored in "
+                    f"'{_BC_LINES_GROUP}', the layout HEC-RAS writes, and this "
+                    "method only reads and writes per-area "
+                    "'Geometry/2D Flow Areas/<area>/BC Lines' groups. No "
+                    "conflict assessment or repair was performed and the file "
+                    "is unchanged. Use GeomMesh.detect_bc_conflicts() to "
+                    "detect conflicts in this layout."
+                )
             for area_group in _iter_bc_flow_area_groups(hf):
                 bcs = _read_bc_features(area_group, ShapelyLine)
                 if not bcs:

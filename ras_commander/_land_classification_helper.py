@@ -25,6 +25,7 @@ import pandas as pd
 
 from ._ras_text import _write_ras_xml
 from .LoggingConfig import get_logger
+from ._gdal_runtime import preserved_gdal_process_environment
 from .fast_hdf import read_attr, read_typed
 from .RasUtils import RasUtils
 from ._rasmap_schema import create_rasmap_dataframe, expected_rasmap_path
@@ -324,21 +325,24 @@ def _load_dlls(hecras_dir: Optional[Union[str, Path]] = None) -> None:
 
     from .geom.GeomMesh import GeomMesh
 
-    GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True)
+    # HEC-RAS GDAL environment is needed only while the assemblies load;
+    # restore it so later GDAL/PROJ bindings keep their own PROJ data.
+    with preserved_gdal_process_environment():
+        GeomMesh.setup_gdal_bridge(hecras_dir=hecras_dir, create_junction=True)
 
-    if str(hecras_dir) not in sys.path:
-        sys.path.insert(0, str(hecras_dir))
+        if str(hecras_dir) not in sys.path:
+            sys.path.insert(0, str(hecras_dir))
 
-    for dependency in _DLL_DEPENDENCIES:
-        dll_path = hecras_dir / f"{dependency}.dll"
-        try:
-            clr.AddReference(str(dll_path))
-        except Exception as exc:  # pragma: no cover - depends on local install
-            if dependency == "RasMapperLib":
-                raise RuntimeError(
-                    f"Failed to load required HEC-RAS assembly: {dll_path}"
-                ) from exc
-            logger.warning("Could not load %s: %s", dll_path.name, exc)
+        for dependency in _DLL_DEPENDENCIES:
+            dll_path = hecras_dir / f"{dependency}.dll"
+            try:
+                clr.AddReference(str(dll_path))
+            except Exception as exc:  # pragma: no cover - depends on local install
+                if dependency == "RasMapperLib":
+                    raise RuntimeError(
+                        f"Failed to load required HEC-RAS assembly: {dll_path}"
+                    ) from exc
+                logger.warning("Could not load %s: %s", dll_path.name, exc)
 
     _dlls_loaded = True
     logger.debug("Land-classification RasMapperLib dependencies loaded")

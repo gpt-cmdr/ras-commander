@@ -628,6 +628,9 @@ def test_private_lifecycle_records_thread_start_failure(tmp_path, monkeypatch):
 
 
 class _FakeHashStream:
+    # Not a real open descriptor; scoped fakes compare against it.
+    FILENO = 99
+
     def __init__(self, data):
         self._chunks = iter([data, b""])
 
@@ -638,7 +641,7 @@ class _FakeHashStream:
         return False
 
     def fileno(self):
-        return 99
+        return self.FILENO
 
     def read(self, _size):
         return next(self._chunks)
@@ -671,7 +674,16 @@ def test_stable_hash_rejects_same_size_same_mtime_path_replacement(monkeypatch):
     replacement = _fake_stat(inode=200)
     path = _FakeHashPath([original, replacement])
     handle_stats = iter([original, original])
-    monkeypatch.setattr(watchdog_module.os, "fstat", lambda _descriptor: next(handle_stats))
+    real_fstat = watchdog_module.os.fstat
+
+    def fake_fstat(descriptor):
+        # Only the fake stream's descriptor is scripted. pytest's fd capture
+        # also calls os.fstat before monkeypatch teardown (#989).
+        if descriptor == _FakeHashStream.FILENO:
+            return next(handle_stats)
+        return real_fstat(descriptor)
+
+    monkeypatch.setattr(watchdog_module.os, "fstat", fake_fstat)
 
     with pytest.raises(OSError, match="path was replaced"):
         watchdog_module._stable_file_sha256(path)

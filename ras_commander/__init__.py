@@ -17,7 +17,7 @@ try:
     __version__ = version("ras-commander")
 except PackageNotFoundError:
     # package is not installed
-    __version__ = "0.125.1"
+    __version__ = "0.127.0"
 
 # Canonical machine-readable agent index (see docs() helper below)
 __llms_txt__ = "https://rascommander.info/ras/llms.txt"
@@ -175,6 +175,7 @@ _LAZY_EXPORTS = {
         for name in (
             'GriddedPrecipitationImportResult', 'PrecipitationCube',
             'PrecipitationNetcdfResult', 'RasPrecipGrid',
+            'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
             'PrecipitationSource', 'QualificationRoute',
             'QualificationStatus', 'TimingStatus',
         )
@@ -195,6 +196,10 @@ _LAZY_EXPORTS = {
     },
     'RasModPuls': ('.RasModPuls', 'RasModPuls'),
     'RasMonteCarlo': ('.RasMonteCarlo', 'RasMonteCarlo'),
+    'RasPca': ('.RasPca', 'RasPca'),
+    'PcaResult': ('.RasPca', 'PcaResult'),
+    'RasEnsembleFields': ('.RasEnsembleFields', 'RasEnsembleFields'),
+    'EnsembleFieldMatrix': ('.RasEnsembleFields', 'EnsembleFieldMatrix'),
     'RasFlowOptimization': ('.RasFlowOptimization', 'RasFlowOptimization'),
     **{
         name: ('.RasBreakout1D', name)
@@ -328,7 +333,7 @@ _LAZY_EXPORTS = {
             'CrossSectionReachLengths', 'GeomStorage', 'GeomProjection',
             'GeomLateral', 'GeomInlineWeir', 'GeomBridge', 'GeomCulvert',
             'GeomCulvertGIS', 'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork',
-            'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'MeshResult', 'BCConflict',
+            'GeomMesh', 'GeomMeshRepair', 'GeomPipeNetwork', 'GeomPump', 'MeshResult', 'BCConflict',
             'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
             'FastMeshEngineError', 'FastMeshNotFoundError',
             'BCFixResult', 'DomainContainmentResult',
@@ -341,7 +346,7 @@ _LAZY_EXPORTS = {
             'HdfBase', 'HdfCompletion', 'HdfUtils', 'HdfPlan', 'HdfMesh', 'MeshCellPolygonError', 'HdfXsec',
             'HdfBndry', 'HdfStruc', 'HdfStorageArea',
             'HdfHydraulicTables', 'HdfResultsPlan', 'HdfResultsMesh',
-            'MeshSeriesAvailabilityError', 'HdfResultView', 'HdfResultsQuery', 'HdfResultsXsec',
+            'MeshSeriesAvailabilityError', 'MeshResultsSubset', 'HdfResultView', 'HdfResultsQuery', 'HdfResultsXsec',
             'HdfResultsBreach',
             'HdfResultsSediment', 'HdfResultsProducts', 'HdfPipe',
             'HdfPump', 'HdfInfiltration', 'HdfLandCover', 'HdfPlot',
@@ -500,6 +505,7 @@ __all__ = [
     'PrecipCapabilities', 'GriddedPrecipitationCapabilities',
     'GriddedPrecipitationImportResult', 'PrecipitationCube',
     'PrecipitationNetcdfResult', 'RasPrecipGrid',
+    'PrecipQc', 'PrecipQcFlag', 'PrecipQcReport',
     'PrecipitationSource', 'QualificationRoute',
     'QualificationStatus', 'TimingStatus',
     'RasPreprocess',
@@ -528,6 +534,7 @@ __all__ = [
     'NextGenFlowpathAdapter',
     'RasCrossSections', 'VerticalTransform',
     'RasFloodway', 'RasFlowOptimization', 'RasModPuls', 'RasPermutation', 'RangeSpec', 'RasMonteCarlo',
+    'RasPca', 'PcaResult', 'RasEnsembleFields', 'EnsembleFieldMatrix',
     'CalibrationPoint', 'RasCalibrate',
     'compute_objective', 'extract_modeled',
     'extract_steady_profile_modeled', 'extract_steady_profile_observations',
@@ -546,7 +553,7 @@ __all__ = [
     'GeomReferenceFeatures', 'GeomBcLines', 'GeomNetwork', 'GeomMesh', 'GeomMeshRepair',
     'GeomMeshEngine', 'MeshBuildResult', 'ExperimentalEngineWarning',
     'FastMeshEngineError', 'FastMeshNotFoundError',
-    'GeomPipeNetwork',
+    'GeomPipeNetwork', 'GeomPump',
     'MeshResult', 'BCConflict', 'BCFixResult', 'DomainContainmentResult',
     'DomainContainmentViolation', 'GridAnchor',
 
@@ -590,7 +597,7 @@ __all__ = [
 
     # HDF handling
     'HdfBase', 'HdfCompletion', 'HdfBndry', 'HdfMesh', 'MeshCellPolygonError', 'HdfPlan', 'HdfProject',
-    'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'HdfResultView', 'HdfResultsPlan',
+    'HdfResultsMesh', 'MeshSeriesAvailabilityError', 'MeshResultsSubset', 'HdfResultView', 'HdfResultsPlan',
     'HdfResultsProducts', 'HdfResultsQuery',
     'HdfResultsXsec', 'HdfResultsSediment',
     'HdfStruc', 'HdfStorageArea', 'HdfUtils', 'HdfXsec', 'HdfPump',
