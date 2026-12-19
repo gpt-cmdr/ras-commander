@@ -50,7 +50,12 @@ from .._data_errors import (
     read_data_errors,
     summarize_data_errors,
 )
-from .._geometry_exclusion import LAUNCH_GATE_WAIT_SECONDS, GeometryExclusion
+from .._geometry_exclusion import (
+    GeometryExclusion,
+    GeometryExclusionHeldError,
+    GeometryExclusionUnavailableError,
+    acquire_launch_gate,
+)
 from .._ras_text import _write_ras_text
 from .._time_budget import (
     as_limit,
@@ -442,7 +447,7 @@ class GeomPreprocessor:
             project_folder, ras_obj.project_name, geometry_number,
             owner="GeomPreprocessor.run_geometry_preprocessor",
             purpose=f"Rust geometry preprocessing for plan {plan_num}",
-            wait=min(LAUNCH_GATE_WAIT_SECONDS, max(0.0, deadline - time.time())),
+            wait=as_limit(max(0.0, deadline - time.time())),
         )
         try:
             return GeomPreprocessor._run_rust_route(
@@ -461,13 +466,29 @@ class GeomPreprocessor:
         start_time, deadline, unrun, native_kwargs, *, clear_messages, restore_plan_settings,
     ) -> GeometryPreprocessResult:
         """The ``"rust"``/``"auto"`` route of :meth:`run_geometry_preprocessor`."""
-        from ._preprocess_engine import _sha256, ensure_geometry_not_in_use, select_and_run_rust
+        from ._preprocess_engine import (
+            _sha256,
+            ensure_geometry_not_in_use,
+            select_and_run_rust,
+            unlocked_fallback,
+        )
 
         # The same bounded handoff as the native route: a previous native
         # writer of this plan must have exited, and no caller may hold the
         # geometry HDF open, before the Rust route reads or writes it.
         try:
-            exclusion.acquire()
+            try:
+                exclusion.acquire()
+            except GeometryExclusionUnavailableError as exc:
+                if engine != "auto" or not exc.unsupported:
+                    raise
+                selection = unlocked_fallback(engine, exc)
+                result = GeomPreprocessor._run_native_geometry_preprocessor(
+                    plan_number, **{**native_kwargs, "max_wait": as_limit(max(0.0, deadline - time.time()))})
+                result.elapsed_seconds = time.time() - start_time
+                selection.elapsed_seconds = result.elapsed_seconds
+                result.preprocess_engine = selection.to_dict()
+                return result
             message_paths = (
                 GeomPreprocessor._compute_message_paths(project_folder, ras_obj.project_name, plan_num)
                 if clear_messages else []
@@ -499,7 +520,7 @@ class GeomPreprocessor:
             return GeometryPreprocessResult(
                 success=False, plan_number=plan_num, geometry_number=geometry_number,
                 flow_type=flow_type, error=str(exc), elapsed_seconds=time.time() - start_time,
-                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                timed_out=GeomPreprocessor._is_time_limit_error(exc),
                 preprocess_engine=unrun,
             )
         remaining = deadline - time.time()
@@ -525,6 +546,9 @@ class GeomPreprocessor:
                            "the native fallback could start"),
                     preprocess_engine=selection.to_dict(),
                 )
+            # The native route takes the exclusion for its own launch; holding
+            # it here would block other launches for the whole native run.
+            exclusion.release()
             result = GeomPreprocessor._run_native_geometry_preprocessor(
                 plan_number, **{**native_kwargs, "max_wait": as_limit(left)})
             result.elapsed_seconds = time.time() - start_time
@@ -610,6 +634,7 @@ class GeomPreprocessor:
         completion_contract = {}
         owned_registry = {"children": {}, "parent_identity": None}
         single_plan_guard = None
+        launch_gate = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
         try:
@@ -683,6 +708,17 @@ class GeomPreprocessor:
             )
             hdf_message_path = project_folder / f"{project_name}.p{plan_num}.hdf"
             tmp_hdf_path = project_folder / f"{project_name}.p{plan_num}.tmp.hdf"
+
+            # The geometry's advisory exclusion: never read, mutate or launch
+            # on a geometry the experimental Rust route is writing. It is taken
+            # before the geometry snapshot and any project change, and held
+            # until Ras.exe is visible to the Rust route's process inventory.
+            launch_gate = acquire_launch_gate(
+                project_folder, project_name, geometry_number,
+                owner="GeomPreprocessor.run_geometry_preprocessor",
+                purpose=f"native launch of plan {plan_num}",
+                wait=as_limit(remaining_budget(max_wait, time.time() - start_time)),
+            )
 
             # A previous preprocessing call may return before a detached native
             # process or Wine releases the temporary HDF. Do not inspect or
@@ -835,45 +871,39 @@ class GeomPreprocessor:
                     raise RuntimeError(
                         "GEOMETRY_PLAN_REFERENCE_CHANGED: selected plan geometry changed before launch"
                     )
-                # The geometry's advisory exclusion: never mutate or launch
-                # on a geometry the experimental Rust route is writing, and
-                # make this launch visible to its process inventory before
-                # the Rust route can start.
-                launch_gate = GeometryExclusion(
-                    project_folder, project_name, geometry_number,
-                    owner="GeomPreprocessor.run_geometry_preprocessor",
-                    purpose=f"native launch of plan {plan_num}",
-                    wait=LAUNCH_GATE_WAIT_SECONDS,
+                if clear_geompre or qualified_areas:
+                    if qualified_areas:
+                        invalidated_products = invalidate_products(geometry_hdf_path)
+                        completion_contract["invalidated_products"] = invalidated_products
+                    GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
+                # A report an earlier run left must never explain this one.
+                prior_data_errors = data_errors_identity(
+                    project_folder, project_name, plan_num
                 )
-                launch_gate.acquire()
-                try:
-                    if clear_geompre or qualified_areas:
-                        if qualified_areas:
-                            invalidated_products = invalidate_products(geometry_hdf_path)
-                            completion_contract["invalidated_products"] = invalidated_products
-                        GeomPreprocessor.clear_geompre_files(plan_path, ras_object=ras_obj)
-                    # A report an earlier run left must never explain this one.
-                    prior_data_errors = data_errors_identity(
-                        project_folder, project_name, plan_num
+                if remaining_budget(max_wait, time.time() - start_time) <= 0:
+                    raise RuntimeError(
+                        "GEOMETRY_PREPROCESS_TIMEOUT: max_wait was used up before "
+                        "HEC-RAS could start"
                     )
-                    process = subprocess.Popen(
-                        command_text,
-                        cwd=str(project_folder),
-                        executable=str(ras_exe_path),
-                        shell=False,
-                        stdout=stdio,
-                        stderr=subprocess.STDOUT,
-                        env=GeomPreprocessor._native_worker_environment(
-                            native_worker_threads if geometry_only else None
-                        ),
-                    )
-                    import psutil
+                process = subprocess.Popen(
+                    command_text,
+                    cwd=str(project_folder),
+                    executable=str(ras_exe_path),
+                    shell=False,
+                    stdout=stdio,
+                    stderr=subprocess.STDOUT,
+                    env=GeomPreprocessor._native_worker_environment(
+                        native_worker_threads if geometry_only else None
+                    ),
+                )
+                import psutil
 
-                    # Capture ownership before watchdogs or monitoring hooks can raise.
-                    owned_registry["parent_identity"] = (
-                        process.pid, psutil.Process(process.pid).create_time()
-                    )
-                finally:
+                # Capture ownership before watchdogs or monitoring hooks can raise.
+                owned_registry["parent_identity"] = (
+                    process.pid, psutil.Process(process.pid).create_time()
+                )
+                # Ras.exe is now visible to the Rust route's process inventory.
+                if launch_gate is not None:
                     launch_gate.release()
                 if _watchdog:
                     _watchdog.add_pid(process.pid)
@@ -1191,13 +1221,22 @@ class GeomPreprocessor:
                 command=command_text,
                 return_code=getattr(process, "returncode", None),
                 error=str(exc),
-                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                timed_out=GeomPreprocessor._is_time_limit_error(exc),
                 elapsed_seconds=time.time() - start_time,
                 completion_contract=completion_contract,
             )
         finally:
+            if launch_gate is not None:
+                launch_gate.release()
             if stdio is not None:
                 stdio.close()
+
+    @staticmethod
+    def _is_time_limit_error(exc: BaseException) -> bool:
+        """Whether a failure before launch means that ``max_wait`` expired."""
+        return isinstance(exc, GeometryExclusionHeldError) or str(exc).startswith(
+            ("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:", "GEOMETRY_PREPROCESS_TIMEOUT:")
+        )
 
     @staticmethod
     def _native_worker_environment(worker_threads: int | None) -> dict:

@@ -1,7 +1,8 @@
 """Regression tests for the deferred Rust preprocessing items of issue #932.
 
-1. Geometry-scoped advisory exclusion, held by the Rust route from its in-use
-   check through write-back and honoured by every launch route.
+1. Geometry-scoped advisory exclusion (an operating-system lock), held by the
+   Rust route from its in-use check through write-back and honoured by
+   ``compute_plan``, ``run_geometry_preprocessor`` and ``preprocess_plan``.
 2. A run rejected by the post-run Rust check cannot satisfy a later
    ``skip_existing`` resume with ``preprocess_engine="rust"``.
 3. The pre-attempt geometry backup is kept until the run proves the Rust
@@ -18,9 +19,15 @@ Launchers and engines are doubles; nothing here runs HEC-RAS.
 # ruff: noqa: F811  (pytest fixtures imported from test_preprocess_engine_hook)
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
+import runpy
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -29,10 +36,10 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 import pandas as pd
-import psutil
 import pytest
 
 from ras_commander import RasCmdr
+from ras_commander import RasUtils
 from ras_commander import _geometry_exclusion as ge
 from ras_commander.geom import GeomPreprocessor
 from ras_commander.geom import _preprocess_engine as pe
@@ -53,16 +60,66 @@ from test_preprocess_engine_hook import (  # noqa: F401
 )
 
 
-def _foreign_live_lock(folder: Path, name: str = "TestProject", geometry: str = "01", **overrides) -> Path:
-    """A lock held by a live process other than this one (the test runner's parent)."""
-    parent = psutil.Process(os.getppid())
-    record = {"schema": 1, "token": "foreign", "owner": "OtherCaller", "purpose": "Rust write",
-              "geometry": f"g{geometry}", "host": socket.gethostname(), "pid": parent.pid,
-              "create_time": parent.create_time(), "acquired_utc": "2026-12-03T00:00:00+00:00"}
-    record.update(overrides)
-    path = ge.geometry_lock_path(folder, name, geometry)
-    path.write_text(json.dumps(record), encoding="utf-8")
-    return path
+_POPEN = subprocess.Popen  # the launch tests replace subprocess.Popen
+
+# Loads the lock module in a child process without the full package import.
+_CHILD = """
+import os, random, sys, time, types
+package = types.ModuleType("ras_commander")
+package.__path__ = [sys.argv[1]]
+sys.modules["ras_commander"] = package
+from ras_commander import _geometry_exclusion as ge
+folder, name, geometry = sys.argv[2:5]
+"""
+
+_HOLDER = _CHILD + """
+ge.GeometryExclusion(folder, name, geometry, owner="OtherCaller", purpose="Rust write").acquire()
+print("held", os.getpid(), flush=True)
+sys.stdin.readline()
+os._exit(0)  # never releases: the operating system must
+"""
+
+
+def _start_child(code: str, *args) -> subprocess.Popen:
+    return _POPEN(
+        [sys.executable, "-c", code, str(Path(ge.__file__).parent), *map(str, args)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+
+@contextlib.contextmanager
+def _foreign_owner(folder: Path, name: str = "TestProject", geometry: str = "01"):
+    """Another live process that holds the geometry; yields (lock path, process).
+
+    ``process.owner_pid`` is the owner: a virtual environment's Windows
+    ``python.exe`` runs the interpreter in a child process.
+    """
+    child = _start_child(_HOLDER, folder, name, geometry)
+    try:
+        state, pid = child.stdout.readline().split()
+        assert state == "held"
+        child.owner_pid = int(pid)
+        yield ge.geometry_lock_path(folder, name, geometry), child
+    finally:
+        child.kill()
+        child.communicate()
+
+
+def _is_free(folder: Path, name: str = "TestProject", geometry: str = "01") -> bool:
+    """Whether another owner could take the lock now (checked from another thread)."""
+    outcome = []
+
+    def attempt():
+        try:
+            with ge.GeometryExclusion(folder, name, geometry, owner="probe", wait=0):
+                outcome.append(True)
+        except ge.GeometryExclusionHeldError:
+            outcome.append(False)
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join()
+    return outcome[0]
 
 
 # ---------------------------------------------------------------- 1. exclusion
@@ -70,57 +127,85 @@ def _foreign_live_lock(folder: Path, name: str = "TestProject", geometry: str = 
 
 def test_exclusion_is_exclusive_reentrant_and_released(tmp_path):
     lock = ge.geometry_lock_path(tmp_path, "P", "1")
-    assert lock.name == "P.g01.ras-commander-lock"
+    assert lock.name == "P.ras-commander-g01.lock"
     with ge.GeometryExclusion(tmp_path, "P", "01", owner="outer") as outer:
-        assert outer.held and lock.is_file()
-        holder = json.loads(lock.read_text(encoding="utf-8"))
+        assert outer.held and not _is_free(tmp_path, "P")
+        holder = json.loads(lock.read_text(encoding="utf-8"))  # readable while locked
         assert holder["pid"] == os.getpid() and holder["host"] == socket.gethostname()
         with ge.GeometryExclusion(tmp_path, "P", "01", owner="inner"):
-            ge.check_geometry_not_excluded(tmp_path, "P", "01")  # this thread holds it
-        assert lock.is_file()  # the inner release keeps the outer hold
-    assert not lock.exists()
+            ge.check_geometry_not_excluded(tmp_path, "P", "01", wait=0)  # this thread holds it
+        assert not _is_free(tmp_path, "P")  # the inner release keeps the outer hold
+    assert _is_free(tmp_path, "P")
+    assert lock.read_bytes() == b""  # no owner name stays behind in the project
 
 
 def test_live_foreign_owner_blocks_acquire_and_check(tmp_path):
-    lock = _foreign_live_lock(tmp_path, "P")
-    with pytest.raises(ge.GeometryExclusionHeldError) as info:
-        ge.GeometryExclusion(tmp_path, "P", "01", owner="me", wait=0).acquire()
-    assert str(lock) in str(info.value) and "OtherCaller" in str(info.value)
-    assert info.value.holder["token"] == "foreign"
-    with pytest.raises(ge.GeometryExclusionHeldError):
-        ge.check_geometry_not_excluded(tmp_path, "P", "01")
-    assert json.loads(lock.read_text(encoding="utf-8"))["token"] == "foreign"
+    with _foreign_owner(tmp_path, "P") as (lock, child):
+        with pytest.raises(ge.GeometryExclusionHeldError) as info:
+            ge.GeometryExclusion(tmp_path, "P", "01", owner="me", wait=0).acquire()
+        assert str(lock) in str(info.value) and "OtherCaller" in str(info.value)
+        assert info.value.holder["pid"] == child.owner_pid
+        with pytest.raises(ge.GeometryExclusionHeldError):
+            ge.check_geometry_not_excluded(tmp_path, "P", "01", wait=0)
 
 
-def test_owner_that_exited_is_taken_over(tmp_path):
-    # Same PID, different creation time: the recorded owner is gone.
-    lock = _foreign_live_lock(tmp_path, "P", create_time=1.0)
-    ge.check_geometry_not_excluded(tmp_path, "P", "01")  # stale: not honoured
-    exclusion = ge.GeometryExclusion(tmp_path, "P", "01", owner="me").acquire()
-    try:
-        assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == os.getpid()
-        assert exclusion.reclaimed and "another process" in exclusion.reclaimed[0]["reason"]
-    finally:
-        exclusion.release()
-    assert not lock.exists()
+def test_owner_that_crashed_holds_nothing(tmp_path):
+    """The operating system ends the ownership; nobody removes a stale file."""
+    with _foreign_owner(tmp_path, "P") as (lock, child):
+        child.kill()
+        child.wait()
+        assert "OtherCaller" in lock.read_text(encoding="utf-8")
+        with ge.GeometryExclusion(tmp_path, "P", "01", owner="me", wait=5):
+            assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == os.getpid()
 
 
-def test_lock_from_another_host_is_honoured(tmp_path):
-    _foreign_live_lock(tmp_path, "P", host="some-other-host", pid=1, create_time=1.0)
-    with pytest.raises(ge.GeometryExclusionHeldError, match="some-other-host"):
-        ge.GeometryExclusion(tmp_path, "P", "01", owner="me").acquire()
+@pytest.mark.parametrize("content", [b"", b"{partial", b'{"host": "some-other-host", "pid": 1}'])
+def test_lock_file_contents_never_grant_or_deny_ownership(tmp_path, content):
+    ge.geometry_lock_path(tmp_path, "P", "01").write_bytes(content)
+    with ge.GeometryExclusion(tmp_path, "P", "01", owner="me", wait=0) as exclusion:
+        assert exclusion.held
 
 
-def test_unreadable_lock_is_stale_only_after_the_grace_period(tmp_path):
-    lock = ge.geometry_lock_path(tmp_path, "P", "01")
-    lock.write_bytes(b"{partial")
-    with pytest.raises(ge.GeometryExclusionHeldError, match="unreadable"):
-        ge.GeometryExclusion(tmp_path, "P", "01", owner="me").acquire()
-    old = time.time() - ge.UNREADABLE_LOCK_GRACE_SECONDS - 5
-    os.utime(lock, (old, old))
-    with ge.GeometryExclusion(tmp_path, "P", "01", owner="me") as exclusion:
-        assert exclusion.reclaimed
-    assert not lock.exists()
+_CONTENDER = _CHILD + """
+from pathlib import Path
+ge._POLL_SECONDS = 0.001
+marker, counter = Path(folder) / "inside", Path(folder) / "counter"
+rounds, crash = int(sys.argv[5]), sys.argv[6] == "crash"
+print("ready", flush=True)
+sys.stdin.readline()
+for i in range(rounds):
+    exclusion = ge.GeometryExclusion(folder, name, geometry, owner="contender").acquire()
+    os.close(os.open(str(marker), os.O_CREAT | os.O_EXCL))  # fails if another owner is inside
+    count = int(counter.read_text())
+    time.sleep(random.random() / 500)
+    counter.write_text(str(count + 1))
+    marker.unlink()
+    if crash and i == rounds - 1:
+        os._exit(0)  # exits as the owner, like a crash
+    exclusion.release()
+"""
+
+
+def test_processes_that_contend_for_a_dead_owners_lock_never_overlap(tmp_path):
+    """Review (Greptile, CodeRabbit): two callers could take over one stale lock."""
+    (tmp_path / "counter").write_text("0")
+    with _foreign_owner(tmp_path, "P") as (_lock, dead):
+        children = [_start_child(_CONTENDER, tmp_path, "P", "01", 5 if i % 2 else 25,
+                                 "crash" if i % 2 else "release") for i in range(8)]
+        try:
+            for child in children:
+                assert child.stdout.readline().strip() == "ready"
+            for child in children:
+                child.stdin.write("go\n")
+                child.stdin.flush()
+            dead.kill()  # every contender now competes for the dead owner's lock
+            assert [child.wait(120) for child in children] == [0] * len(children)
+        finally:
+            for child in children:
+                child.kill()
+                child.communicate()
+    assert (tmp_path / "counter").read_text() == str(4 * 25 + 4 * 5)
+    assert not (tmp_path / "inside").exists()
 
 
 def test_another_thread_of_this_process_must_wait(tmp_path):
@@ -135,10 +220,10 @@ def test_another_thread_of_this_process_must_wait(tmp_path):
     t.start()
     try:
         assert held.wait(5)
-        with pytest.raises(ge.GeometryExclusionHeldError):
+        with pytest.raises(ge.GeometryExclusionHeldError, match="thread"):
             ge.GeometryExclusion(tmp_path, "P", "01", owner="main", wait=0.3).acquire()
         with pytest.raises(ge.GeometryExclusionHeldError):
-            ge.check_geometry_not_excluded(tmp_path, "P", "01")
+            ge.check_geometry_not_excluded(tmp_path, "P", "01", wait=0)
     finally:
         done.set()
         t.join(5)
@@ -146,36 +231,63 @@ def test_another_thread_of_this_process_must_wait(tmp_path):
         pass
 
 
-def test_waiter_acquires_once_the_owner_releases(tmp_path):
-    first = ge.GeometryExclusion(tmp_path, "P", "01", owner="first")
-    acquired = {}
+def test_waiter_without_a_limit_acquires_once_the_owner_exits(tmp_path):
+    assert ge.DEFAULT_WAIT_SECONDS is None
+    with _foreign_owner(tmp_path, "P") as (_lock, child):
+        timer = threading.Timer(0.4, child.kill)
+        timer.start()
+        with ge.GeometryExclusion(tmp_path, "P", "01", owner="second") as second:
+            assert second.held and second.waited_seconds > 0
+        timer.join()
 
-    def other():
-        first.acquire()
-        time.sleep(0.4)
-        first.release()
 
-    t = threading.Thread(target=other)
-    t.start()
-    time.sleep(0.1)
-    with ge.GeometryExclusion(tmp_path, "P", "01", owner="second", wait=5) as second:
-        acquired["ok"] = second.held
-    t.join(5)
-    assert acquired["ok"]
+def test_file_system_without_locks(tmp_path, monkeypatch):
+    """The Rust route cannot own the geometry there; native launches proceed."""
+    def unsupported(fd, lock):
+        raise OSError(errno.EINVAL, "no byte-range locks")
+
+    monkeypatch.setattr(ge, "_set_os_lock", unsupported)
+    with pytest.raises(ge.GeometryExclusionUnavailableError) as info:
+        ge.GeometryExclusion(tmp_path, "P", "01", owner="rust").acquire()
+    assert info.value.unsupported
+    assert ge.acquire_launch_gate(tmp_path, "P", "01", owner="native", purpose="launch") is None
+    # A lock file that cannot be opened may belong to a live owner: refuse.
+    with pytest.raises(ge.GeometryExclusionUnavailableError) as info:
+        ge.acquire_launch_gate(tmp_path / "missing", "P", "01", owner="native", purpose="launch")
+    assert not info.value.unsupported
+
+
+def test_project_copy_does_not_inherit_a_live_lock(tmp_path):
+    """Review (CodeRabbit): a copy made while the source is locked can launch."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "P.g01").write_text("Geom Title=G", encoding="utf-8")
+    with _foreign_owner(source, "P") as (lock, _child):
+        staged = tmp_path / "staged"
+        shutil.copytree(source, staged, ignore=RasUtils.ignore_windows_reserved)
+        assert {p.name for p in staged.iterdir()} == {"P.g01"}
+        # A copy made by other means succeeds too and carries no lock.
+        plain = tmp_path / "plain"
+        shutil.copytree(source, plain)
+        assert (plain / lock.name).is_file()
+        for copy in (staged, plain):
+            with ge.GeometryExclusion(copy, "P", "01", owner="me", wait=0) as exclusion:
+                assert exclusion.held
+        assert not _is_free(source, "P")
 
 
 def test_compute_plan_native_launch_honours_a_held_exclusion(monkeypatch, tmp_path, simulated_tcu):
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    lock = _foreign_live_lock(tmp_path)
-    monkeypatch.setattr(ge, "LAUNCH_GATE_WAIT_SECONDS", 0.0)
-    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False)
+    with _foreign_owner(tmp_path) as (lock, _child):
+        result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                      max_runtime=0.2)  # also bounds the wait
+        assert not _is_free(tmp_path)
     details = result.execution_details
     assert not result.success and not calls["ran"]
     assert details["failure_stage"] == "geometry_exclusion"
     assert str(lock) in details["failure_detail"]
-    assert lock.is_file()  # never removed: its owner is alive
 
 
 def test_compute_plan_native_launch_releases_the_exclusion(monkeypatch, tmp_path, simulated_tcu):
@@ -184,23 +296,36 @@ def test_compute_plan_native_launch_releases_the_exclusion(monkeypatch, tmp_path
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
     result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False)
     assert result.success and calls["ran"]
-    assert not ge.geometry_lock_path(tmp_path, "TestProject", "01").exists()
-    assert "geometry_exclusion" not in result.execution_details
+    assert _is_free(tmp_path)
+
+
+def test_compute_plan_releases_the_exclusion_when_the_launch_fails(monkeypatch, tmp_path, simulated_tcu):
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    ras_obj, _calls = _make_skip_scenario(monkeypatch, tmp_path)
+    held = []
+
+    def fail(*args, **kwargs):
+        held.append(not _is_free(tmp_path))
+        raise OSError("cannot start")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False)
+    assert not result.success and held == [True] and _is_free(tmp_path)
 
 
 def test_compute_plan_rust_holds_the_exclusion_from_check_through_write(monkeypatch, tmp_path, simulated_tcu):
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    lock = ge.geometry_lock_path(tmp_path, "TestProject", "01")
     seen = []
     monkeypatch.setattr(RasCmdr, "inspect_plan_processes", staticmethod(
-        lambda plan_number, *, ras_object: seen.append(("inventory", lock.is_file()))
+        lambda plan_number, *, ras_object: seen.append(("inventory", not _is_free(tmp_path)))
         or SimpleNamespace(complete=True, matched=[])))
     sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
 
     def fake_select(*args, **kwargs):
-        seen.append(("write", lock.is_file()))
+        seen.append(("write", not _is_free(tmp_path)))
         assert kwargs["keep_backup"] is True
         return sel
 
@@ -208,68 +333,228 @@ def test_compute_plan_rust_holds_the_exclusion_from_check_through_write(monkeypa
     RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
                          preprocess_engine="rust")
     assert ("inventory", True) in seen and ("write", True) in seen
-    assert calls["ran"] and not lock.exists()
+    assert calls["ran"] and _is_free(tmp_path)
 
 
 def test_compute_plan_rust_refuses_while_another_owner_holds_the_geometry(monkeypatch, tmp_path, simulated_tcu):
     from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
 
     ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
-    _foreign_live_lock(tmp_path)
-    monkeypatch.setattr(ge, "LAUNCH_GATE_WAIT_SECONDS", 0.0)
     monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust wrote a held geometry"))
-    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
-                                  preprocess_engine="rust")
+    with _foreign_owner(tmp_path):
+        result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                      preprocess_engine="rust", max_runtime=0.2)
     details = result.execution_details
     assert not result.success and not calls["ran"]
     assert details["failure_stage"] == "rust_preprocess"
     assert details["failure_type"] == "GeometryExclusionHeldError"
 
 
+@pytest.mark.parametrize("engine, runs", [("rust", False), ("auto", True)])
+def test_compute_plan_engine_choice_without_lock_support(monkeypatch, tmp_path, simulated_tcu, engine, runs):
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    def unsupported(fd, lock):
+        raise OSError(errno.ENOLCK, "no locks")
+
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    monkeypatch.setattr(ge, "_set_os_lock", unsupported)
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust wrote without a lock"))
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine=engine)
+    assert bool(result.success) is calls["ran"] is runs
+    if runs:
+        selection = result.execution_details["preprocess_engine"]
+        assert selection["engine_used"] == "native" and "cannot be locked" in selection["fallback_reason"]
+
+
 def test_run_geometry_preprocessor_rust_holds_the_exclusion(stub_project, geom, fake_engine, monkeypatch):
     ras_obj, _native = stub_project
-    lock = ge.geometry_lock_path(geom.parent, "Hook", "01")
     real = pe.select_and_run_rust
     held = []
 
     def spy(*args, **kwargs):
-        held.append(lock.is_file())
+        held.append(not _is_free(geom.parent, "Hook"))
         return real(*args, **kwargs)
 
     monkeypatch.setattr(pe, "select_and_run_rust", spy)
     result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
                                                         rust_engine_path=fake_engine)
-    assert result.success and held == [True] and not lock.exists()
+    assert result.success and held == [True] and _is_free(geom.parent, "Hook")
 
 
 def test_run_geometry_preprocessor_rust_fails_on_a_held_geometry(stub_project, geom, fake_engine, monkeypatch):
     ras_obj, native = stub_project
-    _foreign_live_lock(geom.parent, "Hook")
-    monkeypatch.setattr(ge, "LAUNCH_GATE_WAIT_SECONDS", 0.0)
-    monkeypatch.setattr(GeomPreprocessor, "_run_rust_route", GeomPreprocessor._run_rust_route)
     monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pytest.fail("Rust wrote a held geometry"))
     before = _sha(geom)
-    result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
-                                                        rust_engine_path=fake_engine, max_wait=1)
+    with _foreign_owner(geom.parent, "Hook"):
+        result = GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="rust",
+                                                            rust_engine_path=fake_engine, max_wait=0.3)
     assert not result.success and "OtherCaller" in result.error and not native
+    assert result.timed_out
     assert _sha(geom) == before
+
+
+def test_auto_fallback_does_not_hold_the_exclusion_through_the_native_run(stub_project, geom, fake_engine,
+                                                                         monkeypatch):
+    ras_obj, _native = stub_project
+    free = []
+    real = GeomPreprocessor._run_native_geometry_preprocessor
+
+    def spy(*args, **kwargs):
+        free.append(_is_free(geom.parent, "Hook"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(GeomPreprocessor, "_run_native_geometry_preprocessor", staticmethod(spy))
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: pe.PreprocessEngineSelection(
+        requested="auto", engine_used="native", fallback_reason="refused"))
+    GeomPreprocessor.run_geometry_preprocessor("01", ras_object=ras_obj, engine="auto",
+                                               rust_engine_path=fake_engine)
+    assert free == [True]
+
+
+def test_native_geometry_launch_waits_only_within_max_wait(monkeypatch, tmp_path):
+    """Review (Greptile): the gate waited 30 s whatever ``max_wait`` was."""
+    lifecycle = runpy.run_path(str(Path(__file__).with_name("test_geom_preprocessor_persistence.py")))
+    with _foreign_owner(tmp_path, "Synthetic"):
+        started = time.monotonic()
+        result, launched = lifecycle["project_run"](tmp_path, monkeypatch, max_wait=0.5)
+        assert time.monotonic() - started < 20
+    assert not result.success and result.timed_out and not launched
+    assert "OtherCaller" in result.error
+    assert not list(tmp_path.glob("*.preprocess-*.bak"))  # nothing was touched
+
+
+def test_native_geometry_launch_does_not_start_after_max_wait(monkeypatch, tmp_path):
+    """Review (Greptile): the geometry can come free after the budget is spent."""
+    module = sys.modules["ras_commander.geom.GeomPreprocessor"]
+    real = module.acquire_launch_gate
+
+    def late(*args, **kwargs):
+        gate = real(*args, **kwargs)
+        time.sleep(0.6)
+        return gate
+
+    monkeypatch.setattr(module, "acquire_launch_gate", late)
+    lifecycle = runpy.run_path(str(Path(__file__).with_name("test_geom_preprocessor_persistence.py")))
+    result, launched = lifecycle["project_run"](tmp_path, monkeypatch, max_wait=0.5)
+    assert not result.success and result.timed_out and not launched
+    assert _is_free(tmp_path, "Synthetic")
+
+
+def _preprocess_route(monkeypatch, tmp_path, **options):
+    import test_702_plan_selection as route
+
+    prj = route._write_project(tmp_path)
+    ras_obj = route._PreprocessRas(tmp_path, route._make_executable(tmp_path, route.RELEASE_702), "7.0.2")
+    process, launches, _terminated = route._patch_preprocess_route(monkeypatch, tmp_path, **options)
+    return route, prj, ras_obj, process, launches
+
+
+def test_preprocess_plan_holds_the_gate_until_hec_ras_is_visible(monkeypatch, tmp_path):
+    """Review (Greptile, CodeRabbit): Popen returns the Python launcher, which the
+    Rust route's process inventory does not list."""
+    import psutil
+
+    from ras_commander import RasPreprocess
+
+    route, _prj, ras_obj, process, launches = _preprocess_route(monkeypatch, tmp_path)
+    base = route.raspreprocess_module.BcoMonitor
+    children, free = [], []
+    real_process = psutil.Process
+
+    def fake_process(pid=None):
+        if pid != process.pid:
+            return real_process(pid)
+        return SimpleNamespace(children=lambda recursive: children, create_time=lambda: 1.0)
+
+    class Monitor(base):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.blocking_condition = kwargs["blocking_condition"]
+
+        def monitor_until_signal(self, launched):
+            for name in (None, "conhost.exe", "Ras.exe"):
+                children[:] = [SimpleNamespace(name=lambda name=name: name)] if name else []
+                self.blocking_condition()
+                free.append(_is_free(tmp_path, "Demo", "03"))
+            return super().monitor_until_signal(launched)
+
+    monkeypatch.setattr(psutil, "Process", fake_process)
+    monkeypatch.setattr(route.raspreprocess_module, "BcoMonitor", Monitor)
+    result = RasPreprocess.preprocess_plan("03", ras_object=ras_obj, clear_existing=False,
+                                           fix_line_endings=False, require_linux_solver_ready=False,
+                                           dialog_watchdog=False)
+    assert result.success, result.error
+    assert len(launches) == 1 and free == [False, False, True]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uses a Windows console program as the stand-in")
+def test_gate_release_follows_the_real_process_tree(monkeypatch, tmp_path):
+    from ras_commander import RasPreprocess, _process_inspection
+
+    monkeypatch.setattr(_process_inspection, "_RAS_PROCESS_NAMES", frozenset({"ping.exe"}))
+    gate = ge.GeometryExclusion(tmp_path, "P", "01", owner="launch").acquire()
+    launcher = _POPEN([sys.executable, "-c",
+                       "import subprocess, sys; sys.stdin.readline(); "
+                       "subprocess.call(['ping', '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL)"],
+                      stdin=subprocess.PIPE, text=True)
+    try:
+        assert not RasPreprocess._release_gate_when_visible(gate, launcher.pid) and gate.held
+        launcher.stdin.write("go\n")
+        launcher.stdin.flush()
+        deadline = time.monotonic() + 60
+        while not RasPreprocess._release_gate_when_visible(gate, launcher.pid):
+            assert launcher.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        assert not gate.held and _is_free(tmp_path, "P")
+    finally:
+        RasPreprocess._terminate_process_tree(launcher)
+        launcher.communicate()
+        gate.release()
+
+
+@pytest.mark.parametrize("options", [{"signal": False}, {"raise_error": RuntimeError("monitor exploded")}])
+def test_preprocess_plan_releases_the_gate_on_every_exit(monkeypatch, tmp_path, options):
+    from ras_commander import RasPreprocess
+
+    route, prj, ras_obj, _process, launches = _preprocess_route(monkeypatch, tmp_path, **options)
+    raises = pytest.raises(RuntimeError, match="exploded") if "raise_error" in options else contextlib.nullcontext()
+    with raises:
+        result = RasPreprocess.preprocess_plan("03", ras_object=ras_obj, max_wait=2, clear_existing=False,
+                                               dialog_watchdog=False)
+        assert not result.success
+    assert len(launches) == 1 and _is_free(tmp_path, "Demo", "03")
+    route._assert_pristine(prj)
+
+
+def test_preprocess_plan_refuses_a_held_geometry_before_changing_the_project(monkeypatch, tmp_path):
+    from ras_commander import RasPreprocess
+
+    route, prj, ras_obj, _process, launches = _preprocess_route(monkeypatch, tmp_path)
+    with _foreign_owner(tmp_path, "Demo", "03"):
+        result = RasPreprocess.preprocess_plan("03", ras_object=ras_obj, max_wait=0.3, dialog_watchdog=False)
+    assert not result.success and result.timed_out and "OtherCaller" in result.error
+    assert not launches
+    route._assert_pristine(prj)
 
 
 def test_remote_dispatch_refuses_a_held_geometry(monkeypatch, tmp_path):
     from ras_commander.remote import Execution
 
-    _foreign_live_lock(tmp_path)
+    monkeypatch.setattr(ge, "DEFAULT_WAIT_SECONDS", 0.0)
     ras_obj = SimpleNamespace(project_folder=tmp_path, project_name="TestProject")
     monkeypatch.setattr(GeomPreprocessor, "_resolve_plan_path", staticmethod(lambda p, r: tmp_path / "TestProject.p01"))
     monkeypatch.setattr(GeomPreprocessor, "_resolve_geometry_number", staticmethod(lambda path, p, r: "01"))
-    with pytest.raises(ge.GeometryExclusionHeldError, match="remote execution of plan 01"):
-        Execution._check_source_geometry_exclusion("01", ras_obj)
     worker = SimpleNamespace(worker_id="w", worker_type="psexec")
     import importlib
 
     psexec = importlib.import_module("ras_commander.remote.PsexecWorker")
     monkeypatch.setattr(psexec, "execute_psexec_plan", lambda **k: pytest.fail("staged a held geometry"))
-    result = Execution._execute_single_plan(worker, "01", ras_obj, 1, False, False, False, 1)
+    with _foreign_owner(tmp_path):
+        with pytest.raises(ge.GeometryExclusionHeldError, match="remote execution of plan 01"):
+            Execution._check_source_geometry_exclusion("01", ras_obj)
+        result = Execution._execute_single_plan(worker, "01", ras_obj, 1, False, False, False, 1)
     assert not result.success and "OtherCaller" in result.error_message
 
 
@@ -373,6 +658,54 @@ def test_verified_run_discards_the_backup(monkeypatch, tmp_path, simulated_tcu):
     assert json.loads(records[0].read_text(encoding="utf-8"))["rust_tables_used"] is True
 
 
+def test_backup_that_cannot_be_deleted_does_not_skip_the_project_restore(monkeypatch, tmp_path, simulated_tcu):
+    """Review (Greptile, CodeRabbit): a Windows file lock on the backup skipped it."""
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    module = sys.modules["ras_commander.RasCmdr"]
+    ras_obj, calls = _make_skip_scenario(monkeypatch, tmp_path)
+    sel = _rust_selection(tmp_path / "TestProject.g01.hdf")
+    backup = tmp_path / "TestProject.g01.hdf.abc123.pre-rust.bak"
+    backup.write_bytes(b"pre-attempt geometry")
+    sel.geometry_backup = str(backup)
+    monkeypatch.setattr(pe, "select_and_run_rust", lambda *a, **k: sel)
+    real_unlink = Path.unlink
+
+    def locked_unlink(self, *args, **kwargs):
+        if self.name == backup.name:
+            raise PermissionError(13, "in use by another process")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", locked_unlink)
+    restored = []
+
+    class Guard:
+        applied = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def apply(self):
+            self.applied = True
+
+        def restore(self, *, owned_quiescent):
+            restored.append(owned_quiescent)
+            return SimpleNamespace(ok=True, detail="")
+
+        def to_dict(self):
+            return {}
+
+    monkeypatch.setattr(module, "single_plan_project_required", lambda **k: True)
+    monkeypatch.setattr(module, "SinglePlanProjectTransaction", Guard)
+    result = RasCmdr.compute_plan("01", ras_object=ras_obj, force_rerun=True, dialog_watchdog=False,
+                                  preprocess_engine="rust")
+    details = result.execution_details
+    assert calls["ran"] and restored == [True]
+    assert result.success, details
+    assert backup.is_file() and details["preprocess_engine"]["geometry_backup"] == str(backup)
+    assert details["geometry_backup_cleanup_error"]["error_type"] == "PermissionError"
+
+
 def test_selector_keeps_the_backup_only_when_asked(geom, ras_702, fake_engine):
     before = geom.read_bytes()
     sel = pe.select_and_run_rust("01", "01", geom, ras_702, engine="rust", rust_engine_path=fake_engine,
@@ -429,6 +762,16 @@ def test_harness_geometry_selector_uses_geom_df(tmp_path):
         rp._resolve_geom(ras_obj, "02")
     with pytest.raises(ValueError, match="does not match"):
         rp._resolve_geom(ras_obj, "Other.g01")
+
+
+@pytest.mark.parametrize("selector", [1, "Proj.g01"])
+def test_harness_geometry_selector_refuses_another_recorded_hdf(tmp_path, selector):
+    """Review (CodeRabbit): the Rust route refuses this metadata, so the harness must."""
+    df = _geom_df(tmp_path, "Proj")
+    df.loc[0, "hdf_path"] = str(tmp_path / "Other.g01.hdf")
+    ras_obj = SimpleNamespace(project_folder=tmp_path, project_name="Proj", geom_df=df)
+    with pytest.raises(ValueError, match="Other.g01.hdf"):
+        rp._resolve_geom(ras_obj, selector)
 
 
 # ------------------------------------------------------- 5. cleanup options

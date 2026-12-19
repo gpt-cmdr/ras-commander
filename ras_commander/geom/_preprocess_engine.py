@@ -48,6 +48,7 @@ __all__ = [
     "geometric_preprocessor_ran",
     "rust_geometry_hdf",
     "discard_geometry_backup",
+    "unlocked_fallback",
 ]
 
 PREPROCESS_ENGINES = ("native", "rust", "auto")
@@ -115,8 +116,10 @@ def ensure_geometry_not_in_use(ras_obj, geometry_number: str, plan_number: str) 
 
     The check alone is a snapshot. Callers hold the geometry's advisory
     exclusion (:class:`ras_commander._geometry_exclusion.GeometryExclusion`)
-    from before this check through the write-back; every RAS Commander launch
-    route honours that exclusion, so a launch cannot start in between.
+    from before this check through the write-back. ``RasCmdr.compute_plan``,
+    ``GeomPreprocessor.run_geometry_preprocessor`` and
+    ``RasPreprocess.preprocess_plan`` honour it, so their launches cannot start
+    in between. The inventory covers this host only.
     """
     from ..RasCmdr import RasCmdr
 
@@ -190,6 +193,13 @@ def _same_path(a: Path, b: Path) -> bool:
         return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
+def _recorded_hdf_mismatch(text: Path, expected: Path, recorded: Optional[Path]) -> Optional[str]:
+    """Why the HDF recorded in ``geom_df`` is not the geometry text's HDF."""
+    if recorded is None or _same_path(recorded, expected):
+        return None
+    return f"geom_df records {recorded.name} as the HDF of {text.name}, not {expected.name}"
+
+
 def _check_geometry_metadata(ras_obj, geometry_number: str, geom_hdf: Path) -> None:
     """Refuse unless ``geom_df`` names exactly ``geom_hdf`` for ``g##``.
 
@@ -211,10 +221,9 @@ def _check_geometry_metadata(ras_obj, geometry_number: str, geom_hdf: Path) -> N
     if not text.name.lower().endswith(f".g{num}"):
         raise _refuse("geometry-metadata-mismatch",
                       f"geom_df names {text.name or '(no file)'} for g{num}", geom_hdf)
-    if recorded is not None and not _same_path(recorded, expected):
-        raise _refuse("geometry-metadata-mismatch",
-                      f"geom_df records {recorded.name} as the HDF of {text.name}, not {expected.name}",
-                      geom_hdf)
+    mismatch = _recorded_hdf_mismatch(text, expected, recorded)
+    if mismatch:
+        raise _refuse("geometry-metadata-mismatch", mismatch, geom_hdf)
     if not _same_path(geom_hdf, expected):
         raise _refuse("geometry-metadata-mismatch",
                       f"the Rust write target {Path(geom_hdf).name} is not {expected.name}, the HDF of "
@@ -351,6 +360,13 @@ class PreprocessEngineSelection:
             "geometry_backup": self.geometry_backup,
             "elapsed_seconds": self.elapsed_seconds,
         }
+
+
+def unlocked_fallback(engine: str, error: Exception) -> PreprocessEngineSelection:
+    """The ``"auto"`` selection where the geometry cannot be locked: native."""
+    reason = f"the geometry cannot be locked: {error}"
+    logger.info("Geometry preprocessing engine: native HEC-RAS (requested %r; %s)", engine, reason)
+    return PreprocessEngineSelection(requested=engine, engine_used="native", fallback_reason=reason)
 
 
 def _refuse(reason: str, message: str, geom_hdf: Optional[Path]) -> rp.RustPreprocessRefusedError:

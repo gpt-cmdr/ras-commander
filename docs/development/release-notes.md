@@ -10,15 +10,18 @@ alone does not identify a development checkout.
 ### Unreleased
 
 - **Experimental Rust geometry preprocessing: shared-geometry lock, resume
-  check and recovery (#932).** Applies only to `preprocess_engine="rust"`/
-  `"auto"` and `run_geometry_preprocessor(engine="rust"|"auto")`; the native
-  default is unchanged.
-    - The Rust route holds an advisory, crash-safe lock on the geometry
-      (`<project>.g##.ras-commander-lock`) from its in-use check through the
-      write-back, and `compute_plan()`, `run_geometry_preprocessor()` and
-      `RasPreprocess.preprocess_plan()` hold it around their launches; remote
-      executors check it before staging. A lock whose owner on this host has
-      exited is taken over.
+  check and recovery (#932).** The engine options below apply only to
+  `preprocess_engine="rust"`/`"auto"` and
+  `run_geometry_preprocessor(engine="rust"|"auto")`; native preprocessing
+  remains the default.
+    - The Rust route holds an advisory operating-system lock on the geometry
+      (`<project>.ras-commander-g##.lock`) from its in-use check through the
+      write-back. `compute_plan()`, `run_geometry_preprocessor()` and
+      `RasPreprocess.preprocess_plan()`, with the native engine too, hold it
+      until the HEC-RAS process they launch is visible to that check, and
+      remote executors check it before staging. The operating system or file
+      server releases the lock when its owner exits. An empty lock file stays
+      in the project folder.
     - A run rejected with `rust_preprocess_tables_recomputed` no longer
       satisfies a later `skip_existing=True` resume with
       `preprocess_engine="rust"`: the check outcome is bound to the result's
@@ -33,6 +36,8 @@ alone does not identify a development checkout.
     - With the Rust route, `run_geometry_preprocessor()` honours
       `clear_messages`; `clear_geompre=True` raises for `"rust"` and runs
       natively for `"auto"`.
+    - Native `run_geometry_preprocessor()` with a `max_wait` that expires
+      before the launch returns a timed-out result and does not start HEC-RAS.
     - Equivalence harness: an `Info` count change is attributed to defect
       V-1 only when both sides have the paired `Values` table, a dtype change
       is never attributed, a product `Values` table missing from both sides is

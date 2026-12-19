@@ -3139,9 +3139,11 @@ def _resolve_geom(ras_obj, geom: Union[str, int, Path]) -> Tuple[str, Path]:
     The geometry comes from project metadata (``geom_df``), not from a path
     built from the project name. A numeric selector names a ``geom_df`` row;
     a path selector must name the text (or HDF) of that row. A selector that
-    ``geom_df`` does not list, or lists more than once, raises ``ValueError``.
+    ``geom_df`` does not list, or lists more than once, raises ``ValueError``,
+    as does a recorded ``hdf_path`` other than ``<geometry text>.hdf``, which
+    the Rust route refuses too.
     """
-    from ._preprocess_engine import _geometry_metadata_row, _metadata_paths
+    from ._preprocess_engine import _geometry_metadata_row, _metadata_paths, _recorded_hdf_mismatch
 
     if isinstance(geom, Path) or (isinstance(geom, str) and ("." in geom or os.sep in geom or "/" in geom)):
         g = Path(geom)
@@ -3156,9 +3158,12 @@ def _resolve_geom(ras_obj, geom: Union[str, int, Path]) -> Tuple[str, Path]:
     row, reason = _geometry_metadata_row(ras_obj, num)
     if row is None:
         raise ValueError(f"geometry selector {geom!r}: {reason}")
-    meta_text, _expected_hdf, _recorded = _metadata_paths(row)
+    meta_text, expected_hdf, recorded_hdf = _metadata_paths(row)
     if not meta_text.name.lower().endswith(f".g{num}"):
         raise ValueError(f"geometry selector {geom!r}: geom_df names {meta_text.name} for g{num}")
+    mismatch = _recorded_hdf_mismatch(meta_text, expected_hdf, recorded_hdf)
+    if mismatch:
+        raise ValueError(f"geometry selector {geom!r}: {mismatch}")
     if text is not None and text.lower() != meta_text.name.lower():
         raise ValueError(f"geometry selector {geom!r} does not match {meta_text.name}, the g{num} of geom_df")
     return num, Path(ras_obj.project_folder) / meta_text.name

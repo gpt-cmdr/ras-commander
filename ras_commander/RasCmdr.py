@@ -3772,16 +3772,16 @@ class RasCmdr:
         return result.matched_count > 0 and result.quiescence_confirmed is True
     
     @staticmethod
-    def _acquire_launch_gate(ras_obj, plan_path, plan_number):
+    def _acquire_launch_gate(ras_obj, plan_path, plan_number, wait=None):
         """Hold the advisory exclusion of the plan's geometry for a launch.
 
         Returns the held :class:`GeometryExclusion`, or ``None`` when the
         plan's geometry cannot be resolved (the launch then proceeds as
-        before). Raises :class:`GeometryExclusionHeldError` when another live
-        owner (such as the experimental Rust preprocessing route) still holds
-        the geometry after the bounded wait.
+        before). Waits for another live owner (such as the experimental Rust
+        preprocessing route) until it releases the geometry; with ``wait``
+        seconds, raises :class:`GeometryExclusionHeldError` when they expire.
         """
-        from ._geometry_exclusion import LAUNCH_GATE_WAIT_SECONDS, GeometryExclusion
+        from ._geometry_exclusion import acquire_launch_gate
         from .geom import GeomPreprocessor
 
         try:
@@ -3791,14 +3791,14 @@ class RasCmdr:
         except Exception as exc:
             logger.debug("No geometry exclusion for plan %s: %s", plan_number, exc)
             return None
-        return GeometryExclusion(
+        return acquire_launch_gate(
             ras_obj.project_folder,
             ras_obj.project_name,
             geometry_number,
             owner="RasCmdr.compute_plan",
             purpose=f"launch of plan {plan_number}",
-            wait=LAUNCH_GATE_WAIT_SECONDS,
-        ).acquire()
+            wait=wait,
+        )
 
     #: Suffix of the record that binds a plan result to the experimental Rust
     #: preprocessing check of the run that wrote it.
@@ -4051,10 +4051,14 @@ class RasCmdr:
                 components and the engine provenance; the choice is logged at
                 INFO. The smart skip and ``skip_existing`` are evaluated first,
                 so a skipped run does not preprocess. The geometry's advisory
-                exclusion (``<project>.g##.ras-commander-lock``) is held from
+                exclusion (``<project>.ras-commander-g##.lock``) is held from
                 the check that no other plan on the geometry is running
-                through this plan's launch; every RAS Commander launch on the
-                geometry honours it. The write target is the geometry HDF that
+                through this plan's launch. Launches by ``compute_plan``,
+                ``GeomPreprocessor.run_geometry_preprocessor`` and
+                ``RasPreprocess.preprocess_plan`` honour it: they wait for
+                another owner without a time limit, or for at most
+                ``max_runtime`` (``max_wait``) seconds when the caller sets
+                it. The write target is the geometry HDF that
                 ``geom_df`` records for the plan's ``Geom File=``. The
                 pre-attempt geometry backup is kept until the run proves
                 HEC-RAS used the Rust tables and is otherwise reported in
@@ -4495,6 +4499,11 @@ class RasCmdr:
             return True
 
         if failure_form == "internal_faces_missing":
+            from ._geometry_exclusion import (
+                GeometryExclusionHeldError,
+                GeometryExclusionUnavailableError,
+                acquire_launch_gate,
+            )
             from .geom._preprocess_engine import (
                 GeometryInUseError,
                 ensure_geometry_not_in_use,
@@ -4502,28 +4511,46 @@ class RasCmdr:
 
             # CompleteGeometry rewrites the geometry HDF in place; never do
             # that while another plan that uses this geometry may be running.
+            # The geometry's exclusion is held from the check through the
+            # rewrite; the relaunch below takes it again.
+            gate = None
             try:
-                ensure_geometry_not_in_use(compute_ras, geom_number, plan_number)
-            except GeometryInUseError as in_use_error:
-                return _stopped("geometry_in_use", str(in_use_error))
-            if _budget_exhausted():
-                return _stopped(
-                    "runtime_budget_message",
-                    f"max_runtime={max_runtime_seconds} s was used by the first launch",
+                gate = acquire_launch_gate(
+                    project_path.parent,
+                    stem,
+                    geom_number,
+                    owner="RasCmdr.compute_plan",
+                    purpose=f"reference-line completion for plan {plan_number}",
+                    wait=_budget_left(),
                 )
-            logger.warning(
-                "Plan %s has incomplete 2D reference-line connectivity in %s. "
-                "Requesting native geometry completion before relaunching once.",
-                plan_number,
-                geom_hdf.name,
-            )
-            left = _budget_left()
-            completion_timeout = (
-                None if left is None else max(1, int(left))
-            )
-            completion = _rlc.complete_reference_line_connectivity(
-                geom_hdf, ras_object=compute_ras, timeout=completion_timeout
-            )
+                ensure_geometry_not_in_use(compute_ras, geom_number, plan_number)
+                if _budget_exhausted():
+                    return _stopped(
+                        "runtime_budget_message",
+                        f"max_runtime={max_runtime_seconds} s was used by the first launch",
+                    )
+                logger.warning(
+                    "Plan %s has incomplete 2D reference-line connectivity in %s. "
+                    "Requesting native geometry completion before relaunching once.",
+                    plan_number,
+                    geom_hdf.name,
+                )
+                left = _budget_left()
+                completion_timeout = (
+                    None if left is None else max(1, int(left))
+                )
+                completion = _rlc.complete_reference_line_connectivity(
+                    geom_hdf, ras_object=compute_ras, timeout=completion_timeout
+                )
+            except (
+                GeometryInUseError,
+                GeometryExclusionHeldError,
+                GeometryExclusionUnavailableError,
+            ) as in_use_error:
+                return _stopped("geometry_in_use", str(in_use_error))
+            finally:
+                if gate is not None:
+                    gate.release()
             record["native_completion"] = completion
             if not completion["success"]:
                 return _guided_failure(result, details, True)
@@ -5094,8 +5121,8 @@ class RasCmdr:
                     # other RAS Commander launch on the geometry can start
                     # while the Rust tables are written.
                     from ._geometry_exclusion import (
-                        LAUNCH_GATE_WAIT_SECONDS,
                         GeometryExclusion,
+                        GeometryExclusionUnavailableError,
                     )
                     _geometry_exclusion = GeometryExclusion(
                         compute_ras.project_folder,
@@ -5103,27 +5130,37 @@ class RasCmdr:
                         _rust_geom_number,
                         owner="RasCmdr.compute_plan",
                         purpose=f"Rust geometry preprocessing for plan {plan_number}",
-                        wait=LAUNCH_GATE_WAIT_SECONDS,
-                    ).acquire()
+                        wait=max_runtime_seconds,
+                    )
+                    try:
+                        _geometry_exclusion.acquire()
+                    except GeometryExclusionUnavailableError as unlocked:
+                        if preprocess_engine != "auto" or not unlocked.unsupported:
+                            raise
+                        from .geom._preprocess_engine import unlocked_fallback
+                        _preprocess_selection = unlocked_fallback(
+                            preprocess_engine, unlocked
+                        )
                     # Every plan that uses this geometry (this one included)
                     # must be proved idle before the shared geometry HDF is
                     # read or written; unknown ownership refuses.
-                    from .geom._preprocess_engine import ensure_geometry_not_in_use
-                    ensure_geometry_not_in_use(
-                        compute_ras,
-                        _rust_geom_number,
-                        RasUtils.normalize_ras_number(plan_number),
-                    )
-                    _preprocess_selection = select_and_run_rust(
-                        RasUtils.normalize_ras_number(plan_number),
-                        _rust_geom_number,
-                        _rust_geom_hdf,
-                        compute_ras,
-                        engine=preprocess_engine,
-                        rust_engine_path=rust_engine_path,
-                        # Kept until the run proves HEC-RAS used the tables.
-                        keep_backup=True,
-                    )
+                    if _geometry_exclusion.held:
+                        from .geom._preprocess_engine import ensure_geometry_not_in_use
+                        ensure_geometry_not_in_use(
+                            compute_ras,
+                            _rust_geom_number,
+                            RasUtils.normalize_ras_number(plan_number),
+                        )
+                        _preprocess_selection = select_and_run_rust(
+                            RasUtils.normalize_ras_number(plan_number),
+                            _rust_geom_number,
+                            _rust_geom_hdf,
+                            compute_ras,
+                            engine=preprocess_engine,
+                            rust_engine_path=rust_engine_path,
+                            # Kept until the run proves HEC-RAS used the tables.
+                            keep_backup=True,
+                        )
                 except Exception as rust_error:
                     detail = str(rust_error)
                     _execution_details["preprocess_engine"] = {
@@ -5157,7 +5194,8 @@ class RasCmdr:
             # above already holds it.
             try:
                 _launch_gate = RasCmdr._acquire_launch_gate(
-                    compute_ras, compute_plan_path, plan_number
+                    compute_ras, compute_plan_path, plan_number,
+                    wait=max_runtime_seconds,
                 )
             except Exception as exclusion_error:
                 _execution_details.update(
@@ -5167,8 +5205,6 @@ class RasCmdr:
                 )
                 logger.error("Plan %s not run: %s", plan_number, exclusion_error)
                 raise
-            if _launch_gate is not None and _launch_gate.reclaimed:
-                _execution_details["geometry_exclusion"] = _launch_gate.to_dict()
 
             # Handle geometry preprocessor clearing
             if force_geompre:
@@ -6250,7 +6286,16 @@ class RasCmdr:
                     logger.error("Could not check the Rust-written geometry tables: %s", check_error)
                 if _rust_tables_kept:
                     from .geom._preprocess_engine import discard_geometry_backup
-                    discard_geometry_backup(_preprocess_selection)
+                    try:
+                        discard_geometry_backup(_preprocess_selection)
+                    except Exception as discard_error:
+                        # The run is verified. A backup that cannot be deleted
+                        # (a Windows file lock, for example) is kept and
+                        # reported below; the project restore must still run.
+                        _execution_details["geometry_backup_cleanup_error"] = {
+                            "error_type": type(discard_error).__name__,
+                            "error_detail": str(discard_error),
+                        }
                 RasCmdr._record_rust_check(
                     plan_number,
                     compute_ras,
@@ -6284,15 +6329,22 @@ class RasCmdr:
                 _preprocess_selection is not None
                 and _preprocess_selection.geometry_backup
             ):
-                # The run did not prove that HEC-RAS used the Rust tables.
-                # Keep the pre-attempt geometry for recovery; it is never
-                # restored automatically while solver quiescence is unproved.
+                # The run did not prove that HEC-RAS used the Rust tables, or
+                # the backup could not be deleted. Keep the pre-attempt
+                # geometry for recovery; it is never restored automatically
+                # while solver quiescence is unproved.
                 _backup_note = (
                     "The geometry HDF as it was before the Rust attempt is kept at "
                     f"{_preprocess_selection.geometry_backup}"
                 )
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
-                if _execution_details.get("failure_detail"):
+                _discard_error = _execution_details.get("geometry_backup_cleanup_error")
+                if _discard_error:
+                    _backup_note += (
+                        "; the run used the Rust tables, but the backup could not be "
+                        f"deleted: {_discard_error['error_detail']}"
+                    )
+                elif _execution_details.get("failure_detail"):
                     _execution_details["failure_detail"] = (
                         f"{_execution_details['failure_detail']}. {_backup_note}"
                     )

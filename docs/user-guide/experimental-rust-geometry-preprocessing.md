@@ -600,23 +600,34 @@ at INFO; a refusal under `"rust"` is logged at ERROR.
 ### Shared geometry, resumes and recovery
 
 - **Geometry exclusion.** The Rust route holds an advisory lock on the
-  geometry, `<project>.g##.ras-commander-lock` beside the geometry text, from
+  geometry, `<project>.ras-commander-g##.lock` beside the geometry text, from
   the check that no plan on the geometry is running through the write-back.
-  `compute_plan()` holds it until its own launch. Every RAS Commander launch
-  on the geometry (`RasCmdr.compute_plan()`,
-  `GeomPreprocessor.run_geometry_preprocessor()`,
-  `RasPreprocess.preprocess_plan()`) holds the same lock briefly around the
-  launch, and waits up to 30 seconds for another owner before it fails with
-  the owner named. Remote executors check the lock before staging a plan.
-  The lock records the owner's host, PID and process creation time; a lock
-  whose owner on this host has exited is taken over, and a lock written on
-  another host is honoured until it is removed. The lock is advisory: the
-  HEC-RAS GUI and other programs do not read it.
-- **Resume after a rejected run.** When a run fails with
-  `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS recomputed the
-  tables itself and its plan HDF is a complete native result. Each Rust run
-  that reaches the post-run check writes
-  `<result>.ras-commander-preprocess.json`, which binds the outcome to the
+  `compute_plan()` holds it until its own launch. `RasCmdr.compute_plan()`,
+  `GeomPreprocessor.run_geometry_preprocessor()` and
+  `RasPreprocess.preprocess_plan()` hold the same lock until the HEC-RAS
+  process they launch is visible to that check. A launch waits for another
+  owner without a time limit, and logs the owner's name; `max_runtime` or
+  `max_wait` bounds the wait when you set it. Remote executors check the lock
+  before they stage a plan.
+- **Lock ownership.** The owner holds an operating-system byte-range lock, so
+  the lock also applies between computers that share a project folder, and the
+  operating system or file server releases it when the owner's process exits.
+  The lock file itself stays in the project folder, empty while no one holds
+  the lock. It does not block anything and does not need to be deleted. Where
+  the file system has no byte-range locks, `"rust"` fails, `"auto"` uses native
+  preprocessing, and native launches proceed with a warning.
+- **Limits of the lock.** The HEC-RAS GUI and other programs do not read it.
+  The check for running plans covers the local computer only: on a shared
+  folder, do not start Rust preprocessing while another computer runs a plan
+  on the same geometry.
+- **Resume after a rejected run.** `compute_plan()` fails with
+  `failure_stage="rust_preprocess_tables_recomputed"` when it cannot confirm
+  that HEC-RAS used the Rust tables. If HEC-RAS changed the tables or ran its
+  geometric preprocessor, it recomputed them, and the plan HDF was not computed
+  on the Rust tables. If the compute messages could not be read or the tables
+  could not be checked, the source of the tables is unknown. `failure_detail`
+  says which case applies. Each Rust run that reaches the post-run check
+  writes `<result>.ras-commander-preprocess.json`, which binds the outcome to the
   result's SHA-256, modification time and size. A later
   `compute_plan(..., skip_existing=True, preprocess_engine="rust")` reruns a
   result whose record says HEC-RAS did not use the Rust tables. A result
@@ -625,8 +636,9 @@ at INFO; a refusal under `"rust"` is logged at ERROR.
 - **Pre-attempt geometry backup.** `compute_plan(preprocess_engine="rust")`
   keeps the writer's backup of the geometry HDF
   (`<name>.<random>.pre-rust.bak`) until the post-run check proves HEC-RAS
-  used the Rust tables, then deletes it. When the run fails or is not proved,
-  the backup is kept, its path is in
+  used the Rust tables, then deletes it. A backup that cannot be deleted is
+  kept and reported, and the run still succeeds. When the run fails or is not
+  proved, the backup is kept, its path is in
   `execution_details["preprocess_engine"]["geometry_backup"]` and
   `failure_detail`, and it is never restored automatically.
 - **Geometry from project metadata.** The Rust write target is the geometry
