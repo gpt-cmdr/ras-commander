@@ -4,8 +4,8 @@ Two tiers:
 
 * always-on tier: a small plan HDF with the HEC-RAS 7.0 ``Output Blocks`` layout is
   written with h5py and exported into DSS6/DSS7 files made by ras-commander-fast-dss.
-  It pins the export contract (opt-in, run-copy only, replace by pathname, never prune,
-  other-F non-interference, lock refusal) and the FAST-DSS facts the design relies on.
+  It pins the export contract (opt-in, run-copy only, replace a stored series or refuse,
+  never prune, other-F non-interference, lock refusal) and the FAST-DSS facts the design relies on.
 * oracle tier: retained HEC-RAS 7.0 native outputs of stock example projects
   (3ReachUnsteady, JunctionHydraulics, Muncie, BaldEagleDamBrk, Canal). Set
   ``RAS_COMMANDER_DSS_ORACLE_ROOT`` to the folder that holds them; the tier is skipped
@@ -27,7 +27,7 @@ fd = pytest.importorskip("ras_commander_fast_dss")
 
 from ras_commander.dss._backend import native_feature
 from ras_commander.dss.RasDssPlanExport import RasDssPlanExport as X
-from ras_commander.dss.RasDssPlanExport import _parse_stamp
+from ras_commander.dss.RasDssPlanExport import REPLACE_FEATURE, _parse_stamp
 
 pytestmark = pytest.mark.skipif(
     not native_feature("write_batch"), reason="ras-commander-fast-dss with write_batch not installed"
@@ -236,29 +236,131 @@ def test_other_f_parts_untouched_and_stale_same_f_kept(tmp_path):
     assert other_before["units"] == "ft"
 
 
-def test_replace_by_pathname_overwrites_values_at_same_times(tmp_path):
-    dss = _dss(tmp_path / "p.dss", 6)
-    X.export(_plan_hdf(tmp_path / "a.hdf", shift=0.0), dss)
-    X.export(_plan_hdf(tmp_path / "b.hdf", shift=10.0), dss)
-    table = X.compare_native(_plan_hdf(tmp_path / "b2.hdf", shift=10.0), dss)
-    assert set(table["status"]) == {"match"}, table.to_string()
-    assert len(_blocks(dss)) == 4  # replaced, not appended
+@pytest.fixture
+def replace_engine(monkeypatch):
+    """An engine with ``write_batch(mode="replace")``: the installed one when it has the feature.
+
+    No release has it yet. Until then this emulates its documented result with the
+    installed engine: every block a series touches is written whole, with missing
+    values outside the new series, and no other block changes. It checks the
+    exporter's use of the mode, not the engine's implementation.
+    """
+    if native_feature(REPLACE_FEATURE):
+        return "installed"
+    merge = fd.write_batch
+
+    def write_batch(dss_file, records, *, version=7, mode=None, **kwargs):
+        records = list(records)
+        if mode == "replace" and len(_blocks(dss_file)):
+            scratch = Path(dss_file).with_suffix(".emulated")
+            fd.create(scratch, version=version)
+            merge(scratch, records, version=version)
+            epoch = np.datetime64("1899-12-31T00:00:00", "s")  # HEC seconds count from here
+            whole = []
+            for record in records:
+                key = record["pathname"].upper().split("/")
+                parts = [_read(scratch, p) for p in _blocks(scratch)
+                         if p.upper().split("/")[1:4] + p.upper().split("/")[5:] == key[1:4] + key[5:]]
+                times = np.sort(np.concatenate([p["times"] for p in parts]))
+                stamps = epoch + times.astype("timedelta64[s]")
+                values = np.full(len(stamps), np.nan, np.float32)
+                at = np.searchsorted(stamps, record["times"])
+                assert np.array_equal(stamps[at], record["times"])
+                values[at] = record["values"]
+                whole.append({**record, "times": stamps, "values": values})
+            scratch.unlink()
+            records = whole
+        return merge(dss_file, records, version=version, **kwargs)
+
+    monkeypatch.setattr(fd, "write_batch", write_batch)
+    monkeypatch.setattr(fd, "FEATURES", frozenset(fd.FEATURES) | {REPLACE_FEATURE})
+    return "emulated"
 
 
-def test_rerun_with_fewer_times_leaves_earlier_run_tail_in_block(tmp_path):
-    """Measured FAST-DSS behaviour the exporter inherits: a store merges by time within a
-    block, so times the new run does not produce keep the earlier run's values."""
+@pytest.fixture
+def merge_only_engine(monkeypatch):
+    monkeypatch.setattr(fd, "FEATURES", frozenset(fd.FEATURES) - {REPLACE_FEATURE})
+
+
+def _assert_same_content(actual: Path, expected: Path):
+    """Same blocks, times and values: nothing of an earlier run is left."""
+    assert [p.upper() for p in _blocks(actual)] == [p.upper() for p in _blocks(expected)]
+    for p in _blocks(expected):
+        a, b = _read(actual, p), _read(expected, p)
+        np.testing.assert_array_equal(a["times"], b["times"], err_msg=p)
+        np.testing.assert_array_equal(a["values"], b["values"], err_msg=p)
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize(("first", "second"), [(25, 13), (13, 25), (25, 25)], ids=["shorter", "longer", "same"])
+def test_reexport_equals_a_first_export(tmp_path, replace_engine, version, first, second):
+    old = _plan_hdf(tmp_path / "old.hdf", shift=0.0, nrows=first)
+    new = _plan_hdf(tmp_path / "new.hdf", shift=10.0, nrows=second)
+    dss, fresh = _dss(tmp_path / "p.dss", version), _dss(tmp_path / "fresh.dss", version)
+    X.export(old, dss, allow_unverified=True)
+    report = X.export(new, dss, allow_unverified=True)
+    X.export(new, fresh, allow_unverified=True)
+    assert report["status"].tolist() == ["written"] * 4
+    _assert_same_content(dss, fresh)
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("rows", [13, 25])
+def test_reexport_is_refused_without_replace_mode(tmp_path, merge_only_engine, version, rows):
+    dss = _dss(tmp_path / "p.dss", version)
+    X.export(_plan_hdf(tmp_path / "old.hdf"), dss, allow_unverified=True)  # a new series is safe to write
+    assert len(_blocks(dss)) == 4
+    before = dss.read_bytes()
+    with pytest.raises(NotImplementedError, match="write_ts_replace_mode.*Nothing was written"):
+        X.export(_plan_hdf(tmp_path / "new.hdf", shift=10.0, nrows=rows), dss, allow_unverified=True)
+    assert dss.read_bytes() == before
+
+
+def test_merge_would_leave_the_earlier_tail(tmp_path):
+    """The engine behaviour the refusal exists for."""
     dss = _dss(tmp_path / "p.dss", 6)
-    X.export(_plan_hdf(tmp_path / "long.hdf", shift=0.0, nrows=25), dss)
-    X.export(_plan_hdf(tmp_path / "short.hdf", shift=10.0, nrows=13), dss)
-    rec = _read(dss, next(p for p in _blocks(dss) if "/100/FLOW/" in p))
-    short = _read_expected_flow(tmp_path / "short.hdf")
-    long_ = _read_expected_flow(tmp_path / "long.hdf")
-    vals = rec["values"]
-    first_rows = np.flatnonzero(rec["times"] >= 0)
-    assert vals[0] == short[0]  # replaced where the new run has times
-    # past the new run's end the earlier run's value is still stored
-    assert long_[20] in vals
+    X.export(_plan_hdf(tmp_path / "long.hdf", nrows=25), dss)
+    short = X.derive_records(_plan_hdf(tmp_path / "short.hdf", shift=10.0, nrows=13))
+    fd.write_batch(dss, [r["write"] for r in short], version=6)
+    values = _read(dss, next(p for p in _blocks(dss) if "/100/FLOW/" in p))["values"]
+    assert values[0] == _read_expected_flow(tmp_path / "short.hdf")[0]
+    assert _read_expected_flow(tmp_path / "long.hdf")[20] in values
+
+
+def _restamp(hdf: Path, start: str) -> Path:
+    """Move the hourly time axis of a plan HDF to ``start``."""
+    with h5py.File(hdf, "a") as f:
+        stamps = f["Results/Unsteady/Output/Output Blocks/DSS Hydrograph Output/Unsteady Time Series/Time Date Stamp"]
+        times = pd.date_range(start, periods=len(stamps), freq="h")
+        stamps[...] = np.array([t.strftime("%d%b%Y %H:%M:%S").upper().encode() for t in times], dtype="S19")
+    return hdf
+
+
+def test_blocks_beyond_a_shorter_run_are_refused_or_reported(tmp_path, replace_engine):
+    """Replace mode rewrites touched blocks only; a run that ends a month earlier leaves the next one."""
+    start = "1998-09-30 12:00"
+    dss = _dss(tmp_path / "p.dss", 6)
+    X.export(_restamp(_plan_hdf(tmp_path / "long.hdf", nrows=25), start), dss)
+    october = [p for p in _blocks(dss) if "/01OCT1998/" in p.upper()]
+    assert len(october) == 4
+    short = _restamp(_plan_hdf(tmp_path / "short.hdf", shift=10.0, nrows=6), start)
+    before = dss.read_bytes()
+    with pytest.raises(ValueError, match="4 block.*01OCT1998.*keep_other_blocks"):
+        X.export(short, dss)
+    assert dss.read_bytes() == before
+
+    tails = {p: _read(dss, p)["values"].tobytes() for p in october}
+    report = X.export(short, dss, keep_other_blocks=True)
+    assert report["status"].tolist() == ["written"] * 4 + ["kept"] * 4
+    assert sorted(report.loc[report["status"] == "kept", "pathname"]) == october
+    assert {p: _read(dss, p)["values"].tobytes() for p in october} == tails
+
+
+def test_export_asks_the_engine_to_replace_when_it_can(tmp_path, replace_engine, monkeypatch):
+    modes, write = [], fd.write_batch
+    monkeypatch.setattr(fd, "write_batch", lambda *a, **k: modes.append(k.get("mode")) or write(*a, **k))
+    X.export(_plan_hdf(tmp_path / "p.hdf"), _dss(tmp_path / "p.dss", 6))
+    assert modes == ["replace"]
 
 
 def _read_expected_flow(hdf: Path) -> np.ndarray:
@@ -292,9 +394,17 @@ def test_content_deterministic_across_exports(tmp_path):
 # --------------------------------------------------------- FAST-DSS design items (DESIGN section 7)
 
 
-def test_fastdss_item1_write_clock_availability_recorded():
-    """DESIGN 7.1: a deterministic write stamp hook. Records what the installed package offers."""
-    assert isinstance(hasattr(fd, "set_write_clock"), bool)  # outcome is recorded in the PR receipt
+def test_fastdss_item1_write_clock(tmp_path):
+    """DESIGN 7.1: the write-stamp hook is advertised when present, and makes two exports byte-identical."""
+    assert native_feature("write_clock") == hasattr(fd, "write_clock")
+    if not native_feature("write_clock"):
+        pytest.skip("ras-commander-fast-dss without write_clock")
+    hdf = _plan_hdf(tmp_path / "p.hdf")
+    with fd.write_clock(np.datetime64("2020-01-01T00:00:00").item()):
+        files = [_dss(tmp_path / name, 6) for name in ("a.dss", "b.dss")]
+        for dss in files:
+            X.export(hdf, dss)
+    assert files[0].read_bytes() == files[1].read_bytes()
 
 
 def test_fastdss_item2_unit_truncation_dss6(tmp_path):
@@ -312,13 +422,18 @@ def test_fastdss_item2_unit_truncation_dss6(tmp_path):
     assert _read(dss, next(p for p in _blocks(dss) if "/C/" in p))["units"] == "feet/fee"
 
 
-def test_fastdss_item3_dss6_catalog_last_write_is_nat(tmp_path):
-    dss = _dss(tmp_path / "w.dss", 6)
-    X.export(_plan_hdf(tmp_path / "p.hdf"), dss)
-    with fd.open(str(dss)) as f:
-        cat = f.catalog()
-    if "last_write" in cat.columns:
-        assert cat["last_write"].isna().all() or not cat["last_write"].isna().any()
+def test_fastdss_item3_catalog_last_write_by_version(tmp_path):
+    """The catalog gives a last-write time for DSS7 records and none for DSS6 records."""
+    hdf = _plan_hdf(tmp_path / "p.hdf")
+    last_write = {}
+    for version in (6, 7):
+        dss = _dss(tmp_path / f"w{version}.dss", version)
+        X.export(hdf, dss, allow_unverified=True)
+        with fd.open(str(dss)) as f:
+            last_write[version] = f.catalog()["last_write"]
+        assert len(last_write[version]) == 4
+    assert last_write[6].isna().all()
+    assert last_write[7].notna().all()
 
 
 @pytest.mark.parametrize("version", [6, 7])
@@ -375,6 +490,7 @@ def test_oracle_derived_records_bit_equal_native(case):
 
 
 @needs_oracle
+@pytest.mark.skipif(not native_feature(REPLACE_FEATURE), reason="pre-run copies may hold the series; needs replace mode")
 @pytest.mark.parametrize("case", ORACLE_CASES, ids=[c[0] for c in ORACLE_CASES])
 def test_oracle_export_into_pre_run_copy_matches_native_and_is_non_interfering(case, tmp_path):
     _, dss, hdf, src = case
@@ -383,7 +499,7 @@ def test_oracle_export_into_pre_run_copy_matches_native_and_is_non_interfering(c
     shutil.copyfile(source, run_copy)
     before = {p: _sig(run_copy, p) for p in _blocks(run_copy)}
     f_part = X.get_plan_f_part(_oracle(hdf))
-    X.export(_oracle(hdf), run_copy)
+    X.export(_oracle(hdf), run_copy, keep_other_blocks=True)
     after = _blocks(run_copy)
     written = [p for p in after if p not in before or _sig(run_copy, p) != before[p]]
     assert written, "export wrote nothing"

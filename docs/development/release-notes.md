@@ -9,6 +9,14 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasDssPlanExport` writes plan HDF hydrographs to the plan's DSS file.**
+  It derives 1D cross-section `STAGE` and `FLOW` series and writes them into an
+  existing DSS file on request only. A series already in the file is replaced,
+  which needs a ras-commander-fast-dss release with the
+  `write_ts_replace_mode` feature; with an older engine that export is refused
+  and nothing is written. `compare_native()` compares the records with a native
+  DSS file.
+
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
   example gridded DSS precipitation in a project with no projection, HEC-RAS

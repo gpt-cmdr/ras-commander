@@ -14,8 +14,11 @@ This file is the canonical local instruction file for `ras_commander/dss/`.
 - Public API: `RasDss`, `RasDssGrid`, `RasDssPlanExport`
 - `RasDssPlanExport` derives DSS records from a plan HDF's `Output Blocks` and writes them
   with FAST-DSS `write_batch` into an existing run-folder DSS copy (opt-in, never creates a
-  file, replaces by pathname for the plan Short Identifier F part only, never prunes, refuses
-  a locked file and unmeasured DSS versions). It contains no DSS encoder or format code. This
+  file, writes the plan Short Identifier F part only, never prunes, refuses a locked file and
+  unmeasured DSS versions). A series already in the file is written with `mode="replace"`
+  (feature `write_ts_replace_mode`) and refused without it, because a merge keeps the tail of a
+  longer earlier run. Replace mode does not touch other blocks of the series, so those are
+  refused too unless `keep_other_blocks=True`. Keep both checks. It contains no DSS encoder or format code. This
   release derives 1D cross-section `STAGE`/`FLOW` only; `compare_native()` lists every other
   native record as `not_derived`. Add a family only after `compare_native()` shows bit-equal
   records against a retained native run.

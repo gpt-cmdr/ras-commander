@@ -27,6 +27,13 @@ Behaviour contract of ``export``:
   that choice) and never creates one;
 * every record written carries the plan's own F part; records of other F parts
   and same-F records this export does not produce are never touched or pruned;
+* a series already in the file is replaced, not merged, so a shorter re-run
+  leaves none of the earlier run's values behind. This needs an engine with the
+  ``write_ts_replace_mode`` feature; with an older one the export of an existing
+  series is refused. A series the file does not hold yet needs no such feature;
+* stored blocks of an exported series that the new run does not reach (an
+  earlier run in other months) are refused, or kept and reported with
+  ``keep_other_blocks=True``; nothing is deleted;
 * refuses a locked file (``DssLockedError``) and an unverified DSS version
   unless ``allow_unverified=True``.
 
@@ -47,7 +54,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -81,6 +88,9 @@ _VERIFIED_DSS_VERSIONS = (6,)
 
 FAMILIES = ("xs_hydrograph",)
 
+#: ras-commander-fast-dss FEATURES flag for ``write_batch(mode="replace")``.
+REPLACE_FEATURE = "write_ts_replace_mode"
+
 COMPARISON_COLUMNS = [
     "pathname", "family", "status", "n_values", "n_diff", "max_abs_diff", "detail",
 ]
@@ -90,6 +100,34 @@ def _fast_dss():
     """The engine module, requiring the ``write_batch`` capability."""
     dc = _backend.require_native_feature("write_batch", "batched DSS record writes")
     return dc
+
+
+def _series_key(pathname: str) -> Tuple[str, ...]:
+    """A series pathname without its D part (the block date), case-insensitive."""
+    parts = pathname.upper().split("/")
+    return tuple(parts[1:4] + parts[5:7])
+
+
+def _stored_blocks(dc, dss_path: Path, records: List[Dict[str, Any]]) -> List[str]:
+    """Pathnames in ``dss_path`` that are blocks of a series in ``records``."""
+    wanted = {_series_key(r["pathname"]) for r in records}
+    with dc.open(str(dss_path)) as f:
+        return [p for p in f.catalog()["pathname"] if _series_key(p) in wanted]
+
+
+def _blocks_not_rewritten(dc, stored: List[str], records: List[Dict[str, Any]], version: int) -> List[str]:
+    """The ``stored`` blocks that writing ``records`` does not touch.
+
+    Block boundaries are the engine's: the records are written to a scratch file
+    and its catalog gives the blocks.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp) / "blocks.dss"
+        dc.create(scratch, version=version)
+        dc.write_batch(scratch, [r["write"] for r in records], version=version)
+        with dc.open(str(scratch)) as f:
+            touched = {p.upper() for p in f.catalog()["pathname"]}
+    return [p for p in stored if p.upper() not in touched]
 
 
 def _unsupported_record_error():
@@ -104,7 +142,6 @@ def _unsupported_record_error():
         return DssUnsupportedRecordError
     except ImportError:  # pragma: no cover - engine absent; callers fail earlier
         return ValueError
-
 
 
 def _text(value: Any) -> str:
@@ -192,7 +229,6 @@ def _native_family(pathname: str) -> str:
     return "structure_or_area_series"
 
 
-
 class RasDssPlanExport:
     """Static namespace: derive, export and compare plan-HDF DSS records."""
 
@@ -212,9 +248,6 @@ class RasDssPlanExport:
         if not f_part or "/" in f_part:
             raise ValueError(f"unusable plan Short Identifier {f_part!r}")
         return f_part
-
-
-
 
     @staticmethod
     @log_call
@@ -246,7 +279,6 @@ class RasDssPlanExport:
             raise ValueError("derived records contain duplicate pathnames; refusing to write")
         return records
 
-
     @staticmethod
     @log_call
     def export(
@@ -256,8 +288,16 @@ class RasDssPlanExport:
         f_part: Optional[str] = None,
         families: Optional[Sequence[str]] = None,
         allow_unverified: bool = False,
+        keep_other_blocks: bool = False,
     ) -> pd.DataFrame:
         """Write the derived records into an existing DSS file (the run-folder copy).
+
+        DSS stores a regular series in blocks (one month for hourly data, one day
+        for data finer than 15 minutes). Every block the export writes holds this
+        run's values only. That needs ras-commander-fast-dss with the
+        ``write_ts_replace_mode`` feature when the file already holds the series;
+        the merge of older engines would keep the earlier run's values after the
+        end of a shorter run, so the export is refused instead.
 
         Args:
             plan_hdf: Plan HDF holding the solve's ``Output Blocks``.
@@ -268,15 +308,24 @@ class RasDssPlanExport:
             families: Subset of ``FAMILIES``; default is all of them.
             allow_unverified: Permit a DSS version whose output was not measured
                 against native (DSS7 for 1D hydrograph records).
+            keep_other_blocks: The file may hold blocks of an exported series that
+                this run does not reach, for example the later months of a longer
+                earlier run. False refuses to export; True leaves those blocks in
+                place and reports each with status ``kept``.
 
         Returns:
-            pandas.DataFrame: One row per record written, with columns
-                ``pathname``, ``family`` and ``status``.
+            pandas.DataFrame: One row per record written (status ``written``), then
+                one row per block kept, with columns ``pathname``, ``family`` and
+                ``status``.
 
         Raises:
             FileNotFoundError: ``dss_file`` does not exist.
             ValueError: The DSS version is unverified and ``allow_unverified`` is
-                False, or the plan HDF data cannot be mapped to DSS records.
+                False, the plan HDF data cannot be mapped to DSS records, or the
+                file holds other blocks of an exported series and
+                ``keep_other_blocks`` is False.
+            DssCapabilityError: The file already holds an exported series and the
+                installed engine cannot replace it.
             ras_commander_fast_dss.exceptions.DssLockedError: HEC software holds
                 the file.
         """
@@ -305,16 +354,42 @@ class RasDssPlanExport:
         for rec in records:
             if rec["pathname"].split("/")[6] != f_used:  # internal invariant
                 raise AssertionError(f"record outside the plan F part: {rec['pathname']}")
+        kept: List[str] = []
         if records:
-            dc.write_batch(dss_path, [r["write"] for r in records], version=version)
+            replace = _backend.native_feature(REPLACE_FEATURE)
+            stored = _stored_blocks(dc, dss_path, records)
+            if stored and not replace:
+                from . import _errors
+
+                raise _errors.get("DssCapabilityError")(
+                    f"{dss_path.name} already holds {len(stored)} block(s) of the exported series "
+                    f"(first: {stored[0]}), and the installed ras-commander-fast-dss cannot replace "
+                    f"them (feature {REPLACE_FEATURE!r} is not in ras_commander_fast_dss.FEATURES). "
+                    "Its merge would keep an earlier run's values beyond this run's end. Nothing was "
+                    "written. Upgrade ras-commander-fast-dss to a release with this feature, or export "
+                    "into a copy of the DSS file that does not hold this plan's records."
+                )
+            if stored:
+                kept = _blocks_not_rewritten(dc, stored, records, version)
+            if kept and not keep_other_blocks:
+                raise ValueError(
+                    f"{dss_path.name} holds {len(kept)} block(s) of the exported series that this run "
+                    f"does not reach (first: {kept[0]}); they would stay beside the new values. Nothing "
+                    "was written. Export into a copy of the DSS file without this plan's records, or "
+                    "pass keep_other_blocks=True to keep them."
+                )
+            # Without the feature the file holds none of these series, so a plain
+            # write has nothing to merge with.
+            mode = {"mode": "replace"} if replace else {}
+            dc.write_batch(dss_path, [r["write"] for r in records], version=version, **mode)
+            if kept:
+                logger.warning("Kept %d DSS block(s) of the exported series that this run does not reach", len(kept))
         logger.info("Exported %d DSS records (DSS%d) to %s", len(records), version, dss_path.name)
         return pd.DataFrame(
-            [{"pathname": r["pathname"], "family": r["family"], "status": "written"} for r in records],
+            [{"pathname": r["pathname"], "family": r["family"], "status": "written"} for r in records]
+            + [{"pathname": p, "family": _native_family(p), "status": "kept"} for p in kept],
             columns=["pathname", "family", "status"],
         )
-
-
-
 
     @staticmethod
     @log_call

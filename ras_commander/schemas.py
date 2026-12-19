@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.43"
+SCHEMA_VERSION = "1.46"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -2346,18 +2346,18 @@ DATAFRAME_SCHEMAS["dss_plan_export_comparison"] = {
 }
 
 DATAFRAME_SCHEMAS["dss_plan_export_report"] = {
-    "description": "Records written by one RasDssPlanExport.export() call, one row per derived record.",
+    "description": "Result of one RasDssPlanExport.export() call: one row per record written, then one per stored block of those series the run did not reach.",
     "accessor": "RasDssPlanExport.export(plan_hdf, dss_file)",
     "source": "ras_commander.dss.RasDssPlanExport.RasDssPlanExport.export()",
     "extra_columns": False,
     "dynamic": False,
-    "index": "Default RangeIndex in write order.",
+    "index": "Default RangeIndex; written records in write order, then kept blocks.",
     "columns": [
         {"name": name, "dtype": dtype, "description": description}
         for name, dtype, description in (
-            ("pathname", "str", "Record pathname written; the D part is empty and is filled per block by the engine."),
+            ("pathname", "str", "Record pathname written, with an empty D part that the engine fills per block; for a kept block, its stored pathname."),
             ("family", "str", "Record family (xs_hydrograph in this release)."),
-            ("status", "str", "written."),
+            ("status", "str", "written, or kept (a stored block left in place with keep_other_blocks=True)."),
         )
     ],
     "note": "Empty when the plan HDF holds no derivable records.",
