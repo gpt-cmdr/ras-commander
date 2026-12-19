@@ -7,6 +7,13 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**

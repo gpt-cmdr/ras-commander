@@ -74,6 +74,7 @@ import os
 import json
 import re
 import subprocess
+import threading
 import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -93,7 +94,7 @@ from typing import (
     Union,
 )
 
-from ._ras_text import _write_ras_xml
+from ._ras_text import _publish_ras_bytes, _ras_xml_bytes, _write_ras_xml
 from .RasPrj import ras
 from .RasPlan import RasPlan
 from .RasUtils import RasUtils
@@ -110,6 +111,9 @@ if TYPE_CHECKING:
     from geopandas import GeoDataFrame
 
 logger = get_logger(__name__)
+
+# Serializes set_project_projection() calls in this process.
+_PROJECT_PROJECTION_LOCK = threading.Lock()
 
 _GEOMETRY_ASSOCIATION_LAYER_KEYS = {
     "terrain": "terrain_hdf_path",
@@ -1792,6 +1796,174 @@ class RasMap:
             )
 
         return RasMap.parse_rasmap(rasmap_path, ras_obj)
+
+    @staticmethod
+    @log_call
+    def set_project_projection(
+        projection: Any,
+        ras_object=None,
+        rasmap_path: Optional[Union[str, Path]] = None,
+        projection_filename: Optional[str] = None,
+        subfolder: Optional[str] = "Projection",
+    ) -> Path:
+        """
+        Set the RAS Mapper projection of a project.
+
+        Writes an ESRI ``.prj`` (WKT1_ESRI) inside the project folder and points
+        the ``.rasmap`` ``RASProjectionFilename`` element at it with a relative
+        reference. An existing reference is replaced, including one that names
+        a missing or out-of-project file; a missing element is added after
+        ``Version``. Other ``.rasmap`` content is left as is. HEC-RAS needs this
+        projection for spatial inputs such as gridded precipitation.
+
+        The project's geometry is not transformed. To change the coordinates of
+        a project, use ``GeomProjection.reproject_model_geometry``.
+
+        The inputs are checked before anything is written, and each file is
+        replaced atomically. If the ``.rasmap`` cannot be written, the previous
+        ``.prj`` is restored.
+
+        Args:
+            projection: The CRS as a ``pyproj.CRS``, EPSG code (``2271`` or
+                ``"EPSG:2271"``), WKT text, or the path to an ESRI ``.prj``.
+            ras_object (RasPrj, optional): Project to update (default: global
+                ``ras``). Its ``rasmap_df`` and ``project_crs`` are refreshed.
+            rasmap_path: ``.rasmap`` to update. Defaults to the project's own
+                ``<project name>.rasmap``. With another file, ``rasmap_df`` and
+                ``project_crs`` are refreshed from that file; opening the
+                project again reads the project's own ``.rasmap``.
+            projection_filename: Name of the ``.prj`` to write. Defaults to
+                ``<project name>_Projection.prj``.
+            subfolder: Project subfolder for the ``.prj`` (default
+                ``"Projection"``); ``None`` writes it in the project folder.
+                The resulting path must stay inside the project folder and
+                must not be a HEC-RAS project file.
+
+        Returns:
+            Path: The written ``.prj`` file.
+
+        Raises:
+            FileNotFoundError: If the ``.rasmap`` file does not exist.
+            ValueError: If the ``.rasmap`` is not valid XML or its root is not
+                ``RASMapper``, the projection cannot be interpreted as a CRS or
+                written as ESRI WKT1, or the ``.prj`` path is not allowed.
+            RuntimeError: If another program changed the ``.rasmap`` during the
+                update. No change is kept; call the method again.
+
+        Example:
+            >>> init_ras_project(project_folder, "7.0")
+            >>> RasMap.set_project_projection("EPSG:26915")
+        """
+        from .geom.GeomProjection import GeomProjection
+
+        ras_obj = ras_object or ras
+        ras_obj.check_initialized()
+        project_folder = Path(ras_obj.project_folder)
+
+        if rasmap_path is None:
+            rasmap_path = expected_rasmap_path(project_folder, ras_obj.project_name)
+        rasmap_path = Path(rasmap_path)
+        if not rasmap_path.is_file():
+            raise FileNotFoundError(f"RASMapper file not found: {rasmap_path}")
+
+        try:
+            crs = GeomProjection._crs_from_input(projection)
+        except ImportError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Cannot interpret projection {projection!r}: {exc}") from exc
+
+        projection_path = GeomProjection._destination_projection_path(
+            project_folder, ras_obj.project_name, projection_filename, subfolder
+        )
+        if RasUtils._same_location(projection_path, ras_obj.prj_file):
+            raise ValueError(
+                "Projection file would overwrite the HEC-RAS project file "
+                f"{projection_path.name}; choose another projection_filename"
+            )
+        try:
+            projection_content = GeomProjection._projection_bytes(crs)
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot write projection {projection!r} as ESRI WKT1: {exc}"
+            ) from exc
+        reference = GeomProjection._format_rasmap_relative_path(
+            rasmap_path.parent, projection_path
+        )
+
+        with _PROJECT_PROJECTION_LOCK:
+            original_rasmap = rasmap_path.read_bytes()
+            try:
+                root = ET.fromstring(original_rasmap)
+            except ET.ParseError as exc:
+                raise ValueError(
+                    f"Invalid .rasmap XML in {rasmap_path}: {exc}"
+                ) from exc
+            if root.tag != "RASMapper":
+                raise ValueError(
+                    f"Not a RAS Mapper file (root element is {root.tag!r}, "
+                    f"expected 'RASMapper'): {rasmap_path}"
+                )
+            previous = RasMap._set_projection_element(root, reference)
+            updated_rasmap = _ras_xml_bytes(ET.ElementTree(root))
+
+            # Publish the .prj first. A .rasmap that already names it needs no
+            # other change, and any other .rasmap keeps its old reference until
+            # it is replaced, so an interruption never leaves a mixed state.
+            original_projection = (
+                projection_path.read_bytes() if projection_path.exists() else None
+            )
+            projection_path.parent.mkdir(parents=True, exist_ok=True)
+            _publish_ras_bytes(projection_path, projection_content)
+            try:
+                if rasmap_path.read_bytes() != original_rasmap:
+                    raise RuntimeError(
+                        f"{rasmap_path.name} was changed by another program during "
+                        "the projection update; no change was kept"
+                    )
+                _publish_ras_bytes(rasmap_path, updated_rasmap)
+            except BaseException:
+                if original_projection is None:
+                    projection_path.unlink(missing_ok=True)
+                else:
+                    _publish_ras_bytes(projection_path, original_projection)
+                raise
+            logger.info("Set RASMapper projection to %s", projection_path.name)
+            logger.debug(
+                "RASProjectionFilename in %s: %r -> %r",
+                rasmap_path, previous, reference,
+            )
+
+            ras_obj.rasmap_df = RasMap.parse_rasmap(rasmap_path, ras_obj)
+            ras_obj.refresh_project_crs()
+        return projection_path
+
+    @staticmethod
+    def _set_projection_element(root: ET.Element, reference: str) -> Optional[str]:
+        """Leave one ``RASProjectionFilename``, a direct child of ``root``.
+
+        Returns the reference that readers used before the change. They take
+        the first element anywhere in the document, so nested copies go too.
+        """
+        elements = list(root.iter("RASProjectionFilename"))
+        previous = elements[0].get("Filename") if elements else None
+        kept = root.find("RASProjectionFilename")
+        for parent in list(root.iter()):
+            for child in parent.findall("RASProjectionFilename"):
+                if child is not kept:
+                    parent.remove(child)
+        if kept is None:
+            kept = ET.Element("RASProjectionFilename")
+            version = root.find("Version")
+            if version is None:
+                root.insert(0, kept)
+                kept.tail = root.text
+            else:
+                root.insert(list(root).index(version) + 1, kept)
+                kept.tail = version.tail
+        kept.set("Filename", reference)
+        kept.text = None
+        return previous
 
     @staticmethod
     @log_call
