@@ -1,7 +1,7 @@
 name: Packaging dry run
 
 # Pull-request dry run of the PyPI release pipeline. It builds and validates distributions and
-# NEVER publishes: there is no publish job, no `pypi` environment and no id-token permission.
+# NEVER publishes: there is no publish job, no `pypi` environment and no PyPI token.
 #
 # The plan, build and validate jobs are MIRRORED from publish-pypi.yml, including their release
 # and dispatch branches, which never run here: change both files together. There are two
@@ -10,7 +10,7 @@ name: Packaging dry run
 # every job statically; publish-pypi.yml keeps the event-dependent expression.
 # They are separate files so that this pull-request workflow has no GitHub-hosted job
 # and the runner of every pull-request job is statically verifiable; publish-pypi.yml (release
-# and manual dispatch only) keeps the separate self-hosted publish job and the trusted publisher binding.
+# and manual dispatch only) keeps the separate self-hosted publish job and the `pypi` environment.
 #
 # Targets: `head` (the pull request against its declared version) and `latest-tag` (the newest
 # existing vMAJOR.MINOR.PATCH tag, built and validated exactly as a manual dispatch would). The

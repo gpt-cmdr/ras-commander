@@ -7,6 +7,12 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **Releases upload to PyPI with an API token.** The publish job reads the token
+  from the protected `pypi` environment. Release files no longer carry PEP 740
+  attestations, which PyPI accepts only with trusted publishing.
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**

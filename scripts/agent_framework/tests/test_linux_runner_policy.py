@@ -1,4 +1,4 @@
-"""Linux release jobs must remain local and preserve protected OIDC publishing."""
+"""Linux release jobs must remain local and preserve protected PyPI publishing."""
 
 import re
 import unittest
@@ -22,22 +22,37 @@ class LinuxRunnerPolicyTests(unittest.TestCase):
             for mapping in re.findall(r"(?m)^\s+self_hosted: '([^']+)'$", text):
                 self.assertIn("self-hosted", mapping, workflow.name)
 
-    def test_publish_preserves_oidc_and_approval_without_docker(self):
+    def test_publish_uses_environment_token_and_approval_without_docker(self):
         text = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
         publish = text.split("\n  publish:\n", 1)[1]
         for required in (
             'runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]',
             "needs: validate",
             "name: pypi",
-            "id-token: write",
             "vars.PUBLISH_PYPI == 'true'",
-            "python -m pypi_attestations sign dist/*",
-            "python -m twine upload --attestations --non-interactive --config-file /dev/null dist/*",
+            "TWINE_USERNAME: __token__",
+            "python -m twine upload --non-interactive --config-file /dev/null dist/*",
         ):
             self.assertIn(required, publish)
         self.assertNotIn("pypa/gh-action-pypi-publish", publish)
-        self.assertNotIn("secrets.", publish)
         self.assertNotIn("actions/checkout", publish)
+        # PyPI accepts attestations only with trusted publishing.
+        self.assertNotIn("id-token", text)
+        self.assertNotIn("--attestations", text)
+        self.assertNotIn("pypi_attestations", text)
+
+    def test_only_the_upload_step_can_read_the_token(self):
+        text = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+        self.assertEqual(text.count("secrets."), 1)
+        before, upload = text.split("- name: Publish to PyPI with the API token\n", 1)
+        self.assertNotIn("secrets.", before)
+        self.assertIn("TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}", upload)
+        # The last step: nothing after it inherits or prints the token.
+        self.assertNotIn("- name:", upload)
+        script = upload.split("run: |\n", 1)[1]
+        self.assertLess(script.index('[ -z "$TWINE_PASSWORD" ]'), script.index("twine upload"))
+        self.assertIn("::error::PYPI_API_TOKEN is empty", script)
+        self.assertEqual(script.count("TWINE_PASSWORD"), 1)
 
     def test_publish_clears_stale_artifacts_before_download(self):
         text = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
