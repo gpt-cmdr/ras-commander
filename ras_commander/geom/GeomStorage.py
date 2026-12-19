@@ -198,12 +198,15 @@ class GeomStorage:
     _BOOLEAN_KEYWORDS = {
         '2D Multiple Face Mann n': 'spatially_varied_mann_on_faces',
         '2D Composite LC': 'composite_classification',
+        # HEC-RAS 7.x: keep the stored mesh instead of rebuilding it from seed points.
+        '2D Locked': 'locked',
     }
 
     _DEFAULT_2D_SETTINGS = {
         'mannings_n': 0.04,
         'spatially_varied_mann_on_faces': False,
         'composite_classification': False,
+        'locked': False,
         'cell_vol_tol': 0.01,
         'cell_min_area_fraction': 0.01,
         'face_profile_tol': 0.01,
@@ -287,6 +290,460 @@ class GeomStorage:
             if GeomStorage._extract_storage_area_name(block_lines[0]) == storage_name:
                 return start_idx, end_idx, block_lines
         return None
+
+    @staticmethod
+    @log_call
+    def delete_storage_areas(geom_file: Union[str, Path], names: Sequence[str]) -> Path:
+        """Remove disconnected storage area blocks from a geometry file.
+
+        Remove geometry references first. Every check runs before anything is
+        written, and the method raises when any of these still names a
+        requested area:
+
+        - a geometry record: reach-end direct interface, BC line, reference
+          line or point, IC point, lateral weir (``Lateral Weir End=``), or an
+          SA/2D connection. Geometries with pump stations are refused.
+        - an unsteady flow file referenced by a plan beside the geometry that
+          uses it: a ``Boundary Location=`` whose storage area field names the
+          area (remove it with :meth:`RasUnsteady.delete_boundary`), an
+          ``Initial Storage Elev=`` record (rewrite the table without it with
+          :meth:`RasUnsteady.set_initial_conditions`), or an
+          ``Elev Controlled Gate Stage Diff=`` reference location.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. Plan and
+        unsteady files are not edited. The geometry is rewritten with CRLF line
+        endings, so an LF or mixed-ending file comes back as CRLF; every other
+        line keeps its text. The written file must equal the expected lines
+        exactly, or the original is restored and ``IOError`` is raised.
+        Reinitialize any loaded project to refresh its geometry metadata.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            names: Unique storage area names. Each area must have an explicit non-2D flag.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: An area is missing, ambiguous, referenced, or lacks the required
+                flag; a description is unterminated; or the geometry has pump stations.
+            IOError: The written geometry differs from the expected lines (the
+                original is restored).
+        """
+        from .GeomLateral import GeomLateral
+        from ._node_delete import visible_records, write_geometry_exactly
+
+        if isinstance(names, str) or not names or any(
+            not isinstance(name, str) or not name.strip() for name in names
+        ):
+            raise ValueError("Supply nonempty storage area names as a sequence of strings")
+        requested = set(names)
+        if len(requested) != len(names):
+            raise ValueError("Supply unique storage area names")
+
+        path = Path(geom_file)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
+        # Description text is never read as records (it is blanked, indices kept).
+        visible = visible_records(lines, path)
+        selected = {}
+        for start, end, block in GeomStorage._iter_storage_area_blocks(visible):
+            name = GeomStorage._extract_storage_area_name(block[0])
+            if name not in requested:
+                continue
+            if name in selected:
+                raise ValueError(f"Multiple storage area blocks named {name}")
+            end = next(
+                (i for i in range(start + 1, end)
+                 if visible[i].startswith(GeomLateral.CONNECTION_BLOCK_TERMINATORS)),
+                end,
+            )
+            flags = [GeomParser.extract_keyword_value(line, "Storage Area Is2D")
+                     for line in visible[start + 1:end] if line.startswith("Storage Area Is2D=")]
+            if flags != ["0"]:
+                raise ValueError(f"Storage area {name} must be explicitly non-2D")
+            selected[name] = start, end
+        if missing := requested.difference(selected):
+            raise ValueError(f"Storage area(s) absent: {sorted(missing)}")
+
+        GeomStorage._raise_if_storage_areas_referenced(visible, path, requested)
+        GeomStorage._raise_if_flow_files_reference_areas(
+            GeomLateral._plans_for_geometry(path), requested, "storage area(s)"
+        )
+
+        for start, end in sorted(selected.values(), reverse=True):
+            del lines[start:end]
+        return write_geometry_exactly(path, lines)
+
+    # Geometry records whose first field names a storage or 2D flow area.
+    _STORAGE_AREA_REFERENCE_KEYS = (
+        "Reach Upstream Storage Area", "Reach Downstream Storage Area",
+        "BC Line Storage Area", "Reference Line Storage Area", "Reference Point Storage Area",
+        "IC Point Storage Area",
+    )
+
+    # Connection records that name the areas a connection joins.
+    _CONNECTION_ENDPOINT_KEYS = (
+        "From Storage Area", "To Storage Area", "From 2D Area", "To 2D Area",
+        "Connection Up SA", "Connection Dn SA",
+    )
+
+    @staticmethod
+    def _raise_if_storage_areas_referenced(lines: List[str], path: Path, requested: set) -> None:
+        """Raise when another geometry record still names a requested area.
+
+        Pass ``lines`` through ``_node_delete.visible_records`` first so that
+        description text is not read as records. Connection endpoints are read
+        from these lines directly, independent of where a connection block ends.
+        """
+        for line in lines:
+            key, separator, _ = line.partition("=")
+            if not separator:
+                continue
+            if key == "Pump Station":
+                raise ValueError("Storage area deletion requires a geometry without pump stations")
+            if key in GeomStorage._STORAGE_AREA_REFERENCE_KEYS or key == "Lateral Weir End":
+                values = GeomParser.extract_comma_list(line, key)
+                references = values[3:4] if key == "Lateral Weir End" else values[:1]
+                if match := requested.intersection(references):
+                    raise ValueError(f"Storage area(s) {sorted(match)} still referenced by {key}")
+            elif key in GeomStorage._CONNECTION_ENDPOINT_KEYS:
+                endpoint = GeomParser.extract_keyword_value(line, key).strip()
+                if endpoint in requested:
+                    raise ValueError(
+                        f"Storage area(s) {[endpoint]} still referenced by an SA/2D connection"
+                    )
+
+    # Unsteady flow records that name a storage or 2D flow area, with the comma
+    # field positions that hold the name (as written in the HEC-RAS examples).
+    _AREA_FLOW_REFERENCE_FIELDS = {
+        "Boundary Location": (5,),
+        "Initial Storage Elev": (0,),
+        "Elev Controlled Gate Stage Diff": (5, 9),
+    }
+
+    @staticmethod
+    def _raise_if_flow_files_reference_areas(plans: List[tuple], requested: set, noun: str) -> None:
+        """Raise when an unsteady flow file of these plans names a requested area.
+
+        ``plans`` is ``GeomLateral._plans_for_geometry`` output; unsteady files
+        missing on disk are skipped.
+        """
+        from .GeomLateral import GeomLateral
+
+        references = []
+        for unsteady in sorted({u for _, u in plans if u is not None and u.is_file()}):
+            for number, text in enumerate(GeomLateral._read_model_lines(unsteady)[1], 1):
+                key, separator, payload = text.partition("=")
+                positions = GeomStorage._AREA_FLOW_REFERENCE_FIELDS.get(key)
+                if not separator or positions is None:
+                    continue
+                parts = [part.replace("\x00", "").strip() for part in payload.split(",")]
+                if requested.intersection(parts[i] for i in positions if i < len(parts)):
+                    references.append(f"{unsteady.name} line {number}: {key}")
+        if references:
+            raise ValueError(
+                f"Unsteady flow records reference {noun} {sorted(requested)}: "
+                f"{'; '.join(references)}. Remove them with RasUnsteady.delete_boundary or "
+                "RasUnsteady.set_initial_conditions before deleting the areas."
+            )
+
+    @staticmethod
+    def _validate_2d_flow_area_block(block: List[str], name: str) -> None:
+        """Raise unless every keyed line of a 2D flow area block is area grammar."""
+        for line in block[1:]:
+            text = line.rstrip("\r\n")
+            if not text.strip() or text[:1] in " -.0123456789":
+                continue  # blank separator or fixed-width coordinate row
+            if text.startswith(("Storage Area", "2D ")):
+                continue
+            raise ValueError(
+                f"2D flow area {name} is followed by unrecognized record {text[:60]!r}; "
+                "refusing to infer the block extent"
+            )
+
+    # Per-area records HEC-RAS writes inside a plan's ``UNET D2 Name=`` section
+    # that RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS does not model (iterative solver,
+    # turbulence and advanced convergence settings in the HEC-RAS example plans).
+    _PLAN_2D_AREA_EXTRA_KEYS = frozenset({
+        "UNET D2 Minimum Iterations",
+        "UNET D2 Maximum Iterations",
+        "UNET D2 Restart Number",
+        "UNET D2 Relaxation Coeff",
+        "UNET D2 SOR Precondition Iterations",
+        "UNET D2 ILUT Maximum Fill",
+        "UNET D2 ILUT Tolerance",
+        "UNET D2 Convergence Tolerance",
+        "UNET D2 Turbulence Formulation",
+        "UNET D2 Advanced Convergence",
+        "UNET D2 WS Max Tol",
+        "UNET D2 WS RMS Tol",
+        "UNET D2 WS Stall Tol",
+    })
+    # Plan-level records that may follow the last area's section.
+    _PLAN_2D_SECTION_FOLLOWERS = ("UNET D1D2 ", "PS ")
+
+    @staticmethod
+    def _plan_2d_area_spans(
+        texts: List[str], requested: set, source: Union[str, Path] = "plan file",
+    ) -> List[tuple]:
+        """Return ``(start, end, name)`` for plan ``UNET D2 Name=`` sections of requested areas.
+
+        A section is the name line and every following ``UNET D2`` record up
+        to the next ``UNET D2 Name=`` line. It must end there, at the end of
+        the file, or at a ``UNET D1D2``/``PS`` plan record. A ``UNET D2`` key
+        outside the known per-area set, or any other record before the section
+        ends, raises ``ValueError`` naming ``source`` and the line, so no part
+        of a deleted section can be left behind.
+        """
+        from ..RasPlan import RasPlan
+
+        known = {
+            meta["plan_key"] for meta in RasPlan.TWO_D_FLOW_AREA_OPTION_KEYS.values()
+        } | GeomStorage._PLAN_2D_AREA_EXTRA_KEYS
+        label = Path(source).name if isinstance(source, Path) else source
+        spans = []
+        for index, text in enumerate(texts):
+            key, value = RasPlan._split_plan_key_value(text)
+            if key != "UNET D2 Name" or value not in requested:
+                continue
+            end = index + 1
+            while end < len(texts):
+                key = RasPlan._split_plan_key_value(texts[end])[0] or ""
+                if key == "UNET D2 Name":
+                    break
+                if key.startswith("UNET D2 ") and key in known:
+                    end += 1
+                    continue
+                if key.startswith(GeomStorage._PLAN_2D_SECTION_FOLLOWERS):
+                    break
+                raise ValueError(
+                    f"{label} line {end + 1}: unrecognized record {texts[end][:60]!r} in the "
+                    f"'UNET D2 Name={value}' section; refusing to infer the section extent"
+                )
+            spans.append((index, end, value))
+        return spans
+
+    @staticmethod
+    def _breakline_records(lines: List[str]) -> List[tuple]:
+        """Return ``(start, end, name, LineString)`` for every breakline block."""
+        from shapely.geometry import LineString
+
+        texts = [line.rstrip("\r\n") for line in lines]
+        records = []
+        for start, end in GeomStorage._breakline_block_ranges(lines):
+            name = GeomParser.extract_keyword_value(texts[start], "BreakLine Name").strip()
+            polyline = next(
+                i for i in range(start + 1, end) if texts[i].startswith("BreakLine Polyline=")
+            )
+            count = int(GeomParser.extract_keyword_value(texts[polyline], "BreakLine Polyline"))
+            coords, _ = GeomStorage._read_2d_text_coordinates(
+                texts, polyline + 1, count, f"Breakline {name!r}",
+            )
+            records.append((start, end, name, LineString(coords) if len(set(coords)) > 1 else None))
+        return records
+
+    @staticmethod
+    @log_call
+    def delete_2d_flow_areas(
+        geom_file: Union[str, Path],
+        names: Sequence[str],
+        *,
+        delete_breaklines: bool = False,
+    ) -> Path:
+        """Remove 2D flow area blocks (perimeter, computation points, settings).
+
+        Use :meth:`delete_storage_areas` for storage areas without
+        ``Storage Area Is2D=-1``. The removed block runs from the
+        ``Storage Area=`` header through its perimeter, 2D computation points
+        and 2D settings to the next top-level record; every keyed line in it
+        must be a ``Storage Area`` or ``2D`` record, otherwise the method
+        raises without writing.
+
+        References are checked before anything is written. The method raises
+        when any of these still names a requested area:
+
+        - a geometry record: reach-end direct interface
+          (``Reach Upstream/Downstream Storage Area=``), BC line, reference
+          line or point, IC point, lateral weir (``Lateral Weir End=``), or an
+          SA/2D connection. Geometries with pump stations are refused, as in
+          :meth:`delete_storage_areas`. Remove these first with
+          :meth:`GeomLateral.delete_lateral_structures`,
+          :meth:`GeomLateral.delete_connection` or
+          :meth:`GeomBcLines.delete_bc_line`.
+        - an unsteady flow file referenced by a plan that uses this geometry:
+          a ``Boundary Location=`` whose storage/2D area field names the area
+          (remove it with :meth:`RasUnsteady.delete_boundary`) or an
+          ``Initial Storage Elev=`` record (rewrite the table without it with
+          :meth:`RasUnsteady.set_initial_conditions`).
+        - a breakline that intersects a requested area's perimeter, unless
+          ``delete_breaklines`` is True. Breakline text names no area, so
+          intersection with the perimeter decides membership. A breakline that
+          also intersects a remaining 2D flow area is always refused.
+
+        After the geometry write succeeds and is rechecked, the method removes
+        the per-area ``UNET D2 Name=`` option sections for the removed areas
+        from plans beside the geometry that use it. A section runs from its
+        ``UNET D2 Name=`` line over every following ``UNET D2`` record to the
+        next area, the end of the file or a ``UNET D1D2``/``PS`` record. A
+        record there that is not a known per-area option raises, naming the
+        plan file and line, before anything is written. Plan bytes outside
+        those sections are preserved, and each edited plan receives a unique
+        ``.bak`` backup. If a plan write fails, every plan already written and
+        the geometry are restored from their backups, which are kept. The
+        project file and ``.rasmap`` are not edited.
+
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` text is never read as
+        records; an unterminated description raises before writing. The
+        geometry is rewritten with CRLF line endings, so an LF or mixed-ending
+        file comes back as CRLF; every other line keeps its text. The written
+        file must equal the expected lines exactly, or it is restored from
+        the backup and ``IOError`` is raised.
+
+        Reinitialize any loaded project to refresh its geometry metadata, and
+        preprocess the geometry again before computing: the geometry HDF still
+        holds the removed areas' mesh.
+
+        Args:
+            geom_file: Plain-text geometry file to update in place.
+            names: Unique 2D flow area names.
+            delete_breaklines: Also remove breaklines that intersect only the
+                requested areas.
+
+        Returns:
+            Path to the backup of the geometry before this edit.
+
+        Raises:
+            ValueError: An area is missing, ambiguous, not 2D, malformed,
+                referenced, or has breaklines that are not removed; a
+                description is unterminated; or a plan option section holds an
+                unrecognized record.
+            IOError: The written geometry differs from the expected lines (it
+                is restored from the backup).
+
+        Example:
+            >>> GeomStorage.delete_2d_flow_areas("BaldEagleDamBrk.g06", ["193", "194"])
+        """
+        from .GeomLateral import GeomLateral
+        from .._ras_text import _replace_ras_bytes
+        from ._node_delete import visible_records, write_geometry_exactly
+
+        if isinstance(names, str) or not names or any(
+            not isinstance(name, str) or not name.strip() for name in names
+        ):
+            raise ValueError("Supply nonempty 2D flow area names as a sequence of strings")
+        requested = set(names)
+        if len(requested) != len(names):
+            raise ValueError("Supply unique 2D flow area names")
+
+        path = Path(geom_file)
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            lines = stream.readlines()
+
+        def locate(current: List[str]) -> dict:
+            selected = {}
+            for start, end, block in GeomStorage._iter_storage_area_blocks(current):
+                name = GeomStorage._extract_storage_area_name(block[0])
+                if name not in requested:
+                    continue
+                if name in selected:
+                    raise ValueError(f"Multiple storage area blocks named {name}")
+                end = next(
+                    (i for i in range(start + 1, end)
+                     if current[i].startswith(GeomLateral.CONNECTION_BLOCK_TERMINATORS)),
+                    end,
+                )
+                flags = [GeomParser.extract_keyword_value(line, "Storage Area Is2D")
+                         for line in current[start + 1:end]
+                         if line.startswith("Storage Area Is2D=")]
+                if flags != ["-1"]:
+                    raise ValueError(
+                        f"Storage area {name} is not a 2D flow area (Storage Area Is2D=-1); "
+                        "use GeomStorage.delete_storage_areas"
+                    )
+                GeomStorage._validate_2d_flow_area_block(current[start:end], name)
+                selected[name] = start, end
+            return selected
+
+        # Description text is never read as records (it is blanked, indices kept).
+        visible = visible_records(lines, path)
+        selected = locate(visible)
+        if missing := requested.difference(selected):
+            raise ValueError(f"2D flow area(s) absent: {sorted(missing)}")
+
+        GeomStorage._raise_if_storage_areas_referenced(visible, path, requested)
+
+        # Breaklines name no area: assign them by intersection with perimeters.
+        removed_ranges = list(selected.values())
+        breakline_records = GeomStorage._breakline_records(visible)
+        if breakline_records:
+            import shapely
+
+            polygons = GeomStorage.get_storage_area_polygons(path, exclude_2d=False)
+            polygons = polygons[polygons["is_2d"]]
+            removed_shapes = [shapely.make_valid(g) for g in
+                              polygons.loc[polygons["Name"].isin(requested), "geometry"]]
+            kept_shapes = [shapely.make_valid(g) for g in
+                           polygons.loc[~polygons["Name"].isin(requested), "geometry"]]
+            owned, shared = [], []
+            for start, end, name, line in breakline_records:
+                if line is None or not any(line.intersects(s) for s in removed_shapes):
+                    continue
+                if any(line.intersects(s) for s in kept_shapes):
+                    shared.append(name)
+                else:
+                    owned.append((start, end, name))
+            if shared:
+                raise ValueError(
+                    f"Breakline(s) {shared} intersect a requested and a remaining 2D flow area; "
+                    "edit them with GeomStorage.set_breaklines first"
+                )
+            if owned and not delete_breaklines:
+                raise ValueError(
+                    f"Breakline(s) {[name for _, _, name in owned]} lie in the requested 2D "
+                    "flow area(s); pass delete_breaklines=True to remove them"
+                )
+            removed_ranges.extend((start, end) for start, end, _ in owned)
+
+        plans = GeomLateral._plans_for_geometry(path)
+        GeomStorage._raise_if_flow_files_reference_areas(plans, requested, "2D flow area(s)")
+
+        plan_edits = []
+        for plan_path, _ in plans:
+            raw_lines, texts = GeomLateral._read_model_lines(plan_path)
+            spans = GeomStorage._plan_2d_area_spans(texts, requested, plan_path)
+            if spans:
+                for start, end, _ in sorted(spans, reverse=True):
+                    del raw_lines[start:end]
+                plan_edits.append((plan_path, b"".join(raw_lines), len(spans)))
+
+        for start, end in sorted(removed_ranges, reverse=True):
+            del lines[start:end]
+        backup = write_geometry_exactly(path, lines)
+
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            remaining = locate(visible_records(stream.readlines(), path))
+        if remaining:
+            GeomParser.rollback_geometry(path, backup)
+            raise IOError(f"Geometry write did not remove 2D flow area(s) {sorted(remaining)}")
+
+        written = []
+        try:
+            for plan_path, data, count in plan_edits:
+                plan_backup = GeomParser.create_backup(plan_path)
+                _replace_ras_bytes(plan_path, data)
+                written.append((plan_path, plan_backup))
+                logger.info(
+                    "Removed %d 2D flow area option section(s) from %s (backup %s)",
+                    count, plan_path.name, plan_backup.name,
+                )
+        except Exception:
+            for plan_path, plan_backup in written:
+                _replace_ras_bytes(plan_path, plan_backup.read_bytes())
+            GeomParser.rollback_geometry(path, backup)
+            raise
+        return backup
 
     @staticmethod
     def _find_section_end(block_lines: List[str], keyword_idx: int) -> int:
@@ -485,6 +942,14 @@ class GeomStorage:
         if geometry is not None:
             geom_type = getattr(geometry, "geom_type", None)
             if geom_type == "Polygon":
+                hole_count = len(geometry.interiors)
+                if hole_count:
+                    logger.warning(
+                        "2D flow area perimeter uses the polygon exterior only; "
+                        "%d interior ring(s) (hole(s)) are ignored and not "
+                        "written as excluded areas.",
+                        hole_count,
+                    )
                 raw_coords = list(geometry.exterior.coords)
             elif geom_type == "LinearRing":
                 raw_coords = list(geometry.coords)
@@ -1260,6 +1725,9 @@ class GeomStorage:
 
         Parses the ``Storage Area Surface Line= N`` block to build a Shapely
         Polygon from the N 16-char fixed-width XY pairs that follow it.
+        The ring is returned as written. If it is a keyhole ring that encodes
+        interior holes (excluded areas), a warning names the area and the
+        hole count; the holes are not returned as interior rings.
 
         Parameters:
             geom_file: Path to .g## geometry file
@@ -1311,6 +1779,42 @@ class GeomStorage:
                         continue  # skip malformed line
                 vertices.append((x, y))
             return vertices
+
+        def _warn_if_ring_encodes_holes(sa_name, polygon):
+            """Warn when a single-ring perimeter encodes excluded areas.
+
+            HEC-RAS can store a perimeter with holes as one keyhole ring
+            whose connecting cut edges appear twice. This reader returns that
+            ring as-is (an invalid Polygon without interior rings), so the
+            holes would otherwise be dropped without notice. Diagnostic only:
+            the returned geometry is never changed.
+            """
+            if polygon.is_valid:
+                return
+            try:
+                import shapely
+
+                domain = shapely.build_area(
+                    shapely.node(shapely.LineString(polygon.exterior.coords))
+                )
+                parts = getattr(domain, "geoms", [domain])
+                hole_count = sum(
+                    len(part.interiors)
+                    for part in parts
+                    if part.geom_type == "Polygon"
+                )
+            except Exception as err:  # diagnostic must never break the read
+                logger.debug(
+                    f"Could not check '{sa_name}' perimeter for holes: {err}"
+                )
+                return
+            if hole_count:
+                logger.warning(
+                    f"Storage area '{sa_name}' perimeter ring encodes "
+                    f"{hole_count} interior hole(s) (excluded areas); "
+                    f"get_storage_area_polygons() returns the raw ring and "
+                    f"the hole(s) are dropped (not returned as interior rings)."
+                )
 
         try:
             with open(geom_file, 'r', encoding='utf-8', errors='replace') as f:
@@ -1375,6 +1879,8 @@ class GeomStorage:
                                 logger.warning(
                                     f"Could not create polygon for '{sa_name}': {poly_err}"
                                 )
+                            if polygon is not None:
+                                _warn_if_ring_encodes_holes(sa_name, polygon)
 
                     records.append({
                         'Name': sa_name,
@@ -1570,6 +2076,7 @@ class GeomStorage:
             'laminar_depth',
             'min_face_length_ratio',
             'point_generation_data',
+            'locked',
         ]
 
         df = pd.DataFrame(records, columns=columns)
@@ -1640,6 +2147,24 @@ class GeomStorage:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         GeomStorage._validate_flow_area_name(flow_area_name)
+
+        hole_count = (
+            len(geometry.interiors)
+            if getattr(geometry, "geom_type", None) == "Polygon"
+            else 0
+        )
+        if hole_count:
+            from shapely.geometry import Polygon as ShapelyPolygon
+
+            logger.warning(
+                "2D flow area '%s' perimeter uses the polygon exterior only; "
+                "%d interior ring(s) (hole(s)) are ignored and not written as "
+                "excluded areas.",
+                flow_area_name,
+                hole_count,
+            )
+            # Same exterior ring; avoids repeating the unnamed warning below.
+            geometry = ShapelyPolygon(geometry.exterior.coords)
 
         plan = GeomStorage.plan_2d_flow_area_perimeter(
             coordinates=coordinates,
@@ -1829,8 +2354,17 @@ class GeomStorage:
         min_face_length_ratio: Optional[float] = None,
         point_generation_data: Optional[Union[str, Sequence[Optional[float]]]] = None,
         create_backup: bool = True,
+        *,
+        locked: Optional[bool] = None,
     ) -> Path:
-        """Update 2D flow area text settings without making HDF the edit target."""
+        """Update 2D flow area text settings without making HDF the edit target.
+
+        ``locked`` writes (True) or removes (False) the HEC-RAS 7.x
+        ``2D Locked=-1`` key. HEC-RAS 7.0.1 rebuilds an unlocked 2D mesh from its
+        seed points on every geometry preprocess; a locked area keeps the mesh
+        stored in the geometry HDF, which must then contain a complete mesh group
+        whose ``Attributes`` row also has ``Locked`` set.
+        """
         geom_file = Path(geom_file)
         if not geom_file.exists():
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
@@ -1840,6 +2374,7 @@ class GeomStorage:
         updates = {
             'spatially_varied_mann_on_faces': spatially_varied_mann_on_faces,
             'composite_classification': composite_classification,
+            'locked': locked,
             'mannings_n': mannings_n,
             'cell_vol_tol': cell_vol_tol,
             'cell_min_area_fraction': cell_min_area_fraction,
@@ -1906,6 +2441,11 @@ class GeomStorage:
             )
             updated_block_lines.insert(point_insert_idx, point_generation_line)
 
+        # A previously edited area may carry this key outside its first
+        # settings run. Write it once at the canonical location.
+        updated_block_lines = [
+            line for line in updated_block_lines if not line.startswith('2D Locked=')
+        ]
         updated_info = GeomStorage._inspect_storage_area_block(updated_block_lines)
         settings_lines = GeomStorage._build_2d_settings_lines(normalized_settings)
 
@@ -2083,13 +2623,19 @@ class GeomStorage:
         return result
 
     @staticmethod
+    def _format_breakline_value(val: float) -> str:
+        """Format one breakline coordinate exactly as it is written."""
+        col_w = GeomStorage.SURFACE_LINE_COLUMN
+        prec = GeomStorage._max_precision_for_field(val, col_w)
+        return f"{val:{col_w}.{prec}f}"
+
+    @staticmethod
     def _format_breakline_coord_lines(coords: List[tuple]) -> List[str]:
         """Format polyline XY pairs for BreakLine Polyline blocks.
 
         Uses 16-char right-justified fields with 4 values per line
         (2 coordinate pairs per line), matching HEC-RAS breakline format.
         """
-        col_w = GeomStorage.SURFACE_LINE_COLUMN
         vpl = GeomStorage.BREAKLINE_VALUES_PER_LINE
         lines = []
         flat_values = []
@@ -2098,10 +2644,7 @@ class GeomStorage:
 
         for i in range(0, len(flat_values), vpl):
             row_values = flat_values[i:i + vpl]
-            parts = []
-            for val in row_values:
-                prec = GeomStorage._max_precision_for_field(val, col_w)
-                parts.append(f"{val:{col_w}.{prec}f}")
+            parts = [GeomStorage._format_breakline_value(val) for val in row_values]
             lines.append("".join(parts) + "\n")
 
         return lines
@@ -2198,6 +2741,14 @@ class GeomStorage:
                 coords.append((x_coord, y_coord))
             if len(coords) < 2:
                 raise ValueError(f"Breakline {name!r} must contain at least two points")
+            # Compare the written fixed-width values so points that differ only
+            # below the serialized precision cannot produce a zero-length line.
+            written = [
+                tuple(GeomStorage._format_breakline_value(value) for value in point)
+                for point in coords
+            ]
+            if all(point == written[0] for point in written[1:]):
+                raise ValueError(f"Breakline {name!r} must have non-zero length")
 
             cell_sizes = {}
             for field_name in ("cell_size_near", "cell_size_far"):
@@ -2264,6 +2815,8 @@ class GeomStorage:
         Passing an empty ``breaklines`` sequence removes the collection.
         ``protection_radius`` accepts the native Boolean text encodings -1
         (enabled), 0 (disabled), and 1 (enabled), preserving the supplied value.
+        Each breakline must contain at least two distinct XY coordinates;
+        invalid collections are rejected before writing or creating a backup.
         """
         geom_file = Path(geom_file)
         if not geom_file.exists():

@@ -254,6 +254,16 @@ the native completion report and the relaunch. RAS Commander writes no
 connectivity table itself. Keep reference lines in the model; removing them
 is not necessary.
 
+HEC-RAS 7.0.2 under Wine can also omit face records on local cluster
+scratch. When this release runs inside the Wine executor, RAS Commander
+uses an isolated RAS Mapper worker to complete the reference-line layer
+with feature-table reloads suppressed. It can restore an empty polyline
+from a matching geometry-text record. The worker checks each 2D line
+before replacing the working HDF. `RasPreprocess.preprocess_plan` applies
+the same check and repair to the completed solver input. Use a working
+copy for either operation. If the Wine attempt fails, prepare the plan
+on native Windows before staging it for the native Linux solver.
+
 On a mapped network drive, HEC-RAS 7.0.2 can instead fail to create the
 geometry HDF at all. The console output that `compute_plan` captures in
 `_compute_p##.log` shows an HDF5 `H5Fcreate` failure for `<project>.g##.hdf`
@@ -273,12 +283,12 @@ stopped in a different mapped-drive error (`Muncie.p03.tmp.hdf already
 exists` in RasProcess `CompletePreprocess`), which this recovery does not
 handle.
 
-In both forms, the record's `failure_form` is `internal_faces_missing` or
+For a mapped-drive failure on Windows, the record's `failure_form` is `internal_faces_missing` or
 `geometry_hdf_not_created`. After the relaunch the geometry HDF must exist
 with `Internal Faces`. If native completion or the relaunch fails, the
 result is a failure whose `failure_detail` asks you to run the plan from a
 project folder on a local NTFS disk, for example with
-`dest_folder=r"D:\work\run"`. No observed local-disk run needed either
+`dest_folder=r"D:\work\run"`. The local Windows runs in the mapped-drive comparison completed without
 recovery.
 
 Native completion rewrites the geometry HDF in place, so `compute_plan` skips

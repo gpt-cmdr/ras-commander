@@ -1080,8 +1080,9 @@ class TestGeometryHdfAvailability:
         hdf_path = breakline_geom_text.with_suffix(breakline_geom_text.suffix + ".hdf")
         calls = []
 
-        def fake_recompile(geom_text_path, compiled_hdf_path, *, ras_object=None, require_complete_products=False):
+        def fake_recompile(geom_text_path, compiled_hdf_path, *, ras_object=None, require_complete_products=False, preprocess_timeout=None):
             assert require_complete_products is False
+            assert preprocess_timeout is None
             calls.append((geom_text_path, compiled_hdf_path, ras_object))
             _write_mesh_hdf(
                 compiled_hdf_path,
@@ -1259,6 +1260,68 @@ class TestDomainContainmentAudit:
         assert evidence["ok"] is False
         assert all(not hasattr(value, "geom_type") for value in evidence.values())
 
+    def test_breaklines_of_other_areas_are_not_audited(self, tmp_path):
+        # Breaklines are geometry-wide; one disjoint from this perimeter belongs
+        # to another 2D area (multi-area HEC example geometries).
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[
+                ("inside", [(200.0, 200.0), (800.0, 800.0)]),
+                ("other-area", [(2000.0, 2000.0), (2500.0, 2600.0)]),
+            ],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert result.ok, result.violations
+        assert result.checked_counts["breakline"] == 1
+
+    def test_boundary_connections_are_opt_in(self, tmp_path):
+        structures = [
+            ("perimeter-connection", [(0.0, 200.0), (0.0, 800.0)], "Connection", "MainArea", ""),
+            ("far-connection", [(1500.0, 200.0), (1500.0, 800.0)], "Connection", "MainArea", ""),
+            ("perimeter-lateral", [(1000.0, 200.0), (1000.0, 800.0)], "Lateral", "MainArea", ""),
+        ]
+        geom_text, _hdf_path = _write_containment_fixture(tmp_path, structures=structures)
+
+        default = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+        assert {v.feature_name for v in default.violations} == {
+            "perimeter-connection",
+            "far-connection",
+            "perimeter-lateral",
+        }
+
+        allowed = GeomMesh.audit_domain_containment(
+            geom_text, mesh_name="MainArea", allow_boundary_connections=True
+        )
+        reasons = {v.feature_name: v.reason for v in allowed.violations}
+        assert reasons == {
+            "far-connection": "outside_one_cell_boundary_band",
+            "perimeter-lateral": "outside_one_cell_inward_buffer",
+        }
+
+    def test_boundary_connection_option_does_not_shift_positional_arguments(self):
+        import inspect
+
+        # New options are appended in order, so existing positional calls keep
+        # their meaning: allow_boundary_connections, then max_midpoint_attempts
+        # (#852), then premesh_policy, then preprocess_timeout (#808), then
+        # native_seed_removal_budget (#809).
+        tails = {
+            GeomMesh.audit_domain_containment: ["allow_boundary_connections"],
+            GeomMesh.generate: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+                "preprocess_timeout", "native_seed_removal_budget",
+            ],
+            GeomMesh.generate_all: [
+                "allow_boundary_connections", "max_midpoint_attempts", "premesh_policy",
+                "preprocess_timeout", "native_seed_removal_budget",
+            ],
+        }
+        for fn, tail in tails.items():
+            names = list(inspect.signature(fn).parameters)
+            assert names[-len(tail):] == tail, fn.__name__
+
     def test_boundary_condition_lines_do_not_fail_mesh_feature_gate(self, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(
             tmp_path,
@@ -1300,6 +1363,33 @@ class TestDomainContainmentAudit:
         assert result.domain_containment is not None
         assert result.domain_containment.violations[0].feature_name == "too-close"
         assert loaded == []
+
+    def test_one_point_breakline_of_another_area_is_not_audited(self, tmp_path):
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[
+                ("inside", [(200.0, 500.0), (800.0, 500.0)]),
+                ("other-area-stub", [(5000.0, 5000.0)]),
+            ],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert result.ok, result.violations
+        assert result.checked_counts["breakline"] == 1
+
+    def test_one_point_breakline_inside_the_area_still_fails(self, tmp_path):
+        geom_text, _hdf_path = _write_containment_fixture(
+            tmp_path,
+            breaklines=[("inside-stub", [(500.0, 500.0)])],
+        )
+
+        result = GeomMesh.audit_domain_containment(geom_text, mesh_name="MainArea")
+
+        assert not result.ok
+        assert [(v.feature_name, v.reason) for v in result.violations] == [
+            ("inside-stub", "fewer_than_two_points")
+        ]
 
     def test_malformed_structure_collection_fails_closed(self, tmp_path):
         geom_text, hdf_path = _write_containment_fixture(tmp_path)
@@ -2426,6 +2516,211 @@ class TestBreaklineNameManagement:
 # ── Refinement region tests ─────────────────────────────────────────
 
 
+@pytest.fixture
+def multipart_breakline_geom(tmp_path):
+    """Text and compiled HDF with two single-part breaklines."""
+    geom_text = tmp_path / "parts.g01"
+    geom_text.write_text(
+        "Geom Title=PartsTest\n"
+        "BreakLine Name=Levee\n"
+        "BreakLine CellSize Min=10.000000\n"
+        "BreakLine CellSize Max=50.000000\n"
+        "BreakLine Near Repeats=1\n"
+        "BreakLine Protection Radius=0\n"
+        "BreakLine Polyline= 2 \n"
+        "     0.0  0.0\n"
+        "     100.0  0.0\n"
+        "BreakLine Name=Road\n"
+        "BreakLine CellSize Min=20.000000\n"
+        "BreakLine CellSize Max=80.000000\n"
+        "BreakLine Near Repeats=0\n"
+        "BreakLine Protection Radius=0\n"
+        "BreakLine Polyline= 3 \n"
+        "     0.0  50.0\n"
+        "     50.0  60.0\n"
+        "     100.0  50.0\n",
+        encoding="utf-8",
+    )
+    hdf_path = tmp_path / "parts.g01.hdf"
+    bl = "Geometry/2D Flow Area Break Lines"
+    dt = np.dtype([
+        ("Name", "S32"),
+        ("Cell Spacing Near", "<f4"),
+        ("Cell Spacing Far", "<f4"),
+        ("Near Repeats", "<i4"),
+        ("Protection Radius", "u1"),
+    ])
+    attrs = np.array([(b"Levee", 10, 50, 1, 0), (b"Road", 20, 80, 0, 0)], dtype=dt)
+    points = np.array([[0, 0], [100, 0], [0, 50], [50, 60], [100, 50]], dtype=np.float64)
+    info = np.array([[0, 2, 0, 1], [2, 3, 1, 1]], dtype=np.int32)
+    parts = np.array([[0, 2], [0, 3]], dtype=np.int32)
+    with h5py.File(str(hdf_path), "w") as hf:
+        hf.create_dataset(f"{bl}/Attributes", data=attrs)
+        hf.create_dataset(f"{bl}/Polyline Info", data=info)
+        hf[f"{bl}/Polyline Info"].attrs["Feature Type"] = b"Polyline"
+        hf.create_dataset(f"{bl}/Polyline Parts", data=parts)
+        hf.create_dataset(f"{bl}/Polyline Points", data=points)
+        hf.create_dataset("Geometry/Sentinel", data=np.array([7, 8, 9]))
+    return geom_text, hdf_path
+
+
+class TestMultiPartMeshFeatures:
+    """Multi-part breaklines and refinement regions (RAS Mapper's HDF layout)."""
+
+    def test_set_breakline_parts_writes_native_parts(self, multipart_breakline_geom):
+        geom_text, hdf_path = multipart_breakline_geom
+        text_before = geom_text.read_bytes()
+        backup = GeomMesh.set_breakline_parts(
+            geom_text,
+            "Levee",
+            [[(0, 0), (40, 0)], [(60, 0), (80, 10), (100, 0)]],
+        )
+        assert backup is not None and backup.is_file()
+        bl = "Geometry/2D Flow Area Break Lines"
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{bl}/Polyline Info"][()]
+            parts = hf[f"{bl}/Polyline Parts"][()]
+            points = hf[f"{bl}/Polyline Points"][()]
+            names = [n.strip() for n in hf[f"{bl}/Attributes"]["Name"]]
+            assert hf[f"{bl}/Polyline Info"].attrs["Feature Type"] in (b"Polyline", "Polyline")
+            assert np.array_equal(hf["Geometry/Sentinel"][()], [7, 8, 9])
+        assert names == [b"Levee", b"Road"]
+        # Levee: 5 points in 2 parts; Road keeps its 3 points as one part.
+        assert info.tolist() == [[0, 5, 0, 2], [5, 3, 2, 1]]
+        assert parts.tolist() == [[0, 2], [2, 3], [0, 3]]
+        assert points[:5].tolist() == [[0, 0], [40, 0], [60, 0], [80, 10], [100, 0]]
+        assert points[5:].tolist() == [[0, 50], [50, 60], [100, 50]]
+        # The text has no part field and stays as it was.
+        assert geom_text.read_bytes() == text_before
+
+        from ras_commander.hdf import HdfBndry
+
+        lines = HdfBndry.get_breaklines(hdf_path)
+        levee = lines.loc[lines["Name"] == "Levee", "geometry"].iloc[0]
+        assert levee.geom_type == "MultiLineString"
+        assert [len(g.coords) for g in levee.geoms] == [2, 3]
+
+    def test_set_breakline_parts_preserves_legacy_global_parts_on_other_breaklines(
+        self, multipart_breakline_geom
+    ):
+        geom_text, hdf_path = multipart_breakline_geom
+        bl = "Geometry/2D Flow Area Break Lines"
+        # Rewrite Road (p0=2, pn=3) with legacy global Parts offset [2, 3].
+        with h5py.File(str(hdf_path), "r+") as hf:
+            hf[f"{bl}/Polyline Parts"][()] = np.array([[0, 2], [2, 3]], dtype=np.int32)
+
+        GeomMesh.set_breakline_parts(
+            geom_text,
+            "Levee",
+            [[(0, 0), (40, 0)], [(60, 0), (80, 10), (100, 0)]],
+            create_backup=False,
+        )
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{bl}/Polyline Info"][()]
+            parts = hf[f"{bl}/Polyline Parts"][()]
+            points = hf[f"{bl}/Polyline Points"][()]
+        assert info.tolist() == [[0, 5, 0, 2], [5, 3, 2, 1]]
+        assert parts.tolist() == [[0, 2], [2, 3], [0, 3]]
+        assert points[5:].tolist() == [[0, 50], [50, 60], [100, 50]]
+
+        from ras_commander.hdf import HdfBndry
+
+        lines = HdfBndry.get_breaklines(hdf_path)
+        road = lines.loc[lines["Name"] == "Road", "geometry"].iloc[0]
+        assert len(road.coords) == 3
+
+    def test_set_breakline_parts_rejects_fractional_info_and_row_count_mismatch(
+        self, multipart_breakline_geom
+    ):
+        geom_text, hdf_path = multipart_breakline_geom
+        bl = "Geometry/2D Flow Area Break Lines"
+        # 1) Float-valued Polyline Info with fractional offset must raise before any write.
+        with h5py.File(str(hdf_path), "r+") as hf:
+            del hf[f"{bl}/Polyline Info"]
+            hf.create_dataset(
+                f"{bl}/Polyline Info",
+                data=np.array([[0.0, 2.0, 0.0, 1.0], [-0.5, 3.0, 1.0, 1.0]], dtype=np.float64),
+            )
+        before_frac = hdf_path.read_bytes()
+        with pytest.raises(ValueError, match="finite integers"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(0, 0), (10, 0)]], create_backup=False)
+        assert hdf_path.read_bytes() == before_frac
+
+        # 2) Attributes vs Polyline Info row-count mismatch must raise before temp HDF copy.
+        with h5py.File(str(hdf_path), "r+") as hf:
+            del hf[f"{bl}/Polyline Info"]
+            hf.create_dataset(f"{bl}/Polyline Info", data=np.array([[0, 2, 0, 1]], dtype=np.int32))
+        before_mismatch = hdf_path.read_bytes()
+        with pytest.raises(ValueError, match="row counts differ"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(0, 0), (10, 0)]], create_backup=False)
+        assert hdf_path.read_bytes() == before_mismatch
+
+    def test_set_breakline_parts_rejects_bad_input(self, multipart_breakline_geom):
+        geom_text, hdf_path = multipart_breakline_geom
+        before = hdf_path.read_bytes()
+        with pytest.raises(ValueError, match="one breakline named"):
+            GeomMesh.set_breakline_parts(geom_text, "Missing", [[(0, 0), (1, 1)]])
+        with pytest.raises(ValueError, match="at least two"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(0, 0)]])
+        with pytest.raises(ValueError, match="positive length"):
+            GeomMesh.set_breakline_parts(geom_text, "Levee", [[(1, 1), (1, 1)]])
+        assert hdf_path.read_bytes() == before
+
+    def test_replace_refinement_regions_writes_multipolygon_parts(
+        self, refinement_region_hdf
+    ):
+        from shapely.geometry import MultiPolygon, Polygon
+
+        geom_text, hdf_path = refinement_region_hdf
+        region = MultiPolygon([
+            Polygon([(0, 0), (10, 0), (10, 10), (0, 10)]),
+            Polygon([(20, 0), (30, 0), (30, 10)]),
+        ])
+        GeomMesh.replace_refinement_regions(
+            geom_text,
+            [
+                {"name": "Two", "polygon": region, "spacing_dx": 5.0},
+                {"name": "One", "polygon": [(40, 0), (50, 0), (50, 10)], "spacing_dx": 2.0},
+            ],
+            create_backup=False,
+        )
+        rr = "Geometry/2D Flow Area Refinement Regions"
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{rr}/Polygon Info"][()]
+            parts = hf[f"{rr}/Polygon Parts"][()]
+            points = hf[f"{rr}/Polygon Points"][()]
+        # Each part is a closed ring: 5 + 4 points, then 4 for the second region.
+        assert info.tolist() == [[0, 9, 0, 2], [9, 4, 2, 1]]
+        assert parts.tolist() == [[0, 5], [5, 4], [0, 4]]
+        assert points[4].tolist() == points[0].tolist()
+        assert points[8].tolist() == points[5].tolist() == [20, 0]
+
+    def test_replace_refinement_regions_closes_small_ring_at_projected_coordinates(
+        self, refinement_region_hdf
+    ):
+        """A small triangle at large UTM coordinates must still be closed (exact equality, not np.allclose)."""
+        geom_text, hdf_path = refinement_region_hdf
+        tri = [(500000.0, 4000000.0), (500005.0, 4000000.0), (500005.0, 4000005.0)]
+        GeomMesh.replace_refinement_regions(
+            geom_text,
+            [{"name": "ProjectedTri", "polygon": tri, "spacing_dx": 2.0}],
+            create_backup=False,
+        )
+        rr = "Geometry/2D Flow Area Refinement Regions"
+        with h5py.File(str(hdf_path), "r") as hf:
+            info = hf[f"{rr}/Polygon Info"][()]
+            points = hf[f"{rr}/Polygon Points"][()]
+        assert info.tolist() == [[0, 4, 0, 1]]
+        assert points[0].tolist() == points[3].tolist() == [500000.0, 4000000.0]
+        from ras_commander.geom.GeomMesh import _hdf_polygon_features
+
+        with h5py.File(str(hdf_path), "r") as hf:
+            parsed = _hdf_polygon_features(hf, rr)
+        assert len(parsed) == 1
+        assert parsed[0]["parse_error"] == ""
+        assert parsed[0]["geometry"] is not None
+
+
 class TestRefinementRegions:
 
     def test_get_names(self, refinement_region_hdf):
@@ -3299,3 +3594,82 @@ def test_generate_escalates_from_requested_ratio(monkeypatch, breakline_geom_tex
     assert result.ok
     assert ratios == expected
     assert f"Ratio:{expected[0]:g}->{expected[1]:g}" in result.fixes_applied
+
+@pytest.mark.parametrize("budget", [None, 0, 2, 7])
+def test_generate_midpoint_budget_controls_ratio_escalation(monkeypatch, breakline_geom_text, budget):
+    breakline_geom_text.write_text(breakline_geom_text.read_text().replace("Storage Area=MainArea\n", "Storage Area=MainArea\nStorage Area Is2D=-1\n"))
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=True)
+    monkeypatch.setattr(geom_mesh_module, "_meshfv2d_takes_min_face_ratio", lambda ns: True)
+    ratios, repairs = [], []
+    limit = 5 if budget is None else budget
+
+    def compute(perimeter, seeds, breaklines, ratio, ns):
+        ratios.append(ratio)
+        mesh = FakeMesh()
+        if len(ratios) <= limit + 1:
+            mesh.MeshCompletionState = FakeMeshState(2, "MaxFacesPerCellExceeded")
+        return mesh
+
+    def repair(mesh, seeds, ns, **kwargs):
+        repairs.append(1)
+        return seeds + [MockPointM(25, 25)], 1, []
+
+    monkeypatch.setattr(geom_mesh_module, "_compute_mesh", compute)
+    monkeypatch.setattr(geom_mesh_module, "_autofix_max_faces", repair)
+    kwargs = {} if budget is None else {"max_midpoint_attempts": budget}
+    result = GeomMesh.generate(breakline_geom_text, max_iterations=limit + 2, **kwargs)
+    assert result.ok
+    assert len(repairs) == limit
+    assert ratios == [.05] * (limit + 1) + [.1]
+    assert result.max_midpoint_attempts == limit
+
+
+@pytest.mark.parametrize("value, error", [(-1, ValueError), (True, TypeError), (1.5, TypeError), ("5", TypeError), (None, TypeError)])
+def test_generate_invalid_midpoint_budget_before_path_resolution(value, error):
+    with pytest.raises(error, match="max_midpoint_attempts"):
+        GeomMesh.generate("missing.g01", max_midpoint_attempts=value)
+
+
+def test_generate_midpoint_provenance_on_early_exception(tmp_path):
+    geom = tmp_path / "missing.g01"
+    geom.write_text("Geom Title=Missing workspace\n")
+    result = GeomMesh.generate(geom, max_midpoint_attempts=9)
+    assert result.status == "exception"
+    assert result.max_midpoint_attempts == 9
+
+@pytest.mark.parametrize("adds_points", [True, False])
+def test_generate_midpoint_budget_respects_overall_limit(monkeypatch, breakline_geom_text, adds_points):
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=True)
+    monkeypatch.setattr(geom_mesh_module, "_meshfv2d_takes_min_face_ratio", lambda ns: True)
+    ratios = []
+    def compute(perimeter, seeds, breaklines, ratio, ns):
+        ratios.append(ratio)
+        mesh = FakeMesh()
+        mesh.MeshCompletionState = FakeMeshState(2, "MaxFacesPerCellExceeded")
+        return mesh
+    def repair(mesh, seeds, ns, **kwargs):
+        return seeds + ([MockPointM(25, 25)] if adds_points else []), int(adds_points), []
+    monkeypatch.setattr(geom_mesh_module, "_compute_mesh", compute)
+    monkeypatch.setattr(geom_mesh_module, "_autofix_max_faces", repair)
+    result = GeomMesh.generate(breakline_geom_text, max_iterations=2, max_midpoint_attempts=10)
+    assert result.status == "error"
+    assert result.iterations == 2
+    assert result.max_midpoint_attempts == 10
+    assert ratios == ([.05, .05] if adds_points else [.05, .1])
+
+
+@pytest.mark.parametrize("budget", [None, 0, 3])
+def test_generate_all_forwards_midpoint_budget(monkeypatch, breakline_geom_text, budget):
+    from ras_commander.geom.GeomMeshDataclasses import MeshResult
+    _mock_generate_success(monkeypatch, breakline_geom_text, has_breaklines=False)
+    captured = []
+
+    def generate(**kwargs):
+        captured.append(kwargs)
+        return MeshResult(mesh_name=kwargs["mesh_name"], status="complete")
+
+    monkeypatch.setattr(GeomMesh, "generate", generate)
+    kwargs = {} if budget is None else {"max_midpoint_attempts": budget}
+    results = GeomMesh.generate_all(breakline_geom_text, **kwargs)
+    assert len(results) == 1
+    assert captured[0]["max_midpoint_attempts"] == (5 if budget is None else budget)

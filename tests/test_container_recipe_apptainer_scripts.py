@@ -24,6 +24,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SBATCH = REPO_ROOT / "containers" / "apptainer" / "build_sif_from_archive.sbatch"
 EXECUTOR_BUILD = REPO_ROOT / "containers" / "hecras-wine-executor" / "build_executor_image.sh"
+RUNTIME_BUILD = REPO_ROOT / "containers" / "hecras-wine-runtime" / "build_runtime_profile.sh"
 BASH = shutil.which("bash")
 CONFIG_DIGEST = "ab" * 32
 
@@ -62,6 +63,7 @@ def _syntax_check(path):
 def test_scripts_parse_with_bash():
     _syntax_check(SBATCH)
     _syntax_check(EXECUTOR_BUILD)
+    _syntax_check(RUNTIME_BUILD)
 
 
 @pytest.mark.parametrize("path", [SBATCH, EXECUTOR_BUILD])

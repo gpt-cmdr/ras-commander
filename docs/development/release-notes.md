@@ -7,7 +7,364 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### Unreleased
+### 0.127.0 — 2026-12-14
+
+- **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
+  When RasProcess fails while writing the geometry or event conditions, for
+  example gridded DSS precipitation in a project with no projection, HEC-RAS
+  6.4.1 leaves a partial plan HDF whose compute messages are the only record
+  of the cause (`Error: No projection set, so HEC-RAS cannot reproject these
+  DSS rasters. ...`, then `Error processing event conditions`). The console
+  log and `.bco` file do not contain it, so a failed run reported only a
+  partial plan HDF. The error lines of those messages are now returned in
+  `execution_details["preprocess_errors"]`, appended to `failure_detail`
+  (`ComputeResult.failure_reason`) and logged at ERROR, and
+  `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
+  `result_completion` stage. Only runs that already failed are affected.
+  `ResultsParser.preprocessing_failure()` extracts them.
+
+- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
+  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
+  connectivity, and retries the affected plan once after validating the repair.
+  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
+  needed by the precompute and executor images. The two affected Muncie plan 04
+  runs under Wine reproduced the expected 289-step flow hydrographs byte for
+  byte. The rebuilt precompute image handed off successfully to the native Linux
+  solver for those cases, a control without reference lines, and Bald Eagle with
+  a 6.6 geometry HDF.
+
+
+- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
+  exits 4 when it admits and solves a plan but does not produce an output the
+  plan requests, such as the DSS file, a restart file, detailed output or
+  additional HDF variables, and lists each one in
+  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
+  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
+  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
+  omitted output at INFO and each family the engine could not check at
+  WARNING, and return them in `execution_details["omitted_outputs"]`.
+  ras-commander produces none of these outputs yet, so a run succeeds only
+  when the caller names every listed output in the new
+  `rust_accept_omitted_outputs` option (also on
+  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
+  before publication if only the solve lists it. An unknown family, an
+  unsupported record schema, or exit 4 without a record also fails. A record
+  that lists outputs is read the same way when the run exits 0.
+
+- **A one-point breakline stub outside a 2D area no longer fails that
+  area's containment audit.** `GeomMesh.audit_domain_containment()`
+  checks stubs inside the area or on its boundary. Other malformed
+  rows still fail the audit when their area cannot be determined.
+
+- **`validate_unsteady_results()` no longer fails a run when no inflow
+  hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
+  `Boundary Location=` block held an inline series to integrate, the authored
+  volume was taken as zero and a completed run failed with
+  `UNSTEADY_INFLOW_MISMATCH` (relative difference 1.0, no reasons). The inflow
+  reconciliation is now `not_applicable` with reason
+  `UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED`, and the volume-error check still
+  gates the result. Runs with integrated hydrographs are reconciled as before.
+  A plan whose only inflow is a DSS-linked `Precipitation Hydrograph=` is
+  already `not_applicable` since the per-boundary reconciliation; receipts
+  written by older releases can still show the failure. Execution receipts now
+  record `compute_diagnostics["ras_commander_version"]`, so a receipt
+  identifies the release that validated it.
+
+- **Typed getters for unsteady tolerances, iteration limits and theta.**
+  `RasPlan.get_1d_unsteady_options()` returns the 1D water-surface,
+  storage-area and flow tolerances, the maximum iterations, the maximum
+  iterations without improvement, theta and theta warmup from a plan file.
+  `RasPlan.get_1d_2d_coupling_options()` returns the 1D-2D coupling
+  water-surface, flow and minimum flow tolerances and the maximum coupling
+  iterations. Both return `float` or `int` values, `None` for a blank or
+  absent record, and log no unknown-key warnings; before this change these
+  settings were readable only as strings through `get_plan_value()`.
+  `RasPlan.get_2d_flow_options()` and `HdfPlan.get_2d_flow_options()` also
+  return the 2D water-surface maximum, RMS and stalling tolerances
+  (`water_surface_max_tolerance`, `water_surface_rms_tolerance`,
+  `water_surface_stalling_tolerance`) when the source holds them; existing
+  keys are unchanged, and `set_2d_flow_options()` does not write the new
+  keys. `HdfPlan.get_plan_parameters_typed()` returns the plan HDF
+  `Plan Parameters` as a dict of Python values, with per-area 2D values keyed
+  by area name; `get_plan_parameters()` still returns its DataFrame. The plan
+  text and plan HDF values agree within float32 rounding on previously computed
+  Muncie plan 03 and BaldEagleCrkMulti2D plan 03 results (32 settings compared).
+
+- **`RasCurrency.clear_geom_hdf()` no longer deletes a geometry HDF that holds
+  HDF-only data.** A `.g##.hdf` with infiltration base or region overrides or a
+  pipe network has no `.g##` text source, so deleting it lost that data for good.
+  The method now raises `ValueError` and leaves the file in place, naming the
+  groups it found; so does a file that cannot be opened as HDF5. Pass
+  `force=True` to delete anyway. `RasCurrency.get_hdf_only_geometry_groups()`
+  reports the groups without deleting anything. See
+  [HDF structure](../reference/hdf-structure.md).
+
+- **`RasPlan` reads and writes the SWE-EM 2D equation set.**
+  `RasPlan.set_2d_equation_set()` and `set_2d_flow_options(equation_set=...)`
+  accept `"SWE-EM"` or `2` and write `UNET D2 Equation= 2`;
+  `get_2d_flow_options()` returns `"SWE-EM"` for that code, and
+  `HdfPlan.get_2d_flow_options()` already maps the HDF `2D Equation Set` text
+  `SWE-EM` to the same name. Before this change, a plan saved with SWE-EM made
+  `get_2d_flow_options()` raise `ValueError`. The code was checked by
+  computing a 2D example plan with each value through `RasCmdr` on HEC-RAS 6.6
+  and 7.0.2 and reading `2D Equation Set` back from the plan HDF: `0` is
+  Diffusion Wave, `1` is SWE-ELM, `2` is SWE-EM. Existing names and aliases
+  (`DWE`, `SWE`, `SWE-ELM`, `Shallow Water`) keep their codes. Other codes
+  still raise `ValueError`. The fast-unsteady engine continues to refuse
+  SWE-EM plans.
+
+- **Non-Newtonian parameter setters report a missing block.** On a `.u##` file
+  without a Non-Newtonian block, `RasUnsteady.set_non_newtonian_concentration()`,
+  `_shear()`, `_herschel_bulkley()` and `_clastic()` changed nothing but logged
+  success. They now log a warning. Call
+  `set_non_newtonian_method(..., create_if_missing=True)` first to add the block.
+
+- **Initial condition lines keep HEC-RAS widths and every station decimal.**
+  `InitialConditions.create_ic_line()` and `write_initial_conditions()`, used by
+  `RasUnsteady.set_initial_conditions()`, pad river, reach and area names to 16
+  characters (they used 17) and write the station in its 8-character field
+  without rounding: Muncie's 15696.24 had been written as 15696, which names a
+  different station. Whole-number values and stations are written without `.0`;
+  a station that does not fit in 8 characters raises `ValueError`; a string
+  station is written as given, and the reader returns a station that is not a
+  plain number, such as `601322.*`, as text (it raised `ValueError`). Records
+  added after an unterminated last line start on their own line.
+  Rewritten entries go where the first existing
+  entry was, and `set_initial_flow_method()` keeps a `Use Restart=` line whose
+  value already matches. Reading then writing the same entries now reproduces
+  the file for BaldEagleCrkMulti2D u07 and Muncie u01.
+
+- **`RasPlan.set_2d_flow_options()` writes every copy of a duplicated key, and
+  `get_2d_flow_options()` reports the `UNET D2` keys it does not return.**
+  HEC-RAS plans can hold the same key twice in one 2D section; the default
+  section of BaldEagleCrkMulti2D p06 has two `UNET D2 Cores` records. The
+  setter used to rewrite only the last copy, leaving a stale value in the
+  other; it now rewrites every copy in each targeted section. The reader
+  still returns the last copy, and it warns when copies disagree. Which copy
+  HEC-RAS uses has not been tested. `UNET D2` keys outside
+  `TWO_D_FLOW_AREA_OPTION_KEYS` (the iteration, turbulence and tolerance
+  records HEC-RAS 6.x writes) are listed in one INFO message with their
+  lines, not dropped silently. A named section now ends at the next
+  `UNET D2 Name=` record, at the end of the file, or at the first `UNET D1D2`
+  or `PS` record; a `UNET D2` record after that point is logged as a warning
+  and no longer assigned to the last area. The return shape is unchanged.
+
+- **HDF output names can be written exactly as given.** HEC-RAS example plan
+  `BaldEagleCrkMulti2D/BaldEagleDamBrk.p06` (6.6 and 7.0 example archives)
+  stores four `HDF Additional Output Variable` names in a short form:
+  `Cell Invert Depth`, `Cell Flow Balance`, `Face Tangential Velocity` and
+  `Face Point (Node) Velocities`. `RasPlan.set_hdf_output_variables`,
+  `set_hdf_output_variable` and `add_hdf_output_variable` take a new opt-in,
+  `literal=True`, that writes each name as given. It accepts catalogue labels
+  and only those four short forms (`RasPlan.HDF_OUTPUT_VARIABLE_SHORT_FORMS`);
+  any other name, or a name with leading or trailing whitespace, is refused
+  before any write. A line for the same label, in
+  either form, is replaced at its position, so writing p06's own names back
+  leaves the plan byte-identical. Without the opt-in nothing changes: short
+  forms are still rewritten as full labels with a warning. Writing a short
+  name does not mean HEC-RAS will produce that output; the default full label
+  is the safe choice unless an existing plan must be kept as is. A stored
+  short form is recognised in every mode: disabling either spelling removes
+  the line, and adding the full label replaces it instead of adding a second
+  line. `literal=True` also gives the node-velocity warning.
+
+- **Geometry authoring can remove bridges, inline structures, and 2D flow
+  areas.** `GeomBridge.delete_bridges`, `GeomInlineWeir.delete_inline_structures`
+  and `GeomStorage.delete_2d_flow_areas` follow
+  `GeomLateral.delete_lateral_structures` and `GeomStorage.delete_storage_areas`:
+  each proves the block extent from record grammar, refuses an absent or wrong
+  object and any remaining geometry, plan or unsteady reference before writing,
+  and returns the geometry backup. Description text is never read as records,
+  and an unterminated description is refused. The geometry is rewritten with
+  CRLF line endings: every other line keeps its text, but an LF or
+  mixed-ending file comes back as CRLF throughout. The written file is
+  compared in full with the expected result and restored from the backup on
+  any difference. Inline-structure deletion removes plan breach blocks at the
+  removed stations; 2D flow area deletion removes the areas' plan
+  `UNET D2 Name=` option sections (refusing a section record it does not
+  recognise) and, with `delete_breaklines=True`, breaklines that lie only in
+  the removed areas. Edited plan files keep every byte outside the removed
+  blocks.
+
+- **Lateral, storage area and connection deletes read descriptions as text
+  and check flow-file references.** `GeomLateral.delete_lateral_structures`,
+  `GeomStorage.delete_storage_areas` and `GeomLateral.delete_connection` no
+  longer read `BEGIN DESCRIPTION` ... `END DESCRIPTION` text as records and
+  refuse an unterminated description. `delete_storage_areas` now refuses an
+  unsteady `Boundary Location=`, `Initial Storage Elev=` or
+  `Elev Controlled Gate Stage Diff=` record that names a removed area, and
+  `delete_connection` refuses an unsteady `Boundary Location=` or plan
+  `Breach Loc=` that names the connection, or a name shared by two blocks.
+  Callers that relied on these records being left behind must remove them
+  first. All three compare the written geometry in full with the expected
+  result; `delete_connection` now keeps bytes that are not UTF-8.
+  Every structure and area delete also treats the description text of the
+  plan and unsteady flow files it reads as text: a note is not a reference,
+  is not removed as a breach block, and is refused when unterminated.
+
+- **Unsteady inflow reconciliation is reported per boundary and no longer
+  counts uncomputable inflow as zero.** `validate_unsteady_results()` lists every
+  `Boundary Location=` block in `inflow_reconciliation["boundaries"]` as
+  `checked`, `not_checked` (with reasons), or `no_inflow`. Inflow it cannot
+  compute (DSS series, stage-driven or groundwater boundaries, precipitation
+  hydrographs, fixed start times, `Flow Hydrograph QMult=`, an active
+  `Flow Hydrograph QMin=`, or a block of an unrecognized type) is not checked
+  instead of being integrated as zero, which had produced a false
+  `UNSTEADY_INFLOW_MISMATCH`. When other boundaries are checked, their volume
+  is a lower bound on the reported inflow: the new `partial` status passes,
+  and a checked volume above the reported total still fails. Inline
+  `Uniform Lateral Inflow Hydrograph=` tables are now integrated, and
+  `RasUnsteady.get_inline_hydrograph_boundaries()` returns them.
+
+- **`SlurmSiteConfig` accepts absolute scheduler paths and sets placement at
+  submit.** `sbatch_executable` and the other scheduler commands now accept a
+  safe absolute POSIX path, such as a site `sbatch` wrapper; the client-side
+  commands also accept a drive-absolute Windows path with the local transport.
+  New `cluster`, `exclude`, and `nice` fields join `partition`, `account`,
+  `qos`, and `time_limit` as `#SBATCH` directives in the submitted script, so
+  node exclusion and priority are in force before the job can start. Existing
+  submission handles remain valid.
+
+- **A geometry HDF rebuild that drops the land-cover association now warns.**
+  When a geometry is compiled headlessly after its `.g##.hdf` was deleted,
+  HEC-RAS can write a new geometry HDF without `Land Cover Filename` and
+  `Land Cover Layername`, and Manning's n falls back to the 2D flow area
+  defaults without an error. `RasCmdr.compute_plan()`,
+  `RasPreprocess.preprocess_plan()`, and native
+  `GeomPreprocessor.run_geometry_preprocessor()` now record the association
+  before launch (from the geometry HDF, or from the land-cover layers in the
+  `.rasmap` when the geometry HDF is missing). When the file HEC-RAS leaves
+  has none, they log a warning that names the geometry HDF and the layer. The
+  check is recorded in `execution_details["landcover_association"]` and in the
+  new `PreprocessResult.landcover_association` and
+  `GeometryPreprocessResult.landcover_association` fields. Runs are not
+  stopped. `HdfLandCover.capture_landcover_association()` and
+  `HdfLandCover.check_landcover_association_retained()` expose the check.
+  The guard reads the two attributes with h5py, releases any native HDF session
+  before returning, and never raises (including in required-native mode). When
+  the warning follows `compute_plan()`, re-run the affected plan after
+  re-associating the layer (`force_rerun=True`): that run used the default
+  Manning's n.
+
+- **`GeomPump` reads, adds, and removes plain-text `Pump Station=` blocks.**
+  `GeomPump.get_pump_stations`, `GeomPump.add_pump_station`, and
+  `GeomPump.remove_pump_station` parse and author standalone 2D-to-2D,
+  1D-cross-section-to-2D, 1D-to-1D, and pipe-node pump stations in `.g##`
+  files, writing per-pump GIS centerlines (`Pump Station Group Pump Centerline=`)
+  in HEC-RAS's 16-character fixed-width XY format and head-discharge tables
+  (`Pump Station Group HQ=`) in the 8-character fixed-width format. Operations
+  edit plain-text geometry only without invoking HEC-RAS or RAS Mapper; native
+  preprocessing and hydraulic acceptance remain separate caller verification steps.
+  Edits encode the full CRLF payload before touching the file and publish it
+  atomically, use the geometry's UTF-8 or CP1252 encoding for lookup and
+  serialization (field widths checked in encoded bytes), preserve a missing final
+  newline, ignore `BEGIN DESCRIPTION` blocks, and reject malformed or oversized
+  HQ and centerline tables before any edit. Groups returned by
+  `get_pump_stations` can be passed back to `add_pump_station`; a `None` required
+  endpoint raises `ValueError`. `SCHEMA_VERSION` is `1.41` for the new
+  `geometry_pump_stations` contract.
+
+- **Geometry failures under Wine report the HEC-RAS error.** When
+  `RasProcess.compute_geometry()` fails under Wine on Linux, the returned error
+  was the first `error:` line on stderr, which could be Wine's
+  `error: XDG_RUNTIME_DIR is invalid…` notice instead of HEC-RAS's own message.
+  That notice is no longer treated as a native failure line, so the HEC-RAS
+  failure that follows it is reported. Success detection is unchanged.
+
+### 0.126.0 — 2026-12-08
+
+New features since 0.125.1. Read the preprocessing and solver wait default
+change (no time limit) and the `GeomMesh.fix_bc_conflicts` refusal before
+upgrading. Plans that request legacy bridge conversion now fail before launch in
+non-interactive sessions.
+
+- **`GeomMesh.fix_bc_conflicts` now refuses the global BC table layout.**
+  HEC-RAS 6.x/7.x geometry HDFs store 2D BC lines in
+  `Geometry/Boundary Condition Lines`, which `detect_bc_conflicts` reads.
+  `fix_bc_conflicts` only reads and writes per-area
+  `Geometry/2D Flow Areas/<area>/BC Lines` groups, so on those files it
+  returned an empty `BCFixResult` that looked like "no conflicts". When the
+  global table holds any BC line it now raises `NotImplementedError` before
+  reading or writing anything, in dry-run mode too, and the file is
+  unchanged. Callers that relied on the empty result must catch the error or
+  use `detect_bc_conflicts`. Per-area inputs and `detect_bc_conflicts` are
+  unchanged.
+
+- **`RasUtils.relocate_project_reference` rewrites one delivered plan path.**
+  On a caller-owned project copy, it changes exactly one `Plan File=` record
+  (for example `Plan File=.\delivered\Model.p01`) to the canonical
+  `Plan File=p01` once the plan sits beside the project. The target plan must
+  match an explicit SHA-256. Every other project byte, the encoding, and each
+  record terminator are preserved; the plan file is unchanged. The function
+  writes a byte-exact backup, publishes atomically, and returns a hash receipt.
+  It does not require an initialized project or a HEC-RAS installation.
+
+- **`fast_hdf.packed_meshes` works without the native extension.** The h5py
+  path packs the reference polygonizer's rings and is used with
+  `backend="h5py"`, when the extension is absent, and in `auto` mode after a
+  native failure. It returns the same buffers, byte for byte, as the native
+  engine on the BaldEagleCrkMulti2D and Muncie example geometries.
+  `export_pmtiles` and `export_mesh_pmtiles` still need the extension. Without
+  it they now fail before packing any mesh, and the `FastHdfError` message
+  names both supported routes (install the extension, or GeoParquet plus
+  `ras2cng pmtiles`).
+- **Native preprocessing and solver waits have no time limit by default.**
+  Example models can take one to two hours to preprocess, so wall-clock
+  defaults stopped valid runs. Each default below is now `None`, which means
+  no time limit: the call waits until HEC-RAS signals readiness, exits, or
+  reports a blocking error. An explicit positive value bounds the call exactly
+  as before. `run_geometry_preprocessor`, `preprocess_plan`,
+  `validate_rust_equivalence`, `BcoMonitor`, `compute_plan_linux`, and
+  `preprocess_geometry_linux` reject zero, negative, and non-numeric limits
+  before any work starts.
+  - `GeomPreprocessor.run_geometry_preprocessor(max_wait=...)` (was 600 s);
+    `compute_rust_experimental(timeout=...)` and
+    `validate_rust_equivalence(timeout=...)` (were 3,600 s).
+  - `RasPreprocess.preprocess_plan(max_wait=...)` (was 300 s) and
+    `run_ras_geom_preprocess(timeout_sec=...)` (was 300 s).
+  - `BcoMonitor.max_wait_seconds` (was 300 s).
+  - `RasCmdr` asynchronous `RasUnsteady.exe` completion wait when
+    `max_runtime` is omitted (was 7,200 s), reference-line native geometry
+    completion (was 1,800 s), `compute_plan_linux(timeout_sec=...)` (was
+    14,400 s), and `preprocess_geometry_linux(timeout_sec=...)` (was 7,200 s).
+  - `RasProcess.compute_geometry(timeout=...)` (was 1,800 s) and the native
+    RASMapper property-table worker behind `RasMap.recompute_property_tables`
+    (was 1,800 s).
+  - `GeomMeshEngine.build_mesh(timeout=...)` and
+    `RasEngineQualification.validate_mesh(timeout=...)` (were 3,600 s), and
+    `RasBreakout2D.prepare_cloned_geometry(timeout=...)` preprocessing (was
+    600 s).
+  - Waits without a time limit end on evidence instead of a clock. The
+    `RasPreprocess` BCO handoff wait fails when the launcher exited and no
+    launch-owned `Ras.exe`, `CompletePreProcess` writer, or solver remains
+    for the writer quiescence window, or after 50 consecutive process
+    inventory failures. Either failure ends exactly the launch-owned
+    HEC-RAS processes; when their shutdown cannot be proved, the error says
+    `PREPROCESS_SHUTDOWN_UNCONFIRMED` and the new
+    `PreprocessResult.shutdown_confirmed` field is `False`. An orphaned
+    solver keeps the wait alive until it exits. The `RasCmdr` asynchronous `RasUnsteady.exe` wait raises
+    `ASYNC_SOLVER_SUPERVISION_FAILED` after 12 consecutive inspection
+    failures while the `.tmp.hdf` remains. When a run cannot confirm that
+    its solver stopped, `compute_test_mode` and `compute_parallel` keep
+    that folder, mark it `worker_folder_unsafe`, publish nothing from it,
+    and run no further plans in it (`worker_reuse_blocked`). `GeomPreprocessor` stops waiting
+    when a preprocessing child fails and ends the remaining owned children.
+    The RASMapper property-table worker sends output to files rather than
+    pipes and suppresses Windows crash dialogs, so a crashed worker exits
+    and fails the call.
+  - `validate_rust_equivalence(timeout=...)` now also bounds the native pipe
+    network rebuild.
+- **Plans that request legacy bridge conversion are refused in
+  non-interactive sessions.** HEC-RAS 7 shows a modal notice for
+  `UNET Convert EG Bridges= 1` (runtime conversion of energy-method bridges,
+  which HEC-RAS 7 discontinued). In Windows session 0 or a window station
+  without an interactive desktop, nobody can answer it and `Ras.exe` waits
+  indefinitely. `RasCmdr.compute_plan` and `RasPreprocess.preprocess_plan`
+  now fail before launch with `LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE` for
+  HEC-RAS 7 or an unresolved version. The plan is never edited; setting the
+  flag to 0 in a copy is a modeling decision. `preprocess_plan` also fails
+  with `OWNED_MODAL_DIALOG_BLOCKING` when an owned dialog survives three
+  consecutive watchdog dismissal scans (`DialogWatchdog.blocking_dialogs()`).
 
 - **2D reference lines run in HEC-RAS 7.0.1 and 7.0.2.** When a 7.0.x plan
   computation imports new or changed 2D reference lines, including 6.x
@@ -57,6 +414,52 @@ alone does not identify a development checkout.
   still need psutil; without it they raise `OptionalDependencyError` (an
   `ImportError`) that names `pip install "ras-commander[compute]"`.
 
+- **Session 0 launches without a dialog watchdog warn, and the watchdog can be
+  required.** `RasCmdr.compute_plan()`, `RasPreprocess.preprocess_plan()`, and
+  native `GeomPreprocessor.run_geometry_preprocessor()` log a warning before
+  they launch HEC-RAS in Windows session 0 without an active dialog watchdog.
+  `compute_plan()` previously warned for every session 0 launch. Each method
+  adds `require_dialog_watchdog` (default `False`). With `True`, the call raises
+  `RuntimeError` before launch when the watchdog is disabled or cannot start
+  (for example, without pywin32). `preprocess_plan()` starts its one owned
+  watchdog, including the `acknowledge_bridge_reprocess` handling, just before
+  launch and stops it on every exit path. `compute_plan(engine="rust")` passes
+  the option to its native preprocessing.
+- **Also in this release:**
+  - Geometry authoring: `GeomLateral.delete_lateral_structures` and
+    `GeomStorage.delete_storage_areas` (#972); `GeomLandCover.remove_mannings_region`
+    (#964); `GeomMesh` seed-only computation point repair (#960), a configurable
+    midpoint repair budget (#852), selected-area breakline audits with opt-in
+    boundary SA/2D connections (#882), and an opt-in warn-only pre-mesh
+    containment policy (#892).
+  - Results and HDF readers: `HdfResultsPlan.get_observed_timeseries`,
+    `HdfResultsPlan.get_steady_cross_section_results`, and
+    `HdfBndry.get_initial_condition_points` (#800); a mapping-only plan HDF cut
+    to an exact subset of parent cells, `HdfResultsMesh.write_cell_subset` (#637).
+  - Execution: `RasUnsteady.stage_restart_file` stages a restart file inside the
+    project (#968); preflight of HEC-RAS input paths and strict pre-solve capture
+    (#976); an experimental Windows preprocessing stop at solver creation,
+    `preprocess_plan(pre_solve_stop="solver_create")` (#985, #991); recognition
+    of unsteady warm-up termination (#984) and exact Mapper-bound preprocessing
+    processes (#810); 1D/2D flow residuals classified as warnings (#974);
+    `Complete Geometry=False` and `PROGRESS=-100` after CompleteGeometry rejected
+    (#981); inflow reconciliation skipped for Precipitation Hydrograph boundaries
+    (#936).
+  - Fixes: GEOM/FILE DESCRIPTION blocks preserved when cloning geometry and
+    unsteady files (#962); HDF seed tables replaced on mesh regeneration with
+    native area names kept (#886); 1D storage areas with leftover points no
+    longer treated as 2D areas (#890); zero-length replacement breaklines
+    rejected (#610) and native 1-point breaklines accepted (#893); a warning
+    when perimeter holes are dropped (#978); HEC-owned `Projection` attributes,
+    empty `Faces Perimeter Values`, and 1-ULP center rounding accepted in the
+    preprocess contract (#891, #881, #879); Multiple Opening bridge coefficient
+    sets read (#894); empty Manning calibration skeleton expansion allowed
+    (#825); RASMapperLib sidecar and association calls isolated from h5py's
+    HDF5 (#965) and the GDAL/PROJ environment restored after RasMapperLib loads
+    (#992); atomic `RasExamples` archive downloads (#934); a warning when a
+    folder contains multiple HEC-RAS projects (#977); Wine preprocessing runs
+    offline (#759); the Alabama BLE FeatureServer renumbering followed (#693).
+
 ### 0.125.1 — 2026-12-03
 
 - **taudem-fast now installs with ras-commander.** On Windows x64 and Linux
@@ -89,6 +492,31 @@ DSS backend. Read the `boundaries_df` column correction before upgrading.
   catchments. `get_taudem_info()["executables"]` now maps each tool to the
   executable that runs it, and `cpp_executables` lists the C++ tools found.
   Pass `engine="taudem"` to keep the previous behavior.
+- **Geometry associations can set % Impervious.**
+  `RasMap.set_geometry_association()` and
+  `GeomMesh.set_geometry_association()` accept `percent_impervious_hdf_path`,
+  a land-cover HDF whose `Percent Impervious` variable supplies the class
+  values (it can be the Manning's n land cover). RasMapperLib's
+  `SetGeometryAssociationCommand` has no slot for it in HEC-RAS 6.6 through
+  7.0.2, so the API sets the native `RASGeometry.PercentImperviousLayer`
+  property in the isolated RASMapper worker, checks the `/Geometry` extents
+  before any association is written, and reads the attributes back.
+  `get_geometry_association()` reports
+  `percent_impervious_hdf_path`, `percent_impervious_layer_name` and both
+  dates. With HEC-RAS 6.6 on the Muncie example, geometry preprocessing then
+  wrote the per-cell `Percent Impervious` dataset with each cell's class
+  value.
+- **Geometry associations can clear % Impervious.**
+  `RasMap.clear_geometry_percent_impervious()` removes the % Impervious
+  association from an independent copy of a compiled geometry HDF and returns
+  the removed attributes by HDF group in `before`. It uses the same
+  `percent_impervious_hdf_path` association entry as the setter, so
+  `get_geometry_association()` reports no % Impervious path afterward. The
+  Manning's n association, the shared land-cover file and its `.rasmap`
+  registration are unchanged. `RasMap.clear_geometry_infiltration()` shares the
+  same backup, byte rollback and verification, and now also removes the
+  association attributes stored on the compiled `Infiltration` group of each
+  2D flow area. Rebuild the native property tables after either clear.
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.23.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.23.0,<0.24` on Windows x64 and Linux

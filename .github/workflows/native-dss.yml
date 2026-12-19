@@ -130,7 +130,8 @@ jobs:
         run: |
           files=$(ls tests/test_*dss*.py tests/test_hec_monolith_logging.py \
             tests/test_precip_mrms*.py tests/test_compute_extra.py \
-            tests/test_rascontrol_cleanup_console_encoding.py | grep -v hecras_acceptance)
+            tests/test_rascontrol_cleanup_console_encoding.py \
+            tests/test_ras_dialog_watchdog_logging.py | grep -v hecras_acceptance)
           python .github/scripts/ci_time.py native-dss-tests -- python -m pytest $files -m "not real_ras" -q -rs -p no:cacheprovider \
             --basetemp="$RUNNER_TEMP/pytest-dss" --junitxml="$RUNNER_TEMP/native-dss.xml"
 

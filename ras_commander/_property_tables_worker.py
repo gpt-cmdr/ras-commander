@@ -375,10 +375,81 @@ def _set_geometry_association(arguments: dict) -> dict:
     return {"geometry_hdf_path": str(geometry)}
 
 
+# Associations that SetGeometryAssociationCommand has no property for; only
+# RASGeometry exposes them, as land-cover layers.
+_GEOMETRY_LAYER_PROPERTIES = frozenset({"PercentImperviousLayer"})
+
+
+def _set_geometry_layers(arguments: dict) -> dict:
+    """Assign land-cover layers through ``RASGeometry`` on a geometry HDF.
+
+    Each setter calls ``RASGeometry.WriteParameters()``, which rewrites the
+    ``/Geometry`` associations and reports write errors only to the RAS
+    Mapper status bar, so the parent reads the attributes back. The process
+    exits after the request, which releases the HDF handles ``RASGeometry``
+    keeps until .NET finalizers run.
+    """
+    geometry = Path(arguments["geometry_hdf_path"]).absolute()
+    layers = arguments["layers"]
+    for name in layers:
+        if name not in _GEOMETRY_LAYER_PROPERTIES:
+            raise ValueError(f"Unknown geometry layer property {name!r}.")
+    from RasMapperLib import LandCoverLayer, RASGeometry  # type: ignore
+
+    try:
+        target = RASGeometry(str(geometry))
+        for name, value in layers.items():
+            setattr(target, name, LandCoverLayer(str(Path(value).absolute())))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RASGeometry association update failed for {geometry.name}: {exc}"
+        ) from exc
+    return {"geometry_hdf_path": str(geometry)}
+
+
+def _complete_reference_lines(arguments: dict) -> dict:
+    import runpy
+
+    from RasMapperLib import PointMs, Polyline, RASGeometry
+
+    path = arguments["geometry_hdf_path"]
+    suppress = runpy.run_path(
+        str(Path(__file__).with_name("dotnet") / "geometry_save.py")
+    )["suppress_feature_table_reloads"]
+    geometry = RASGeometry(path)
+    layer = geometry.ReferenceLines
+    repairs = {
+        (line["name"], line["storage_area"]): line["coordinates"]
+        for line in arguments["polylines"]
+    }
+    with suppress(geometry):
+        for index in range(layer.FeatureCount()):
+            key = (str(layer.GetFeatureName(index)).strip(),
+                   str(layer.GetSA2DName(index)).strip())
+            if key not in repairs:
+                continue
+            native_line = layer.Polyline(index)
+            if native_line is not None and native_line.IsValid():
+                continue
+            # Rehydrate only a lost polyline from its exact geometry-text record.
+            points = PointMs()
+            for x, y in repairs[key]:
+                points.Add(float(x), float(y))
+            polyline = Polyline(points)
+            if not polyline.IsValid():
+                raise ValueError(f"Invalid reference-line polyline for {key[0]!r}")
+            layer.SetFeature(index, polyline)
+        if not layer.ComputeConnectivity(None):
+            raise RuntimeError("RAS Mapper could not compute reference-line connectivity")
+    return {"completed": True}
+
+
 _REQUEST_OPERATIONS = {
     "edit_classification_table": _edit_classification_table,
     "create_infiltration_layer": _create_infiltration_layer,
     "set_geometry_association": _set_geometry_association,
+    "set_geometry_layers": _set_geometry_layers,
+    "complete_reference_lines": _complete_reference_lines,
 }
 
 
@@ -411,8 +482,30 @@ def _run_request(install: Path, request_path: Path) -> None:
     )
 
 
+def _suppress_crash_dialogs() -> None:
+    """Let a native crash end this process instead of showing a modal.
+
+    The parent waits without a time limit for this process to exit. Windows
+    Error Reporting and critical-error dialogs would keep a crashed worker
+    alive indefinitely, especially in a non-interactive session.
+    """
+    if os.name != "nt":
+        return
+    sem_failcriticalerrors = 0x0001
+    sem_nogpfaulterrorbox = 0x0002
+    sem_noopenfileerrorbox = 0x8000
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.SetErrorMode(
+            sem_failcriticalerrors | sem_nogpfaulterrorbox | sem_noopenfileerrorbox
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> None:
     """Run the native operation selected by the command-line arguments."""
+    _suppress_crash_dialogs()
     if importlib.util.find_spec("clr") is None:
         raise ImportError(
             "Native RASMapper requires pythonnet>=3.0.5. "

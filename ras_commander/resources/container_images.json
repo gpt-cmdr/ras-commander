@@ -139,6 +139,14 @@
       "mirror": null
     },
     {
+      "role": "wine-executor",
+      "hec_ras_version": "7.0.2",
+      "ghcr": "ghcr.io/gpt-cmdr/hec-ras-wine-executor_7.0.2@sha256:83a68df78d11bc7537320aa933a0948aec135b530314c407a728159cae6fc3eb",
+      "sif": "oras://ghcr.io/gpt-cmdr/hec-ras-wine-executor-sif_7.0.2@sha256:a8a49fb005e394410d21a4f885ff932df453988ee087732ce7728074c4f928d8",
+      "sif_sha256": "dbf7fcc6ba929ff61f16f69b58885722b3a031c2b36dc7a7516002965692960a",
+      "mirror": null
+    },
+    {
       "role": "wine-precompute",
       "hec_ras_version": "5.0.7",
       "ghcr": "ghcr.io/gpt-cmdr/hec-ras-wine-precompute_5.0.7@sha256:f013059b2584b2667d7b697729f034b4dc0bb27d1c2f929bfa1ac0265d1ea92f",
@@ -185,6 +193,14 @@
       "sif": null,
       "sif_sha256": null,
       "mirror": "docker.io/rascommander/hec-ras-wine-precompute_7.0.1@sha256:f53db7bd9e256f203e07fee77a624aef3fe33ba23e04f94e2e3a9afc62f4359d"
+    },
+    {
+      "role": "wine-precompute",
+      "hec_ras_version": "7.0.2",
+      "ghcr": "ghcr.io/gpt-cmdr/hec-ras-wine-precompute_7.0.2@sha256:63ac3156c4582a60418f1dc1267cb34820fd7f43d503dc1e42dd5790238614b1",
+      "sif": "oras://ghcr.io/gpt-cmdr/hec-ras-wine-precompute-sif_7.0.2@sha256:ca3154b546feb4e8ab5b94d9d7215b8f1b2b95b29885813ddf59dc9000ccd599",
+      "sif_sha256": "961786a285bac5065f83c5c420252ad1f808ffc5b5c09c485073033ce9d7bfdd",
+      "mirror": null
     },
     {
       "role": "linux-unsteady",
