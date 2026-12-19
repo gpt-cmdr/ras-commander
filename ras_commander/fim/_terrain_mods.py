@@ -13,10 +13,14 @@ RAS Mapper export instead of an approximation.
 Load rules followed (RasMapperLib 6.6, 6.7 Beta 4/5, 7.0, 7.0.1 and 7.0.2):
 
 * The layer class comes only from the group attribute ``Type``. ``Levee``
-  (ground line), ``Polygon``, ``Circle`` (ellipse), ``Rectangle`` and
-  ``Triangle`` and rectangular ``Pier`` without noses are staged. RAS Mapper
-  also applies ``Encroachment Polygon``, ``Levee1``, ``Tree`` and piers
-  with noses; those are refused. Any other
+  (ground line), ``Polygon`` and ``Circle`` (ellipse) are staged for every
+  ``/2`` engine. ``Rectangle``, ``Triangle``, ``Pier`` (with or without
+  noses), ``Tree`` and an ``Encroachment Polygon`` with a cached TIN are staged
+  only when the engine advertises the form and the request is in its scope.
+  ``Levee1``, and an ``Encroachment Polygon`` whose results files are both
+  available, need a TIN prepared by an installed, version-matched HEC-RAS
+  before the engine runs; they are staged as a layer without features, and
+  must be the terrain's only layer. Any other
   ``Type`` is skipped by RAS Mapper and deleted on its next save, so it is
   skipped here too, with a warning. This covers ground lines written as
   ``Type=Channel`` by ras-commander before the #790 writer fix: RAS Mapper's
@@ -25,7 +29,9 @@ Load rules followed (RasMapperLib 6.6, 6.7 Beta 4/5, 7.0, 7.0.1 and 7.0.2):
 * Ground-line profiles come from ``Profile Info`` + ``Profile Values``
   (float32). A dataset named ``Profile`` is never read by RAS Mapper. Without
   control points, a feature needs a stored profile of two or more stations:
-  RAS Mapper samples the terrain at the line ends otherwise, which is refused.
+  RAS Mapper samples the terrain at the line ends otherwise. Such short
+  profiles are staged only for one terrain source and an engine that
+  advertises them.
 * Ground-line features carry ``System Name`` (named features take RAS
   Mapper's system path, which the engine reproduces), ``Transition Percent``
   and ``Elev Pt Tolerance``. Template values (``Top Width``, slopes, ``Max
@@ -51,18 +57,24 @@ Load rules followed (RasMapperLib 6.6, 6.7 Beta 4/5, 7.0, 7.0.1 and 7.0.2):
   That gate is checked by ``_terrain_scope`` when a rasmap is given, which
   reports a misnamed group in ``rasmap_warnings``.
 
-Refused here, before the engine runs (each one the engine also refuses):
-polygon features with more than one ring (holes in any winding, separate or
-overlapping parts; reason code ``multi_ring_polygon`` on the error's
-``reason``), because RAS Mapper joins and triangulates such rings in a way
-that cannot be reproduced as a rule; shape-Z polygons without boundary
-elevations (vertex Z storage is not export-measured), boundary elevations
-sampled from the terrain (a polygon with boundary elevations, no control point
-outside its ring within Elev Pt Tolerance and no stored profile), named ground
-lines in a layer with control points or with a NaN template, a NaN Top Width
-with a finite Max Reach, for the ``"6.6"`` and ``"6.7"`` rules named ground
-lines, and for the ``"6.6"`` rule boundary elevations without a perimeter
-control point (6.6 samples the terrain even when a profile is stored).
+Refused here, before the engine runs:
+
+* Polygon features with more than one ring (reason code ``multi_ring_polygon``
+  on the error's ``reason``), because RAS Mapper joins and triangulates such
+  rings in a way that cannot be reproduced as a general rule. Exceptions, each
+  within its measured scope: one strictly contained ring in a constant
+  ``SetValue`` polygon, two disjoint constant rectangles, and a constant
+  rectangle followed by a disjoint oblique parallelogram.
+* Shape-Z polygons, unless the engine advertises the single-ring form.
+* Boundary elevations sampled from the terrain (a polygon with boundary
+  elevations, no control point outside its ring within Elev Pt Tolerance and no
+  stored profile; for the ``"6.6"`` rule also with a stored profile), unless
+  the caller opts in to terrain-sampled boundaries.
+* Named ground lines with a NaN template; with control points, unless the
+  engine advertises joined-centerline controls (``"7.0.1"`` rule); and under
+  the ``"6.6"`` and ``"6.7"`` rules, unless the engine advertises the measured
+  legacy transition for that exact release.
+* A NaN Top Width with a finite Max Reach.
 
 ``hecras_version`` is the engine rule that reproduces a HEC-RAS release's
 export: ``"7.0.1"`` (HEC-RAS 7.0, 7.0.1 and 7.0.2), ``"6.6"`` (6.6; the engine
@@ -701,10 +713,8 @@ def _affine_shape_layer(name, group, priority, kind, can_use_pier_noses=False) -
     return {"kind": kind.lower(), "name": name, "priority": priority, "features": features}
 
 
-def _encroachment_layer(name, group, priority, can_prepare: bool) -> dict:
-    """Stage a cached TIN or a request to prepare it from native results."""
-    import h5py
-
+def _encroachment_results(name, group) -> list:
+    """The two results files an encroachment layer references, resolved."""
     results = []
     for field in ("BaseResultsSourceFilename", "ResultsSourceFilename"):
         reference = _text(group.attrs.get(field, b""))
@@ -712,6 +722,22 @@ def _encroachment_layer(name, group, priority, can_prepare: bool) -> dict:
             raise FimUnsupportedError(f"modification {name!r}: missing {field} for cached encroachment")
         path = Path(group.file.filename).parent / reference.replace("\\", "/")
         results.append(path.resolve())
+    return results
+
+
+def encroachment_results(terrain_hdf, layer_name: str) -> list:
+    """The results files referenced by encroachment layer ``layer_name``."""
+    import h5py
+
+    with h5py.File(Path(terrain_hdf), "r") as hdf:
+        return _encroachment_results(layer_name, hdf["Modifications"][layer_name])
+
+
+def _encroachment_layer(name, group, priority, can_prepare: bool) -> dict:
+    """Stage a cached TIN or a request to prepare it from native results."""
+    import h5py
+
+    results = _encroachment_results(name, group)
     attrs = group["Attributes"]
     if not isinstance(attrs, h5py.Dataset) or attrs.shape != (1,) or (
         _text(_field(attrs[0], "Elevation Type")) != "SetIfHigher"
@@ -824,6 +850,22 @@ def named_ground_release(version) -> Optional[str]:
         text = components[-2] if len(components) >= 2 else ""
     match = re.fullmatch(r"6\.7\s+Beta\s+([45])", text, flags=re.IGNORECASE)
     return f"6.7 Beta {match[1]}" if match else None
+
+
+def project_named_ground_release(ras_object, release) -> Optional[str]:
+    """The measured 6.7 beta build that ``ras_object`` identifies.
+
+    The engine rule (``release``) drops the build label. It is read back from
+    the project's version or its ``Ras.exe`` folder; a bare ``"6.7"`` names no
+    measured build.
+    """
+    if ras_object is None or release != "6.7":
+        return None
+    for attr in ("ras_version", "ras_exe_path"):
+        label = named_ground_release(getattr(ras_object, attr, None) or None)
+        if label is not None:
+            return label
+    return None
 
 
 def hecras_release(version) -> Optional[str]:
@@ -1092,8 +1134,7 @@ def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
             if kind == "Encroachment Polygon" and not can_use_cached_encroachment:
                 raise FimUnsupportedError(f"modification {name!r}: cached encroachment is not qualified for this export")
             attrs = layer.get("Attributes")
-            if (attrs is not None and kind in AFFINE_SHAPE_DATASETS
-                    and (not isinstance(attrs, h5py.Dataset) or attrs.ndim != 1)):
+            if attrs is not None and (not isinstance(attrs, h5py.Dataset) or attrs.ndim != 1):
                 raise FimUnsupportedError(f"modification {name!r}: unexpected {kind} Attributes layout")
             if attrs is None or len(attrs) == 0:
                 # RAS Mapper loads a layer without Attributes as empty.

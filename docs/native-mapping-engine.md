@@ -1047,17 +1047,34 @@ receipt["method_id"], receipt["hecras_version"], receipt["modification_layers"]
   EPSG code and they label the output from it alone; use the RAS Mapper
   export there. `terrain_crs_fnv1a64` only covers a CRS that rasterio
   identifies by EPSG but the engine does not; it cannot replace the code.
-- Forms the engine does not reproduce raise `FimUnsupportedError`: boundary
-  elevations sampled from the terrain, shape-Z polygons, polygons with more
-  than one ring, named ground lines with control points or a NaN template,
-  named ground lines under 6.6 or 6.7, and other RAS layer types. A polygon
+- Fast-Map 0.23.0 advertises further forms, each within its own scope:
+  rectangles, triangles, piers, trees, single-ring shape-Z polygons, short
+  ground-line profiles (one source), named controls (7.0.1 rule), named levees
+  under 6.6 and 6.7 Beta 4 and 5, and an encroachment layer with a cached TIN.
+  Piers with noses need one source on a 2-, 4- or 8-ft grid in projected US
+  survey feet.
+- `Levee1`, and an encroachment layer whose results files are both available,
+  need a TIN that RAS Mapper prepares. Pass `rasmap_path` and have the matching
+  HEC-RAS 6.6 or 7.0.1 installed; `ras_object`'s `Ras.exe` is used when it is
+  that release. These layers need one source in projected US survey feet and
+  must be the only layer. The preparation has no default time limit.
+- `downsample_factor`, terrain-sampled boundaries
+  (`sample_terrain_boundaries=True`) and full base overviews are experimental:
+  the engine's own record marks them `"qualified": false`. Downsampling is
+  limited to HEC-RAS 6.6 and 7.0.1 exports.
+- Other forms raise `FimUnsupportedError`: boundary
+  elevations sampled from the terrain (without the opt-in), polygons with more
+  than one ring outside the measured exceptions, named ground lines with a NaN
+  template, and any form the engine does not advertise. A polygon
   takes its boundary elevations from a control point only when the point lies
   outside the ring within Elev Pt Tolerance; points inside the ring are
   interior mass points, so a boundary polygon whose control points all lie
   inside needs a stored profile (and is refused under 6.6). Use the RAS Mapper
   export for those terrains.
 - A polygon feature with more than one ring (a hole in either winding, or
-  separate or overlapping parts) is refused while the layers are read, before
+  separate or overlapping parts) is refused, apart from one strictly contained
+  ring in a constant `SetValue` polygon and the two disjoint pairs the engine
+  advertises, while the layers are read, before
   the engine runs. RAS Mapper joins and triangulates such rings in a way that
   cannot be reproduced as a rule. The error's `reason` is
   `multi_ring_polygon`, and the message carries `[reason: multi_ring_polygon]`,
@@ -1145,8 +1162,11 @@ The record (`ras-commander-terrain-modifications/1`) carries `terrain_hdf`,
 example `multi_ring_polygon` for a polygon with more than one ring, or `None`),
 `hecras_version` and `length_units` with their `*_basis` (`"default"` when no
 project file states the value and the 7.0.1 rules or feet are assumed),
-`warnings` and `layers`. Layers
-are `ground_line`, `polygon` or `ellipse` records in the engine request form;
+`warnings`, `layers` and `native_preparation`. The last is `None` when the
+engine alone builds the terrain. Otherwise it names the layer, the operation,
+the HEC-RAS release that must be installed and the results files read; the
+reader neither checks that installation nor runs the preparation. Layers
+are records in the engine request form;
 the field list, units and refusal reasons are in the
 [`RasFim` reference](api/core.md#mapping). The HEC-RAS version and unit system
 are resolved as `build_effective_terrain` resolves them, from the HDF's own

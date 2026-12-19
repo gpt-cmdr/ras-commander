@@ -1626,6 +1626,19 @@ def _remaining_timeout(timeout: Optional[float], started: float) -> Optional[flo
     return timeout - (time.monotonic() - started)
 
 
+def _matching_project(ras_object: Any, release: str) -> Any:
+    """``ras_object`` when its runtime is ``release``, else ``None``."""
+    from ..RasPrj import RasPrj
+
+    if not isinstance(ras_object, RasPrj) or not getattr(ras_object, "initialized", False):
+        return None
+    try:
+        matches = _rasprj_runtime_key(ras_object) == _hecras_version_key(release)
+    except ValueError:
+        return None
+    return ras_object if matches else None
+
+
 def prepare_modification_tin(
     rasmap_path: Path,
     terrain_hdf: Path,
@@ -1634,8 +1647,17 @@ def prepare_modification_tin(
     operation: str,
     stage: Path,
     timeout: Optional[float] = None,
+    ras_object: Any = None,
 ) -> dict[str, Any]:
-    """Build the release-specific development TIN for a qualified modification layer."""
+    """Build the release-specific development TIN for a qualified modification layer.
+
+    ``ras_object``'s ``Ras.exe`` is used when that project runs ``release``.
+    For any other release the installed HEC-RAS is located by version, because
+    the caller may reproduce a release other than the project's own.
+
+    Raises:
+        subprocess.TimeoutExpired: ``timeout`` ran out while staging or running.
+    """
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError("timeout must be finite and positive")
@@ -1645,11 +1667,18 @@ def prepare_modification_tin(
     started = time.monotonic()
     from ..RasMap import RasMap
 
-    _, hecras_source, wine_config = _resolve_hecras_source(release, None)
+    # Links and relative paths are resolved, as the registered path is below.
+    rasmap_path = Path(rasmap_path).absolute()
+    terrain_hdf = Path(terrain_hdf).absolute()
+    stage = Path(stage).absolute()
+    _, hecras_source, wine_config = _resolve_hecras_source(
+        release, _matching_project(ras_object, release)
+    )
     terrains = RasMap.list_terrain_layers(rasmap_path)
     selected = [
         row for _, row in terrains.iterrows()
-        if row.get("resolved_path") and Path(row["resolved_path"]).resolve() == terrain_hdf
+        if row.get("resolved_path")
+        and Path(row["resolved_path"]).resolve() == terrain_hdf.resolve()
     ]
     if len(selected) != 1:
         raise ValueError("Preparing a terrain modification requires one matching registered terrain")

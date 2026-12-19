@@ -69,6 +69,9 @@ def test_encroachment_stages_only_one_copy_of_a_shared_result(tmp_path, monkeypa
         encoding="utf-8",
     )
     originals = {p: p.read_bytes() for p in (terrain, source, results, rasmap)}
+    # Archived inputs are often read-only; the scratch copies must not be.
+    for path in originals:
+        path.chmod(0o444)
     target = tmp_path / "native-project"
     required = sum(p.stat().st_size for p in (terrain, source, results))
     monkeypatch.setattr(et.shutil, "disk_usage", lambda path: SimpleNamespace(free=required))
@@ -82,6 +85,11 @@ def test_encroachment_stages_only_one_copy_of_a_shared_result(tmp_path, monkeypa
         staged_result = (staged_terrain.parent /
                          os.fsdecode(staged_attrs["ResultsSourceFilename"])).resolve()
     assert list(target.glob("Results/*/*.hdf")) == [staged_result]
+    copies = (staged_terrain, staged_result, staged_terrain.parent / source.name)
+    assert all(path.stat().st_mode & 0o200 for path in copies)
+    assert not any(path.stat().st_mode & 0o200 for path in originals)
+    for path in originals:
+        path.chmod(0o644)
     assert staged_result.read_bytes() == results.read_bytes()
     assert not staged_result.samefile(results)
     assert {p: p.read_bytes() for p in originals} == originals

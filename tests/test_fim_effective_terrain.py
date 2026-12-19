@@ -402,7 +402,6 @@ def test_publication_refuses_overlapping_writer(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("cell,release,expected_hash", [
     (4.0, None, None), (3.28, None, None), (4.0, "6.6", "AXYZM"), (4.0, "7.0.1", "AX"),
-    (3.28, "7.0.2", None),
 ])
 def test_full_downsample_stages_overview_and_keeps_original_source(
     tmp_path, monkeypatch, cell, release, expected_hash,
@@ -457,7 +456,14 @@ def test_full_downsample_stages_overview_and_keeps_original_source(
                 np.testing.assert_array_equal(dataset.read(1), reference.read(1))
             assert dataset.transform.a == cell * 2
         out.mkdir()
-        (out / "effective_terrain.tif").write_bytes(b"tif")
+        grid = request["grid"]
+        with rasterio.open(
+            out / "effective_terrain.tif", "w", driver="GTiff", count=1, dtype="float32",
+            width=grid["width"] + off_grid.get("width", 0), height=grid["height"],
+            transform=from_origin(grid["origin_x"] + off_grid.get("x", 0), grid["origin_y"],
+                                  grid["cell_size"], grid["cell_size"]),
+        ):
+            pass
         report = {"status": "complete", "grid": request["grid"]}
         if expected_hash is not None:
             report["export_tin"] = {
@@ -469,6 +475,16 @@ def test_full_downsample_stages_overview_and_keeps_original_source(
 
     monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
     output = tmp_path / "out.tif"
+    # A correct report does not stand in for the delivered GeoTIFF's own grid.
+    for off_grid in ({"width": 1}, {"x": cell}):
+        with pytest.raises(FimEngineError, match="not on the requested grid"):
+            RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version=release)
+        assert not output.exists()
+    off_grid = {}
+    if release is not None:
+        with pytest.raises(FimUnsupportedError, match="measured for HEC-RAS 6.6 and 7.0.1, not 7.0.2"):
+            RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version="7.0.2")
+        assert not output.exists()
     report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version=release)
     assert report["downsample_factor"] == 4
     assert report["base_overview_level"] == 1
@@ -836,6 +852,28 @@ def test_stored_map_basis_sends_multi_source_terrains_to_a_composing_engine(
         assert "hecras_version" not in requests[0]
     assert receipt["basis"] == "stored_map"
     assert receipt["composition_rule_id"] == composition_rule
+
+
+@pytest.mark.parametrize("project,sent,recorded", [
+    ("6.6", "6.6", "6.6"), ("7.0.1", None, "7.0.1"), ("5.0.7", None, None),
+])
+def test_unmodified_stored_map_composition_follows_the_project_release(
+    tmp_path, monkeypatch, caplog, project, sent, recorded,
+):
+    from types import SimpleNamespace
+
+    hdf = _terrain(tmp_path, ["fine", "coarse"], priorities=[0, 1])
+    record = dict(_COMPOSING, stored_map={
+        **_COMPOSING["stored_map"],
+        "multi_source": {"composition_rule_id": _effective_terrain.STORED_MAP_COMPOSITION_ID_V2},
+    })
+    requests = _fake_basis_engine(monkeypatch, record, "stored_map")
+    monkeypatch.setattr(_effective_terrain, "_source_identities", lambda *a, **k: None)
+    receipt = RasFim.build_effective_terrain(
+        hdf, tmp_path / "out.tif", basis="stored_map", ras_object=SimpleNamespace(ras_version=project))
+    assert requests[0].get("hecras_version") == sent
+    assert receipt["hecras_version"] == recorded
+    assert ("uses the engine's default rule" in caplog.text) == (recorded is None)
 
 
 def test_fast_map_0_23_composition_v2_is_accepted_and_recorded(tmp_path, monkeypatch):

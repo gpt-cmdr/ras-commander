@@ -1440,7 +1440,8 @@ class RasFim:
             threads: Engine worker threads (1-64).
             max_working_mib: Engine memory admission; the output is held in
                 memory (4 bytes/px plus a 1-bit TIN map).
-            timeout: Engine timeout in seconds.
+            timeout: Seconds allowed for each engine run and for native TIN
+                preparation. ``None`` (the default) sets no limit.
             terrain_crs_fnv1a64: Caller-verified WKT hash when the engine
                 does not identify the EPSG code of a source CRS that rasterio
                 identifies by EPSG. It cannot replace the EPSG code itself.
@@ -1463,9 +1464,12 @@ class RasFim:
                 other release (6.5 and earlier, after 7.0.2) is refused with
                 ``reason`` ``"unqualified_hecras_version"``. With a supporting
                 engine, HEC-RAS 6.6 also selects the base-terrain edge rule
-                for single-source factor-1 exports, with or without layers.
+                for single-source factor-1 exports, with or without layers,
+                and the release selects the composition rule of an unmodified
+                multi-source ``"stored_map"`` terrain.
             ras_object: Optional initialized RAS project whose HEC-RAS
-                version selects ``hecras_version``.
+                version selects ``hecras_version``. Its ``Ras.exe`` prepares
+                native TINs when it is the selected release.
             sample_terrain_boundaries: Opt in to experimental polygon
                 perimeter sampling on the export basis. Requires a Fast-Map
                 executable that advertises terrain-sampled boundaries.
@@ -1480,6 +1484,8 @@ class RasFim:
                 advertising only base overviews accept full aligned
                 single-source exports.
                 Output cells use the registered terrain's extent-derived size.
+                Overview ordering is measured for HEC-RAS 6.6 and 7.0.1;
+                other releases are refused.
                 The base uses each source's first registered level at least
                 as coarse as the output, capped at the last available level.
                 Polygon boundary sampling uses level zero. The default is 1.
@@ -1529,11 +1535,12 @@ class RasFim:
         descending ``Priority`` (Priority 0 last). Ground-line profiles are
         densified in the project's unit system (``SI Units`` in the ``.prj``
         beside ``rasmap_path`` means meters). Qualified against HEC-RAS 6.6,
-        6.7 (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2 exports. The engine refuses the
-        remaining forms (general multipart polygons with ``reason``
-        ``multi_ring_polygon``, named ground lines
-        with a NaN template, named ground lines under 6.6 or 6.7,
-        other RAS layer types), so the caller uses the RAS Mapper export.
+        6.7 (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2 exports. The
+        remaining forms are refused (general multipart polygons with ``reason``
+        ``multi_ring_polygon``, named ground lines with a NaN template, and
+        named ground lines under 6.6 or 6.7 without the engine's measured
+        rule for that build), so the caller uses the RAS Mapper export.
+        :meth:`read_terrain_modifications` reports the decision first.
         Single-ring shape-Z polygons require the corresponding engine capability.
         Rectangle, triangle and nose-free pier forms also require engine
         support. A pixel center on or numerically close to an edge is refused.
@@ -1646,13 +1653,19 @@ class RasFim:
         and unit system they were staged for, without running the engine. Use
         it to decide, before any terrain work, whether a modified terrain can
         take the native effective-terrain route or must use the RAS Mapper
-        export. The layer staging follows the default factor-1 export,
-        including channel vertex normalization where qualified.
+        export. The staging follows the default request (export basis, factor
+        1, full extent) and shares its eligibility rules with
+        :meth:`build_effective_terrain`.
 
         The reader follows RAS Mapper's load rules for HEC-RAS 6.6, 6.7
-        (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2. It stages ground lines (HDF ``Type=Levee``, subtypes ``Levee``
-        and ``Channel``), polygons (``Type=Polygon``) and ellipses
-        (``Type=Circle``). Layer types RAS Mapper ignores (for example
+        (Beta 4 and 5), 7.0, 7.0.1 and 7.0.2. It stages ground lines (HDF
+        ``Type=Levee``, subtypes ``Levee`` and ``Channel``), polygons
+        (``Type=Polygon``) and ellipses (``Type=Circle``). With an engine that
+        advertises them it also stages rectangles, triangles, piers (nose
+        forms on 2-, 4- or 8-ft grids), trees and cached encroachment TINs.
+        ``Levee1`` and result-backed encroachment layers are staged with
+        ``native_preparation`` set: the build needs an installed HEC-RAS of
+        that release to prepare their TIN. Layer types RAS Mapper ignores (for example
         ``Type=Channel`` from older ras-commander writers) and layers without
         an ``Attributes`` table are skipped with a log warning, as are
         polygon and ellipse features whose ``Elevation Value`` is NaN. The
@@ -1680,8 +1693,10 @@ class RasFim:
                 ``"7.0.2"`` or ``(6, 6, 0)``. HEC-RAS 7.0, 7.0.1 and 7.0.2 map
                 to the engine's ``"7.0.1"`` rule, 6.6 to ``"6.6"`` and the 6.7
                 betas to ``"6.7"`` (engines that advertise it) or ``"6.6"``
-                (Fast-Map 0.18.0). Any other release (6.5 and earlier, later
-                than 7.0.2) is refused with ``refusal_reason``
+                (Fast-Map 0.18.0). A ``"6.7 Beta 4"`` or ``"6.7 Beta 5"`` label,
+                here or on ``ras_object``, also selects that build's named
+                ground-line rule; a bare ``"6.7"`` does not. Any other release
+                (6.5 and earlier, later than 7.0.2) is refused with ``refusal_reason``
                 ``"unqualified_hecras_version"``. ``None`` resolves the
                 project's version: ``ras_object``'s HEC-RAS version, else the
                 newest ``Program Version`` of the plan and geometry files
@@ -1698,8 +1713,8 @@ class RasFim:
                 returning a ``"refused"`` record.
             engine_path: Optional engine executable whose advertised
                 ``hecras_versions`` table maps the release to a rule, as
-                :meth:`build_effective_terrain` does. Its polygon capability
-                also controls admission of single-ring shape-Z polygons.
+                :meth:`build_effective_terrain` does. Its advertised forms
+                control which engine-gated layers are staged.
                 Otherwise the engine is
                 found as there (environment, PATH, installed wheel); without
                 one, or with an engine that advertises no table, the Fast-Map
@@ -1789,23 +1804,48 @@ class RasFim:
             ``rings`` (``[[x, y], ...]`` per part), ``generate_boundary``,
             ``use_shape_z``, ``profile``, ``elev_pt_tolerance`` and, with
             ``use_shape_z``, ``vertex_z``.
+          * ``"rectangle"``, ``"triangle"``, ``"pier"`` and ``"tree"``:
+            ``name``, ``priority`` and ``features`` with
+            ``elevation_type`` (as ellipses), ``elevation``, ``center``,
+            ``rotation`` and the shape's dimensions (``width`` and
+            ``height``; ``vertices``; pier ``top`` and ``bottom`` noses;
+            tree ``diameter``, ``length``, ``root_length`` and
+            ``root_width``).
+          * ``"encroachment_polygon"``: ``name``, ``priority`` and
+            ``features`` with the TIN's ``points`` and ``triangles``, or no
+            features when ``native_preparation`` is set.
+          * ``"prepared_levee"``: ``name``, ``priority``, ``release`` and no
+            features (``native_preparation`` is set).
           * ``"ellipse"``: ``name``, ``priority`` and ``features`` with
             ``elevation_type`` (``SetValue``, ``SetIfHigher``,
             ``SetIfLower``), ``elevation``, ``center`` (``[x, y]``),
             ``radius_x``, ``radius_y`` and ``rotation``.
 
+        - ``native_preparation`` (dict or None): ``None`` when the engine
+          alone builds the terrain. Otherwise ``layer``, ``operation``
+          (``"prepare_levee"`` or ``"prepare_encroachment"``),
+          ``hecras_release`` (the HEC-RAS that must be installed) and
+          ``results`` (the results files read). This reader does not check
+          the installation or run the preparation.
+
         Refusal reasons (the first one met is reported; each is a form the
-        engine also refuses or whose order or export is unproven): RAS layer
-        types the engine does not reproduce (``Rectangle``, ``Triangle``,
-        ``Encroachment Polygon``, ``Levee1``, ``Pier``, ``Tree``); a missing or
-        shared ``Priority``; an unknown ground-line subtype or an unqualified
-        elevation type; ground lines with no stored profile and no control
-        points; a NaN ``Top Width`` with a finite ``Max Reach``; named ground
-        lines with control points, a NaN template or under HEC-RAS 6.6 or 6.7;
-        multi-part ground lines; polygon features with more than one ring
-        (holes or separate/overlapping parts), refused up front with
-        ``reason="multi_ring_polygon"`` because RAS Mapper's joining and
-        triangulation of such rings is not reproducible as a rule;
+        types without support in the selected engine (``Rectangle``,
+        ``Triangle``, ``Pier``, ``Tree``, cached ``Encroachment Polygon``);
+        ``Levee1`` and result-backed encroachment without ``rasmap_path``, a
+        single source in projected US survey feet, or HEC-RAS 6.6 or 7.0.1,
+        or beside another layer; pier noses outside their grid scope; a
+        missing or shared ``Priority``; an unknown ground-line subtype or an
+        unqualified elevation type; a ground line with fewer than two profile
+        stations and no control points, unless the terrain has one source and
+        the engine advertises short profiles; a NaN ``Top Width`` with a
+        finite ``Max Reach``; named ground lines with a NaN template, with
+        control points the engine does not advertise, or under HEC-RAS 6.6 or
+        6.7 without the engine's rule for that exact build; multi-part ground
+        lines; polygon features with more than one ring
+        (``reason="multi_ring_polygon"``), because RAS Mapper's joining and
+        triangulation of such rings is not reproducible as a general rule,
+        except one contained ring in a constant ``SetValue`` polygon and the
+        engine's measured disjoint pairs;
         polygon boundary elevations sampled from the terrain (no control
         point outside the ring within Elev Pt Tolerance and no stored
         profile; under 6.6 any boundary elevations without such a point); a
@@ -1843,21 +1883,15 @@ class RasFim:
             "length_units": None,
             "length_units_basis": None,
             "layers": [],
+            "native_preparation": None,
             "warnings": _terrain_scope.rasmap_modification_warnings(terrain_path, rasmap_path),
         }
         try:
             engine_record = RasFim._engine_effective_terrain_record(engine_path)
-            table = engine_record.get("hecras_versions")
-            rules = table if isinstance(table, dict) else None
-            can_use_shape_z = _effective_terrain.can_stage_shape_z(engine_record)
             try:
-                if hecras_version is not None:
-                    version = _terrain_mods.hecras_version_for(hecras_version, rules)
-                    release = _terrain_mods.hecras_release(hecras_version)
-                    basis = "argument"
-                else:
-                    version, basis, release = _terrain_mods.project_hecras_version_context(
-                        terrain_path, rasmap_path, ras_object, rules)
+                version, basis, release, named_beta_release = _effective_terrain.resolve_release(
+                    engine_record, terrain_path, hecras_version=hecras_version,
+                    rasmap_path=rasmap_path, ras_object=ras_object)
             except FimUnsupportedError as exc:
                 # The release gate applies to modified terrains only, as in
                 # build_effective_terrain: nothing to stage is "none".
@@ -1876,51 +1910,30 @@ class RasFim:
                 except FimUnsupportedError:
                     # Units matter only for layers to stage; build_effective_terrain
                     # resolves them only for a modified terrain.
-                    if _terrain_mods.read_layers(terrain_path, length_units="feet",
-                                                 hecras_version=version, can_use_shape_z=can_use_shape_z):
+                    if _terrain_mods.has_layers(terrain_path):
                         raise
                     record.update(status="none")
                     return record
             record.update(length_units=units, length_units_basis=units_basis)
-            can_normalize_vertices = release == version and release in ("6.6", "7.0.1")
-            named_beta_release = _terrain_mods.named_ground_release(hecras_version)
-            has_named_rule = (release == version and _effective_terrain.can_stage_legacy_named_ground(
-                engine_record, named_beta_release or release))
-            registration = None
-            if can_normalize_vertices or has_named_rule:
-                try:
-                    registration = _terrain_scope.top_priority_source(terrain_path, rasmap_path)
-                except FimUnsupportedError:
-                    pass
-            can_use_legacy_named_ground = (
-                has_named_rule and registration is not None and len(registration["sources"]) == 1
-            )
-            can_use_disjoint_polygon = (
-                registration is not None and len(registration["sources"]) == 1 and release == version
-            )
+            try:
+                registration = _terrain_scope.top_priority_source(terrain_path, rasmap_path)
+            except FimUnsupportedError:
+                # Forms that need a proven single source are then refused below.
+                registration = None
             layers = _terrain_mods.read_layers(
-                terrain_path, length_units=units, hecras_version=version, can_use_shape_z=can_use_shape_z,
-                can_use_short_ground_profiles=_effective_terrain.can_stage_short_ground_profiles(
-                    engine_record, version),
-                can_use_named_ground_controls=_effective_terrain.can_stage_named_ground_controls(
-                    engine_record, version),
-                supported_affine_shapes=_effective_terrain.supported_affine_shapes(engine_record),
-                can_use_cached_encroachment=_effective_terrain.can_stage_cached_encroachment(
-                    engine_record, version),
-                can_use_nested_polygon_holes=version in ("6.6", "7.0.1"),
-                can_normalize_ground_vertices=can_normalize_vertices,
-                can_use_legacy_named_ground=can_use_legacy_named_ground,
-                named_beta_release=named_beta_release,
-                can_use_disjoint_rectangles=(
-                    can_use_disjoint_polygon
-                    and _effective_terrain.can_stage_disjoint_rectangles(engine_record, release)
+                terrain_path, length_units=units, hecras_version=version,
+                **_effective_terrain.modification_options(
+                    engine_record, registration, version=version, release=release,
+                    named_beta_release=named_beta_release, rasmap_path=rasmap_path,
                 ),
-                can_use_disjoint_rectangle_parallelogram=(
-                    can_use_disjoint_polygon
-                    and _effective_terrain.can_stage_disjoint_rectangle_parallelogram(engine_record, release)
-                ),
-                ground_vertex_source=registration["tif"] if registration is not None else None,
             )
+            if registration is not None:
+                _effective_terrain.check_layer_grid(layers, registration["tif"])
+            preparation = _effective_terrain.native_preparation(layers)
+            if preparation is not None:
+                record["native_preparation"] = {**preparation, "hecras_release": release}
+                layers = [{key: value for key, value in layer.items() if key != "native_results"}
+                          for layer in layers]
         except FimUnsupportedError as exc:
             if strict:
                 raise

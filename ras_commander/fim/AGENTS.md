@@ -174,7 +174,11 @@ Parent `ras_commander/AGENTS.md` and root `AGENTS.md` still apply.
   (or `warnings` with `rasmap_path`) before treating layers as applied, since
   RAS Mapper applies none without a group named `Modifications`; a misnamed
   group alongside a correct one is only ignored. Keep the
-  staged layers identical to the build request. Report how each value was
+  staged layers identical to the build request: form eligibility lives only in
+  `_effective_terrain.modification_options` and `check_layer_grid`, which the
+  builder and the reader share. A layer that needs a TIN from an installed
+  HEC-RAS is `staged` with `native_preparation` set; the reader never runs or
+  checks that preparation. Report how each value was
   resolved (`*_basis`, `"default"` for assumed values), surface rasmap
   registration problems in `warnings` and do not apply the
   `ElevationModificationGroup` gate here (`top_priority_terrain_source` owns it).

@@ -31,6 +31,7 @@ from test_fim_terrain_mods import (  # noqa: E402
 RECORD_KEYS = {
     "schema", "terrain_hdf", "method_id", "status", "refusal", "refusal_reason", "hecras_version",
     "hecras_version_basis", "length_units", "length_units_basis", "layers", "warnings",
+    "native_preparation",
 }
 GROUND_LINE_FEATURE_KEYS = {
     "elevation_type", "top_width", "left_slope", "right_slope", "max_reach", "points",
@@ -422,3 +423,271 @@ def test_refusal_reason_code_is_surfaced(tmp_path, monkeypatch):
     with pytest.raises(FimUnsupportedError) as raised:
         RasFim.read_terrain_modifications(_hdf(tmp_path, "b.hdf"), strict=True)
     assert raised.value.reason == "multi_ring_polygon"
+
+
+# --- forms that need an engine capability, a proven single source or HEC-RAS ---
+
+SUPPORTED = {
+    "pier": {"noses": {"releases": ["6.6", "7.0.1"]}},
+    "prepared_levee": {"releases": ["6.6", "7.0.1"]},
+    "encroachment_polygon": {"rule": "cached"},
+    "ground_line": {
+        "short_profiles": {"rules": ["6.6", "7.0.1"]},
+        "named_system_6_6": {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"]},
+    },
+}
+METHOD = {
+    "method_id": "rasmapper-effective-terrain/2", "modifications": {"supported": SUPPORTED, "hecras_version": {}},
+    "hecras_versions": {"6.6": "6.6", "6.7": "6.7", "7.0": "7.0.1", "7.0.1": "7.0.1", "7.0.2": "7.0.1"},
+}
+
+
+def _registered(tmp_path, monkeypatch, sources=("only",), cell=4.0, epsg=2275):
+    """A registered terrain with real source TIFFs and an engine that advertises every form."""
+    rasterio = pytest.importorskip("rasterio")
+    from rasterio.transform import from_origin
+
+    from ras_commander.fim import _engine, _terrain_scope
+    from test_fim_terrain_scope_adr_velocity import _terrain
+
+    hdf = _terrain(tmp_path, list(sources), priorities=list(range(len(sources))))
+    for name in sources:
+        with rasterio.open(
+            tmp_path / f"T.{name}.tif", "w", driver="GTiff", width=32, height=32, count=1,
+            dtype="float32", crs=f"EPSG:{epsg}", transform=from_origin(0, 128, cell, cell), nodata=-9999,
+        ) as dataset:
+            dataset.write(np.zeros((32, 32), np.float32), 1)
+    with h5py.File(hdf, "a") as file:
+        file.require_group("Modifications")
+    rasmap = tmp_path / "M.rasmap"
+    rasmap.write_text(
+        '<RASMapper><Terrains><Layer Name="T" Type="TerrainLayer" Filename=".\\T.hdf">'
+        '<Layer Name="Modifications" Type="ElevationModificationGroup" />'
+        "</Layer></Terrains></RASMapper>".replace("T.hdf", hdf.name), encoding="utf-8")
+    monkeypatch.setattr(_engine, "find_engine", lambda path=None: tmp_path / "engine.exe")
+    monkeypatch.setattr(_engine, "engine_method", lambda path: {"effective_terrain": METHOD})
+    assert len(_terrain_scope.top_priority_source(hdf, rasmap)["sources"]) == len(sources)
+    return hdf, rasmap
+
+
+def _build_request(monkeypatch, tmp_path, hdf, rasmap, **options):
+    """The layers ``build_effective_terrain`` stages, with no engine or HEC-RAS run."""
+    from ras_commander.fim import _effective_terrain
+    from ras_commander.native import terrain_export_host
+
+    class Staged(Exception):
+        pass
+
+    calls = []
+
+    def prepare(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"points": [], "triangles": []}
+
+    captured = {}
+    read = _terrain_mods.read_layers
+
+    def capture(*args, **kwargs):
+        captured["layers"] = read(*args, **kwargs)
+        return captured["layers"]
+
+    def stop(*args, **kwargs):
+        raise Staged
+
+    with monkeypatch.context() as patch:
+        patch.setattr(terrain_export_host, "prepare_modification_tin", prepare)
+        patch.setattr(_effective_terrain._terrain_mods, "read_layers", capture)
+        patch.setattr(_effective_terrain, "stage", stop)
+        with pytest.raises(Staged):
+            RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", rasmap_path=rasmap, **options)
+    return captured["layers"], calls
+
+
+def _levee1(hdf):
+    with h5py.File(hdf, "a") as file:
+        layer = _ground_line(file["Modifications"], "levee", 0)
+        layer.attrs["Type"] = np.bytes_("Levee1")
+        layer.create_group("Control Cross Sections").create_dataset("Attributes", data=np.array(
+            [(0, b"Trapezoidal")] * 2, dtype=[("Mod FID", "<i4"), ("Cross Section Type", "S16")]))
+
+
+def _encroachment(hdf, *existing):
+    from test_fim_terrain_mods import CIRCLE_DTYPE
+
+    results = [hdf.parent / "base.p01.hdf", hdf.parent / "encroached.p02.hdf"]
+    for path in results[:len(existing)] if existing else []:
+        path.write_bytes(b"results")
+    with h5py.File(hdf, "a") as file:
+        layer = file["Modifications"].create_group("encroachment")
+        layer.attrs["Type"] = np.bytes_("Encroachment Polygon")
+        layer.attrs["Priority"] = np.int32(0)
+        layer.attrs["BaseResultsSourceFilename"] = np.bytes_(results[0].name)
+        layer.attrs["ResultsSourceFilename"] = np.bytes_(results[1].name)
+        layer.create_dataset("Attributes", data=np.array([(b"fill", 50.0, b"SetIfHigher")], dtype=CIRCLE_DTYPE))
+        layer.create_dataset("TIN Info", data=np.array([[0, 3, 0, 1]], np.int32))
+        layer.create_dataset("TIN Points", data=np.array([[0, 0, 1], [9, 0, 1], [0, 9, 1]], float))
+        layer.create_dataset("TIN Triangles", data=np.array([[0, 1, 2]], np.int32))
+    return results
+
+
+def _nosed_pier(hdf):
+    from test_fim_terrain_mods import _native_shape
+
+    with h5py.File(hdf, "a") as file:
+        _native_shape(file["Modifications"], "Pier", "Piers",
+                      [[10, 20, 8, 12, 888, 999, 17, 6, 0, 555, 333, 16, 7, 1, 45]])
+
+
+def test_levee1_preflight_reports_the_native_preparation_the_build_runs(tmp_path, monkeypatch):
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    _levee1(hdf)
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="6.6")
+    assert (record["status"], record["refusal"]) == ("staged", None)
+    assert record["native_preparation"] == {
+        "layer": "levee", "operation": "prepare_levee", "hecras_release": "6.6", "results": []}
+    built, calls = _build_request(monkeypatch, tmp_path, hdf, rasmap, hecras_version="6.6")
+    assert record["layers"] == [{**built[0], "features": []}]
+    # No hidden limit is added when the caller sets none.
+    (args, kwargs), = calls
+    assert args[3:5] == ("6.6", "prepare_levee") and args[6] is None
+    assert kwargs == {"ras_object": None}
+    json.dumps(record, allow_nan=False)
+    # Without the rasmap, the runtime or the release, the build refuses too.
+    for options in ({"hecras_version": "6.6"}, {"rasmap_path": rasmap, "hecras_version": "7.0.2"}):
+        assert RasFim.read_terrain_modifications(hdf, **options)["status"] == "refused"
+
+
+def test_result_backed_encroachment_preflight_matches_the_build(tmp_path, monkeypatch):
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    results = _encroachment(hdf, "base", "encroached")
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1")
+    assert record["status"] == "staged"
+    assert record["native_preparation"] == {
+        "layer": "encroachment", "operation": "prepare_encroachment", "hecras_release": "7.0.1",
+        "results": [str(path.resolve()) for path in results]}
+    assert record["layers"] == [{
+        "kind": "encroachment_polygon", "name": "encroachment", "priority": 0, "features": []}]
+    json.dumps(record, allow_nan=False)
+
+
+def test_native_preparation_and_noses_need_survey_feet(tmp_path, monkeypatch):
+    hdf, rasmap = _registered(tmp_path, monkeypatch, epsg=26915)
+    _levee1(hdf)
+    record = RasFim.read_terrain_modifications(
+        hdf, rasmap_path=rasmap, hecras_version="6.6", length_units="feet")
+    assert record["status"] == "refused" and "projected US survey feet" in record["refusal"]
+    assert record["native_preparation"] is None and record["layers"] == []
+
+
+@pytest.mark.parametrize("cell,sources,refusal", [
+    (4.0, ("only",), None), (3.0, ("only",), "2-, 4-, or 8-ft"), (4.0, ("a", "b"), "Pier with a nose"),
+])
+def test_pier_nose_preflight_matches_the_build_scope(tmp_path, monkeypatch, cell, sources, refusal):
+    hdf, rasmap = _registered(tmp_path, monkeypatch, sources=sources, cell=cell)
+    _nosed_pier(hdf)
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1")
+    if refusal is None:
+        assert record["status"] == "staged"
+        built, _ = _build_request(monkeypatch, tmp_path, hdf, rasmap, hecras_version="7.0.1")
+        assert record["layers"] == built
+    else:
+        assert record["status"] == "refused" and refusal in record["refusal"]
+        with pytest.raises(FimUnsupportedError, match=refusal):
+            RasFim.build_effective_terrain(
+                hdf, tmp_path / "out.tif", rasmap_path=rasmap, hecras_version="7.0.1")
+
+
+@pytest.mark.parametrize("sources,expected", [(("only",), "staged"), (("a", "b"), "refused")])
+def test_short_profile_preflight_needs_one_source(tmp_path, monkeypatch, sources, expected):
+    hdf, rasmap = _registered(tmp_path, monkeypatch, sources=sources)
+    with h5py.File(hdf, "a") as file:
+        layer = _ground_line(file["Modifications"], "Road", 0)
+        for name, values in (("Profile Info", np.array([[0, 1]], np.int32)),
+                             ("Profile Values", np.array([[0, 10]], np.float32))):
+            del layer[name]
+            layer.create_dataset(name, data=values)
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1")
+    assert record["status"] == expected, record["refusal"]
+
+
+def test_project_beta_label_selects_the_measured_named_rule(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ras_commander.fim import _effective_terrain
+
+    hdf, _ = _registered(tmp_path, monkeypatch)
+
+    def named(**project):
+        version, _, release, beta = _effective_terrain.resolve_release(
+            METHOD, hdf, ras_object=SimpleNamespace(**project))
+        options = _effective_terrain.modification_options(
+            METHOD, {"sources": ["only"], "tif": "T.tif"}, version=version, release=release,
+            named_beta_release=beta)
+        return beta, options["can_use_legacy_named_ground"]
+
+    assert named(ras_version="6.7 Beta 5") == ("6.7 Beta 5", True)
+    assert named(ras_version="6.7", ras_exe_path=r"C:\HEC\6.7 Beta 4\Ras.exe") == ("6.7 Beta 4", True)
+    assert named(ras_version="6.7") == (None, False)
+    # The project's version wins over a stray executable folder.
+    assert named(ras_version="6.6", ras_exe_path=r"C:\HEC\6.7 Beta 4\Ras.exe") == (None, True)
+
+
+@pytest.mark.parametrize("build", [_levee1, _encroachment])
+def test_scalar_attributes_are_a_refusal(tmp_path, monkeypatch, build):
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    build(hdf)
+    with h5py.File(hdf, "a") as file:
+        layer = next(iter(file["Modifications"].values()))
+        row = layer["Attributes"][0]
+        del layer["Attributes"]
+        layer.create_dataset("Attributes", data=row)
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="6.6")
+    assert record["status"] == "refused" and "Attributes layout" in record["refusal"]
+
+
+def test_cached_encroachment_is_not_published_once_results_appear(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ras_commander.fim import _engine
+    from ras_commander.fim.errors import FimEngineError
+
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    results = _encroachment(hdf)
+    monkeypatch.setattr(_engine, "terrain_identity",
+                        lambda *a, **k: {"epsg": 2275, "crs_identity": {"kind": "epsg"}})
+    appear = True
+
+    def run_engine(args, what, timeout=None):
+        out = tmp_path.__class__(args[3])
+        out.mkdir()
+        (out / "effective_terrain.tif").write_bytes(b"tif")
+        (out / "report.json").write_text(json.dumps({"status": "complete"}))
+        if appear:
+            results[1].write_bytes(b"new")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(_engine, "run_engine", run_engine)
+    output = tmp_path / "out.tif"
+    with pytest.raises(FimEngineError, match="results appeared during the build"):
+        RasFim.build_effective_terrain(hdf, output, rasmap_path=rasmap, hecras_version="6.6")
+    assert not output.exists()
+    results[1].unlink()
+    appear = False
+    RasFim.build_effective_terrain(hdf, output, rasmap_path=rasmap, hecras_version="6.6")
+    assert output.exists()
+
+
+def test_exhausted_preparation_budget_is_a_timeout(tmp_path, monkeypatch):
+    from ras_commander.fim import _effective_terrain
+    from ras_commander.fim.errors import FimEngineError
+    from ras_commander.native import terrain_export_host
+
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    _levee1(hdf)
+    monkeypatch.setattr(terrain_export_host, "prepare_modification_tin",
+                        lambda *a, **k: pytest.fail("must not start"))
+    clock = iter(range(0, 1000, 60))
+    monkeypatch.setattr(_effective_terrain.time, "perf_counter", lambda: next(clock))
+    with pytest.raises(FimEngineError, match="used the whole 30 s timeout"):
+        RasFim.build_effective_terrain(
+            hdf, tmp_path / "out.tif", rasmap_path=rasmap, hecras_version="6.6", timeout=30)

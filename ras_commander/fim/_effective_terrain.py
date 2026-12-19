@@ -16,7 +16,8 @@ Terrain modifications (``rasmapper-effective-terrain/2``): every layer under
 ``/Modifications`` is staged by :mod:`._terrain_mods`, which raises
 :class:`FimUnsupportedError` for any form not qualified against HEC-RAS 7.0.1
 ``rasterize_modifications=True`` exports, so such terrains still go to the RAS
-Mapper export. An engine that advertises only ``/1`` still refuses every
+Mapper export. ``Levee1`` and result-backed encroachment layers need a TIN that
+an installed HEC-RAS prepares first (:func:`native_preparation`). An engine that advertises only ``/1`` still refuses every
 modified terrain. Source priority is the one proven by
 :func:`._terrain_scope.top_priority_source` (``Priority`` attributes or the
 terrain VRT order), never inferred.
@@ -39,9 +40,11 @@ The default stays the export.
 from __future__ import annotations
 
 import json
+import logging
 from math import isclose, isfinite, ulp
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -52,6 +55,8 @@ import numpy as np
 
 from . import _engine, _terrain_mods, _terrain_scope
 from .errors import FimEngineError, FimUnsupportedError
+
+logger = logging.getLogger(__name__)
 
 METHOD_ID = "rasmapper-effective-terrain/1"
 METHOD_ID_V2 = "rasmapper-effective-terrain/2"
@@ -177,6 +182,113 @@ def can_stage_cached_encroachment(record: dict, version: str) -> bool:
     """Whether the engine admits the cached, result-free encroachment form."""
     supported = record.get("modifications", {}).get("supported", {})
     return version in ("6.6", "7.0.1") and bool(supported.get("encroachment_polygon"))
+
+
+def resolve_release(
+    record: dict, terrain_hdf, *, hecras_version=None, rasmap_path=None, ras_object=None,
+) -> tuple:
+    """``(rule, basis, release, named 6.7 beta)`` for a terrain's modifications.
+
+    The release maps to a rule through the engine's advertised table, else the
+    Fast-Map 0.18.0 mapping. A release without a rule raises
+    :class:`FimUnsupportedError` (reason ``unqualified_hecras_version``).
+    """
+    rules = record.get("hecras_versions")
+    if hecras_version is not None:
+        return (_terrain_mods.hecras_version_for(hecras_version, rules), "argument",
+                _terrain_mods.hecras_release(hecras_version),
+                _terrain_mods.named_ground_release(hecras_version))
+    version, basis, release = _terrain_mods.project_hecras_version_context(
+        terrain_hdf, rasmap_path, ras_object, rules)
+    return version, basis, release, _terrain_mods.project_named_ground_release(ras_object, release)
+
+
+def modification_options(
+    record: dict, info: Optional[dict], *, version: str, release: Optional[str],
+    named_beta_release: Optional[str] = None, rasmap_path=None,
+    basis: str = BASIS_EXPORT, extent=None, downsample_factor: int = 1,
+) -> dict:
+    """The forms :func:`._terrain_mods.read_layers` may stage for one request.
+
+    Shared by :func:`build` and ``RasFim.read_terrain_modifications``, so both
+    admit the same layers. ``info`` is the proven source registration
+    (:func:`._terrain_scope.top_priority_source`); ``None`` when it could not
+    be proven, which admits no form that needs a single source.
+    """
+    is_factor_one = basis == BASIS_EXPORT and downsample_factor == 1
+    is_single_source = is_factor_one and info is not None and len(info["sources"]) == 1
+    is_full_single_source = is_single_source and extent is None
+    is_exact_release = release == version
+    can_prepare_native_tin = (
+        is_single_source and is_exact_release and rasmap_path is not None
+        and release in ("6.6", "7.0.1")
+    )
+    prepared_levee = record.get("modifications", {}).get("supported", {}).get("prepared_levee")
+    can_use_disjoint_polygon = is_full_single_source and is_exact_release
+    return {
+        "can_use_shape_z": can_stage_shape_z(record),
+        "can_use_short_ground_profiles": (
+            is_single_source and can_stage_short_ground_profiles(record, version)),
+        "ground_vertex_source": info["tif"] if info is not None else None,
+        "named_beta_release": named_beta_release,
+        "can_use_legacy_named_ground": (
+            is_full_single_source and is_exact_release
+            and can_stage_legacy_named_ground(record, named_beta_release or release)),
+        "can_normalize_ground_vertices": (
+            is_factor_one and is_exact_release and release in ("6.6", "7.0.1")),
+        "can_use_named_ground_controls": (
+            basis == BASIS_EXPORT and can_stage_named_ground_controls(record, version)),
+        "supported_affine_shapes": supported_affine_shapes(record),
+        "can_use_cached_encroachment": (
+            is_factor_one and can_stage_cached_encroachment(record, version)),
+        "can_use_nested_polygon_holes": is_factor_one and version in ("6.6", "7.0.1"),
+        "can_use_disjoint_rectangles": (
+            can_use_disjoint_polygon and can_stage_disjoint_rectangles(record, release)),
+        "can_use_disjoint_rectangle_parallelogram": (
+            can_use_disjoint_polygon and can_stage_disjoint_rectangle_parallelogram(record, release)),
+        "can_prepare_levee": (
+            can_prepare_native_tin and isinstance(prepared_levee, dict)
+            and release in (prepared_levee.get("releases") or ())),
+        "can_prepare_encroachment": can_prepare_native_tin,
+        "can_use_pier_noses": (
+            is_full_single_source and is_exact_release and can_stage_pier_noses(record, release)),
+    }
+
+
+def native_preparation(layers: list) -> Optional[dict]:
+    """The TIN an installed HEC-RAS must prepare before the engine runs, or None."""
+    for layer in layers:
+        is_levee = layer["kind"] == "prepared_levee"
+        if is_levee or "native_results" in layer:
+            return {"layer": layer["name"],
+                    "operation": "prepare_levee" if is_levee else "prepare_encroachment",
+                    "results": [str(path) for path in layer.get("native_results", ())]}
+    return None
+
+
+def check_layer_grid(layers: list, source_tif) -> None:
+    """Refuse a source grid outside the scope of noses or native TIN preparation."""
+    has_noses = any(layer["kind"] == "pier" and any(
+        feature.get("top") or feature.get("bottom") for feature in layer["features"]
+    ) for layer in layers)
+    needs_native_tin = native_preparation(layers) is not None
+    if not has_noses and not needs_native_tin:
+        return
+    import rasterio
+
+    try:
+        with rasterio.open(source_tif) as src:
+            crs, cell = src.crs, src.res
+    except rasterio.errors.RasterioIOError as exc:
+        raise FimUnsupportedError(f"terrain source {Path(source_tif).name} cannot be read") from exc
+    is_survey_feet = bool(crs) and crs.is_projected and isclose(
+        crs.linear_units_factor[1], 1200.0 / 3937.0, rel_tol=1e-12)
+    if has_noses and (cell[0] not in (2.0, 4.0, 8.0) or cell[1] != cell[0] or not is_survey_feet):
+        raise FimUnsupportedError(
+            "Pier noses require 2-, 4-, or 8-ft square cells in projected US survey feet"
+        )
+    if needs_native_tin and not is_survey_feet:
+        raise FimUnsupportedError("Native TIN preparation requires projected US survey feet")
 
 
 def engine_supports_basis(engine: Path, basis: str) -> bool:
@@ -470,6 +582,21 @@ def _verify_crop(path: Path, extent: list[float]) -> tuple[float, float, float, 
     return tuple(bounds)
 
 
+def _verify_grid(path: Path, grid: dict) -> None:
+    """Require the written TIFF itself, not only the report, to have ``grid``."""
+    import rasterio
+
+    with rasterio.open(path) as raster:
+        transform, width, height = raster.transform, raster.width, raster.height
+    cell = grid["cell_size"]
+    expected = (cell, 0.0, grid["origin_x"], 0.0, -cell, grid["origin_y"])
+    if (width, height) != (grid["width"], grid["height"]) or any(
+        not isfinite(actual) or abs(actual - value) > max(8 * ulp(value), cell * 1e-9)
+        for actual, value in zip(tuple(transform)[:6], expected)
+    ):
+        raise FimEngineError("effective-terrain wrote a GeoTIFF that is not on the requested grid")
+
+
 def _check_empty_export(sources: list, bounds: tuple, extent, policy: str, timeout) -> dict:
     """Apply the native export's confirmed empty-window policy."""
     import rasterio
@@ -715,6 +842,12 @@ def _stage_export_downsampling(
             "width": width, "height": height}, levels
 
 
+def _copy_writable(source: Path, destination: Path) -> None:
+    """Copy with times, but without a read-only flag: the copy is edited."""
+    shutil.copy2(source, destination)
+    destination.chmod(destination.stat().st_mode | 0o200)
+
+
 def _stage_encroachment_inputs(
     rasmap: Path, terrain_hdf: Path, source_tif: Path, layer_name: str,
     result_paths: list[Path], work: Path,
@@ -763,8 +896,8 @@ def _stage_encroachment_inputs(
         )
 
     staged_terrain.parent.mkdir(parents=True)
-    shutil.copy2(terrain_hdf, staged_terrain)
-    shutil.copy2(source_tif, staged_terrain.parent / source_tif.name)
+    _copy_writable(terrain_hdf, staged_terrain)
+    _copy_writable(source_tif, staged_terrain.parent / source_tif.name)
     if vrt.is_file():
         staged_vrt = ET.parse(vrt)
         for dataset in staged_vrt.iter("SourceFilename"):
@@ -773,7 +906,7 @@ def _stage_encroachment_inputs(
         staged_vrt.write(staged_terrain.with_suffix(".vrt"), encoding="utf-8", xml_declaration=True)
     if projection_path is not None:
         staged_projection = work / "Projection.prj"
-        shutil.copy2(projection_path, staged_projection)
+        _copy_writable(projection_path, staged_projection)
         projection.set("Filename", os.path.join(".", staged_projection.name))
     staged_rasmap = work / rasmap.name
     root.write(staged_rasmap, encoding="utf-8", xml_declaration=True)
@@ -788,11 +921,44 @@ def _stage_encroachment_inputs(
             if source not in copied:
                 destination = work / "Results" / str(len(copied)) / source.name
                 destination.parent.mkdir(parents=True)
-                shutil.copy2(source, destination)
+                _copy_writable(source, destination)
                 copied[source] = destination
             layer.attrs[key] = np.bytes_(os.path.relpath(copied[source], staged_terrain.parent))
     return staged_rasmap, staged_terrain, ancillary
 
+
+def _prepare_native_layer(
+    layer: dict, operation: str, info: dict, rasmap: Path, work: Path, *,
+    version: str, ras_object, timeout: Optional[float], started: float,
+) -> dict:
+    """Fill ``layer`` with the TIN HEC-RAS prepares; return the input identities."""
+    from ..native.terrain_export_host import prepare_modification_tin
+
+    inputs = {"rasmap": _input_identity(rasmap)}
+    terrain = Path(info["terrain_hdf"]).resolve()
+    if "native_results" in layer:
+        result_paths = layer.pop("native_results")
+        inputs["results"] = [_input_identity(path) for path in result_paths]
+        rasmap, terrain, inputs["ancillary"] = _stage_encroachment_inputs(
+            rasmap, terrain, Path(info["tif"]), layer["name"], result_paths, work / "native-project",
+        )
+    remaining = None
+    if timeout is not None:
+        remaining = float(timeout) - (time.perf_counter() - started)
+        # An invalid caller timeout is reported by the host; a valid one that
+        # staging used up is a timeout, not a bad argument.
+        if float(timeout) > 0 and remaining <= 0:
+            raise FimEngineError(
+                f"native TIN preparation: staging used the whole {timeout} s timeout")
+    try:
+        tin = prepare_modification_tin(
+            rasmap, terrain, layer["name"], version, operation, work / "native-tin", remaining,
+            ras_object=ras_object,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FimEngineError(f"native TIN preparation did not finish within {timeout} s") from exc
+    layer["features"] = [tin]
+    return inputs
 
 
 def build(
@@ -876,7 +1042,7 @@ def build(
         )
     v2 = engine_supports(engine, modifications=True)
     record = _record(engine) or {}
-    named_beta_release = _terrain_mods.named_ground_release(hecras_version)
+    named_beta_release = None
     can_downsample_multiple_sources = False
     use_tile_perimeter = False
     if downsample_factor != 1:
@@ -940,28 +1106,14 @@ def build(
             )
         # The engine's advertised release table, else the Fast-Map 0.18.0
         # mapping; a release without a rule is refused (RAS Mapper export).
-        rules = record.get("hecras_versions")
-        if hecras_version is not None:
-            version, version_basis = _terrain_mods.hecras_version_for(hecras_version, rules), "argument"
-            release = _terrain_mods.hecras_release(hecras_version)
-        else:
-            version, version_basis, release = _terrain_mods.project_hecras_version_context(
-                info["terrain_hdf"], rasmap_path, ras_object, rules)
+        version, version_basis, release, named_beta_release = resolve_release(
+            record, info["terrain_hdf"], hecras_version=hecras_version,
+            rasmap_path=rasmap_path, ras_object=ras_object)
         if version != "7.0.1" and "hecras_version" not in record.get("modifications", {}):
             raise FimUnsupportedError(
                 f"the engine does not advertise hecras_version; HEC-RAS {version} modification rules "
                 "need a newer ras-commander-fast-map (use the RAS Mapper export)"
             )
-        prepared_levee = (record.get("modifications", {}).get("supported", {})
-                          .get("prepared_levee", {}))
-        can_prepare_native_tin = (
-            basis == BASIS_EXPORT and downsample_factor == 1 and len(info["sources"]) == 1
-            and rasmap_path is not None and release == version and release in ("6.6", "7.0.1")
-        )
-        can_use_disjoint_polygon = (
-            basis == BASIS_EXPORT and extent is None and downsample_factor == 1
-            and len(info["sources"]) == 1 and release == version
-        )
         # Raises FimUnsupportedError for any modification form not qualified.
         layers = _terrain_mods.read_layers(
             info["terrain_hdf"],
@@ -969,83 +1121,28 @@ def build(
                 info["terrain_hdf"], rasmap_path, ras_object),
             hecras_version=version,
             should_sample_terrain_boundaries=should_sample_terrain_boundaries,
-            can_use_shape_z=can_stage_shape_z(record),
-            can_use_short_ground_profiles=(
-                basis == BASIS_EXPORT and downsample_factor == 1 and len(info["sources"]) == 1
-                and can_stage_short_ground_profiles(record, version)
-            ),
-            ground_vertex_source=info["tif"],
-            named_beta_release=named_beta_release,
-            can_use_legacy_named_ground=(
-                basis == BASIS_EXPORT and extent is None and downsample_factor == 1 and len(info["sources"]) == 1
-                and release == version and can_stage_legacy_named_ground(record, named_beta_release or release)
-            ),
-            can_normalize_ground_vertices=(
-                basis == BASIS_EXPORT and downsample_factor == 1 and release == version and release in ("6.6", "7.0.1")
-            ),
-            can_use_named_ground_controls=(
-                basis == BASIS_EXPORT and can_stage_named_ground_controls(record, version)
-            ),
-            supported_affine_shapes=supported_affine_shapes(record),
-            can_use_cached_encroachment=(
-                basis == BASIS_EXPORT and downsample_factor == 1
-                and can_stage_cached_encroachment(record, version)
-            ),
-            can_use_nested_polygon_holes=(
-                basis == BASIS_EXPORT and downsample_factor == 1 and version in ("6.6", "7.0.1")
-            ),
-            can_use_disjoint_rectangles=(
-                can_use_disjoint_polygon and can_stage_disjoint_rectangles(record, release)
-            ),
-            can_use_disjoint_rectangle_parallelogram=(
-                can_use_disjoint_polygon and can_stage_disjoint_rectangle_parallelogram(record, release)
-            ),
-            can_prepare_levee=(
-                can_prepare_native_tin and isinstance(prepared_levee, dict)
-                and release in (prepared_levee.get("releases") or ())
-            ),
-            can_prepare_encroachment=can_prepare_native_tin,
-            can_use_pier_noses=(
-                basis == BASIS_EXPORT and extent is None and downsample_factor == 1
-                and len(info["sources"]) == 1 and release == version
-                and can_stage_pier_noses(record, release)
+            **modification_options(
+                record, info, version=version, release=release,
+                named_beta_release=named_beta_release, rasmap_path=rasmap_path,
+                basis=basis, extent=extent, downsample_factor=downsample_factor,
             ),
         )
-    elif legacy_edge_export or overview_order_export or (
-        versioned_stored_composition and hecras_version is not None
-    ):
-        if hecras_version is not None:
-            candidate = _terrain_mods.hecras_release(hecras_version)
-            if overview_order_export or versioned_stored_composition:
-                rule = _terrain_mods.release_rules(record.get("hecras_versions")).get(candidate)
-                if rule is not None:
-                    version, version_basis, release = rule, "argument", candidate
-            elif candidate == "6.6":
-                version, version_basis, release = "6.6", "argument", "6.6"
+        check_layer_grid(layers, info["tif"])
+    elif legacy_edge_export or overview_order_export or versioned_stored_composition:
+        try:
+            rule, origin, candidate, _ = resolve_release(
+                record, info["terrain_hdf"], hecras_version=hecras_version,
+                rasmap_path=rasmap_path, ras_object=ras_object)
+        except FimUnsupportedError as exc:
+            if exc.reason != _terrain_mods.UNQUALIFIED_HECRAS_VERSION:
+                raise
+            logger.warning("%s; the unmodified terrain uses the engine's default rule", exc)
         else:
-            try:
-                rule, origin, candidate = _terrain_mods.project_hecras_version_context(
-                    info["terrain_hdf"], rasmap_path, ras_object, record.get("hecras_versions")
-                )
-            except FimUnsupportedError as exc:
-                if exc.reason != _terrain_mods.UNQUALIFIED_HECRAS_VERSION:
-                    raise
-            else:
-                if overview_order_export or rule == candidate == "6.6":
-                    version, version_basis, release = rule, origin, candidate
+            if overview_order_export or versioned_stored_composition or rule == candidate == "6.6":
+                version, version_basis, release = rule, origin, candidate
     expect_legacy_edges = legacy_edge_export and version == release == "6.6"
     with rasterio.open(info["tif"]) as src:
         crs = src.crs
-        if any(layer["kind"] == "pier" and any(
-            feature.get("top") or feature.get("bottom") for feature in layer["features"]
-        ) for layer in layers) and (
-            src.res[0] not in (2.0, 4.0, 8.0) or src.res[1] != src.res[0]
-            or not crs or not crs.is_projected
-            or not isclose(crs.linear_units_factor[1], 1200.0 / 3937.0, rel_tol=1e-12)
-        ):
-            raise FimUnsupportedError(
-                "Pier noses require 2-, 4-, or 8-ft square cells in projected US survey feet"
-            )
     # Asked of the engine only for a CRS that has no EPSG code (or no CRS at all).
     any_crs = (not crs or crs.to_epsg() is None) and _engine.crs_any(record)
     declared = None
@@ -1060,37 +1157,26 @@ def build(
     _require_epsg(crs or declared, info["tif"], terrain_crs_fnv1a64, any_crs)
     started = time.perf_counter()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=".effective-terrain-", dir=output_path.parent))
+    # Absolute: the native helper runs in, and is given paths under, this folder.
+    work = Path(tempfile.mkdtemp(prefix=".effective-terrain-", dir=output_path.parent)).absolute()
     is_published = False
     try:
         # Identities taken before staging, so an input edited during the build
         # is caught below and never recorded in its new state.
         inputs = _build_inputs(info)
         native_inputs = {}
-        if layers and (layers[0]["kind"] == "prepared_levee" or "native_results" in layers[0]):
-            from ..native.terrain_export_host import prepare_modification_tin
-
-            if not crs or not crs.is_projected or not isclose(
-                crs.linear_units_factor[1], 1200.0 / 3937.0, rel_tol=1e-12,
-            ):
-                raise FimUnsupportedError("Native TIN preparation requires projected US survey feet")
-            native_rasmap = Path(rasmap_path).resolve()
-            native_inputs["rasmap"] = _input_identity(native_rasmap)
-            layer = layers[0]
-            operation = "prepare_levee" if layer["kind"] == "prepared_levee" else "prepare_encroachment"
-            native_terrain = Path(info["terrain_hdf"]).resolve()
-            if "native_results" in layer:
-                result_paths = layer.pop("native_results")
-                native_inputs["results"] = [_input_identity(path) for path in result_paths]
-                native_rasmap, native_terrain, native_inputs["ancillary"] = _stage_encroachment_inputs(
-                    native_rasmap, native_terrain, Path(info["tif"]), layer["name"],
-                    result_paths, work / "native-project",
-                )
-            preparation_timeout = float(timeout) - (time.perf_counter() - started) if timeout is not None else 1800.0
-            layer["features"] = [prepare_modification_tin(
-                native_rasmap, native_terrain, layer["name"], version, operation,
-                work / "native-tin", preparation_timeout,
-            )]
+        # A cached encroachment TIN is used only while its results are absent.
+        absent_results = [
+            path for layer in layers
+            if layer["kind"] == "encroachment_polygon" and "native_results" not in layer
+            for path in _terrain_mods.encroachment_results(info["terrain_hdf"], layer["name"])
+        ]
+        preparation = native_preparation(layers)
+        if preparation is not None:
+            native_inputs = _prepare_native_layer(
+                layers[0], preparation["operation"], info, Path(rasmap_path).resolve(), work,
+                version=version, ras_object=ras_object, timeout=timeout, started=started,
+            )
         staged = stage(info, work)
         if declared is not None:
             # GDAL's GeoKeys for the declared CRS, verified by a GDAL round trip;
@@ -1151,11 +1237,18 @@ def build(
             overviews = [source["base_overview"] for source in staged["sources"] if "base_overview" in source]
             _source_identities(engine, [staged["sources"][0], *overviews], crs, identity, timeout)
             if overview_order_export and overviews:
-                if release in _terrain_mods.release_rules(record.get("hecras_versions")):
+                if release is not None:
+                    if release not in _EXPORT_TIN_REGISTERED_OVERVIEW_ORDER["releases"]:
+                        # The engine accepts other labels but then keeps its
+                        # unmeasured level-zero order and reports no rule.
+                        raise FimUnsupportedError(
+                            f"registered overview ordering is measured for HEC-RAS "
+                            f"{' and '.join(_EXPORT_TIN_REGISTERED_OVERVIEW_ORDER['releases'])}, not "
+                            f"{release}; use the RAS Mapper export, or pass one of those releases as "
+                            "hecras_version to reproduce its export"
+                        )
                     request["hecras_version"] = release
-                expected_overview_hash = {"6.6": "AXYZM", "7.0.1": "AX"}.get(
-                    request.get("hecras_version", "7.0.1")
-                )
+                expected_overview_hash = {"6.6": "AXYZM", "7.0.1": "AX"}[release or "7.0.1"]
         request_path = work / "request.json"
         request_path.write_text(json.dumps(request, indent=1), encoding="utf-8")
         out_dir = work / "out"
@@ -1198,6 +1291,8 @@ def build(
                 raise FimEngineError("effective-terrain did not report the selected registered overview order")
         if downsample_factor != 1 and report.get("grid") != expected_grid:
             raise FimEngineError("effective-terrain reported an unexpected downsampled grid")
+        if downsample_factor != 1:
+            _verify_grid(produced, expected_grid)
         empty_coverage = None
         bounds = _verify_crop(produced, extent) if extent is not None else None
         if basis == BASIS_EXPORT and report.get("valid_pixels") == 0:
@@ -1213,6 +1308,11 @@ def build(
             ]
         )):
             raise FimEngineError("effective-terrain input changed during the build; nothing was published")
+        if any(path.exists() for path in absent_results):
+            raise FimEngineError(
+                "encroachment results appeared during the build, so the cached TIN no longer "
+                "applies; nothing was published"
+            )
         inputs.update(native_inputs)
         receipt = {
             "schema": RECEIPT_SCHEMA,

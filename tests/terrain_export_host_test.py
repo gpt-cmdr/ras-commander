@@ -1113,3 +1113,52 @@ def resources_for_native():
     from importlib import resources
 
     return resources.files("ras_commander.native")
+
+
+def _ras_project(tmp_path, version):
+    folder = tmp_path / version
+    folder.mkdir()
+    (folder / "Ras.exe").write_bytes(b"exe")
+    (folder / "RasMapperLib.dll").write_bytes(b"dll")
+    project = RasPrj()
+    project.initialized = True
+    project.ras_version = version
+    project.ras_exe_path = str(folder / "Ras.exe")
+    return project, folder
+
+
+@pytest.mark.parametrize("release,uses_project", [("6.6", True), ("7.0.1", False)])
+def test_prepare_modification_tin_uses_the_projects_matching_installation(
+    monkeypatch, tmp_path, release, uses_project
+):
+    project, folder = _ras_project(tmp_path, "6.6")
+    monkeypatch.setattr(host.platform, "system", lambda: "Windows")
+    rasprj_module = sys.modules["ras_commander.RasPrj"]
+
+    lookups = []
+    monkeypatch.setattr(rasprj_module, "get_ras_exe", lambda version: lookups.append(version) or "Ras.exe")
+    if not uses_project:
+        # Reproducing another release must not run the project's HEC-RAS.
+        with pytest.raises(FileNotFoundError, match="7.0.1 installation was not found"):
+            host.prepare_modification_tin(
+                tmp_path / "p.rasmap", tmp_path / "T.hdf", "L", release, "prepare_levee",
+                tmp_path / "stage", ras_object=project)
+        assert lookups == ["7.0.1"]
+        return
+
+    seen = {}
+
+    def stage_runtime(stage, source, wine, timeout):
+        seen["source"] = source
+        raise RuntimeError("stop before native work")
+
+    monkeypatch.setattr(host, "_stage_runtime", stage_runtime)
+    # Relative paths must still match the registered terrain.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(RasMap, "list_terrain_layers", staticmethod(lambda *_a, **_k: pd.DataFrame(
+        [{"name": "Terrain", "resolved_path": str((tmp_path / "T.hdf").resolve())}])))
+    with pytest.raises(RuntimeError, match="stop before native work"):
+        host.prepare_modification_tin(
+            Path("p.rasmap"), Path("T.hdf"), "L", release, "prepare_levee",
+            Path("stage"), ras_object=project)
+    assert seen["source"] == folder and lookups == []
