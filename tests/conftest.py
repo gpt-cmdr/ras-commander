@@ -2,6 +2,7 @@
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -97,3 +98,27 @@ def _restore_interop_process_state():
         else:
             os.environ[name] = value
     _detach_dotnet_console()
+
+
+@pytest.fixture
+def offline_atlas14_temporal(monkeypatch):
+    """Serve hms-commander's NOAA temporal curves from tests/data, not the network.
+
+    ``Atlas14Storm`` downloads the curve on first use, then keeps it in memory
+    and under the user's home folder, so a test that omits this fixture can
+    pass or fail depending on test order. Starting from an empty memory cache
+    makes every test parse the retained NOAA file. A curve that is not retained
+    fails the test instead of being downloaded.
+    """
+    hms_commander = pytest.importorskip("hms_commander")
+    data = Path(__file__).parent / "data" / "atlas14_temporal"
+
+    def read_retained_csv(config, cache_dir=None):
+        path = data / config.url.rsplit("/", 1)[-1]
+        if not path.is_file():
+            pytest.fail(f"No retained NOAA temporal curve for {config.url}")
+        return path.read_text(encoding="utf-8")
+
+    storm = hms_commander.Atlas14Storm
+    monkeypatch.setattr(storm, "_temporal_cache", {})
+    monkeypatch.setattr(storm, "download_temporal_csv", staticmethod(read_retained_csv))
