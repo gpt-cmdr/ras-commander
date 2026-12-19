@@ -56,8 +56,9 @@ internal static class RasMapperTerrainExportHelper
             File.ReadAllText(requestPath));
         RequireInteger(request, "schema_version", SchemaVersion);
         string operation = RequireString(request, "operation");
-        if (operation != "inspect" && operation != "export")
-            throw new ArgumentException("operation must be 'inspect' or 'export'");
+        bool prepareTin = operation == "prepare_levee" || operation == "prepare_encroachment";
+        if (operation != "inspect" && operation != "export" && !prepareTin)
+            throw new ArgumentException("Unknown terrain helper operation: " + operation);
 
         string rasmapPath = Path.GetFullPath(RequireString(request, "rasmap_path"));
         string terrainName = RequireString(request, "terrain_name");
@@ -101,6 +102,16 @@ internal static class RasMapperTerrainExportHelper
 
         if (operation == "inspect")
             return response;
+        if (prepareTin)
+        {
+            string expectedTerrain = Path.GetFullPath(RequireString(request, "terrain_hdf_path"));
+            if (!String.Equals(Path.GetFullPath(terrain.SourceFilename), expectedTerrain,
+                               StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The registered terrain HDF does not match the request");
+            response["prepared_tin"] = PrepareModificationTin(
+                terrain, RequireString(request, "layer_name"), operation == "prepare_levee");
+            return response;
+        }
 
         string outputPath = Path.GetFullPath(RequireString(request, "output_path"));
         if (File.Exists(outputPath))
@@ -154,7 +165,12 @@ internal static class RasMapperTerrainExportHelper
         response["new_rfis"] = newFiles.ToArray();
         response["progress"] = progressValues.ToArray();
         response["messages"] = messages.ToArray();
-        response["metadata_returned"] = invokeArguments[8] != null;
+        object metadata = invokeArguments[8];
+        FieldInfo roundingField = metadata == null ? null : metadata.GetType().GetField("Rounding");
+        response["metadata_returned"] = metadata != null;
+        response["metadata_rounding"] = roundingField == null
+            ? null
+            : Convert.ToString(roundingField.GetValue(metadata), CultureInfo.InvariantCulture);
         response["output_path"] = outputPath;
         response["output_exists"] = File.Exists(outputPath);
         response["output_size_bytes"] = File.Exists(outputPath)
@@ -168,6 +184,54 @@ internal static class RasMapperTerrainExportHelper
                 "Native export did not report exactly the requested single TIFF");
 
         return response;
+    }
+
+    private static Dictionary<string, object> PrepareModificationTin(
+        RasMapperLib.TerrainLayer terrain, string layerName, bool levee)
+    {
+        const BindingFlags members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var group = terrain.Modifications;
+        if (group == null)
+            throw new InvalidOperationException("The registered terrain has no modification group");
+        group.LoadModificationsFromHDF5();
+        string expectedType = levee ? "RasMapperLib.GroundLineModificationLayer1"
+            : "RasMapperLib.EncroachmentPolygonElevationModifcationLayer";
+        var layer = group.Nodes.Cast<RasMapperLib.Layer>().Single(item =>
+            item.Text == layerName && item.GetType().FullName == expectedType);
+        Type layerType = layer.GetType();
+        if (levee)
+        {
+            var getSections = layerType.GetMethod("ControlCrossSectionsForSystem", members);
+            var sections = (System.Collections.IList)getSections.Invoke(layer, new object[] { 0 });
+            if (sections.Count < 2)
+                throw new InvalidOperationException("The native levee loader returned fewer than two cross sections");
+        }
+        var getTin = layerType.GetMethods(members).Single(method =>
+            method.Name == "ComputeDevTin" && method.GetParameters().Length == 2);
+        var tin = getTin.Invoke(layer, new object[] { 0, null });
+        if (tin == null)
+            throw new InvalidOperationException("The native layer did not produce a development TIN");
+        Type tinType = tin.GetType();
+        tinType.GetMethod("RemoveDeletedTriangles", members).Invoke(tin, null);
+        var points = (System.Collections.IList)tinType.GetProperty("Points", members).GetValue(tin, null);
+        var triangles = (System.Collections.IList)tinType.GetProperty("Triangles", members).GetValue(tin, null);
+        if (points.Count < 3 || points.Count > 8192 || triangles.Count == 0 || triangles.Count > 16384)
+            throw new InvalidOperationException("The native development TIN is empty or exceeds the staging limit");
+        var xyz = points.Cast<RasMapperLib.PointM>().Select(point => new[] { point.X, point.Y, point.Z }).ToArray();
+        var indices = new List<int[]>(triangles.Count);
+        foreach (object triangle in triangles)
+        {
+            Type type = triangle.GetType();
+            int a = (int)type.GetField("p0", members).GetValue(triangle);
+            int b = (int)type.GetField("p1", members).GetValue(triangle);
+            int c = (int)type.GetField("p2", members).GetValue(triangle);
+            var p = xyz[a];
+            var q = xyz[b];
+            var r = xyz[c];
+            double area = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+            indices.Add(area < 0 ? new[] { a, c, b } : new[] { a, b, c });
+        }
+        return new Dictionary<string, object> { { "points", xyz }, { "triangles", indices } };
     }
 
     private static MethodInfo ResolveSpatialIndexAddMethod()

@@ -58,6 +58,73 @@ def _ground_line(mods, name, priority, subtype="Levee", et=b"SetIfHigher", width
     return g
 
 
+
+def test_levee1_staging_requires_saved_trapezoidal_control_sections(tmp_path):
+    terrain = _terrain(tmp_path, ["only"], priorities=[0])
+    with h5py.File(terrain, "a") as f:
+        layer = _ground_line(f.create_group("Modifications"), "levee", 0)
+        layer.attrs["Type"] = np.bytes_("Levee1")
+        sections = layer.create_group("Control Cross Sections")
+        dtype = [("Mod FID", "<i4"), ("Cross Section Type", "S16")]
+        sections.create_dataset(
+            "Attributes", data=np.array([(0, b"Trapezoidal"), (0, b"Trapezoidal")], dtype=dtype),
+        )
+
+    with pytest.raises(FimUnsupportedError, match="Levee1"):
+        _terrain_mods.read_layers(terrain)
+    staged = _terrain_mods.read_layers(terrain, hecras_version="6.6", can_prepare_levee=True)
+    assert staged == [{
+        "kind": "prepared_levee", "name": "levee", "priority": 0, "release": "6.6", "features": [],
+    }]
+    with h5py.File(terrain, "a") as f:
+        f["Modifications/levee/Control Cross Sections/Attributes"][1] = (1, b"Trapezoidal")
+    with pytest.raises(FimUnsupportedError, match="saved trapezoidal"):
+        _terrain_mods.read_layers(terrain, can_prepare_levee=True)
+
+
+def test_pier_noses_use_the_stored_y_radius_and_cap_type(tmp_path):
+    terrain = _terrain(tmp_path, ["only"], priorities=[0])
+    with h5py.File(terrain, "a") as f:
+        _native_shape(f.create_group("Modifications"), "Pier", "Piers",
+                      [[10, 20, 8, 12, 888, 999, 17, 6, 0, 555, 333, 16, 7, 1, 45]])
+
+    with pytest.raises(FimUnsupportedError, match="Pier with a nose"):
+        _terrain_mods.read_layers(terrain, supported_affine_shapes=("Pier",))
+    layer, = _terrain_mods.read_layers(terrain, supported_affine_shapes=("Pier",),
+                                       can_use_pier_noses=True)
+    feature, = layer["features"]
+    assert feature["center"] == [10., 20.]
+    assert feature["top"] == {"kind": "ellipse", "length": 6.}
+    assert feature["bottom"] == {"kind": "triangle", "length": 7.}
+
+
+def test_result_backed_encroachment_needs_both_results_and_native_preparation(tmp_path):
+    terrain = _terrain(tmp_path, ["only"], priorities=[0])
+    base = tmp_path / "baseline.p01.hdf"
+    result = tmp_path / "encroached.p02.hdf"
+    base.touch()
+    with h5py.File(terrain, "a") as f:
+        layer = f.create_group("Modifications/encroachment")
+        layer.attrs["Type"] = np.bytes_("Encroachment Polygon")
+        layer.attrs["Priority"] = np.int32(0)
+        layer.attrs["BaseResultsSourceFilename"] = np.bytes_(base.name)
+        layer.attrs["ResultsSourceFilename"] = np.bytes_(result.name)
+        layer.create_dataset(
+            "Attributes", data=np.array([(b"fill", 50.0, b"SetIfHigher")], dtype=CIRCLE_DTYPE),
+        )
+
+    with pytest.raises(FimUnsupportedError, match="requires both results"):
+        _terrain_mods.read_layers(terrain, can_use_cached_encroachment=True, can_prepare_encroachment=True)
+    result.touch()
+    with pytest.raises(FimUnsupportedError, match="requires native TIN generation"):
+        _terrain_mods.read_layers(terrain, can_use_cached_encroachment=True)
+    staged = _terrain_mods.read_layers(terrain, can_use_cached_encroachment=True,
+                                        can_prepare_encroachment=True)
+    assert staged[0]["native_results"] == [base.resolve(), result.resolve()]
+    assert staged[0]["features"] == []
+
+
+
 def _polygon(mods, name, priority, gen=0, et=b"SetValue"):
     g = mods.create_group(name)
     g.attrs["Type"] = np.bytes_("Polygon")
@@ -77,6 +144,95 @@ def _circle(mods, name, priority, rotation=0.0):
     g.create_dataset("Attributes", data=np.array([(b"e", 47.75, b"SetValue")], dtype=CIRCLE_DTYPE))
     g.create_dataset("Circles", data=np.array([[5.0, 6.0, 4.0, 4.0, rotation]]))
     return g
+
+
+def _native_shape(mods, kind, dataset, rows, priority=0, mode=b"SetValue"):
+    g = mods.create_group(kind)
+    g.attrs["Type"] = np.bytes_(kind)
+    g.attrs["Priority"] = np.int32(priority)
+    g.create_dataset("Attributes", data=np.array([(b"s", 50., mode)] * len(rows), dtype=CIRCLE_DTYPE))
+    g.create_dataset(dataset, data=np.asarray(rows, dtype=np.float64))
+    return g
+
+
+def test_native_rectangle_triangle_and_body_only_pier_tables(tmp_path):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        mods = f["Modifications"]
+        _native_shape(mods, "Rectangle", "Rectangles", [[5, 6, 8, 4, 30]], priority=0)
+        _native_shape(mods, "Triangle", "Triangles", [[3, 7, 2, 3, 8, 3, 4, 9, -45]],
+                      priority=1, mode=b"SetIfHigher")
+        _native_shape(mods, "Pier", "Piers", [[9, 12, 8, 30, *([0] * 10), 15]],
+                      priority=2, mode=b"SetIfLower")
+    with pytest.raises(FimUnsupportedError, match="engine does not advertise"):
+        _terrain_mods.read_layers(hdf)
+    layers = {layer["kind"]: layer for layer in _terrain_mods.read_layers(
+        hdf, supported_affine_shapes=("Rectangle", "Triangle", "Pier"),
+    )}
+    assert layers["rectangle"]["features"] == [
+        {"elevation_type": "SetValue", "elevation": 50.0, "center": [5, 6],
+         "width": 8.0, "height": 4.0, "rotation": 30.0},
+    ]
+    assert layers["triangle"]["features"] == [
+        {"elevation_type": "SetIfHigher", "elevation": 50.0, "center": [3, 7],
+         "vertices": [[2, 3], [8, 3], [4, 9]], "rotation": -45.0},
+    ]
+    assert layers["pier"]["features"] == [
+        {"elevation_type": "SetIfLower", "elevation": 50.0, "center": [9, 12],
+         "width": 8.0, "height": 30.0, "rotation": 15.0},
+    ]
+
+
+@pytest.mark.parametrize("kind,dataset,row,mode,reason", [
+    ("Rectangle", "Rectangles", [5, 6, 8, 4, 30], b"Add", "elevation type"),
+    ("Rectangle", "Rectangles", [5, 6, 0, 4, 30], b"SetValue", "dimensions"),
+    ("Rectangle", "Rectangles", [5, 6, 8, 4, 361], b"SetValue", "rotation"),
+    ("Triangle", "Triangles", [3, 7, 2, 3, 8, 3, 4, 3, -45], b"SetValue", "degenerate"),
+    ("Triangle", "Triangles", [2, 3, 8, 3, 4, 9, -45], b"SetValue", "layout"),
+    ("Pier", "Piers", [9, 12, 8, 30, 9, 27, 4, 5, 0, 0, 0, 0, 0, 0, 0],
+     b"SetValue", "Pier with a nose"),
+    ("Tree", "Trees", [9, 12, 8, 30, 1, 12, 15, 0], b"SetValue", "rectangular trunk"),
+])
+def test_unqualified_native_shape_forms(tmp_path, kind, dataset, row, mode, reason):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        _native_shape(f["Modifications"], kind, dataset, [row], mode=mode)
+    with pytest.raises(FimUnsupportedError, match=reason):
+        _terrain_mods.read_layers(hdf, supported_affine_shapes=(kind,))
+
+
+def test_native_tree_dimensions_use_the_stored_root_width(tmp_path):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as file:
+        _native_shape(file["Modifications"], "Tree", "Trees",
+                      [[9, 12, 8, 30, 0, 12, 15, -15]], mode=b"SetIfHigher")
+    [layer] = _terrain_mods.read_layers(hdf, supported_affine_shapes=("Tree",))
+    assert layer["kind"] == "tree"
+    assert layer["features"] == [
+        {"elevation_type": "SetIfHigher", "elevation": 50.0, "center": [9, 12],
+         "diameter": 8.0, "length": 30.0, "root_length": 12.0, "root_width": 15.0, "rotation": -15},
+    ]
+
+
+def test_cached_encroachment_refuses_if_results_can_be_regenerated(tmp_path):
+    hdf = _hdf(tmp_path)
+    vertices = [[1.0, 1.0, 20.0], [5.0, 1.0, 25.0], [1.0, 5.0, 25.0]]
+    with h5py.File(hdf, "a") as file:
+        group = _native_shape(file["Modifications"], "Encroachment Polygon", "TIN Points",
+                              vertices, mode=b"SetIfHigher")
+        attributes = group["Attributes"][:1]
+        del group["Attributes"]
+        group.create_dataset("Attributes", data=attributes)
+        group.create_dataset("TIN Info", data=np.array([[0, 3, 0, 1]], dtype="<i4"))
+        group.create_dataset("TIN Triangles", data=np.array([[0, 1, 2]], dtype="<i4"))
+        group.attrs["BaseResultsSourceFilename"] = np.bytes_("base.p01.hdf")
+        group.attrs["ResultsSourceFilename"] = np.bytes_("encroachment.p01.hdf")
+    [layer] = _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
+    assert layer["kind"] == "encroachment_polygon"
+    assert layer["features"] == [{"points": vertices, "triangles": [[0, 1, 2]]}]
+    (tmp_path / "base.p01.hdf").touch()
+    with pytest.raises(FimUnsupportedError, match="requires native TIN generation"):
+        _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
 
 
 def _hdf(tmp_path, name="mods.hdf"):
@@ -412,6 +568,36 @@ def test_ground_line_without_profile_or_control_points_is_refused(tmp_path):
         _terrain_mods.read_layers(hdf)
 
 
+@pytest.mark.parametrize("version", ["6.6", "7.0.1"])
+def test_one_saved_ground_station_stages_without_terrain_sources(tmp_path, version):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        layer = _ground_line(f["Modifications"], "Constant", 0)
+        layer["Profile Info"][0] = [0, 1]
+        layer["Profile Values"][0] = [40.0, 15.0]
+
+    with pytest.raises(FimUnsupportedError, match="one stored profile station"):
+        _terrain_mods.read_layers(hdf, hecras_version=version)
+    layers = _terrain_mods.read_layers(hdf, hecras_version=version, can_use_short_ground_profiles=True)
+    assert layers[0]["features"][0]["profile"] == [[40.0, 15.0]]
+
+    with h5py.File(hdf, "a") as f:
+        f["Modifications/Constant/Profile Info"][0] = [0, 0]
+    with pytest.raises(FimUnsupportedError, match="samples the terrain"):
+        _terrain_mods.read_layers(hdf, hecras_version=version, can_use_short_ground_profiles=True)
+
+
+@pytest.mark.parametrize("version, length_units", [("6.7", "feet"), ("7.0.1", "meters")])
+def test_one_saved_ground_station_refuses_unqualified_rule_or_units(tmp_path, version, length_units):
+    hdf = _hdf(tmp_path)
+    with h5py.File(hdf, "a") as f:
+        _ground_line(f["Modifications"], "Constant", 0)["Profile Info"][0] = [0, 1]
+    with pytest.raises(FimUnsupportedError, match="one stored profile station"):
+        _terrain_mods.read_layers(
+            hdf, length_units=length_units, hecras_version=version, can_use_short_ground_profiles=True,
+        )
+
+
 def test_layer_without_attributes_is_skipped(tmp_path):
     hdf = _hdf(tmp_path)
     with h5py.File(hdf, "a") as f:
@@ -441,8 +627,8 @@ def test_bad_control_points_shared_priorities_and_unknown_types_are_refused(tmp_
         g.attrs["Type"] = np.bytes_("Pier")
         g.attrs["Priority"] = np.int32(0)
         g.create_dataset("Attributes", data=np.zeros(1, dtype=CIRCLE_DTYPE))
-    with pytest.raises(FimUnsupportedError, match="type 'Pier'"):
-        _terrain_mods.read_layers(hdf)
+    with pytest.raises(FimUnsupportedError, match="unexpected Piers layout"):
+        _terrain_mods.read_layers(hdf, supported_affine_shapes=("Pier",))
 
 
 def test_types_ras_mapper_ignores_are_skipped(tmp_path, caplog):
@@ -528,6 +714,115 @@ def _capture_request(monkeypatch):
 
     monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
     return captured
+
+
+def _gzip_layer_tables(layer):
+    for name in list(layer):
+        data = layer[name][()]
+        del layer[name]
+        layer.create_dataset(name, data=data, compression="gzip")
+
+
+@pytest.mark.parametrize("version", ["6.6", "7.0.1"])
+def test_export_stages_duplicate_channels_and_omits_singletons(tmp_path, monkeypatch, version):
+    import rasterio
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0])
+    crs = rasterio.crs.CRS.from_epsg(2275)
+    with rasterio.open(tmp_path / "T.only.tif", "r+") as source:
+        source.crs = crs
+    clean = [(0., 0.), (20., 10.), (75., 15.)]
+    lines = [[*clean[:i + 1], clean[i], *clean[i + 1:]] for i in range(3)]
+    with h5py.File(hdf, "a") as f:
+        f.attrs["Projection"] = np.bytes_(crs.to_wkt())
+        layer = _ground_line(f.create_group("Modifications"), "Stream", 0, subtype="Channel", et=b"SetIfLower",
+                             lines=[*lines, [clean[0]], [clean[-1]]])
+        # Native stored stations can differ from the geometric length.
+        profile = [[0., 17.25], [86.75, 13.125]]
+        layer["Profile Values"][:] = np.tile(profile, (5, 1))
+        layer["Profile Info"][4] = [10, 0]
+        _gzip_layer_tables(layer)
+    _v2_engine(monkeypatch)
+    captured = _capture_request(monkeypatch)
+    with pytest.raises(_Stop):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=version)
+    staged, = captured["modification_layers"]
+    assert len(staged["features"]) == 3
+    for feature in staged["features"]:
+        assert feature["points"] == [list(xy) for xy in clean]
+        assert feature["profile"] == profile
+
+
+@pytest.mark.parametrize("case", [
+    "no opt in", "meters", "6.7", "levee", "named", "controls", "contiguous",
+    "three stations", "all coincident", "two duplicates", "metric CRS",
+])
+def test_ground_vertex_normalization_refuses_unqualified_inputs(tmp_path, case):
+    from rasterio.crs import CRS
+
+    hdf = _hdf(tmp_path)
+    line = [(0., 0.), (15., 5.), (15., 5.), (30., 30.)]
+    if case == "all coincident":
+        line = [line[0]] * 2
+    if case == "two duplicates":
+        line.insert(1, line[0])
+    with h5py.File(hdf, "a") as f:
+        f.attrs["Projection"] = np.bytes_(CRS.from_epsg(26915 if case == "metric CRS" else 2275).to_wkt())
+        layer = _ground_line(f["Modifications"], "S", 0, subtype="Levee" if case == "levee" else "Channel",
+                             et=b"SetValue", system=b"joined" if case == "named" else b"", lines=[line])
+        if case == "three stations":
+            del layer["Profile Values"]
+            layer.create_dataset("Profile Values", data=np.array([[0, 1], [5, 2], [20, 3]], np.float32))
+            layer["Profile Info"][0] = [0, 3]
+        if case != "contiguous":
+            _gzip_layer_tables(layer)
+        if case == "controls":
+            _control_point_group(layer, [[15., 5.]], [35.])
+    with pytest.raises(FimUnsupportedError, match="repeated vertex"):
+        _terrain_mods.read_layers(hdf, "meters" if case == "meters" else "feet",
+                                  "6.7" if case == "6.7" else "7.0.1",
+                                  can_normalize_ground_vertices=case != "no opt in")
+
+
+@pytest.mark.parametrize("control", [False, True])
+def test_named_66_capability_stages_only_qualified_full_export(tmp_path, monkeypatch, control):
+    import rasterio
+    from affine import Affine
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0])
+    tif = tmp_path / "T.only.tif"
+    with rasterio.open(tif, "r+") as source:
+        source.crs = rasterio.crs.CRS.from_epsg(2275)
+        source.transform = Affine(4, 0, 0, 0, -4, 1024)
+    with h5py.File(hdf, "a") as f:
+        layer = _ground_line(f.create_group("Modifications"), "Ridge", 0, system=b"R",
+                             lines=[[(0., 0.), (200., 0.)], [(203., 3.), (403., 23.)]])
+        attrs = layer["Attributes"][:]
+        attrs["Right Slope"] = attrs["Left Slope"]
+        attrs["Top Width"] = [32., 24.]
+        attrs["Transition Percent"] = .25
+        layer["Attributes"][:] = attrs
+        if control:
+            _control_point_group(layer, [[100., 0.]], [905.])
+    capability = {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"]}
+    _v2_engine(monkeypatch, {
+        "method_id": _effective_terrain.METHOD_ID_V2,
+        "request_schemas": [_effective_terrain.SCHEMA, _effective_terrain.SCHEMA_V2],
+        "hecras_versions": ENGINE_TABLE,
+        "modifications": {"hecras_version": "release", "supported": {"ground_line": {"named_system_6_6": capability}}},
+    })
+    captured = _capture_request(monkeypatch)
+    for label, native_label in [("6.6", "6.6"), ("6.7 beta  4", "6.7 Beta 4"), ("6.7 Beta 5", "6.7 Beta 5")]:
+        with pytest.raises(_Stop):
+            RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=label)
+        assert len(captured["modification_layers"][0]["features"]) == 2
+        assert captured["hecras_version"] == native_label
+    for release, bounds in [("6.7", None), ("6.7 Beta 6", None), ("6.6", [0, 0, 200, 200])]:
+        with pytest.raises(FimUnsupportedError, match="named ground line"):
+            RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release, extent=bounds)
+    _v2_engine(monkeypatch)
+    with pytest.raises(FimUnsupportedError, match="named ground line"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version="6.6")
 
 
 def test_v2_engine_receives_every_layer(tmp_path, monkeypatch):
@@ -734,6 +1029,7 @@ def _multi_ring_polygon(mods, name, rings):
 
 
 OUTER = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+OBLIQUE = [(20, 0), (31, 2), (33, 11), (22, 9), (20, 0)]
 
 
 @pytest.mark.parametrize("rings", [
@@ -759,9 +1055,146 @@ def test_multi_ring_polygons_are_refused_before_the_engine(tmp_path, rings):
     assert "'Pond'" in str(caught.value)
 
 
+@pytest.mark.parametrize("left,admitted", [(3, True), (0, False), (-1, False)])
+def test_constant_polygon_admits_only_a_strictly_contained_second_ring(tmp_path, left, admitted):
+    hdf = _hdf(tmp_path)
+    inner = [(left, 3), (6, 3), (6, 6), (left, 6), (left, 3)]
+    with h5py.File(hdf, "a") as file:
+        _multi_ring_polygon(file["Modifications"], "Pad", [OUTER, inner])
+    if admitted:
+        [layer] = _terrain_mods.read_layers(hdf, can_use_nested_polygon_holes=True)
+        assert layer["features"][0]["rings"] == [[[float(x), float(y)] for x, y in OUTER]]
+    else:
+        with pytest.raises(FimUnsupportedError, match="multi-ring polygon") as caught:
+            _terrain_mods.read_layers(hdf, can_use_nested_polygon_holes=True)
+        assert caught.value.reason == _terrain_mods.MULTI_RING_POLYGON
+
+
 def test_single_ring_polygon_is_still_staged(tmp_path):
     hdf = _hdf(tmp_path)
     with h5py.File(hdf, "a") as f:
         _multi_ring_polygon(f["Modifications"], "Pad", [OUTER])
     [layer] = _terrain_mods.read_layers(hdf, length_units="feet")
     assert layer["kind"] == "polygon" and len(layer["features"][0]["rings"]) == 1
+
+
+def _disjoint_polygon_terrain(tmp_path, rings):
+    import rasterio
+    from affine import Affine
+
+    hdf = _terrain(tmp_path, ["only"], priorities=[0])
+    with rasterio.open(tmp_path / "T.only.tif", "r+") as src:
+        src.crs = rasterio.crs.CRS.from_epsg(2275)
+        src.transform = Affine(4, 0, 0, 0, -4, 1024)
+    with h5py.File(hdf, "a") as f:
+        layer = _multi_ring_polygon(f.create_group("Modifications"), "Ground", rings)
+        _gzip_layer_tables(layer)
+    return hdf
+
+
+@pytest.mark.parametrize("release", ["6.6", "7.0.1"])
+@pytest.mark.parametrize("capability,other", [
+    ("disjoint_rectangles", [(20, 0), (20, 10), (30, 10), (30, 0), (20, 0)]),
+    ("disjoint_rectangle_parallelogram", OBLIQUE),
+])
+def test_full_export_stages_disjoint_parts_as_two_ordered_features(
+        tmp_path, monkeypatch, release, capability, other):
+    hdf = _disjoint_polygon_terrain(tmp_path, [OUTER, other])
+    polygon_capabilities = {capability: {"releases": ["6.6", "7.0.1"]}}
+    _v2_engine(monkeypatch, {
+        "method_id": _effective_terrain.METHOD_ID_V2,
+        "request_schemas": [_effective_terrain.SCHEMA, _effective_terrain.SCHEMA_V2],
+        "hecras_versions": ENGINE_TABLE,
+        "modifications": {"hecras_version": "release", "supported": {
+            "polygon": polygon_capabilities}},
+    })
+    captured = _capture_request(monkeypatch)
+    with pytest.raises(_Stop):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release)
+    a, b = captured["modification_layers"][0]["features"]
+    assert a["rings"] == [[list(p) for p in OUTER]]
+    assert b["rings"] == [[list(p) for p in (OUTER[0], *other[1:], OUTER[0])]]
+    read = RasFim.read_terrain_modifications(hdf, hecras_version=release)
+    assert read["status"] == "staged" and read["layers"] == captured["modification_layers"]
+    assert RasFim.read_terrain_modifications(hdf, hecras_version="7.0.2")["refusal_reason"] == (
+        _terrain_mods.MULTI_RING_POLYGON
+    )
+    polygon_capabilities[capability]["releases"].remove(release)
+    if capability == "disjoint_rectangle_parallelogram":
+        polygon_capabilities["disjoint_rectangles"] = {"releases": [release]}
+    assert RasFim.read_terrain_modifications(hdf, hecras_version=release)["refusal_reason"] == (
+        _terrain_mods.MULTI_RING_POLYGON
+    )
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release)
+    polygon_capabilities[capability]["releases"].append(release)
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release, extent=[0, 0, 100, 100])
+    with h5py.File(hdf, "a") as f:
+        group = f["Modifications/Ground"]
+        group.create_dataset("Profile Info", data=[[0, 2]])
+        group.create_dataset("Profile Values", data=[[0., 40.5], [40., 40.5]])
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release)
+    with h5py.File(hdf, "a") as f:
+        group = f["Modifications/Ground"]
+        del group["Profile Info"], group["Profile Values"]
+        points = group["Polygon Points"][:]
+        del group["Polygon Points"]
+        group.create_dataset("Polygon Points", data=points)
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon"):
+        RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release)
+
+
+@pytest.mark.parametrize("other,station,elevation,admitted", [
+    (OBLIQUE, 222., 915., True),
+    (OBLIQUE, np.nextafter(np.float32(222), np.float32(np.inf)), 915., False),
+    (OBLIQUE, 222., 916., False),
+    (OUTER, 222., 915., False),
+], ids=["matching-dormant-profile", "incorrect-station", "incorrect-elevation", "two-rectangles"])
+def test_disjoint_polygon_requires_a_matching_dormant_profile(tmp_path, other, station, elevation, admitted):
+    first = [(0, 0), (222, 0), (222, 146), (0, 146), (0, 0)]
+    second = [(x + 240, y) for x, y in other]
+    hdf = _disjoint_polygon_terrain(tmp_path, [first, second])
+    with h5py.File(hdf, "a") as f:
+        group = f["Modifications/Ground"]
+        _set_attr(group, "Elevation Value", 915.)
+        group.create_dataset("Profile Info", data=[[0, 5]], dtype=np.int32, compression="gzip")
+        group.create_dataset(
+            "Profile Values", data=[[0., elevation], [station, elevation], [368., elevation],
+                                    [590., elevation], [736., elevation]], dtype=np.float32, compression="gzip",
+        )
+    options = {
+        "can_use_disjoint_rectangles": True,
+        "can_use_disjoint_rectangle_parallelogram": True,
+        "ground_vertex_source": tmp_path / "T.only.tif",
+    }
+    if admitted:
+        [layer] = _terrain_mods.read_layers(hdf, **options)
+        a, b = layer["features"]
+        assert a["profile"] == b["profile"] == []
+        assert a["elevation"] == b["elevation"] == 915.
+    else:
+        with pytest.raises(FimUnsupportedError, match="multi-ring polygon") as caught:
+            _terrain_mods.read_layers(hdf, **options)
+        assert caught.value.reason == _terrain_mods.MULTI_RING_POLYGON
+
+
+@pytest.mark.parametrize("rings", [
+    [OUTER, [(20, 0), (31, 2), (33.0000001, 11), (22, 9), (20, 0)]],
+    [OUTER, [(20, 0), (30, 10), (25, 15), (15, 5), (20, 0)]],
+    [OUTER, [(10, 0), (21, 2), (23, 11), (12, 9), (10, 0)]],
+    [OUTER, [(9, 0), (20, 2), (22, 11), (11, 9), (9, 0)]],
+    [OUTER, [(20, 0), (22, 2), (23, 3), (21, 1), (20, 0)]],
+    [OUTER, [OBLIQUE[i] for i in (0, 2, 1, 3, 4)]],
+    [OUTER, OBLIQUE[:-1]],
+    [OBLIQUE, OUTER],
+], ids=["unequal-opposite-edges", "rotated-rectangle", "touching", "overlapping",
+        "degenerate", "self-intersecting", "open", "reversed-part-order"])
+def test_rectangle_parallelogram_admission_refuses_other_geometries(tmp_path, rings):
+    hdf = _disjoint_polygon_terrain(tmp_path, rings)
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon") as caught:
+        _terrain_mods.read_layers(
+            hdf, can_use_disjoint_rectangle_parallelogram=True, ground_vertex_source=tmp_path / "T.only.tif",
+        )
+    assert caught.value.reason == _terrain_mods.MULTI_RING_POLYGON
