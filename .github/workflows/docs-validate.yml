@@ -17,6 +17,9 @@ on:
       - '.claude/**'
       - 'mkdocs.yml'
       - 'scripts/mkdocs_mapping_redirect.py'
+      - 'scripts/validate_engine_receipts.py'
+      - 'engine-equivalence-interim.md'
+      - 'tests/test_engine_validation.py'
       - 'tests/test_mapping_docs_redirects.py'
       - '.github/workflows/docs-validate.yml'
   workflow_dispatch:
@@ -62,6 +65,11 @@ jobs:
           pip install --upgrade pip
           pip install -r docs/requirements-docs.txt pytest
           CI=1 pip install -e .
+
+      - name: Validate engine equivalence receipts
+        run: |
+          python scripts/validate_engine_receipts.py --check
+          python -m pytest tests/test_engine_validation.py -m "not real_ras" -q
 
       - name: Validate notebook inventory
         run: |

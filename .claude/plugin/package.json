@@ -27,6 +27,7 @@
     "ras-terrain",
     "taudem-fast",
     "taudem-fast-validation",
+    "ras-engine-validation",
     "ras-hms-integration",
     "ras-consequences"
   ]
