@@ -61,7 +61,6 @@ logger = get_logger(__name__)
 PathLike = Union[str, Path]
 
 _BLOCKS = "Results/Unsteady/Output/Output Blocks"
-_MONTHS = {m: i + 1 for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
 
 #: HEC regular-interval names native writes in DSS6 files, by interval seconds.
 _INTERVALS = {
@@ -115,10 +114,10 @@ def _text(value: Any) -> str:
 
 
 def _parse_stamp(raw: Any) -> np.datetime64:
-    day, clock = _text(raw).strip().upper().split(" ")
-    return np.datetime64(
-        f"{int(day[5:9]):04d}-{_MONTHS[day[2:5]]:02d}-{int(day[:2]):02d}T{clock}", "s"
-    )
+    """Parse an HDF time stamp; end-of-day ``24:00:00``/``2400`` is the next day's midnight."""
+    from ..hdf._stored_data import _observation_datetime
+
+    return np.datetime64(_observation_datetime(_text(raw)), "s")
 
 
 def _interval_name(times: np.ndarray) -> str:
@@ -260,32 +259,26 @@ class RasDssPlanExport:
     ) -> pd.DataFrame:
         """Write the derived records into an existing DSS file (the run-folder copy).
 
-        Parameters
-        ----------
-        plan_hdf:
-            Plan HDF holding the solve's ``Output Blocks``.
-        dss_file:
-            Existing DSS6 or DSS7 file. It is never created, and other F parts and
-            same-F records this export does not produce are left untouched.
-        f_part:
-            F part override; default is the plan Short Identifier.
-        families:
-            Subset of ``FAMILIES``.
-        allow_unverified:
-            Permit a DSS version whose output was not measured against native
-            (DSS7 for 1D hydrograph records).
+        Args:
+            plan_hdf: Plan HDF holding the solve's ``Output Blocks``.
+            dss_file: Existing DSS6 or DSS7 file. It is never created, and other
+                F parts and same-F records this export does not produce are left
+                untouched.
+            f_part: F part override; default is the plan Short Identifier.
+            families: Subset of ``FAMILIES``; default is all of them.
+            allow_unverified: Permit a DSS version whose output was not measured
+                against native (DSS7 for 1D hydrograph records).
 
-        Returns
-        -------
-        pandas.DataFrame
-            One row per record written: ``pathname``, ``family``, ``status``.
+        Returns:
+            pandas.DataFrame: One row per record written, with columns
+                ``pathname``, ``family`` and ``status``.
 
-        Raises
-        ------
-        FileNotFoundError
-            ``dss_file`` does not exist.
-        ras_commander_fast_dss.exceptions.DssLockedError
-            HEC software holds the file.
+        Raises:
+            FileNotFoundError: ``dss_file`` does not exist.
+            ValueError: The DSS version is unverified and ``allow_unverified`` is
+                False, or the plan HDF data cannot be mapped to DSS records.
+            ras_commander_fast_dss.exceptions.DssLockedError: HEC software holds
+                the file.
         """
         dc = _fast_dss()
         dss_path = Path(dss_file)
@@ -342,12 +335,25 @@ class RasDssPlanExport:
         ``data_type``, interval, record type and dtype. Native records of the plan
         F part that this release does not derive are reported as ``not_derived``.
 
-        Returns a DataFrame with ``COMPARISON_COLUMNS``; ``status`` is one of
-        ``match``, ``mismatch``, ``missing_native`` (derived block, not in native),
-        ``missing_derived`` (native block of a derived record that the export did
-        not produce), ``stale_preexisting`` (native block identical to ``pre_run_dss``,
-        left by an earlier run) or ``not_derived`` (native record this release does
-        not derive). ``pre_run_dss`` is the native file as it was before the run.
+        Args:
+            plan_hdf: Plan HDF holding the solve's ``Output Blocks``.
+            native_dss: DSS file written by the native HEC-RAS run. It is only read.
+            f_part: F part override; default is the plan Short Identifier.
+            families: Subset of ``FAMILIES``; default is all of them.
+            work_dir: Existing folder for the scratch DSS file; default is the
+                system temporary folder.
+            pre_run_dss: The native file as it was before the run, used to
+                identify records left by an earlier run.
+
+        Returns:
+            pandas.DataFrame: One row per DSS block, with ``COMPARISON_COLUMNS``.
+                ``status`` is one of ``match``, ``mismatch``, ``missing_native``
+                (derived block, not in native), ``missing_derived`` (native block
+                of a derived record that the export did not produce),
+                ``stale_preexisting`` (native block identical to ``pre_run_dss``,
+                left by an earlier run) or ``not_derived`` (native record this
+                release does not derive). ``max_abs_diff`` is NaN when every
+                unequal pair has a non-finite value.
         """
         dc = _fast_dss()
         native_path = Path(native_dss)

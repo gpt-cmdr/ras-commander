@@ -27,6 +27,7 @@ fd = pytest.importorskip("ras_commander_fast_dss")
 
 from ras_commander.dss._backend import native_feature
 from ras_commander.dss.RasDssPlanExport import RasDssPlanExport as X
+from ras_commander.dss.RasDssPlanExport import _parse_stamp
 
 pytestmark = pytest.mark.skipif(
     not native_feature("write_batch"), reason="ras-commander-fast-dss with write_batch not installed"
@@ -120,6 +121,34 @@ def test_derive_refuses_unknown_units_and_irregular_axis(tmp_path):
         X.derive_records(hdf2)
 
 
+@pytest.mark.parametrize("clock", ["24:00:00", "2400"])
+@pytest.mark.parametrize(
+    ("day", "expected"),
+    [
+        ("01SEP1998", "1998-09-02T00:00:00"),
+        ("30SEP1998", "1998-10-01T00:00:00"),
+        ("28FEB2000", "2000-02-29T00:00:00"),
+        ("31DEC1999", "2000-01-01T00:00:00"),
+    ],
+)
+def test_parse_stamp_end_of_day_rolls_to_next_day(day, expected, clock):
+    stamp = _parse_stamp(f"{day} {clock}".encode())
+    assert stamp == np.datetime64(expected, "s")
+    assert stamp.dtype == np.dtype("datetime64[s]")
+
+
+def test_derive_records_end_of_day_stamps_keep_axis_regular(tmp_path):
+    hdf = _plan_hdf(tmp_path / "p.hdf", nrows=4)
+    stamps = [b"31DEC1999 23:00:00", b"31DEC1999 24:00:00", b"01JAN2000 01:00:00", b"01JAN2000 02:00:00"]
+    with h5py.File(hdf, "a") as f:
+        ts = f["Results/Unsteady/Output/Output Blocks/DSS Hydrograph Output/Unsteady Time Series"]
+        ts["Time Date Stamp"][...] = np.array(stamps, dtype="S19")
+    expected = np.datetime64("1999-12-31T23:00:00", "s") + np.arange(4).astype("timedelta64[h]")
+    records = X.derive_records(hdf)
+    assert len(records) == 4 and all("//1HOUR/" in r["pathname"] for r in records)
+    assert all(np.array_equal(r["write"]["times"], expected) for r in records)
+
+
 def test_unknown_family_refused(tmp_path):
     with pytest.raises(ValueError, match="unknown record families"):
         X.derive_records(_plan_hdf(tmp_path / "p.hdf"), families=["profile"])
@@ -135,6 +164,33 @@ def test_export_round_trip_dss6_bit_equal(tmp_path):
     assert set(report["status"]) == {"written"} and len(report) == 4
     table = X.compare_native(hdf, dss)
     assert set(table["status"]) == {"match"}, table.to_string()
+
+
+def test_compare_native_max_abs_diff_contract(tmp_path):
+    """0.0 without unequal values, the finite maximum otherwise, NaN with no finite unequal pair."""
+    hdf = _plan_hdf(tmp_path / "p.hdf")
+    dss = _dss(tmp_path / "p.dss", 6)
+    X.export(hdf, dss)
+    changed = []
+    for record in X.derive_records(hdf):
+        if record["variable"] != "FLOW":
+            continue
+        values = record["write"]["values"].copy()
+        values[3] = np.nan  # raw=True stores the NaN bits instead of the HEC missing marker
+        if "/90.5/" in record["pathname"]:
+            values[4] += 2.0
+        changed.append({**record["write"], "values": values, "raw": True})
+    fd.write_batch(dss, changed, version=6)
+    table = X.compare_native(hdf, dss)
+
+    def rows(station, c_part):
+        return table[table["pathname"].str.contains(f"/{station}/{c_part}/", regex=False)]
+
+    assert (rows("100", "STAGE")["max_abs_diff"] == 0.0).all()
+    nonfinite = rows("100", "FLOW")
+    assert nonfinite["n_diff"].tolist() == [1] and nonfinite["max_abs_diff"].isna().all()
+    mixed = rows("90.5", "FLOW")
+    assert mixed["n_diff"].tolist() == [2] and mixed["max_abs_diff"].tolist() == [2.0]
 
 
 def test_export_never_creates_a_file(tmp_path):

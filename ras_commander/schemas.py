@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.42"
+SCHEMA_VERSION = "1.43"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -2338,7 +2338,7 @@ DATAFRAME_SCHEMAS["dss_plan_export_comparison"] = {
             ("status", "str", "match, mismatch, missing_native, missing_derived, stale_preexisting or not_derived."),
             ("n_values", "int64", "Stored values in the native block (0 when there is no native block compared)."),
             ("n_diff", "int64", "Values that are not bit-equal (missing markers compare equal to each other)."),
-            ("max_abs_diff", "float64", "Largest absolute difference among finite unequal values (0.0 when none)."),
+            ("max_abs_diff", "float64", "Largest absolute difference among unequal pairs where both values are finite; 0.0 when no compared values are unequal, NaN when every unequal pair has a non-finite value. HEC missing markers are compared as the finite values stored."),
             ("detail", "str", "Semicolon-separated reasons for a mismatch, empty otherwise."),
         )
     ],
