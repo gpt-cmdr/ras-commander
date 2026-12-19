@@ -1212,7 +1212,7 @@ def test_actual_watchdog_python_child_handshake_and_exact_cleanup(monkeypatch, t
     try:
         identity = rascontrol_module._spawn_watchdog(
             parent_pid=rascontrol_module.os.getpid(), ras_pid=absent_ras_pid,
-            ras_create_time=1.0, max_runtime=1.0, lock_file_path=lock_file,
+            ras_create_time=1.0, max_runtime=600.0, lock_file_path=lock_file,
         )
         assert identity is not None and identity.complete
         records = list(tmp_path.glob("*.identity.json"))
@@ -1233,10 +1233,80 @@ def test_actual_watchdog_python_child_handshake_and_exact_cleanup(monkeypatch, t
         if identity is not None and identity.complete:
             assert rascontrol_module._terminate_watchdog(identity).safe is True
         # Also reap a Windows venv launcher after its actual worker exits. If
-        # identity could not be proved, allow only the worker's own one-second
-        # timeout (observed at its five-second tick); never signal an unknown PID.
+        # identity could not be proved, the worker exits by itself once its lock
+        # file is gone; never signal an unknown PID. The wait ends at that exit,
+        # and its limit only keeps a hung worker from blocking the test run.
+        lock_file.unlink(missing_ok=True)
         for process in launched:
-            process.wait(timeout=7)
+            process.wait(timeout=300)
+
+
+class _HandshakeClock:
+    """Clock advanced only by ``sleep``, so no real time passes."""
+
+    def __init__(self, on_sleep=None):
+        self.now, self.on_sleep = 1000.0, on_sleep
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(self.now - 1000.0)
+
+
+def _spawn_with_fake_worker(monkeypatch, tmp_path, *, clock, exit_code, max_runtime):
+    launched = {}
+
+    class FakePopen:
+        pid = rascontrol_module.os.getpid()
+
+        def __init__(self, argv, **kwargs):
+            launched["identity_file"] = Path(argv[argv.index("--identity-file") + 1])
+
+        @staticmethod
+        def poll():
+            return exit_code
+
+    monkeypatch.setattr(rascontrol_module.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(rascontrol_module, "time", clock)
+    proved = rascontrol_module._WatchdogIdentity(99, 123.0, "python.exe")
+    monkeypatch.setattr(
+        rascontrol_module, "_read_watchdog_worker_identity", lambda *a, **k: proved
+    )
+    clock.launched = launched
+    identity = rascontrol_module._spawn_watchdog(
+        parent_pid=rascontrol_module.os.getpid(), ras_pid=2147483647,
+        ras_create_time=1.0, max_runtime=max_runtime,
+        lock_file_path=tmp_path / "handshake.lock",
+    )
+    return identity, proved
+
+
+def test_watchdog_handshake_waits_for_a_slow_worker_start(monkeypatch, tmp_path):
+    """A worker that needs 60 s to start is still proved, not refused."""
+    def publish(elapsed):
+        if elapsed >= 60.0:
+            clock.launched["identity_file"].write_text("{}", encoding="utf-8")
+
+    clock = _HandshakeClock(publish)
+    identity, proved = _spawn_with_fake_worker(
+        monkeypatch, tmp_path, clock=clock, exit_code=None, max_runtime=600.0
+    )
+    assert identity == proved
+
+
+@pytest.mark.parametrize("exit_code, max_runtime, waited", [(2, 600.0, 0.0), (None, 30.0, 30.0)])
+def test_watchdog_handshake_fails_on_worker_exit_or_runtime_limit(
+    monkeypatch, tmp_path, exit_code, max_runtime, waited
+):
+    clock = _HandshakeClock()
+    identity, _ = _spawn_with_fake_worker(
+        monkeypatch, tmp_path, clock=clock, exit_code=exit_code, max_runtime=max_runtime
+    )
+    assert identity is not None and not identity.complete
+    assert clock.now - 1000.0 == pytest.approx(waited)
 
 
 def test_watchdog_cleanup_never_signals_reused_pid(monkeypatch):
