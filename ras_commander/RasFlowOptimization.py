@@ -1190,7 +1190,8 @@ class RasFlowOptimization:
             if len(parts) < 2:
                 return ""
             date_part = parts[0]
-            time_part = parts[1].zfill(4)
+            # HHMM or HH:MM (both are written by HEC-RAS).
+            time_part = parts[1].replace(":", "").zfill(4)
             day = date_part[:2]
             month = date_part[2:5].title()
             year = date_part[5:]

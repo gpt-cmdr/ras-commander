@@ -7,18 +7,21 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### 0.127.0 — 2026-12-14
+### Unreleased
 
-- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
-  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
-  connectivity, and retries the affected plan once after validating the repair.
-  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
-  needed by the precompute and executor images. The two affected Muncie plan 04
-  runs under Wine reproduced the expected 289-step flow hydrographs byte for
-  byte. The rebuilt precompute image handed off successfully to the native Linux
-  solver for those cases, a control without reference lines, and Bald Eagle with
-  a 6.6 geometry HDF.
-
+- **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
+  When RasProcess fails while writing the geometry or event conditions, for
+  example gridded DSS precipitation in a project with no projection, HEC-RAS
+  6.4.1 leaves a partial plan HDF whose compute messages are the only record
+  of the cause (`Error: No projection set, so HEC-RAS cannot reproject these
+  DSS rasters. ...`, then `Error processing event conditions`). The console
+  log and `.bco` file do not contain it, so a failed run reported only a
+  partial plan HDF. The error lines of those messages are now returned in
+  `execution_details["preprocess_errors"]`, appended to `failure_detail`
+  (`ComputeResult.failure_reason`) and logged at ERROR, and
+  `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
+  `result_completion` stage. Only runs that already failed are affected.
+  `ResultsParser.preprocessing_failure()` extracts them.
 
 - **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
   exits 4 when it admits and solves a plan but does not produce an output the
@@ -41,6 +44,25 @@ alone does not identify a development checkout.
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
+
+- **The Controller watchdog no longer refuses a run on a loaded host.**
+  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
+  start and identify itself, and otherwise did not start the computation. It
+  now waits until the watchdog identifies itself or exits, within
+  `max_runtime`. A watchdog that exits early is reported at once with its exit
+  status.
+
+### 0.127.0 — 2026-12-14
+
+- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
+  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
+  connectivity, and retries the affected plan once after validating the repair.
+  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
+  needed by the precompute and executor images. The two affected Muncie plan 04
+  runs under Wine reproduced the expected 289-step flow hydrographs byte for
+  byte. The rebuilt precompute image handed off successfully to the native Linux
+  solver for those cases, a control without reference lines, and Bald Eagle with
+  a 6.6 geometry HDF.
 
 - **`validate_unsteady_results()` no longer fails a run when no inflow
   hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
