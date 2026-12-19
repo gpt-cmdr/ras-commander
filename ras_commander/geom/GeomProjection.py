@@ -16,7 +16,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from .._ras_text import _write_ras_text, _write_ras_xml
+from .._ras_text import (
+    _normalize_ras_newlines,
+    _publish_ras_bytes,
+    _write_ras_text,
+    _write_ras_xml,
+)
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from ..fast_hdf import read_typed, release_native_sessions, reraise_required
@@ -749,25 +754,59 @@ class GeomProjection:
         return project_folder.name
 
     @staticmethod
+    def _destination_projection_path(
+        project_folder: Path,
+        project_name: str,
+        projection_filename: Optional[str],
+        subfolder: Optional[str] = "Projection",
+    ) -> Path:
+        """Return a projection path inside the project that is safe to write.
+
+        Raises:
+            ValueError: The path is outside the project folder, is a folder, or
+                names a HEC-RAS project file (which shares the ``.prj`` suffix).
+        """
+        projection_dir = project_folder / subfolder if subfolder else project_folder
+        filename = projection_filename or f"{project_name}_Projection.prj"
+        if not filename.lower().endswith(".prj"):
+            filename = f"{filename}.prj"
+        projection_path = projection_dir / filename
+        # Compare real locations so a junction cannot lead outside the project.
+        if not projection_path.resolve().is_relative_to(project_folder.resolve()):
+            raise ValueError(
+                f"Projection file must be inside the project folder: {projection_path}"
+            )
+        if projection_path.is_dir():
+            raise ValueError(f"Projection path is a folder: {projection_path}")
+        if projection_path.exists() and b"Proj Title=" in projection_path.read_bytes():
+            raise ValueError(
+                "Projection file would overwrite the HEC-RAS project file "
+                f"{projection_path.name}; choose another projection_filename"
+            )
+        return projection_path
+
+    @staticmethod
+    def _projection_bytes(destination_crs: Any) -> bytes:
+        """Return the ESRI WKT1 ``.prj`` content for a CRS."""
+        wkt = destination_crs.to_wkt(version="WKT1_ESRI")
+        if not wkt:
+            raise ValueError("CRS cannot be written as ESRI WKT1")
+        return _normalize_ras_newlines(wkt).encode("utf-8")
+
+    @staticmethod
     def _write_destination_projection(
         project_folder: Path,
         project_name: str,
         destination_crs: Any,
         *,
         projection_filename: Optional[str],
-        subfolder: Optional[str] = "Projection",
     ) -> Path:
-        projection_dir = project_folder / subfolder if subfolder else project_folder
-        filename = projection_filename or f"{project_name}_Projection.prj"
-        if not filename.lower().endswith(".prj"):
-            filename = f"{filename}.prj"
-        projection_path = projection_dir / filename
-        projection_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_ras_text(
-            projection_path,
-            destination_crs.to_wkt(version="WKT1_ESRI"),
-            encoding="utf-8",
+        projection_path = GeomProjection._destination_projection_path(
+            project_folder, project_name, projection_filename
         )
+        content = GeomProjection._projection_bytes(destination_crs)
+        projection_path.parent.mkdir(parents=True, exist_ok=True)
+        _publish_ras_bytes(projection_path, content)
         return projection_path
 
     @staticmethod

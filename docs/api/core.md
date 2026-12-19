@@ -1158,15 +1158,21 @@ is absent. HEC-RAS requires this projection for spatial inputs such as gridded
 precipitation. The projection accepts a `pyproj.CRS`, an EPSG code, WKT text, or
 a `.prj` path. The method refreshes `rasmap_df` and `project_crs`.
 
+Pass the coordinate system that the project's existing coordinates already use.
+The `.prj` must stay inside the project folder and cannot replace the HEC-RAS
+project file, which has the same suffix. If the update fails, both files keep
+their previous content.
+
 ```python
 from ras_commander import RasMap, init_ras_project
 
 ras = init_ras_project(project_folder, "7.0")
-prj = RasMap.set_project_projection(ras.project_crs or "EPSG:5070", ras_object=ras)
+# The verified coordinate system of this project's geometry and terrain.
+prj = RasMap.set_project_projection("EPSG:2271", ras_object=ras)
 ```
 
 The method does not transform geometry. To move a project to a new coordinate
-system, use `GeomProjection.reproject_project()`.
+system, use `GeomProjection.reproject_model_geometry()`.
 
 #### Geometry HDF Layer Associations
 
