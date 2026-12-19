@@ -7,7 +7,7 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### 0.127.0 — 2026-12-14
+### Unreleased
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
@@ -21,7 +21,10 @@ alone does not identify a development checkout.
   (`ComputeResult.failure_reason`) and logged at ERROR, and
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
+  `ResultsParser.preprocessing_failure()` extracts them and leaves out known
+  warnings, such as the 2D bridge rating-curve banner.
+
+### 0.127.0 — 2026-12-14
 
 - **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
   RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
