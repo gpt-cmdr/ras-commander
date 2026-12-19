@@ -123,7 +123,7 @@ class CustomBuildPy(build_py):
 
 setup(
     name="ras-commander",
-    version="0.126.0",
+    version="0.127.0",
     packages=find_packages(include=['ras_commander', 'ras_commander.*']),
     include_package_data=True,
     package_data={
@@ -148,15 +148,39 @@ setup(
     python_requires='>=3.10',
     author="William M. Katzenmeyer, P.E., C.F.M.",
     author_email="info@clbengineering.com",
-    description="A Python library for automating HEC-RAS 6.x operations",
+    description="A Python library for automating HEC-RAS 5.x-7.x operations",
     long_description=open('README.md').read(),
     long_description_content_type="text/markdown",
     url="https://github.com/gpt-cmdr/ras-commander",
+    license="MIT",
+    # Ship the MIT license and third-party notices in the wheel's .dist-info/licenses.
+    license_files=[
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "ras_commander/fim/THIRD_PARTY_NOTICES.md",
+    ],
+    classifiers=[
+        "Development Status :: 4 - Beta",
+        "Intended Audience :: Science/Research",
+        "Intended Audience :: Developers",
+        "Operating System :: Microsoft :: Windows",
+        "Operating System :: POSIX :: Linux",
+        "Operating System :: MacOS",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Topic :: Scientific/Engineering",
+        "Topic :: Scientific/Engineering :: Hydrology",
+        "Topic :: Scientific/Engineering :: GIS",
+    ],
     project_urls={
         "Documentation": "https://rascommander.info/ras/",
         "AI Agent Guide": "https://rascommander.info/ras/llms.txt",
         "Citation": "https://rascommander.info/ras/cite/",
         "Changelog": "https://rascommander.info/ras/development/release-notes/",
+        "Issue Tracker": "https://github.com/gpt-cmdr/ras-commander/issues",
         "Source": "https://github.com/gpt-cmdr/ras-commander",
     },
     cmdclass={

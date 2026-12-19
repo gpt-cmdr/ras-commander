@@ -4,7 +4,8 @@ HEC Monolith Downloader
 Replicates dssrip2's monolith installation approach.
 Downloads HEC Monolith JARs and native libraries from HEC Nexus repository.
 
-Based on: https://github.com/mkoohafkan/dssrip2
+Based on: https://github.com/mkoohafkan/dssrip2 (MIT License, Copyright (c) 2023
+dssrip2 authors). See THIRD_PARTY_NOTICES.md in the repository root for the full notice.
 """
 
 import os

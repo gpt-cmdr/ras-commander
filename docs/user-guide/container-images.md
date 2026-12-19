@@ -21,21 +21,22 @@ with each image. Releases 6.0 and earlier also require the
 
 ## Published images
 
-The current image release uses tag **`0.106.0`** in `ghcr.io/gpt-cmdr`.
+Most images use tag **`0.106.0`** in `ghcr.io/gpt-cmdr`.
+The HEC-RAS 7.0.2 Wine images use tag **`0.126.0-qual-be4c3ae`**.
 The [packaged catalog](https://github.com/gpt-cmdr/ras-commander/blob/main/ras_commander/resources/container_images.json)
 records digest-pinned OCI images and published SIFs with their SHA-256 values.
 Use `RasContainerImages` to select those identities instead of a mutable tag.
 The image release tag and the host Python package version are separate identities.
 
-Anonymous registry metadata checked **October 29, 2026**: all 29 cataloged OCI
-manifests and 23 SIF manifests were accessible, and each Wine image configuration
-declared its CPU-shim path. This availability check did not execute HEC-RAS.
+The **October 29, 2026** availability check covered the 29 OCI manifests and
+23 SIF manifests cataloged at that time. All were accessible anonymously, and
+each Wine image configuration declared its CPU-shim path.
 
 | Role | Use with | Published releases |
 | --- | --- | --- |
-| Wine preprocessing (`wine-precompute`) | `RasDocker.preprocess_plan` before a native solve | 5.0.7, 6.1, 6.5, 6.6, 7.0, 7.0.1 |
+| Wine preprocessing (`wine-precompute`) | `RasDocker.preprocess_plan` before a native solve | 5.0.7, 6.1, 6.5, 6.6, 7.0, 7.0.1, 7.0.2 |
 | Native Linux unsteady (`linux-unsteady`) | `RasDocker.compute_plan`, `RasApptainer.render_job` | 5.0.7, 6.1, 6.5, 6.6, 7.0, 7.0.1 |
-| Full Windows compute under Wine (`wine-executor`) | `RasPortableDocker`, `RasSlurm`, `RasApptainer.render_prepare_job` | 5.0, 5.0.1, 5.0.3, 5.0.4, 5.0.5, 5.0.6, 5.0.7, 6.0, 6.1, 6.2, 6.3, 6.3.1, 6.4.1, 6.5, 6.6, 7.0, 7.0.1 |
+| Full Windows compute under Wine (`wine-executor`) | `RasPortableDocker`, `RasSlurm`, `RasApptainer.render_prepare_job` | 5.0, 5.0.1, 5.0.3, 5.0.4, 5.0.5, 5.0.6, 5.0.7, 6.0, 6.1, 6.2, 6.3, 6.3.1, 6.4.1, 6.5, 6.6, 7.0, 7.0.1, 7.0.2 |
 
 For Docker, select matching preprocessing and native images:
 
@@ -54,6 +55,10 @@ Pass these references as `image=` to the respective
 published SIF and verifies its bytes against the catalog. Use the Wine executor
 SIF for preprocessing on Slurm; the Docker preprocessing controller has a different
 entry point. An OCI manifest digest and a SIF file SHA-256 identify different bytes.
+
+For a combined native solve with HEC-RAS 7.0.2, pass a matching native solver
+image as `compute_image=` to `RasDocker.run_plan()`. The catalog supplies the
+Wine preprocessing image for this release.
 
 ### Current immutable registry identities
 
@@ -79,12 +84,14 @@ controller image; its Apptainer counterpart is `wine-executor`.
 | `6.6` | `wine-executor` | `ghcr.io/gpt-cmdr/hec-ras-wine-executor_6.6@sha256:c074ae74266c8f8f7a54e0b27abe33fabb52e729fb4395f61e5e2d101a9b8219` | `oras://ghcr.io/gpt-cmdr/hec-ras-wine-executor-sif_6.6@sha256:77cee520c1c0e25afe9eeb5d5a59a4fae44198ab27db55ddf3d20c62f0a02212` |
 | `7.0` | `wine-executor` | `ghcr.io/gpt-cmdr/hec-ras-wine-executor_7.0@sha256:fd6dc9fd0b86456a4b58dc5f41da937b2be58d7a483659d10e7c6fefa1bf9963` | `oras://ghcr.io/gpt-cmdr/hec-ras-wine-executor-sif_7.0@sha256:696cf0c28a9b159416b5164f2f0e3f73d626e239c6dc1edf2e1f9e77ebb24869` |
 | `7.0.1` | `wine-executor` | `ghcr.io/gpt-cmdr/hec-ras-wine-executor_7.0.1@sha256:386092006ed2653d30f9d8576ca8ea43690330aa1b73bf82e8c4b28f53c4f427` | `oras://ghcr.io/gpt-cmdr/hec-ras-wine-executor-sif_7.0.1@sha256:24d3a879de3016971c0ffdef81523fbda27b0d15e1fd459144b022f9ab126e96` |
+| `7.0.2` | `wine-executor` | `ghcr.io/gpt-cmdr/hec-ras-wine-executor_7.0.2@sha256:83a68df78d11bc7537320aa933a0948aec135b530314c407a728159cae6fc3eb` | `oras://ghcr.io/gpt-cmdr/hec-ras-wine-executor-sif_7.0.2@sha256:a8a49fb005e394410d21a4f885ff932df453988ee087732ce7728074c4f928d8` |
 | `5.0.7` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_5.0.7@sha256:f013059b2584b2667d7b697729f034b4dc0bb27d1c2f929bfa1ac0265d1ea92f` | Use the Wine executor SIF |
 | `6.1` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_6.1@sha256:344838ddc0aae7e834f97145dcfcfd0f9d47a96f3179fd7cc54e7a8948f699ea` | Use the Wine executor SIF |
 | `6.5` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_6.5@sha256:95e418b8adc0541599e8c1b89f3903e027f20a81243f9362a752c93b4611f710` | Use the Wine executor SIF |
 | `6.6` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_6.6@sha256:1eef40777dd4a1c99a18a1a6b9ce5524ea163b45133901dbe5d38895fef99c11` | Use the Wine executor SIF |
 | `7.0` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_7.0@sha256:34f17ebb0cd6ef92ec993fd6cea8784da91556a8b83979d915cc010c264c0d12` | Use the Wine executor SIF |
 | `7.0.1` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_7.0.1@sha256:1e87099ebcf3777f0d56e4a4cb4b6501173a7d1886bee11712866da7419fc9aa` | Use the Wine executor SIF |
+| `7.0.2` | `wine-precompute` | `ghcr.io/gpt-cmdr/hec-ras-wine-precompute_7.0.2@sha256:63ac3156c4582a60418f1dc1267cb34820fd7f43d503dc1e42dd5790238614b1` | `oras://ghcr.io/gpt-cmdr/hec-ras-wine-precompute-sif_7.0.2@sha256:ca3154b546feb4e8ab5b94d9d7215b8f1b2b95b29885813ddf59dc9000ccd599` |
 | `5.0.7` | `linux-unsteady` | `ghcr.io/gpt-cmdr/hec-ras-linux-unsteady_5.0.7@sha256:000c66b174940444fcdacac5b5a1077747f8252307d5db22f4c69545726a16ba` | `oras://ghcr.io/gpt-cmdr/hec-ras-linux-unsteady-sif_5.0.7@sha256:ed1c8f8cf670e07f6f3abc69a36e39a5bb22124c575eaab940bab0718c3c5869` |
 | `6.1` | `linux-unsteady` | `ghcr.io/gpt-cmdr/hec-ras-linux-unsteady_6.1@sha256:d756ace88649c5e39805ec2737d58c91578820f7645878bf2974baa159319eaf` | `oras://ghcr.io/gpt-cmdr/hec-ras-linux-unsteady-sif_6.1@sha256:3308a2f06f1266baf394ec6c55f68d210bf6ef0065635cf37eae37aa4222ffe1` |
 | `6.5` | `linux-unsteady` | `ghcr.io/gpt-cmdr/hec-ras-linux-unsteady_6.5@sha256:eac85cb9ca2646ff6ef43ec7c8f5036e1935b97f1a6b114d18289978b5e7ecc6` | `oras://ghcr.io/gpt-cmdr/hec-ras-linux-unsteady-sif_6.5@sha256:47e249e0ec89c16f5b0bf3626129a7b602439a742e907b951e1ca61c6f433c16` |

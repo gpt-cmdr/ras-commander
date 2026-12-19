@@ -54,7 +54,7 @@ from itertools import cycle
 from numbers import Number
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import pandas as pd
 
@@ -2014,6 +2014,47 @@ class RasCmdr:
         return terminal
 
     @staticmethod
+    def _record_preprocess_failure(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach the reason HEC-RAS stopped while preparing the plan. Never raises.
+
+        When RasProcess fails while writing the geometry or event conditions
+        (for example a gridded DSS precipitation record with no project
+        projection), Ras.exe leaves a partial plan HDF whose compute messages
+        are the only record of the cause; its console output and the ``.bco``
+        file do not contain it. The error lines of messages this run wrote
+        (``ResultsParser.preprocessing_failure``) are added to
+        ``execution_details["preprocess_errors"]`` and ``failure_detail`` and
+        logged at ERROR.
+        """
+        from .results.ResultsParser import ResultsParser
+
+        messages = RasCmdr._fresh_compute_messages(
+            compute_ras, plan_number, start_time, prior_result_snapshot
+        )
+        if not messages:
+            return []
+        try:
+            failure = ResultsParser.preprocessing_failure(messages)
+        except Exception as exc:
+            logger.debug("Could not parse compute messages: %s", exc)
+            return []
+        if not failure:
+            return []
+        lines = list(failure["messages"])
+        summary = "HEC-RAS stopped while preparing the plan: " + "; ".join(lines)
+        logger.error("Plan %s: %s", RasUtils.normalize_ras_number(plan_number), summary)
+        execution_details["preprocess_errors"] = lines
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return lines
+
+    @staticmethod
     def _snapshot_data_errors(
         compute_ras: 'RasPrj', plan_number: Union[str, Number]
     ) -> Optional[tuple]:
@@ -2426,6 +2467,7 @@ class RasCmdr:
 
         - the plan HDF cannot be opened, for example a truncated file;
         - ``Plan Data/Plan Information`` is missing or is not a group;
+        - HEC-RAS 7.0.2 wrote incomplete 2D reference-line connectivity;
         - compute messages exist but have no ``Complete Process`` record;
         - the stored output clock stops short of the simulation end by more
           than one output interval.
@@ -2511,6 +2553,15 @@ class RasCmdr:
                     f"plan HDF {hdf_path.name} has no "
                     "'Plan Data/Plan Information' group (partial HDF)",
                 )
+            file_version = hdf_file.attrs.get("File Version", "")
+            if RasCmdr._ras_release_tuple(file_version) == (7, 0, 2):
+                from .geom._reference_line_connectivity import reference_line_bundle_errors
+
+                errors = reference_line_bundle_errors(hdf_file)
+                if errors:
+                    return incomplete(
+                        "reference_line_connectivity_incomplete", ". ".join(errors)
+                    )
             try:
                 evidence["simulation_window"] = (
                     RasCmdr._inspect_simulation_window(hdf_file)
@@ -3749,6 +3800,7 @@ class RasCmdr:
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
+        rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3891,14 +3943,25 @@ class RasCmdr:
                 if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
                 Rust uses native preprocessing and always computes fresh results.
-            rust_executable: fast-unsteady CLI path when engine="rust".
-                Defaults to fast-unsteady on PATH.
-            intel_libm: Optional Intel libm DLL path for the Rust child process.
-                Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
                 ``engine`` selects the unsteady solver and ``preprocess_engine``
                 the geometry preprocessor; ``engine="rust"`` runs native
                 preprocessing and cannot be combined with a non-native
                 ``preprocess_engine``.
+            rust_executable: fast-unsteady CLI path when engine="rust".
+                Defaults to fast-unsteady on PATH.
+            intel_libm: Optional Intel libm DLL path for the Rust child process.
+                Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
+            rust_accept_omitted_outputs: Output families (``"dss_output"``) or
+                ``"family/output"`` names that an ``engine="rust"`` run may
+                omit. fast-unsteady writes only the results HDF; a plan that
+                requests another output (DSS file, restart file, detailed
+                output, additional HDF variables) exits 4 and lists it in its
+                omitted-outputs record. Each listed output, and each family
+                the engine could not check, must be named here, or the run
+                fails before solving (stage ``capabilities``) or before
+                publication (stage ``omitted_outputs``). Accepted omissions
+                are logged and returned in
+                ``execution_details["omitted_outputs"]``. Default: none.
 
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
@@ -4028,11 +4091,12 @@ class RasCmdr:
             ``compute_plan`` relaunches once so HEC-RAS creates the file. In
             both forms the geometry HDF must afterwards hold
             ``Internal Faces``. If recovery fails, the result is a failure
-            whose ``failure_detail`` asks the user to run from a local NTFS
-            folder. ``execution_details["reference_line_connectivity"]``
+            whose ``failure_detail`` gives platform-specific guidance.
+            Under Wine with 7.0.2, recovery uses the isolated RAS Mapper
+            worker and verifies each 2D line before replacing the working
+            geometry HDF. ``execution_details["reference_line_connectivity"]``
             records the failure form, the first failure, the native
-            completion report, and the relaunch. ras-commander writes no
-            connectivity table itself. ``stream_callback`` receives the
+            completion report, and the relaunch. ``stream_callback`` receives the
             events of both launches. Native completion is skipped while
             another plan that uses the same geometry may be running. A
             ``max_runtime`` budget spans both launches: the first launch's
@@ -4074,6 +4138,7 @@ class RasCmdr:
             engine=engine,
             rust_executable=rust_executable,
             intel_libm=intel_libm,
+            rust_accept_omitted_outputs=rust_accept_omitted_outputs,
         )
         result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
         if (
@@ -4119,8 +4184,8 @@ class RasCmdr:
 
         After the relaunch the geometry HDF must exist with reference-line
         ``Internal Faces``. If completion or the relaunch fails, the result
-        is a failure whose detail tells the user to run from a local NTFS
-        folder. Any other failure is returned unchanged.
+        includes platform-specific guidance in its failure detail. Other
+        failures retain their original diagnostics.
         """
         from .geom import _reference_line_connectivity as _rlc
 
@@ -4152,16 +4217,22 @@ class RasCmdr:
             stem = project_path.stem
             geom_hdf = project_path.with_name(f"{stem}.g{geom_number}.hdf")
             skip_reason = None
-            if not _rlc.compute_messages_report_failure(
+            connectivity_incomplete = (details.get("completion_evidence") or {}).get(
+                "failure_reason"
+            ) == "reference_line_connectivity_incomplete"
+            if not connectivity_incomplete and not _rlc.compute_messages_report_failure(
                 project_path.parent, stem, plan_number
             ):
                 skip_reason = f"no {_rlc.SOLVER_FAILURE_SIGNATURE} compute message"
             elif _rlc.geometry_hdf_state(geom_hdf) == "present":
                 status = _rlc.reference_line_connectivity(geom_hdf)
-                if not (
-                    status["needs_native_completion"]
-                    and _rlc.is_hec_ras_7_file(status)
-                ):
+                needs_completion = status["needs_native_completion"]
+                source = ras_object if ras_object is not None else ras
+                if _rlc.uses_guarded_wine_completion(getattr(source, "ras_exe_path", None)):
+                    needs_completion = bool(_rlc.wine_reference_line_errors(
+                        geom_hdf, geom_hdf.with_suffix("")
+                    ))
+                if not (needs_completion and _rlc.is_hec_ras_7_file(status)):
                     skip_reason = (
                         f"{geom_hdf.name} needs no completion or is not a 7.x file"
                     )
@@ -4210,25 +4281,31 @@ class RasCmdr:
                 key: details.get(key)
                 for key in ("failure_stage", "failure_type", "failure_detail")
             },
-            "solver_signature": _rlc.SOLVER_FAILURE_SIGNATURE,
+            "solver_signature": None if connectivity_incomplete else _rlc.SOLVER_FAILURE_SIGNATURE,
+            "completion_evidence_triggered": connectivity_incomplete,
             "relaunched": False,
         }
 
         def _guided_failure(base_result, base_details, first_attempt):
-            record["guidance"] = _rlc.LOCAL_NTFS_GUIDANCE
+            guidance = (
+                _rlc.WINE_GUIDANCE
+                if _rlc.uses_guarded_wine_completion(getattr(compute_ras, "ras_exe_path", None))
+                else _rlc.LOCAL_NTFS_GUIDANCE
+            )
+            record["guidance"] = guidance
             base_details = dict(base_details)
             detail = base_details.get("failure_detail")
             base_details["failure_detail"] = (
-                f"{detail}. {_rlc.LOCAL_NTFS_GUIDANCE}"
+                f"{detail}. {guidance}"
                 if detail
-                else _rlc.LOCAL_NTFS_GUIDANCE
+                else guidance
             )
             base_details["reference_line_connectivity"] = record
             logger.error(
                 "Plan %s: reference-line geometry recovery failed (%s). %s",
                 plan_number,
                 failure_form,
-                _rlc.LOCAL_NTFS_GUIDANCE,
+                guidance,
             )
             keep_row = first_attempt or dest_folder is None
             return ComputeResult(
@@ -4305,13 +4382,10 @@ class RasCmdr:
                     f"max_runtime={max_runtime_seconds} s was used by the first launch",
                 )
             logger.warning(
-                "Plan %s stopped in %s: HEC-RAS 7.x wrote %s without '%s/%s'. "
-                "Requesting native geometry completion, then relaunching once.",
+                "Plan %s has incomplete 2D reference-line connectivity in %s. "
+                "Requesting native geometry completion before relaunching once.",
                 plan_number,
-                _rlc.SOLVER_FAILURE_SIGNATURE,
                 geom_hdf.name,
-                _rlc.REFERENCE_LINES_GROUP,
-                _rlc.INTERNAL_FACES,
             )
             left = _budget_left()
             completion_timeout = (
@@ -4387,6 +4461,17 @@ class RasCmdr:
             )
         record["geometry_after_relaunch"] = after
         record["geometry_verified"] = bool(after and after["has_internal_faces"])
+        if record["geometry_verified"] and _rlc.uses_guarded_wine_completion(
+            getattr(compute_ras, "ras_exe_path", None)
+        ):
+            try:
+                errors_after = _rlc.wine_reference_line_errors(
+                    geom_hdf, geom_hdf.with_suffix("")
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                errors_after = [str(exc)]
+            record["geometry_verified"] = not errors_after
+            record["reference_line_validation_errors"] = errors_after
         retried_details = dict(retried.execution_details or {})
         if not (retried.success and record["geometry_verified"]):
             return _guided_failure(retried, retried_details, False)
@@ -4444,6 +4529,7 @@ class RasCmdr:
         engine: str = "native",
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
+        rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
         if type(disable_omp_affinity) is not bool:
@@ -4485,11 +4571,19 @@ class RasCmdr:
                 overwrite_dest=overwrite_dest, verify=verify,
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
                 require_dialog_watchdog=require_dialog_watchdog,
+                accept_omitted_outputs=rust_accept_omitted_outputs,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
-        if rust_executable is not None or intel_libm is not None:
-            raise ValueError('rust_executable and intel_libm require engine="rust"')
+        if (
+            rust_executable is not None
+            or intel_libm is not None
+            or rust_accept_omitted_outputs is not None
+        ):
+            raise ValueError(
+                'rust_executable, intel_libm and rust_accept_omitted_outputs '
+                'require engine="rust"'
+            )
         _require_process_supervision("RasCmdr.compute_plan()")
         _success = False
         _results_df_row = None
@@ -6043,6 +6137,24 @@ class RasCmdr:
                     _set_hec_ras_diagnosis(
                         "hec_ras_simulation_terminated", "HecRasSimulationTerminated"
                     )
+                # A failed preprocessing step leaves a partial plan HDF whose
+                # messages are the only record of the cause. Report them for
+                # a run that already failed; success is never changed here.
+                if (
+                    not _success
+                    and RasCmdr._record_preprocess_failure(
+                        compute_ras,
+                        plan_number,
+                        start_time,
+                        _execution_details,
+                        prior_result_snapshot=_prior_result_artifact_snapshot,
+                    )
+                    and _execution_details.get("failure_stage")
+                    in (None, "result_completion")
+                ):
+                    _set_hec_ras_diagnosis(
+                        "hec_ras_preprocessing_failed", "HecRasPreprocessingError"
+                    )
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
                 # Restore the full plan list only after the launch's processes
@@ -6251,7 +6363,7 @@ class RasCmdr:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
-            RuntimeError: If worker initialization fails.
+            RuntimeError: If the project object is not initialized.
 
         Examples:
             # Run all plans in parallel with default settings
@@ -6280,6 +6392,13 @@ class RasCmdr:
             RasCmdr.compute_parallel(dest_folder="parallel_results", overwrite_dest=True)
 
         Notes:
+            - Error reporting: The errors listed under Raises, and an invalid
+                ``plan_number`` filter (``ValueError``), are raised before any worker
+                starts. Once workers are running, failures are reported per plan in the
+                returned result instead of being raised. That includes a worker whose
+                project fails to initialize, which marks that worker's plans
+                unsuccessful.
+
             - Worker Assignment: Plans are assigned to workers in a round-robin fashion.
                 For example, with 3 workers and 5 plans, assignment would be:
                 Worker 1: Plans 1 & 4, Worker 2: Plans 2 & 5, Worker 3: Plan 3.
@@ -6333,6 +6452,11 @@ class RasCmdr:
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
         promotion_lock_lease: Optional[Dict[str, Any]] = None
+        # False until the first worker task is submitted for execution.
+        # Errors before that point are caller/setup errors with no per-plan
+        # outcome to report, so they propagate instead of being converted
+        # into an empty result.
+        workers_started = False
 
         try:
             ras_obj = ras_object or ras
@@ -6545,10 +6669,13 @@ class RasCmdr:
             unsafe_worker_ids = set()
             retained_timeout_worker_ids = set()
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
-                    executor.submit(run_worker, worker_id): worker_id
-                    for worker_id in worker_plan_numbers
-                }
+                futures = {}
+                for worker_id in worker_plan_numbers:
+                    futures[executor.submit(run_worker, worker_id)] = worker_id
+                    # Set only once a worker is actually running: a failed
+                    # first submit (e.g. no thread could start) means nothing
+                    # executed and the error should reach the caller.
+                    workers_started = True
                 for future in as_completed(futures):
                     worker_id = futures[future]
                     outcomes, blocked = future.result()
@@ -7077,6 +7204,12 @@ class RasCmdr:
             )
 
         except Exception as e:
+            if not workers_started:
+                # Documented pre-flight errors (ValueError, FileNotFoundError,
+                # PermissionError, ...) must reach the caller; returning an
+                # empty result would look like "no plan failed".
+                logger.error(f"compute_parallel failed before execution: {str(e)}")
+                raise
             logger.critical(f"Error in compute_parallel: {str(e)}")
             for plan_num in filtered_plan_numbers:
                 execution_results.setdefault(plan_num, False)

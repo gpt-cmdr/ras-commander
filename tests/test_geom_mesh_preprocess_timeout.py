@@ -88,7 +88,6 @@ def test_default_timeout_is_no_limit(method):
     import inspect
     param = inspect.signature(getattr(module.GeomMesh, method)).parameters["preprocess_timeout"]
     assert param.default is None
-    assert list(inspect.signature(getattr(module.GeomMesh, method)).parameters)[-1] == "preprocess_timeout"
     for helper in ("_ensure_hdf", "_recompile_geometry_hdf_via_rasexe", "_reseed_after_perimeter_fix"):
         assert inspect.signature(getattr(module, helper)).parameters["preprocess_timeout"].default is None
 

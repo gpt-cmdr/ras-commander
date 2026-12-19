@@ -14,14 +14,15 @@ reference-line tables upgraded during a 7.x run are affected.
 
 HEC-RAS's own geometry completion (``RasProcess.exe CompleteGeometry``,
 the RASMapper *Compute Geometry* pipeline) computes the face connectivity
-and writes the dataset. A later plan computation keeps it.
-
-This module detects the incomplete state and requests that native
-completion. It never writes the connectivity tables itself.
+and writes the dataset on Windows. A later plan computation keeps it.
+HEC-RAS 7.0.2 can omit the same records on local Wine scratch. For that
+runtime the isolated RAS Mapper worker suppresses feature-table reloads
+during reference-line completion and checks the repaired HDF before use.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -46,7 +47,11 @@ def _text(value: Any) -> str:
         except (AttributeError, ValueError):
             value = value.tobytes()
     if isinstance(value, (bytes, bytearray)):
-        value = bytes(value).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        raw = bytes(value).split(b"\x00", 1)[0]
+        try:
+            value = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            value = raw.decode("cp1252", errors="replace")
     return str(value).strip()
 
 
@@ -109,6 +114,155 @@ def reference_line_connectivity(geom_hdf: Union[str, Path]) -> Dict[str, Any]:
     return status
 
 
+def uses_guarded_wine_completion(executable) -> bool:
+    """Identify the affected runtime inside Windows Python under Wine."""
+    import os
+
+    from .._native_helper import _is_wine_helper_runtime
+
+    return (
+        os.name == "nt"
+        and executable is not None
+        and Path(executable).parent.name == "7.0.2"
+        and _is_wine_helper_runtime()
+    )
+
+
+def reference_line_bundle_errors(hdf, expected_lines: Sequence[dict] = ()) -> list[str]:
+    """Check 2D reference lines in a quiescent HEC-RAS 7.0.2 HDF."""
+    import numpy as np
+
+    group = hdf.get(REFERENCE_LINES_GROUP)
+    mesh_attributes = hdf.get("Geometry/2D Flow Areas/Attributes")
+    mesh_names = (
+        {_text(name) for name in mesh_attributes["Name"]}
+        if mesh_attributes is not None and "Name" in (mesh_attributes.dtype.names or ())
+        else set()
+    )
+    expected = {
+        (line["name"], line["storage_area"]) for line in expected_lines
+        if line["storage_area"] in mesh_names
+    }
+    if group is None or "Attributes" not in group:
+        return [f"{name!r}: reference line missing" for name, _ in sorted(expected)]
+    attributes = group["Attributes"][()]
+    if not {"Name", "SA-2D"} <= set(attributes.dtype.names or ()):
+        return ["missing reference-line identity fields"] if expected else []
+    found = {
+        (_text(row["Name"]), _text(row["SA-2D"])): index
+        for index, row in enumerate(attributes)
+        if _text(row["SA-2D"]) in mesh_names or (
+            not mesh_names and _text(row["SA-2D"])
+        )
+    }
+    if not found and not expected:
+        return []
+    faces = group.get(INTERNAL_FACES)
+    face_rows = faces[()] if faces is not None else None
+    face_fields = set(face_rows.dtype.names or ()) if face_rows is not None else set()
+    id_field = next((field for field in ("Reference Line ID", "BC Line ID")
+                     if field in face_fields), None)
+    ids = set(face_rows[id_field]) if id_field is not None else set()
+    info = group.get("Polyline Info")
+    points = group.get("Polyline Points")
+    errors = []
+    for key in sorted(expected | found.keys()):
+        name, mesh_name = key
+        if key not in found:
+            errors.append(f"{name!r}: reference line missing")
+            continue
+        index = found[key]
+        if index not in ids:
+            errors.append(f"{name!r}: missing Internal Faces records")
+        elif "Face Index" not in face_fields:
+            errors.append(f"{name!r}: missing Face Index field")
+        else:
+            face_indices = face_rows["Face Index"][face_rows[id_field] == index]
+            mesh_faces = hdf.get(f"Geometry/2D Flow Areas/{mesh_name}/Faces FacePoint Indexes")
+            if np.any(face_indices < 0) or (
+                mesh_faces is not None and np.any(face_indices >= len(mesh_faces))
+            ):
+                errors.append(f"{name!r}: face index is outside the 2D mesh")
+        if (
+            info is None or points is None or info.ndim != 2
+            or info.shape[1] < 2 or index >= len(info)
+            or points.ndim != 2 or points.shape[1] < 2
+        ):
+            errors.append(f"{name!r}: missing reference-line polyline")
+            continue
+        start, count = map(int, info[index, :2])
+        if (start < 0 or count < 2 or start + count > len(points)
+                or not np.isfinite(points[start:start + count, :2]).all()):
+            errors.append(f"{name!r}: invalid reference-line polyline")
+    return errors
+
+
+def _reference_line_errors(hdf_path: Path, expected_lines: list[dict]) -> list[str]:
+    import h5py
+
+    with h5py.File(hdf_path, "r") as hdf:
+        return reference_line_bundle_errors(hdf, expected_lines)
+
+
+def wine_reference_line_errors(hdf_path: Path, geom_text: Path) -> list[str]:
+    from .GeomReferenceFeatures import GeomReferenceFeatures
+
+    lines = GeomReferenceFeatures.get_reference_lines(geom_text) if geom_text.is_file() else []
+    return _reference_line_errors(hdf_path, lines)
+
+
+def complete_wine_reference_lines(
+    hdf_path: Path, geom_text: Path, executable: Path, *, timeout=None
+) -> dict:
+    """Repair and verify the reference-line layer on a detached HDF copy."""
+    import os
+    import shutil
+    import tempfile
+    import time
+
+    from .._landcover_native import run_rasmapper_request
+    from .GeomReferenceFeatures import GeomReferenceFeatures
+
+    start = time.monotonic()
+    hdf_path = Path(hdf_path).resolve()
+    geom_text = Path(geom_text)
+    lines = GeomReferenceFeatures.get_reference_lines(geom_text) if geom_text.is_file() else []
+    errors = _reference_line_errors(hdf_path, lines)
+    result = {"attempted": bool(errors), "before_errors": errors, "after_errors": errors}
+    if not errors:
+        return result
+    # Keep relative terrain paths rooted at the original project folder.
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".reference-lines-", suffix=hdf_path.name, dir=hdf_path.parent
+    )
+    os.close(fd)
+    temp = Path(temp_name)
+    try:
+        before = hdf_path.stat()
+        shutil.copy2(hdf_path, temp)
+        remaining = None if timeout is None else timeout - (time.monotonic() - start)
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("Runtime budget exhausted before reference-line completion")
+        run_rasmapper_request(
+            Path(executable).resolve().parent,
+            "complete_reference_lines",
+            {"geometry_hdf_path": str(temp), "polylines": lines},
+            cwd=hdf_path.parent,
+            timeout=remaining,
+        )
+        result["after_errors"] = _reference_line_errors(temp, lines)
+        if not result["after_errors"]:
+            current = hdf_path.stat()
+            if not os.path.samestat(before, current) or (
+                before.st_size, before.st_mtime_ns
+            ) != (current.st_size, current.st_mtime_ns):
+                raise RuntimeError(f"{hdf_path.name} changed during reference-line completion")
+            temp.replace(hdf_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return result
+
+
 def is_hec_ras_7_file(status: Dict[str, Any]) -> bool:
     """True when the status came from a geometry HDF written by HEC-RAS 7.x."""
     version = (status.get("file_version") or "").upper()
@@ -141,9 +295,43 @@ def complete_reference_line_connectivity(
         "before": before,
         "after": before,
     }
-    if not before["needs_native_completion"]:
-        return report
+    from ..RasPrj import get_ras_exe, ras
 
+    if ras_version is None:
+        project = ras_object if ras_object is not None else ras
+        executable = getattr(project, "ras_exe_path", None)
+    else:
+        requested = Path(ras_version)
+        if requested.is_dir():
+            executable = requested / "Ras.exe"
+        else:
+            executable = get_ras_exe(ras_version)
+    geom_text = Path(geom_hdf).with_suffix("")
+    guarded_runtime = uses_guarded_wine_completion(executable)
+    if not before["needs_native_completion"] and not guarded_runtime:
+        return report
+    if guarded_runtime:
+        try:
+            guarded = complete_wine_reference_lines(
+                Path(geom_hdf), geom_text, Path(executable), timeout=timeout
+            )
+            after = reference_line_connectivity(geom_hdf)
+        except Exception as exc:
+            report.update(attempted=True, success=False, native_success=False, native_error=str(exc))
+            return report
+        errors = guarded["after_errors"]
+        successful = not errors and not after["needs_native_completion"]
+        report.update(
+            attempted=guarded["attempted"],
+            success=successful,
+            native_success=not errors if guarded["attempted"] else None,
+            native_error=None if successful else (
+                "; ".join(errors) or "Missing required reference-line face connectivity"
+            ),
+            guarded_completion=guarded,
+            after=after,
+        )
+        return report
     report["attempted"] = True
     logger.warning(
         "Geometry HDF %s has %d 2D reference line(s) without the "
@@ -271,9 +459,15 @@ def compute_messages_report_failure(
 #: Guidance returned when the mapped-drive failure cannot be recovered.
 LOCAL_NTFS_GUIDANCE = (
     "HEC-RAS 7.0.x could not complete the 2D reference-line geometry for this "
-    "project folder. The failure has been observed only for projects on a "
-    "mapped network drive. Run the plan from a project folder on a local NTFS "
+    "project folder. If the project is on a mapped drive, run it on a local NTFS "
     "disk (for example dest_folder=r'D:\\work\\run'), then copy the results back."
+)
+
+
+WINE_GUIDANCE = (
+    "HEC-RAS 7.0.2 under Wine could not prepare complete 2D reference-line "
+    "connectivity. Preprocess the same plan on native Windows before staging "
+    "it for the native Linux solver, or run the plan on native Windows."
 )
 
 

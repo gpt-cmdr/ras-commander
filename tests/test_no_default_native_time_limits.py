@@ -144,4 +144,5 @@ def test_bco_monitor_explicit_limit_still_bounds(tmp_path):
 def test_tcu_acceptance_keeps_own_bound_without_overall_limit():
     assert RasPreprocess._tcu_acceptance_budget(math.inf) == 30.0
     remaining = RasPreprocess._tcu_acceptance_budget(time.monotonic() + 100)
-    assert 0 < remaining <= 100
+    # The deadline and the budget come from two clock reads; allow rounding.
+    assert 0 < remaining <= 100 + 1e-6

@@ -44,6 +44,7 @@ jobs:
           tests/test_geometry_association_inventory.py
           tests/test_area_association_sync.py
           tests/test_property_tables_worker.py
+          tests/test_classification_null_readback.py
           tests/test_rasprocess_geometry_completion_markers.py
           tests/test_mesh_quality_coverage.py
           tests/test_geom_mesh_fix_bc_conflicts_global.py
@@ -53,6 +54,8 @@ jobs:
           tests/test_geom_mesh_preprocess_timeout.py
           tests/test_geom_mesh_empty_refresh.py
           tests/test_geom_mesh_perimeter_repair.py
+          tests/test_geom_mesh_containment_other_area_breakline.py
+          tests/test_geom_mesh_constrained_seed_repair.py
           tests/test_mannings_region_recovery.py
           tests/test_hdf_reference_flow_provenance.py
           tests/test_hdf_steady_results.py
@@ -106,6 +109,8 @@ jobs:
           tests/test_resultsparser_write_attr_precheck.py
           tests/test_results_parser_fatal_records.py
           tests/test_rasdocker.py
+          tests/test_fast_unsteady_omitted_outputs.py
+          tests/test_fast_unsteady_run_guards.py
           tests/test_rasexamples_assets.py
           tests/test_rasexamples_atomic_download.py
           tests/test_file_description_blocks.py

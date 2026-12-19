@@ -219,3 +219,68 @@ def test_blocking_probe_failure_does_not_hide_fresh_bco_signal(tmp_path, caplog)
     assert _messages(caplog, logging.WARNING) == [
         "Blocking-condition probe failed: probe unavailable"
     ]
+
+
+def test_alternate_probe_programming_error_is_raised_not_swallowed(tmp_path, caplog):
+    import pytest
+
+    def bad_probe():
+        raise TypeError("probe() got an unexpected keyword argument 'x'")
+
+    monitor = BcoMonitor(
+        project_path=tmp_path,
+        plan_number="07",
+        project_name="TestProject",
+        alternate_signal_condition=bad_probe,
+        check_interval=0.01,
+        max_wait_seconds=1,
+    )
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasBco"):
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            monitor.monitor_until_signal(_FakeProcess(returncode=None))
+    assert _messages(caplog, logging.WARNING) == []
+    assert len(_messages(caplog, logging.ERROR)) == 1
+    assert "Alternate signal probe raised TypeError" in _messages(caplog, logging.ERROR)[0]
+
+
+def test_blocking_probe_programming_error_is_raised_not_swallowed(tmp_path):
+    import pytest
+
+    def bad_probe():
+        raise AttributeError("'NoneType' object has no attribute 'pid'")
+
+    monitor = BcoMonitor(
+        project_path=tmp_path,
+        plan_number="07",
+        project_name="TestProject",
+        blocking_condition=bad_probe,
+        check_interval=0.01,
+        max_wait_seconds=1,
+    )
+    with pytest.raises(AttributeError):
+        monitor.monitor_until_signal(_FakeProcess(returncode=None))
+
+
+def test_alternate_probe_runtime_failure_still_warns_once_and_retries(tmp_path, caplog):
+    calls = []
+
+    def flaky_probe():
+        calls.append(1)
+        if len(calls) < 3:
+            raise OSError("process table unavailable")
+        return True
+
+    monitor = BcoMonitor(
+        project_path=tmp_path,
+        plan_number="07",
+        project_name="TestProject",
+        alternate_signal_condition=flaky_probe,
+        check_interval=0.01,
+        max_wait_seconds=5,
+    )
+    with caplog.at_level(logging.WARNING, logger="ras_commander.RasBco"):
+        assert monitor.monitor_until_signal(_FakeProcess(returncode=None))
+    assert monitor.signal_source == "alternate"
+    assert _messages(caplog, logging.WARNING) == [
+        "Alternate signal probe failed: process table unavailable"
+    ]

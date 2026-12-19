@@ -76,14 +76,17 @@ def test_handoff_hash_honors_deadline_between_files(tmp_path, monkeypatch):
     monkeypatch.setattr(RasPreprocess, "_preprocessing_artifacts_ready", staticmethod(lambda *a, **k: True))
     monkeypatch.setattr(RasPreprocess, "_wait_stopped_artifacts_quiet", staticmethod(lambda *a, **k: True))
     hashed = []
-    deadline = time.monotonic() + 0.15
+    now = 0
+    deadline = 15
+    monkeypatch.setattr(time, "monotonic", lambda: now)
 
     def slow_hash(path, deadline_arg, cancelled=None):
+        nonlocal now
         assert deadline_arg == deadline
         if time.monotonic() >= deadline_arg:
             raise TimeoutError("Preprocessing timed out while hashing the solver handoff")
         hashed.append(path.name)
-        time.sleep(0.1)
+        now += 10
         return "0" * 64
 
     monkeypatch.setattr(RasPreprocess, "_file_sha256_bounded", staticmethod(slow_hash))

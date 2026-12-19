@@ -436,6 +436,22 @@ def test_run_plan_chains_explicit_receipt_and_separate_ids(monkeypatch, project)
     assert calls[1][0][calls[1][0].index("--num-cores") + 1] == "4"
 
 
+def test_run_plan_rejects_missing_native_image_before_preparation(monkeypatch, project):
+    calls = _fake_run(monkeypatch, project, changes={"runtime": {"hec_ras_version": "7.0.2"}})
+    with pytest.raises(ValueError, match=r"No published linux-unsteady image.*pass compute_image="):
+        RasDocker.run_plan(project, 1, version="7.0.2")
+    assert not calls
+    assert not (project.parent / ".ras-commander").exists()
+
+
+def test_run_plan_accepts_explicit_native_image_for_wine_only_catalog(monkeypatch, project):
+    calls = _fake_run(monkeypatch, project, changes={"runtime": {"hec_ras_version": "7.0.2"}})
+    image = "local/hec-ras-linux-unsteady_7.0.2:test"
+    prepared, computed = RasDocker.run_plan(project, 1, version="7.0.2", compute_image=image)
+    assert prepared and computed
+    assert image in calls[1][0]
+
+
 def test_explicit_preparation_receipt_must_be_inside_project(monkeypatch, project):
     outside = project.parent.parent / "prepare.json"
     outside.write_text("{}", encoding="utf-8")

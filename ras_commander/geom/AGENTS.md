@@ -194,6 +194,32 @@ Reconstruct and validate culvert placement from geometry; complements `GeomCulve
 - Text uses the geometry's own encoding (strict UTF-8, else CP1252), for both name lookup and serialization; field widths are validated in encoded bytes. The full CRLF payload is encoded before the file is touched and published with `_replace_ras_bytes`; `create_backup` keeps a `.bak`. The terminal-newline state is preserved, and `Pump Station=` or trailer keys inside `BEGIN DESCRIPTION` blocks are ignored.
 - An empty `centerline` list means no stored GIS line, so `Groups` from `get_pump_stations` can be passed back to `add_pump_station`. A `None` `from_location`/`to_location` raises `ValueError`; `reference=None` writes the blank reference record.
 
+## Deleting geometry objects
+
+- Delete methods: `GeomBridge.delete_bridges` (Type 3), `GeomInlineWeir.delete_inline_structures`
+  (Type 5), `GeomLateral.delete_lateral_structures` (Type 6), `GeomLateral.delete_connection`,
+  `GeomStorage.delete_storage_areas` (non-2D), `GeomStorage.delete_2d_flow_areas`,
+  `GeomBcLines.delete_bc_line`.
+- Node and area deletes prove the block extent from record grammar and raise before writing on an
+  unknown record, an absent or wrong-type object, or a remaining reference. Never leave a dangling
+  reference: delete referencing objects first (laterals and connections before areas, boundary
+  conditions before structures).
+- `BEGIN DESCRIPTION` ... `END DESCRIPTION` text is never read as records by the bridge,
+  inline-structure, lateral, connection, storage-area and 2D-area deletes; an unterminated
+  description is refused.
+- Plan and unsteady file descriptions (plain, `FILE` and `BOUNDARY`) are also read as text by
+  every delete; an unterminated one is refused.
+- Flow-file references refused: storage and 2D areas in unsteady `Boundary Location=` (field 6),
+  `Initial Storage Elev=` and `Elev Controlled Gate Stage Diff=`; connections in unsteady
+  `Boundary Location=` (field 5) and plan `Breach Loc=`.
+- The geometry is rewritten with CRLF line endings (an LF or mixed-ending file comes back as CRLF)
+  and compared in full with the expected lines; plan edits keep every other byte.
+- Plan and unsteady files: bridge deletion edits neither; inline-structure deletion removes plan
+  breach blocks; 2D flow area deletion removes plan `UNET D2 Name=` sections. Unsteady boundary
+  conditions and initial storage elevations are refused, not edited: remove them with
+  `RasUnsteady.delete_boundary` / `RasUnsteady.set_initial_conditions`.
+- Preprocess the geometry again after any delete; the geometry HDF keeps the removed objects.
+
 ## Land Cover Manning's n Override Architecture
 
 HEC-RAS resolves per-cell Manning's n through a layered override hierarchy:
