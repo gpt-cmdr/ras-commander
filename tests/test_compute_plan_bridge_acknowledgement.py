@@ -2,14 +2,24 @@
 
 import inspect
 import json
+from pathlib import Path
 
 import pytest
 
 import test_702_plan_selection as harness
 from ras_commander import RasCmdr, RasPreprocess
 from ras_commander import _legacy_bridge_preflight as bridge
+from ras_commander.ComputeResults import ComputeResult
 from ras_commander.RasDialogWatchdog import DismissedDialog
 from ras_commander.RasPreprocess import _BRIDGE_REPROCESS_DIALOG
+
+from test_rascmdr_plan_number_normalization import (  # noqa: F401
+    FakeRasProject,
+    _complete_destination_promotion_gate,  # autouse
+    _seed_parallel_project,
+    fake_init_ras_project,
+    rascmdr_module,
+)
 
 FLAG = "acknowledge_bridge_reprocess"
 
@@ -128,3 +138,38 @@ def test_flag_is_keyword_only_and_off_by_default():
         parameter = inspect.signature(call).parameters[FLAG]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
         assert parameter.default is False
+
+
+@pytest.mark.parametrize("acknowledge", [False, True])
+@pytest.mark.parametrize("method", ["compute_parallel", "compute_test_mode"])
+def test_batch_methods_pass_the_flag_and_keep_each_record(
+    tmp_path, monkeypatch, method, acknowledge,
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    _seed_parallel_project(project)
+    ras_object = FakeRasProject(project_folder=project, plan_numbers=["01", "02"])
+    received = {}
+
+    def fake_compute_plan(plan_number, **kwargs):
+        received[plan_number] = kwargs.get(FLAG, False)
+        folder = Path(kwargs["ras_object"].project_folder)
+        (folder / f"TestProject.p{plan_number}.hdf").write_text("fresh\n", encoding="utf-8")
+        details = {}
+        if kwargs.get(FLAG):
+            details["bridge_reprocess_acknowledgement"] = {"requested": True, "plan": plan_number}
+        return ComputeResult(success=True, execution_details=details)
+
+    monkeypatch.setattr(rascmdr_module, "RasPrj", FakeRasProject)
+    monkeypatch.setattr(rascmdr_module, "init_ras_project", fake_init_ras_project)
+    monkeypatch.setattr(rascmdr_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(RasCmdr, "compute_plan", staticmethod(fake_compute_plan))
+
+    options = {FLAG: True} if acknowledge else {}
+    result = getattr(RasCmdr, method)(["01", "02"], ras_object=ras_object, **options)
+
+    assert result.execution_results == {"01": True, "02": True}
+    assert received == {"01": acknowledge, "02": acknowledge}
+    for plan in ("01", "02"):
+        record = result.execution_details_by_plan[plan].get("bridge_reprocess_acknowledgement")
+        assert record == ({"requested": True, "plan": plan} if acknowledge else None)
