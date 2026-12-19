@@ -429,6 +429,40 @@ def test_out_of_memory_without_response_is_classified(tmp_path, monkeypatch):
     assert invocations[0]["status"] == "out_of_memory"
 
 
+def test_export_helper_round_trips_grid_doubles(tmp_path, monkeypatch):
+    captured = {}
+
+    def run(command, **_kwargs):
+        captured.update(json.loads(Path(command[-2]).read_text(encoding="utf-8")))
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr(host, "run_owned_process", run)
+    monkeypatch.setattr(host, "_runtime_env", lambda *_: {})
+    north = 3_852_500.241619237
+    cell_size = 3.2808333333333906
+    request = {
+        "schema_version": 1,
+        "operation": "export",
+        "terrain_name": "Terrain",
+        "rasmap_path": str(tmp_path / "example.rasmap"),
+        "output_path": str(tmp_path / "terrain.tif"),
+        "invocation_extent": [0.0, north - 20.0, 20.0, north],
+        "cell_size": cell_size,
+        "rasterize_modifications": True,
+    }
+    invocations = []
+    with pytest.raises(host.TerrainHelperError):
+        host._run_helper(
+            tmp_path / "helper.exe", tmp_path, None, request, tmp_path, 1,
+            invocations=invocations,
+        )
+
+    assert captured["invocation_extent"][-1] == "3852500.2416192368"
+    assert [float(value) for value in captured["invocation_extent"]] == request["invocation_extent"]
+    assert captured["cell_size"] == "3.2808333333333906"
+    assert invocations[0]["request"] == request
+
+
 @pytest.mark.parametrize(
     "response, stderr, expected",
     [

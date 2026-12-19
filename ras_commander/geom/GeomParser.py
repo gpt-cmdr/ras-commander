@@ -38,7 +38,7 @@ Example Usage:
 import re
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .._fixed_width import _format_fixed_width_value
 from .._ras_text import _write_ras_text
@@ -522,10 +522,48 @@ class GeomParser:
         return updated_lines
 
     @staticmethod
+    def _stamp_structure_edit_time(lines: List[str], start: int, end: int, key: str) -> None:
+        """Update a structure's native local-time record within the selected block."""
+        index = next((i for i in range(start, end) if lines[i].startswith(f"{key}=")), end)
+        existing = lines[index] if index < end else ""
+        reference = existing or lines[start - 1]
+        ending = reference[len(reference.rstrip("\r\n")):] or "\n"
+        now = datetime.now().replace(microsecond=0)
+        months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+        month, _, remainder = existing.partition("=")[2].strip().partition("/")
+        if month in months:
+            try:
+                previous = datetime.strptime(
+                    f"{months.index(month) + 1}/{remainder}", "%m/%d/%Y %H:%M:%S",
+                )
+            except ValueError:
+                pass
+            else:
+                # Edits within one second still need distinct native stamps.
+                if previous.date() == now.date() and previous >= now:
+                    now = previous + timedelta(seconds=1)
+        stamp = f"{months[now.month - 1]}/{now:%d/%Y %H:%M:%S}"
+        if index and not lines[index - 1].endswith(("\r", "\n")):
+            lines[index - 1] += ending
+        lines[index:index + bool(existing)] = [f"{key}={stamp}{ending}"]
+
+    @staticmethod
+    def _stamp_structure_node(lines: List[str], marker: int) -> None:
+        """Stamp the node header associated with a bridge or inline structure."""
+        for i in range(marker - 1, -1, -1):
+            if lines[i].startswith("Type RM Length L Ch R ="):
+                GeomParser._stamp_structure_edit_time(lines, i + 1, marker, "Node Last Edited Time")
+                return
+            if lines[i].startswith("River Reach="):
+                break
+
+    @staticmethod
     @log_call
     def safe_write_geometry(geom_file: Union[str, Path],
                             modified_lines: List[str],
-                            create_backup: bool = True) -> Optional[Path]:
+                            create_backup: bool = True,
+                            *,
+                            errors: str = "strict") -> Optional[Path]:
         """
         Atomically write geometry file with backup.
 
@@ -544,6 +582,8 @@ class GeomParser:
             geom_file (str | Path): Path to geometry file to write
             modified_lines (List[str]): Lines to write to file
             create_backup (bool): Create .bak file before modifying (default True)
+            errors (str): UTF-8 encoding error handler. Use surrogateescape to
+                preserve original bytes read with the same handler.
 
         Returns:
             Optional[Path]: Backup file path (for rollback if needed),
@@ -582,7 +622,7 @@ class GeomParser:
                 logger.debug(f"Created backup: {backup_path}")
 
             # Step 2: Write engine records with CRLF on every platform.
-            _write_ras_text(temp_path, "".join(modified_lines), encoding="utf-8")
+            _write_ras_text(temp_path, "".join(modified_lines), encoding="utf-8", errors=errors)
 
             # Step 3: Basic validation - check temp file has content
             if temp_path.stat().st_size == 0:

@@ -133,8 +133,8 @@ def _record_for_shape(shape_code, index=0, **overrides):
         "ManningsN": 0.013 + (index * 0.001),
         "EntranceLoss": 0.2,
         "ExitLoss": 1.0,
-        "InletType": chart_id,
-        "OutletType": scale_id,
+        "ChartID": chart_id,
+        "ScaleID": scale_id,
         "UpstreamInvert": 25.0 + index,
         "UpstreamStation": 970.0 + (index * 5.0),
         "DownstreamInvert": 24.5 + index,
@@ -156,8 +156,8 @@ def _culvert_records():
             "ManningsN": 0.013,
             "EntranceLoss": 0.5,
             "ExitLoss": 1,
-            "InletType": 1,
-            "OutletType": 1,
+            "ChartID": 1,
+            "ScaleID": 1,
             "UpstreamInvert": 25.1,
             "UpstreamStation": 996,
             "DownstreamInvert": 25,
@@ -174,8 +174,8 @@ def _culvert_records():
             "ManningsN": 0.014,
             "EntranceLoss": 0.2,
             "ExitLoss": 1,
-            "InletType": 10,
-            "OutletType": 2,
+            "ChartID": 10,
+            "ScaleID": 2,
             "UpstreamInvert": 28.1,
             "UpstreamStation": 988.5,
             "DownstreamInvert": 28,
@@ -192,8 +192,8 @@ def _culvert_records():
             "ManningsN": 0.015,
             "EntranceLoss": 0.3,
             "ExitLoss": 1,
-            "InletType": 8,
-            "OutletType": 1,
+            "ChartID": 8,
+            "ScaleID": 1,
             "UpstreamInvert": 27.5,
             "DownstreamInvert": 27,
             "NumBarrels": 3,
@@ -272,8 +272,8 @@ def test_set_culverts_round_trips_all_taxonomy_shapes(tmp_path):
 
     for index, shape_code in enumerate(expected_shapes):
         chart_id, scale_id = _first_chart_scale(shape_code)
-        assert culverts.loc[index, "InletType"] == chart_id
-        assert culverts.loc[index, "OutletType"] == scale_id
+        assert culverts.loc[index, "ChartID"] == chart_id
+        assert culverts.loc[index, "ScaleID"] == scale_id
         assert culverts.loc[index, "Span"] == pytest.approx(records[index]["Span"])
         assert culverts.loc[index, "Length"] == pytest.approx(records[index]["Length"])
         if "Rise" in records[index]:
@@ -362,7 +362,7 @@ def test_multiple_culvert_groups_round_trip_no_orphan(tmp_path):
     assert len(after) == 2, f"expected 2 groups, got {after['CulvertName'].tolist()}"
     assert after["CulvertName"].str.strip().tolist() == ["Culvert #1", "Culvert #2"]
     for col in ["Span", "Rise", "Length", "UpstreamInvert", "DownstreamInvert",
-                "InletType", "UsDistance", "BottomN"]:
+                "ChartID", "UsDistance", "BottomN"]:
         assert before[col].tolist() == pytest.approx(after[col].tolist(), nan_ok=True)
 
 
@@ -509,7 +509,7 @@ def test_set_culverts_hydraulic_data_round_trips_bc_barrel_not_preserved(tmp_pat
     after = GeomCulvert.get_culverts(geom_file, "Test River", "Reach 1", "100")
     # hydraulic fields preserved
     for col in ["Shape", "Span", "Rise", "Length", "ManningsN", "EntranceLoss",
-                "ExitLoss", "InletType", "OutletType", "UpstreamInvert",
+                "ExitLoss", "ChartID", "ScaleID", "UpstreamInvert",
                 "DownstreamInvert", "NumBarrels", "UsDistance", "BottomN"]:
         assert before[col].tolist() == pytest.approx(after[col].tolist(), nan_ok=True)
     assert after.loc[0, "NumBarrels"] == 3
@@ -575,10 +575,10 @@ def test_set_culverts_validates_taxonomy_chart_scale_and_numeric_ranges(tmp_path
             "Test River",
             "Reach 1",
             "100",
-            [{**pipe_arch, "InletType": box_chart_id}],
+            [{**pipe_arch, "ChartID": box_chart_id}],
         )
 
-    chart_specific_scale = _record_for_shape(1, InletType=3, OutletType=3)
+    chart_specific_scale = _record_for_shape(1, ChartID=3, ScaleID=3)
     with pytest.raises(ValueError, match=r"Scale# 3.*Chart # 3"):
         GeomCulvert.set_culverts(
             geom_file,
@@ -665,8 +665,8 @@ def test_set_culverts_validates_group_and_identical_barrel_limits(tmp_path):
 def test_set_culverts_accepts_chart_scale_aliases(tmp_path):
     geom_file = _write_geometry(tmp_path)
     record = _record_for_shape(7)
-    chart_id = record.pop("InletType")
-    scale_id = record.pop("OutletType")
+    chart_id = record.pop("ChartID")
+    scale_id = record.pop("ScaleID")
     record["ChartID"] = chart_id
     record["ScaleID"] = scale_id
 
@@ -679,8 +679,8 @@ def test_set_culverts_accepts_chart_scale_aliases(tmp_path):
     )
 
     culverts = GeomCulvert.get_culverts(geom_file, "Test River", "Reach 1", "100")
-    assert culverts.loc[0, "InletType"] == chart_id
-    assert culverts.loc[0, "OutletType"] == scale_id
+    assert culverts.loc[0, "ChartID"] == chart_id
+    assert culverts.loc[0, "ScaleID"] == scale_id
 
 
 def test_adjacent_cross_sections_coordinate_ineffective_flow_updates(tmp_path):
@@ -723,3 +723,22 @@ def test_adjacent_cross_sections_coordinate_ineffective_flow_updates(tmp_path):
     assert dn_df["left_station"].tolist() == [0.0, 65.0]
     assert up_flags == [True, False]
     assert dn_flags == [False, True]
+
+@pytest.mark.parametrize("barrels", [1, 2])
+def test_box_culvert_dimensions_match_native_record_order(tmp_path, barrels):
+    geom_file = _write_geometry(tmp_path, _real_world_culvert_text())
+    location = ("Test River", "Reach 1", "100")
+
+    box = GeomCulvert.get_culverts(geom_file, *location).iloc[1]
+    # HEC Applications Guide Example 4 specifies a 5 ft span and 3 ft rise.
+    assert (box["Span"], box["Rise"]) == (5, 3)
+
+    GeomCulvert.set_culvert(
+        geom_file, *location, culvert_name="Box", Span=7, Rise=4,
+        NumBarrels=barrels, BarrelStations=[(988.5, 988.5), (1011.5, 1011.5)][:barrels],
+        RecordType="Culvert" if barrels == 1 else "Multiple Barrel Culv",
+    )
+
+    records = geom_file.read_text().splitlines()
+    prefix = "Culvert=" if barrels == 1 else "Multiple Barrel Culv="
+    assert any(line.startswith(prefix + "2,4,7,") for line in records)

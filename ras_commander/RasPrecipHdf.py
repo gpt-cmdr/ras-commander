@@ -95,6 +95,10 @@ _IN_LABELS = {"in", "inch", "inches", "iph", "inchesperhour"}
 _PER_HOUR_SUFFIXES = ("/hour", "/hr", "/h", "hr-1", "hr^-1", "h-1", "h^-1")
 
 _VALUE_TYPES = ("amount", "rate", "cumulative")
+# Missing-data handling for convert_to_cumulative. ``None`` (the default) is the
+# frame-aware policy: isolated holes are zero-filled with a counted warning, but
+# a time step with no finite value at all raises instead of becoming a dry step.
+_NAN_POLICIES = (None, "zero", "propagate", "raise")
 
 _SUPPORTED_MET_VARIABLES = ("Precipitation",)
 _IMPORTED_RASTER_GROUP = "Event Conditions/Meteorology/{variable}/Imported Raster Data"
@@ -509,6 +513,7 @@ class RasPrecipHdf:
         times: Sequence[Any],
         value_type: str,
         first_timestep_hours: Optional[float] = None,
+        nan_policy: Optional[str] = None,
     ) -> Tuple[Any, list]:
         """
         Convert a per-interval field to the cumulative payload HEC-RAS stores.
@@ -531,15 +536,32 @@ class RasPrecipHdf:
         ----------
         values : array-like
             Per-interval field with time on axis 0, e.g. ``(n_times, rows, cols)``.
-            NaN is treated as zero.
+            Negative values (including radar no-coverage / missing sentinels such as
+            ``-3`` and ``-9999``) are non-physical for ``amount`` and ``rate`` fields.
+            They are masked as missing, with a counted warning, before accumulation so
+            they cannot make the cumulative series decrease. See ``nan_policy``.
         times : sequence
-            ``n_times`` timestamps, strictly increasing.
+            ``n_times`` timestamps, strictly increasing (duplicates and out-of-order
+            stamps raise ``ValueError``).
         value_type : {"amount", "rate", "cumulative"}
             ``amount`` - per-interval depths.
             ``rate`` - rates per hour, weighted by each interval's duration.
             ``cumulative`` - already cumulative; returned as float32, unchanged.
         first_timestep_hours : float, optional
             Duration of the first band's interval, in hours. Must be positive.
+        nan_policy : {None, "zero", "propagate", "raise"}
+            What to do with missing (NaN, infinite, or masked-negative) values in
+            ``amount`` / ``rate`` fields. ``value_type="cumulative"`` is returned
+            unchanged and ignores this option.
+
+            ``None`` (default) - isolated holes are treated as zero with a warning
+            giving the count, but a time step in which *every* value is missing
+            raises ``ValueError`` rather than becoming a silent dry step.
+            ``"zero"`` - the historical behaviour: every missing value is treated as
+            zero and a warning gives the count (an entirely missing step is named).
+            ``"propagate"`` - missing values stay NaN, and each affected cell's
+            cumulative series is NaN from that step onward.
+            ``"raise"`` - any missing value raises ``ValueError``.
 
         Returns
         -------
@@ -549,8 +571,9 @@ class RasPrecipHdf:
         Raises
         ------
         ValueError
-            Unknown ``value_type``, non-increasing ``times``, a length mismatch, or a
-            non-positive ``first_timestep_hours``.
+            Unknown ``value_type`` or ``nan_policy``, non-increasing ``times``, a length
+            mismatch, a non-positive ``first_timestep_hours``, or missing data that the
+            chosen ``nan_policy`` does not accept.
         """
         import numpy as np
         import pandas as pd
@@ -558,6 +581,10 @@ class RasPrecipHdf:
         if value_type not in _VALUE_TYPES:
             raise ValueError(
                 f"value_type must be one of {_VALUE_TYPES}, got {value_type!r}"
+            )
+        if nan_policy not in _NAN_POLICIES:
+            raise ValueError(
+                f"nan_policy must be one of {_NAN_POLICIES}, got {nan_policy!r}"
             )
 
         arr = np.array(values, dtype=np.float32)
@@ -594,23 +621,29 @@ class RasPrecipHdf:
                     f"first_timestep_hours must be positive, got {first_timestep_hours!r}"
                 )
 
-        np.nan_to_num(arr, copy=False, nan=0.0)
-
-        if ftd is None and n_times and np.any(arr[0] != 0):
-            label = "depth" if value_type == "amount" else "rate"
-            logger.warning(
-                "First time step (%s) is not delivered: HEC-RAS treats row 0 as the "
-                "accumulation datum. Maximum %s discarded: %.6g. Pass "
-                "first_timestep_hours (the import dialog's 'First Timestep Duration') "
-                "to preserve it.",
-                stamps[0], label, float(np.max(np.abs(arr[0]))),
-            )
+        if ftd is None and n_times:
+            # Row 0 is the accumulation datum and is not delivered, so it takes no part
+            # in missing-data handling: reset it (for amounts and rates alike) so a
+            # missing cell there cannot turn every later cumulative value into NaN.
+            first = arr[0]
+            first_band = np.where(np.isfinite(first) & (first > 0), first, 0.0)
+            if np.any(first_band != 0):
+                label = "depth" if value_type == "amount" else "rate"
+                logger.warning(
+                    "First time step (%s) is not delivered: HEC-RAS treats row 0 as the "
+                    "accumulation datum. Maximum %s discarded: %.6g. Pass "
+                    "first_timestep_hours (the import dialog's 'First Timestep Duration') "
+                    "to preserve it.",
+                    stamps[0], label, float(np.max(first_band)),
+                )
+            arr[0] = 0.0
+            RasPrecipHdf._apply_nan_policy(arr[1:], list(stamps)[1:], nan_policy)
+        else:
+            RasPrecipHdf._apply_nan_policy(arr, stamps, nan_policy)
 
         if value_type == "rate":
             weights = np.concatenate([[ftd if ftd is not None else 0.0], deltas])
             arr *= weights.astype(np.float32).reshape((n_times,) + (1,) * (arr.ndim - 1))
-        elif ftd is None:
-            arr[0] = 0.0
 
         if ftd is None:
             np.cumsum(arr, axis=0, out=arr)
@@ -620,6 +653,69 @@ class RasPrecipHdf:
         cumulative[0] = 0.0
         np.cumsum(arr, axis=0, out=cumulative[1:])
         return cumulative, [stamps[0] - pd.Timedelta(hours=ftd)] + stamps
+
+    @staticmethod
+    def _apply_nan_policy(arr: Any, stamps: Sequence[Any], nan_policy: Optional[str]) -> None:
+        """Mask negatives and resolve missing values in ``arr`` in place.
+
+        ``arr`` is the private float32 working copy made by ``convert_to_cumulative``;
+        the caller's array is never touched.
+        """
+        import numpy as np
+
+        if arr.shape[0] == 0:
+            return
+        negative = arr < 0
+        n_negative = int(negative.sum())
+        if n_negative:
+            logger.warning(
+                "%d negative value(s) in a precipitation field (minimum %.6g) are "
+                "non-physical or radar missing/no-coverage sentinels; masked as missing "
+                "before accumulation.",
+                n_negative, float(arr[negative].min()),
+            )
+            arr[negative] = np.nan
+
+        nonfinite = ~np.isfinite(arr)
+        n_bad = int(nonfinite.sum())
+        if not n_bad:
+            return
+        arr[nonfinite] = np.nan  # fold +/-inf into the same missing-data handling
+
+        frame_missing = nonfinite.reshape(arr.shape[0], -1).all(axis=1)
+        missing_stamps = [str(stamps[i]) for i in np.flatnonzero(frame_missing)]
+
+        if nan_policy == "raise":
+            raise ValueError(
+                f"{n_bad} non-finite value(s) found (including {n_negative} masked "
+                "negative value(s)); nan_policy='raise'."
+            )
+        if missing_stamps and nan_policy is None:
+            more = ", ..." if len(missing_stamps) > 5 else ""
+            raise ValueError(
+                f"{len(missing_stamps)} time step(s) are entirely missing "
+                f"({', '.join(missing_stamps[:5])}{more}). "
+                "Zero-filling would silently turn missing radar data into dry intervals. "
+                "Repair or drop those frames, or pass nan_policy='propagate' to keep NaN "
+                "or nan_policy='zero' to accept zero depth explicitly."
+            )
+        if nan_policy == "propagate":
+            logger.warning(
+                "%d non-finite value(s) preserved as NaN (nan_policy='propagate'); "
+                "the cumulative series is NaN from each affected step onward.",
+                n_bad,
+            )
+            return
+        arr[nonfinite] = 0.0
+        suffix = (
+            f" Entirely missing time step(s) treated as zero: {', '.join(missing_stamps[:5])}."
+            if missing_stamps else ""
+        )
+        logger.warning(
+            "%d non-finite value(s) treated as zero before accumulation "
+            "(nan_policy=%r); this under-counts depth where radar data were missing.%s",
+            n_bad, nan_policy, suffix,
+        )
 
     # ------------------------------------------------------------------ writer
 

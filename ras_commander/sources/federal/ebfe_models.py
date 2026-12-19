@@ -9841,6 +9841,7 @@ projects point to that single organized target. See
             re.IGNORECASE,
         )
         corrections = 0
+        catalog_cache: Dict[str, Any] = {}
 
         for text_file in text_files:
             content = text_file.read_text(encoding='utf-8', errors='ignore')
@@ -9851,7 +9852,17 @@ projects point to that single organized target. See
                 old_value = match.group("value").strip()
                 dss_name = RasEbfeModels._path_basename(old_value).lower()
                 destination = dss_lookup.get(dss_name)
-                if destination is None and len(dss_files) == 1:
+                if (
+                    destination is None
+                    and len(dss_files) == 1
+                    and RasEbfeModels._accept_unmatched_dss_remap(
+                        text_file,
+                        content,
+                        old_value,
+                        dss_files[0],
+                        catalog_cache=catalog_cache,
+                    )
+                ):
                     destination = dss_files[0]
                 if destination is None:
                     return match.group(0)
@@ -10262,6 +10273,7 @@ projects point to that single organized target. See
             dss_lookup[existing.name.lower()] = existing
 
         references_updated = 0
+        catalog_cache: Dict[str, Any] = {}
         if dss_lookup:
             unique_dss_files = {
                 str(path.resolve()).lower(): path
@@ -10316,7 +10328,15 @@ projects point to that single organized target. See
                         and dss_name.endswith(".dss")
                         and len(unique_dss_files) == 1
                     ):
-                        destination = next(iter(unique_dss_files.values()))
+                        candidate = next(iter(unique_dss_files.values()))
+                        if RasEbfeModels._accept_unmatched_dss_remap(
+                            hecras_file,
+                            content,
+                            old_value,
+                            candidate,
+                            catalog_cache=catalog_cache,
+                        ):
+                            destination = candidate
                     if destination is None:
                         return match.group(0)
                     new_value = RasEbfeModels._format_windows_relative(
@@ -11518,17 +11538,30 @@ projects point to that single organized target. See
 
     @staticmethod
     def _validate_dss_files(ras_model_folder: Path) -> List[Dict]:
-        """Validate DSS files using ras-commander."""
+        """Validate DSS files using ras-commander.
+
+        Returns one entry per DSS file in the model, followed by one
+        ``kind="reference"`` entry (``valid=False``, ``model_blocking=True``)
+        for each HEC-RAS DSS reference whose file or records are missing.
+        """
         try:
             from ras_commander.dss import RasDss
         except ImportError:
             RasEbfeModels._emit("  ⚠️ ras-commander.dss not available - skipping validation")
             return []
 
+        reference_issues = RasEbfeModels._audit_dss_references(ras_model_folder)
+        for issue in reference_issues:
+            RasEbfeModels._emit(
+                f"  ✗ Missing DSS input: {issue['reference']} "
+                f"(referenced by {issue['referenced_by']}); "
+                f"{len(issue['missing_pathnames'])} record(s) unavailable"
+            )
+
         dss_files = list(ras_model_folder.glob('**/*.dss'))
         if not dss_files:
             RasEbfeModels._emit("  No DSS files found")
-            return []
+            return reference_issues
 
         RasEbfeModels._emit(f"  Found {len(dss_files)} DSS file(s)")
         validation_results = []
@@ -11596,7 +11629,7 @@ projects point to that single organized target. See
                     'error': str(e)
                 })
 
-        return validation_results
+        return validation_results + reference_issues
 
     @staticmethod
     def _organize_spatial_from_ras(ras_folder: Path, spatial_folder: Path):
@@ -11638,7 +11671,344 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
         (ras_folder / "README_EXTRACTION_NEEDED.txt").write_text(readme, encoding='utf-8')
 
     @staticmethod
-    def _correct_dss_paths(ras_model_folder: Path) -> int:
+    def _normalize_dss_reference(value: str) -> str:
+        """Normalize a ``DSS File=`` value for comparison."""
+        return str(value).strip().replace("/", "\\").casefold()
+
+    @staticmethod
+    def _dss_record_references(content: str) -> List[Dict[str, Any]]:
+        """Return the DSS records each file reference in RAS text reads.
+
+        Pairs each ``DSS File=`` / ``DSS Filename=`` value with the
+        ``DSS Path=`` / ``DSS Pathname=`` values of the same boundary,
+        gate, or meteorology block. A pathname is *required* only when the
+        block reads it: a boundary with ``Use DSS=False`` or a meteorology
+        variable that is not gridded from DSS reads nothing.
+
+        Returns:
+            One dict per reference: ``file`` (the raw value), ``pathnames``
+            (all paired, non-blank) and ``required`` (the subset read).
+        """
+        entries: List[Dict[str, Any]] = []
+        current: Dict[str, Dict[str, Any]] = {}
+        met: Dict[str, Dict[str, Any]] = {}
+
+        def entry(key: str) -> Dict[str, Any]:
+            if key not in current:
+                current[key] = {"file": None, "paths": [], "use_dss": None}
+            return current[key]
+
+        def close(item: Dict[str, Any]) -> None:
+            if item["file"] is not None:
+                entries.append({
+                    "file": item["file"],
+                    "pathnames": list(item["paths"]),
+                    "required": [] if item["use_dss"] is False else list(item["paths"]),
+                })
+
+        def flush() -> None:
+            for item in current.values():
+                close(item)
+            current.clear()
+
+        field = re.compile(
+            r"^(?P<prefix>[^=]*?)DSS (?P<kind>File|Filename|Path|Pathname)=(?P<value>.*)$",
+            re.IGNORECASE,
+        )
+        use_dss = re.compile(r"^(?P<prefix>[^=]*?)Use DSS=(?P<value>.*)$", re.IGNORECASE)
+        for raw_line in content.splitlines():
+            line = raw_line.rstrip("\r")
+            if line.startswith("Boundary Location="):
+                flush()
+                continue
+            if line.startswith("Gate Name="):
+                # Each gate in a boundary carries its own DSS reference.
+                gate = current.pop("gate", None)
+                if gate is not None:
+                    close(gate)
+                continue
+            if line.startswith("Met BC="):
+                variable, _, rest = line[len("Met BC="):].partition("|")
+                item = met.setdefault(
+                    variable.strip(),
+                    {"file": None, "paths": [], "mode": None, "source": None},
+                )
+                key, _, value = rest.partition("=")
+                key = key.strip().casefold()
+                if key == "gridded dss filename":
+                    item["file"] = value.strip()
+                elif key == "gridded dss pathname" and value.strip():
+                    item["paths"].append(value.strip())
+                elif key == "mode":
+                    item["mode"] = value.strip().casefold()
+                elif key == "gridded source":
+                    item["source"] = value.strip().casefold()
+                continue
+            match = field.match(line)
+            if match:
+                item = entry(match.group("prefix").strip().casefold())
+                value = match.group("value").strip()
+                if match.group("kind").casefold() in {"file", "filename"}:
+                    item["file"] = value
+                elif value:
+                    item["paths"].append(value)
+                continue
+            match = use_dss.match(line)
+            if match:
+                item = entry(match.group("prefix").strip().casefold())
+                item["use_dss"] = match.group("value").strip().casefold() == "true"
+        flush()
+
+        for item in met.values():
+            if item["file"] is None:
+                continue
+            reads = (
+                item["mode"] in (None, "gridded")
+                and item["source"] in (None, "dss")
+            )
+            entries.append({
+                "file": item["file"],
+                "pathnames": list(item["paths"]),
+                "required": list(item["paths"]) if reads else [],
+            })
+        return entries
+
+    @staticmethod
+    def _required_dss_pathnames(content: str, reference: str) -> List[str]:
+        """Pathnames that ``content`` reads through the DSS file ``reference``."""
+        wanted = RasEbfeModels._normalize_dss_reference(reference)
+        required: List[str] = []
+        for item in RasEbfeModels._dss_record_references(content):
+            if RasEbfeModels._normalize_dss_reference(item["file"]) != wanted:
+                continue
+            for pathname in item["required"]:
+                if pathname not in required:
+                    required.append(pathname)
+        return required
+
+    @staticmethod
+    def _dss_catalog_pathnames(
+        dss_file: Path,
+        catalog_cache: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """Return the catalog pathnames of ``dss_file`` (cached per call site).
+
+        Raises the reader's exception when the catalog cannot be read.
+        """
+        key = str(Path(dss_file).resolve()).casefold()
+        if catalog_cache is not None and key in catalog_cache:
+            cached = catalog_cache[key]
+            if isinstance(cached, Exception):
+                raise cached
+            return cached
+        try:
+            from ras_commander.dss import RasDss
+
+            pathnames = RasDss.get_catalog(dss_file)["pathname"].astype(str).tolist()
+        except Exception as exc:
+            if catalog_cache is not None:
+                catalog_cache[key] = exc
+            raise
+        if catalog_cache is not None:
+            catalog_cache[key] = pathnames
+        return pathnames
+
+    @staticmethod
+    def _missing_dss_records(
+        dss_file: Path,
+        pathnames: List[str],
+        catalog_cache: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """Referenced pathnames with no HEC-compatible match in ``dss_file``."""
+        from ras_commander.dss import RasDss
+
+        catalog = RasEbfeModels._dss_catalog_pathnames(dss_file, catalog_cache)
+        return [
+            pathname for pathname in pathnames
+            if not RasDss.find_matching_pathnames(pathname, catalog)
+        ]
+
+    @staticmethod
+    def _accept_unmatched_dss_remap(
+        hecras_file: Path,
+        content: str,
+        old_value: str,
+        candidate: Path,
+        catalog_cache: Optional[Dict[str, Any]] = None,
+        issues: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
+        """Decide whether a DSS reference may be remapped to a different file.
+
+        A reference whose basename is not in the organized model may be
+        pointed at the model's only DSS file only when that file holds every
+        record the reference reads. When records are missing, or the
+        catalog cannot be read, the reference is left unchanged, a warning
+        names the missing pathnames, and an issue is appended to ``issues``.
+        A reference that reads no records may be remapped.
+        """
+        required = RasEbfeModels._required_dss_pathnames(content, old_value)
+        if not required:
+            return True
+        try:
+            missing = RasEbfeModels._missing_dss_records(
+                candidate, required, catalog_cache
+            )
+            reason = None
+        except Exception as exc:
+            missing = list(required)
+            reason = f"could not read the catalog of {candidate.name}: {exc}"
+        if not missing:
+            RasEbfeModels._emit(
+                f"      Verified: {len(required)} referenced record(s) present in "
+                f"{candidate.name}"
+            )
+            return True
+
+        detail = reason or (
+            f"{candidate.name} lacks {len(missing)} of {len(required)} "
+            "referenced record(s)"
+        )
+        logger.warning(
+            "Not remapping DSS reference %r in %s to %s: %s. Missing pathname(s): %s. "
+            "The referenced input DSS is absent from the organized model "
+            "(model-blocking).",
+            old_value,
+            hecras_file.name,
+            candidate.name,
+            detail,
+            ", ".join(missing),
+        )
+        RasEbfeModels._emit(
+            f"    ⚠️ Kept DSS reference {old_value} in {hecras_file.name}: {detail}"
+        )
+        if issues is not None:
+            issues.append({
+                "file": RasEbfeModels._path_basename(old_value),
+                "kind": "reference",
+                "referenced_by": hecras_file.name,
+                "reference": old_value,
+                "rejected_remap_target": candidate.name,
+                "missing_pathnames": missing,
+                "model_blocking": True,
+                "valid": False,
+                "total_pathnames": 0,
+                "error": f"Referenced DSS input not in the organized model; {detail}",
+            })
+        return False
+
+    @staticmethod
+    def _audit_dss_references(ras_model_folder: Path) -> List[Dict[str, Any]]:
+        """Check that every DSS record HEC-RAS text reads is present.
+
+        Scans unsteady, plan and project files below ``ras_model_folder``.
+        For each reference that reads records, the referenced file must exist
+        (resolved from the text file's folder) and hold each record under
+        HEC-compatible D-part matching. Returns one model-blocking issue per
+        failing reference; an empty list when every input is present.
+        """
+        ras_model_folder = Path(ras_model_folder)
+        text_files = [
+            path for path in ras_model_folder.rglob("*")
+            if path.is_file()
+            and (
+                re.search(r"\.u\d+$", path.name, re.IGNORECASE)
+                or re.search(r"\.p\d\d$", path.name, re.IGNORECASE)
+                or (
+                    path.suffix.lower() == ".prj"
+                    and RasEbfeModels._is_hecras_project_prj(path)
+                )
+            )
+        ]
+        issues: List[Dict[str, Any]] = []
+        catalog_cache: Dict[str, Any] = {}
+        for text_file in sorted(text_files):
+            try:
+                content = text_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError as exc:
+                logger.warning("Could not read %s for DSS audit: %s", text_file.name, exc)
+                continue
+            grouped: Dict[str, Dict[str, Any]] = {}
+            for item in RasEbfeModels._dss_record_references(content):
+                if not item["required"]:
+                    continue
+                key = RasEbfeModels._normalize_dss_reference(item["file"])
+                group = grouped.setdefault(key, {"file": item["file"], "required": []})
+                for pathname in item["required"]:
+                    if pathname not in group["required"]:
+                        group["required"].append(pathname)
+            for group in grouped.values():
+                reference = group["file"]
+                required = group["required"]
+                # Resolve with Windows separators on every host: a
+                # ".\\Model.dss" reference must find Model.dss on Linux too.
+                target = RasEbfeModels._resolve_model_reference(
+                    text_file.parent, reference
+                )
+                base = {
+                    "file": RasEbfeModels._path_basename(reference),
+                    "kind": "reference",
+                    "referenced_by": text_file.name,
+                    "reference": reference,
+                    "model_blocking": True,
+                    "valid": False,
+                    "total_pathnames": 0,
+                }
+                if not target.is_file():
+                    issues.append({
+                        **base,
+                        "missing_pathnames": list(required),
+                        "error": (
+                            "Referenced input DSS file is not in the organized "
+                            f"model; {len(required)} record(s) cannot be read"
+                        ),
+                    })
+                    continue
+                try:
+                    missing = RasEbfeModels._missing_dss_records(
+                        target, required, catalog_cache
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not verify DSS records referenced by %s in %s: %s",
+                        text_file.name,
+                        target.name,
+                        exc,
+                    )
+                    # An unreadable input cannot supply its records: report it
+                    # as model-blocking rather than dropping the reference.
+                    issues.append({
+                        **base,
+                        "missing_pathnames": list(required),
+                        "error": (
+                            f"Could not read the catalog of {target.name}: {exc}; "
+                            f"{len(required)} referenced record(s) unverified"
+                        ),
+                    })
+                    continue
+                if missing:
+                    issues.append({
+                        **base,
+                        "missing_pathnames": missing,
+                        "error": (
+                            f"{target.name} lacks {len(missing)} of "
+                            f"{len(required)} referenced record(s)"
+                        ),
+                    })
+        for issue in issues:
+            logger.warning(
+                "DSS input gap (model-blocking): %s references %s; missing "
+                "pathname(s): %s",
+                issue["referenced_by"],
+                issue["reference"],
+                ", ".join(issue["missing_pathnames"]),
+            )
+        return issues
+
+    @staticmethod
+    def _correct_dss_paths(
+        ras_model_folder: Path,
+        issues: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
         """
         Correct DSS file path references in HEC-RAS files.
 
@@ -11649,8 +12019,14 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
         - Absolute paths: C:/eBFE/... → relative path to actual file
         - Wrong relative paths: DSS/Input/file.dss → file.dss (if file is in same folder)
 
+        A reference whose basename is not in the model is pointed at the
+        model's only DSS file only when that file holds every record the
+        reference reads (see :meth:`_accept_unmatched_dss_remap`); otherwise
+        it is left unchanged and reported.
+
         Args:
             ras_model_folder: Path to RAS Model/ folder
+            issues: Optional list that receives one dict per refused remap
 
         Returns:
             Number of DSS path references corrected
@@ -11676,6 +12052,8 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
             str(path.resolve()).lower(): path
             for path in dss_lookup.values()
         }
+
+        catalog_cache: Dict[str, Any] = {}
 
         # Find all HEC-RAS files that might reference DSS
         hecras_files = []
@@ -11711,12 +12089,24 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
                     # Check if this DSS file exists in our organized structure
                     actual_dss_path = dss_lookup.get(dss_key)
+                    basename_matched = actual_dss_path is not None
                     if (
                         actual_dss_path is None
                         and dss_key.endswith(".dss")
                         and len(unique_dss_files) == 1
                     ):
-                        actual_dss_path = next(iter(unique_dss_files.values()))
+                        candidate = next(iter(unique_dss_files.values()))
+                        if RasEbfeModels._accept_unmatched_dss_remap(
+                            hecras_file,
+                            content,
+                            old_path,
+                            candidate,
+                            catalog_cache=catalog_cache,
+                            issues=issues,
+                        ):
+                            actual_dss_path = candidate
+                        else:
+                            continue
 
                     if actual_dss_path is not None:
 
@@ -11740,7 +12130,10 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
                                         RasEbfeModels._emit(f"    Corrected: {hecras_file.name}")
                                         RasEbfeModels._emit(f"      Old: {keyword}={old_path}")
                                         RasEbfeModels._emit(f"      New: {keyword}={rel_path_str}")
-                                        RasEbfeModels._emit(f"      Verified: File exists at {actual_dss_path}")
+                                        if basename_matched:
+                                            RasEbfeModels._emit(
+                                                f"      File exists at {actual_dss_path}"
+                                            )
                         else:
                             RasEbfeModels._emit(f"    ⚠️ DSS file not found: {actual_dss_path}")
                     else:
@@ -11856,6 +12249,8 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
         if dss_results:
             # Backwards-compatible formatting across validation versions
             def _fmt_dss_result(r: Dict) -> str:
+                if r.get("kind") == "reference":
+                    return f"{r['file']}: MISSING INPUT ({r.get('error', '')})"
                 if "format_errors" in r:
                     errs = r.get("format_errors", 0)
                     warns = r.get("format_warnings", 0)
