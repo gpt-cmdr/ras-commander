@@ -74,6 +74,7 @@ from .._single_plan_project import (
     SinglePlanProjectTransaction,
     _write_file_atomically,
     active_project_launches,
+    describe_launch_blockers,
     single_plan_project_required,
 )
 from ..results.ResultsParser import ResultsParser
@@ -886,7 +887,10 @@ class GeomPreprocessor:
                             conflicts, inventory_complete = active_project_launches(prj_file)
                             engines_active = bool(conflicts) or not inventory_complete
                             restore_outcome = single_plan_guard.restore(
-                                owned_quiescent=not engines_active
+                                owned_quiescent=not engines_active,
+                                blocking_detail=describe_launch_blockers(
+                                    conflicts, inventory_complete
+                                ),
                             )
                             completion_contract["single_plan_project"] = single_plan_guard.to_dict()
                             if not restore_outcome.ok:
@@ -911,7 +915,8 @@ class GeomPreprocessor:
                                 completion_contract["plan_backup_path"] = kept
                                 restore_errors.append(
                                     "GEOMETRY_PLAN_RESTORE_DEFERRED: HEC-RAS engines "
-                                    "still use the project; plan settings were not "
+                                    "still use the project or could not be ruled "
+                                    "out; plan settings were not "
                                     f"restored in {plan_path.name}"
                                     + (
                                         f"; the original plan is kept in {kept} and "
