@@ -50,6 +50,12 @@ from .._data_errors import (
     read_data_errors,
     summarize_data_errors,
 )
+from .._geometry_exclusion import (
+    GeometryExclusion,
+    GeometryExclusionHeldError,
+    GeometryExclusionUnavailableError,
+    acquire_launch_gate,
+)
 from .._ras_text import _write_ras_text
 from .._time_budget import (
     as_limit,
@@ -326,6 +332,12 @@ class GeomPreprocessor:
                 and logged at INFO. One ``max_wait`` budget covers the handoff
                 wait, the Rust attempt and any native fallback, and
                 ``elapsed_seconds`` is measured from the start of the call.
+                The Rust route writes the geometry HDF that ``geom_df``
+                records for the plan's ``Geom File=`` and holds the
+                geometry's advisory exclusion through the write-back. It
+                honours ``clear_messages``; ``clear_geompre=True`` is a native
+                request (``"rust"`` raises ``ValueError``, ``"auto"``
+                preprocesses natively).
             rust_engine_path: ``ras-preprocess`` executable for ``"rust"`` and
                 ``"auto"``. Default: ``RAS_COMMANDER_PREPROCESS_ENGINE``, then
                 ``ras-preprocess`` on ``PATH``. Ignored for ``"native"``.
@@ -342,8 +354,9 @@ class GeomPreprocessor:
                 needs a dialog watchdog that cannot run.
             ValueError: ``engine`` is not ``"native"``, ``"rust"`` or ``"auto"``,
                 or ``engine="rust"`` with ``require_complete_products=True``
-                (a native completion check) or ``geometry_only=False`` (a
-                native plan run); ``"auto"`` then preprocesses natively.
+                (a native completion check), ``geometry_only=False`` (a
+                native plan run) or ``clear_geompre=True`` (a native
+                ``.c##`` rebuild); ``"auto"`` then preprocesses natively.
             RustPreprocessRefusedError: ``engine="rust"`` and the geometry is
                 outside the engine's qualified scope; ``exc.components`` lists
                 the refused components and ``exc.reason`` the reason id.
@@ -354,10 +367,8 @@ class GeomPreprocessor:
         """
         from ._preprocess_engine import (
             PreprocessEngineSelection,
-            _sha256,
-            ensure_geometry_not_in_use,
             normalize_engine,
-            select_and_run_rust,
+            rust_geometry_hdf,
         )
 
         engine = normalize_engine(engine)
@@ -394,7 +405,11 @@ class GeomPreprocessor:
             "require_complete_products=True requests the native completion contract"
             if require_complete_products else
             "geometry_only=False runs the plan with native HEC-RAS"
-            if not geometry_only else None
+            if not geometry_only else
+            # Deleting .c## files is a native preprocessing request; the Rust
+            # route writes the geometry HDF only and leaves them untouched.
+            "clear_geompre=True asks native HEC-RAS to rebuild the .c## preprocessor files"
+            if clear_geompre else None
         )
         if native_only:
             if engine == "rust":
@@ -423,16 +438,68 @@ class GeomPreprocessor:
                 preprocess_engine=unrun,
             )
         project_folder = Path(ras_obj.project_folder)
-        geometry_hdf_path = project_folder / f"{ras_obj.project_name}.g{geometry_number}.hdf"
+        # The write target comes from project metadata (geom_df), reconciled
+        # with the plan's live Geom File= reference by the engine selector.
+        geometry_hdf_path = rust_geometry_hdf(ras_obj, geometry_number)
+        # Held from the in-use check through the write-back, so no native
+        # launch of a plan on this geometry can start in between.
+        exclusion = GeometryExclusion(
+            project_folder, ras_obj.project_name, geometry_number,
+            owner="GeomPreprocessor.run_geometry_preprocessor",
+            purpose=f"Rust geometry preprocessing for plan {plan_num}",
+            wait=as_limit(max(0.0, deadline - time.time())),
+        )
+        try:
+            return GeomPreprocessor._run_rust_route(
+                plan_number, engine, rust_engine_path, ras_obj, plan_path, plan_num,
+                geometry_number, flow_type, project_folder, geometry_hdf_path, exclusion,
+                start_time, deadline, unrun, native_kwargs,
+                clear_messages=clear_messages, restore_plan_settings=restore_plan_settings,
+            )
+        finally:
+            exclusion.release()
+
+    @staticmethod
+    def _run_rust_route(
+        plan_number, engine, rust_engine_path, ras_obj, plan_path, plan_num,
+        geometry_number, flow_type, project_folder, geometry_hdf_path, exclusion,
+        start_time, deadline, unrun, native_kwargs, *, clear_messages, restore_plan_settings,
+    ) -> GeometryPreprocessResult:
+        """The ``"rust"``/``"auto"`` route of :meth:`run_geometry_preprocessor`."""
+        from ._preprocess_engine import (
+            _sha256,
+            ensure_geometry_not_in_use,
+            select_and_run_rust,
+            unlocked_fallback,
+        )
+
         # The same bounded handoff as the native route: a previous native
         # writer of this plan must have exited, and no caller may hold the
         # geometry HDF open, before the Rust route reads or writes it.
         try:
+            try:
+                exclusion.acquire()
+            except GeometryExclusionUnavailableError as exc:
+                if engine != "auto" or not exc.unsupported:
+                    raise
+                selection = unlocked_fallback(engine, exc)
+                result = GeomPreprocessor._run_native_geometry_preprocessor(
+                    plan_number, **{**native_kwargs, "max_wait": as_limit(max(0.0, deadline - time.time()))})
+                result.elapsed_seconds = time.time() - start_time
+                selection.elapsed_seconds = result.elapsed_seconds
+                result.preprocess_engine = selection.to_dict()
+                return result
+            message_paths = (
+                GeomPreprocessor._compute_message_paths(project_folder, ras_obj.project_name, plan_num)
+                if clear_messages else []
+            )
             GeomPreprocessor._wait_for_previous_native_exit(
                 Path(ras_obj.prj_file),
                 plan_path,
                 project_folder / f"{ras_obj.project_name}.p{plan_num}.tmp.hdf",
-                paths_to_clear=[],
+                # clear_messages: stale compute messages of an earlier native
+                # run must not be read as evidence about these tables.
+                paths_to_clear=message_paths,
                 timeout_seconds=min(30.0, max(0.0, deadline - time.time())),
             )
             GeomPreprocessor._require_closed_geometry_hdf(geometry_hdf_path)
@@ -453,7 +520,7 @@ class GeomPreprocessor:
             return GeometryPreprocessResult(
                 success=False, plan_number=plan_num, geometry_number=geometry_number,
                 flow_type=flow_type, error=str(exc), elapsed_seconds=time.time() - start_time,
-                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                timed_out=GeomPreprocessor._is_time_limit_error(exc),
                 preprocess_engine=unrun,
             )
         remaining = deadline - time.time()
@@ -479,6 +546,9 @@ class GeomPreprocessor:
                            "the native fallback could start"),
                     preprocess_engine=selection.to_dict(),
                 )
+            # The native route takes the exclusion for its own launch; holding
+            # it here would block other launches for the whole native run.
+            exclusion.release()
             result = GeomPreprocessor._run_native_geometry_preprocessor(
                 plan_number, **{**native_kwargs, "max_wait": as_limit(left)})
             result.elapsed_seconds = time.time() - start_time
@@ -564,6 +634,7 @@ class GeomPreprocessor:
         completion_contract = {}
         owned_registry = {"children": {}, "parent_identity": None}
         single_plan_guard = None
+        launch_gate = None
         if not isinstance(require_complete_products, bool):
             return GeometryPreprocessResult(success=False, error="GEOMETRY_PREPROCESS_INVALID_CONTRACT: require_complete_products must be boolean")
         try:
@@ -637,6 +708,17 @@ class GeomPreprocessor:
             )
             hdf_message_path = project_folder / f"{project_name}.p{plan_num}.hdf"
             tmp_hdf_path = project_folder / f"{project_name}.p{plan_num}.tmp.hdf"
+
+            # The geometry's advisory exclusion: never read, mutate or launch
+            # on a geometry the experimental Rust route is writing. It is taken
+            # before the geometry snapshot and any project change, and held
+            # until Ras.exe is visible to the Rust route's process inventory.
+            launch_gate = acquire_launch_gate(
+                project_folder, project_name, geometry_number,
+                owner="GeomPreprocessor.run_geometry_preprocessor",
+                purpose=f"native launch of plan {plan_num}",
+                wait=as_limit(remaining_budget(max_wait, time.time() - start_time)),
+            )
 
             # A previous preprocessing call may return before a detached native
             # process or Wine releases the temporary HDF. Do not inspect or
@@ -798,6 +880,11 @@ class GeomPreprocessor:
                 prior_data_errors = data_errors_identity(
                     project_folder, project_name, plan_num
                 )
+                if remaining_budget(max_wait, time.time() - start_time) <= 0:
+                    raise RuntimeError(
+                        "GEOMETRY_PREPROCESS_TIMEOUT: max_wait was used up before "
+                        "HEC-RAS could start"
+                    )
                 process = subprocess.Popen(
                     command_text,
                     cwd=str(project_folder),
@@ -815,6 +902,9 @@ class GeomPreprocessor:
                 owned_registry["parent_identity"] = (
                     process.pid, psutil.Process(process.pid).create_time()
                 )
+                # Ras.exe is now visible to the Rust route's process inventory.
+                if launch_gate is not None:
+                    launch_gate.release()
                 if _watchdog:
                     _watchdog.add_pid(process.pid)
 
@@ -1131,13 +1221,22 @@ class GeomPreprocessor:
                 command=command_text,
                 return_code=getattr(process, "returncode", None),
                 error=str(exc),
-                timed_out=str(exc).startswith("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:"),
+                timed_out=GeomPreprocessor._is_time_limit_error(exc),
                 elapsed_seconds=time.time() - start_time,
                 completion_contract=completion_contract,
             )
         finally:
+            if launch_gate is not None:
+                launch_gate.release()
             if stdio is not None:
                 stdio.close()
+
+    @staticmethod
+    def _is_time_limit_error(exc: BaseException) -> bool:
+        """Whether a failure before launch means that ``max_wait`` expired."""
+        return isinstance(exc, GeometryExclusionHeldError) or str(exc).startswith(
+            ("GEOMETRY_PREPROCESS_HANDOFF_TIMEOUT:", "GEOMETRY_PREPROCESS_TIMEOUT:")
+        )
 
     @staticmethod
     def _native_worker_environment(worker_threads: int | None) -> dict:

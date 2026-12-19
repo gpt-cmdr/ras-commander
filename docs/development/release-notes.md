@@ -7,6 +7,45 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **Experimental Rust geometry preprocessing: shared-geometry lock, resume
+  check and recovery (#932).** The engine options below apply only to
+  `preprocess_engine="rust"`/`"auto"` and
+  `run_geometry_preprocessor(engine="rust"|"auto")`; native preprocessing
+  remains the default.
+    - The Rust route holds an advisory operating-system lock on the geometry
+      (`<project>.ras-commander-g##.lock`) from its in-use check through the
+      write-back. `compute_plan()`, `run_geometry_preprocessor()` and
+      `RasPreprocess.preprocess_plan()`, with the native engine too, hold it
+      until the HEC-RAS process they launch is visible to that check, and
+      remote executors check it before staging. The operating system or file
+      server releases the lock when its owner exits. An empty lock file stays
+      in the project folder.
+    - A run rejected with `rust_preprocess_tables_recomputed` no longer
+      satisfies a later `skip_existing=True` resume with
+      `preprocess_engine="rust"`: the check outcome is bound to the result's
+      SHA-256, mtime and size in `<result>.ras-commander-preprocess.json`.
+      Results without a record stay eligible.
+    - `compute_plan()` keeps the pre-attempt geometry backup until the run
+      proves HEC-RAS used the Rust tables and reports its path otherwise
+      (`execution_details["preprocess_engine"]["geometry_backup"]`).
+    - The Rust write target and the harness's geometry selector come from
+      `geom_df`, reconciled with the plan's `Geom File=`; a mismatch is
+      refused (`geometry-metadata-mismatch`).
+    - With the Rust route, `run_geometry_preprocessor()` honours
+      `clear_messages`; `clear_geompre=True` raises for `"rust"` and runs
+      natively for `"auto"`.
+    - Native `run_geometry_preprocessor()` with a `max_wait` that expires
+      before the launch returns a timed-out result and does not start HEC-RAS.
+    - Equivalence harness: an `Info` count change is attributed to defect
+      V-1 only when both sides have the paired `Values` table, a dtype change
+      is never attributed, a product `Values` table missing from both sides is
+      reported (`missing_both`), and HDF5 object and region references are
+      compared by target and region instead of their `repr()`.
+    - The selector's post-baseline budget check treats the exact deadline as
+      expired, as `remaining()` does.
+
 ### 0.127.0 — 2026-12-14
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**

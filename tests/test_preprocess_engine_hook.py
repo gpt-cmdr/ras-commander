@@ -159,10 +159,21 @@ def geom(chippewa_hdf, tmp_path) -> Path:
     return g
 
 
+def _geom_df(folder: Path, name: str, numbers=("01",)) -> pd.DataFrame:
+    """The geom_df rows the Rust route reconciles its write target with."""
+    rows = []
+    for num in numbers:
+        text = Path(folder) / f"{name}.g{num}"
+        rows.append({"geom_file": text.name, "geom_number": num, "full_path": str(text),
+                     "hdf_path": str(text) + ".hdf"})
+    return pd.DataFrame(rows)
+
+
 @pytest.fixture
 def ras_702(geom):
     return SimpleNamespace(ras_exe_path=RAS_702, ras_version="7.0.2",
-                           project_folder=geom.parent, project_name="Hook")
+                           project_folder=geom.parent, project_name="Hook",
+                           geom_df=_geom_df(geom.parent, "Hook"))
 
 
 @pytest.fixture
