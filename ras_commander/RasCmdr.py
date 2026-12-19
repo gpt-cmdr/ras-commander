@@ -3801,6 +3801,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3962,6 +3963,20 @@ class RasCmdr:
                 publication (stage ``omitted_outputs``). Accepted omissions
                 are logged and returned in
                 ``execution_details["omitted_outputs"]``. Default: none.
+            acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
+                7.0.2 notice that the geometry preprocessor will be rerun to
+                create the internal bridge curves (default False), as in
+                ``RasPreprocess.preprocess_plan``. The launch watchdog answers
+                that exact dialog with its OK button, and
+                ``execution_details["bridge_reprocess_acknowledgement"]``
+                records whether the notice appeared and was acknowledged.
+                Without this flag the watchdog still dismisses the notice like
+                any other owned dialog, but records no acknowledgement.
+                Requires ``dialog_watchdog=True``. It does not override the
+                ``LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE`` refusal in a
+                non-interactive Windows session. ``engine="rust"`` already
+                acknowledges the notice whenever ``dialog_watchdog=True`` and
+                does not write this record.
 
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
@@ -3985,7 +4000,8 @@ class RasCmdr:
         Raises:
             RuntimeError: If ``require_dialog_watchdog=True`` and no watchdog can run.
             TypeError: If ``disable_omp_affinity`` is not a bool.
-            ValueError: If ``max_runtime`` is not a positive finite number
+            ValueError: If ``acknowledge_bridge_reprocess`` is not a bool or is
+                combined with ``dialog_watchdog=False``; if ``max_runtime`` is not a positive finite number
                 within the Windows subprocess-wait range, or ``None``; if
                 ``preprocess_engine`` is not ``"native"``, ``"rust"`` or
                 ``"auto"``; or if ``force_geompre=True`` is combined with a
@@ -4139,6 +4155,7 @@ class RasCmdr:
             rust_executable=rust_executable,
             intel_libm=intel_libm,
             rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+            acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
         if (
@@ -4501,6 +4518,27 @@ class RasCmdr:
         return None
 
     @staticmethod
+    def _bridge_reprocess_record(watchdog) -> Dict[str, Any]:
+        """Return the JSON-safe bridge-reprocess acknowledgement of one launch."""
+        dialogs = [
+            {
+                "pid": record.pid,
+                "process_name": record.process_name,
+                "title": record.title,
+                "body": record.body,
+                "button": record.button,
+            }
+            for record in (watchdog.dismissed if watchdog is not None else ())
+            if record.acknowledged
+        ]
+        return {
+            "requested": True,
+            "watchdog_active": watchdog is not None,
+            "acknowledged": bool(dialogs),
+            "dialogs": dialogs,
+        }
+
+    @staticmethod
     def _compute_plan_attempt(
         plan_number: Union[str, Number, Path],
         dest_folder=None,
@@ -4530,10 +4568,19 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
         if type(disable_omp_affinity) is not bool:
             raise TypeError("disable_omp_affinity must be a bool")
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        if acknowledge_bridge_reprocess and not dialog_watchdog:
+            raise ValueError(
+                "acknowledge_bridge_reprocess=True requires dialog_watchdog=True: "
+                "the bridge-reprocess notice is answered by the launch dialog "
+                "watchdog"
+            )
         from .geom._preprocess_engine import normalize_engine as _normalize_preprocess_engine
         preprocess_engine = _normalize_preprocess_engine(preprocess_engine, "preprocess_engine")
         if force_geompre and preprocess_engine != "native":
@@ -4851,6 +4898,7 @@ class RasCmdr:
             _bridge_blocker = legacy_bridge_conversion_blocker(
                 compute_plan_path,
                 ras_exe=getattr(compute_ras, "ras_exe_path", None),
+                acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
             )
             if _bridge_blocker:
                 raise RuntimeError(_bridge_blocker)
@@ -5109,11 +5157,19 @@ class RasCmdr:
             # Execute the HEC-RAS command
             start_time = None
             try:
+                _watchdog_options = {}
+                if acknowledge_bridge_reprocess:
+                    from .RasPreprocess import _BRIDGE_REPROCESS_DIALOG
+
+                    _watchdog_options = dict(
+                        allowed_dialog=_BRIDGE_REPROCESS_DIALOG, dismiss_others=True
+                    )
                 _watchdog = _start_launch_dialog_watchdog(
                     enabled=dialog_watchdog,
                     required=require_dialog_watchdog,
                     operation="compute",
                     plan_number=plan_number,
+                    **_watchdog_options,
                 )
 
                 # Both callback and non-callback runs use one exact launch
@@ -5864,6 +5920,10 @@ class RasCmdr:
         finally:
             if _watchdog:
                 _watchdog.stop()
+            if acknowledge_bridge_reprocess and _did_execute:
+                _execution_details["bridge_reprocess_acknowledgement"] = (
+                    RasCmdr._bridge_reprocess_record(_watchdog)
+                )
             if _wmic_compat_dir is not None:
                 try:
                     _wmic_compat_dir.cleanup()
@@ -6288,6 +6348,8 @@ class RasCmdr:
         skip_existing: bool = False,
         verify: bool = False,
         max_runtime: Optional[float] = None,
+        *,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeParallelResult':
         """
         Execute multiple HEC-RAS plans in parallel using multiple worker instances.
@@ -6348,6 +6410,8 @@ class RasCmdr:
             verify (bool): If True, verify each selected result family after
                 execution. Defaults to False.
                 Plans that fail verification are marked False in results.
+            acknowledge_bridge_reprocess (bool): Passed to ``compute_plan`` for
+                every plan. Defaults to False.
 
         Returns:
             ComputeParallelResult: Result object backward compatible with Dict[str, bool].
@@ -6446,6 +6510,8 @@ class RasCmdr:
               assigned plans sequentially. Uncertain cancellation blocks reuse
               and retains that worker's artifacts instead of publishing them.
         """
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
         max_runtime = RasCmdr._normalize_max_runtime(max_runtime)
         _require_process_supervision("RasCmdr.compute_parallel()")
         execution_results: Dict[str, bool] = {}
@@ -6649,6 +6715,8 @@ class RasCmdr:
                     )
                     if max_runtime is not None:
                         kwargs["max_runtime"] = max_runtime
+                    if acknowledge_bridge_reprocess:
+                        kwargs["acknowledge_bridge_reprocess"] = True
                     try:
                         computed = RasCmdr.compute_plan(plan_num, **kwargs)
                         details = getattr(computed, "execution_details", None)
@@ -7241,7 +7309,9 @@ class RasCmdr:
         ras_object=None,
         overwrite_dest=False,
         skip_existing: bool = False,
-        verify: bool = False
+        verify: bool = False,
+        *,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeParallelResult':
         """
         Execute HEC-RAS plans sequentially in a separate test folder.
@@ -7291,6 +7361,8 @@ class RasCmdr:
             verify (bool, optional): If True, verify each selected result family
                 after execution. Defaults to False.
                 Plans that fail verification are marked False in results.
+            acknowledge_bridge_reprocess (bool, optional): Passed to
+                ``compute_plan`` for every plan. Defaults to False.
 
         Returns:
             ComputeParallelResult: Result object backward compatible with Dict[str, bool].
@@ -7381,6 +7453,12 @@ class RasCmdr:
 
             - verify is passed through to compute_plan() for each plan execution.
         """
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        bridge_options = (
+            {"acknowledge_bridge_reprocess": True}
+            if acknowledge_bridge_reprocess else {}
+        )
         _require_process_supervision("RasCmdr.compute_test_mode()")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         try:
@@ -7520,7 +7598,8 @@ class RasCmdr:
                         force_rerun=True,  # Always force execution in test folder - bypass broken smart skip from copytree timestamp preservation
                         num_cores=num_cores,
                         skip_existing=skip_existing,  # Still respected (skip_existing check happens before force_rerun check)
-                        verify=verify
+                        verify=verify,
+                        **bridge_options,
                     )
                     # Extract bool from ComputeResult for execution_results dict
                     execution_results[current_plan_number] = bool(compute_result)
