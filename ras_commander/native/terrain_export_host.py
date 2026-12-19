@@ -464,8 +464,9 @@ def validate_helper_request(request: dict[str, Any]) -> None:
         if missing:
             raise ValueError(f"Export request is missing fields: {', '.join(missing)}")
         normalize_extent(request["invocation_extent"])
-        if float(request["cell_size"]) <= 0:
-            raise ValueError("Export request cell_size must be positive")
+        cell_size = float(request["cell_size"])
+        if not math.isfinite(cell_size) or cell_size <= 0:
+            raise ValueError("Export request cell_size must be finite and positive")
         if not isinstance(request["rasterize_modifications"], bool):
             raise ValueError("rasterize_modifications must be boolean")
 
@@ -1036,7 +1037,20 @@ def _run_helper(
         invocations.append(record)
     request_path = stage / ("request-" + uuid.uuid4().hex + ".json")
     response_path = stage / ("response-" + uuid.uuid4().hex + ".json")
-    request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
+    wire_request = request
+    if request["operation"] == "export":
+        # JavaScriptSerializer can deserialize JSON fractions as Decimal.
+        # Convert.ToDouble(Decimal) can shift a grid coordinate by one ULP
+        # and change source block ownership at a cell-center tie. The helper
+        # accepts strings and parses them directly as invariant doubles.
+        wire_request = {
+            **request,
+            "invocation_extent": [
+                format(float(value), ".17g") for value in request["invocation_extent"]
+            ],
+            "cell_size": format(float(request["cell_size"]), ".17g"),
+        }
+    request_path.write_text(json.dumps(wire_request, allow_nan=False), encoding="utf-8")
 
     if wine_config is None:
         command = [str(helper), str(hecras_dir), str(request_path), str(response_path)]

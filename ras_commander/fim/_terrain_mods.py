@@ -346,7 +346,8 @@ def _perimeter_control_points(ring, control_points, shape_z, tolerance) -> int:
     return count
 
 
-def _polygon_layer(name, group, priority, length_units, hecras_version) -> dict:
+def _polygon_layer(name, group, priority, length_units, hecras_version, *,
+                   should_sample_terrain_boundaries=False, can_use_shape_z=False) -> dict:
     control_points = _control_points(group, name)
     attrs = group["Attributes"][()]
     info = group["Polygon Info"][()]
@@ -369,7 +370,9 @@ def _polygon_layer(name, group, priority, length_units, hecras_version) -> dict:
             raise FimUnsupportedError(f"{what}: non-finite elevation")
         generate = _flag(row, "Generate Boundary Elevations")
         shape_z = _flag(row, "Use ShapeFile Z Elevations")
-        if shape_z and not generate:
+        if shape_z and not generate and (
+            not can_use_shape_z or points_ds.ndim != 2 or points_ds.shape[1] != 3 or z_column != 2
+        ):
             raise FimUnsupportedError(f"{what}: polygons with shapefile Z elevations are not qualified")
         start, _count, part_start, part_count = (int(v) for v in info[i])
         if part_count > 1:
@@ -391,7 +394,7 @@ def _polygon_layer(name, group, priority, length_units, hecras_version) -> dict:
             rings.append(ring.tolist())
             if z_column is not None:
                 vertex_z.extend(block[:, z_column].tolist())
-        if generate and part_count == 1 and not _perimeter_control_points(
+        if generate and not should_sample_terrain_boundaries and part_count == 1 and not _perimeter_control_points(
                 rings[0], control_points, shape_z, _float(row, "Elev Pt Tolerance")):
             # As the engine decides: only a control point outside the ring and
             # within Elev Pt Tolerance sets a boundary elevation; one inside the
@@ -683,7 +686,9 @@ def has_layers(terrain_hdf) -> bool:
 
 
 def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
-                hecras_version: str = "7.0.1") -> list:
+                hecras_version: str = "7.0.1", *,
+                should_sample_terrain_boundaries: bool = False,
+                can_use_shape_z: bool = False) -> list:
     """Every modification layer of ``terrain_hdf`` as engine request layers.
 
     Args:
@@ -694,6 +699,10 @@ def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
         hecras_version: An engine rule from :data:`HECRAS_VERSIONS` (see
             :func:`hecras_version_for`); forms the engine refuses under that
             rule are refused here.
+        should_sample_terrain_boundaries: Stage polygons that require experimental
+            terrain sampling when the calling engine advertises support.
+        can_use_shape_z: Stage a single ring from the writer's explicit XYZ
+            layout when the calling engine advertises that form.
 
     Raises:
         FimUnsupportedError: a layer or feature is not a qualified form.
@@ -735,7 +744,11 @@ def read_layers(terrain_hdf, length_units: Optional[str] = "feet",
             if kind == "Levee":
                 staged = _ground_line_layer(name, layer, priority, length_units, hecras_version)
             elif kind == "Polygon":
-                staged = _polygon_layer(name, layer, priority, length_units, hecras_version)
+                staged = _polygon_layer(
+                    name, layer, priority, length_units, hecras_version,
+                    should_sample_terrain_boundaries=should_sample_terrain_boundaries,
+                    can_use_shape_z=can_use_shape_z,
+                )
             else:
                 staged = _ellipse_layer(name, layer, priority)
             if staged["features"]:

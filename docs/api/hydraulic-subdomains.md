@@ -45,7 +45,8 @@ partition.subdomains[["subdomain_id", "tier", "upstream_subdomain_ids", "area_sq
 - **Units:** US Customary (feet) models only in this release; SI raises
   `NotImplementedError`.
 - **Python packages:** geopandas, shapely 2 and pyproj (`pip install ras-commander[full]`).
-- **TauDEM:** TauDEM 5 for the stream network (see [Terrain Modules](terrain.md#rastaudem)).
+- **TauDEM:** taudem-fast (default when installed) or C++ TauDEM 5 for the stream network
+  (see [Terrain Modules](terrain.md#rastaudem)).
 
 ## Finding split lines
 

@@ -132,8 +132,9 @@ def test_actual_transition_control_flow(tmp_path, fault):
         return pd.DataFrame({'value': values}, index=pd.date_range('1900-01-01', periods=2, freq='h'))
 
     def project(*args):
-        row = {'unsteady_number': '01', 'river_reach_name': 'White', 'river_station': 'Muncie',
-               'storage_area_name': '15696.24', 'Use DSS': str(state['dss']),
+        row = {'unsteady_number': '01', 'river_reach_name': 'White', 'river': 'White',
+               'reach': 'Muncie', 'river_station': '15696.24', 'storage_area_name': '',
+               'Use DSS': str(state['dss']),
                'DSS File': 'Muncie_Flows.dss', 'DSS Path': '//MUNCIE INFLOW/FLOW/01JAN1900/1HOUR/RUN:BASELINE/'}
         return SimpleNamespace(unsteady_df=pd.DataFrame({'full_path': ['test.u01']}), boundaries_df=pd.DataFrame([row]))
 

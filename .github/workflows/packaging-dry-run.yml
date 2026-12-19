@@ -4,8 +4,11 @@ name: Packaging dry run
 # NEVER publishes: there is no publish job, no `pypi` environment and no id-token permission.
 #
 # The plan, build and validate jobs are MIRRORED from publish-pypi.yml, including their release
-# and dispatch branches, which never run here: change both files together. The only difference
-# is plan's INPUT_TAG, which is '' here because this workflow has no dispatch inputs. They are separate files so that this pull-request workflow has no GitHub-hosted job
+# and dispatch branches, which never run here: change both files together. There are two
+# differences. Plan's INPUT_TAG is '' here, because this workflow has no dispatch inputs. The build
+# and validate matrices are the literal pull-request targets here, so a CI cost guard can verify
+# every job statically; publish-pypi.yml keeps the event-dependent expression.
+# They are separate files so that this pull-request workflow has no GitHub-hosted job
 # and the runner of every pull-request job is statically verifiable; publish-pypi.yml (release
 # and manual dispatch only) keeps the separate self-hosted publish job and the trusted publisher binding.
 #
@@ -78,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ github.event_name == 'pull_request' && fromJSON('["head","latest-tag"]') || fromJSON('["release"]') }}
+        target: [head, latest-tag]  # mirror difference: literal, because this workflow only runs on pull_request
     env:
       TARGET_TAG: ${{ matrix.target == 'release' && needs.plan.outputs.release_tag || (matrix.target == 'latest-tag' && needs.plan.outputs.latest_tag || '') }}
     steps:
@@ -125,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ github.event_name == 'pull_request' && fromJSON('["head","latest-tag"]') || fromJSON('["release"]') }}
+        target: [head, latest-tag]  # mirror difference: literal, because this workflow only runs on pull_request
     env:
       TARGET_TAG: ${{ matrix.target == 'release' && needs.plan.outputs.release_tag || (matrix.target == 'latest-tag' && needs.plan.outputs.latest_tag || '') }}
     steps:

@@ -223,22 +223,100 @@ def test_an_unreadable_result_fails_closed(tmp_path):
 
 @pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
-    ("flow", "reason"),
+    ("flow", "reason", "status"),
     [
-        ({"precipitation": "Enable"}, "UNSTEADY_INFLOW_PRECIPITATION_ENABLED"),
-        ({"use_dss": "True"}, "UNSTEADY_INFLOW_FROM_DSS"),
-        ({"fixed_start": "True"}, "UNSTEADY_INFLOW_FIXED_START_TIME"),
-        ({"interval": "1MON"}, "UNSTEADY_INFLOW_INTERVAL_UNSUPPORTED"),
+        # The flow boundary is still integrated; rain is extra, unchecked inflow.
+        ({"precipitation": "Enable"}, "UNSTEADY_INFLOW_PRECIPITATION_ENABLED", "partial"),
+        ({"use_dss": "True"}, "UNSTEADY_INFLOW_FROM_DSS", "not_applicable"),
+        ({"fixed_start": "True"}, "UNSTEADY_INFLOW_FIXED_START_TIME", "not_applicable"),
+        ({"interval": "1MON"}, "UNSTEADY_INFLOW_INTERVAL_UNSUPPORTED", "not_applicable"),
     ],
 )
-def test_undeterminable_inflow_is_recorded_never_assumed(tmp_path, flow, reason):
+def test_undeterminable_inflow_is_recorded_never_assumed(tmp_path, flow, reason, status):
     """Volume error still gates; the reconciliation says why it did not run."""
     summary = PortableExecution.validate_unsteady_results(*_files(tmp_path, **flow))
 
     assert summary["passed"]
-    assert summary["inflow_reconciliation"]["status"] == "not_applicable"
+    assert summary["inflow_reconciliation"]["status"] == status
     assert reason in summary["inflow_reconciliation"]["reasons"]
 
+
+# A direct precipitation boundary on a 2D area: 0.5 in over the first hour,
+# authored in the .u## with meteorology off (Precipitation Mode=Disable).
+_PRECIPITATION_BOUNDARY = (
+    "Boundary Location=                ,                ,        ,        ,"
+    "                ,Area 1          ,                ,"
+    "                                ,                                \n"
+    "Interval=1HOUR\n"
+    "Precipitation Hydrograph= 2 \n"
+    "     0.5       0\n"
+    "DSS Path=\n"
+    "Use DSS=False\n"
+    "Use Fixed Start Time=False\n"
+    "Fixed Start Date/Time=,\n"
+    "Is Critical Boundary=False\n"
+    "Critical Boundary Flow=\n"
+)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("precipitation", ["Disable", "Enable"])
+@pytest.mark.parametrize("with_flow_boundary", [False, True])
+def test_a_direct_precipitation_hydrograph_is_not_reconciled(
+    tmp_path, precipitation, with_flow_boundary
+):
+    """Rain on a 2D area enters as boundary inflow but has no inline flow ordinates.
+
+    HEC-RAS counts the rain in ``Total Boundary Flux of Water In`` even with
+    ``Precipitation Mode=Disable``, so integrating only the flow hydrographs
+    would report a false mismatch. The reconciliation is not applicable; the
+    volume-error check still gates the result.
+    """
+    hdf, flow, plan = _files(tmp_path, precipitation=precipitation)
+    if with_flow_boundary:
+        flow.write_text(_flow_text(precipitation=precipitation) + _PRECIPITATION_BOUNDARY)
+    else:
+        lines = _flow_text(precipitation=precipitation).splitlines()
+        header = lines[:3]
+        footer = [line for line in lines if line.startswith(("Met Station", "Precipitation Mode"))]
+        flow.write_text("\n".join(header) + "\n" + _PRECIPITATION_BOUNDARY + "\n".join(footer) + "\n")
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert "UNSTEADY_INFLOW_MISMATCH" not in summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    # With a flow boundary, that boundary is still checked as a lower bound.
+    assert reconciliation["status"] == ("partial" if with_flow_boundary else "not_applicable")
+    assert "UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH" in reconciliation["reasons"]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_a_precipitation_hydrograph_does_not_mask_a_volume_error(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_flow_text() + _PRECIPITATION_BOUNDARY)
+    _result_hdf(hdf, **{"Error Percent": 5.0})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert not summary["passed"]
+    assert summary["reason_codes"] == ["UNSTEADY_VOLUME_ERROR_EXCEEDED"]
+    assert summary["inflow_reconciliation"]["status"] == "partial"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_an_empty_precipitation_hydrograph_still_reconciles_the_flow(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        _flow_text() + _PRECIPITATION_BOUNDARY.replace(
+            "Precipitation Hydrograph= 2 \n     0.5       0", "Precipitation Hydrograph= 0 "
+        )
+    )
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert summary["inflow_reconciliation"]["status"] == "passed"
 
 @pytest.mark.synthetic_hdf_layout
 def test_a_hydrograph_shorter_than_the_run_is_not_reconciled(tmp_path):
@@ -261,6 +339,83 @@ def test_si_volume_units_are_not_reconciled_against_cfs(tmp_path):
     summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
 
     assert "UNSTEADY_INFLOW_UNITS_UNSUPPORTED" in summary["inflow_reconciliation"]["reasons"]
+    boundary, = summary["inflow_reconciliation"]["boundaries"]
+    assert boundary["status"] == "not_checked"
+    assert boundary["reasons"] == ["UNSTEADY_INFLOW_UNITS_UNSUPPORTED"]
+
+
+# Normal-depth boundaries only: HEC-RAS writes a bare location with a friction
+# slope, which adds no authored inflow.
+_NORMAL_DEPTH_ONLY = "\n".join(
+    [
+        "Flow Title=normal depth only",
+        "Program Version=6.60",
+        "Use Restart= 0 ",
+        _BOUNDARY,
+        "Friction Slope=0.001",
+        _BOUNDARY.replace("wb-1", "wb-2"),
+        "Friction Slope=0.002",
+        "",
+    ]
+)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_reported_inflow_with_no_integrated_hydrograph_is_not_reconciled(tmp_path):
+    """Nothing was integrated, so an authored volume of zero is unknown, not measured.
+
+    A plan whose inflow comes from a source the validator does not read used to
+    fail a completed run with ``UNSTEADY_INFLOW_MISMATCH`` (0 authored against
+    the reported inflow). The volume-error check still gates the result.
+    """
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_NORMAL_DEPTH_ONLY)
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    assert reconciliation["reasons"] == ["UNSTEADY_INFLOW_NO_HYDROGRAPHS_INTEGRATED"]
+    assert reconciliation["hydrographs_integrated"] == 0
+    assert reconciliation["authored_inflow_volume"] is None
+    assert reconciliation["reported_inflow_volume"] == pytest.approx(8.264)
+
+    _result_hdf(hdf, **{"Error Percent": 2.5})
+    assert PortableExecution.validate_unsteady_results(hdf, flow, plan)["reason_codes"] == [
+        "UNSTEADY_VOLUME_ERROR_EXCEEDED"
+    ]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_no_inflow_boundaries_and_no_reported_inflow_still_reconcile(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_NORMAL_DEPTH_ONLY)
+    _result_hdf(hdf, **{"Total Boundary Flux of Water In": 0.0})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert summary["inflow_reconciliation"]["status"] == "passed"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_a_dss_linked_precipitation_boundary_is_not_reconciled(tmp_path):
+    """A DSS-linked rain boundary authors ``Precipitation Hydrograph= 0``."""
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        _NORMAL_DEPTH_ONLY
+        + _PRECIPITATION_BOUNDARY.replace(
+            "Precipitation Hydrograph= 2 \n     0.5       0", "Precipitation Hydrograph= 0 "
+        ).replace("Use DSS=False", "Use DSS=True")
+    )
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    assert reconciliation["reasons"] == ["UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH"]
 
 
 # --- the executor: one path, validator by plan type ---------------------------
@@ -344,6 +499,9 @@ def test_an_unsteady_plan_runs_and_is_validated_as_unsteady(tmp_path, monkeypatc
         "flow_file": "sample.u01",
         "validator": "validate_unsteady_results",
     }
+    import ras_commander
+
+    assert receipt.compute_diagnostics["ras_commander_version"] == ras_commander.__version__
 
 
 def test_a_steady_plan_still_runs_the_steady_validator(tmp_path, monkeypatch):
@@ -521,3 +679,247 @@ def test_unsteady_validator_is_a_top_level_export():
     import ras_commander
 
     assert ras_commander.validate_unsteady_results is PortableExecution.validate_unsteady_results
+
+
+# --- per-boundary reconciliation -----------------------------------------------
+# Blocks below follow the layout HEC-RAS writes to a .u## file. Every inflow the
+# validator cannot compute is reported as not checked, never counted as zero.
+
+_ACRE_FEET_100_CFS_1_H = 360000.0 / 43560.0  # 8.2645
+
+
+def _block(location: str, *lines: str) -> str:
+    return "\n".join([f"Boundary Location={location}", *lines, ""])
+
+
+def _extra_boundaries(tmp_path, *blocks, reported, flow_kwargs=None):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_flow_text(**(flow_kwargs or {})) + "".join(blocks))
+    _result_hdf(hdf, **{"Total Boundary Flux of Water In": reported})
+    return PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+
+_SA = "                ,                ,        ,        ,                ,Area 1          "
+_DS = "Main            ,Lower           ,100     ,        ,                ,                "
+_DSS_PRECIPITATION = _block(
+    _SA,
+    "Interval=15MIN",
+    "Precipitation Hydrograph= 0 ",
+    "DSS File=.\\Input\\basin.dss",
+    "DSS Path=//AREA 1/PRECIP-EXCESS/01JAN2024/15MIN/RUN:1PCT/",
+    "Use DSS=True",
+    "Use Fixed Start Time=False",
+    "Fixed Start Date/Time=,",
+    "Is Critical Boundary=False",
+    "Critical Boundary Flow=",
+)
+_NORMAL_DEPTH = _block(_DS, "Friction Slope=0.0008,0")
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("separator", ["\f", "\v", "\u2028", "\u2029"])
+def test_flow_title_characters_do_not_shift_hydrograph_records(tmp_path, separator):
+    hdf, flow, plan = _files(tmp_path)
+    text = _flow_text().replace("firehose", f"fire{separator}hose")
+    flow.write_bytes(text.encode("utf-8"))
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "passed"
+    boundary, = reconciliation["boundaries"]
+    assert boundary["line"] == 4
+    assert boundary["authored_inflow_volume"] == pytest.approx(_ACRE_FEET_100_CFS_1_H)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unreadable_window_only_blocks_boundaries_pending_integration(tmp_path):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(_flow_text() + _DSS_PRECIPITATION + _NORMAL_DEPTH)
+    plan.write_text(_plan_text(end="01JAN2024,0000"))
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    inline, rain, outlet = reconciliation["boundaries"]
+    assert inline["status"] == "not_checked"
+    assert inline["reasons"] == ["UNSTEADY_INFLOW_SIMULATION_WINDOW_UNREADABLE"]
+    assert rain["reasons"] == ["UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH"]
+    assert outlet["status"] == "no_inflow"
+    assert outlet["reasons"] == []
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_dss_precipitation_excess_as_the_only_inflow_is_not_checked(tmp_path):
+    """A model whose only inflow is a DSS precipitation-excess hydrograph.
+
+    HEC-RAS reports the rain as boundary inflow; the validator cannot compute
+    it, so that boundary is not checked and the result passes on volume error.
+    """
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        "Flow Title=rain only\nProgram Version=5.03\nUse Restart= 0 \n"
+        + _DSS_PRECIPITATION
+        + _NORMAL_DEPTH
+        + "Met Point Raster Parameters=,,,,\nPrecipitation Mode=Disable\n"
+    )
+    _result_hdf(hdf, **{"Total Boundary Flux of Water In": 1850.0})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    assert reconciliation["reasons"] == ["UNSTEADY_INFLOW_PRECIPITATION_HYDROGRAPH"]
+    assert reconciliation["boundaries_not_checked"] == 1
+    assert [(b["location"], b["type"], b["status"]) for b in reconciliation["boundaries"]] == [
+        ("Area 1", "Precipitation Hydrograph", "not_checked"),
+        ("Main,Lower,100", "Friction Slope", "no_inflow"),
+    ]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unchecked_inflow_does_not_hide_a_mismatch_on_checked_boundaries(tmp_path):
+    """The checked boundaries alone injected more than HEC-RAS reports in total."""
+    summary = _extra_boundaries(tmp_path, _DSS_PRECIPITATION, reported=4.0)
+
+    assert not summary["passed"]
+    assert summary["reason_codes"] == ["UNSTEADY_INFLOW_MISMATCH"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "failed"
+    assert reconciliation["authored_inflow_volume"] == pytest.approx(_ACRE_FEET_100_CFS_1_H)
+    assert reconciliation["boundaries_not_checked"] == 1
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unchecked_inflow_on_top_of_checked_boundaries_is_partial(tmp_path):
+    summary = _extra_boundaries(tmp_path, _DSS_PRECIPITATION, reported=900.0)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "partial"
+    assert reconciliation["hydrographs_integrated"] == 1
+    checked = [b for b in reconciliation["boundaries"] if b["status"] == "checked"]
+    assert [b["type"] for b in checked] == ["Flow Hydrograph"]
+    assert checked[0]["authored_inflow_volume"] == pytest.approx(_ACRE_FEET_100_CFS_1_H)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_inline_uniform_lateral_inflow_is_integrated(tmp_path):
+    """HEC-RAS writes ``Uniform Lateral Inflow Hydrograph=``; it was integrated as 0."""
+    uniform = _block(
+        "Main            ,Upper           ,900     ,500     ,                ,                ",
+        "Interval=1HOUR",
+        "Uniform Lateral Inflow Hydrograph= 2 ",
+        "      50      50",
+        "DSS Path=",
+        "Use DSS=False",
+        "Use Fixed Start Time=False",
+    )
+    summary = _extra_boundaries(tmp_path, uniform, reported=1.5 * _ACRE_FEET_100_CFS_1_H)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "passed"
+    assert reconciliation["hydrographs_integrated"] == 2
+    assert reconciliation["relative_difference"] < 1e-9
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_a_flow_multiplier_leaves_that_boundary_unchecked(tmp_path):
+    """``Flow Hydrograph QMult=`` scales the series HEC-RAS applies."""
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        _flow_text().replace(
+            "Flow Hydrograph Slope= 0.001 ", "Flow Hydrograph QMult= 0.7 \nFlow Hydrograph Slope= 0.001 "
+        )
+    )
+    _result_hdf(hdf, **{"Total Boundary Flux of Water In": 0.7 * _ACRE_FEET_100_CFS_1_H})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "not_applicable"
+    assert reconciliation["reasons"] == ["UNSTEADY_INFLOW_FLOW_MULTIPLIER"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("minimum", "reported", "status"),
+    [("150", 1.5 * _ACRE_FEET_100_CFS_1_H, "not_applicable"), ("50", _ACRE_FEET_100_CFS_1_H, "passed")],
+)
+def test_an_active_minimum_flow_leaves_that_boundary_unchecked(
+    tmp_path, minimum, reported, status
+):
+    hdf, flow, plan = _files(tmp_path)
+    flow.write_text(
+        _flow_text().replace(
+            "Flow Hydrograph Slope= 0.001 ",
+            f"Flow Hydrograph QMin= {minimum} \nFlow Hydrograph Slope= 0.001 ",
+        )
+    )
+    _result_hdf(hdf, **{"Total Boundary Flux of Water In": reported})
+
+    summary = PortableExecution.validate_unsteady_results(hdf, flow, plan)
+
+    assert summary["passed"], summary["reason_codes"]
+    assert summary["inflow_reconciliation"]["status"] == status
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        (
+            _block(_SA, "Interval=1HOUR", "Ground Water Interflow= 2 ", "     202     201",
+                   "Use DSS=False"),
+            "UNSTEADY_INFLOW_GROUNDWATER_INTERFLOW",
+        ),
+        (
+            _block(_SA, "Interval=1HOUR", "Future Inflow Series= 2 ", "      10      10",
+                   "Use DSS=False"),
+            "UNSTEADY_INFLOW_UNRECOGNIZED_BOUNDARY",
+        ),
+    ],
+    ids=["groundwater-interflow", "unrecognized-type"],
+)
+def test_other_inflow_sources_are_not_counted_as_zero(tmp_path, block, reason):
+    summary = _extra_boundaries(tmp_path, block, reported=2 * _ACRE_FEET_100_CFS_1_H)
+
+    assert summary["passed"], summary["reason_codes"]
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "partial"
+    assert reconciliation["reasons"] == [reason]
+
+
+def test_inline_hydrograph_reader_returns_uniform_lateral_inflow(tmp_path):
+    from ras_commander import RasUnsteady
+
+    path = tmp_path / "m.u01"
+    path.write_text(
+        "Flow Title=x\n"
+        + _block(
+            "Main            ,Upper           ,900     ,500     ,                ,                ",
+            "Interval=1HOUR",
+            "Uniform Lateral Inflow Hydrograph= 3 ",
+            "      10      20      30",
+            "Use DSS=False",
+        )
+    )
+
+    rows = RasUnsteady.get_inline_hydrograph_boundaries(path)
+
+    assert list(rows["bc_type"]) == ["Uniform Lateral Inflow Hydrograph"]
+    assert list(rows.iloc[0]["values"]) == [10.0, 20.0, 30.0]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_a_bare_boundary_location_adds_no_inflow(tmp_path):
+    """HEC-RAS writes locations with no series assigned; they keep the check strict."""
+    summary = _extra_boundaries(tmp_path, _block(_DS), reported=_ACRE_FEET_100_CFS_1_H)
+
+    reconciliation = summary["inflow_reconciliation"]
+    assert reconciliation["status"] == "passed"
+    assert reconciliation["boundaries"][-1]["status"] == "no_inflow"

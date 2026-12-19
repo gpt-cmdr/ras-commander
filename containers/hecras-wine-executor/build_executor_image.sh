@@ -139,6 +139,9 @@ windows_wheel=$(winepath -w "/tmp/build-wheel/$WHEEL")
 xvfb-run -a wine "C:\\Python311\\python.exe" -m pip install \
     --no-index --no-deps --no-cache-dir --disable-pip-version-check \
     --force-reinstall --no-compile "$windows_wheel"
+if [ "$VERSION" = 7.0.2 ]; then
+    xvfb-run -a wine "C:\\Python311\\python.exe" -c "import clr; from ras_commander.geom._reference_line_connectivity import complete_wine_reference_lines"
+fi
 wineserver -k || true
 wineserver -w || true
 

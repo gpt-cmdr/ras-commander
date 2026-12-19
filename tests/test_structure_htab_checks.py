@@ -53,14 +53,18 @@ def _insert_inline_weir_htab_lines(
 
     assert insert_idx is not None, f"No inline weir block found in {geom_file}"
 
+    # Native HEC-RAS records, in the order HEC-RAS writes them. The curve-point
+    # counts are BC HTab FreeFlow Pts / Sub Flow Curves / Sub Flow Pts; the
+    # BC User HTab ...(D) records describe user-entered curves instead.
     htab_lines = [
-        f"BC HTab HWMax=  {hw_max:.1f}\n",
-        f"BC HTab TWMax=  {tw_max:.1f}\n",
-        f"BC HTab MaxFlow= {max_flow:.1f}\n",
-        "BC Use User HTab Curves= -1\n",
-        f"BC User HTab FreeFlow(D)= {free_flow_points}\n",
-        f"BC User HTab Sub Curve(D)= {submerged_curves}\n",
-        f"BC User HTab Pts/SubCrv(D)= {points_per_curve}\n",
+        f"BC HTab FreeFlow Pts= {free_flow_points} \n",
+        f"BC HTab Sub Flow Curves= {submerged_curves} \n",
+        f"BC HTab Sub Flow Pts= {points_per_curve} \n",
+        f"BC HTab HWMax={hw_max:g}\n",
+        f"BC HTab TWMax={tw_max:g}\n",
+        f"BC HTab MaxFlow={max_flow:g}\n",
+        "BC Use User HTab Curves=0\n",
+        "BC User HTab FreeFlow(D)= 0 \n",
     ]
 
     lines[insert_idx:insert_idx] = htab_lines
@@ -68,18 +72,32 @@ def _insert_inline_weir_htab_lines(
 
 
 def test_bridge_structure_htab_check_reports_suboptimal_free_flow_points():
-    """Bridge HTAB QA should flag the real bridge example's free-flow setting."""
+    """Bridge HTAB QA flags a low free-flow point count on the real bridge."""
     project_path = RasExamples.extract_project(
         "Bridge Hydraulics",
         suffix="test_structure_htab_bridge",
     )
     geom_file = _get_geom_file(project_path)
+    structure = "Beaver Creek/Kentwood/RS 5.4"
 
+    # The native bridge sets no curve counts. Its "BC User HTab FreeFlow(D)= 0"
+    # is the empty user-entered curve, not a free-flow point count.
+    native = CheckNt.check_structure_htab_params(geom_file)
+    assert not any(
+        msg.message_id == "HTAB_STR_FF_01" and msg.structure == structure
+        for msg in native.messages
+    )
+
+    GeomBridge.set_htab(
+        geom_file, "Beaver Creek", "Kentwood", "5.4", free_flow_points=20, validate=False
+    )
     results = CheckNt.check_structure_htab_params(geom_file)
 
     assert results.messages, "Expected bridge HTAB QA messages, found none"
-    assert any(msg.message_id == "HTAB_STR_FF_01" for msg in results.messages)
-    assert any(msg.structure == "Beaver Creek/Kentwood/RS 5.4" for msg in results.messages)
+    assert any(
+        msg.message_id == "HTAB_STR_FF_01" and msg.structure == structure
+        for msg in results.messages
+    )
 
 
 def test_geombridge_get_htab_dict_reads_inline_weir_htab_lines():
