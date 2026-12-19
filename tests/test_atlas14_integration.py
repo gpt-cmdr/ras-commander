@@ -46,6 +46,7 @@ class TestAtlas14Import:
     not __import__('ras_commander.precip', fromlist=['ATLAS14_AVAILABLE']).ATLAS14_AVAILABLE,
     reason="hms-commander not installed"
 )
+@pytest.mark.usefixtures("offline_atlas14_temporal")
 class TestAtlas14Generation:
     """Test Atlas14Storm hyetograph generation."""
 
