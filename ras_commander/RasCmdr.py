@@ -4213,7 +4213,7 @@ class RasCmdr:
                 after the engine deadline when necessary, so wall-clock return
                 time can exceed ``max_runtime`` while ras-commander proves a
                 safe terminal state.
-            - Unpatched HEC-RAS 7.0.2 temporarily receives a project declaration containing
+            - Unpatched HEC-RAS 7.0.2 and later temporarily receives a project declaration containing
                 only this plan because its launcher runs every listed plan.
                 The original project is restored after owned processes stop.
                 An unproved stop retains the single-plan file and original
@@ -5427,7 +5427,7 @@ class RasCmdr:
                             legacy_plan_number,
                         )
 
-                    # HEC-RAS 7.0.2 computes the project's listed plans in
+                    # HEC-RAS 7.0.2+ computes the project's listed plans in
                     # order and ignores both the plan argument and Current
                     # Plan. Expose only the requested plan for this owned
                     # launch; the original bytes are restored after

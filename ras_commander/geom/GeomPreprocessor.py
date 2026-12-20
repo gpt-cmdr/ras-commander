@@ -80,6 +80,7 @@ from .._single_plan_project import (
     SinglePlanProjectTransaction,
     _write_file_atomically,
     active_project_launches,
+    release_label,
     describe_launch_blockers,
     single_plan_project_required,
 )
@@ -850,7 +851,7 @@ class GeomPreprocessor:
                 logger.debug("Running HEC-RAS geometry preprocessor validation:")
                 logger.debug(command_text)
 
-                # HEC-RAS 7.0.2 computes every plan listed in the project and
+                # HEC-RAS 7.0.2+ computes every plan listed in the project and
                 # ignores the plan argument and Current Plan. Expose only the
                 # selected plan for this owned launch.
                 if single_plan_project_required(
@@ -865,9 +866,13 @@ class GeomPreprocessor:
                     try:
                         single_plan_guard.apply()
                     except SinglePlanProjectError as guard_error:
+                        release = release_label(
+                            ras_exe_path=ras_exe_path,
+                            ras_version=getattr(ras_obj, "ras_version", None),
+                        )
                         raise RuntimeError(
                             "GEOMETRY_SINGLE_PLAN_GUARD: could not expose plan "
-                            f"{plan_num} as the only HEC-RAS 7.0.2 project plan: "
+                            f"{plan_num} as the only HEC-RAS {release} project plan: "
                             f"{guard_error}"
                         ) from guard_error
                     completion_contract["single_plan_project"] = single_plan_guard.to_dict()

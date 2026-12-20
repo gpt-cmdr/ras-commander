@@ -108,6 +108,16 @@ alone does not identify a development checkout.
   from the protected `pypi` environment. Release files no longer carry PEP 740
   attestations, which PyPI accepts only with trusted publishing.
 
+- **The HEC-RAS single-plan guard now covers every PsExec launch and stays on
+  for releases after 7.0.2.** HEC-RAS 7.0.2 `Ras.exe -c` computes every plan
+  listed in the project. The PsExec worker previously applied the guard only with
+  `force_geompre=True`. It now declares only the requested plan in the staged
+  project copy for every launch; that `.prj` is never copied back. The guard
+  now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a release
+  is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honoring the requested
+  plan; before, it applied to exactly 7.0.2. Releases through 7.0.1 are
+  unchanged.
+
 - **A one-point breakline stub outside a 2D area no longer fails that
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
