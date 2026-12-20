@@ -633,6 +633,7 @@ class RasFim:
         terrain_crs_fnv1a64: Optional[str] = None,
         method: str = "deterministic", allow_unqualified: bool = False,
         preserve_raw_geometry: bool = False,
+        crs_datum_realization: str = "refuse",
     ) -> "pd.DataFrame":
         """Compare selected Rust boundary polygons with native stored polygons.
 
@@ -689,6 +690,15 @@ class RasFim:
                 Finite, closed topology-invalid artifacts are retained unchanged;
                 FimGeometryError carries an aborted diagnostic receipt. No repair
                 or ordinary completed product/comparison is returned on refusal.
+            crs_datum_realization: ``"refuse"`` (default) or ``"use_model_crs"``;
+                ``native_serial`` only. The opt-in admits terrain whose CRS
+                differs from the model CRS only in NAD83 realization (same
+                projection method, parameters, axis order and units), such as
+                EPSG:6588 terrain with an EPSG:2278 model. Coordinates are used
+                as stored, with no datum transformation; products carry the
+                model CRS, and the original terrain CRS and this option are
+                recorded in ``attrs["crs_relabel"]`` and the manifest. Every
+                other CRS difference is still refused.
 
         Returns:
             Full geometry/topology difference metrics and timing receipt.
@@ -723,6 +733,7 @@ class RasFim:
             timeout=timeout, terrain_crs_fnv1a64=terrain_crs_fnv1a64,
             method=method, allow_unqualified=allow_unqualified,
             preserve_raw_geometry=preserve_raw_geometry,
+            crs_datum_realization=crs_datum_realization,
         )
 
     @staticmethod
@@ -739,6 +750,7 @@ class RasFim:
         terrain_crs_fnv1a64: Optional[str] = None,
         method: str = "deterministic", allow_unqualified: bool = False,
         preserve_raw_geometry: bool = False,
+        crs_datum_realization: str = "refuse",
     ) -> "pd.DataFrame":
         """Generate zero-depth contour polygons using a selected Rust method.
 
@@ -797,6 +809,15 @@ class RasFim:
                 Finite, closed topology-invalid artifacts are retained unchanged;
                 FimGeometryError carries an aborted diagnostic receipt. No repair
                 or ordinary completed product/comparison is returned on refusal.
+            crs_datum_realization: ``"refuse"`` (default) or ``"use_model_crs"``;
+                ``native_serial`` only. The opt-in admits terrain whose CRS
+                differs from the model CRS only in NAD83 realization (same
+                projection method, parameters, axis order and units), such as
+                EPSG:6588 terrain with an EPSG:2278 model. Coordinates are used
+                as stored, with no datum transformation; products carry the
+                model CRS, and the original terrain CRS and this option are
+                recorded in ``attrs["crs_relabel"]`` and the manifest. Every
+                other CRS difference is still refused.
 
         Returns:
             Product manifest with GeoJSON paths and polygon statistics.
@@ -814,7 +835,8 @@ class RasFim:
         """
         from ._boundary_raw import validate_options
         validate_options(preserve_raw_geometry, method=method, allow_unqualified=allow_unqualified,
-            bbox=bbox, polygon=polygon, polygon_layer=polygon_layer, aoi_crs=aoi_crs)
+            bbox=bbox, polygon=polygon, polygon_layer=polygon_layer, aoi_crs=aoi_crs,
+            crs_datum_realization=crs_datum_realization)
         if method not in ("deterministic", "native_serial"):
             raise ValueError("boundary method must be deterministic or native_serial")
         if not isinstance(allow_unqualified, bool):
@@ -831,6 +853,7 @@ class RasFim:
                 timeout=timeout, terrain_crs_fnv1a64=terrain_crs_fnv1a64,
                 allow_unqualified=allow_unqualified,
                 preserve_raw_geometry=preserve_raw_geometry,
+                crs_datum_realization=crs_datum_realization,
             )
         from ._boundary import map_inundation_boundaries
         return map_inundation_boundaries(

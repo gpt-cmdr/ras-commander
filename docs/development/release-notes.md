@@ -19,6 +19,14 @@ alone does not identify a development checkout.
   `fast_results.temporal_reduce()` gains `magnitude=True`. The
   `ras-commander-fast-hdf` requirement is unchanged.
 
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
+
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
   example gridded DSS precipitation in a project with no projection, HEC-RAS
@@ -32,6 +40,14 @@ alone does not identify a development checkout.
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
   `ResultsParser.preprocessing_failure()` extracts them.
+
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
 
 - **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
   exits 4 when it admits and solves a plan but does not produce an output the
@@ -55,12 +71,28 @@ alone does not identify a development checkout.
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
 
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
 - **The Controller watchdog no longer refuses a run on a loaded host.**
   `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
   start and identify itself, and otherwise did not start the computation. It
   now waits until the watchdog identifies itself or exits, within
   `max_runtime`. A watchdog that exits early is reported at once with its exit
   status.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
 
 ### 0.127.0 — 2026-12-14
 

@@ -203,7 +203,7 @@ def execute_local_plan(
 
         # Step 3: Execute using RasCmdr.compute_plan()
         from ..RasCmdr import RasCmdr
-        from ..RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project
+        from ..RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project
 
         # Initialize project in worker folder
         logger.debug("Initializing project in local worker folder")
@@ -232,6 +232,8 @@ def execute_local_plan(
             ras_object=temp_ras,
             hide_intro=True,
         )
+        if execution_engine == getattr(ras_obj, "ras_exe_path", None):
+            _inherit_ras_version(temp_ras, ras_obj)
         output_format = infer_execution_result_format(temp_ras)
 
         if not staged_results_cleared:

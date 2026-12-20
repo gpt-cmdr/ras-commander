@@ -402,10 +402,10 @@ class FimPreparedOneDModel:
                         or source_crs(terrain.crs) != declared_crs):
                     raise ValueError("grid or CRS differs from bound terrain")
                 terrain_definition = describe_crs(terrain.crs)
-            model_definition = HdfBase.get_projection(receipt["source_hdf"])
+            expected_crs, model_definition = _model_crs(receipt["source_hdf"], declared_crs, receipt.get("crs_relabel"))
             if (not declared_crs.is_projected
                     or any(abs(axis.unit_conversion_factor - 1200/3937) > 1e-12 for axis in declared_crs.axis_info[:2])
-                    or declared_crs != source_crs(model_definition)):
+                    or declared_crs != expected_crs):
                 raise ValueError("CRS differs from bound source model")
             if "crs_provenance" in receipt and receipt["crs_provenance"] != {
                     "policy": "bound-source-identity/1", "model": describe_crs(model_definition),
@@ -437,8 +437,24 @@ class FimPreparedOneDModel:
             raise_on_failure=raise_on_failure, final_format=final_format)
 
 
+def _model_crs(source_hdf, terrain_crs, relabel):
+    """Return the CRS a prepared grid must have and the model's own definition.
+
+    A receipt with a recorded relabel is checked again from its source files.
+    """
+    from ..hdf.HdfBase import HdfBase
+    if relabel is None:
+        definition = HdfBase.get_projection(source_hdf)
+        return source_crs(definition), definition
+    from . import _crs_realization
+    approved = _crs_realization.admit(source_hdf, terrain_crs, _crs_realization.USE_MODEL_CRS)
+    if approved is None or approved.record != relabel:
+        raise ValueError("CRS relabel record differs from original inputs")
+    return approved.terrain_crs, approved.model_definition
+
+
 def prepare_one_d_model(hdf_path, terrain_path, output_folder, *, profiles=None,
-                        allow_unqualified=False, max_working_mib=1024):
+                        allow_unqualified=False, max_working_mib=1024, _crs_relabel=None):
     import rasterio
     from pyproj.exceptions import CRSError
     from ..hdf.HdfBase import HdfBase
@@ -470,8 +486,12 @@ def prepare_one_d_model(hdf_path, terrain_path, output_folder, *, profiles=None,
                                                       max_bytes=budget//4) if storage else {})
         arrays, xs_receipts, offsets = canonical_arrays(data)
         try:
-            model_definition = HdfBase.get_projection(hdf)
-            crs = source_crs(model_definition)
+            if _crs_relabel is None:
+                model_definition = HdfBase.get_projection(hdf)
+                crs = source_crs(model_definition)
+            else:
+                # Approved by the boundary route: coordinates stay as stored.
+                model_definition, crs = _crs_relabel.model_definition, _crs_relabel.terrain_crs
         except CRSError as exc:
             raise FimUnsupportedError("model has no valid projected CRS") from exc
         if not crs.is_projected or any(abs(a.unit_conversion_factor-1200/3937) > 1e-12 for a in crs.axis_info[:2]):
@@ -542,6 +562,7 @@ def prepare_one_d_model(hdf_path, terrain_path, output_folder, *, profiles=None,
                    "stored_profile_names": data["stored_profile_names"],
                    "source_hdf": str(hdf), "terrain": str(terrain), "grid": grid,
                    "crs_provenance": crs_provenance,
+                   **({"crs_relabel": _crs_relabel.record} if _crs_relabel is not None else {}),
                    "units": units, "files": files, "levels": levels,
                    "profiles": list(data["profiles"]), "profile_ids": profile_ids,
                    "cross_section_count": len(data["Attributes"]),

@@ -243,6 +243,10 @@ Keep canonical holes, explicit projected CRS, bounded tile/profile workers,
 source identities and complete geometry comparison metrics. Preserve existing
 raster arithmetic. Explicit CRS identity pins belong in persisted provenance;
 never apply an automatic CRS override or silently repair reference polygons.
+The only CRS relabel is the native_serial opt-in
+`crs_datum_realization="use_model_crs"` (`_crs_realization.py`): NAD83
+realization differences only, compared by definition, recorded in
+`crs_relabel`, with no coordinate transformation. Keep the default refusing.
 
 When a model uses multiple terrain sources, the agent must preprocess them into
 one dedicated mapping terrain before invoking this boundary mapper. Preserve
