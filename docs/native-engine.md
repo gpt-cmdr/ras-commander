@@ -34,7 +34,7 @@ The engines fall into two distinct groups:
 
 <div class="grid cards" markdown>
 
--   **[HDF Engine (fast-hdf)](native-hdf-engine.md)**
+-   <a id="hdf-engine"></a><a id="native-rust-hdf-engine"></a>**[HDF Engine (fast-hdf)](native-hdf-engine.md)**
 
     ---
 
@@ -46,7 +46,7 @@ The engines fall into two distinct groups:
     [:octicons-arrow-right-24: HDF Engine guide](native-hdf-engine.md) ·
     [Developer docs](https://rascommander.info/fasthdf/)
 
--   **[Mapping Engine (fast-map)](native-mapping-engine.md)**
+-   <a id="mapping-engine"></a>**[Mapping Engine (fast-map)](native-mapping-engine.md)**
 
     ---
 
@@ -58,7 +58,7 @@ The engines fall into two distinct groups:
     [:octicons-arrow-right-24: Mapping Engine guide](native-mapping-engine.md) ·
     [Source](https://github.com/gpt-cmdr/ras-commander-fast-map)
 
--   **[DSS Engine (fast-dss)](native-dss-engine.md)**
+-   <a id="dss-engine"></a>**[DSS Engine (fast-dss)](native-dss-engine.md)**
 
     ---
 
@@ -76,7 +76,7 @@ The engines fall into two distinct groups:
 
 <div class="grid cards" markdown>
 
--   **[Stage 0 · Mesh Engine (fast-mesh)](native-mesh-engine.md)** *(Opt-In)*
+-   <a id="mesh-engine"></a>**[Stage 0 · Mesh Engine (fast-mesh)](native-mesh-engine.md)** *(Opt-In)*
 
     ---
 
@@ -88,7 +88,7 @@ The engines fall into two distinct groups:
     [:octicons-arrow-right-24: Mesh Engine guide](native-mesh-engine.md) ·
     [Validation guide](user-guide/fast-mesh-validation.md)
 
--   **[Stage 1 · Geometry Preprocessor (fast-preprocess)](native-preprocess-engine.md)** *(Experimental · Opt-In)*
+-   <a id="preprocess-engine"></a>**[Stage 1 · Geometry Preprocessor (fast-preprocess)](native-preprocess-engine.md)** *(Experimental · Opt-In)*
 
     ---
 
@@ -100,7 +100,7 @@ The engines fall into two distinct groups:
     [:octicons-arrow-right-24: Preprocess Engine guide](native-preprocess-engine.md) ·
     [Developer docs](https://rascommander.info/fastpreprocess/)
 
--   **[Stage 2 · Plan Pre-Compute (fast-precompute)](native-precompute-engine.md)** *(Experimental · Opt-In)*
+-   <a id="precompute-engine"></a>**[Stage 2 · Plan Pre-Compute (fast-precompute)](native-precompute-engine.md)** *(Experimental · Opt-In)*
 
     ---
 
@@ -112,7 +112,7 @@ The engines fall into two distinct groups:
     [:octicons-arrow-right-24: Pre-Compute Engine guide](native-precompute-engine.md) ·
     [Developer docs](https://rascommander.info/fastprecompute/)
 
--   **[Stage 3 · Unsteady Engine (fast-unsteady)](native-unsteady-engine.md)** *(Experimental · Opt-In)*
+-   <a id="unsteady-engine"></a>**[Stage 3 · Unsteady Engine (fast-unsteady)](native-unsteady-engine.md)** *(Experimental · Opt-In)*
 
     ---
 
