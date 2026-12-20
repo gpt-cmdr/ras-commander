@@ -1873,25 +1873,28 @@ class RasMap:
         except Exception as exc:
             raise ValueError(f"Cannot interpret projection {projection!r}: {exc}") from exc
 
-        projection_path = GeomProjection._destination_projection_path(
-            project_folder, ras_obj.project_name, projection_filename, subfolder
-        )
-        if RasUtils._same_location(projection_path, ras_obj.prj_file):
-            raise ValueError(
-                "Projection file would overwrite the HEC-RAS project file "
-                f"{projection_path.name}; choose another projection_filename"
-            )
         try:
             projection_content = GeomProjection._projection_bytes(crs)
         except Exception as exc:
             raise ValueError(
                 f"Cannot write projection {projection!r} as ESRI WKT1: {exc}"
             ) from exc
-        reference = GeomProjection._format_rasmap_relative_path(
-            rasmap_path.parent, projection_path
-        )
 
         with _PROJECT_PROJECTION_LOCK:
+            # Resolve paths under the lock. On Windows, resolving a file that another
+            # call is creating can add a \\?\ prefix, so it looks outside the project.
+            projection_path = GeomProjection._destination_projection_path(
+                project_folder, ras_obj.project_name, projection_filename, subfolder
+            )
+            if RasUtils._same_location(projection_path, ras_obj.prj_file):
+                raise ValueError(
+                    "Projection file would overwrite the HEC-RAS project file "
+                    f"{projection_path.name}; choose another projection_filename"
+                )
+            reference = GeomProjection._format_rasmap_relative_path(
+                rasmap_path.parent, projection_path
+            )
+
             original_rasmap = rasmap_path.read_bytes()
             try:
                 root = ET.fromstring(original_rasmap)
