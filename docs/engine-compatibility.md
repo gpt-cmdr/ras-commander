@@ -1,15 +1,17 @@
 ---
 title: Native Engine Compatibility
-description: Which HEC-RAS plan stages and model features RAS Commander's native Rust engines (fast-mesh, fast-preprocess and fast-unsteady) support, refuse or have not yet qualified, and which models each engine was benchmarked on.
+description: Which HEC-RAS plan stages and model features RAS Commander's native Rust engines (fast-mesh, fast-preprocess, fast-precompute, and fast-unsteady) support, refuse or have not yet qualified, and which models each engine was benchmarked on.
 ---
 # Native engine compatibility
 
-Three of RAS Commander's native Rust engines each replace one stage of HEC-RAS
+Four of RAS Commander's native Rust engines each replace one stage of HEC-RAS
 plan computation, and each one refuses inputs it does not reproduce. This page shows
 which stage each engine covers, which model features each engine supports, and
-which models each engine was benchmarked on. HEC-RAS stays the default for every
-stage. The engines are independent open-source projects; they are not HEC
-software and are not endorsed by HEC.
+which models each engine was benchmarked on. **HEC-RAS stays the default for every
+stage** — all four engines are strictly **opt-in**, and `fast-preprocess`,
+`fast-precompute`, and `fast-unsteady` are **experimental and not for regulatory use**.
+The engines are independent open-source projects; they are not HEC software and are
+not endorsed by HEC.
 
 Each engine's own page is the authority for its scope. This page summarizes
 them; where a cell here and an engine page disagree, the engine page and the
@@ -21,15 +23,15 @@ compared on, see [Engine Parity by Model](engine-parity.md).
 | Engine | Stage | Release and status | HEC-RAS version it reproduces | Details |
 |---|---|---|---|---|
 | fast-mesh | 2D mesh generation | 0.1.0, released, opt-in | 7.0.1 (`hec701-exact`); RAS2025 build 0.1.0.5048 mesher (`ras2025-exact`) | [Mesh engine](native-engine.md#mesh-engine) |
-| fast-preprocess | Geometry preprocessing | 0.1.0, released, opt-in; the engine labels itself experimental | 7.0.1 and 7.0.2 for 2D areas; 7.0.2 only for 1D geometry and pipe networks; the `compute_plan` hook is qualified for 7.0.2 only | [Experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md) |
-| Rust pre-compute | Plan pre-compute | Unreleased, in development | — | Not documented on this site yet |
-| fast-unsteady | Unsteady solve | 0.1.1-exp, experimental, opt-in | 7.0.2 | [Unsteady engine](native-engine.md#unsteady-engine) |
+| fast-preprocess | Geometry preprocessing | 0.2.0, **experimental, opt-in** (not for regulatory use) | 7.0.1 and 7.0.2 for 2D / mixed SA+2D areas; 7.0.2 only for 1D geometry, structures, mixed 1D/2D lateral weirs, pipe networks, and `build-hdf`; the `compute_plan` hook is qualified for 7.0.2 only | [Experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md) |
+| fast-precompute | Plan pre-compute | 0.1.0, **experimental, opt-in** (not for regulatory use) | 7.0.2 (plus 7.0.1 regression cases); profile- and input-fingerprinted fail-closed CLI | [Plan pre-compute engine](native-engine.md#precompute-engine) |
+| fast-unsteady | Unsteady solve | 0.2.0-exp, **experimental, opt-in** (not for regulatory use) | 7.0.2 (standard oneMKL 2026.1 build) and 6.6 (DW / dedicated oneMKL 2021.3 archive for 6.6 SWE-ELM) | [Unsteady engine](native-engine.md#unsteady-engine) |
 | taudem-fast | Terrain analysis (outside the plan pipeline) | 0.1.2 on PyPI and crates.io (`taudem-fast>=0.1.1,<0.2` installed with RAS Commander on Windows x64 and Linux x86_64); GPL-3.0 | Reproduces C++ TauDEM, not HEC-RAS | [RasTauDem](api/terrain.md#rastaudem) |
 
 ## Plan pipeline
 
 HEC-RAS computes an unsteady plan in stages. The diagram shows each stage, the
-native engine that can replace it, and what still comes from HEC-RAS.
+opt-in native engine that can replace it, and what still comes from HEC-RAS.
 
 ```text
  HEC-RAS stage                                  Native engine (opt-in)                  Default
@@ -39,47 +41,55 @@ native engine that can replace it, and what still comes from HEC-RAS.
     of each 2D area in the geometry HDF           engine="fast-mesh" | "auto")
                      |
                      v
- 1. Geometry preprocessing                      fast-preprocess 0.1.0                   HEC-RAS
-    2D face and cell property tables, Manning's GeomPreprocessor.run_geometry_
-    n and classification layers, 1D cross-        preprocessor(engine="rust" | "auto")
-    section tables, connectivity, pipe tables   RasCmdr.compute_plan(
+ 1. Geometry preprocessing                      fast-preprocess 0.2.0 (experimental)    HEC-RAS
+    2D/SA+2D face & cell property tables,       GeomPreprocessor.run_geometry_
+    Manning's n & classification layers, 1D       preprocessor(engine="rust" | "auto")
+    XS/structure tables, pipes, `build-hdf`     RasCmdr.compute_plan(
                                                   preprocess_engine="rust" | "auto")
+                                                GeomPreprocessor.validate_rust_equivalence()
                      |
                      v
- 2. Plan pre-compute                            Rust pre-compute engine:                HEC-RAS
-    ("Completing Geometry, Flow and Plan")      unreleased, in development              (7.0.2 for
-    writes the pre-solve bundle:                                                        fast-unsteady)
-    <project>.p##.tmp.hdf + .b## + .x##
+ 2. Plan pre-compute                            fast-precompute 0.1.0 (experimental)    HEC-RAS
+    ("Completing Geometry, Flow and Plan")      fast-precompute capabilities / build    (7.0.2 for
+    writes the pre-solve bundle:                (standalone fingerprinted CLI;          fast-unsteady)
+    <project>.p##.tmp.hdf + .b## + .x##          no automatic RasCmdr hook yet)
                      |
                      v
- 3. Unsteady solve (RasUnsteady)                fast-unsteady 0.1.1-exp                 HEC-RAS
+ 3. Unsteady solve (RasUnsteady)                fast-unsteady 0.2.0-exp (experimental)  HEC-RAS
     initial conditions, time stepping,          RasCmdr.compute_plan(engine="rust")
     results in the plan HDF                     RasValidate.compare_engines()
+                                                  -> grades L1, L2, L3, or other
 ```
 
 Reading the diagram:
 
 - **Each engine replaces one stage and reads the previous stage's output.**
-  fast-preprocess writes its tables into the geometry HDF that HEC-RAS then uses;
-  it takes the mesh from that geometry HDF and does not build one. fast-unsteady
-  reads the stage 2 bundle and computes its own initial conditions.
+  `fast-preprocess` writes its tables into the geometry HDF that HEC-RAS (or `fast-precompute` on
+  its seven measured plans) then uses; it takes the mesh from that geometry HDF and does not build
+  one. `fast-precompute` builds the Stage 2 pre-solve bundle (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) for
+  qualified fingerprinted plans. `fast-unsteady` reads the Stage 2 bundle and computes its own
+  initial conditions and time steps.
 - **"Pre-compute" is stage 2, a separate stage.** It is often used loosely for
-  everything before the solve (stages 1 and 2). In a released engine, stage 1 is
-  covered by fast-preprocess; stage 2 is not. A Rust pre-compute engine for
-  stage 2 is in development and is not in any release. Its developers report
-  91 of 92 stock HEC-RAS example plans equivalent, and, on 10 HEC example plans,
-  fast-unsteady results from its bundles bitwise identical to results from
-  HEC-RAS bundles. Its bundles still reuse the stage 1 geometry from HEC-RAS.
-  Elsewhere in these docs, "precompute" also names the Wine/Linux
-  `hec-ras-wine-precompute` runtime images, which run HEC-RAS itself.
+  everything before the solve (stages 1 and 2). Stage 1 is covered by `fast-preprocess` (0.2.0)
+  and Stage 2 by `fast-precompute` (0.1.0, experimental, opt-in CLI: 90 of 92 stock HEC-RAS 7.0.2
+  example plans pass, 11 of 11 BaldEagle one-core plans equivalent on Windows, plus Klawitter,
+  USGS, and FEMA eBFE Amite WA2/WA3 evidence; refuses unqualified/modified inputs with exit code 3).
+  Elsewhere in these docs, "precompute" also names the Wine/Linux `hec-ras-wine-precompute`
+  runtime images, which run HEC-RAS itself.
 - **What comes from HEC-RAS today.** `compute_plan(engine="rust")` runs native
-  HEC-RAS 7.0.2 for stages 1 and 2 on a copy of the project and then
-  fast-unsteady, so HEC-RAS 7.0.2 is required. Running fast-preprocess for
-  stage 1 and then fast-unsteady is not part of fast-unsteady's qualification.
-  An input an engine refuses is computed by HEC-RAS instead. fast-preprocess's
-  `"auto"` mode falls back to native preprocessing on a refusal; fast-mesh's
-  `"auto"` mode uses HEC-RAS unless the project holds a valid approval; and
-  fast-unsteady does not fall back, so rerun a refused plan with the native engine.
+  HEC-RAS 7.0.2 for stages 1 and 2 on a copy of the project and then `fast-unsteady`, so HEC-RAS
+  7.0.2 is required. Chaining `fast-preprocess` → `fast-precompute` → `fast-unsteady` is not
+  wired automatically in `compute_plan` and is outside `fast-unsteady`'s qualification. An input
+  an engine refuses is computed by HEC-RAS instead: `fast-preprocess`'s `"auto"` mode falls back
+  to native preprocessing on a refusal; `fast-mesh`'s `"auto"` mode uses HEC-RAS unless the
+  project holds a valid approval; and `fast-precompute` and `fast-unsteady` do not fall back, so
+  rerun a refused plan with official HEC-RAS.
+- **Built-in comparison harnesses for research and non-regulatory decisions.** Do not rely on
+  published test-model parity to assume parity on your own model. Run
+  `GeomPreprocessor.validate_rust_equivalence()` for Stage 1 and `RasValidate.compare_engines()`
+  (wrapping `fast-unsteady`'s `harness/compare.py`, grading **L1**, **L2**, **L3**, or
+  `not_at_parity` / `refused`) for Stage 3 so the responsible engineer can inspect the exact grade
+  and dataset deltas before deciding whether outputs fit research or non-regulatory work.
 - **Outside the pipeline.** taudem-fast (`RasTauDem`) delineates streams and
   catchments from a DEM; it is not part of HEC-RAS plan computation. The HDF,
   Mapping and DSS engines read and write results and data around the pipeline;
@@ -98,10 +108,15 @@ Each cell uses one of these values, with a short qualifier:
 | **Not documented** | The engine's documentation does not say. Do not assume support. |
 
 Qualified HEC-RAS versions: fast-mesh 7.0.1; fast-preprocess 7.0.1 and 7.0.2
-(2D), 7.0.2 (1D, storage areas, pipe networks); fast-unsteady 7.0.2. The Rust
-pre-compute engine has no public scope record and is not in the matrix.
+(2D / SA+2D), 7.0.2 (1D, structures, mixed 1D/2D lateral weirs, pipe networks,
+`build-hdf`); fast-precompute 7.0.2 (plus 7.0.1 regression cases; profile- and
+input-fingerprinted); fast-unsteady 7.0.2 (and 6.6 DW / dedicated 6.6 SWE-ELM
+archive). Because `fast-precompute 0.1.0` admits only fingerprinted qualified
+profiles rather than arbitrary geometries, its per-plan scope is summarized in
+[Plan pre-compute engine](native-engine.md#precompute-engine) and its
+[equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/equivalence.md).
 
-| HEC-RAS feature | fast-mesh 0.1.0 | fast-preprocess 0.1.0 | fast-unsteady 0.1.1-exp |
+| HEC-RAS feature | fast-mesh 0.1.0 | fast-preprocess 0.2.0 (experimental) | fast-unsteady 0.2.0-exp (experimental) |
 |---|---|---|---|
 | 2D mesh generation (perimeter, breaklines, refinement regions) | **Supported**: 32 of 34 corpus areas match all 15 mesh tables from stored seeds; refinement regions are read from the geometry HDF and shape generated seeds only | **Not applicable**: uses the mesh in the geometry HDF; generate it natively | **Not applicable**: uses the preprocessed mesh in the bundle |
 | 1D cross sections, reaches and junctions | **Not applicable**: meshes 2D areas only (Muncie g02, with a 1D reach, matches 15/15) | **Supported** in 1D-only 7.0.2 geometry; **Refused** in mixed 1D/2D geometry, and for lidded cross sections and pilot channels | **Supported**: 1D finite difference and finite volume, qualified plan classes |

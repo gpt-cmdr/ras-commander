@@ -1,5 +1,6 @@
 """Contract tests for the executed gridded-DSS window-extension example."""
 
+import logging
 import os
 from pathlib import Path
 
@@ -138,6 +139,16 @@ def test_historical_header_cache_verifies_fresh_cached_and_corrupt_downloads(tmp
         fetch("snodas_headers/other.txt.gz", digest)
 
 
+@pytest.fixture
+def restore_ras_commander_log_level():
+    """The notebook's setup cell raises this level; later tests read INFO records."""
+    logger = logging.getLogger("ras_commander")
+    level = logger.level
+    yield
+    logger.setLevel(level)
+
+
+@pytest.mark.usefixtures("restore_ras_commander_log_level")
 @pytest.mark.parametrize("backend", [None, "native", "java", "shadow"])
 @pytest.mark.parametrize("process", ["parent", "writer"])
 def test_native_qualification_checks_effective_backend_before_writes(

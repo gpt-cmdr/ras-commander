@@ -28,6 +28,9 @@ from ras_commander.RasApptainer import (
 from ras_commander.remote import apptainer_prepare
 
 FIXTURES = Path(__file__).parent / "fixtures" / "apptainer"
+# The package exports the RasApptainer class under the module's name; tests that patch
+# module globals need the module object itself.
+RasApptainer_module = importlib.import_module("ras_commander.RasApptainer")
 BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(BASH is None or os.name == "nt", reason="needs POSIX bash")
 
@@ -353,3 +356,43 @@ def test_cfile_release_prepare_returns_and_binds_computed_geometry(project, site
 def test_tmphdf_release_prepare_does_not_require_computed_geometry(project, site, tmp_path):
     job = RasApptainer.render_prepare_job(project, "TEST", 8, site, tmp_path / "job")
     assert "--require-computed-geometry" not in job.script_path.read_text()
+
+
+def test_render_prepare_job_keeps_source_modification_times(project, site, tmp_path):
+    # HEC-RAS compares geometry, plan, and preprocessor-output mtimes, so the
+    # staged copies must keep the source times (and only the times).
+    stamps = {}
+    for offset, path in enumerate(sorted(p for p in project.rglob("*") if p.is_file())):
+        stamp = 1_489_571_344_000_000_000 + offset * 1_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        stamps[path.relative_to(project).as_posix()] = stamp
+    (project / "TEST.g02").chmod(0o444)
+    try:
+        job = RasApptainer.render_prepare_job(project, "TEST", 8, site, tmp_path / "job")
+    finally:
+        (project / "TEST.g02").chmod(0o644)
+
+    inputs = job.job_directory / "inputs"
+    for relative, stamp in stamps.items():
+        assert (inputs / relative).stat().st_mtime_ns == stamp, relative
+    # Permission bits are not copied: a read-only source stays writable when staged.
+    assert os.access(inputs / "TEST.g02", os.W_OK)
+
+
+def test_ssh_transport_copies_trees_with_scp_preserve(site, tmp_path, monkeypatch):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(RasApptainer_module.subprocess, "run", fake_run)
+    transport = RasApptainer_module.SshApptainerTransport(site)
+    (tmp_path / "up").mkdir()
+    transport.put_tree(tmp_path / "up", "/remote/job")
+    transport.get_tree("/remote/job/out", tmp_path / "down")
+
+    assert len(commands) == 2
+    for command in commands:
+        assert command[0] == site.scp_executable
+        assert command[1] == "-rp"

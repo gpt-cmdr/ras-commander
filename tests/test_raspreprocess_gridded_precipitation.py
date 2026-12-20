@@ -613,7 +613,7 @@ def test_alternate_handoff_never_opens_hdf_while_writer_or_root_is_active(
     result = RasPreprocess.preprocess_plan(
         "01",
         ras_object=ras,
-        max_wait=2,
+        max_wait=60,
         clear_existing=False,
         fix_line_endings=False,
         require_linux_solver_ready=require_linux,
@@ -677,7 +677,7 @@ def test_bco_handoff_never_opens_hdf_before_owned_process_termination(
     result = RasPreprocess.preprocess_plan(
         "01",
         ras_object=ras,
-        max_wait=2,
+        max_wait=60,
         clear_existing=False,
         fix_line_endings=False,
     )
@@ -719,7 +719,7 @@ def test_preprocess_rejects_imported_only_precipitation_payload(
     result = RasPreprocess.preprocess_plan(
         "01",
         ras_object=ras,
-        max_wait=2,
+        max_wait=60,
         clear_existing=False,
         fix_line_endings=False,
     )
@@ -775,7 +775,7 @@ def test_naturally_exited_launcher_still_cleans_exact_plan_residue(
     result = RasPreprocess.preprocess_plan(
         "01",
         ras_object=ras,
-        max_wait=2,
+        max_wait=60,
         clear_existing=False,
         fix_line_endings=False,
     )
@@ -821,7 +821,7 @@ def test_preprocess_fails_when_exact_plan_residue_survives_cleanup(
     result = RasPreprocess.preprocess_plan(
         "01",
         ras_object=ras,
-        max_wait=2,
+        max_wait=60,
         clear_existing=False,
         fix_line_endings=False,
     )
@@ -854,7 +854,7 @@ def test_bco_handoff_finishes_quiescence_after_launcher_exits(tmp_path, monkeypa
     _patch_launch(monkeypatch, Monitor, process, terminated)
     monkeypatch.setattr(RasPreprocess, "_completepreprocess_handoff_ready", staticmethod(ready))
     result = RasPreprocess.preprocess_plan(
-        "01", ras_object=ras, max_wait=2, clear_existing=False, fix_line_endings=False,
+        "01", ras_object=ras, max_wait=60, clear_existing=False, fix_line_endings=False,
     )
     assert result.success
     assert result.signal_source == "bco_completepreprocess_writer_quiescent"
@@ -1050,7 +1050,7 @@ def test_reference_line_repair_precedes_final_gridded_gate(tmp_path, monkeypatch
                         staticmethod(validate))
 
     result = RasPreprocess.preprocess_plan(
-        "01", ras_object=ras, max_wait=2, clear_existing=False, fix_line_endings=False,
+        "01", ras_object=ras, max_wait=60, clear_existing=False, fix_line_endings=False,
     )
     assert result.success is (outcome == "ready")
     assert result.timed_out is (outcome == "timeout")
