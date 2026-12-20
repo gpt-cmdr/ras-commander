@@ -62,7 +62,7 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   `validate_rust_equivalence()`, not `run_geometry_preprocessor(engine="rust"|"auto")`):
   follow the canonical policy in the root `AGENTS.md` ("Experimental Engines") — typically
   `threads=6` single-job on 8+ core hosts, or `threads=4` for concurrent batches, small
-  (`< 50k`-cell), or modification-heavy models (`docs/native-engine.md#preprocess-thread-scaling`).
+  (`< 50k`-cell), or modification-heavy models (`docs/native-preprocess-engine.md#preprocess-thread-scaling`).
 
 ## Critical Geometry Rules
 

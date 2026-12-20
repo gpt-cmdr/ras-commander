@@ -104,7 +104,7 @@ pip install "ras-commander[dss]"      # adds pyjnius for the java and shadow bac
 The `dss`, `dss-native` and `all` extras request `ras-commander-fast-dss>=0.3.0,<0.4`
 on the platforms with published wheels: CPython on Windows x64, Linux x86_64 and
 aarch64, and macOS arm64 and x86_64
-(see [Installation](../native-engine.md#dss-installation)). Elsewhere, build it with
+(see [Installation](../native-dss-engine.md#dss-installation)). Elsewhere, build it with
 `pip install ras-commander-fast-dss` and a Rust toolchain. Installing it does
 not change a backend you selected explicitly.
 
@@ -127,7 +127,7 @@ If `ras-commander-fast-dss` is not installed:
 | `check_pathname_format`, `is_valid_pathname`, `check_file_exists` | No DSS access |
 | `write_timeseries`, `write_timeseries_from_dataframe`, `write_paired_data`, `write_grid_timeseries`, `copy_grid_with_zero_tail` | `java`: Java. `native`: ras-commander-fast-dss writers (see [Writes](#writes)). `shadow`: Java; the write is repeated natively on a temporary copy and compared |
 | `write_precip_grid_arrays` | `java`: pydsstools (unchanged). `native`: ras-commander-fast-dss. `shadow`: pydsstools, compared with a native copy |
-| `repair` | ras-commander-fast-dss on every backend; DSS7 copy-out recovery into a new file (see [Interrupted writes and `repair`](../native-engine.md#dss-repair)) |
+| `repair` | ras-commander-fast-dss on every backend; DSS7 copy-out recovery into a new file (see [Interrupted writes and `repair`](../native-dss-engine.md#dss-repair)) |
 | `read_profile`, `write_profile`, `read_location`, `read_associated_location`, `write_location` | ras-commander-fast-dss on every backend (see [Engine-only operations](#engine-only-operations)) |
 | `RasDssGrid.*` (gridded import and grid tools) | ras-commander-fast-dss on every backend (see [Engine-only operations](#engine-only-operations)) |
 
@@ -142,7 +142,7 @@ reads and writes DSS needs no Java at all.
 
 Under `native`, `read_multiple_timeseries` opens the file once for all
 pathnames instead of once per pathname. For what the native engine does and does
-not speed up, see [DSS performance](../native-engine.md#dss-performance).
+not speed up, see [DSS performance](../native-dss-engine.md#dss-performance).
 
 ## Engine-only operations
 
@@ -222,7 +222,7 @@ every core by default (`threads=None`). Pathnames, grid values and metadata
 equal those of `threads=1`; the file bytes can differ, because DSS stores write
 timestamps. SNODAS times come from the NOHRSC header by default;
 `snodas_times="vortex"` gives HEC-Vortex 1.1.0's timing (see
-[Gridded import and tools](../native-engine.md#gridded-import-and-tools)).
+[Gridded import and tools](../native-dss-engine.md#gridded-import-and-tools)).
 
 ### Flush policy (`sync=`)
 
@@ -233,7 +233,7 @@ write call, `"step"` flushes at every flush point (the 0.1.1 meaning of `True`),
 and `"none"` (`False`) does not flush. Unstated, the installed engine's own
 default applies. Recovery after process death is the same in every mode; no mode
 is a power-loss guarantee. See
-[Interrupted writes, `sync=` and `repair`](../native-engine.md#dss-repair).
+[Interrupted writes, `sync=` and `repair`](../native-dss-engine.md#dss-repair).
 
 ### Sessions that hold the file
 
@@ -244,7 +244,7 @@ session on a file it replaces; if a caller's session holds the destination of
 `copy_grid_with_zero_tail(overwrite=True)` or
 `write_precip_grid_arrays(overwrite=True)`, the call raises `PermissionError`
 naming this rule and the destination is unchanged. See
-[Sessions and file replacement](../native-engine.md#dss-sessions).
+[Sessions and file replacement](../native-dss-engine.md#dss-sessions).
 
 ### DSS6 irregular patterns
 
@@ -894,6 +894,6 @@ untyped errors; see the table above).
 
 ## Related
 
-- [Native Rust Engines: DSS engine](../native-engine.md#dss-engine)
+- [Native Rust Engines: DSS engine](../native-dss-engine.md)
 - [DSS Operations](dss-operations.md)
 - [DSS API reference](../api/dss.md)

@@ -146,7 +146,7 @@ ras-commander-fast-dss 0.1.1 or later (`sync=` from 0.1.2), on every backend (th
 equivalent). `src` is opened read-only; `dest` must not exist. A partial
 recovery is still published, so always check `complete` and `not_copied` in the
 returned `dict`. See
-[Interrupted writes and `repair`](../native-engine.md#dss-repair).
+[Interrupted writes and `repair`](../native-dss-engine.md#dss-repair).
 
 **Parameters:**
 - `src` (str|Path): Existing DSS7 file
