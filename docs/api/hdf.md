@@ -1040,7 +1040,9 @@ before v1.2.0:
 
 Boundary condition geometry.
 
-- `get_bc_lines(hdf_path)` - Get BC lines
+- `get_bc_lines(hdf_path)` - Get BC lines. A file without the group returns an
+  empty frame with the declared columns and the file CRS;
+  `attrs["boundary_condition_lines"]["status"]` is `not_present_in_hdf`.
 - `get_breaklines(hdf_path)` - Get breaklines. Zero- and one-point source records
   are excluded from line geometry and returned in `result.attrs["breakline_diagnostics"]`.
   Each diagnostic preserves native zero-based `bl_id`, `Name`, all decoded source

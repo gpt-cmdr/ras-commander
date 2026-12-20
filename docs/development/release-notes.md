@@ -31,6 +31,14 @@ alone does not identify a development checkout.
   `result_completion` stage. Only runs that already failed are affected.
   `ResultsParser.preprocessing_failure()` extracts them.
 
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
+
 - **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
   exits 4 when it admits and solves a plan but does not produce an output the
   plan requests, such as the DSS file, a restart file, detailed output or
@@ -64,6 +72,17 @@ alone does not identify a development checkout.
   now waits until the watchdog identifies itself or exits, within
   `max_runtime`. A watchdog that exits early is reported at once with its exit
   status.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
 
 - **Lost Manning's n overrides are reported for geometries with 2D structures.**
   HEC-RAS can rename land-cover classes such as `Shrub/Scrub` while it
