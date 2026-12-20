@@ -217,6 +217,18 @@ def _same_values(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return (a == b) | (np.isnan(a) & np.isnan(b))
 
 
+def _metadata_problems(a: Dict[str, Any], b: Dict[str, Any], name_a: str, name_b: str) -> List[str]:
+    """Differences between two stored records other than their times and values."""
+    problems = [
+        f"{attr}: {name_a} {a[attr]!r} {name_b} {b[attr]!r}"
+        for attr in ("units", "data_type", "record_type", "interval_seconds")
+        if str(a[attr]).upper() != str(b[attr]).upper()
+    ]
+    if a["values"].dtype != b["values"].dtype:
+        problems.append(f"dtype: {name_a} {a['values'].dtype} {name_b} {b['values'].dtype}")
+    return problems
+
+
 def _native_family(pathname: str) -> str:
     parts = pathname.split("/")
     c_part = parts[3].upper()
@@ -285,12 +297,14 @@ class RasDssPlanExport:
         plan_hdf: PathLike,
         dss_file: PathLike,
         *,
-        f_part: Optional[str] = None,
         families: Optional[Sequence[str]] = None,
         allow_unverified: bool = False,
         keep_other_blocks: bool = False,
     ) -> pd.DataFrame:
         """Write the derived records into an existing DSS file (the run-folder copy).
+
+        Records always carry the Short Identifier stored in the plan HDF, so an
+        export cannot replace another plan's records.
 
         DSS stores a regular series in blocks (one month for hourly data, one day
         for data finer than 15 minutes). Every block the export writes holds this
@@ -301,10 +315,10 @@ class RasDssPlanExport:
 
         Args:
             plan_hdf: Plan HDF holding the solve's ``Output Blocks``.
-            dss_file: Existing DSS6 or DSS7 file. It is never created, and other
-                F parts and same-F records this export does not produce are left
-                untouched.
-            f_part: F part override; default is the plan Short Identifier.
+            dss_file: Existing DSS6 or DSS7 file. It is modified in place and not
+                checked to be a copy; pass a copy to preserve the original. It is
+                never created, and other F parts and same-F records this export
+                does not produce are left untouched.
             families: Subset of ``FAMILIES``; default is all of them.
             allow_unverified: Permit a DSS version whose output was not measured
                 against native (DSS7 for 1D hydrograph records).
@@ -325,7 +339,8 @@ class RasDssPlanExport:
                 file holds other blocks of an exported series and
                 ``keep_other_blocks`` is False.
             DssCapabilityError: The file already holds an exported series and the
-                installed engine cannot replace it.
+                installed engine cannot replace it. Also a ``NotImplementedError``;
+                catch that base when the class was imported before the engine loaded.
             ras_commander_fast_dss.exceptions.DssLockedError: HEC software holds
                 the file.
         """
@@ -349,8 +364,8 @@ class RasDssPlanExport:
                 f"{dss_path} is locked by HEC software ({lock.get('reasons')})",
                 reasons=tuple(lock.get("reasons", ())), path=str(dss_path),
             )
-        records = RasDssPlanExport.derive_records(plan_hdf, f_part=f_part, families=families)
-        f_used = f_part or RasDssPlanExport.get_plan_f_part(plan_hdf)
+        records = RasDssPlanExport.derive_records(plan_hdf, families=families)
+        f_used = RasDssPlanExport.get_plan_f_part(plan_hdf)
         for rec in records:
             if rec["pathname"].split("/")[6] != f_used:  # internal invariant
                 raise AssertionError(f"record outside the plan F part: {rec['pathname']}")
@@ -425,8 +440,9 @@ class RasDssPlanExport:
                 ``status`` is one of ``match``, ``mismatch``, ``missing_native``
                 (derived block, not in native), ``missing_derived`` (native block
                 of a derived record that the export did not produce),
-                ``stale_preexisting`` (native block identical to ``pre_run_dss``,
-                left by an earlier run) or ``not_derived`` (native record this
+                ``stale_preexisting`` (native-only block whose times, values and
+                metadata equal ``pre_run_dss``: left by an earlier run, or
+                rewritten with the same content) or ``not_derived`` (native record this
                 release does not derive). ``max_abs_diff`` is NaN when every
                 unequal pair has a non-finite value.
         """
@@ -465,7 +481,8 @@ class RasDssPlanExport:
                                 b = native.read_record_arrays(native_paths[key])
                             except unsupported:  # paired data: not part of this release
                                 continue
-                            if (np.array_equal(a["times"], b["times"])
+                            if (not _metadata_problems(a, b, "pre-run", "native")
+                                    and np.array_equal(a["times"], b["times"])
                                     and a["values"].shape == b["values"].shape
                                     and bool(np.all(_same_values(a["values"].astype(np.float64),
                                                                  b["values"].astype(np.float64))))):
@@ -478,12 +495,7 @@ class RasDssPlanExport:
                         rows.append({**row, "status": "missing_native"})
                         continue
                     d, n = derived.read_record_arrays(dpath), native.read_record_arrays(npath)
-                    problems = []
-                    for attr in ("units", "data_type", "record_type", "interval_seconds"):
-                        if str(d[attr]).upper() != str(n[attr]).upper():
-                            problems.append(f"{attr}: derived {d[attr]!r} native {n[attr]!r}")
-                    if d["values"].dtype != n["values"].dtype:
-                        problems.append(f"dtype: derived {d['values'].dtype} native {n['values'].dtype}")
+                    problems = _metadata_problems(d, n, "derived", "native")
                     nvals = len(n["values"])
                     diff = 0
                     max_abs = 0.0
@@ -511,7 +523,8 @@ class RasDssPlanExport:
                         rows.append({"pathname": npath, "family": _native_family(npath),
                                      "status": "stale_preexisting", "n_values": 0, "n_diff": 0,
                                      "max_abs_diff": 0.0,
-                                     "detail": "identical to the pre-run file; not rewritten by the run"})
+                                     "detail": "identical to the pre-run file"
+                                     + ("; native block of a derived record" if group in groups else "")})
                     elif group in groups:
                         rows.append({"pathname": npath, "family": _native_family(npath),
                                      "status": "missing_derived", "n_values": 0, "n_diff": 0,

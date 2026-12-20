@@ -193,6 +193,37 @@ def test_compare_native_max_abs_diff_contract(tmp_path):
     assert mixed["n_diff"].tolist() == [2] and mixed["max_abs_diff"].tolist() == [2.0]
 
 
+@pytest.mark.parametrize(
+    "changed, status, detail",
+    [
+        ({}, "stale_preexisting", "identical to the pre-run file"),
+        ({"units": "m"}, "not_derived", "no derivation in this release"),
+    ],
+)
+def test_preexisting_block_needs_equal_metadata(tmp_path, changed, status, detail):
+    hdf = _plan_hdf(tmp_path / "a.p01.hdf")
+    record = {**X.derive_records(hdf)[0]["write"],
+              "pathname": f"/Green Upper/77/STAGE//1HOUR/{F_PART}/"}
+    before, native = tmp_path / "before.dss", tmp_path / "native.dss"
+    for path, item in ((before, record), (native, {**record, **changed})):
+        fd.create(path, version=6)
+        fd.write_batch(path, [item], version=6)
+    table = X.compare_native(hdf, native, pre_run_dss=before)
+    rows = table[table["pathname"].str.contains("/77/")]
+    assert set(rows["status"]) == {status}
+    assert set(rows["detail"]) == {detail}
+
+
+def test_export_has_no_f_part_override(tmp_path):
+    hdf = _plan_hdf(tmp_path / "a.p01.hdf")
+    dss = tmp_path / "run.dss"
+    fd.create(dss, version=6)
+    before = dss.read_bytes()
+    with pytest.raises(TypeError, match="f_part"):
+        X.export(hdf, dss, f_part="OTHERPLAN")
+    assert dss.read_bytes() == before
+
+
 def test_export_never_creates_a_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         X.export(_plan_hdf(tmp_path / "p.hdf"), tmp_path / "absent.dss")

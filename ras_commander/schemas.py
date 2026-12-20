@@ -2508,7 +2508,7 @@ DATAFRAME_SCHEMAS["dss_plan_export_comparison"] = {
             ("detail", "str", "Semicolon-separated reasons for a mismatch, empty otherwise."),
         )
     ],
-    "note": "A match means units, data_type, record type, interval, dtype, times and values are equal. Status values other than match and stale_preexisting are not parity. FLOW-CUM and paired-data profile records are reported as not_derived by this release.",
+    "note": "A match means units, data_type, record type, interval, dtype, times and values are equal. Status values other than match and stale_preexisting are not parity. stale_preexisting means unchanged from the pre-run file; it does not show which run wrote the block. FLOW-CUM and paired-data profile records are reported as not_derived by this release.",
 }
 
 DATAFRAME_SCHEMAS["dss_plan_export_report"] = {

@@ -359,9 +359,10 @@ notebook [732](../notebooks/732_native_gridded_import_and_grid_tools.md).
 ## RasDssPlanExport
 
 Host-side export of plan HDF results into the plan's DSS file, written through
-ras-commander-fast-dss `write_batch`. It is opt-in, writes only into an existing
-run-folder copy, writes only the plan's own F part (the plan Short Identifier), never
-deletes a record, and refuses a locked file.
+ras-commander-fast-dss `write_batch`. It is opt-in, writes only the plan's own F part
+(the plan Short Identifier stored in the HDF), never deletes a record, and refuses a
+locked file. `export` modifies the existing DSS file you pass, in place, and does not check
+that it is a copy. To preserve the original, copy it first and pass the copy.
 
 A series the file already holds is replaced, so a shorter re-run leaves none of the earlier
 run's values in the blocks it writes. This needs ras-commander-fast-dss 0.3.0 or later, which
