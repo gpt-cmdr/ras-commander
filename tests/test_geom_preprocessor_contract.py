@@ -304,6 +304,104 @@ def test_classes_colliding_after_sanitizing_are_not_merged(tmp_path, second):
     assert evidence["calibration_table"]["ambiguous_sanitized_names"]
 
 
+def structure_text():
+    """Authored 2D area plus an SA/2D connection: outside the qualified contract."""
+    return (
+        "Geom Title=Synthetic\nStorage Area=Synthetic,0,0\nStorage Area Surface Line= 4\n"
+        + "\n".join(f"{x:16.6f}{y:16.6f}" for x, y in [(0, 0), (1, 0), (1, 1), (0, 0)])
+        + "\nStorage Area Is2D=-1\nStorage Area 2D Points= 1\n"
+        + f"{0.2:16.6f}{0.2:16.6f}\nConnection=Dam,0,0\n"
+    )
+
+
+def structure_calibration_case(tmp_path, before, after, dtype):
+    """Snapshot and validate a structure geometry around a replaced table."""
+    text = tmp_path / "Synthetic.g01"
+    text.write_text(structure_text())
+    path = text.with_suffix(".g01.hdf")
+    with h5py.File(path, "w") as hdf:
+        hdf.create_group("Geometry")
+        if before is not None:
+            hdf.create_dataset(CALIBRATION, data=np.array(before, dtype=dtype))
+    expected = snapshot(text, path, require_complete_products=False)
+    with h5py.File(path, "r+") as hdf:
+        if before is not None:
+            del hdf[CALIBRATION]
+        if after is not None:
+            hdf.create_dataset(CALIBRATION, data=np.array(after, dtype=dtype))
+    changed, missing, evidence = validate(text, path, expected, time.time() - 1)
+    # The calibration comparison never qualifies or fails the rest of the contract.
+    assert not changed and not missing
+    assert evidence["status"] == "not_qualified_for_structures"
+    assert evidence["inputs_preserved"] is None and not evidence["products_complete"]
+    return evidence
+
+
+def g09_native_701_rewrite():
+    """HEC-RAS 7.0.1 output for g09: classes with a slash lose both overrides."""
+    return [
+        (name.replace(b"/", b"-"), np.nan, np.nan) if b"/" in name else (name, base, region)
+        for name, base, region in G09_ROWS[1:]
+    ] + [(b"Main Channel", np.nan, np.nan)]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_lost_override_with_2d_structures_is_reported(tmp_path):
+    evidence = structure_calibration_case(
+        tmp_path, G09_ROWS, g09_native_701_rewrite(), G09_DTYPE
+    )
+    table = evidence["calibration_table"]
+    assert table["status"] == "overrides_changed"
+    assert {issue.split(" 0.")[0] for issue in table["issues"]} == {
+        f"override lost: {name} [{column}]"
+        for name in (
+            "Barren Land Rock/Sand/Clay", "Grassland/Herbaceous", "Pasture/Hay", "Shrub/Scrub",
+        )
+        for column in ("Base Manning's n Value", "Main Channel")
+    }
+    assert len(table["issues"]) == 8
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "after,status", [(g09_rewrite(), "equivalent_rewrite"), (G09_ROWS, "unchanged")]
+)
+def test_preserved_overrides_with_2d_structures_have_no_issues(tmp_path, after, status):
+    table = structure_calibration_case(tmp_path, G09_ROWS, after, G09_DTYPE)["calibration_table"]
+    assert table["status"] == status and table["issues"] == []
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_deleted_calibration_table_with_2d_structures_names_each_class(tmp_path):
+    table = structure_calibration_case(tmp_path, G09_ROWS, None, G09_DTYPE)["calibration_table"]
+    assert table["status"] == "table_missing"
+    assert table["issues"][0] == "calibration table is missing"
+    assert "class removed: Shrub/Scrub" in table["issues"]
+    assert len(table["issues"]) == len(G09_ROWS)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("before", [None, [(b"", np.nan)]])
+def test_no_calibration_override_with_2d_structures_adds_no_evidence(tmp_path, before):
+    """Neither an absent table nor a blank skeleton has an override to lose."""
+    after = [(b"Forest", np.nan)]
+    evidence = structure_calibration_case(tmp_path, before, after, CALIBRATION_DTYPE)
+    assert "calibration_table" not in evidence
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_unreadable_hdf_with_2d_structures_is_not_compared(tmp_path):
+    text = tmp_path / "Synthetic.g01"
+    text.write_text(structure_text())
+    path = text.with_suffix(".g01.hdf")
+    with h5py.File(path, "w") as hdf:
+        hdf.create_dataset(CALIBRATION, data=np.array(G09_ROWS, dtype=G09_DTYPE))
+    expected = snapshot(text, path, require_complete_products=False)
+    path.write_bytes(b"not an HDF file")
+    _, _, evidence = validate(text, path, expected, time.time() - 1)
+    assert evidence["calibration_table"]["status"] == "not_compared"
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_native_perimeter_requires_exact_fixed_width_serialization(reverse):
     from ras_commander.geom._preprocess_contract import _perimeter_serialization_matches

@@ -65,6 +65,16 @@ alone does not identify a development checkout.
   `max_runtime`. A watchdog that exits early is reported at once with its exit
   status.
 
+- **Lost Manning's n overrides are reported for geometries with 2D structures.**
+  HEC-RAS can rename land-cover classes such as `Shrub/Scrub` while it
+  preprocesses geometry and drop their calibration overrides.
+  `GeomPreprocessor.run_geometry_preprocessor()` did not compare the table when
+  the geometry had 2D structures, so the loss was silent. It now logs a WARNING
+  that names each class and column and lists them in
+  `completion_contract["calibration_table"]`. These runs still succeed, with the
+  status `not_qualified_for_structures`. Without structures, a lost override
+  still fails the call.
+
 ### 0.127.0 — 2026-12-14
 
 - **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**

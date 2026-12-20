@@ -311,6 +311,10 @@ class GeomPreprocessor:
                 2D geometry before cache invalidation. Defaults to False for
                 compatibility: structures run with the normal lifecycle checks,
                 but report completion contract not qualified for structures.
+                For them, a Manning's n calibration override that HEC-RAS
+                changes or drops is logged as a WARNING and listed in
+                ``completion_contract["calibration_table"]["issues"]``; it
+                does not fail the call.
                 Structure-free geometry always receives the complete product checks.
             engine: Geometry-preprocessing engine. ``"native"`` (default):
                 HEC-RAS preprocesses the geometry, as before. ``"rust"``
@@ -1078,6 +1082,20 @@ class GeomPreprocessor:
                 )
                 completion_contract["native_worker_threads"] = native_worker_threads if geometry_only else None
                 completion_contract.update(lifecycle_evidence)
+                calibration_issues = completion_contract.get("calibration_table", {}).get("issues")
+                if calibration_issues and not expected_contract["contract_qualified"]:
+                    # Geometry with 2D structures has no qualified contract to
+                    # fail, so report every affected class and column instead.
+                    logger.warning(
+                        "The Manning's n calibration table of %s was not preserved, "
+                        "or could not be checked, after HEC-RAS geometry preprocessing "
+                        "(%d issue(s)): %s. A lost override leaves the land-cover "
+                        "layer's base value in effect. Review the roughness before "
+                        "using results.",
+                        geometry_hdf_path.name,
+                        len(calibration_issues),
+                        "; ".join(calibration_issues),
+                    )
                 if missing_inventory:
                     errors.append("GEOMETRY_INPUT_CHANGED: " + "; ".join(missing_inventory))
                 if missing_products:
