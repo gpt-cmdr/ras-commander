@@ -22,13 +22,21 @@ pytestmark = [
 ]
 
 
+def _content(value):
+    """Comparable content; object arrays hold pointers, so use their values."""
+    array = np.asarray(value)
+    if array.dtype.hasobject:
+        return repr(array.tolist()).encode()
+    return array.tobytes()
+
+
 def _datasets(path, group):
     datasets = {}
     with h5py.File(path, "r") as hdf:
         def add(name, node):
             if isinstance(node, h5py.Dataset):
                 data = node[()]
-                datasets[name] = (node.dtype, node.shape, hashlib.sha256(data.tobytes()).hexdigest())
+                datasets[name] = (node.dtype, node.shape, hashlib.sha256(_content(data)).hexdigest())
 
         hdf[group].visititems(add)
     assert datasets
@@ -50,7 +58,7 @@ def _summary_attributes(path):
             for attr, value in node.attrs.items():
                 if attr not in volatile:
                     array = np.asarray(value)
-                    attributes[name, attr] = (array.dtype, array.shape, array.tobytes())
+                    attributes[name, attr] = (array.dtype, array.shape, _content(array))
 
         add("", summary)
         summary.visititems(add)

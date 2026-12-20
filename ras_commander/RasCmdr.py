@@ -8444,13 +8444,20 @@ class RasCmdr:
             raise ValueError("Use a new destination directory outside the source project")
 
         name = project.project_name
-        for suffix in (CLAIM_SUFFIX, BACKUP_SUFFIX):
+
+        def launch_marker(folder: Path) -> Optional[Path]:
             # HEC-RAS 7.0.2 launches temporarily list one plan in the project file.
-            marker = root / f"{name}.prj{suffix}"
-            if marker.exists():
-                raise ValueError(
-                    f"{marker.name} shows an active or unrecovered HEC-RAS launch in the source project"
-                )
+            for suffix in (CLAIM_SUFFIX, BACKUP_SUFFIX):
+                marker = folder / f"{name}.prj{suffix}"
+                if marker.exists():
+                    return marker
+            return None
+
+        marker = launch_marker(root)
+        if marker is not None:
+            raise ValueError(
+                f"{marker.name} shows an active or unrecovered HEC-RAS launch in the source project"
+            )
         compiled = root / f"{plan.name}.tmp.hdf"
         boundary = root / f"{name}.b{number}"
         geometry_input = root / f"{name}.x{geometry}"
@@ -8472,6 +8479,9 @@ class RasCmdr:
                 raise FileNotFoundError(f"Project file is missing: {path.name}")
             if path.stat().st_mtime_ns > bundle_identity[oldest.name][1]:
                 raise ValueError(f"{path.name} is newer than {oldest.name}. Preprocess the plan again.")
+        # A launch or an edit during the copy must not reach the staged project.
+        watched = [*bundle, root / f"{name}.prj", plan, root / geom_name, root / flow_name]
+        watched_identity = {path.name: identity(path) for path in watched}
         for path in (boundary, geometry_input):
             with path.open(encoding="latin-1") as stream:
                 if RasCmdr._ras_release_tuple(stream.readline()) != release:
@@ -8534,8 +8544,12 @@ class RasCmdr:
         stage = "project_staging"
         try:
             shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
-            for path in bundle:
-                if any(identity(item) != bundle_identity[path.name] for item in (path, work_dir / path.name)):
+            for folder in (root, work_dir):
+                marker = launch_marker(folder)
+                if marker is not None:
+                    raise RuntimeError(f"A HEC-RAS launch started while the project was being copied ({marker.name})")
+            for path in watched:
+                if any(identity(item) != watched_identity[path.name] for item in (path, work_dir / path.name)):
                     raise RuntimeError(f"{path.name} changed while the project was being copied")
             # Results and messages of an earlier run would read as part of this one.
             for stale in (
@@ -8625,8 +8639,9 @@ class RasCmdr:
 
         Raises:
             OSError: A required file is missing.
-            ValueError: The destination exists, the release is not 7.0.2, or
-                the run file names an absolute path.
+            ValueError: The destination exists, the release is not 7.0.2, the
+                run file names an absolute path, or the result already holds
+                post-processed profiles.
             RuntimeError: A step failed or wrote no post-processed profiles.
             subprocess.TimeoutExpired: A step exceeded ``max_runtime``.
         """
@@ -8647,6 +8662,10 @@ class RasCmdr:
         results = sorted(replay.glob(f"*.p{number}.hdf"))
         if len(results) != 1:
             raise FileNotFoundError(f"Expected one plan {number} result HDF, found {len(results)}")
+        with h5py.File(results[0], "r") as hdf:
+            # RasSteady.exe can exit 0 without writing; old profiles would then pass.
+            if "Results/Post Process" in hdf:
+                raise ValueError(f"{results[0].name} already holds post-processed profiles")
         content = Path(run_file).read_bytes()
         if RasCmdr._ras_release_tuple(content[:80].decode("latin-1")) != (7, 0, 2):
             raise ValueError("The run file must be written by HEC-RAS 7.0.2")

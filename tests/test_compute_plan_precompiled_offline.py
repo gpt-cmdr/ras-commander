@@ -298,6 +298,28 @@ def test_bundle_rewritten_during_the_copy_fails_staging(project, solver, tmp_pat
     assert not solver
 
 
+@pytest.mark.parametrize("change", ["claim", "project", "plan"])
+def test_launch_or_edit_during_the_copy_fails_staging(project, solver, tmp_path, monkeypatch, change):
+    original = shutil.copytree
+    root = project.project_folder
+
+    def copy(source, *args, **kwargs):
+        if change == "claim":
+            (root / "Demo.prj.single-plan.claim").write_text("claim\n")
+        else:
+            path = root / ("Demo.prj" if change == "project" else "Demo.p04")
+            path.write_text(path.read_text() + "edited\n")
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(rascmdr.shutil, "copytree", copy)
+    result = _run(project, tmp_path)
+    assert not result.success
+    assert result.execution_details["failure_stage"] == "project_staging"
+    assert "while the project was being copied" in result.execution_details["failure_detail"]
+    assert not solver
+    assert not (tmp_path / "out" / "replay").exists()
+
+
 def test_earlier_run_products_do_not_reach_the_solver_only_result(project, solver, tmp_path):
     root = project.project_folder
     stale = [
@@ -392,6 +414,18 @@ def test_postprocess_replay_rejects_a_silent_steady_failure(replay, tmp_path, mo
     )
     with pytest.raises(RuntimeError, match="no post-processed profiles"):
         _postprocess(replay, tmp_path)
+
+
+def test_postprocess_replay_rejects_existing_profiles(replay, tmp_path, monkeypatch):
+    """RasSteady.exe can exit 0 without writing; old profiles must not pass."""
+    with h5py.File(replay.folder / "Demo.p04.hdf", "r+") as hdf:
+        hdf["Results/Post Process/Steady/Output/Flow"] = np.arange(2.0)
+    monkeypatch.setattr(
+        rascmdr.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)
+    )
+    with pytest.raises(ValueError, match="already holds post-processed profiles"):
+        _postprocess(replay, tmp_path)
+    assert not (tmp_path / "post").exists()
 
 
 @pytest.mark.parametrize("content, message", [
