@@ -1,9 +1,9 @@
 name: Publish PyPI Release
 
-# Trusted publishing (PyPI OIDC): no API token. The publish job exchanges this workflow's
-# GitHub OIDC identity for a short-lived PyPI token, which PyPI accepts only for the trusted
-# publisher registered for this repository, this workflow file (publish-pypi.yml) and the `pypi`
-# environment. PEP 740 attestations are generated and uploaded with the files.
+# API token upload: twine sends the files with the PYPI_API_TOKEN secret. Store that secret in
+# the protected `pypi` environment, not in the repository, so only the publish job can read it,
+# and only after the required reviewers approve. Use a token scoped to the ras-commander project.
+# PEP 740 attestations are not uploaded: PyPI accepts them only with trusted publishing.
 #
 # Jobs:
 #   plan     - resolves and validates the tag; runs no repository code.
@@ -40,9 +40,9 @@ name: Publish PyPI Release
 # request may be the change to the gate.
 #
 # Runners: every job runs on CLB self-hosted Linux (clb-ci-linux), including publish.
-# No GitHub-hosted Linux runners or fallbacks are permitted. Publishing uses native
-# Twine OIDC and pypi-attestations, so the runner does not need Docker.
-# https://docs.pypi.org/trusted-publishers/using-a-publisher/
+# No GitHub-hosted Linux runners or fallbacks are permitted. Publishing uses
+# Twine directly, so the runner does not need Docker.
+# https://pypi.org/help/#apitoken
 # https://docs.pypi.org/attestations/producing-attestations/
 
 on:
@@ -244,7 +244,7 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish to PyPI (trusted publishing)
+    name: Publish to PyPI
     needs: validate
     if: ${{ vars.PUBLISH_PYPI == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'release') }}
     # Required reviewers approve deployment before this local runner is requested.
@@ -253,7 +253,6 @@ jobs:
       name: pypi
       url: https://pypi.org/project/ras-commander/
     permissions:
-      id-token: write
       contents: read
     steps:
       # Plain shell: no Python is guaranteed before setup-python. rm -rf on a
@@ -278,15 +277,19 @@ jobs:
           python-version: '3.12'
 
       - name: Install publishing tools (no package code)
-        run: python -m pip install twine==7.0.0 pypi-attestations==0.0.31
+        run: python -m pip install twine==7.0.0
 
-      # Ambient GitHub OIDC identity, unchanged workflow/environment binding. No API
-      # token secret, credential file, package checkout, or Docker action is used.
-      - name: Attest validated distributions
-        run: python -m pypi_attestations sign dist/*
-
-      - name: Publish with Trusted Publishing
+      # The only step that can read the token. No credential file, package checkout,
+      # or Docker action is used.
+      - name: Publish to PyPI with the API token
         env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
           TWINE_NON_INTERACTIVE: '1'
           PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
-        run: python -m twine upload --attestations --non-interactive --config-file /dev/null dist/*
+        run: |
+          if [ -z "$TWINE_PASSWORD" ]; then
+            echo "::error::PYPI_API_TOKEN is empty. Add it as a secret of the pypi environment, then re-run this job."
+            exit 1
+          fi
+          python -m twine upload --non-interactive --config-file /dev/null dist/*

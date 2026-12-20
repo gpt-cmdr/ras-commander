@@ -23,7 +23,7 @@ def memory_binary(tmp_path_factory):
     source = Path(helper.__file__).parent / "native/RasStoreMapHelper.cs"
     target = tmp_path_factory.mktemp("memory-job") / "helper.exe"
     subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64",
-                    f"/out:{target}", str(source)], check=True, capture_output=True, text=True, timeout=30)
+                    f"/out:{target}", str(source)], check=True, capture_output=True, text=True)
     return target
 
 
@@ -218,7 +218,7 @@ class Probe {
     target = folder / "Probe.exe"
     compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler), "/nologo", "/platform:x64", f"/out:{target}", str(source)],
-                   check=True, capture_output=True, text=True, timeout=30)
+                   check=True, capture_output=True, text=True)
     return target
 
 

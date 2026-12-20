@@ -175,6 +175,16 @@ def test_render_job_stages_c_file_verbatim_and_bin_ras_engine(project507, profil
     assert (project507 / "TEST.c02").read_bytes() == C_BYTES  # source untouched
 
 
+def test_render_job_keeps_c_file_modification_time(project507, profile507, tmp_path):
+    stamps = {}
+    for offset, name in enumerate(("TEST.c02", "TEST.p08.tmp.hdf", "TEST.b08", "TEST.x02")):
+        stamps[name] = 1_489_571_344_000_000_000 + offset * 1_000_000_000
+        os.utime(project507 / name, ns=(stamps[name], stamps[name]))
+    job = RasApptainer.render_job(project507, "TEST", 8, profile507, tmp_path / "job")
+    for name, stamp in stamps.items():
+        assert (job.job_directory / "inputs" / name).stat().st_mtime_ns == stamp, name
+
+
 def test_render_job_requires_non_empty_c_file(project507, profile507, tmp_path):
     (project507 / "TEST.c02").write_bytes(b"")
     with pytest.raises(ValueError, match="empty"):

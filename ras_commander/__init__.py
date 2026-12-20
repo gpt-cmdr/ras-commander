@@ -17,7 +17,7 @@ try:
     __version__ = version("ras-commander")
 except PackageNotFoundError:
     # package is not installed
-    __version__ = "0.127.0"
+    __version__ = "0.128.0"
 
 # Canonical machine-readable agent index (see docs() helper below)
 __llms_txt__ = "https://rascommander.info/ras/llms.txt"
@@ -351,6 +351,7 @@ _LAZY_EXPORTS = {
             'HdfResultsPlot', 'HdfFluvialPluvial', 'HdfBenefitAreas',
             'HdfChannelCapacity', 'HdfResultsAnalysis', 'HdfProject',
             'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
+            'GeometryHdfComparison', 'GeometryHdfDifference',
         )
     },
 }
@@ -368,7 +369,7 @@ _REMOTE_EXPORTS = {
 
 # DSS operations - lazy loaded to avoid importing pyjnius/Java until needed
 # This keeps the Java dependency truly optional for users who don't need DSS
-_DSS_EXPORTS = {'RasDss', 'RasDssGrid'}
+_DSS_EXPORTS = {'RasDss', 'RasDssGrid', 'RasDssPlanExport'}
 
 # Check module - QA validation for HEC-RAS steady flow models (unofficial cHECk-RAS clone)
 _CHECK_EXPORTS = {
@@ -568,7 +569,7 @@ __all__ = [
     'RasApptainer', 'ApptainerSiteProfile', 'ApptainerJob', 'ApptainerStatus', 'ApptainerCollection', 'ApptainerPrepareCollection', 'RasContainerImages', 'ApptainerTransport', 'SshApptainerTransport', 'ApptainerProfileError', 'InputCheckError',
 
     # DSS operations (lazy loaded)
-    'RasDss', 'RasDssGrid',
+    'RasDss', 'RasDssGrid', 'RasDssPlanExport',
 
     # Check module - QA validation (lazy loaded) - unofficial cHECk-RAS clone
     'RasCheck', 'CheckResults', 'CheckMessage', 'Severity',
@@ -600,6 +601,7 @@ __all__ = [
     'HdfPipe', 'HdfInfiltration', 'HdfLandCover', 'HdfHydraulicTables', 'HdfResultsBreach', 'RasBreach',
     'HdfBenefitAreas', 'HdfChannelCapacity', 'HdfResultsAnalysis',
     'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
+    'GeometryHdfComparison', 'GeometryHdfDifference',
 
     # Plotting functionality
     'HdfPlot', 'HdfResultsPlot',

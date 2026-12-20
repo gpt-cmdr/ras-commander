@@ -13,6 +13,7 @@ no project projection, and a plan whose terrain was missing.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import h5py
@@ -184,6 +185,57 @@ def test_parser_extracts_preprocessing_cause(messages, code, first):
     failure = ResultsParser.preprocessing_failure(messages)
     assert failure["reason_code"] == code
     assert failure["messages"][0] == first
+
+
+EDGE_LINE_WARNING = (
+    "The generated edge lines have self intersections, the interpolation surface may "
+    "not generate correctly because of this. See the points in the error layer."
+)
+WRITE_ATTRIBUTE_WARNING = (
+    "WRITE ATTR ERROR: ERROR: Geometry/Pipe Networks not found in WriteAttributePreCheck"
+)
+BRIDGE_CURVE_WARNING = "*****  Error!  Extrapolated above/beyond 2D Bridge Rating Curve*****"
+COUPLING_WARNING = "16DEC2026 02:44:30 1D/2D Flow error 0.25 River Reach 1234.5"
+KNOWN_WARNINGS = {
+    "edge_line": EDGE_LINE_WARNING,
+    "write_attribute": WRITE_ATTRIBUTE_WARNING,
+    "bridge_curve": BRIDGE_CURVE_WARNING,
+    "coupling_residual": COUPLING_WARNING,
+}
+
+
+@pytest.mark.parametrize("warning", KNOWN_WARNINGS.values(), ids=KNOWN_WARNINGS.keys())
+def test_known_warning_is_not_reported_as_a_preprocessing_cause(warning):
+    # Same lines as without the warning: the real cause on the other lines is kept.
+    expected = ResultsParser.preprocessing_failure(NO_PROJECTION_MESSAGES)
+    cause = NO_PROJECTION_CAUSE + "\r\n"
+    for mixed in (
+        NO_PROJECTION_MESSAGES.replace(cause, f"{warning}\r\n{cause}"),
+        NO_PROJECTION_MESSAGES.replace(cause, f"{cause}{warning}\r\n"),
+    ):
+        assert warning in mixed
+        assert ResultsParser.preprocessing_failure(mixed) == expected
+    # A known warning alone is not a preprocessing failure.
+    assert ResultsParser.preprocessing_failure(f"{warning}\r\nComplete Process\t 13\r\n") is None
+
+
+def test_every_classified_warning_has_a_preprocessing_sample():
+    for pattern in ResultsParser.CLASSIFIED_WARNING_PATTERNS.values():
+        assert any(re.fullmatch(pattern, w, re.IGNORECASE) for w in KNOWN_WARNINGS.values())
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "*****  Error!  Could not open bridge table*****",
+        WRITE_ATTRIBUTE_WARNING + "; Geometry Writer Failed",
+    ],
+    ids=["other_banner", "failure_on_the_same_line"],
+)
+def test_line_that_only_resembles_a_known_warning_is_reported(line):
+    messages = f"{line}\r\nError Processing Geometry\r\n"
+    failure = ResultsParser.preprocessing_failure(messages)
+    assert failure["messages"] == [line, "Error Processing Geometry"]
 
 
 def test_parser_ignores_completed_and_terminated_runs():

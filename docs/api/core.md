@@ -1196,6 +1196,32 @@ RasMap.set_terrain_display_settings(
 
 CLB-272 owns these terrain display toggles. CLB-253 remains the separate terrain-modification gap for generating terrain changes such as channel modifications and interpolated cross-section terrain products.
 
+#### Project Projection
+
+`RasMap.set_project_projection()` writes an ESRI `.prj` (WKT1_ESRI) inside the
+project and points the `.rasmap` `RASProjectionFilename` element at it with a
+relative reference. It replaces an existing reference, including one that names
+a missing or out-of-project file, and adds the element after `Version` when it
+is absent. HEC-RAS requires this projection for spatial inputs such as gridded
+precipitation. The projection accepts a `pyproj.CRS`, an EPSG code, WKT text, or
+a `.prj` path. The method refreshes `rasmap_df` and `project_crs`.
+
+Pass the coordinate system that the project's existing coordinates already use.
+The `.prj` must stay inside the project folder and cannot replace the HEC-RAS
+project file, which has the same suffix. If the update fails, both files keep
+their previous content.
+
+```python
+from ras_commander import RasMap, init_ras_project
+
+ras = init_ras_project(project_folder, "7.0")
+# The verified coordinate system of this project's geometry and terrain.
+prj = RasMap.set_project_projection("EPSG:2271", ras_object=ras)
+```
+
+The method does not transform geometry. To move a project to a new coordinate
+system, use `GeomProjection.reproject_model_geometry()`.
+
 #### Geometry HDF Layer Associations
 
 `RasMap.get_hdf_geometry_association()` reads `/Geometry` association
