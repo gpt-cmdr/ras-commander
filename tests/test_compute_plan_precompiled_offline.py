@@ -180,9 +180,10 @@ def test_project_copy_failure_returns_a_failed_result(project, solver, tmp_path,
     assert result.execution_details["failure_stage"] == "project_staging"
 
 
-def test_unreadable_solver_output_returns_a_failed_result(project, solver, tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [KeyError, TypeError, AttributeError])
+def test_unreadable_solver_output_returns_a_failed_result(project, solver, tmp_path, monkeypatch, error):
     def fail(hdf):
-        raise KeyError("Time Date Stamp")
+        raise error("Time Date Stamp")
 
     monkeypatch.setattr(RasCmdr, "_inspect_simulation_window", staticmethod(fail))
     result = _run(project, tmp_path)
@@ -366,7 +367,7 @@ def test_postprocess_replay_follows_the_launcher_order(replay, tmp_path, monkeyp
     def run(command, *, cwd, **kwargs):
         calls.append([Path(command[0]).name, *command[1:]])
         if command[0].endswith("RasSteady.exe"):
-            with h5py.File(Path(cwd) / "Demo.p04.tmp.hdf", "r+") as hdf:
+            with h5py.File(Path(cwd) / "Demo.p04.hdf", "r+") as hdf:
                 hdf["Results/Post Process/Steady/Output/Flow"] = np.arange(2.0)
         return SimpleNamespace(returncode=0)
 
@@ -380,7 +381,8 @@ def test_postprocess_replay_follows_the_launcher_order(replay, tmp_path, monkeyp
         )
     assert calls == expected
     assert Path(outcome["result_hdf"]) == post / "Demo.p04.hdf"
-    assert not (post / "Demo.p04.tmp.hdf").exists()
+    with h5py.File(replay.folder / "Demo.p04.hdf", "r") as hdf:
+        assert "Post Process" not in hdf["Results"]
     assert sorted(path.name for path in replay.folder.iterdir()) == ["Demo.p04.hdf"]
 
 

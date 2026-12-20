@@ -35,6 +35,11 @@ def _datasets(path, group):
     return datasets
 
 
+LAUNCHER_RECORDS = {
+    "Summary/Compute Messages (rtf)", "Summary/Compute Messages (text)", "Summary/Compute Processes",
+}
+
+
 def _summary_attributes(path):
     volatile = {"Run Time Window", "Computation Time Total", "Computation Time DSS", "Project Filename"}
     attributes = {}
@@ -73,7 +78,9 @@ def test_compiled_muncie_plan_reuses_windows_geometry(tmp_path):
 
     staged = init_ras_project(source, exe, ras_object=RasPrj(), load_results_summary=False, hide_intro=True)
     RasPlan.set_num_cores("04", num_cores=1, ras_object=staged)
-    prepared = RasPreprocess.preprocess_plan("04", ras_object=staged, fix_line_endings=False)
+    prepared = RasPreprocess.preprocess_plan(
+        "04", ras_object=staged, fix_line_endings=False, require_pre_solve=True
+    )
     assert prepared.success, prepared.error
     plan_hdf = source / "Muncie.p04.tmp.hdf"
     with h5py.File(plan_hdf, "r") as hdf:
@@ -83,9 +90,21 @@ def test_compiled_muncie_plan_reuses_windows_geometry(tmp_path):
 
     replay = RasCmdr.compute_plan_precompiled("04", tmp_path / "replay", ras_object=staged, num_cores=1)
     assert replay.success, replay.failure_reason
+    assert replay.completion_verified is None
     result_path = Path(replay.execution_details["result_hdf"])
     assert hashlib.sha256(plan_hdf.read_bytes()).digest() == original_hash
     assert _datasets(result_path, "Geometry") == geometry
     normal_hdf = normal / "Muncie.p04.hdf"
     assert _datasets(result_path, "Results/Unsteady") == _datasets(normal_hdf, "Results/Unsteady")
     assert _summary_attributes(result_path) == _summary_attributes(normal_hdf)
+
+    # The run file holds flows that HEC-RAS computed in the normal run, so this
+    # checks the native post-processor, not a pipeline without the launcher.
+    post = RasCmdr._postprocess_precompiled(
+        tmp_path / "replay", normal / "Muncie.r04", tmp_path / "post", "04", exe
+    )
+    post_results, normal_results = _datasets(post["result_hdf"], "Results"), _datasets(normal_hdf, "Results")
+    assert normal_results.keys() - post_results.keys() == LAUNCHER_RECORDS
+    assert post_results == {
+        name: value for name, value in normal_results.items() if name not in LAUNCHER_RECORDS
+    }

@@ -8490,6 +8490,8 @@ class RasCmdr:
         Qualification helper for :meth:`compute_plan_precompiled`. It starts
         ``RasSteady.exe`` on the ``.r##`` run file and then, unless disabled,
         ``RasProcess.exe GeneratePostProcess``, as the HEC-RAS launcher does.
+        ``RasSteady.exe`` opens ``.p##.hdf``; it does not read ``.p##.tmp.hdf``.
+        It returns 0 when it cannot open that file.
         The launcher writes ``.r##`` after the unsteady solve and stores the
         computed flows in it. ``run_file`` must therefore come from a complete
         HEC-RAS run with the same solution. This helper cannot create it and
@@ -8534,8 +8536,6 @@ class RasCmdr:
         name = result_hdf.name[: -len(f".p{number}.hdf")]
         staged_run = destination / f"{name}.r{number}"
         staged_run.write_bytes(content)
-        staged = destination / f"{name}.p{number}.tmp.hdf"
-        result_hdf.replace(staged)
         log = destination / f"_postprocess_precompiled_p{number}.log"
         steps: List[Dict[str, Any]] = []
 
@@ -8553,12 +8553,11 @@ class RasCmdr:
                 raise RuntimeError(f"{executable.name} exited with code {completed.returncode}")
 
         run_step(steady, str(staged_run))
-        with h5py.File(staged, "r") as hdf:
+        with h5py.File(result_hdf, "r") as hdf:
             if "Results/Post Process/Steady/Output" not in hdf:
                 raise RuntimeError("RasSteady.exe wrote no post-processed profiles")
             units = hdf.attrs["Units System"]
         units = units.decode("latin-1") if isinstance(units, bytes) else str(units)
-        staged.replace(result_hdf)
         if generate_post_process:
             run_step(process, "GeneratePostProcess", str(result_hdf), f"Units={units}")
         return {"result_hdf": str(result_hdf), "log_path": str(log), "steps": steps}
