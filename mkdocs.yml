@@ -90,7 +90,14 @@ plugins:
           - user-guide/workflows-and-patterns.md
           - user-guide/hec-ras-8-beta.md
           - user-guide/hdf-data-extraction.md
+          - native-engine.md
+          - native-hdf-engine.md
           - native-mapping-engine.md
+          - native-dss-engine.md
+          - native-mesh-engine.md
+          - native-preprocess-engine.md
+          - native-precompute-engine.md
+          - native-unsteady-engine.md
           - user-guide/2d-profile-and-reference-workflows.md
           - user-guide/geometry-operations.md
           - user-guide/experimental-rust-geometry-preprocessing.md
@@ -226,51 +233,51 @@ nav:
     - Engine Parity by Model: engine-parity.md
     - Reproduce a 2D Mesh Across Runs: mesh-reproducibility.md
     - Reproduce an HEC-RAS Unsteady Solve: hec-ras-reproducibility.md
-    - HDF Engine:
-      - Guide: https://rascommander.info/ras/native-engine/#hdf-engine
+    - HDF Engine (fast-hdf):
+      - Guide: native-hdf-engine.md
       - Performance: https://rascommander.info/fasthdf/performance/
       - Architecture: https://rascommander.info/fasthdf/architecture/
       - Developer Documentation: https://rascommander.info/fasthdf/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-hdf
-    - Experimental Geometry Preprocessor (fast-preprocess):
-      - Overview & Benchmarks: https://rascommander.info/ras/native-engine/#preprocess-engine
-      - User Guide & Equivalence Harness: user-guide/experimental-rust-geometry-preprocessing.md
-      - Developer Documentation: https://rascommander.info/fastpreprocess/
-      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-preprocess
-      - Package (PyPI): https://pypi.org/project/ras-commander-fast-preprocess/
-    - Experimental Plan Pre-Compute (fast-precompute):
-      - Overview & Scope: https://rascommander.info/ras/native-engine/#precompute-engine
-      - Developer Documentation: https://rascommander.info/fastprecompute/
-      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-precompute
-    - Experimental Unsteady Engine (fast-unsteady):
-      - Overview & L1/L2 Harness: https://rascommander.info/ras/native-engine/#unsteady-engine
-      - Compare Native vs. Rust (RasValidate): https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine
-      - Developer Documentation: https://rascommander.info/fastunsteady/
-      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-unsteady
-    - Mapping Engine:
+    - Mapping Engine (fast-map):
       - Guide: native-mapping-engine.md
       - Performance and Qualification: https://rascommander.info/ras/development/fim-mapping-performance/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-map
       - Rust API (docs.rs): https://docs.rs/ras-commander-fast-map
-    - Mesh Engine:
-      - Guide: https://rascommander.info/ras/native-engine/#mesh-engine
-      - Installation: https://rascommander.info/ras/native-engine/#mesh-installation
-      - Validate, Approve and Report Gaps: user-guide/fast-mesh-validation.md
-      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-mesh
-      - Crate (crates.io): https://crates.io/crates/ras-commander-fast-mesh
-      - Package (PyPI): https://pypi.org/project/ras-commander-fast-mesh/
-    - DSS Engine:
-      - Guide: https://rascommander.info/ras/native-engine/#dss-engine
-      - Installation: https://rascommander.info/ras/native-engine/#dss-installation
+    - DSS Engine (fast-dss):
+      - Guide: native-dss-engine.md
+      - Installation: https://rascommander.info/ras/native-dss-engine/#dss-installation
       - Read and Write Backends: https://rascommander.info/ras/user-guide/dss-native-backend/
-      - Gridded Import and Tools: https://rascommander.info/ras/native-engine/#gridded-import-and-tools
-      - Interrupted Writes and Repair: https://rascommander.info/ras/native-engine/#dss-repair
-      - Intended Differences: https://rascommander.info/ras/native-engine/#dss-intended-differences
-      - Performance: https://rascommander.info/ras/native-engine/#dss-performance
+      - Gridded Import and Tools: https://rascommander.info/ras/native-dss-engine/#gridded-import-and-tools
+      - Interrupted Writes and Repair: https://rascommander.info/ras/native-dss-engine/#dss-repair
+      - Intended Differences: https://rascommander.info/ras/native-dss-engine/#dss-intended-differences
+      - Performance: https://rascommander.info/ras/native-dss-engine/#dss-performance
       - Notebook Qualification: https://rascommander.info/ras/development/dss-native-notebook-qualification/
       - HMS Commander Backends: https://rascommander.info/hms/user_guide/dss_native_backend/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-dss
       - Package (PyPI): https://pypi.org/project/ras-commander-fast-dss/
+    - Mesh Engine (fast-mesh):
+      - Guide: native-mesh-engine.md
+      - Installation: https://rascommander.info/ras/native-mesh-engine/#mesh-installation
+      - Validate, Approve and Report Gaps: user-guide/fast-mesh-validation.md
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-mesh
+      - Crate (crates.io): https://crates.io/crates/ras-commander-fast-mesh
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-mesh/
+    - Geometry Preprocessor (fast-preprocess, experimental):
+      - Guide & Benchmarks: native-preprocess-engine.md
+      - User Guide & Equivalence Harness: user-guide/experimental-rust-geometry-preprocessing.md
+      - Developer Documentation: https://rascommander.info/fastpreprocess/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-preprocess
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-preprocess/
+    - Plan Pre-Compute (fast-precompute, experimental):
+      - Guide & Scope: native-precompute-engine.md
+      - Developer Documentation: https://rascommander.info/fastprecompute/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-precompute
+    - Unsteady Engine (fast-unsteady, experimental):
+      - Guide & L1/L2 Harness: native-unsteady-engine.md
+      - Compare Native vs. Rust (RasValidate): https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine
+      - Developer Documentation: https://rascommander.info/fastunsteady/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-unsteady
   - User Guide:
     - Running Plans:
       - Plan Execution: user-guide/plan-execution.md
@@ -345,6 +352,7 @@ nav:
       - "115 - Real-Time Execution Monitoring with Callbacks": notebooks/115_real_time_execution_monitoring.md
       - "116 - HDF Output Options Read Benchmark": notebooks/116_hdf_output_options_benchmark.md
       - "117 - Monte Carlo Preparation and Ensemble Workflow": notebooks/117_monte_carlo_uncertainty.md
+      - "118 - Repeat an Unsteady Run from Compiled Inputs": notebooks/118_precompiled_unsteady_runs.md
       - "120 - Win32COM Automation": notebooks/120_automating_ras_with_win32com.md
       - "121 - HECRASController Profiles": notebooks/121_legacy_hecrascontroller_and_rascontrol.md
       - "122 - RASMapper Spatial Review": notebooks/122_rasmapper_spatial_review.md

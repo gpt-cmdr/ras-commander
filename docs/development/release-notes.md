@@ -9,6 +9,35 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Unsteady runs from compiled Windows inputs.**
+  `RasCmdr.compute_plan_precompiled()` runs the HEC-RAS 7.0.2 unsteady solver on
+  a `.p##.tmp.hdf`, `.b##` and `.x##` bundle that HEC-RAS already compiled, in a
+  new project copy. It repeats a run without repeating geometry preprocessing.
+  Outdated or mismatched bundles are refused. The result holds unsteady solver
+  output only, without detailed 1D post-processed profiles or compute records.
+  See [Precompiled Windows unsteady runs](../api/core.md#precompiled-windows-unsteady-runs).
+- **`compute_plan()` fails fast on HEC-RAS blocking error forms.** HEC-RAS 6.x
+  reports fatal unsteady-flow input errors, such as a missing boundary DSS file,
+  in a VB6 form ("The following errors were found preparing unsteady flow data
+  for simulation:") rather than a Win32 message box, and Ras.exe does not
+  continue after the form is closed. The dialog watchdog now reads these forms
+  for the run's own process tree, closes them, and `compute_plan()` cancels the
+  plan and returns a failure with `failure_type="RasBlockingDialogError"` and the
+  form text in `execution_details["blocking_dialogs"]`. Before this change the
+  run waited until `max_runtime` (or indefinitely). A form shown by a child
+  process after the launcher exits is reported the same way. A form known only
+  by "error" in its title is not acted on while a HEC-RAS engine still computes.
+  The forms are also recognized in a non-interactive session, such as an SSH
+  session, where Windows reports no window as visible. `preprocess_plan()` and
+  `run_geometry_preprocessor()` stop on such a form too.
+  `DialogWatchdog.get_blocking_errors()` returns the recorded forms, and the
+  classifier is `ras_commander.RasDialogWatchdog.classify_ras_dialog()`.
+
+- **A launch without the dialog watchdog is reported every time.** Detection
+  needs pywin32. Without it HEC-RAS is still launched, each launch logs a
+  warning (previously only the first), and `compute_plan()` records
+  `requested`, `active` and `reason` in `execution_details["dialog_watchdog"]`.
+  Pass `require_dialog_watchdog=True` to refuse the launch instead.
 - **`RasFim.build_effective_terrain()` stages the forms Fast-Map 0.23.0
   advertises.** Rectangles, triangles, piers, trees, shape-Z polygons, short
   ground-line profiles, and named controls and levees no longer need the RAS
@@ -632,7 +661,7 @@ non-interactive sessions.
   `GeomMeshEngine.build_mesh(..., threads=N)` overrides `FAST_MESH_THREADS` for the
   fast-mesh subprocess only without mutating `os.environ`. Install hints,
   gap-report repository metadata (`REPOSITORY_STATUS`), and the
-  [Mesh engine](../native-engine.md#mesh-engine) documentation now point to the
+  [Mesh engine](../native-mesh-engine.md) documentation now point to the
   public repository
   ([gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)),
   [PyPI](https://pypi.org/project/ras-commander-fast-mesh/), and
@@ -789,7 +818,7 @@ DSS backend. Read the `boundaries_df` column correction before upgrading.
   is pending PyPI publication and stays out of `full` and `all` until then.
   `SCHEMA_VERSION` 1.37 adds the `engine_mesh_qualification`, `engine_approvals` and
   `engine_registry` frames. See
-  [Experimental mesh engine](../native-engine.md#mesh-engine).
+  [Experimental mesh engine](../native-mesh-engine.md).
 - **`GeomBridge` writes the low-flow method code that HEC-RAS reads.** The
   selector in `BR Coef=` field 11 is now 0 = `highest_energy`, 1 = `energy`,
   2 = `yarnell`, 3 = `wspro` and 6 = `momentum`. Before,
@@ -1284,7 +1313,7 @@ the 0.1.2 floor.
   with the same platform marker (no macOS wheels; build from source there).
   `java` remains the default backend. What changes for RAS Commander users
   ([engine changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md);
-  [details](../native-engine.md#dss-0-1-2)):
+  [details](../native-dss-engine.md#dss-0-1-2)):
   `sync=True` now means one flush per write call (`"end"`, the engine default);
   `"step"` is the 0.1.1 per-step behaviour and `"none"`/`False` does not flush.
   A `DssFile` session holds one native handle after its first write: close it
@@ -1313,12 +1342,12 @@ the 0.1.2 floor.
   `DssFile` session holds the destination of `copy_grid_with_zero_tail(overwrite=True)`
   or `write_precip_grid_arrays(overwrite=True)`, the `PermissionError` says to close
   the session first; the destination is unchanged.
-- **DSS performance section.** [DSS performance](../native-engine.md#dss-performance)
+- **DSS performance section.** [DSS performance](../native-dss-engine.md#dss-performance)
   replaces the placeholder. It states which calls use the default `java` backend
   and which use the native engine, and summarizes internal evaluations on a
   private corpus without figures; the engine's `benchmarks/bench_public.py`
   reproduces measurements on generated data. The section now has its own anchor,
-  so links to the HDF [Performance](../native-engine.md#performance) section
+  so links to the HDF [Performance](../native-hdf-engine.md#performance) section
   resolve to the HDF benchmark again. A DSS read speed-up figure was removed from
   [DSS Read and Write Backends](../user-guide/dss-native-backend.md).
 - **HEC-RAS 4.0 and 4.1 acceptance tests for native DSS6 boundaries.**
@@ -1348,7 +1377,7 @@ the 0.1.2 floor.
   `get_capabilities()` adds a `repair` row and
   `attrs["native_repair_available"]`. For `sync=` on the RasDss writers and
   `repair`, see the entries above and
-  [Interrupted writes, `sync=` and `repair`](../native-engine.md#dss-repair).
+  [Interrupted writes, `sync=` and `repair`](../native-dss-engine.md#dss-repair).
 - **`ras-commander-fast-dss` 0.1.0 is published, and the DSS extras install it.**
   FAST-DSS is on PyPI
   ([pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/);
@@ -1359,11 +1388,11 @@ the 0.1.2 floor.
   is not a core dependency, `dss-native` keeps pydsstools, and `java` remains
   the default backend. The `native` backend's `ImportError` and the MRMS
   importer's install hint now say `pip install ras-commander-fast-dss` or
-  `pip install "ras-commander[dss]"`. [Native Rust Engines](../native-engine.md#dss-attributions)
+  `pip install "ras-commander[dss]"`. [Native Rust Engines](../native-dss-engine.md#dss-attributions)
   adds a DSS attributions and acknowledgments section.
 - **FAST-DSS documented as a released engine.** The DSS section of
-  [Native Rust Engines](../native-engine.md#dss-engine) now covers reads and
-  writes, the [gridded importer and tools](../native-engine.md#gridded-import-and-tools)
+  [Native Rust Engines](../native-dss-engine.md) now covers reads and
+  writes, the [gridded importer and tools](../native-dss-engine.md#gridded-import-and-tools)
   that replace HEC-Vortex, the backends and how to choose one, the intended
   differences, the notebook qualification and the HEC-RAS acceptance results.
   Install with `pip install ras-commander-fast-dss` (published on PyPI from 0.1.0).
@@ -1431,7 +1460,7 @@ the 0.1.2 floor.
   recognized and has no compatibility alias. Install it with
   `pip install ras-commander-fast-dss` (published on PyPI from 0.1.0; the DSS
   extras install it, see above). `java` remains the default. The
-  [Native Rust Engines](../native-engine.md#dss-engine) page now describes the
+  [Native Rust Engines](../native-dss-engine.md) page now describes the
   DSS engine.
 - **`RasDss` writes run on the native backend.** Under `RasDss.backend =
   "native"`, `write_timeseries`, `write_timeseries_from_dataframe`,
@@ -2661,7 +2690,7 @@ current installation, see [Native mapping engine](../native-mapping-engine.md).
 - FIM navigation no longer produces duplicate HTML IDs.
 - Measured geometry timings for 0.109.0 (#696): `HdfResultsMesh.get_mesh_max_face_v`,
   convenient and fast output, before and after, in h5py, auto and native mode.
-  See [Geometry: convenient or fast](../native-engine.md#geometry-convenient-or-fast).
+  See [Geometry: convenient or fast](../native-hdf-engine.md#geometry-convenient-or-fast).
 
 ### v0.109.0 (October 2026)
 
@@ -2758,7 +2787,7 @@ ras-commander-fast-hdf 0.2.3; with 0.2.2 `auto` uses h5py. See
   **fast** output, keyed by `mesh_name` plus `cell_id`/`face_id`. Read the
   geometry once per model with `HdfMesh.get_mesh_cell_faces` or
   `get_mesh_cell_points` and join the tables to it. See
-  [Geometry: convenient or fast](../native-engine.md#geometry-convenient-or-fast).
+  [Geometry: convenient or fast](../native-hdf-engine.md#geometry-convenient-or-fast).
 
 **Hydraulic subdomains: optional closed-edge outflow**
 
@@ -2868,7 +2897,7 @@ and macOS arm64 (same environment marker as 0.107.1).
 - **Contributors:** the optional source-checkout tests follow the engine's
   single-crate layout (`src/python/`, `src/exports/`, `tests/`).
 
-See [Native Rust HDF engine](../native-engine.md#performance).
+See [Native Rust HDF engine](../native-hdf-engine.md#performance).
 
 ### v0.107.1 (October 2026)
 
@@ -2892,7 +2921,7 @@ never tries to compile the Rust source distribution on other platforms.
   `pip install "ras-commander[fast]"` still requests it there, which builds it
   from source and needs Rust. On Linux x64 with glibc older than 2.28 or musl,
   and on free-threaded CPython, the marker matches but no wheel does; see
-  [Installation](../native-engine.md#installation).
+  [Installation](../native-hdf-engine.md#installation).
 - **Extras:** `fast` and `fast-hdf` are no longer needed and are kept so
   existing install commands keep working.
 
@@ -2911,7 +2940,7 @@ instead of building it from this repository. The `rust/fast-hdf` folder is
 removed. ras-commander's behaviour and the required extension `API_VERSION`
 (11) do not change. The extension's `ENGINE_COMMIT` is now the commit of the
 new repository the wheel was built from (`b2ab828` for 0.1.0). See
-[Native Rust HDF engine](../native-engine.md#installing-the-extension).
+[Native Rust HDF engine](../native-hdf-engine.md#installing-the-extension).
 
 **Optional native (Rust) HDF backend (additive; default results unchanged)**
 

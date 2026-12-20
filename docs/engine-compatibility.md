@@ -22,10 +22,10 @@ compared on, see [Engine Parity by Model](engine-parity.md).
 
 | Engine | Stage | Release and status | HEC-RAS version it reproduces | Details |
 |---|---|---|---|---|
-| fast-mesh | 2D mesh generation | 0.1.0, released, opt-in | 7.0.1 (`hec701-exact`); RAS2025 build 0.1.0.5048 mesher (`ras2025-exact`) | [Mesh engine](native-engine.md#mesh-engine) |
+| fast-mesh | 2D mesh generation | 0.1.0, released, opt-in | 7.0.1 (`hec701-exact`); RAS2025 build 0.1.0.5048 mesher (`ras2025-exact`) | [Mesh engine](native-mesh-engine.md) |
 | fast-preprocess | Geometry preprocessing | 0.2.0, **experimental, opt-in** (not for regulatory use) | 7.0.1 and 7.0.2 for 2D / mixed SA+2D areas; 7.0.2 only for 1D geometry, structures, mixed 1D/2D lateral weirs, pipe networks, and `build-hdf`; the `compute_plan` hook is qualified for 7.0.2 only | [Experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md) |
-| fast-precompute | Plan pre-compute | 0.1.0, **experimental, opt-in** (not for regulatory use) | 7.0.2 (plus 7.0.1 regression cases); profile- and input-fingerprinted fail-closed CLI | [Plan pre-compute engine](native-engine.md#precompute-engine) |
-| fast-unsteady | Unsteady solve | 0.2.0-exp, **experimental, opt-in** (not for regulatory use) | 7.0.2 (standard oneMKL 2026.1 build) and 6.6 (DW / dedicated oneMKL 2021.3 archive for 6.6 SWE-ELM) | [Unsteady engine](native-engine.md#unsteady-engine) |
+| fast-precompute | Plan pre-compute | 0.1.0, **experimental, opt-in** (not for regulatory use) | 7.0.2 (plus 7.0.1 regression cases); profile- and input-fingerprinted fail-closed CLI | [Plan pre-compute engine](native-precompute-engine.md) |
+| fast-unsteady | Unsteady solve | 0.2.0-exp, **experimental, opt-in** (not for regulatory use) | 7.0.2 (standard oneMKL 2026.1 build) and 6.6 (DW / dedicated oneMKL 2021.3 archive for 6.6 SWE-ELM) | [Unsteady engine](native-unsteady-engine.md) |
 | taudem-fast | Terrain analysis (outside the plan pipeline) | 0.1.2 on PyPI and crates.io (`taudem-fast>=0.1.1,<0.2` installed with RAS Commander on Windows x64 and Linux x86_64); GPL-3.0 | Reproduces C++ TauDEM, not HEC-RAS | [RasTauDem](api/terrain.md#rastaudem) |
 
 ## Plan pipeline
@@ -113,7 +113,7 @@ Qualified HEC-RAS versions: fast-mesh 7.0.1; fast-preprocess 7.0.1 and 7.0.2
 input-fingerprinted); fast-unsteady 7.0.2 (and 6.6 DW / dedicated 6.6 SWE-ELM
 archive). Because `fast-precompute 0.1.0` admits only fingerprinted qualified
 profiles rather than arbitrary geometries, its per-plan scope is summarized in
-[Plan pre-compute engine](native-engine.md#precompute-engine) and its
+[Plan pre-compute engine](native-precompute-engine.md) and its
 [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/equivalence.md).
 
 | HEC-RAS feature | fast-mesh 0.1.0 | fast-preprocess 0.2.0 (experimental) | fast-unsteady 0.2.0-exp (experimental) |
@@ -137,7 +137,7 @@ profiles rather than arbitrary geometries, its per-plan scope is summarized in
 
 Sources, per column:
 
-- **fast-mesh:** [Mesh engine](native-engine.md#mesh-engine) and the engine's
+- **fast-mesh:** [Mesh engine](native-mesh-engine.md) and the engine's
   [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-mesh/blob/main/docs/known-gaps.md)
   (L701-16, EXP-01). Pipe networks, pump stations and reference lines: the
   engine repository at `a0d6fba`, in
@@ -156,7 +156,7 @@ Sources, per column:
   (`crates/ras-preprocess-cli/src/scope.rs`) and the write-back check in
   `scripts/hdf_writeback.py`, which asserts that datasets outside the
   engine's components are unchanged.
-- **fast-unsteady:** [Supported and refused inputs](native-engine.md#unsteady-supported-inputs),
+- **fast-unsteady:** [Supported and refused inputs](native-unsteady-engine.md#unsteady-supported-inputs),
   the engine's [known gaps](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/known-gaps.md)
   and its [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/equivalence/evidence.json).
   `fast-unsteady capabilities <plan HDF>` reports the decision for a specific plan.
@@ -173,10 +173,10 @@ model the others used, the table says why.
 
 | Engine | Models benchmarked | Baseline | Excluded, and why |
 |---|---|---|---|
-| fast-mesh 0.1.0 ([thread scaling](native-engine.md#thread-scaling-and-peak-memory-public-ebfe-corpus)) | BaldEagle g01 (87,039 cells); Texas eBFE areas A to D: LBSG_505 g06 (291,423), LBSG_504 g05 (403,801), DMF3 g01 (440,086), DMF2 g01 (460,815); Cummins2D (1,511,766). The earlier timing figure used four 15/15 areas from 3,439 to 1,511,766 cells | HEC-RAS 7.0.1 terrain-less geometry preprocessing through RAS Commander, one worker | The benchmarks timed only areas verified at 15/15. The two corpus areas below 15/15 (one Texas eBFE area at 13/15 and LWI Lower Red at 11/15) are not in them |
-| fast-preprocess 0.1.0 ([thread scaling](native-engine.md#preprocess-thread-scaling)) | 8 public 2D models (`18k–1.51M` cells): BaldEagle g09 (18,066), Cummins2D 10 m (191,810), Upper Guadalupe 3 (292,677, 806 mods), Texas eBFE C / DMF3 g01 (440,086), Texas eBFE D / DMF2 g01 (460,815), Tickfaw eBFE (508,891), Lake Maurepas (593,581), Cummins2D 1 m (1,511,766 — the same 1.51M-cell mesh as fast-mesh); plus 2 HEC-RAS 7.0.2 release-gate models: LatMultXS g01 (57 XS, 1 SA, lateral weir) and Davis g02 (2,847 cells + pipe network and pump station) | HEC-RAS 7.0.1 full geometry preprocessing with terrain, 1 worker (2D cases); HEC-RAS 7.0.2 (1D and pipe cases) | BaldEagle g01: refused by the scope guard (mixed storage area and SA/2D connection, [issue #2](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/2)); BaldEagle g09 takes its place. Texas eBFE A (`LBSG_505 g06`) and B (`LBSG_504 g05`): both are in scope (`refused: null`), but FEMA's `12070205` delivery omits the original compiled terrain and 3 terrain-modification layers; checking `LBSG_505 g06` on a diagnostic 3-TIFF mosaic exposed a Stage 4 seam gap (`stitch_tin_masked_nodata`, 2,457 cells along the mosaic seam + 6 Stage 1 faces, [issue #1](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/1)), so A and B are excluded from the 0.1.0 benchmark until resolved |
+| fast-mesh 0.1.0 ([thread scaling](native-mesh-engine.md#thread-scaling-and-peak-memory-public-ebfe-corpus)) | BaldEagle g01 (87,039 cells); Texas eBFE areas A to D: LBSG_505 g06 (291,423), LBSG_504 g05 (403,801), DMF3 g01 (440,086), DMF2 g01 (460,815); Cummins2D (1,511,766). The earlier timing figure used four 15/15 areas from 3,439 to 1,511,766 cells | HEC-RAS 7.0.1 terrain-less geometry preprocessing through RAS Commander, one worker | The benchmarks timed only areas verified at 15/15. The two corpus areas below 15/15 (one Texas eBFE area at 13/15 and LWI Lower Red at 11/15) are not in them |
+| fast-preprocess 0.1.0 ([thread scaling](native-preprocess-engine.md#preprocess-thread-scaling)) | 8 public 2D models (`18k–1.51M` cells): BaldEagle g09 (18,066), Cummins2D 10 m (191,810), Upper Guadalupe 3 (292,677, 806 mods), Texas eBFE C / DMF3 g01 (440,086), Texas eBFE D / DMF2 g01 (460,815), Tickfaw eBFE (508,891), Lake Maurepas (593,581), Cummins2D 1 m (1,511,766 — the same 1.51M-cell mesh as fast-mesh); plus 2 HEC-RAS 7.0.2 release-gate models: LatMultXS g01 (57 XS, 1 SA, lateral weir) and Davis g02 (2,847 cells + pipe network and pump station) | HEC-RAS 7.0.1 full geometry preprocessing with terrain, 1 worker (2D cases); HEC-RAS 7.0.2 (1D and pipe cases) | BaldEagle g01: refused by the scope guard (mixed storage area and SA/2D connection, [issue #2](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/2)); BaldEagle g09 takes its place. Texas eBFE A (`LBSG_505 g06`) and B (`LBSG_504 g05`): both are in scope (`refused: null`), but FEMA's `12070205` delivery omits the original compiled terrain and 3 terrain-modification layers; checking `LBSG_505 g06` on a diagnostic 3-TIFF mosaic exposed a Stage 4 seam gap (`stitch_tin_masked_nodata`, 2,457 cells along the mosaic seam + 6 Stage 1 faces, [issue #1](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/issues/1)), so A and B are excluded from the 0.1.0 benchmark until resolved |
 | taudem-fast 0.1.1 ([thread scaling](api/terrain.md#thread-scaling-and-peak-memory)) | Logan (1.64 M cells), Muncie (35.8 M), Spring Creek (55.5 M), HEC-RAS 7.0 template mosaic (83.2 M), Lake Maurepas eBFE (608.1 M) | C++ TauDEM 5.3.7 with MS-MPI, 4 ranks (TauDEM has no HEC-RAS baseline) | None excluded. On Lake Maurepas the C++ run stopped at the 1,200 s `D8FlowDir` timeout, so its speedup is a lower bound |
-| fast-unsteady 0.1.1-exp ([thread scaling](native-engine.md#unsteady-thread-scaling)) | The nine qualified parity cases: JunctionHydraulics p04, Canal p01, MixedFlow p02, Chippewa p02 (diffusion wave and SWE-ELM), BaldEagle p19 (diffusion wave and SWE-ELM), BaldEagle p18 (two areas), Muncie p03 (1D coupled to 2D); 12 cross sections to 5,391 cells | HEC-RAS 7.0.2 unsteady computation, at one core and at its default core setting | The eBFE models the other engines use are all refused (each applies rainfall to the 2D area; see [eBFE models](native-engine.md#unsteady-supported-inputs)). eBFE-scale unsteady benchmarks are in progress |
+| fast-unsteady 0.1.1-exp ([thread scaling](native-unsteady-engine.md#unsteady-thread-scaling)) | The nine qualified parity cases: JunctionHydraulics p04, Canal p01, MixedFlow p02, Chippewa p02 (diffusion wave and SWE-ELM), BaldEagle p19 (diffusion wave and SWE-ELM), BaldEagle p18 (two areas), Muncie p03 (1D coupled to 2D); 12 cross sections to 5,391 cells | HEC-RAS 7.0.2 unsteady computation, at one core and at its default core setting | The eBFE models the other engines use are all refused (each applies rainfall to the 2D area; see [eBFE models](native-unsteady-engine.md#unsteady-supported-inputs)). eBFE-scale unsteady benchmarks are in progress |
 
 Models shared across engines: Cummins2D (fast-mesh and fast-preprocess),
 Texas eBFE C (`DMF3`) and D (`DMF2`) (fast-mesh and fast-preprocess; A and B in fast-mesh only pending issue #1),

@@ -239,6 +239,7 @@ treated as requiring manual review.
         - compute_parallel
         - compute_plan
         - compute_plan_linux
+        - compute_plan_precompiled
         - compute_test_mode
         - inspect_execution_evidence
         - inspect_plan_processes
@@ -318,6 +319,66 @@ The lock prevents two cooperative ras-commander promotion batches from racing.
 It cannot prevent a person or unrelated program from launching HEC-RAS after
 the process snapshot, so do not open or compute the destination project in the
 GUI during promotion.
+
+#### Precompiled Windows unsteady runs
+
+`RasCmdr.compute_plan_precompiled()` runs the HEC-RAS 7.0.2 Windows unsteady
+solver on inputs that HEC-RAS already compiled. Use it to repeat a run without
+repeating geometry preprocessing. Capture the bundle with
+`RasPreprocess.preprocess_plan(require_pre_solve=True)` on a project copy; it
+consists of `.p##.tmp.hdf`, `.b##` and `.x##`.
+
+```python
+from ras_commander import RasCmdr, RasPreprocess, init_ras_project
+
+project = init_ras_project("work/Muncie", "7.0.2")
+prepared = RasPreprocess.preprocess_plan(
+    "04", ras_object=project, require_pre_solve=True, fix_line_endings=False,
+)
+if not prepared.success:
+    raise RuntimeError(prepared.error)
+
+replay = RasCmdr.compute_plan_precompiled(
+    "04", "work/Muncie-replay", ras_object=project, num_cores=1,
+)
+if not replay.success:
+    details = replay.execution_details
+    raise RuntimeError(f"{details['failure_stage']}: {details['failure_detail']}")
+print(replay.execution_details["result_hdf"])
+```
+
+The solver reads the settings, geometry and event conditions inside the bundle.
+The call refuses a bundle that is older than the plan, geometry or flow text
+file, names another geometry or flow file, or holds a `.x##` file written for
+another plan. Preprocess the plan again in these cases. Changes to other inputs,
+such as DSS records or the geometry HDF, are not detected. The source is not
+locked during the copy: a HEC-RAS launch that starts and finishes within the copy
+and restores the project file with its original modification time is not detected.
+
+| Situation | Outcome |
+|---|---|
+| HEC-RAS Terms and Conditions not accepted for this Windows user | Unsuccessful result, `failure_stage="tcu_preflight"`; nothing is checked or copied |
+| Invalid argument, existing destination, unsupported runtime, invalid or outdated bundle, or another plan with the same geometry and short identifier | `ValueError`; nothing is copied |
+| Single-plan claim or backup left in the source by a HEC-RAS 7.0.2 launch | `ValueError`; nothing is copied |
+| Solver or required input file missing, or the staging directory cannot be created | `OSError` |
+| Failure while copying or editing the staged project, or a launch or a change to the bundle or project text files during the copy | Unsuccessful result, `failure_stage="project_staging"` |
+| Solver error, `max_runtime` reached, or incomplete results | Unsuccessful result, `failure_stage="unsteady_solver"` |
+| Verified results could not be moved to `dest_folder` | Unsuccessful result, `failure_stage="result_publication"` |
+
+An unsuccessful result keeps its staging directory, named in
+`execution_details["work_dir"]`. `max_runtime` has no default.
+
+Scope: clear-water unsteady plans, HEC-RAS 7.0.2, Windows or Windows Python
+under Wine. The result holds the unsteady solver output only, and
+`execution_details["result_scope"]` is `"unsteady_solver"`. It does not hold the
+detailed 1D post-processed profiles or the launcher's compute records, so use
+`compute_plan()` when those are needed. A successful call leaves
+`completion_verified` as `None`, because HEC-RAS did not run its complete
+process. The published folder omits post-processing and message files that an
+earlier run left in the source project.
+
+The [example notebook](../notebooks/118_precompiled_unsteady_runs.md) compares
+two solver-only runs with a normal run.
 
 #### WSL solver supervision
 

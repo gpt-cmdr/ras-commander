@@ -38,8 +38,8 @@ Linux x64 and macOS arm64; no extra and no code changes are needed.
   largest test models, and 690× faster at the fluvial-pluvial boundary on an
   18,066-cell mesh; small calls stay within a few milliseconds. The method,
   software versions, commits, machine and full tables are in the
-  [release benchmark](https://rascommander.info/ras/native-engine/#release-benchmark-public-methods)
-  (source: [`docs/native-engine.md`](docs/native-engine.md#release-benchmark-public-methods))
+  [release benchmark](https://rascommander.info/ras/native-hdf-engine/#release-benchmark-public-methods)
+  (source: [`docs/native-engine.md`](docs/native-hdf-engine.md#release-benchmark-public-methods))
   and on the [Performance](https://rascommander.info/fasthdf/performance/) page.
   This makes it practical to extract results from many large 2D models for
   flood science, research and new kinds of analysis.
@@ -94,7 +94,7 @@ data by default. Install it with `pip install "ras-commander[fast-mesh]"` (publi
 [PyPI](https://pypi.org/project/ras-commander-fast-mesh/) and
 [crates.io](https://crates.io/crates/ras-commander-fast-mesh), source at
 [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)). See
-[Mesh engine (fast-mesh)](https://rascommander.info/ras/native-engine/#mesh-engine).
+[Mesh engine (fast-mesh)](https://rascommander.info/ras/native-mesh-engine/).
 
 ## Experimental Rust compute engines (opt-in only)
 
@@ -105,9 +105,9 @@ data by default. Install it with `pip install "ras-commander[fast-mesh]"` (publi
 
 | Stage | Engine | Purpose & Docs |
 |---|---|---|
-| Stage 1 · Geometry preprocessing | [**`fast-preprocess`**](https://github.com/gpt-cmdr/ras-commander-fast-preprocess) (`0.2.0`) | Computes 2D/SA+2D/1D/pipe geometry property tables and standalone `build-hdf`. Opt-in via `GeomPreprocessor` / `RasCmdr.compute_plan(preprocess_engine="rust")`; qualify with `GeomPreprocessor.validate_rust_equivalence()`. [Engine docs](https://rascommander.info/fastpreprocess/) · [User guide](https://rascommander.info/ras/native-engine/#preprocess-engine) |
-| Stage 2 · Plan pre-compute | [**`fast-precompute`**](https://github.com/gpt-cmdr/ras-commander-fast-precompute) (`0.1.0`) | Reproduces HEC-RAS "Completing Geometry, Flow and Plan" (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) for qualified fingerprinted plans; refuses unqualified/modified inputs before writing anything. [Engine docs](https://rascommander.info/fastprecompute/) · [Overview](https://rascommander.info/ras/native-engine/#precompute-engine) |
-| Stage 3 · Unsteady solve | [**`fast-unsteady`**](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) (`0.2.0-exp`) | Solves qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans from a pre-solve bundle. Opt-in via `RasCmdr.compute_plan(engine="rust")`. [Engine docs](https://rascommander.info/fastunsteady/) · [Overview](https://rascommander.info/ras/native-engine/#unsteady-engine) |
+| Stage 1 · Geometry preprocessing | [**`fast-preprocess`**](https://github.com/gpt-cmdr/ras-commander-fast-preprocess) (`0.2.0`) | Computes 2D/SA+2D/1D/pipe geometry property tables and standalone `build-hdf`. Opt-in via `GeomPreprocessor` / `RasCmdr.compute_plan(preprocess_engine="rust")`; qualify with `GeomPreprocessor.validate_rust_equivalence()`. [Engine docs](https://rascommander.info/fastpreprocess/) · [User guide](https://rascommander.info/ras/native-preprocess-engine/) |
+| Stage 2 · Plan pre-compute | [**`fast-precompute`**](https://github.com/gpt-cmdr/ras-commander-fast-precompute) (`0.1.0`) | Reproduces HEC-RAS "Completing Geometry, Flow and Plan" (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) for qualified fingerprinted plans; refuses unqualified/modified inputs before writing anything. [Engine docs](https://rascommander.info/fastprecompute/) · [Overview](https://rascommander.info/ras/native-precompute-engine/) |
+| Stage 3 · Unsteady solve | [**`fast-unsteady`**](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) (`0.2.0-exp`) | Solves qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans from a pre-solve bundle. Opt-in via `RasCmdr.compute_plan(engine="rust")`. [Engine docs](https://rascommander.info/fastunsteady/) · [Overview](https://rascommander.info/ras/native-unsteady-engine/) |
 
 **Compare native vs. `fast-unsteady` before relying on outputs:** RAS Commander wraps
 `fast-unsteady`'s comparison harness (`harness/compare.py`) in `RasValidate.compare_engines()`,

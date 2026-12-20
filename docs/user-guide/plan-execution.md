@@ -161,7 +161,7 @@ finite-difference plans run in either CLI build.
   `RasValidate.compare_engines()` run the CLI default, oneMKL.
 - **Keep one thread.** fast-unsteady 0.1.1-exp adds `--threads N` for the SWE-ELM face loops;
   other routes run one worker. RAS Commander does not pass it. In the
-  [thread-scaling benchmark](../native-engine.md#unsteady-thread-scaling), every value above 1 was
+  [thread-scaling benchmark](../native-unsteady-engine.md#unsteady-thread-scaling), every value above 1 was
   slower on the qualified SWE-ELM plans (with bitwise-identical results), so one thread, the
   default, is the recommended setting.
 - **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.
@@ -1106,6 +1106,22 @@ then raises `RuntimeError` if the watchdog is disabled or cannot start.
 Run from an interactive Windows session if a user needs to dismiss dialogs.
 For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
 blocks HEC-RAS.
+
+HEC-RAS reports some fatal input errors, such as a missing boundary DSS file, in
+its own error form instead of a message box, and does not continue when the form
+is closed. The watchdog recognizes such a form in this run's processes, also in
+session 0, and `compute_plan()` then cancels the plan:
+
+```python
+details = result.execution_details
+if details["failure_type"] == "RasBlockingDialogError":
+    for dialog in details["blocking_dialogs"]:
+        print(dialog["title"], dialog["body"])
+```
+
+`details["dialog_watchdog"]` records whether the watchdog was `requested` and
+`active`, and the `reason` when it was not. Without `pywin32` the plan is still
+launched with a warning, and an error form then blocks it until `max_runtime`.
 
 Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
 that the geometry preprocessor will be rerun to create the internal bridge
