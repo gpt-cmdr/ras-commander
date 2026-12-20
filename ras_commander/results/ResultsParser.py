@@ -335,6 +335,7 @@ class ResultsParser:
         }
 
     @staticmethod
+    @log_call
     def preprocessing_failure(messages: str) -> Optional[Dict]:
         """Return why HEC-RAS stopped while preparing a plan, or None.
 
@@ -350,8 +351,9 @@ class ResultsParser:
             for example ``["Error: No projection set, so HEC-RAS cannot
             reproject these DSS rasters. ...", "Error processing
             Precipitation data, exiting...", "Error processing event
-            conditions"]``. Labeled warning blocks and the echoed plan header
-            are not error lines.
+            conditions"]``. Labeled warning blocks, records that match
+            ``CLASSIFIED_WARNING_PATTERNS`` and the echoed plan header are not
+            error lines.
         """
         if not messages:
             return None
@@ -361,6 +363,10 @@ class ResultsParser:
         }
         error_patterns = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_PATTERNS]
         exclusions = [re.compile(p, re.IGNORECASE) for p in ResultsParser.ERROR_EXCLUSIONS]
+        known_warnings = [
+            re.compile(p, re.IGNORECASE)
+            for p in ResultsParser.CLASSIFIED_WARNING_PATTERNS.values()
+        ]
         reason_code = None
         lines = []
         for line, warning_block in iter_native_lines(messages):
@@ -372,7 +378,12 @@ class ResultsParser:
             if code is not None:
                 reason_code = reason_code or code
                 lines.append(line)
-            elif any(p.search(line) for p in error_patterns) and not any(
+                continue
+            # Only a whole-record match is a known warning, so a failure on
+            # another line, or appended to the same line, is still reported.
+            if any(p.fullmatch(line) for p in known_warnings):
+                continue
+            if any(p.search(line) for p in error_patterns) and not any(
                 p.search(line) for p in exclusions
             ):
                 lines.append(line)

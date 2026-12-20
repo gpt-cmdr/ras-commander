@@ -120,6 +120,126 @@ def _calibration_skeleton(value, *, blank_names=False) -> bool:
     return len(classes) == len(set(classes))
 
 
+def _calibration_rows(value):
+    """Return ``(value_fields, [(name, values), ...])`` or ``None`` for another layout.
+
+    Field 0 names the land-cover class. Field 1 is the base override and every
+    further field is one calibration region.
+    """
+    names = getattr(value, "dtype", np.dtype("f8")).names
+    if (
+        not names
+        or len(names) < 2
+        or value.ndim != 1
+        or value.dtype[names[0]].kind != "S"
+        or any(value.dtype[name].kind != "f" for name in names[1:])
+    ):
+        return None
+    return (
+        {name: value.dtype[name].str for name in names[1:]},
+        [
+            (
+                bytes(row[names[0]]).rstrip(b"\x00").strip(),
+                {name: float(row[name]) for name in names[1:]},
+            )
+            for row in value
+        ],
+    )
+
+
+def _compare_calibration(before, after) -> dict:
+    """Compare the override values of two calibration tables by class and column.
+
+    HEC-RAS can rewrite this table while it preprocesses geometry. NaN means
+    "no override; use the sidecar base value". Accepted rewrites keep every
+    numeric base and regional override: a dropped blank-name row, reordered
+    rows, ``/`` and ``\\`` sanitized to ``-`` in class names, and added all-NaN
+    rows. Everything else is listed in ``issues``.
+    """
+    result = {
+        "status": "unchanged",
+        "blank_rows_dropped": 0,
+        "rows_reordered": False,
+        "renamed_classes": {},
+        "added_empty_classes": [],
+        "issues": [],
+    }
+    if _digest(before) == _digest(after):
+        return result
+    issues = result["issues"]
+
+    def text(name):
+        return name.decode("utf-8", "replace")
+
+    def finish():
+        result["status"] = "overrides_changed" if issues else "equivalent_rewrite"
+        return result
+
+    old, new = _calibration_rows(before), _calibration_rows(after)
+    if old is None or new is None or old[0] != new[0]:
+        issues.append("table columns changed")
+        return finish()
+    fields = list(old[0])
+
+    # A blank name matches no class. NaN, or the 0 that some HEC-RAS versions
+    # store there, is therefore not an override; any other value is unexplained.
+    def split(rows, empty):
+        named = [(name, values) for name, values in rows if name]
+        blank = [values for name, values in rows if not name]
+        odd = [v for v in blank if not all(np.isnan(x) or x in empty for x in v.values())]
+        return named, blank, odd
+
+    old_rows, old_blank, old_odd = split(old[1], (0.0,))
+    new_rows, new_blank, new_odd = split(
+        new[1], (0.0,) if any(0.0 in v.values() for v in old_blank) else ()
+    )
+    if old_odd or new_odd:
+        issues.append("blank class name carries a numeric override")
+    result["blank_rows_dropped"] = max(0, len(old_blank) - len(new_blank))
+
+    def sanitized(name):
+        return name.replace(b"/", b"-").replace(b"\\", b"-")
+
+    def unique(rows, key):
+        return len({key(name) for name, _ in rows}) == len(rows)
+
+    # When sanitizing makes two classes identical, only exact names identify
+    # them. Never merge such classes.
+    key = sanitized
+    if not (unique(old_rows, key) and unique(new_rows, key)):
+        key = bytes
+        if not (unique(old_rows, key) and unique(new_rows, key)):
+            issues.append("duplicate class names")
+            return finish()
+        result["ambiguous_sanitized_names"] = True
+    old_by, new_by = ({key(n): (n, v) for n, v in rows} for rows in (old_rows, new_rows))
+
+    for name, (raw, values) in old_by.items():
+        if name not in new_by:
+            issues.append(f"class removed: {text(raw)}")
+            continue
+        new_raw, new_values = new_by[name]
+        if new_raw != raw:
+            result["renamed_classes"][text(raw)] = text(new_raw)
+        for field in fields:
+            a, b = values[field], new_values[field]
+            if a == b or (np.isnan(a) and np.isnan(b)):
+                continue
+            kind = "added" if np.isnan(a) else "lost" if np.isnan(b) else "changed"
+            issues.append(f"override {kind}: {text(raw)} [{field}] {a:g} -> {b:g}")
+    for name, (raw, values) in new_by.items():
+        if name in old_by:
+            continue
+        if all(np.isnan(v) for v in values.values()):
+            result["added_empty_classes"].append(text(raw))
+        else:
+            issues.append(f"override added: {text(raw)}")
+    result["rows_reordered"] = [n for n in old_by if n in new_by] != [
+        n for n in new_by if n in old_by
+    ]
+    return finish()
+
+
 def _projection_equal(before, after) -> bool:
     """Compare CRS definitions, including native equivalent WKT serialization."""
     from .GeomPreprocessor import GeomPreprocessor
@@ -513,6 +633,10 @@ def snapshot(
                     result["calibration_skeleton_dtype"] = value.dtype
                 else:
                     result["inputs"][path] = _digest(value)
+                    if path == CALIBRATION and _calibration_rows(value) is not None:
+                        # Native preprocessing can rewrite this table without
+                        # changing an override; validate() compares values.
+                        result["calibration_table"] = value
                 if path == "Projection":
                     result["projections"][path] = read_typed(hdf[path])
         # Refinement regions are HDF-only authored input, including when the
@@ -1007,6 +1131,13 @@ def validate(
         missing.append("geometry HDF not freshly written")
     projection_cleared: list[str] = []
     with h5py.File(hdf_path, "r") as hdf:
+        if (
+            "calibration_skeleton_dtype" in expected
+            or CALIBRATION in expected["inputs"]
+        ) and not isinstance(hdf.get(CALIBRATION), h5py.Dataset):
+            # A table that existed before must survive: its loss is both a lost
+            # input and an incomplete product.
+            missing.append(CALIBRATION)
         if "calibration_skeleton_dtype" in expected:
             if (
                 CALIBRATION not in hdf
@@ -1018,6 +1149,18 @@ def validate(
             ):
                 changed.append(CALIBRATION)
         for path, digest in expected["inputs"].items():
+            if (
+                path == CALIBRATION
+                and "calibration_table" in expected
+                and isinstance(hdf.get(path), h5py.Dataset)
+            ):
+                comparison = _compare_calibration(
+                    expected["calibration_table"], read_typed(hdf[path])
+                )
+                evidence["calibration_table"] = comparison
+                if comparison["issues"]:
+                    changed.append(path)
+                continue
             same = path in hdf and (
                 _projection_equal(expected["projections"][path], read_typed(hdf[path]))
                 if path in expected.get("projections", {})
@@ -1426,7 +1569,14 @@ def validate(
             if path not in hdf or not isinstance(hdf[path], h5py.Group) or not len(hdf[path]):
                 missing.append(path)
     if expected["areas"]:
-        changed.extend(_mesh_hdf_consistency_issues(geometry_path, hdf_path))
+        # Cell centers are regenerated products. _mesh_binding_issues already
+        # binds them to the authored computation points and reports a mismatch
+        # as an incomplete product, not as a changed input.
+        changed.extend(
+            _mesh_hdf_consistency_issues(
+                geometry_path, hdf_path, compare_seed_coordinates=False
+            )
+        )
     evidence.update(
         inputs_preserved=not changed,
         products_complete=not missing,

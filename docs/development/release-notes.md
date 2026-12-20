@@ -29,7 +29,8 @@ alone does not identify a development checkout.
   (`ComputeResult.failure_reason`) and logged at ERROR, and
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
+  `ResultsParser.preprocessing_failure()` extracts them and leaves out known
+  warnings, such as the 2D bridge rating-curve banner.
 
 - **Native flood boundaries can accept terrain in another NAD83 realization.**
   `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
@@ -128,6 +129,17 @@ alone does not identify a development checkout.
   `default_backend_reason`. `RasDss.shutdown_jvm()` is a silent no-op under `auto` on the
   native engine. `ras_commander.usgs` logs the geometry HDF file name at INFO and its
   full path at DEBUG.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
 
 ### 0.127.0 — 2026-12-14
 
