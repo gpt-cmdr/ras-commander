@@ -9,6 +9,62 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
+
+- **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
+  When RasProcess fails while writing the geometry or event conditions, for
+  example gridded DSS precipitation in a project with no projection, HEC-RAS
+  6.4.1 leaves a partial plan HDF whose compute messages are the only record
+  of the cause (`Error: No projection set, so HEC-RAS cannot reproject these
+  DSS rasters. ...`, then `Error processing event conditions`). The console
+  log and `.bco` file do not contain it, so a failed run reported only a
+  partial plan HDF. The error lines of those messages are now returned in
+  `execution_details["preprocess_errors"]`, appended to `failure_detail`
+  (`ComputeResult.failure_reason`) and logged at ERROR, and
+  `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
+  `result_completion` stage. Only runs that already failed are affected.
+  `ResultsParser.preprocessing_failure()` extracts them.
+
+- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
+  exits 4 when it admits and solves a plan but does not produce an output the
+  plan requests, such as the DSS file, a restart file, detailed output or
+  additional HDF variables, and lists each one in
+  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
+  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
+  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
+  omitted output at INFO and each family the engine could not check at
+  WARNING, and return them in `execution_details["omitted_outputs"]`.
+  ras-commander produces none of these outputs yet, so a run succeeds only
+  when the caller names every listed output in the new
+  `rust_accept_omitted_outputs` option (also on
+  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
+  before publication if only the solve lists it. An unknown family, an
+  unsupported record schema, or exit 4 without a record also fails. A record
+  that lists outputs is read the same way when the run exits 0.
+
+- **A one-point breakline stub outside a 2D area no longer fails that
+  area's containment audit.** `GeomMesh.audit_domain_containment()`
+  checks stubs inside the area or on its boundary. Other malformed
+  rows still fail the audit when their area cannot be determined.
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
+- **The Controller watchdog no longer refuses a run on a loaded host.**
+  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
+  start and identify itself, and otherwise did not start the computation. It
+  now waits until the watchdog identifies itself or exits, within
+  `max_runtime`. A watchdog that exits early is reported at once with its exit
+  status.
+
 - **Experimental Rust geometry preprocessing: shared-geometry lock, resume
   check and recovery (#932).** The engine options below apply only to
   `preprocess_engine="rust"`/`"auto"` and
@@ -48,20 +104,6 @@ alone does not identify a development checkout.
 
 ### 0.127.0 — 2026-12-14
 
-- **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
-  When RasProcess fails while writing the geometry or event conditions, for
-  example gridded DSS precipitation in a project with no projection, HEC-RAS
-  6.4.1 leaves a partial plan HDF whose compute messages are the only record
-  of the cause (`Error: No projection set, so HEC-RAS cannot reproject these
-  DSS rasters. ...`, then `Error processing event conditions`). The console
-  log and `.bco` file do not contain it, so a failed run reported only a
-  partial plan HDF. The error lines of those messages are now returned in
-  `execution_details["preprocess_errors"]`, appended to `failure_detail`
-  (`ComputeResult.failure_reason`) and logged at ERROR, and
-  `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
-  `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
-
 - **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
   RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
   connectivity, and retries the affected plan once after validating the repair.
@@ -71,29 +113,6 @@ alone does not identify a development checkout.
   byte. The rebuilt precompute image handed off successfully to the native Linux
   solver for those cases, a control without reference lines, and Bald Eagle with
   a 6.6 geometry HDF.
-
-
-- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
-  exits 4 when it admits and solves a plan but does not produce an output the
-  plan requests, such as the DSS file, a restart file, detailed output or
-  additional HDF variables, and lists each one in
-  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
-  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
-  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
-  omitted output at INFO and each family the engine could not check at
-  WARNING, and return them in `execution_details["omitted_outputs"]`.
-  ras-commander produces none of these outputs yet, so a run succeeds only
-  when the caller names every listed output in the new
-  `rust_accept_omitted_outputs` option (also on
-  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
-  before publication if only the solve lists it. An unknown family, an
-  unsupported record schema, or exit 4 without a record also fails. A record
-  that lists outputs is read the same way when the run exits 0.
-
-- **A one-point breakline stub outside a 2D area no longer fails that
-  area's containment audit.** `GeomMesh.audit_domain_containment()`
-  checks stubs inside the area or on its boundary. Other malformed
-  rows still fail the audit when their area cannot be determined.
 
 - **`validate_unsteady_results()` no longer fails a run when no inflow
   hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
