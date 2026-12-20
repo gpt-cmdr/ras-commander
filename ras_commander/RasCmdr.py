@@ -8474,14 +8474,20 @@ class RasCmdr:
         flow = str(RasPlan.get_plan_value(plan, "Flow File", ras_object=project) or "").strip()
         geom_name, flow_name = f"{name}.g{geometry}", f"{name}.{flow}"
         oldest = min(bundle, key=lambda path: bundle_identity[path.name][1])
-        for path in (plan, root / geom_name, root / flow_name):
+        text_inputs = (plan, root / geom_name, root / flow_name)
+        for path in text_inputs:
             if not path.is_file():
                 raise FileNotFoundError(f"Project file is missing: {path.name}")
-            if path.stat().st_mtime_ns > bundle_identity[oldest.name][1]:
+        # Recorded once: the freshness check and the post-copy check use the
+        # same identities, so an edit between them cannot pass either one.
+        watched = [*bundle, root / f"{name}.prj", *text_inputs]
+        watched_identity = {
+            **bundle_identity,
+            **{path.name: identity(path) for path in (root / f"{name}.prj", *text_inputs)},
+        }
+        for path in text_inputs:
+            if watched_identity[path.name][1] > bundle_identity[oldest.name][1]:
                 raise ValueError(f"{path.name} is newer than {oldest.name}. Preprocess the plan again.")
-        # A launch or an edit during the copy must not reach the staged project.
-        watched = [*bundle, root / f"{name}.prj", plan, root / geom_name, root / flow_name]
-        watched_identity = {path.name: identity(path) for path in watched}
         for path in (boundary, geometry_input):
             with path.open(encoding="latin-1") as stream:
                 if RasCmdr._ras_release_tuple(stream.readline()) != release:
