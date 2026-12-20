@@ -319,7 +319,8 @@ class RasValidate:
         rust_accept_omitted_outputs is passed to ``RasCmdr.compute_plan`` for
         the Rust run. The comparison covers the results HDF only, so outputs
         the engine omits (for example the DSS file) are not compared; name
-        them here to let the Rust run complete.
+        them here to let the Rust run complete. A receipt of such a run names
+        the omitted families and is at most "partial".
 
         receipt=True also writes receipt.json, a shareable record of the stage
         with hashes in place of paths, names and model values. The geometry and
