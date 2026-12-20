@@ -232,6 +232,14 @@ def test_cached_encroachment_refuses_if_results_can_be_regenerated(tmp_path):
         _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
     with h5py.File(hdf, "a") as file:
         group = file["Modifications/Encroachment Polygon"]
+        for table in ("Polygon Info", "Polygon Parts", "Polygon Points"):
+            group.create_dataset(table, data=0)
+    with pytest.raises(FimUnsupportedError, match="no stored polygon"):
+        _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
+    with h5py.File(hdf, "a") as file:
+        group = file["Modifications/Encroachment Polygon"]
+        for table in ("Polygon Info", "Polygon Parts", "Polygon Points"):
+            del group[table]
         group.create_dataset("Polygon Info", data=np.array([[0, 3, 0, 1]], np.int32))
         group.create_dataset("Polygon Parts", data=np.array([[0, 3]], np.int32))
         group.create_dataset("Polygon Points", data=np.array([[0, 0], [9, 0], [0, 9]], float))

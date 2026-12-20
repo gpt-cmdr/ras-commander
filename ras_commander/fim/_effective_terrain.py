@@ -1158,6 +1158,7 @@ def build(
         and all(overview_capability.get(key) == value
                 for key, value in _EXPORT_TIN_REGISTERED_OVERVIEW_ORDER.items())
     )
+    unqualified_release = None
     versioned_stored_composition = (
         v2 and basis == BASIS_STORED_MAP and len(info["sources"]) > 1
         and composition_rule == STORED_MAP_COMPOSITION_ID_V2
@@ -1211,7 +1212,11 @@ def build(
         except FimUnsupportedError as exc:
             if exc.reason != _terrain_mods.UNQUALIFIED_HECRAS_VERSION:
                 raise
-            logger.warning("%s; the unmodified terrain uses the engine's default rule", exc)
+            if overview_order_export:
+                # Refused below if a registered overview is staged.
+                unqualified_release = exc
+            else:
+                logger.warning("%s; the unmodified terrain uses the engine's default rule", exc)
         else:
             if overview_order_export or versioned_stored_composition or rule == candidate == "6.6":
                 version, version_basis, release = rule, origin, candidate
@@ -1313,6 +1318,9 @@ def build(
             overviews = [source["base_overview"] for source in staged["sources"] if "base_overview" in source]
             _source_identities(engine, [staged["sources"][0], *overviews], crs, identity, timeout)
             if overview_order_export and overviews:
+                if unqualified_release is not None:
+                    # The order depends on the release; do not assume 7.0.1's.
+                    raise unqualified_release
                 if release is not None:
                     if release not in _EXPORT_TIN_REGISTERED_OVERVIEW_ORDER["releases"]:
                         # The engine accepts other labels but then keeps its

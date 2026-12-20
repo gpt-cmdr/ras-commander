@@ -533,6 +533,10 @@ def test_full_downsample_stages_overview_and_keeps_original_source(
         with pytest.raises(FimUnsupportedError, match="measured for HEC-RAS 6.6 and 7.0.1, not 7.0.2"):
             RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version="7.0.2")
         assert not output.exists()
+        # A release with no rule at all must not fall back to 7.0.1's order.
+        with pytest.raises(FimUnsupportedError, match="'6.5' has no qualified"):
+            RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version="6.5")
+        assert not output.exists()
     report = RasFim.build_effective_terrain(hdf, output, downsample_factor=4, timeout=15, hecras_version=release)
     assert report["downsample_factor"] == 4
     assert report["base_overview_level"] == 1

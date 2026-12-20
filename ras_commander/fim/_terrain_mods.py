@@ -797,7 +797,8 @@ def _encroachment_layer(name, group, priority, can_prepare: bool) -> dict:
     # RAS Mapper loads features from the polygon tables; without them it ignores
     # the TIN and exports the unmodified terrain.
     polygons = [group.get(key) for key in ("Polygon Info", "Polygon Parts", "Polygon Points")]
-    if any(not isinstance(dataset, h5py.Dataset) or len(dataset) == 0 for dataset in polygons):
+    if any(not isinstance(dataset, h5py.Dataset) or dataset.ndim == 0 or len(dataset) == 0
+           for dataset in polygons):
         raise FimUnsupportedError(
             f"modification {name!r}: the encroachment has no stored polygon, so RAS Mapper "
             "does not apply its cached TIN")

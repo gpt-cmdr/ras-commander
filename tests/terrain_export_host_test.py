@@ -992,6 +992,39 @@ def test_forced_timeout_terminates_only_owned_process_tree(tmp_path):
     assert not psutil.pid_exists(int(child_pid.read_text()))
 
 
+@pytest.mark.skipif(platform.system() not in {"Windows", "Linux"}, reason="process groups")
+@pytest.mark.parametrize("has_job", [True, False])
+def test_interrupted_wait_terminates_owned_process(monkeypatch, tmp_path, has_job):
+    started = []
+    popen = subprocess.Popen
+
+    class InterruptedPopen(popen):
+        def __init__(self, command, *args, **kwargs):
+            super().__init__(command, *args, **kwargs)
+            self.is_helper = command[0] == sys.executable
+            if self.is_helper:
+                started.append(self)
+
+        def communicate(self, input=None, timeout=None):
+            if self.is_helper and timeout is None:
+                raise KeyboardInterrupt
+            return super().communicate(input, timeout)
+
+    if not has_job:
+        def refuse_job(process):
+            raise OSError("no job object")
+
+        monkeypatch.setattr(host, "_WindowsJob", refuse_job)
+    monkeypatch.setattr(host.subprocess, "Popen", InterruptedPopen)
+    with pytest.raises(KeyboardInterrupt):
+        host.run_owned_process(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            timeout=None, cwd=tmp_path, env=dict(os.environ),
+        )
+    [process] = started
+    assert process.returncode is not None  # ended and reaped
+
+
 def test_prepare_modification_tin_unlimited_timeout_reaches_subprocess_wait(
     monkeypatch, tmp_path
 ):

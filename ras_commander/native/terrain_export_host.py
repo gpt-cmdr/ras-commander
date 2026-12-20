@@ -988,7 +988,8 @@ def run_owned_process(
     try:
         stdout, stderr = process.communicate(timeout=timeout)
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
+    except BaseException:
+        # Also on Ctrl+C: the helper must not outlive its scratch folder.
         if job is not None:
             job.close()
             job = None
