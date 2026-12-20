@@ -7,6 +7,15 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **Shareable engine receipts.** `RasValidate.compare_engines(..., receipt=True)`
+  writes `receipt.json`, a strict comparison of one engine stage with native
+  HEC-RAS that holds hashes, versions and differences. `stage="geometry"` and
+  `stage="precompute"` compare those engines. A run with omitted outputs gets a
+  `partial` receipt. `compare_script` is now required only for the unsteady
+  stage. See [Submitted receipts](../engine-parity.md#submitted-receipts).
+
 ### 0.128.0 — 2026-12-20
 
 - **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,

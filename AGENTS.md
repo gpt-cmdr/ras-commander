@@ -149,6 +149,10 @@ This file is the canonical shared instruction contract for repository-local codi
   10 benchmarked models were verified `100%` cross-thread byte-deterministic across tested
   counts `1, 2, 4, 6, 8`; peak working set was `29%–60%` lower across the 8 2D models vs
   HEC-RAS 7.0.1 and `67%–94%` lower on the 2 HEC-RAS 7.0.2 models).
+- For a public comparison record, use `RasValidate.compare_engines(..., receipt=True)`
+  (`stage="unsteady"`, `"geometry"` or `"precompute"`) and follow
+  `docs/engine-parity.md#submitted-receipts`. Submit only reviewed receipts from
+  publicly shareable models, and only with the user's agreement.
 - Details: `docs/native-engine.md#mesh-engine`, `docs/native-engine.md#preprocess-engine`,
   `docs/user-guide/fast-mesh-validation.md`,
   `docs/user-guide/experimental-rust-geometry-preprocessing.md`, `ras_commander/geom/AGENTS.md`.

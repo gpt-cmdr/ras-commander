@@ -127,6 +127,12 @@ comparison = RasValidate.compare_engines(
 print(comparison.parity_level, comparison.report_path)
 ```
 
+Add `receipt=True` to write a shareable `receipt.json` of the run. Set
+`stage="geometry"` or `stage="precompute"` to compare those engine stages
+instead. See
+[Submitted receipts](../engine-parity.md#submitted-receipts) for the receipt
+statuses and how to submit one.
+
 | Level | Criterion |
 |---|---|
 | **L1** | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
