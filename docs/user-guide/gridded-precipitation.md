@@ -31,7 +31,7 @@ uv pip install -e ".[precip]"
 
 DSS product conversion may additionally need HEC-Vortex, HEC-MetVue, or the optional dependencies listed in the product notebook.
 
-`PrecipMrms.to_dss` runs HEC-Vortex by default. The `backend` argument selects the optional `ras-commander-fast-dss` importer (FAST-DSS), which needs no Java or HEC-Vortex install. Install it first with `pip install ras-commander-fast-dss` (published on PyPI from 0.1.0; see [Installation](../native-engine.md#dss-installation)):
+`PrecipMrms.to_dss` runs HEC-Vortex by default. The `backend` argument selects the optional `ras-commander-fast-dss` importer (FAST-DSS), which needs no Java or HEC-Vortex install. Install it first with `pip install ras-commander-fast-dss` (published on PyPI from 0.1.0; see [Installation](../native-dss-engine.md#dss-installation)):
 
 ```python
 from ras_commander.precip import PrecipMrms
@@ -120,7 +120,7 @@ result = gridded.import_gridded(
 )
 ```
 
-Each forecast file becomes one `PER-CUM` record in millimetres whose D and E parts state its six-hour window. On the 2026-11-07 00Z cycle (f006 to f168), this wrote the 28 records with consecutive six-hour windows. `envelope_crs` takes WKT, not an EPSG code, so state the envelope in the target CRS, as above. Then attach the DSS with `RasUnsteady.configure_gridded_dss_precipitation()` and review the precomputed forcing. Notebook 926 runs this route through `RasDssGrid.import_gridded` and HEC-RAS 7.0: it checks every frame against a full-source GDAL warp and stops if a forcing cell is missing or a mesh cell samples none. See [Gridded import and tools](../native-engine.md#gridded-import-and-tools) for the importer's agreement with HEC-Vortex and its refusals.
+Each forecast file becomes one `PER-CUM` record in millimetres whose D and E parts state its six-hour window. On the 2026-11-07 00Z cycle (f006 to f168), this wrote the 28 records with consecutive six-hour windows. `envelope_crs` takes WKT, not an EPSG code, so state the envelope in the target CRS, as above. Then attach the DSS with `RasUnsteady.configure_gridded_dss_precipitation()` and review the precomputed forcing. Notebook 926 runs this route through `RasDssGrid.import_gridded` and HEC-RAS 7.0: it checks every frame against a full-source GDAL warp and stops if a forcing cell is missing or a mesh cell samples none. See [Gridded import and tools](../native-dss-engine.md#gridded-import-and-tools) for the importer's agreement with HEC-Vortex and its refusals.
 
 ## Direct GeoTIFF and GRIB ingestion
 
