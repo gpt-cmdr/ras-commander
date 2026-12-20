@@ -120,6 +120,12 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
 ## Common Entry Points
 
 - Plan metadata and compute messages: `HdfResultsPlan`
+- Compiled geometry equivalence: `HdfBase.compare_geometry_hdfs()` compares two whole
+  `.g##.hdf` files and stops at the first difference. Every ignored attribute, tolerated
+  dataset and unread external link is reported; keep it that way so equality is never
+  overstated. The experimental Rust preprocessing comparison in
+  `geom/_rust_preprocess.py` is a separate per-cell/face report for 2D areas; both use
+  its `_value_diffs()`.
 - Simulation start time: `HdfBase.get_simulation_start_time()` resolves across versions — 6.x
   `Plan Information/Simulation Start Time` attr, then 5.0.x `Time Window` ("<start> to <end>"),
   then the first `Unsteady Time Series/Time Date Stamp`. Required by all 2D summary reads
