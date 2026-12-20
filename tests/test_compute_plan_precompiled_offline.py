@@ -67,6 +67,7 @@ def project(tmp_path, monkeypatch):
         "_resolve_geometry_number", staticmethod(lambda *a, **k: "02"),
     )
     monkeypatch.setattr(apptainer, "check_solver_ready", lambda path: [])
+    monkeypatch.setattr(RasCmdr, "_tcu_blocks_launch", staticmethod(lambda project: False))
     monkeypatch.setattr(
         RasCmdr, "_inspect_simulation_window",
         staticmethod(lambda hdf: {"window_complete": True, "detail": None}),
@@ -270,15 +271,31 @@ def test_another_plan_with_the_same_label_and_geometry_is_rejected(project, solv
     """The .x## label cannot tell two plans with the same short identifier apart."""
     import pandas as pd
 
-    project.plan_df = pd.DataFrame({
+    entries = pd.DataFrame({
         "plan_number": ["04", "05", "06"], "Geom File": ["02", "Demo.g02", "03"],
         "Short Identifier": ["Demo ID", "Demo ID", "Demo ID"],
     })
+    # The cached table is stale; the check reads the plan entries again.
+    project.plan_df = entries.assign(**{"Short Identifier": ["Demo ID", "Other", "Other"]})
+    project.get_plan_entries = lambda: entries
     with pytest.raises(ValueError, match="Plans 04, 05 share geometry 02"):
         _run(project, tmp_path)
     assert _retained(tmp_path) == []
-    project.plan_df.loc[1, "Short Identifier"] = "Other ID"
+    entries.loc[1, "Short Identifier"] = "Other ID"
     assert _run(project, tmp_path).success
+
+
+def test_unaccepted_terms_stop_before_any_check_or_copy(project, solver, tmp_path, monkeypatch):
+    monkeypatch.setattr(RasCmdr, "_tcu_blocks_launch", staticmethod(lambda project: True))
+    (project.project_folder / "Demo.p04.tmp.hdf").unlink()
+    result = _run(project, tmp_path)
+    assert not result.success
+    assert result.execution_details["failure_stage"] == "tcu_preflight"
+    assert _retained(tmp_path) == [] and not solver
+
+
+def test_large_integer_core_count_is_capped():
+    assert RasCmdr._effective_linux_core_count(10**400) >= 1
 
 
 @pytest.mark.parametrize("cores", [float("inf"), float("nan")])
@@ -346,6 +363,7 @@ def test_earlier_run_products_do_not_reach_the_solver_only_result(project, solve
     stale = [
         "Demo.p04.hdf", "Demo.O04", "Demo.r04", "Demo.bco04", "Demo.p04.computeMsgs.txt",
         "Demo.p04.comp_msgs.txt", "Demo.p04.data_errors.txt", "Demo.p04.data_warnings.txt",
+        "_compute_p04.log",
     ]
     for name in stale:
         (root / name).write_text("Complete Process  00:01:00\n")

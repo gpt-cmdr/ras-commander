@@ -355,10 +355,11 @@ such as DSS records or the geometry HDF, are not detected.
 
 | Situation | Outcome |
 |---|---|
-| Invalid argument, existing destination, unsupported runtime, invalid or outdated bundle | `ValueError`; nothing is copied |
+| HEC-RAS Terms and Conditions not accepted for this Windows user | Unsuccessful result, `failure_stage="tcu_preflight"`; nothing is checked or copied |
+| Invalid argument, existing destination, unsupported runtime, invalid or outdated bundle, or another plan with the same geometry and short identifier | `ValueError`; nothing is copied |
 | Single-plan claim or backup left in the source by a HEC-RAS 7.0.2 launch | `ValueError`; nothing is copied |
 | Solver or required input file missing, or the staging directory cannot be created | `OSError` |
-| Failure while copying or editing the staged project, or a bundle that changes during the copy | Unsuccessful result, `failure_stage="project_staging"` |
+| Failure while copying or editing the staged project, or a launch or a change to the bundle or project text files during the copy | Unsuccessful result, `failure_stage="project_staging"` |
 | Solver error, `max_runtime` reached, or incomplete results | Unsuccessful result, `failure_stage="unsteady_solver"` |
 | Verified results could not be moved to `dest_folder` | Unsuccessful result, `failure_stage="result_publication"` |
 

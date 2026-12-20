@@ -8391,7 +8391,9 @@ class RasCmdr:
             result path, and log path in `execution_details`. `result_scope`
             is always `unsteady_solver`. `completion_verified` is `None` on
             success because HEC-RAS did not run its complete process.
-            `failure_stage` is `project_staging`, `unsteady_solver`, or
+            `failure_stage` is `tcu_preflight` (the HEC-RAS Terms and
+            Conditions are not accepted for this Windows user; nothing is
+            checked or copied), `project_staging`, `unsteady_solver`, or
             `result_publication`.
 
         Raises:
@@ -8416,6 +8418,13 @@ class RasCmdr:
         cores = None if num_cores is None else RasCmdr._effective_linux_core_count(num_cores)
         project = ras_object if ras_object is not None else ras
         project.check_initialized()
+        if RasCmdr._tcu_blocks_launch(project):
+            # The same Terms and Conditions gate as compute_plan().
+            return ComputeResult(False, completion_verified=False, execution_details={
+                "engine": "precompiled_windows", "result_scope": "unsteady_solver",
+                "failure_stage": "tcu_preflight", "failure_type": "TcuAcceptanceRequired",
+                "failure_detail": "HEC-RAS Terms and Conditions acceptance was not confirmed",
+            })
         ras_exe = Path(project.ras_exe_path)
         release = ras_release_tuple(ras_exe_path=ras_exe, ras_version=project.ras_version)
         if release != (7, 0, 2):
@@ -8519,7 +8528,9 @@ class RasCmdr:
                 raise ValueError(
                     f"{geometry_input.name} was compiled for another plan. Preprocess the plan again."
                 )
-            plans = getattr(project, "plan_df", None)
+            # Read again: a plan relabelled since initialization must count.
+            reader = getattr(project, "get_plan_entries", None)
+            plans = reader() if callable(reader) else getattr(project, "plan_df", None)
             if plans is not None and {"plan_number", "Geom File", "Short Identifier"} <= set(plans.columns):
                 # The label is all .x## records; another plan with it is indistinguishable.
                 def suffix(value: Any) -> str:
@@ -8582,6 +8593,7 @@ class RasCmdr:
                 result_hdf.name, f"{name}.O{number}", f"{name}.r{number}", f"{name}.bco{number}",
                 f"{plan.name}.comp_msgs.txt", f"{plan.name}.computeMsgs.txt",
                 f"{plan.name}.data_errors.txt", f"{plan.name}.data_warnings.txt",
+                f"_compute_p{number}.log",
             ):
                 (work_dir / stale).unlink(missing_ok=True)
             if cores is not None:
@@ -9383,7 +9395,7 @@ class RasCmdr:
         if (
             isinstance(requested_cores, bool)
             or not isinstance(requested_cores, Number)
-            or not math.isfinite(requested_cores)
+            or (isinstance(requested_cores, float) and not math.isfinite(requested_cores))
             or int(requested_cores) != requested_cores
             or int(requested_cores) < 1
         ):
