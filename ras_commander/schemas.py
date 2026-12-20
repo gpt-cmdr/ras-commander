@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.41"
+SCHEMA_VERSION = "1.45"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -385,6 +385,35 @@ DATAFRAME_SCHEMAS = {
             {"name": "storage_area", "dtype": "str", "description": "Associated storage-area name with surrounding whitespace removed."},
             {"name": "coordinates", "dtype": "list[tuple[float, float]]", "description": "Ordered (x, y) vertices in source coordinates and units, without CRS inference or rounding."},
             {"name": "coordinate_count", "dtype": "int", "description": "Declared vertex count, validated against the coordinate payload."},
+        ],
+    },
+    "geometry_bc_line_blocks": {
+        "description": "Authored BC lines from plain-text geometry, in file order, including lines with no associated area.",
+        "accessor": "GeomBcLines.inspect_bc_line_blocks(geom_file)",
+        "source": "ras_commander.geom.GeomBcLines.GeomBcLines.inspect_bc_line_blocks()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "name", "dtype": "str", "description": "BC line name with surrounding whitespace removed; unique in the file."},
+            {"name": "storage_area", "dtype": "str", "description": "Associated storage-area name; empty when the file leaves it blank."},
+            {"name": "coordinates", "dtype": "list[tuple[float, float]]", "description": "Ordered (x, y) vertices in source coordinates and units, without CRS inference or rounding."},
+            {"name": "authored_type", "dtype": "str | None", "description": "BC Line Type text when the file stores it; never inferred."},
+            {"name": "area_association_status", "dtype": "str", "description": "assigned, or unassigned when storage_area is empty."},
+        ],
+    },
+    "hdf_bc_lines": {
+        "description": "Compiled 2D boundary condition lines from geometry or plan HDF. A file without the group returns the same declared columns, the file CRS, and attrs['boundary_condition_lines'] with status not_present_in_hdf and dataset_path.",
+        "accessor": "HdfBndry.get_bc_lines(hdf_path)",
+        "source": "ras_commander.hdf.HdfBndry.HdfBndry.get_bc_lines()",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [
+            {"name": "Name", "dtype": "str", "description": "BC line name."},
+            {"name": "SA-2D", "dtype": "str", "description": "Associated 2D flow area."},
+            {"name": "Type", "dtype": "str", "description": "External or Internal."},
+            {"name": "Length", "dtype": "float", "nullable": True, "description": "Line length in model units; present only when the HDF stores it."},
+            {"name": "geometry", "dtype": "LineString | MultiLineString", "description": "BC line in the source CRS."},
+            {"name": "bc_line_id", "dtype": "int64", "description": "Zero-based position in the HDF."},
         ],
     },
     "geometry_junctions": {
@@ -1345,6 +1374,143 @@ DATAFRAME_SCHEMAS = {
             {"name": "reason_code", "dtype": "string[pyarrow]", "description": "Machine-readable inspection reason when present."},
             {"name": "detail", "dtype": "string[pyarrow]", "description": "Bounded human-readable diagnostic when present."},
         ],
+    },
+    "ras8_examples_catalog": {
+        "description": "Experimental. HEC's published Ras8 sample projects, newest manifest per title.",
+        "accessor": "Ras8Examples.get_example_projects()",
+        "source": "ras_commander.ras8.Ras8Examples.Ras8Examples._build_catalog()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "Project", "dtype": "object", "description": "Sample title, used as the extraction folder name."},
+            {"name": "Description", "dtype": "object", "description": "HEC's description, or None."},
+            {"name": "Tags", "dtype": "object", "description": "List of HEC tags (for example '2D')."},
+            {"name": "PublishDate", "dtype": "object", "description": "UTC pandas Timestamp of the manifest, or NaT."},
+            {"name": "ManifestKey", "dtype": "object", "description": "HEC manifest key identifying the sample version."},
+            {"name": "Server", "dtype": "object", "description": "Example-project server URL."},
+            {"name": "Bucket", "dtype": "object", "description": "Example-project bucket."},
+            {"name": "File_Count", "dtype": "object", "description": "Manifest file count once downloaded, else None."},
+            {"name": "Size_Bytes", "dtype": "object", "description": "Manifest total bytes once downloaded, else None."},
+            {"name": "Status", "dtype": "object", "description": "Qualification note for the supported build, or None."},
+        ],
+    },
+    "ras8_files": {
+        "description": "Experimental. Ras8 component files found in a project's default folders; ready-to-run files excluded.",
+        "accessor": "init_ras8_project(project).files_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "kind", "dtype": "object", "description": "geometry, plan, boundary_condition, result, terrain, or surface_layer."},
+            {"name": "name", "dtype": "object", "description": "File name without the .h5 extension."},
+            {"name": "path", "dtype": "object", "description": "pathlib.Path to the file."},
+            {"name": "size_bytes", "dtype": "int64", "description": "Observed file size."},
+            {"name": "mtime", "dtype": "datetime64[ns]", "description": "Observed modification time (UTC, naive)."},
+        ],
+    },
+    "ras8_plan_df": {
+        "description": "Experimental. One row per Ras8 plan file or plan association, with associated components and run artifacts.",
+        "accessor": "init_ras8_project(project).plan_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "plan_name", "dtype": "object", "description": "Plan name (Plans/<name>.h5)."},
+            {"name": "plan_file", "dtype": "object", "description": "Plan file Path, or None when missing."},
+            {"name": "geometry_name", "dtype": "object", "description": "Associated geometry from the .ras file, or None."},
+            {"name": "boundary_condition_name", "dtype": "object", "description": "Associated boundary conditions from the .ras file, or None."},
+            {"name": "geometry_file", "dtype": "object", "description": "Existing geometry file Path, or None."},
+            {"name": "boundary_condition_file", "dtype": "object", "description": "Existing boundary-condition file Path, or None."},
+            {"name": "ready_to_run_file", "dtype": "object", "description": "Default ready-to-run Path, Plans/<plan>/<plan>.r2r.h5."},
+            {"name": "ready_to_run_exists", "dtype": "bool", "description": "Whether the ready-to-run file exists."},
+            {"name": "result_files", "dtype": "object", "description": "List of matching Results/*.h5 Paths."},
+        ],
+    },
+    "ras8_geom_df": {
+        "description": "Experimental. One row per Ras8 geometry file or geometry association.",
+        "accessor": "init_ras8_project(project).geom_df",
+        "source": "ras_commander.ras8.Ras8Prj.Ras8Prj._load_project_data()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "geometry_name", "dtype": "object", "description": "Geometry name (Geometries/<name>.h5)."},
+            {"name": "geometry_file", "dtype": "object", "description": "Geometry file Path, or None when missing."},
+            {"name": "terrain_name", "dtype": "object", "description": "Associated terrain, else the project default terrain, or None."},
+            {"name": "n_value_layer_name", "dtype": "object", "description": "Associated Manning's n layer, or None."},
+        ],
+    },
+    "ras8_mesh_cells": {
+        "description": "Experimental. One row per Ras8 2D mesh cell read from a result file.",
+        "accessor": "Ras8Results.get_mesh_cells(result, flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_cells()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "cell_id", "dtype": "int64", "description": "Zero-based cell index."},
+            {"name": "x", "dtype": "float64", "description": "Cell center x in the project projection."},
+            {"name": "y", "dtype": "float64", "description": "Cell center y in the project projection."},
+            {"name": "min_elevation", "dtype": "float64", "description": "Cell minimum elevation from the property tables."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a point 'geometry' column.",
+    },
+    "ras8_mesh_faces": {
+        "description": "Experimental. One row per Ras8 2D mesh face read from a result file.",
+        "accessor": "Ras8Results.get_mesh_faces(result, flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_faces()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "face_id", "dtype": "int64", "description": "Zero-based face index."},
+            {"name": "cell_a", "dtype": "int64", "description": "Cell on the A side; positive velocity flows A to B."},
+            {"name": "cell_b", "dtype": "int64", "description": "Cell on the B side, or -1 outside the perimeter."},
+            {"name": "min_elevation", "dtype": "float64", "description": "Face minimum elevation from the property tables."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a line 'geometry' column.",
+    },
+    "ras8_mesh_max": {
+        "description": "Experimental. Per-cell or per-face maximum over a Ras8 output block.",
+        "accessor": "Ras8Results.get_mesh_max(result, variable='depth', flow_area=None, include_geometry=True)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_mesh_max()",
+        "extra_columns": True,
+        "dynamic": False,
+        "columns": [
+            {"name": "flow_area", "dtype": "object", "description": "2D flow area name."},
+            {"name": "element_id", "dtype": "int64", "description": "Cell id (depth, water_surface) or face id (velocity)."},
+            {"name": "max_value", "dtype": "float64", "description": "Maximum over output times; velocity uses magnitude."},
+            {"name": "max_time", "dtype": "datetime64[ns]", "description": "First output time at which the maximum occurs."},
+        ],
+        "note": "include_geometry=True returns a GeoDataFrame with a 'geometry' column.",
+    },
+    "ras8_culvert_barrels": {
+        "description": "Experimental. One row per Ras8 culvert barrel in a result file's geometry.",
+        "accessor": "Ras8Results.get_culvert_barrels(result)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results.get_culvert_barrels()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "barrel_id", "dtype": "int64", "description": "Zero-based barrel index; column order of culvert results."},
+            {"name": "name", "dtype": "object", "description": "Barrel name."},
+            {"name": "barrel_properties", "dtype": "object", "description": "Barrel properties name."},
+            {"name": "upstream_invert", "dtype": "float64", "description": "Upstream invert elevation."},
+            {"name": "upstream_opening", "dtype": "object", "description": "Upstream opening name."},
+            {"name": "downstream_invert", "dtype": "float64", "description": "Downstream invert elevation."},
+            {"name": "downstream_opening", "dtype": "object", "description": "Downstream opening name."},
+        ],
+    },
+    "ras8_result_timeseries": {
+        "description": "Experimental. Ras8 time series frames: mesh cells or faces, culvert barrels, and Ras8's cell statistics.",
+        "accessor": "Ras8Results.get_mesh_timeseries(...), get_culvert_timeseries(...), get_cell_statistics(...)",
+        "source": "ras_commander.ras8.Ras8Results.Ras8Results",
+        "extra_columns": True,
+        "dynamic": True,
+        "columns": [],
+        "note": (
+            "Time series frames are indexed by 'time' with one column per cell_id, face_id, or barrel name. "
+            "get_cell_statistics is indexed by cell_id with one column per statistic named by Ras8 "
+            "('Cell Max Depth' on the supported build)."
+        ),
     },
     "plan_df": {
         "description": "One row per HEC-RAS plan in the project, with its linked geometry and flow files.",

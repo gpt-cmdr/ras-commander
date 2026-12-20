@@ -27,7 +27,7 @@ import socket
 import stat
 import time
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .LoggingConfig import get_logger
 from ._process_inspection import normalize_windows_path_token
@@ -401,18 +401,87 @@ def _claim_owner_alive(owner: Dict[str, Any]) -> Optional[bool]:
         return None
 
 
-def _engine_process_records() -> Optional[List[Tuple[str, int, Tuple[str, ...], Optional[str]]]]:
+def _process_session_id(pid: int) -> Optional[int]:
+    """Return a process's Windows session ID, or ``None`` when unavailable.
+
+    The WTS process list is used because it also covers processes of other
+    users, which ``ProcessIdToSessionId`` cannot open.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _WtsProcessInfo(ctypes.Structure):
+            _fields_ = [
+                ("SessionId", wintypes.DWORD),
+                ("ProcessId", wintypes.DWORD),
+                ("pProcessName", wintypes.LPWSTR),
+                ("pUserSid", ctypes.c_void_p),
+            ]
+
+        wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        wtsapi32.WTSEnumerateProcessesW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.POINTER(_WtsProcessInfo)),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        wtsapi32.WTSFreeMemory.restype = None
+        entries = ctypes.POINTER(_WtsProcessInfo)()
+        count = wintypes.DWORD()
+        if not wtsapi32.WTSEnumerateProcessesW(
+            None, 0, 1, ctypes.byref(entries), ctypes.byref(count)
+        ):
+            return None
+        try:
+            for index in range(count.value):
+                if entries[index].ProcessId == pid:
+                    return int(entries[index].SessionId)
+            return None
+        finally:
+            wtsapi32.WTSFreeMemory(entries)
+    except Exception:
+        return None
+
+
+def _describe_engine_process(name: str, pid: int, relation: str) -> str:
+    session_id = _process_session_id(pid)
+    session = "unavailable" if session_id is None else session_id
+    return f"{name} (pid {pid}) [session {session}; {relation}]"
+
+
+def describe_launch_blockers(blockers: Sequence[str], complete: bool) -> str:
+    """Explain an :func:`active_project_launches` result that blocks a restore."""
+    sentences: List[str] = []
+    if blockers:
+        sentences.append(f"Blocking processes: {', '.join(blockers)}.")
+    if not complete:
+        sentences.append(
+            "The HEC-RAS process inventory is incomplete"
+            + ("." if blockers else " and no blocking process could be named.")
+        )
+    return " ".join(sentences)
+
+
+def _engine_process_records() -> Optional[
+    List[Tuple[str, int, Optional[Tuple[str, ...]], Optional[str]]]
+]:
     """Return ``(name, pid, cmdline, cwd)`` for every HEC-RAS engine process.
 
-    ``None`` means at least one engine-named process could not be read, so
-    the host inventory is incomplete.  Non-engine processes are never queried
-    beyond their name.
+    ``cmdline`` is ``None`` for an engine-named process that could not be
+    inspected, and the whole result is ``None`` when the processes could not be
+    listed; either way the host inventory is incomplete.  Non-engine processes
+    are never queried beyond their name.
     """
     try:
         import psutil
     except Exception:
         return None
-    records: List[Tuple[str, int, Tuple[str, ...], Optional[str]]] = []
+    records: List[Tuple[str, int, Optional[Tuple[str, ...]], Optional[str]]] = []
     try:
         iterator = psutil.process_iter(["pid", "name"])
         for process in iterator:
@@ -431,20 +500,22 @@ def _engine_process_records() -> Optional[List[Tuple[str, int, Tuple[str, ...], 
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, OSError):
-                return None
+                records.append((name, int(process.pid), None, None))
     except Exception:
         return None
     return records
 
 
 def active_project_launches(project_path: Path) -> Tuple[List[str], bool]:
-    """Return ``(conflicts, complete)`` for engines already using a project.
+    """Return ``(blockers, complete)`` for engines already using a project.
 
-    A conflict is any HEC-RAS engine process whose command line names the
+    A blocker is any HEC-RAS engine process whose command line names the
     project file or any sibling file of the same project (``<name>.p03``,
     ``<name>.p03.tmp.hdf`` ...), or a solver started in the project folder
     with a ``b##`` plan token.  ``complete`` is false when the inventory could
-    not be read fully.
+    not be read fully; the blockers then also include each engine process that
+    could not be inspected.  A blocker is described by name, pid, session and
+    whether it matched the project or could not be inspected.
     """
     records = _engine_process_records()
     if records is None:
@@ -453,7 +524,16 @@ def active_project_launches(project_path: Path) -> Tuple[List[str], bool]:
     folder_norm = normalize_windows_path_token(str(project_path.parent))
     family_prefix = normalize_windows_path_token(str(project_path.with_suffix(""))) + "."
     conflicts: List[str] = []
+    complete = True
     for name, pid, arguments, cwd in records:
+        if arguments is None:
+            complete = False
+            conflicts.append(
+                _describe_engine_process(
+                    name, pid, "could not be inspected, so its project is unknown"
+                )
+            )
+            continue
         hit = False
         for token in arguments:
             normalized = normalize_windows_path_token(token, cwd=cwd)
@@ -468,8 +548,10 @@ def active_project_launches(project_path: Path) -> Tuple[List[str], bool]:
                 for token in arguments
             )
         if hit:
-            conflicts.append(f"{name} (pid {pid})")
-    return conflicts, True
+            conflicts.append(
+                _describe_engine_process(name, pid, "matched the project")
+            )
+    return conflicts, complete
 
 
 class SinglePlanProjectTransaction:
@@ -863,16 +945,21 @@ class SinglePlanProjectTransaction:
         self._stale_claim_recovered = True
 
     # ---------------------------------------------------------------- restore
-    def restore(self, *, owned_quiescent: bool = True) -> SinglePlanProjectRestore:
+    def restore(
+        self, *, owned_quiescent: bool = True, blocking_detail: str = ""
+    ) -> SinglePlanProjectRestore:
         """Put the original project bytes back; report instead of raising.
 
         ``owned_quiescent`` states that the launch's HEC-RAS processes are
         proved stopped. Otherwise leave the single-plan declaration, original
         backup and claim in place so a surviving engine cannot discover other
         plans. Restoration failures retain the recovery files.
+        ``blocking_detail`` explains that refusal in the reported detail.
         """
         try:
-            return self._restore(owned_quiescent=owned_quiescent)
+            return self._restore(
+                owned_quiescent=owned_quiescent, blocking_detail=blocking_detail
+            )
         except Exception as exc:
             detail = (
                 f"Could not restore {self.project_path.name}: {exc}. "
@@ -888,7 +975,9 @@ class SinglePlanProjectTransaction:
             self._released = True
             return self._outcome
 
-    def _restore(self, *, owned_quiescent: bool) -> SinglePlanProjectRestore:
+    def _restore(
+        self, *, owned_quiescent: bool, blocking_detail: str = ""
+    ) -> SinglePlanProjectRestore:
         if self._outcome is not None:
             return self._outcome
         if not self._applied:
@@ -903,7 +992,8 @@ class SinglePlanProjectTransaction:
         if not owned_quiescent:
             detail = (
                 f"HEC-RAS processes for {project.name} could not be proved stopped. "
-                "The single-plan declaration remains in place. Confirm all owned "
+                + (f"{blocking_detail} " if blocking_detail else "")
+                + "The single-plan declaration remains in place. Confirm all owned "
                 f"processes have stopped, then restore {project} from "
                 f"{self.backup_path} and remove {self.claim_path}."
             )

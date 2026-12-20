@@ -75,6 +75,7 @@ from .._single_plan_project import (
     _write_file_atomically,
     active_project_launches,
     release_label,
+    describe_launch_blockers,
     single_plan_project_required,
 )
 from ..results.ResultsParser import ResultsParser
@@ -311,6 +312,10 @@ class GeomPreprocessor:
                 2D geometry before cache invalidation. Defaults to False for
                 compatibility: structures run with the normal lifecycle checks,
                 but report completion contract not qualified for structures.
+                For them, a Manning's n calibration override that HEC-RAS
+                changes or drops is logged as a WARNING and listed in
+                ``completion_contract["calibration_table"]["issues"]``; it
+                does not fail the call.
                 Structure-free geometry always receives the complete product checks.
             engine: Geometry-preprocessing engine. ``"native"`` (default):
                 HEC-RAS preprocesses the geometry, as before. ``"rust"``
@@ -891,7 +896,10 @@ class GeomPreprocessor:
                             conflicts, inventory_complete = active_project_launches(prj_file)
                             engines_active = bool(conflicts) or not inventory_complete
                             restore_outcome = single_plan_guard.restore(
-                                owned_quiescent=not engines_active
+                                owned_quiescent=not engines_active,
+                                blocking_detail=describe_launch_blockers(
+                                    conflicts, inventory_complete
+                                ),
                             )
                             completion_contract["single_plan_project"] = single_plan_guard.to_dict()
                             if not restore_outcome.ok:
@@ -916,7 +924,8 @@ class GeomPreprocessor:
                                 completion_contract["plan_backup_path"] = kept
                                 restore_errors.append(
                                     "GEOMETRY_PLAN_RESTORE_DEFERRED: HEC-RAS engines "
-                                    "still use the project; plan settings were not "
+                                    "still use the project or could not be ruled "
+                                    "out; plan settings were not "
                                     f"restored in {plan_path.name}"
                                     + (
                                         f"; the original plan is kept in {kept} and "
@@ -1078,6 +1087,20 @@ class GeomPreprocessor:
                 )
                 completion_contract["native_worker_threads"] = native_worker_threads if geometry_only else None
                 completion_contract.update(lifecycle_evidence)
+                calibration_issues = completion_contract.get("calibration_table", {}).get("issues")
+                if calibration_issues and not expected_contract["contract_qualified"]:
+                    # Geometry with 2D structures has no qualified contract to
+                    # fail, so report every affected class and column instead.
+                    logger.warning(
+                        "The Manning's n calibration table of %s was not preserved, "
+                        "or could not be checked, after HEC-RAS geometry preprocessing "
+                        "(%d issue(s)): %s. A lost override leaves the land-cover "
+                        "layer's base value in effect. Review the roughness before "
+                        "using results.",
+                        geometry_hdf_path.name,
+                        len(calibration_issues),
+                        "; ".join(calibration_issues),
+                    )
                 if missing_inventory:
                     errors.append("GEOMETRY_INPUT_CHANGED: " + "; ".join(missing_inventory))
                 if missing_products:

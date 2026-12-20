@@ -9,17 +9,23 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
-- **The HEC-RAS single-plan guard now covers every PsExec launch and stays on
-  for releases after 7.0.2.** HEC-RAS 7.0.2 `Ras.exe -c` computes every plan
-  listed in the project. The PsExec worker previously applied the guard only with
-  `force_geompre=True`. It now declares only the requested plan in the staged
-  project copy for every launch; that `.prj` is never copied back. The guard
-  now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a release
-  is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honoring the requested
-  plan; before, it applied to exactly 7.0.2. Releases through 7.0.1 are
-  unchanged.
+- **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,
+  computes and reads HEC-RAS 2025 beta projects (build 0.1.0.5048) through
+  `Ras8Install`, `Ras8Cli`, `Ras8Prj`, `Ras8Cmdr`, `Ras8Results` and
+  `Ras8Examples`. These classes may change without notice and are not exported
+  from the top level. A plan run succeeds only when it wrote a new result;
+  an earlier result of the same name is kept as `<name>.h5.previous-<N>`.
+  See [HEC-RAS 8 beta (Ras8)](../user-guide/hec-ras-8-beta.md).
+  `fast_results.temporal_reduce()` gains `magnitude=True`. The
+  `ras-commander-fast-hdf` requirement is unchanged.
 
-### 0.127.0 — 2026-12-14
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
@@ -33,18 +39,16 @@ alone does not identify a development checkout.
   (`ComputeResult.failure_reason`) and logged at ERROR, and
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
+  `ResultsParser.preprocessing_failure()` extracts them and leaves out known
+  warnings, such as the 2D bridge rating-curve banner.
 
-- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
-  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
-  connectivity, and retries the affected plan once after validating the repair.
-  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
-  needed by the precompute and executor images. The two affected Muncie plan 04
-  runs under Wine reproduced the expected 289-step flow hydrographs byte for
-  byte. The rebuilt precompute image handed off successfully to the native Linux
-  solver for those cases, a control without reference lines, and Bald Eagle with
-  a 6.6 geometry HDF.
-
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
 
 - **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
   exits 4 when it admits and solves a plan but does not produce an output the
@@ -63,10 +67,69 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **Releases upload to PyPI with an API token.** The publish job reads the token
+  from the protected `pypi` environment. Release files no longer carry PEP 740
+  attestations, which PyPI accepts only with trusted publishing.
+
+- **The HEC-RAS single-plan guard now covers every PsExec launch and stays on
+  for releases after 7.0.2.** HEC-RAS 7.0.2 `Ras.exe -c` computes every plan
+  listed in the project. The PsExec worker previously applied the guard only with
+  `force_geompre=True`. It now declares only the requested plan in the staged
+  project copy for every launch; that `.prj` is never copied back. The guard
+  now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a release
+  is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honoring the requested
+  plan; before, it applied to exactly 7.0.2. Releases through 7.0.1 are
+  unchanged.
+
 - **A one-point breakline stub outside a 2D area no longer fails that
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
+- **The Controller watchdog no longer refuses a run on a loaded host.**
+  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
+  start and identify itself, and otherwise did not start the computation. It
+  now waits until the watchdog identifies itself or exits, within
+  `max_runtime`. A watchdog that exits early is reported at once with its exit
+  status.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
+
+- **Lost Manning's n overrides are reported for geometries with 2D structures.**
+  HEC-RAS can rename land-cover classes such as `Shrub/Scrub` while it
+  preprocesses geometry and drop their calibration overrides.
+  `GeomPreprocessor.run_geometry_preprocessor()` did not compare the table when
+  the geometry had 2D structures, so the loss was silent. It now logs a WARNING
+  that names each class and column and lists them in
+  `completion_contract["calibration_table"]`. These runs still succeed, with the
+  status `not_qualified_for_structures`. Without structures, a lost override
+  still fails the call.
+
+### 0.127.0 — 2026-12-14
+
+- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
+  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
+  connectivity, and retries the affected plan once after validating the repair.
+  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
+  needed by the precompute and executor images. The two affected Muncie plan 04
+  runs under Wine reproduced the expected 289-step flow hydrographs byte for
+  byte. The rebuilt precompute image handed off successfully to the native Linux
+  solver for those cases, a control without reference lines, and Bald Eagle with
+  a 6.6 geometry HDF.
 
 - **`validate_unsteady_results()` no longer fails a run when no inflow
   hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no
