@@ -29,7 +29,8 @@ alone does not identify a development checkout.
   (`ComputeResult.failure_reason`) and logged at ERROR, and
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
+  `ResultsParser.preprocessing_failure()` extracts them and leaves out known
+  warnings, such as the 2D bridge rating-curve banner.
 
 - **Native flood boundaries can accept terrain in another NAD83 realization.**
   `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
