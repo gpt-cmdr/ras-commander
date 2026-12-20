@@ -63,6 +63,29 @@ def _replace_ras_bytes(path: Path, data: bytes) -> None:
         staged.unlink(missing_ok=True)
 
 
+def _publish_ras_bytes(path: Path, data: bytes) -> None:
+    """Create or replace a file atomically; readers see all of it or none."""
+    if path.exists():
+        _replace_ras_bytes(path, data)
+        return
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    ) as stream:
+        staged = Path(stream.name)
+    try:
+        staged.write_bytes(data)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _ras_xml_bytes(tree) -> bytes:
+    """Serialize a tree as UTF-8 model text with CRLF and no declaration."""
+    buffer = BytesIO()
+    tree.write(buffer, encoding="utf-8", xml_declaration=False)
+    return _normalize_ras_newlines(buffer.getvalue())
+
+
 def _write_ras_xml(
     tree, path: str | Path, *, encoding="utf-8", xml_declaration=None
 ) -> None:
