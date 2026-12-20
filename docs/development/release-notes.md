@@ -223,7 +223,9 @@ alone does not identify a development checkout.
   still fails the call.
 
 - **Multi-part 2D breaklines and refinement regions can be authored** in the
-  compiled geometry HDF, for example with `GeomMesh.set_breakline_parts()`.
+  compiled geometry HDF with `GeomMesh.set_breakline_parts()` and
+  `GeomMesh.replace_refinement_regions()`. The `.g##` text has no part field, so
+  a later compile from text writes a single-part breakline back.
 - **`GeomStorage` reads and writes the HEC-RAS 7.x `2D Locked` key** through the
   `locked` setting of `get_2d_flow_area_settings()` and
   `set_2d_flow_area_settings()`.
