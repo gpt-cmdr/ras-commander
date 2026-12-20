@@ -290,9 +290,10 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
                   if spec.startswith("ras-commander-fast-dss")]
         assert len(native) == 1, extra
         requirement = native[0]
-        assert str(requirement.specifier) == "<0.2,>=0.1.2"
+        assert str(requirement.specifier) == "<0.4,>=0.3.0"
         for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64"),
-                                ("Linux", "aarch64")):
+                                ("Linux", "aarch64"), ("Darwin", "arm64"),
+                                ("Darwin", "x86_64")):
             assert requirement.marker.evaluate({
                 "platform_python_implementation": "CPython",
                 "platform_system": system,
@@ -303,13 +304,7 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
                     {"platform_python_implementation": "CPython",
                      "platform_system": "Windows", "platform_machine": "ARM64"},
                     {"platform_python_implementation": "CPython",
-                     "platform_system": "Linux", "platform_machine": "ppc64le"},
-                    # 0.1.2 publishes no macOS wheels; the optional extra must
-                    # not force an sdist (Rust) build there.
-                    {"platform_python_implementation": "CPython",
-                     "platform_system": "Darwin", "platform_machine": "arm64"},
-                    {"platform_python_implementation": "CPython",
-                     "platform_system": "Darwin", "platform_machine": "x86_64"}):
+                     "platform_system": "Linux", "platform_machine": "ppc64le"}):
             assert not requirement.marker.evaluate(env), (extra, env)
     # pydsstools stays in dss-native for write_precip_grid_arrays on "java".
     assert "pydsstools>=3.1.0,<4" in extras["dss-native"]

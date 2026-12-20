@@ -21,13 +21,14 @@ FAST_HDF_WHEEL_MARKER = (
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     ' or (platform_system == "Darwin" and platform_machine == "arm64"))'
 )
-# The native DSS engine (FAST-DSS) is optional: the default DSS backend is
-# "java". Release 0.1.2 is published as abi3 wheels for CPython 3.10+ on
-# Windows x64 and Linux x86_64/aarch64 (manylinux and musllinux) only, so the
-# marker keeps pip from compiling the Rust source distribution elsewhere.
-# There are no macOS wheels; macOS users can build it from the sdist with
-# `pip install ras-commander-fast-dss` and a Rust toolchain.
-FAST_DSS_REQUIREMENT = 'ras-commander-fast-dss>=0.1.2,<0.2'
+# The native DSS engine (FAST-DSS) is published as abi3 wheels for CPython 3.10+ on
+# Windows x64, Linux x86_64/aarch64 (manylinux and musllinux) and, from 0.3.0, macOS
+# arm64/x86_64. The marker keeps pip from compiling the Rust source distribution
+# elsewhere (Windows ARM64, PyPy). 0.3.0 is also the first release with
+# write_batch(mode="replace").
+FAST_DSS_MACOS_WHEELS_PUBLISHED = True
+FAST_DSS_REQUIREMENT = ('ras-commander-fast-dss>=0.3.0,<0.4' if FAST_DSS_MACOS_WHEELS_PUBLISHED
+                        else 'ras-commander-fast-dss>=0.1.3,<0.3')
 # taudem-fast (Rust TauDEM) is RasTauDem's default engine. Its wheels carry the
 # executable for Windows x64 and Linux x86_64 only (no sdist), so the marker
 # matches FAST_MAP_WHEEL_MARKER. Elsewhere RasTauDem uses C++ TauDEM.
@@ -36,7 +37,11 @@ FAST_DSS_WHEEL_MARKER = (
     'platform_python_implementation == "CPython" and ('
     '(platform_system == "Windows" and platform_machine == "AMD64")'
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
-    ' or (platform_system == "Linux" and platform_machine == "aarch64"))'
+    ' or (platform_system == "Linux" and platform_machine == "aarch64")'
+    + (' or (platform_system == "Darwin" and platform_machine == "arm64")'
+       ' or (platform_system == "Darwin" and platform_machine == "x86_64")'
+       if FAST_DSS_MACOS_WHEELS_PUBLISHED else '')
+    + ')'
 )
 FAST_DSS_DEPENDENCY = f'{FAST_DSS_REQUIREMENT}; {FAST_DSS_WHEEL_MARKER}'
 # The opt-in mesh engine (fast-mesh) is an optional external executable

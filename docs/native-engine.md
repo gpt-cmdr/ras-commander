@@ -1502,7 +1502,7 @@ HEC-RAS is run only through RAS Commander's APIs.
 ### Installation {#dss-installation}
 
 !!! note "Published on PyPI"
-    The current release of `ras-commander-fast-dss` is **0.1.2**:
+    The current release of `ras-commander-fast-dss` is **0.3.0**:
     [pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/)
     ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)).
     The source is the public repository
@@ -1514,19 +1514,20 @@ pip install ras-commander-fast-dss
 ```
 
 or install it with the DSS extras, which request
-`ras-commander-fast-dss>=0.1.2,<0.2`:
+`ras-commander-fast-dss>=0.3.0,<0.4`:
 
 ```bash
 pip install "ras-commander[dss]"          # pyjnius (java backend) + FAST-DSS
 pip install "ras-commander[dss-native]"   # pydsstools + FAST-DSS
 ```
 
-Wheels (abi3, CPython 3.10 and later) are published for Windows x64 and for
-Linux x86_64 and aarch64 (manylinux and musllinux). The extras request the
-engine only on those platforms. There are no macOS wheels: on macOS, and on any
-other platform, `pip install ras-commander-fast-dss` builds it from the source
-distribution, which needs a Rust toolchain. The extras do not request it there,
-so `pip install "ras-commander[dss]"` never starts a Rust build.
+Wheels (abi3, CPython 3.10 and later) are published for Windows x64, for Linux
+x86_64 and aarch64 (manylinux and musllinux) and, from 0.3.0, for macOS arm64
+and x86_64. ras-commander requests the engine only on those platforms. On any
+other platform or interpreter (Windows ARM64, PyPy),
+`pip install ras-commander-fast-dss` builds it from the source distribution,
+which needs a Rust toolchain; installing ras-commander or its DSS extras never
+starts a Rust build.
 
 Then select the backend as shown above. `ras-commander` itself does not require
 the package; `import ras_commander` and the `java` backend work without it. Check

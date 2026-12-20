@@ -356,6 +356,34 @@ notebook [732](../notebooks/732_native_gridded_import_and_grid_tools.md).
       heading_level: 3
       show_source: false
 
+## RasDssPlanExport
+
+Host-side export of plan HDF results into the plan's DSS file, written through
+ras-commander-fast-dss `write_batch`. It is opt-in, writes only the plan's own F part
+(the plan Short Identifier stored in the HDF), never deletes a record, and refuses a
+locked file. `export` modifies the existing DSS file you pass, in place, and does not check
+that it is a copy. To preserve the original, copy it first and pass the copy.
+
+A series the file already holds is replaced, so a shorter re-run leaves none of the earlier
+run's values in the blocks it writes. This needs ras-commander-fast-dss 0.3.0 or later, which
+lists `write_ts_replace_mode` in `FEATURES`. Older engines can only merge, so `export` raises
+`DssCapabilityError` and writes nothing; a series the file does not hold yet exports on either.
+If the file also holds blocks that the new run does not reach, such as the later months of a
+longer run, `export` raises `ValueError`. Pass `keep_other_blocks=True` to keep those blocks;
+the report lists them with status `kept`.
+
+This release derives
+1D cross-section `STAGE` and `FLOW` hydrograph series; `compare_native` reports every
+other native record (`FLOW-CUM`, profile paired data, structure and area series) as
+`not_derived`. The column contracts are `dss_plan_export_comparison` and
+`dss_plan_export_report` in `ras_commander.schemas`.
+
+::: ras_commander.dss.RasDssPlanExport.RasDssPlanExport
+    options:
+      show_root_heading: false
+      heading_level: 3
+      show_source: false
+
 ## Usage
 
 ```python

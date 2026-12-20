@@ -36,8 +36,8 @@ An unknown name raises `ValueError`.
 
 ## Installing ras-commander-fast-dss
 
-`ras-commander-fast-dss` (import name `ras_commander_fast_dss`) is the optional
-dependency for the native backend. The current release is 0.1.2
+`ras-commander-fast-dss` (import name `ras_commander_fast_dss`) is the engine of
+the native backend. The current release is 0.3.0
 ([pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/);
 source: [gpt-cmdr/ras-commander-fast-dss](https://github.com/gpt-cmdr/ras-commander-fast-dss)).
 
@@ -47,10 +47,10 @@ pip install ras-commander-fast-dss
 pip install "ras-commander[dss]"
 ```
 
-The `dss`, `dss-native` and `all` extras request `ras-commander-fast-dss>=0.1.2,<0.2`
-on the platforms with published wheels: CPython on Windows x64 and Linux x86_64
-and aarch64 (see [Installation](../native-engine.md#dss-installation)). There are
-no macOS wheels; macOS users can build it from source with
+The `dss`, `dss-native` and `all` extras request `ras-commander-fast-dss>=0.3.0,<0.4`
+on the platforms with published wheels: CPython on Windows x64, Linux x86_64 and
+aarch64, and macOS arm64 and x86_64
+(see [Installation](../native-engine.md#dss-installation)). Elsewhere, build it with
 `pip install ras-commander-fast-dss` and a Rust toolchain. Installing it does
 not change the default backend, which stays `java`.
 

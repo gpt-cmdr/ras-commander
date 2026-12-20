@@ -104,6 +104,14 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **`RasDssPlanExport` writes plan HDF hydrographs to the plan's DSS file.**
+  It derives 1D cross-section `STAGE` and `FLOW` series and writes them into an
+  existing DSS file on request only. A series already in the file is replaced,
+  which needs ras-commander-fast-dss 0.3.0; with an older engine that export is
+  refused and nothing is written. `compare_native()` compares the records with
+  a native DSS file. The DSS extras now request
+  `ras-commander-fast-dss>=0.3.0,<0.4`, also on macOS arm64 and x86_64.
+
 - **Releases upload to PyPI with an API token.** The publish job reads the token
   from the protected `pypi` environment. Release files no longer carry PEP 740
   attestations, which PyPI accepts only with trusted publishing.
