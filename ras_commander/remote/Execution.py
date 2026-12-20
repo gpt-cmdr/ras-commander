@@ -12,6 +12,7 @@ import time as _wtime
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from pathlib import Path
 from numbers import Integral, Real
 from typing import Dict, List, Optional, Union
 
@@ -403,6 +404,30 @@ def compute_parallel_remote(
     return results
 
 
+def _check_source_geometry_exclusion(plan_number: str, ras_object) -> None:
+    """Raise when a live owner holds the exclusion of the plan's geometry.
+
+    Remote workers stage the source project, so a staged copy taken while the
+    Rust route writes the geometry HDF could be torn. A plan whose geometry
+    cannot be resolved is not checked.
+    """
+    from .._geometry_exclusion import check_geometry_not_excluded
+    from ..geom import GeomPreprocessor
+
+    try:
+        plan_path = GeomPreprocessor._resolve_plan_path(plan_number, ras_object)
+        geometry_number = GeomPreprocessor._resolve_geometry_number(
+            Path(plan_path), str(plan_number), ras_object,
+        )
+    except Exception as exc:
+        logger.debug("No geometry exclusion check for plan %s: %s", plan_number, exc)
+        return
+    check_geometry_not_excluded(
+        ras_object.project_folder, ras_object.project_name, geometry_number,
+        caller=f"remote execution of plan {plan_number}",
+    )
+
+
 def _execute_single_plan(
     worker: RasWorker,
     plan_number: str,
@@ -444,6 +469,10 @@ def _execute_single_plan(
     )
 
     try:
+        # Honour the geometry's advisory exclusion: never stage or run a plan
+        # whose geometry the experimental Rust preprocessing route is writing.
+        _check_source_geometry_exclusion(plan_number, ras_object)
+
         # Route to worker-specific execution
         if worker.worker_type == "psexec":
             from .PsexecWorker import execute_psexec_plan
