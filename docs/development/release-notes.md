@@ -57,6 +57,10 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **Releases upload to PyPI with an API token.** The publish job reads the token
+  from the protected `pypi` environment. Release files no longer carry PEP 740
+  attestations, which PyPI accepts only with trusted publishing.
+
 - **A one-point breakline stub outside a 2D area no longer fails that
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
