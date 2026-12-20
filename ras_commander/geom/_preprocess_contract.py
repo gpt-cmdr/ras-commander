@@ -240,6 +240,30 @@ def _compare_calibration(before, after) -> dict:
     return finish()
 
 
+def _unqualified_calibration(hdf_path: Path, before) -> dict:
+    """Compare the calibration table when the rest of the contract is unqualified.
+
+    Differences are evidence, not a failure. An absent table reports every
+    named class as removed.
+    """
+    try:
+        table = None
+        if hdf_path.exists():
+            with h5py.File(hdf_path, "r") as hdf:
+                if isinstance(hdf.get(CALIBRATION), h5py.Dataset):
+                    table = read_typed(hdf[CALIBRATION])
+    except OSError as exc:
+        return {"status": "not_compared", "issues": [f"geometry HDF is unreadable: {exc}"]}
+    if table is not None:
+        return _compare_calibration(before, table)
+    result = _compare_calibration(before, before[:0])
+    result.update(
+        status="table_missing",
+        issues=["calibration table is missing", *result["issues"]],
+    )
+    return result
+
+
 def _projection_equal(before, after) -> bool:
     """Compare CRS definitions, including native equivalent WKT serialization."""
     from .GeomPreprocessor import GeomPreprocessor
@@ -514,6 +538,16 @@ def snapshot(
                 "GEOMETRY_PRODUCTS_SCHEMA_UNSUPPORTED: authored 2D structures require a qualified native structure-product contract"
             )
         result["contract_qualified"] = False
+        # HEC-RAS rewrites the calibration table with or without structures, so
+        # this one comparison still applies. A blank skeleton has no override.
+        if hdf_path.exists():
+            with h5py.File(hdf_path, "r") as hdf:
+                if isinstance(hdf.get(CALIBRATION), h5py.Dataset):
+                    value = read_typed(hdf[CALIBRATION])
+                    if _calibration_rows(value) is not None and not _calibration_skeleton(
+                        value, blank_names=True
+                    ):
+                        result["calibration_table"] = value
         return result
     from .GeomParser import GeomParser
 
@@ -1124,6 +1158,10 @@ def validate(
             inputs_preserved=None,
             products_complete=False,
         )
+        if "calibration_table" in expected:
+            evidence["calibration_table"] = _unqualified_calibration(
+                hdf_path, expected["calibration_table"]
+            )
         return changed, [], evidence
     if not hdf_path.exists():
         return changed, ["geometry HDF"], evidence

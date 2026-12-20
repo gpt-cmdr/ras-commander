@@ -1157,6 +1157,11 @@ Its `completion_contract.status` is `not_qualified_for_structures`, with reason
 `GEOMETRY_COMPLETION_NOT_QUALIFIED_FOR_STRUCTURES`, message "completion contract
 not qualified for structures", `inputs_preserved=None`, and `products_complete=False`.
 Process success therefore does not claim qualified structure products.
+The Manning's n calibration-table comparison described below still runs for these
+geometries. A changed, lost or added override is logged as a WARNING that names
+each class and column and is listed in `calibration_table["issues"]`; the call
+still succeeds. Check that list before using the results. `calibration_table` is
+absent when the incoming geometry HDF had no table, or only a blank one.
 Set `require_complete_products=True` for fail-closed workflows: these geometries
 fail before cache invalidation with `GEOMETRY_PRODUCTS_SCHEMA_UNSUPPORTED`.
 `RasBreakout2D.prepare_cloned_geometry`, `GeomMesh.generate`, `generate_all`,
@@ -1205,7 +1210,9 @@ NaN means no override. It accepts a dropped blank-name row, reordered rows,
 class names with `/` or `\` replaced by `-`, and added all-NaN rows, and records
 them in `completion_contract["calibration_table"]`. A removed named class, or a
 changed, lost or added base or regional override, fails with the reason in
-`calibration_table["issues"]`.
+`calibration_table["issues"]`. With 2D structures the same issues are a WARNING,
+not a failure. A table that is absent afterwards then has the status
+`table_missing`, and an unreadable geometry HDF has `not_compared`.
 Classes whose names collide after that replacement are compared by exact name
 and never merged. A table that existed before and is absent afterwards is
 reported as both a changed input and a missing product.
