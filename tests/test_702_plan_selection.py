@@ -152,14 +152,19 @@ def _write_claim(prj: Path, *, owner, original: bytes, filtered: bytes, mode=0o6
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\Ras.exe", "7.0.2", True),
         (r"C:\scratch\runtime\7.0.2\Ras.exe", "702", True),
         ("Ras.exe", "7.0.2", True),
+        # Later releases keep the guard until qualified as honouring the plan.
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.3\Ras.exe", None, True),
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\7.1\Ras.exe", "7.1", True),
+        (None, "8.0", True),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0.1\Ras.exe", "7.0.1", False),
+        (r"C:\Program Files (x86)\HEC\HEC-RAS\6.7 Beta 5\Ras.exe", None, False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\7.0\Ras.exe", "7.0", False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\6.6\Ras.exe", "6.6", False),
         (r"C:\Program Files (x86)\HEC\HEC-RAS\5.0.7\Ras.exe", "5.0.7", False),
         (None, None, False),
     ],
 )
-def test_single_plan_project_gate_is_702_only(
+def test_single_plan_project_gate_starts_at_702(
     ras_exe_path, ras_version, expected, monkeypatch
 ):
     # This test covers release selection independently of installed local patches.
@@ -167,6 +172,25 @@ def test_single_plan_project_gate_is_702_only(
     assert single_plan.single_plan_project_required(
         ras_exe_path=ras_exe_path, ras_version=ras_version
     ) is expected
+
+
+def test_release_qualified_as_honouring_plan_argument_skips_guard(monkeypatch):
+    monkeypatch.setattr(single_plan, "_SINGLE_PLAN_CLI_SHA256", frozenset())
+    monkeypatch.setattr(
+        single_plan, "PLAN_ARGUMENT_QUALIFIED_RELEASES", frozenset({(7, 1, 0)})
+    )
+    assert not single_plan.single_plan_project_required(ras_version="7.1")
+    # Qualification is exact: neighbouring releases keep the guard.
+    assert single_plan.single_plan_project_required(ras_version="7.0.3")
+    assert single_plan.single_plan_project_required(ras_version="7.1.1")
+    assert single_plan.single_plan_project_required(ras_version="7.0.2")
+
+
+def test_shipped_gate_has_no_release_qualified_without_live_evidence():
+    # Adding a release here requires a live launch showing only the requested
+    # plan is computed while the other plans remain listed in the project.
+    assert single_plan.FIRST_SINGLE_PLAN_PROJECT_RELEASE == (7, 0, 2)
+    assert single_plan.PLAN_ARGUMENT_QUALIFIED_RELEASES == frozenset()
 
 
 def test_exact_cli_patch_skips_guard_and_replacement_is_rechecked(tmp_path, monkeypatch):
@@ -391,6 +415,74 @@ def test_active_project_launch_is_refused_before_mutation(tmp_path, monkeypatch)
         single_plan.SinglePlanProjectTransaction(prj, "03").apply()
     assert excinfo.value.kind == "inventory_incomplete"
     _assert_pristine(prj)
+
+
+def test_restore_refusal_names_matched_and_uninspectable_processes(tmp_path, monkeypatch):
+    # Issue #996: the refusal did not say which process blocked the restore.
+    import psutil
+
+    prj = _write_project(tmp_path)
+    transaction = single_plan.SinglePlanProjectTransaction(prj, "03")
+    transaction.apply()
+
+    class Process:
+        def __init__(self, pid, name, arguments):
+            self.pid, self.info, self._arguments = pid, {"pid": pid, "name": name}, arguments
+
+        def cmdline(self):
+            if self._arguments is None:
+                raise psutil.AccessDenied(self.pid)
+            return self._arguments
+
+        def cwd(self):
+            return None
+
+    # The foreign session comes first: it must not hide the later match.
+    processes = [
+        Process(900001, "Ras.exe", None),
+        Process(900002, "RasUnsteady.exe", ["RasUnsteady.exe", str(prj.with_suffix(".p03"))]),
+        Process(900003, "Ras.exe", ["Ras.exe", str(tmp_path / "Other.prj")]),
+        Process(900004, "notepad.exe", None),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: iter(processes))
+    monkeypatch.setattr(single_plan, "_process_session_id", {900001: 1}.get)
+
+    blockers, complete = single_plan.active_project_launches(prj)
+    assert complete is False
+    assert blockers == [
+        "Ras.exe (pid 900001) [session 1; could not be inspected, so its project is unknown]",
+        "RasUnsteady.exe (pid 900002) [session unavailable; matched the project]",
+    ]
+    outcome = transaction.restore(
+        owned_quiescent=False,
+        blocking_detail=single_plan.describe_launch_blockers(blockers, complete),
+    )
+
+    assert outcome.ok is False
+    assert all(blocker in outcome.detail for blocker in blockers)
+    assert "process inventory is incomplete" in outcome.detail
+    assert prj.read_bytes() == FILTERED_BYTES
+    assert transaction.backup_path.read_bytes() == PROJECT_BYTES
+    assert transaction.claim_path.exists()
+
+    # An uninspectable process still refuses a new launch.
+    with pytest.raises(single_plan.SinglePlanProjectError) as excinfo:
+        single_plan.SinglePlanProjectTransaction(prj, "03").apply()
+    assert excinfo.value.kind == "inventory_incomplete"
+
+
+def test_launch_blocker_description_covers_an_unreadable_process_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(single_plan, "_engine_process_records", lambda: None)
+    result = single_plan.active_project_launches(tmp_path / "Demo.prj")
+    assert result == ([], False)
+    assert "no blocking process could be named" in single_plan.describe_launch_blockers(*result)
+    assert single_plan.describe_launch_blockers([], True) == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows session IDs")
+def test_process_session_id_reads_this_process():
+    assert isinstance(single_plan._process_session_id(os.getpid()), int)
+    assert single_plan._process_session_id(0xFFFFFFF0) is None
 
 
 def test_restoration_failure_keeps_backup_and_claim_with_recovery_path(tmp_path, monkeypatch):

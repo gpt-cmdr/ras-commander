@@ -91,6 +91,8 @@ Base functionality for HDF file operations.
 - `get_projection(hdf_path)` - Get coordinate system
 - `get_result_unit_metadata(hdf_path, *, strict=True)` - Read normalized unit
   metadata and source evidence from a standalone plan-result HDF
+- `compare_geometry_hdfs(first_hdf, second_hdf, *, ignore_attributes=("Geometry Time",), tolerance=None, block_bytes=16777216)` -
+  Compare two compiled geometry HDFs and report the first difference
 
 Datetime parsers are provided by [`HdfUtils`](#hdfutils).
 
@@ -100,6 +102,45 @@ full project is available, use `RasPrj.get_project_units()` and treat the text
 to English units. It raises on missing, unrecognized, geometry-only, or
 contradictory metadata unless `strict=False`, which returns the raw evidence
 and an unresolved status for audit workflows.
+
+#### Comparing compiled geometries
+
+`compare_geometry_hdfs()` checks whether two compiled geometry HDFs hold the
+same geometry, for example before and after a recompile. It compares every
+group, dataset, attribute and link in both files and stops at the first
+difference. Large datasets are read in blocks.
+
+```python
+from ras_commander import HdfBase
+
+result = HdfBase.compare_geometry_hdfs("base.g01.hdf", "rerun.g01.hdf")
+if not result:
+    print(result.first_difference)   # kind, path, field, index and both values
+for item in result.ignored:
+    print(item["path"], item["attribute"], item["state"])
+```
+
+| Case | Result |
+| --- | --- |
+| Group, dataset or attribute in one file only | Different |
+| Type or shape differs, even if the values agree | Different |
+| NaN in both files at the same position | Equal |
+| NaN against a number | Different, whatever the tolerance |
+| `0.0` against `-0.0` | Equal |
+| Strings | Exact, including type, length and encoding |
+| Floating-point dataset values | Exact, or within the optional absolute `tolerance` |
+| Integers and attributes | Always exact |
+| Byte order, compound padding, chunking, compression | Not compared |
+
+HEC-RAS rewrites `Geometry Time` on each compile, so it is ignored by default.
+Pass other attribute names in `ignore_attributes`, or `()` to ignore nothing.
+`ignored` lists every ignored attribute found, with both values, and
+`within_tolerance` lists every dataset accepted only by the tolerance.
+`external_links` lists links to other files, whose targets are not read. Use
+`result.identical` when equivalence must not depend on any of these.
+
+Equivalence describes the file contents. It does not show that the two files
+give the same hydraulic results.
 
 ### HdfPlan
 
@@ -999,7 +1040,9 @@ before v1.2.0:
 
 Boundary condition geometry.
 
-- `get_bc_lines(hdf_path)` - Get BC lines
+- `get_bc_lines(hdf_path)` - Get BC lines. A file without the group returns an
+  empty frame with the declared columns and the file CRS;
+  `attrs["boundary_condition_lines"]["status"]` is `not_present_in_hdf`.
 - `get_breaklines(hdf_path)` - Get breaklines. Zero- and one-point source records
   are excluded from line geometry and returned in `result.attrs["breakline_diagnostics"]`.
   Each diagnostic preserves native zero-based `bl_id`, `Name`, all decoded source
@@ -1368,6 +1411,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
       heading_level: 3
       show_source: false
       members:
+        - compare_geometry_hdfs
         - get_2d_flow_area_names_and_counts
         - get_attrs
         - get_dataset_info
@@ -1379,6 +1423,16 @@ prerequisites and return contracts take precedence over abbreviated summaries.
         - plan_vertex_ordinates
         - print_attrs
         - strip_results
+
+::: ras_commander.hdf._geometry_compare.GeometryHdfComparison
+    options:
+      heading_level: 4
+      show_source: false
+
+::: ras_commander.hdf._geometry_compare.GeometryHdfDifference
+    options:
+      heading_level: 4
+      show_source: false
 
 ### HdfUtils source reference
 

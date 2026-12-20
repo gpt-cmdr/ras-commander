@@ -7,6 +7,8 @@ import runpy
 import subprocess
 import sys
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,14 +29,15 @@ def test_compute_extra_has_only_process_supervision_dependencies(monkeypatch):
     metadata = _setup_metadata(monkeypatch)
 
     assert metadata["install_requires"][:3] == ["h5py", "numpy", "pandas"]
-    # The other two are platform-marked binary engines: fast-hdf and taudem-fast
-    # (the RasTauDem default engine; its wheels carry only the executable).
-    assert len(metadata["install_requires"]) == 5
+    # The other three are platform-marked binary engines: fast-hdf, taudem-fast (the
+    # RasTauDem default engine; its wheels carry only the executable) and fast-dss.
+    assert len(metadata["install_requires"]) == 6
     assert metadata["install_requires"][3].startswith("ras-commander-fast-hdf>=")
     assert metadata["install_requires"][4] == (
         'taudem-fast>=0.1.1,<0.2; (platform_system == "Windows" and platform_machine == "AMD64")'
         ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     )
+    assert metadata["install_requires"][5].startswith("ras-commander-fast-dss>=")
     expected = [
         "psutil>=5.7.0",
         'pywin32>=227; sys_platform == "win32"',
@@ -278,21 +281,42 @@ assert HdfMesh.__name__ == "HdfMesh"
     )
 
 
-def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
+def test_native_dss_engine_without_macos_wheels(monkeypatch):
+    """With the switch in setup.py off, pip is not sent to a Rust build on macOS."""
+    from packaging.requirements import Requirement
+
+    source = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
+    switch = "\nFAST_DSS_MACOS_WHEELS_PUBLISHED = "
+    assert source.count(switch + "True\n") == 1
+    metadata = {}
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("setuptools.setup", metadata.update)
+    code = compile(source.replace(switch + "True", switch + "False"), str(REPO_ROOT / "setup.py"), "exec")
+    exec(code, {"__name__": "__main__", "__file__": str(REPO_ROOT / "setup.py")})
+    (spec,) = [spec for spec in metadata["install_requires"] if spec.startswith("ras-commander-fast-dss")]
+    requirement = Requirement(spec)
+    assert str(requirement.specifier) == "<0.3,>=0.1.3"
+    for system, requested in (("Linux", True), ("Darwin", False)):
+        assert requirement.marker.evaluate({
+            "platform_python_implementation": "CPython",
+            "platform_system": system, "platform_machine": "x86_64"}) is requested, system
+
+
+def test_native_dss_engine_is_a_default_dependency(monkeypatch):
+    """FAST-DSS is in the core install and in each DSS extra, on its wheel platforms."""
     from packaging.requirements import Requirement
 
     metadata = _setup_metadata(monkeypatch)
-    assert not any(spec.startswith("ras-commander-fast-dss")
-                   for spec in metadata["install_requires"])
-    extras = metadata["extras_require"]
-    for extra in ("dss", "dss-native", "all"):
+    extras = {**metadata["extras_require"], "core": metadata["install_requires"]}
+    for extra in ("core", "dss", "dss-native", "all"):
         native = [Requirement(spec) for spec in extras[extra]
                   if spec.startswith("ras-commander-fast-dss")]
         assert len(native) == 1, extra
         requirement = native[0]
-        assert str(requirement.specifier) == "<0.2,>=0.1.2"
+        assert str(requirement.specifier) == "<0.4,>=0.3.0"
         for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64"),
-                                ("Linux", "aarch64")):
+                                ("Linux", "aarch64"), ("Darwin", "arm64"),
+                                ("Darwin", "x86_64")):
             assert requirement.marker.evaluate({
                 "platform_python_implementation": "CPython",
                 "platform_system": system,
@@ -303,17 +327,20 @@ def test_native_dss_engine_is_optional_in_the_dss_extras(monkeypatch):
                     {"platform_python_implementation": "CPython",
                      "platform_system": "Windows", "platform_machine": "ARM64"},
                     {"platform_python_implementation": "CPython",
-                     "platform_system": "Linux", "platform_machine": "ppc64le"},
-                    # 0.1.2 publishes no macOS wheels; the optional extra must
-                    # not force an sdist (Rust) build there.
-                    {"platform_python_implementation": "CPython",
-                     "platform_system": "Darwin", "platform_machine": "arm64"},
-                    {"platform_python_implementation": "CPython",
-                     "platform_system": "Darwin", "platform_machine": "x86_64"}):
+                     "platform_system": "Linux", "platform_machine": "ppc64le"}):
             assert not requirement.marker.evaluate(env), (extra, env)
     # pydsstools stays in dss-native for write_precip_grid_arrays on "java".
     assert "pydsstools>=3.1.0,<4" in extras["dss-native"]
     assert "pyjnius" in extras["dss"]
+
+
+def test_default_install_does_not_pin_numpy_below_2(monkeypatch):
+    """pydsstools (NumPy<2 on CPython 3.10-3.12) stays in the opt-in dss-native extra."""
+    metadata = _setup_metadata(monkeypatch)
+    extras = metadata["extras_require"]
+    for spec in metadata["install_requires"] + extras["all"]:
+        assert not spec.startswith("pydsstools"), spec
+        assert "numpy<2" not in spec.replace(" ", ""), spec
 
 
 def test_fast_mesh_extra_is_published_on_wheel_platforms(monkeypatch):

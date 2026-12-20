@@ -347,6 +347,54 @@ def test_default_structure_path_runs_without_claiming_qualified_products(
 
 
 @pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("lost", [True, False])
+def test_structure_run_warns_about_lost_calibration_override(
+    tmp_path, monkeypatch, caplog, lost
+):
+    """A lost override is a WARNING with 2D structures; an accepted rewrite is silent."""
+    from ras_commander.geom._preprocess_contract import CALIBRATION
+
+    dtype = [("Land Cover Name", "S32"), ("Base Manning's n Value", "f4"), ("Main Channel", "f4")]
+    text = (
+        "Storage Area=Synthetic,0,0\nStorage Area Surface Line= 4\n"
+        + "".join(f"{x:16.6f}{y:16.6f}" for x, y in [(0, 0), (1, 0), (1, 1), (0, 0)])
+        + "\nStorage Area Is2D=-1\nStorage Area 2D Points= 1\n"
+        + f"{0.2:16.6f}{0.2:16.6f}\nConnection=Dam,0,0\n"
+    )
+    hdf = tmp_path / "Synthetic.g01.hdf"
+    make_geometry = geometry
+
+    def with_table(path):
+        result = make_geometry(path)
+        with h5py.File(path, "r+") as handle:
+            handle.pop(CALIBRATION, None)
+            handle[CALIBRATION] = np.array([(b"Shrub/Scrub", 0.08, 0.04)], dtype=dtype)
+        return result
+
+    def rewrite():
+        values = (np.nan, np.nan) if lost else (0.08, 0.04)
+        with h5py.File(hdf, "r+") as handle:
+            del handle[CALIBRATION]
+            handle[CALIBRATION] = np.array([(b"Shrub-Scrub", *values)], dtype=dtype)
+
+    monkeypatch.setitem(globals(), "geometry", with_table)
+    with caplog.at_level("WARNING"):
+        result, _ = project_run(tmp_path, monkeypatch, geometry_text=text, launch_hook=rewrite)
+
+    assert result.success, result.error
+    contract = result.completion_contract
+    assert contract["status"] == "not_qualified_for_structures"
+    table = contract["calibration_table"]
+    warned = [r.getMessage() for r in caplog.records if "calibration table" in r.getMessage()]
+    if lost:
+        assert table["status"] == "overrides_changed" and len(warned) == 1
+        assert "override lost: Shrub/Scrub [Base Manning's n Value]" in warned[0]
+        assert "override lost: Shrub/Scrub [Main Channel]" in warned[0]
+    else:
+        assert table["status"] == "equivalent_rewrite" and not warned
+
+
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize(
     "dataset", ["FacePoints Coordinate", "Cells Center Coordinate"]
 )
@@ -1136,9 +1184,12 @@ class _FailingProjectRestore:
     def apply(self):
         return None
 
-    def restore(self, *, owned_quiescent=True):
+    def restore(self, *, owned_quiescent=True, blocking_detail=""):
         self.owned_quiescent = owned_quiescent
-        return SimpleNamespace(ok=False, detail="injected project restore failure")
+        return SimpleNamespace(
+            ok=False,
+            detail=f"injected project restore failure {blocking_detail}".rstrip(),
+        )
 
     def to_dict(self):
         return {"applied": True, "restored": False}
@@ -1171,6 +1222,7 @@ def test_plan_restore_is_deferred_while_engines_remain_active(tmp_path, monkeypa
     result, _ = project_run(tmp_path, monkeypatch, verify_restoration=False)
     assert not result.success
     assert "GEOMETRY_SINGLE_PLAN_RESTORE_FAILED" in result.error
+    assert "Ras.exe PID 999" in result.error
     assert "GEOMETRY_PLAN_RESTORE_DEFERRED" in result.error
     assert result.completion_contract["plan_restored"] is False
     assert (

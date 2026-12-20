@@ -134,9 +134,14 @@ def test_engines_without_a_check_are_stubs(engine):
         RasEngineQualification.validate(engine, ".")
 
 
-def test_platform_default_and_native_resolution(muncie):
+def test_platform_default_and_native_resolution(muncie, monkeypatch):
+    from ras_commander.dss import _backend
+
     assert RasEngineQualification.resolve_engine(muncie, "hdf")["engine"] == "fast-hdf"
-    assert RasEngineQualification.resolve_engine(muncie, "dss")["engine"] == "java"
+    for ready, engine in ((True, "fast-dss"), (False, "java")):
+        monkeypatch.setattr(_backend, "native_default_ready", lambda ready=ready: (ready, "why"))
+        assert RasEngineQualification.resolve_engine(muncie, "dss") == {
+            "engine": engine, "reason": "RasDss automatic default: why"}
     mesh = RasEngineQualification.resolve_engine(
         muncie, "mesh", scope="02", config={"profile": "hec701-exact", "repair": False, "seeds": "stored"})
     assert mesh == {"engine": "native", "reason": "no fast-mesh approval"}

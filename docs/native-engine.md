@@ -1,6 +1,6 @@
 ---
 title: Native Rust Engines
-description: RAS Commander's native Rust engines for HDF extraction, 2D flood inundation mapping and HEC-DSS reads and writes, their installation, API controls, and measured performance.
+description: RAS Commander's native Rust engines for HDF extraction, 2D flood inundation mapping, HEC-DSS, and the experimental opt-in compute pipeline (fast-mesh, fast-preprocess, fast-precompute, and fast-unsteady), with L1/L2 comparison harnesses and measured performance.
 social_image: assets/ras-commander-rust-engines-dss_social.png
 social_image_alt: "RAS Commander Native Rust Engines: FAST-HDF, FAST-MAP and FAST-DSS"
 ---
@@ -8,26 +8,20 @@ social_image_alt: "RAS Commander Native Rust Engines: FAST-HDF, FAST-MAP and FAS
 
 <p align="center"><img src="../assets/ras-commander-rust-engines-dss_logo.svg" alt="RAS Commander Native Rust Engines: FAST-HDF, FAST-MAP and FAST-DSS" width="450"></p>
 
-RAS Commander uses native Rust engines for three different operations: reading
-HEC-RAS HDF data, mapping computed 2D results to depth and water surface
-elevation (WSE) rasters, and reading and writing HEC-DSS files. The HDF engine
-accelerates existing `Hdf*` calls. The optional Mapping Engine runs through
-`RasFim` and uses the HDF engine to read its numeric model inputs. The optional
-DSS Engine (FAST-DSS) is a backend of the existing `RasDss` methods, and its
-gridded importer replaces HEC-Vortex for gridded data. The released, opt-in [Mesh Engine](#mesh-engine) (fast-mesh) is opt-in per project; HEC-RAS stays the
-default mesh engine. The opt-in [Geometry Preprocessing Engine](#preprocess-engine) (fast-preprocess,
-experimental) computes geometry property tables; HEC-RAS stays the default geometry preprocessor.
-The experimental [unsteady engine](#unsteady-engine) (fast-unsteady) is opt-in
-per call; HEC-RAS stays the default unsteady solver.
+RAS Commander ships two groups of native Rust engines:
+
+- **Data, mapping, and terrain engines:** [HDF Engine](#hdf-engine) (`ras-commander-fast-hdf`, default `Hdf*` reader with automatic h5py fallback), [Mapping Engine](#mapping-engine) (`ras-commander-fast-map` via `RasFim`), [DSS Engine](#dss-engine) (`ras-commander-fast-dss` via `RasDss` and gridded import), and TauDEM (`taudem-fast` via `RasTauDem`).
+- **Opt-in compute-pipeline engines (experimental, not for regulatory use):** [Mesh Engine](#mesh-engine) (`fast-mesh`, Stage 0), [Geometry Preprocessing Engine](#preprocess-engine) (`fast-preprocess`, Stage 1), [Plan Pre-Compute Engine](#precompute-engine) (`fast-precompute`, Stage 2), and [Unsteady Engine](#unsteady-engine) (`fast-unsteady`, Stage 3). **Native HEC-RAS stays the default for every stage.** The experimental engines are strictly **opt-in**, fail closed on unsupported features, and ship with side-by-side comparison harnesses — including `RasValidate.compare_engines()` / `harness/compare.py`, which runs native HEC-RAS against `fast-unsteady` and grades the result (**L1**, **L2**, **L3**, or **other / not at parity / refused**) — so engineers can decide whether outputs are fit for their **research and non-regulatory** uses.
 
 | Engine | Operation | Python entry points | Installation and status |
 |---|---|---|---|
 | **HDF Engine** | Read stored results, geometry, text and attributes; assemble mesh geometry | `Hdf*`, `fast_hdf` | `ras-commander-fast-hdf`; installed with RAS Commander on supported wheel platforms. Default `auto` mode retains h5py fallback. |
 | **Mapping Engine** | Map computed physical 2D cells to Depth/WSE rasters using horizontal or sloping interpolation | `RasFim.map_horizontal_profiles`, `RasFim.map_sloping_profiles` | External `ras-commander-fast-map` crate and wheel; the optional Python `fim` extra installs the wheel on supported platforms. Explicit native mapping; no automatic Python fallback. |
-| **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` with `RasDss.backend = "native"` or `"shadow"` | `ras-commander-fast-dss` ([install](#dss-installation)); optional. Opt-in; `java` remains the default backend. |
-| **Unsteady Engine** (fast-unsteady, experimental) | Solve 1D, 2D and coupled unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` CLI from the [ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) release archive or crates.io ([install](#unsteady-installation)). Experimental opt-in; HEC-RAS (`engine="native"`) remains the default. |
-| **Mesh Engine** (fast-mesh, released, opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Released, opt-in; HEC-RAS (`engine="native"`) remains the default. |
-| **Geometry Preprocessing Engine** ([fast-preprocess](#preprocess-engine), released, opt-in) | Compute the geometry property tables HEC-RAS 7.0.1 and 7.0.2 write into a geometry HDF: 2D face and cell tables, Manning's n and classification layers; for 7.0.2, 1D cross-section tables, solver connectivity and pipe networks | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.compute_rust_experimental`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` 0.1.0 (the `ras-preprocess` executable), published on PyPI and crates.io and not installed with RAS Commander ([install](#preprocess-installation)). Released, opt-in; the engine labels itself experimental and not for regulatory use. HEC-RAS (`engine="native"`) remains the default. |
+| **DSS Engine** (FAST-DSS) | Read and write DSS6 and DSS7 catalogs, time series, paired data and grids without Java; import gridded data to DSS without HEC-Vortex | `RasDss` (the default `auto` backend uses it when installed; `RasDss.backend = "java"` keeps Java) | `ras-commander-fast-dss` ([install](#dss-installation)); a default dependency where wheels are published. |
+| **Mesh Engine** ([fast-mesh](#mesh-engine), opt-in) | Build 2D meshes with the HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` executable; published on PyPI and crates.io ([install](#mesh-installation)). Opt-in; HEC-RAS (`engine="native"`) remains the default. |
+| **Geometry Preprocessing Engine** ([fast-preprocess](#preprocess-engine), **experimental, opt-in**) | Stage 1: compute geometry property tables for HEC-RAS 7.0.1/7.0.2 (2D face/cell tables, terrain mods, classification layers, mixed SA+2D; for 7.0.2, 1D XS/bridge/culvert/inline tables, connectivity, pipes, and standalone `build-hdf`) | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.compute_rust_experimental`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` **0.2.0** (`ras-preprocess`), published on PyPI, crates.io, and GitHub ([install](#preprocess-installation)). **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. |
+| **Plan Pre-Compute Engine** ([fast-precompute](#precompute-engine), **experimental, opt-in**) | Stage 2: reproduce HEC-RAS "Completing Geometry, Flow and Plan" for qualified fingerprinted unsteady plans, writing `.pNN.tmp.hdf`, `.bNN`, and `.xGG` | External CLI (`fast-precompute capabilities` / `fast-precompute build`); no automatic RAS Commander hook yet | External `ras-commander-fast-precompute` **0.1.0** from [gpt-cmdr/ras-commander-fast-precompute](https://github.com/gpt-cmdr/ras-commander-fast-precompute) ([install](#precompute-installation)). **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. |
+| **Unsteady Engine** ([fast-unsteady](#unsteady-engine), **experimental, opt-in**) | Stage 3: solve qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans from a HEC-RAS pre-solve bundle | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` **0.2.0-exp** CLI from [gpt-cmdr/ras-commander-fast-unsteady](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) ([install](#unsteady-installation)). **Experimental, opt-in only, not for regulatory use.** Includes native-vs-Rust L1/L2/L3 comparison harness; HEC-RAS (`engine="native"`) remains the default. |
 | **TauDEM Engine** (taudem-fast) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet), with the same rasters as C++ TauDEM | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI and crates.io), installed with RAS Commander as `taudem-fast>=0.1.1,<0.2` on Windows x64 and Linux x86_64 ([RasTauDem](api/terrain.md#rastaudem)). `RasTauDem` uses it by default when it is found (`engine="auto"`) and C++ TauDEM otherwise. It does not replace a HEC-RAS stage. |
 
 The HEC-RAS plan stage each engine replaces, the model features each one supports or
@@ -1011,21 +1005,29 @@ with `GeomPreprocessor.validate_rust_equivalence` and fast-unsteady with
 
 ## Geometry preprocessing engine (fast-preprocess, experimental)
 
-!!! warning "Experimental, independent of HEC, not for regulatory use"
-    `ras-commander-fast-preprocess` (`ras-preprocess`) is an open-source (MIT) Rust geometry
-    preprocessor. It is independent of HEC, is not official HEC software or endorsed by HEC/USACE,
-    and labels itself experimental and **not for regulatory use**. HEC-RAS (`engine="native"`)
-    remains the default geometry preprocessor. Qualify each model with
-    `GeomPreprocessor.validate_rust_equivalence()` before relying on it.
+<p align="center"><img src="../assets/ras-commander-fast-preprocess_logo.svg" alt="RAS Commander Fast-Preprocess: Experimental Rust Geometry Preprocessor (Opt-In)" width="450"></p>
 
-`fast-preprocess` computes the hydraulic property tables that HEC-RAS 7.0.1 and 7.0.2 write into
-a geometry HDF (`.g##.hdf`): all four 2D property-table stages (face profiles, classification
-layers, face area-elevation tables, cell elevation-volume tables) with terrain modifications, plus
-1D cross-section tables, solver connectivity, and pipe-network tables for HEC-RAS 7.0.2. Any
-unqualified component (such as mixed 1D/2D geometry, 1D bridges/culverts/inline structures, or
-SA/2D connections) is refused before anything is written. See
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    `ras-commander-fast-preprocess` (`ras-preprocess`) is an **experimental, opt-in** open-source
+    (MIT) Rust geometry preprocessor. It is independent of HEC, is not official HEC software or
+    endorsed by HEC/USACE, and is **not for regulatory use**. Native HEC-RAS (`engine="native"`)
+    remains the default geometry preprocessor. Qualify each model with
+    `GeomPreprocessor.validate_rust_equivalence()` (or `ras-preprocess all --compare`) before
+    deciding whether its outputs are fit for your research or non-regulatory work.
+
+`fast-preprocess` (**0.2.0**) computes the hydraulic property tables that HEC-RAS 7.0.1 and 7.0.2
+write into a geometry HDF (`.g##.hdf`): all four 2D property-table stages (face profiles,
+classification layers, face area-elevation tables, cell elevation-volume tables) with terrain
+modifications and mixed Storage Area + 2D geometries; plus for HEC-RAS 7.0.2, 1D cross-section
+tables, solver connectivity, qualified standalone flat-soffit 1D bridges, 1D culverts, inline
+structures, 1D/pipe pump stations, mixed single-reach 1D/2D geometries with weir-only laterals,
+pipe-network tables, guarded 1D write-back (`write-back-1d`), and carrier-free standalone geometry
+HDF creation (`build-hdf`). Any unqualified component is refused **before anything is written**
+(exit code 3). See
 [Experimental Rust Geometry Preprocessing](user-guide/experimental-rust-geometry-preprocessing.md)
-for the complete workflow, scope guard, currency rules, and write-back verification, and
+for the RAS Commander workflow, the
+[Fast-Preprocess Developer Docs](https://rascommander.info/fastpreprocess/) for full CLI usage,
+validation records, and known gaps, and
 [Native engine compatibility](engine-compatibility.md) for cross-engine stage coverage.
 
 <a id="preprocess-thread-scaling"></a>
@@ -1084,7 +1086,7 @@ On the two HEC-RAS 7.0.2 release-gate models, `latweir_1d` (57 XS, 1 SA, 1 later
 
 ### Installation {#preprocess-installation}
 
-`ras-commander-fast-preprocess` **0.1.0** (MIT license) is published on
+`ras-commander-fast-preprocess` **0.2.0** (experimental, MIT license) is published on
 [PyPI](https://pypi.org/project/ras-commander-fast-preprocess/),
 [crates.io](https://crates.io/crates/ras-commander-fast-preprocess), and
 [gpt-cmdr/ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess)
@@ -1100,32 +1102,125 @@ Wheels are published for Windows x64 (`win_amd64`) and Linux x86_64 (`manylinux_
 [Get the engine](user-guide/experimental-rust-geometry-preprocessing.md#get-the-engine) for
 executable discovery order and `scripts/` write-back setup.
 
+<a id="precompute-engine"></a>
+
+## Plan pre-compute engine (fast-precompute, experimental)
+
+<p align="center"><img src="../assets/ras-commander-fast-precompute_logo.svg" alt="RAS Commander Fast-Precompute: Experimental Rust Plan Pre-Compute Engine (Opt-In)" width="450"></p>
+
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    `ras-commander-fast-precompute` (`fast-precompute`) is an **experimental, opt-in** open-source
+    (MIT) Rust reproduction of HEC-RAS Stage 2 ("Completing Geometry, Flow and Plan"). It is not
+    HEC-RAS, is independent of HEC/USACE, and is **not for regulatory use**. Native HEC-RAS remains
+    the default plan pre-compute engine in RAS Commander. Unqualified plans or unverified inputs
+    are refused fail-closed before anything is written. Always compare outputs and downstream
+    solves against native HEC-RAS before relying on them for research or non-regulatory work.
+
+`fast-precompute` (**0.1.0**) replaces **Stage 2** of the unsteady plan pipeline: given a qualified
+project, plan, flow, and geometry cache (`.gNN.hdf`), it writes the same pre-solve handoff bundle
+that HEC-RAS hands to `RasUnsteady`: the temporary plan HDF (`.pNN.tmp.hdf`), the `.bNN` boundary
+sidecar, and the `.xGG` execution sidecar. It sits directly between
+[`fast-preprocess`](#preprocess-engine) (Stage 1) and [`fast-unsteady`](#unsteady-engine) (Stage 3).
+
+### Qualified scope and fail-closed guard (0.1.0) {#precompute-scope}
+
+`fast-precompute` admits a plan **only** when its project, plan number, and every fingerprinted
+input revision match a qualified profile and qualified geometry cache. Any other project, modified
+input, steady (`.fNN`) or quasi-unsteady (`.qNN`) plan, or missing DSS feature is **refused with
+exit code 3 before anything is written**:
+
+```text
+fast-precompute capabilities Project.p01           # exit 3 and a named reason if refused
+fast-precompute build Project.p01 --out NEW_DIR    # writes .pNN.tmp.hdf, .bNN, and .xGG atomically
+```
+
+Published **0.1.0** qualification record (receipt SHA-256 hashes in
+[docs/equivalence.md](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/equivalence.md)):
+
+| Scope | HEC-RAS | Result |
+|---|---|---|
+| Official HEC-RAS example archive (92 registered unsteady plans: 1D, 2D, coupled, pipes, sediment, rules, breaches, DSS6) | 7.0.2 (8-core archived references) | **90 of 92 pass** (88 bitwise, 2 equivalent under a scoped allowlist; `BaldEagleCrkMulti2D` p03 and p06 refused on stock `g09` with `input.fingerprint`) |
+| `BaldEagleCrkMulti2D` stock plans `p01–p06`, `p13`, `p15`, `p17–p19` | 7.0.2 (1 core) | **11 of 11 equivalent on Windows** (`p06` bitwise on Windows; on Linux, `p06` differs at rounding level `<= 1.16e-10` in 3 precipitation-weight entries) |
+| Klawitter `p01` (DSS7, pipes) & USGS Toro Negro Lower `p08` (1D restart) | 7.0.2 | **Bitwise** (152 datasets / 80 datasets + byte-identical sidecars) |
+| USGS Siletz River `p08` & FEMA eBFE Amite `WA2 p01` | 7.0.1 | **Bitwise** (regression cases; not requalified at 7.0.2) |
+| FEMA eBFE Amite `WA3 p01` (same-area 2D DW, same-mesh weirs, DSS6) | 7.0.2 (1 core) | **Equivalent** under default allowlist (130 datasets; `.b01`/`.x01` byte-identical; single witness with `--cores 1 --frozen-geometry-ledger`) |
+
+`fast-precompute` reads native HEC-RAS 7.0.2 geometry HDFs by default; geometry HDFs written by
+`fast-preprocess 0.2.0` are accepted only for the seven plans recorded in
+[docs/equivalence.md](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/equivalence.md#geometry-written-by-fast-preprocess-020).
+
+### Installation {#precompute-installation}
+
+`ras-commander-fast-precompute` **0.1.0** (experimental, MIT license) is distributed via
+[GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-precompute/releases) and source at
+[gpt-cmdr/ras-commander-fast-precompute](https://github.com/gpt-cmdr/ras-commander-fast-precompute)
+for Windows `x86_64` and Linux `x86_64` (glibc 2.28+), with full CLI usage, equivalence, and
+92-plan records in the [Fast-Precompute Developer Docs](https://rascommander.info/fastprecompute/).
+It is not published to PyPI or crates.io and is not installed automatically with RAS Commander.
+
 <a id="unsteady-engine"></a>
 
 ## Experimental unsteady engine (fast-unsteady)
 
-!!! warning "Experimental, independent of HEC, not for regulatory use"
-    fast-unsteady (`ras-commander-fast-unsteady`) is an experimental Rust unsteady-flow engine. It
-    is not HEC-RAS, it is independent of HEC, and it is not official HEC software or endorsed by
-    HEC. It is not for regulatory use. HEC-RAS stays the default unsteady solver; run the Rust
-    engine per call and validate each plan against HEC-RAS before relying on it.
+<p align="center"><img src="../assets/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
 
-fast-unsteady reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes and writes a
-`Results/Unsteady` tree in the plan HDF layout, so the `Hdf*` readers open it like a native run. It
-routes each plan by its content: 1D finite difference, 1D finite volume, 2D diffusion wave, 2D
-SWE-ELM, and a 1D finite-difference reach coupled to one 2D diffusion-wave area. A plan with any
-feature it cannot reproduce (for example a breach or gridded meteorology) is refused before any
-output is written. [Run a plan with it and compare engines](user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine).
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    `fast-unsteady` (`ras-commander-fast-unsteady`) is an **experimental, opt-in** Rust
+    unsteady-flow engine. It is not HEC-RAS, is independent of HEC/USACE, and is **not for
+    regulatory use** (including FEMA flood studies, permitting, or certification). Native HEC-RAS
+    (`engine="native"`) stays the default unsteady solver. Opt in per call only, and run the
+    built-in native-vs-Rust comparison harness (`RasValidate.compare_engines()` /
+    `harness/compare.py`) to grade each plan (**L1**, **L2**, **L3**, or **not at parity /
+    refused**) so you can decide whether its outputs are useful for your **research and
+    non-regulatory** work.
 
-### Evidence and limits (0.1.1-exp)
+`fast-unsteady` (**0.2.0-exp**) reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes
+and writes a `Results/Unsteady` tree in the plan HDF layout, so RAS Commander's `Hdf*` readers open
+it like a native run. It routes each plan by its content: 1D finite difference, 1D finite volume,
+2D diffusion wave, 2D SWE-ELM, 2D SWE-LIA (one-area structure-free plans with flow and stage
+boundaries), and a 1D finite-difference reach coupled to one 2D diffusion-wave area. A plan with
+any unsupported feature is **refused before any output is written** (exit code 3).
 
-- **Parity.** The qualified plan classes are listed in the engine repository's equivalence record.
-  With the default oneMKL solver most qualified plans reproduce one-core HEC-RAS 7.0.2 results bit
-  for bit (L1), and the rest are within 0.01 ft (L2). The opt-in faer solver reaches L2 on the
-  qualified 2D diffusion-wave plans and is not qualified on every SWE-ELM plan.
-- **Model size.** The largest qualified 2D model is 5,391 cells. Larger meshes (LWI and eBFE
-  scale) are not yet qualified.
-- **Platforms.** Windows x86-64 is the qualified platform. Linux builds are experimental.
+### Native vs. fast-unsteady comparison harness (L1, L2, L3, or other) {#unsteady-comparison-harness}
+
+Every `fast-unsteady` release ships with a parity comparison harness (`harness/compare.py`), which
+RAS Commander wraps in `RasValidate.compare_engines()`. It executes **native HEC-RAS** and
+**`fast-unsteady`** on independent copies of your project, compares every dataset and non-volatile
+summary attribute under `Results/Unsteady`, and grades the run so engineers can judge fitness for
+research and non-regulatory work:
+
+| Grade | Criterion |
+|---|---|
+| **L1** (exact) | Every compared result dataset is byte-for-byte identical (matching shape and dtype) and every non-volatile `Results/Unsteady/Summary` attribute matches one-core native HEC-RAS. |
+| **L2** (engineering) | Max absolute water-surface difference `<= 0.01 ft`, flow series within `flow_rel_tol` (default `0.001`) of peak native flow, volume-accounting error within tolerance, and wet/dry agreement (with the [argmin-threshold rule](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/argmin-threshold-rule.md) for 2D `Min`/`Max Water Surface` tie cells). |
+| **L3** (statistical) | Opt-in (`check_l3=True`): when L1 and L2 do not pass, compares dataset error distributions against a same-core native HEC-RAS repeat noise floor. |
+| **Other** (`not_at_parity` / `refused`) | Either differences exceed L1/L2/L3 bounds (retaining per-dataset worst deltas and timings in `report.md` and `report.json`) or the scope guard refused an unsupported feature with a named key before writing output. |
+
+See [Compare a plan with the Rust unsteady engine](user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine)
+for complete Python examples, omitted-output handling, and report interpretation, and the
+[Fast-Unsteady Developer Docs](https://rascommander.info/fastunsteady/) for solver routes,
+rulesets, GPU/CPU benchmarks, and known gaps.
+
+### Evidence and limits (0.2.0-exp)
+
+- **Parity.** The qualified plan classes are listed in the engine repository's
+  [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/equivalence/evidence.json).
+  With the default oneMKL solver, most qualified 1D FD, 1D FV, 2D diffusion-wave, and 2D SWE-ELM
+  plans reproduce one-core HEC-RAS 7.0.2 results bit for bit (**L1**), and qualified 2D SWE-LIA
+  plans reach **L2**. The opt-in `faer` solver reaches L1 or L2 on qualified diffusion-wave and
+  select FV plans, and is not qualified on every SWE-ELM or river-crossing plan.
+- **Large diffusion-wave meshes (0.2.0-exp benchmarks).** On anonymous 2D diffusion-wave benchmark
+  watersheds graded against one-core HEC-RAS 7.0.2, `--solver faer --threads 8` ran a 980k-cell
+  (3 h) plan in 646.6 s (`6.84×` 1-core / `1.63×` 8-core HEC-RAS, `0.014 ft` max WSE envelope) and
+  a 292k-cell (6 h) plan in 71.4 s (`3.47×` / `1.20×`, `0.0007 ft` envelope); an opt-in
+  VRAM-resident CUDA solver (`--solver gpu-amg-vram`, GTX 1660 Ti) ran those in 195.9 s
+  (`0.041 ft` envelope) and 40.4 s (`0.0020 ft` envelope), and a 138k-cell plan with two same-mesh
+  connections ran 88 h on `faer` 8c (`0.0003 ft` envelope). These large-mesh runs are **benchmarks,
+  not qualified parity rows** — validate any large model against native HEC-RAS with the comparison
+  harness before relying on it.
+- **Platforms.** Windows x86-64 is the qualified platform (standard oneMKL 2026.1 build for HEC-RAS
+  7.0 and 6.6 DW, plus a dedicated oneMKL 2021.3 archive for HEC-RAS 6.6 SWE-ELM). Linux builds are
+  experimental.
 
 ### How it relates to preprocessing and pre-compute {#unsteady-preprocessing}
 
@@ -1136,24 +1231,26 @@ HEC-RAS runs an unsteady plan in three stages:
 2. **Plan pre-compute** ("Completing Geometry, Flow and Plan") writes the *pre-solve bundle*: the
    plan HDF `<project>.p##.tmp.hdf` (geometry, plan settings, boundary and initial conditions), the
    boundary file `.b##` and the execution file `.x##`.
-3. **The unsteady solver** (RasUnsteady) reads that bundle and writes the results.
+3. **The unsteady solver** (`RasUnsteady`) reads that bundle and writes the results.
 
-fast-unsteady replaces **stage 3 only**. It reads the same bundle RasUnsteady reads, so it uses the
-geometry property tables, the compiled network topology, the structure rating tables and the
+`fast-unsteady` replaces **stage 3 only**. It reads the same bundle `RasUnsteady` reads, so it uses
+the geometry property tables, the compiled network topology, the structure rating tables and the
 boundary-condition series exactly as stages 1 and 2 prepared them. It computes everything after
 that itself: the initial conditions (a computed startup), the time stepping, every hydraulic
 calculation including structure flows and the 1D–2D exchange, and the results, summary and volume
 accounting.
 
 - **RAS Commander:** `compute_plan(engine="rust")` runs native HEC-RAS 7.0.2 for stages 1 and 2 on
-  a copy of the project, then fast-unsteady. HEC-RAS 7.0.2 is therefore required.
-- **fast-preprocess** ([experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md))
-  is an alternative for stage 1 that writes the same tables into the geometry HDF; HEC-RAS stage 2
-  then builds the bundle. fast-unsteady reads whichever tables the bundle carries and does not call
-  fast-preprocess. That chain is not part of fast-unsteady's qualification.
-- **Rust pre-compute** (stage 2) is a separate experimental engine still in development and not
-  released. In a check on ten HEC-RAS example plans, bundles it wrote gave fast-unsteady results
-  bitwise identical to those from the HEC-RAS bundles. fast-unsteady 0.1.1-exp does not include it.
+  a copy of the project, then `fast-unsteady`. HEC-RAS 7.0.2 is therefore required.
+- **`fast-preprocess` (stage 1):** ([experimental geometry preprocessing](user-guide/experimental-rust-geometry-preprocessing.md))
+  is an opt-in experimental alternative for stage 1 that writes the same tables into the geometry
+  HDF; HEC-RAS stage 2 then builds the bundle. `fast-unsteady` reads whichever tables the bundle
+  carries and does not call `fast-preprocess`. Chaining them is not part of `fast-unsteady`'s
+  qualification.
+- **`fast-precompute` (stage 2):** ([experimental plan pre-compute](#precompute-engine), **0.1.0**)
+  is a separate opt-in experimental CLI that builds the stage 2 pre-solve bundle for fingerprinted
+  qualified plans. `fast-unsteady` does not invoke `fast-precompute` automatically, and RAS
+  Commander still uses native HEC-RAS 7.0.2 for stage 2 during `compute_plan(engine="rust")`.
 
 ### Supported and refused inputs {#unsteady-supported-inputs}
 
@@ -1268,14 +1365,16 @@ The full protocol, per-step times, spreads and every configuration are in the en
 
 ### Installation {#unsteady-installation}
 
-Download the Windows archive from the
-[GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases): it holds
-`fast-unsteady.exe` and the oneMKL runtime it needs. Keep the files together and pass the
-executable as `rust_executable=` (or put the folder on `PATH`). A pure-Rust build (faer only) is
-available from crates.io:
+Download the platform archive from the
+[GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases): each archive
+holds `fast-unsteady` and the oneMKL runtime it needs (use the standard oneMKL 2026.1 archive for
+HEC-RAS 7.0 plans and 6.6 diffusion-wave plans, or the `hecras66` oneMKL 2021.3 archive for 6.6
+SWE-ELM plans). Keep the files together in one folder and pass the executable as `rust_executable=`
+(or put the folder on `PATH`). A pure-Rust build (`faer` only, no oneMKL) can also be built from
+source:
 
 ```powershell
-cargo install ras-commander-fast-unsteady-cli --version 0.1.1-exp --features faer
+cargo build --release -p ras-commander-fast-unsteady-cli --features faer
 ```
 
 ## DSS engine
@@ -1289,10 +1388,13 @@ for precipitation and other gridded data, with no Java, Jython or GDAL.
 
 !!! info "Short version"
     - The engine package is `ras-commander-fast-dss` (import name
-      `ras_commander_fast_dss`). It is optional; see [Installation](#dss-installation).
-    - `java` (HEC Monolith through pyjnius) remains the default `RasDss` backend,
-      and HEC-Vortex remains the default gridded-import route. Nothing switches
-      until you choose `native` or `shadow`.
+      `ras_commander_fast_dss`), a default dependency of ras-commander where wheels
+      are published; see [Installation](#dss-installation).
+    - The default `RasDss` backend is `auto`: `native` when the engine is installed
+      and qualifies, otherwise `java` (HEC Monolith through pyjnius) with a warning
+      that says why and how the results differ. Set `RasDss.backend = "java"` (or
+      `RAS_COMMANDER_DSS_BACKEND=java`) to keep Java.
+      HEC-Vortex remains the default `PrecipMrms.to_dss` route.
     - `native` uses FAST-DSS only. `shadow` runs both and logs every difference.
     - Native data matches the Java path. The differences are intended changes and
       corrections of Java-path defects, each listed with its evidence in
@@ -1302,37 +1404,51 @@ for precipitation and other gridded data, with no Java, Jython or GDAL.
 
 | Backend | Reads and writes through | Returns | Use it to |
 |---|---|---|---|
-| `java` (default) | HEC Monolith via pyjnius; needs Java 8+ | Java result, unchanged behavior | Keep the current behavior |
-| `native` | FAST-DSS; no JVM | Native result | Work without Java |
+| `auto` (default) | `native` when the engine is ready, otherwise `java` | As the resolved backend | Use the native engine wherever it is installed |
+| `java` | HEC Monolith via pyjnius; needs Java 8+ | Java result | Keep the Java behavior |
+| `native` | FAST-DSS; no JVM | Native result | Require the native engine |
 | `shadow` | Both | Reads: the native result (grids: Java's). Writes: the Java write, repeated natively on a temporary copy for comparison | Check `native` against your own files before switching |
 
 Set `RasDss.backend`, or the environment variable `RAS_COMMANDER_DSS_BACKEND`,
-which overrides the attribute:
+which overrides the attribute. Either forces `java`, `native` or `shadow`:
 
 ```python
 from ras_commander import RasDss
 
-RasDss.backend = "native"            # "java" (default) | "native" | "shadow"
-print(RasDss.get_backend())          # backend the next call will use
+print(RasDss.get_backend())          # "native" with the engine installed, else "java"
+RasDss.backend = "java"              # "auto" (default) | "java" | "native" | "shadow"
 caps = RasDss.get_capabilities()     # support matrix per operation
-print(caps.attrs)                    # native_installed, native_grid_qualified, native_writes_available
+print(caps.attrs)                    # backend_source, default_backend_reason, native_installed, ...
 ```
 
 ```powershell
-$env:RAS_COMMANDER_DSS_BACKEND = "native"
+$env:RAS_COMMANDER_DSS_BACKEND = "java"   # keep the Java backend for a whole process
 ```
 
-Under `native`, a missing engine raises `ImportError`, and an operation the
-installed engine does not support raises `DssCapabilityError`. `native` never
-falls back to Java. Under `shadow` without the engine, `RasDss` uses Java and
-logs one warning. The Java backend never imports the engine, so a missing or
-broken wheel cannot affect it.
+**How `auto` resolves.** `auto` selects `native` when `ras_commander_fast_dss`
+imports, reports a `__version__` that is a final release of at least 0.1.3, provides
+the writers and lists the features `grid_srs_monolith_parity`, `write_sync_modes` and
+`repair_copy_out` in `FEATURES`. Otherwise it selects `java`. The first DSS call logs
+the choice once: at INFO for `native` (`DSS backend: native (ras-commander-fast-dss
+0.3.0)`), at WARNING for the `java` fallback, with the reason, the install command and
+the main difference in results (Java returns missing time-series values as
+-3.4028235e38 instead of `NaN`). A broken wheel counts as absent. A call that runs on
+`native` never falls back to Java, whatever it raises.
 
-**Choosing.** Start with `shadow` on your own files: it returns the Java result
-for writes and grids, and logs each comparison as `identical`, `expected` (an
-intended difference, named) or `unexpected`. Move to `native` when the shadow log
-shows no `unexpected` outcome for your workflow, or when Java is not available.
-Stay on `java` where a workflow depends on a Java-path behavior listed under
+Under an explicit `native`, a missing engine raises `ImportError`, and an
+operation the installed engine does not support raises `DssCapabilityError`. An
+explicit `native` or `shadow` is not subject to the version requirement.
+Under `shadow` without the engine, `RasDss` uses Java and logs one warning. An
+explicit `java` does not use the engine for reading or writing, and a missing or
+broken wheel cannot break it; the time-placement check of `write_timeseries` uses the
+engine when it is installed, on every backend
+(see [Time placement](user-guide/dss-native-backend.md#time-placement)).
+
+**Choosing.** The default suits most workflows. Before upgrading a workflow that
+depends on the Java results, run it once under `shadow` on your own files: it
+returns the Java result for writes and grids, and logs each comparison as
+`identical`, `expected` (an intended difference, named) or `unexpected`. Keep
+`java` where a workflow depends on a Java-path behavior listed under
 [intended differences](#dss-intended-differences).
 
 ### Reads and writes
@@ -1502,7 +1618,7 @@ HEC-RAS is run only through RAS Commander's APIs.
 ### Installation {#dss-installation}
 
 !!! note "Published on PyPI"
-    The current release of `ras-commander-fast-dss` is **0.1.2**:
+    The current release of `ras-commander-fast-dss` is **0.3.0**:
     [pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/)
     ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)).
     The source is the public repository
@@ -1513,37 +1629,46 @@ HEC-RAS is run only through RAS Commander's APIs.
 pip install ras-commander-fast-dss
 ```
 
+`pip install ras-commander` already includes it, as a core dependency on CPython
+wherever a wheel exists. You can also install it on its own, as above,
 or install it with the DSS extras, which request
-`ras-commander-fast-dss>=0.1.2,<0.2`:
+`ras-commander-fast-dss>=0.3.0,<0.4`:
 
 ```bash
-pip install "ras-commander[dss]"          # pyjnius (java backend) + FAST-DSS
-pip install "ras-commander[dss-native]"   # pydsstools + FAST-DSS
+pip install "ras-commander[dss]"          # + pyjnius, for the java and shadow backends
+pip install "ras-commander[dss-native]"   # + pydsstools, affine, pyproj
 ```
 
-Wheels (abi3, CPython 3.10 and later) are published for Windows x64 and for
-Linux x86_64 and aarch64 (manylinux and musllinux). The extras request the
-engine only on those platforms. There are no macOS wheels: on macOS, and on any
-other platform, `pip install ras-commander-fast-dss` builds it from the source
-distribution, which needs a Rust toolchain. The extras do not request it there,
-so `pip install "ras-commander[dss]"` never starts a Rust build.
+Wheels (abi3, CPython 3.10 and later) are published for Windows x64, for Linux
+x86_64 and aarch64 (manylinux and musllinux) and, from 0.3.0, for macOS arm64
+and x86_64. ras-commander requests the engine only on those platforms. On any
+other platform or interpreter (Windows ARM64, PyPy),
+`pip install ras-commander-fast-dss` builds it from the source distribution,
+which needs a Rust toolchain; installing ras-commander or its DSS extras never
+starts a Rust build.
 
-Then select the backend as shown above. `ras-commander` itself does not require
-the package; `import ras_commander` and the `java` backend work without it. Check
+Where the engine is not installed, `auto` selects `java`.
+
+pydsstools 3.1.0 requires NumPy below 2 on CPython 3.10 to 3.12. It is only in the
+opt-in `dss-native` extra (used by `write_precip_grid_arrays` under `java`), so the
+default install does not constrain NumPy.
+
+`import ras_commander` never imports the engine; a DSS call resolves the backend. Check
 the installed engine with:
 
 ```python
 import importlib.metadata
 import ras_commander_fast_dss as fast_dss
 
-print(importlib.metadata.version("ras-commander-fast-dss"))   # the package has no __version__
+print(importlib.metadata.version("ras-commander-fast-dss"))
 print(sorted(fast_dss.FEATURES))   # e.g. grid_srs_monolith_parity, gridded_import
 ```
 
 Test for a capability with its `FEATURES` flag, not with a version number.
 
-Existing [DSS operations](user-guide/dss-operations.md) work unchanged on the
-default `java` backend.
+Existing [DSS operations](user-guide/dss-operations.md) keep their signatures on
+every backend; the differences under `native` are listed in
+[DSS Read and Write Backends](user-guide/dss-native-backend.md#differences-from-the-java-backend).
 
 ### What 0.1.2 changes for RAS Commander {#dss-0-1-2}
 
@@ -1674,8 +1799,8 @@ with fast_dss.open("forcing.dss") as session:
 
 ### Performance {#dss-performance}
 
-**Which engine your calls use.** `RasDss` calls run on the default `java` backend
-(HEC Monolith through pyjnius) unless you select `native` or `shadow`, and
+**Which engine your calls use.** `RasDss` calls run on the native engine when the
+default `auto` finds it, and on `java` (HEC Monolith through pyjnius) otherwise;
 `PrecipMrms.to_dss` runs HEC-Vortex unless you pass `backend="native"`.
 `RasDssGrid`, `repair` and the profile and location methods always run on the
 native engine. The statements below describe the native engine,

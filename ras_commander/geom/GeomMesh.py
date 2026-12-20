@@ -3327,8 +3327,13 @@ def _mesh_hdf_consistency_issues(
     *,
     mesh_name: str | None = None,
     ignore_seed_count: bool = False,
+    compare_seed_coordinates: bool = True,
 ) -> list[str]:
-    """Return content mismatches between geometry text seeds and HDF metadata."""
+    """Return content mismatches between geometry text seeds and HDF metadata.
+
+    ``ignore_seed_count`` skips both seed checks, for callers that replace the
+    computation points. ``compare_seed_coordinates=False`` keeps the count check.
+    """
     text_metadata = _read_mesh_metadata_from_text(geom_text_path)
     if mesh_name is not None:
         text_metadata = {
@@ -3382,6 +3387,54 @@ def _mesh_hdf_consistency_issues(
                     f"{area_name}: text Spacing {axis}={text_spacing:g} "
                     f"but HDF Spacing {axis}={float(hdf_spacing):g}"
                 )
+
+        if (
+            compare_seed_coordinates
+            and not ignore_seed_count
+            and isinstance(text_seed_count, int)
+            and text_seed_count > 0
+        ):
+            import h5py
+            import numpy as np
+            from .GeomParser import GeomParser
+            from .GeomStorage import GeomStorage
+
+            try:
+                lines = geom_text_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
+                block = GeomStorage._find_storage_area_block(lines, area_name)[2]
+                info = GeomStorage._inspect_storage_area_block(block)
+                start = info["points_idx"] + 1
+                values = []
+                rows = block[start:start + (text_seed_count + 1) // 2]
+                if len(rows) != (text_seed_count + 1) // 2:
+                    raise ValueError("Incomplete computation point rows")
+                for index, line in enumerate(rows):
+                    row = line.rstrip("\r\n")
+                    field_count = min(4, 2 * text_seed_count - 4 * index)
+                    if ("=" in row or len(row) < field_count * 16
+                            or row[field_count * 16:].strip()):
+                        raise ValueError("Incomplete or invalid computation point row")
+                    # Validate whole fields before the shared parser can apply
+                    # its permissive numeric fallback to a following record.
+                    for offset in range(0, field_count * 16, 16):
+                        float(row[offset:offset + 16])
+                    values.extend(GeomParser.parse_fixed_width(line, 16))
+                points = np.asarray(values, dtype=float).reshape((-1, 2))
+                with h5py.File(hdf_path, "r") as hdf:
+                    centers = read_typed(hdf[
+                        f"Geometry/2D Flow Areas/{area_name}/Cells Center Coordinate"
+                    ])
+                # Cell Count excludes ghost cells; trailing ghosts may also have
+                # been removed by the compiled-mesh staging path.
+                if hdf_count_source == "Attributes/Cell Count":
+                    centers = centers[:hdf_cell_count]
+                if (len(points) != text_seed_count or points.shape != centers.shape
+                        or not np.isfinite(points).all()
+                        or not np.isfinite(centers).all()
+                        or not np.allclose(points, centers, rtol=0.0, atol=1e-6)):
+                    issues.append(f"{area_name}: text computation points do not match HDF cell centers")
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                issues.append(f"{area_name}: computation point comparison failed; {exc}")
 
         try:
             text_perimeter = _text_flow_area_perimeter(geom_text_path, area_name)
@@ -7655,6 +7708,9 @@ class GeomMesh:
             require_current=True,
             ras_object=ras_object,
             recompile_via_rasexe=recompile_via_rasexe,
+            # generate() replaces every area's computation points, so changed
+            # seeds are expected here, as in generate().
+            ignore_seed_count=True,
             require_complete_products=require_complete_products,
             preprocess_timeout=preprocess_timeout,
         )
