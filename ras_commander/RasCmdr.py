@@ -8513,6 +8513,26 @@ class RasCmdr:
                 raise ValueError(
                     f"{geometry_input.name} was compiled for another plan. Preprocess the plan again."
                 )
+            plans = getattr(project, "plan_df", None)
+            if plans is not None and {"plan_number", "Geom File", "Short Identifier"} <= set(plans.columns):
+                # The label is all .x## records; another plan with it is indistinguishable.
+                def suffix(value: Any) -> str:
+                    # "02" or "Project.g02" names the same geometry.
+                    match = re.search(r"(\d+)\s*$", str(value))
+                    return match.group(1).zfill(2) if match else ""
+
+                sharing = [
+                    suffix(row["plan_number"]) for _, row in plans.iterrows()
+                    if suffix(row["plan_number"]) != number
+                    and suffix(row["Geom File"]) == geometry
+                    and str(row["Short Identifier"]).strip() == short_id.strip()
+                ]
+                if sharing:
+                    raise ValueError(
+                        f"Plans {', '.join([number, *sharing])} share geometry {geometry} and the "
+                        f"short identifier {short_id.strip()!r}, so {geometry_input.name} cannot be "
+                        "tied to one plan. Give each plan a unique short identifier."
+                    )
             parameters = hdf.get("Plan Data/Plan Parameters")
             if parameters is None:
                 raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
@@ -9357,6 +9377,7 @@ class RasCmdr:
         if (
             isinstance(requested_cores, bool)
             or not isinstance(requested_cores, Number)
+            or not math.isfinite(requested_cores)
             or int(requested_cores) != requested_cores
             or int(requested_cores) < 1
         ):

@@ -266,6 +266,27 @@ def test_geometry_input_written_by_another_plan_is_rejected(project, solver, tmp
     assert _retained(tmp_path) == []
 
 
+def test_another_plan_with_the_same_label_and_geometry_is_rejected(project, solver, tmp_path):
+    """The .x## label cannot tell two plans with the same short identifier apart."""
+    import pandas as pd
+
+    project.plan_df = pd.DataFrame({
+        "plan_number": ["04", "05", "06"], "Geom File": ["02", "Demo.g02", "03"],
+        "Short Identifier": ["Demo ID", "Demo ID", "Demo ID"],
+    })
+    with pytest.raises(ValueError, match="Plans 04, 05 share geometry 02"):
+        _run(project, tmp_path)
+    assert _retained(tmp_path) == []
+    project.plan_df.loc[1, "Short Identifier"] = "Other ID"
+    assert _run(project, tmp_path).success
+
+
+@pytest.mark.parametrize("cores", [float("inf"), float("nan")])
+def test_non_finite_core_count_is_rejected(project, solver, tmp_path, cores):
+    with pytest.raises(ValueError, match="positive integer"):
+        _run(project, tmp_path, num_cores=cores)
+
+
 @pytest.mark.parametrize("name", ["Demo.b04", "Demo.x02"])
 def test_bundle_text_from_another_release_is_rejected(project, solver, tmp_path, name):
     path = project.project_folder / name
