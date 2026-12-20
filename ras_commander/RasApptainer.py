@@ -565,6 +565,12 @@ def validate_receipt(payload: Any) -> dict:
 # Transport (pluggable, mockable)
 # --------------------------------------------------------------------------
 
+def _keep_source_times(source: Path, destination: Path) -> None:
+    """Give ``destination`` the access and modification times of ``source``."""
+    stat = Path(source).stat()
+    os.utime(destination, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
 def _copy_keeping_times(source: Path, destination: Path) -> None:
     """Copy file bytes and keep the source access and modification times.
 
@@ -575,8 +581,7 @@ def _copy_keeping_times(source: Path, destination: Path) -> None:
     preparation job cannot update.
     """
     shutil.copyfile(source, destination)
-    stat = Path(source).stat()
-    os.utime(destination, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _keep_source_times(source, destination)
 
 
 @dataclass(frozen=True)
@@ -1604,7 +1609,7 @@ def _stage_gridded_dss_dependency(
         raise FileExistsError(f"Staged DSS filename collision: {staged_dss.name}")
     if sha256_file(source_dss) != dependency["source_sha256"]:
         raise RuntimeError("Gridded DSS dependency changed while the job was being rendered")
-    shutil.copyfile(source_dss, staged_dss)
+    _copy_keeping_times(source_dss, staged_dss)
     staged_sha256 = sha256_file(staged_dss)
     if staged_sha256 != dependency["source_sha256"]:
         raise RuntimeError("Staged gridded DSS hash does not match its source dependency")
@@ -1945,7 +1950,7 @@ class RasApptainer:
             data = source.read_bytes() if not binary else None
             if data is None:
                 # Large HDF / binary computed geometry: stream copy, never text-converted.
-                shutil.copyfile(source, inputs / name)
+                _copy_keeping_times(source, inputs / name)
             else:
                 (inputs / name).write_bytes(data.replace(b"\r\n", b"\n"))  # LF for Linux solver
         input_names = list(names)
@@ -1984,6 +1989,11 @@ class RasApptainer:
             )
             if problems:
                 raise InputCheckError(inputs / names[0], problems)
+        # The line-ending conversion above and the rebinding, DSS-output, and core-count edits
+        # all rewrite staged copies, so restore the source times only once staging is finished.
+        # HEC-RAS compares these times to decide whether preprocessor outputs are current.
+        for name in names:
+            _keep_source_times(project_folder / name, inputs / name)
         staged = {n: sha256_file(inputs / n) for n in input_names}
         (inputs / "SHA256SUMS").write_text(
             "".join(f"{staged[n]}  {n}\n" for n in sorted(input_names)), encoding="utf-8", newline="\n")

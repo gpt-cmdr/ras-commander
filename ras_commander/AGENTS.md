@@ -6,7 +6,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 
 - Parent guidance from the repository root `AGENTS.md` still applies.
 - This file adds library-local rules for code under `ras_commander/`.
-- Read a deeper `AGENTS.md` in a subpackage when the task is centered in `hdf/`, `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, or `gui/`.
+- Read a deeper `AGENTS.md` in a subpackage when the task is centered in `hdf/`, `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, or `ras8/`.
 
 ## Core Module Groups
 
@@ -15,6 +15,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - Plan execution: `RasCmdr`
 - Experimental Rust unsteady engine: `RasCmdr.compute_plan(engine="rust")` runs native preprocessing and then the opt-in fast-unsteady CLI through `RasFastUnsteady`. `RasFastUnsteady.check_bundle(plan_hdf, executable=None, execution_sidecar=None, timeout=60)` returns the CLI capabilities report for an existing preprocessed `.tmp.hdf` bundle (keep its `.b##` and `.x##` beside it) without running either solver; a refusal is returned with `verdict="refused"`, and invalid bundles or CLI errors raise. `RasValidate.compare_engines()` runs both engines on independent copies and reports parity. See `docs/user-guide/plan-execution.md`. Keep the CLI defaults (`--solver mkl`, one thread): in the 0.1.1-exp benchmark (`docs/native-engine.md#unsteady-thread-scaling`) every `--threads` value above 1 slowed the qualified SWE-ELM plans, and `--solver faer` is faster but L2 rather than L1.
 - Plan and model files: `RasPlan`, `RasMap`, `RasControl` (legacy COM execution, including exact Controller identity, blocking batch compute, and owned-process cleanup), `RasUnsteady` (includes BC CRUD: `delete_boundary()`; IC method selection: `get_initial_flow_method()`, `set_initial_flow_method()`, `get_prior_ws_filename()`, `set_prior_ws_filename()`; IC table: `get_initial_conditions()`, `set_initial_conditions()`, `validate_initial_flow_stations()`; Storage Area IC: `get_initial_storage_elevations()`, `set_initial_storage_elevation()`, `get_min_storage_elevations()`; IC from Output: `set_ic_from_output_profile()`; Non-Newtonian: `get_non_newtonian_method()`, `set_non_newtonian_method()`, `get_non_newtonian_concentration()`, `set_non_newtonian_concentration()`, `get_non_newtonian_shear()`, `set_non_newtonian_shear()`, `get_non_newtonian_herschel_bulkley()`, `set_non_newtonian_herschel_bulkley()`, `get_non_newtonian_clastic()`, `set_non_newtonian_clastic()`; Gate Openings: `get_gate_openings()`, `set_gate_openings()`; Groundwater Interflow: `get_groundwater_interflow()`, `set_groundwater_interflow()`; Navigation Dam: `get_navigation_dam()`, `set_navigation_dam()`; Rule Operations: `get_rules_bc()`, `set_rules_bc()`; Sediment Output: `get_sediment_output_variables()`, `set_sediment_output_variables()` — request optional per-cell 2D sediment outputs such as active-layer gradation, read back via `HdfResultsSediment`)
+- Experimental HEC-RAS 8 beta (HEC-RAS 2025): `ras8/` with `Ras8Install`, `Ras8Cli` (the only code that launches its executables), `Ras8Prj` / `init_ras8_project()`, `Ras8Cmdr`, `Ras8Results` and `Ras8Examples`. Not exported from the top level; supports one beta build. See `ras_commander/ras8/AGENTS.md` and `docs/user-guide/hec-ras-8-beta.md`.
 - Project projection: `RasMap.set_project_projection(projection, ras_object=None, rasmap_path=None, projection_filename=None, subfolder="Projection")` writes an ESRI `.prj` inside the project and points the `.rasmap` at it. It declares the CRS of the existing coordinates and does not transform geometry; `GeomProjection.reproject_model_geometry()` does. Pass a verified CRS, never a default, because `project_crs` is `None` when the evidence is missing or conflicts.
 - Validation framework: `RasValidation`
 - Uncertainty / ensembles: `RasPermutation` (parameter sweeps; `execute_and_summarize(workers=)` for distributed execution) and `RasMonteCarlo` (Monte Carlo uncertainty: `generate_samples()` LHS/truncnorm with a single threaded `default_rng`; `run_ensemble(workers=)` distributes plans across a remote fleet when workers are provided, falls back to local `compute_parallel()` otherwise; returns a `status_histogram` and excludes `completed_with_errors` unless `include_error_runs=True`; statistics entry points guard on `min_valid_fraction` (default 0.95); `convergence()` running-statistic stabilization check; `prediction_intervals()`/`confidence_intervals(interval_type=...)`; `make_*_apply_fn` for Manning's n / breach / flow-multiplier perturbation. Flow multiplier is a uniform peak+volume ordinate scaler, not an AEP sample. Morris/Sobol sensitivity is out of scope in this version.)
@@ -24,7 +25,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - Engine qualification and approvals: `RasEngineQualification` (per-project approvals for experimental engines; fast-mesh mesh validation; see root `AGENTS.md`, "Experimental Engines")
 - HDF access: `Hdf*` classes and `ras_commander/hdf/` (native engine backend, its environment variables `RAS_COMMANDER_FAST_HDF`, `RAS_COMMANDER_HDF_SESSION_CACHE`, `RAS_COMMANDER_FAST_TEXT` and the session rules: see `ras_commander/hdf/AGENTS.md`, "Native Backend")
 - USGS IC generation: `usgs/initial_conditions.py` (`generate_ic_from_usgs()`: auto-discover gauges, match to XS, generate IC table from USGS snapshot)
-- Domain subpackages: `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, `terrain/`, `subdomain/`
+- Domain subpackages: `geom/`, `remote/`, `usgs/`, `check/`, `dss/`, `fixit/`, `precip/`, `gui/`, `terrain/`, `subdomain/`, `ras8/` (experimental Ras8)
 - Gridded precipitation: `RasPrecipGrid` normalizes projected raster inputs;
   `PrecipCapabilities` and `RasUnsteady.get_gridded_precipitation_capabilities()`
   expose version/route evidence. Use `set_gridded_precipitation_geotiff()` or
@@ -146,6 +147,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 - USGS workflows: [ras_commander/usgs/AGENTS.md](usgs/AGENTS.md)
 - QA and repair flows: [ras_commander/check/AGENTS.md](check/AGENTS.md), [ras_commander/fixit/AGENTS.md](fixit/AGENTS.md)
 - DSS and precipitation helpers: [ras_commander/dss/AGENTS.md](dss/AGENTS.md), [ras_commander/precip/AGENTS.md](precip/AGENTS.md)
+- Ras8 (experimental): [ras_commander/ras8/AGENTS.md](ras8/AGENTS.md)
 - Optional ras2fim-2D FIM mapping (`RasFim`): [ras_commander/fim/AGENTS.md](fim/AGENTS.md)
 
 ## Update Discipline
