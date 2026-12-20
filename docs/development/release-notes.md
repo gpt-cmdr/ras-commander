@@ -7,7 +7,7 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### Unreleased
+### 0.128.0 — 2026-12-20
 
 - **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,
   computes and reads HEC-RAS 2025 beta projects (build 0.1.0.5048) through
@@ -208,7 +208,9 @@ alone does not identify a development checkout.
   `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
 - **Portable receipts list weirs that HEC-RAS raised during the run** in
   `compute_diagnostics["native_geometry_adjustments"]`.
-- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
+- `SCHEMA_VERSION` is `1.46`. The versions since 0.127.0 (`1.41`) include
+  `geometry_bc_line_blocks` and `hdf_bc_lines` (`1.44`), the Ras8 frames (`1.45`)
+  and the plan DSS export frames (`1.46`).
 
 - **Lost Manning's n overrides are reported for geometries with 2D structures.**
   HEC-RAS can rename land-cover classes such as `Shrub/Scrub` while it
@@ -219,6 +221,38 @@ alone does not identify a development checkout.
   `completion_contract["calibration_table"]`. These runs still succeed, with the
   status `not_qualified_for_structures`. Without structures, a lost override
   still fails the call.
+
+- **Multi-part 2D breaklines and refinement regions can be authored** in the
+  compiled geometry HDF, for example with `GeomMesh.set_breakline_parts()`.
+- **`GeomStorage` reads and writes the HEC-RAS 7.x `2D Locked` key** through the
+  `locked` setting of `get_2d_flow_area_settings()` and
+  `set_2d_flow_area_settings()`.
+- **`HdfBase.compare_geometry_hdfs()` compares two compiled geometry HDFs** and
+  reports the first difference.
+- **`RasCmdr.compute_plan(acknowledge_bridge_reprocess=True)`** answers the
+  HEC-RAS 7.0.2 bridge-reprocess notice and records the result. The default is
+  unchanged.
+
+- **Geometry and mesh fixes.**
+    - A failed automatic perimeter repair in `GeomMesh.generate()` restores the
+      geometry text and HDF.
+    - The compiled-mesh consistency check detects changed coordinates, not only
+      changed counts.
+    - Preprocessing accepts a rewritten Manning's n calibration table when every
+      override value is intact, and still fails when one is lost.
+    - Classification parameters set to the unset value `-9999` save and read back.
+    - HEC-RAS 5.0.3 geometry HDFs that hold both cross-section layouts are read
+      instead of returning no cross sections.
+
+- **Execution and staging fixes.**
+    - The HEC-RAS version is read only from version folders, so an unrelated
+      folder such as `hecras-0.2.5` is no longer taken for a release.
+    - Plan `Simulation Date=` times written as `HH:MM` are accepted.
+    - The HEC-RAS 2D bridge rating-curve extrapolation banner is a warning, not a
+      failed run.
+    - `RasApptainer` staging and SSH transfers keep file modification times.
+    - `RasPreprocess.preprocess_plan()` fails promptly when the process list stays
+      unreadable, and a blocked single-plan restore names the blocking processes.
 
 ### 0.127.0 — 2026-12-14
 
