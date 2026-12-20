@@ -268,6 +268,10 @@ separately. `max_runtime` sets a limit in seconds for each operation; there is
 no default limit. The flow file's DSS output path must be inside the model
 folder.
 
+fast-precompute 0.1.0 accepts only plan files it has qualified by fingerprint.
+The pre-compute stage sets one core in its copy of the plan, which can change
+that fingerprint, so expect a `refused` receipt from it for now.
+
 ### Receipt status
 
 The receipt uses its own strict comparison of every HDF object, type, shape,
