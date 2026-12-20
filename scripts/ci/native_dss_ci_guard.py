@@ -1,7 +1,7 @@
 """CI guards for the native DSS engine job (.github/workflows/native-dss.yml).
 
 ``python scripts/ci/native_dss_ci_guard.py engine``
-    Fails unless ras-commander-fast-dss is installed at 0.1.2 or later (below 0.2),
+    Fails unless ras-commander-fast-dss is installed at 0.3.0 or later (below 0.4),
     imports, advertises the features the wrappers use, and RasDss reports it.
 
 ``python scripts/ci/native_dss_ci_guard.py junit REPORT.xml [--min-passed N] [--java]``
@@ -52,8 +52,8 @@ def _version_tuple(text: str):
 
 def check_engine() -> int:
     version = importlib.metadata.version("ras-commander-fast-dss")
-    if not (0, 1, 2) <= _version_tuple(version) < (0, 2, 0):
-        print(f"ras-commander-fast-dss {version} is outside >=0.1.2,<0.2")
+    if not (0, 3, 0) <= _version_tuple(version) < (0, 4, 0):
+        print(f"ras-commander-fast-dss {version} is outside >=0.3.0,<0.4")
         return 1
     import ras_commander_fast_dss as engine
     from ras_commander import RasDss

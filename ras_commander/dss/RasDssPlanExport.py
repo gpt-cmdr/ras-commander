@@ -29,7 +29,7 @@ Behaviour contract of ``export``:
   and same-F records this export does not produce are never touched or pruned;
 * a series already in the file is replaced, not merged, so a shorter re-run
   leaves none of the earlier run's values behind. This needs an engine with the
-  ``write_ts_replace_mode`` feature; with an older one the export of an existing
+  ``write_ts_replace_mode`` feature (0.3.0 or later); with an older one the export of an existing
   series is refused. A series the file does not hold yet needs no such feature;
 * stored blocks of an exported series that the new run does not reach (an
   earlier run in other months) are refused, or kept and reported with
@@ -88,7 +88,7 @@ _VERIFIED_DSS_VERSIONS = (6,)
 
 FAMILIES = ("xs_hydrograph",)
 
-#: ras-commander-fast-dss FEATURES flag for ``write_batch(mode="replace")``.
+#: ras-commander-fast-dss FEATURES flag for ``write_batch(mode="replace")`` (0.3.0 and later).
 REPLACE_FEATURE = "write_ts_replace_mode"
 
 COMPARISON_COLUMNS = [
@@ -294,8 +294,8 @@ class RasDssPlanExport:
 
         DSS stores a regular series in blocks (one month for hourly data, one day
         for data finer than 15 minutes). Every block the export writes holds this
-        run's values only. That needs ras-commander-fast-dss with the
-        ``write_ts_replace_mode`` feature when the file already holds the series;
+        run's values only. That needs ras-commander-fast-dss 0.3.0 or later (the
+        ``write_ts_replace_mode`` feature) when the file already holds the series;
         the merge of older engines would keep the earlier run's values after the
         end of a shorter run, so the export is refused instead.
 
@@ -366,7 +366,7 @@ class RasDssPlanExport:
                     f"(first: {stored[0]}), and the installed ras-commander-fast-dss cannot replace "
                     f"them (feature {REPLACE_FEATURE!r} is not in ras_commander_fast_dss.FEATURES). "
                     "Its merge would keep an earlier run's values beyond this run's end. Nothing was "
-                    "written. Upgrade ras-commander-fast-dss to a release with this feature, or export "
+                    "written. Upgrade with 'pip install -U ras-commander-fast-dss' (0.3.0 includes it), or export "
                     "into a copy of the DSS file that does not hold this plan's records."
                 )
             if stored:

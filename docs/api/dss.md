@@ -364,8 +364,8 @@ run-folder copy, writes only the plan's own F part (the plan Short Identifier), 
 deletes a record, and refuses a locked file.
 
 A series the file already holds is replaced, so a shorter re-run leaves none of the earlier
-run's values in the blocks it writes. This needs a ras-commander-fast-dss release that lists
-`write_ts_replace_mode` in `FEATURES`. Older engines can only merge, so `export` raises
+run's values in the blocks it writes. This needs ras-commander-fast-dss 0.3.0 or later, which
+lists `write_ts_replace_mode` in `FEATURES`. Older engines can only merge, so `export` raises
 `DssCapabilityError` and writes nothing; a series the file does not hold yet exports on either.
 If the file also holds blocks that the new run does not reach, such as the later months of a
 longer run, `export` raises `ValueError`. Pass `keep_other_blocks=True` to keep those blocks;

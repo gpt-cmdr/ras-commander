@@ -16,7 +16,7 @@ This file is the canonical local instruction file for `ras_commander/dss/`.
   with FAST-DSS `write_batch` into an existing run-folder DSS copy (opt-in, never creates a
   file, writes the plan Short Identifier F part only, never prunes, refuses a locked file and
   unmeasured DSS versions). A series already in the file is written with `mode="replace"`
-  (feature `write_ts_replace_mode`) and refused without it, because a merge keeps the tail of a
+  (feature `write_ts_replace_mode`, engine 0.3.0) and refused without it, because a merge keeps the tail of a
   longer earlier run. Replace mode does not touch other blocks of the series, so those are
   refused too unless `keep_other_blocks=True`. Keep both checks. It contains no DSS encoder or format code. This
   release derives 1D cross-section `STAGE`/`FLOW` only; `compare_native()` lists every other
@@ -139,10 +139,10 @@ This file is the canonical local instruction file for `ras_commander/dss/`.
 
 - `pyjnius` and Java are optional runtime prerequisites and should fail with clear installation guidance when missing.
 - `ras_commander_fast_dss` (distribution `ras-commander-fast-dss`, on PyPI from
-  0.1.0) is optional. `setup.py` requests `ras-commander-fast-dss>=0.1.2,<0.2` in the
+  0.1.0) is requested by `setup.py` as `ras-commander-fast-dss>=0.3.0,<0.4` in the
   `dss`, `dss-native` and `all` extras, with a marker limited to the published
-  CPython abi3 wheel platforms (Windows AMD64, Linux x86_64/aarch64; 0.1.2 has no
-  macOS wheels, so Darwin is excluded and macOS builds from the sdist); never make
+  CPython abi3 wheel platforms (Windows AMD64, Linux x86_64/aarch64 and, from 0.3.0,
+  macOS arm64/x86_64); never make
   it a core dependency while `java` is the default. `RasDss.repair` wraps the
   engine's `repair` (gated on the `repair_copy_out` feature, on every backend).
   The `dss-native` extra also keeps pydsstools for

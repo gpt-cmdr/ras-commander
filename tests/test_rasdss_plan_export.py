@@ -237,44 +237,10 @@ def test_other_f_parts_untouched_and_stale_same_f_kept(tmp_path):
 
 
 @pytest.fixture
-def replace_engine(monkeypatch):
-    """An engine with ``write_batch(mode="replace")``: the installed one when it has the feature.
-
-    No release has it yet. Until then this emulates its documented result with the
-    installed engine: every block a series touches is written whole, with missing
-    values outside the new series, and no other block changes. It checks the
-    exporter's use of the mode, not the engine's implementation.
-    """
-    if native_feature(REPLACE_FEATURE):
-        return "installed"
-    merge = fd.write_batch
-
-    def write_batch(dss_file, records, *, version=7, mode=None, **kwargs):
-        records = list(records)
-        if mode == "replace" and len(_blocks(dss_file)):
-            scratch = Path(dss_file).with_suffix(".emulated")
-            fd.create(scratch, version=version)
-            merge(scratch, records, version=version)
-            epoch = np.datetime64("1899-12-31T00:00:00", "s")  # HEC seconds count from here
-            whole = []
-            for record in records:
-                key = record["pathname"].upper().split("/")
-                parts = [_read(scratch, p) for p in _blocks(scratch)
-                         if p.upper().split("/")[1:4] + p.upper().split("/")[5:] == key[1:4] + key[5:]]
-                times = np.sort(np.concatenate([p["times"] for p in parts]))
-                stamps = epoch + times.astype("timedelta64[s]")
-                values = np.full(len(stamps), np.nan, np.float32)
-                at = np.searchsorted(stamps, record["times"])
-                assert np.array_equal(stamps[at], record["times"])
-                values[at] = record["values"]
-                whole.append({**record, "times": stamps, "values": values})
-            scratch.unlink()
-            records = whole
-        return merge(dss_file, records, version=version, **kwargs)
-
-    monkeypatch.setattr(fd, "write_batch", write_batch)
-    monkeypatch.setattr(fd, "FEATURES", frozenset(fd.FEATURES) | {REPLACE_FEATURE})
-    return "emulated"
+def replace_engine():
+    """The installed engine, when it has ``write_batch(mode="replace")`` (0.3.0 and later)."""
+    if not native_feature(REPLACE_FEATURE):
+        pytest.skip("ras-commander-fast-dss without write_ts_replace_mode (older than 0.3.0)")
 
 
 @pytest.fixture

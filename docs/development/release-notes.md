@@ -9,13 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
-- **`RasDssPlanExport` writes plan HDF hydrographs to the plan's DSS file.**
-  It derives 1D cross-section `STAGE` and `FLOW` series and writes them into an
-  existing DSS file on request only. A series already in the file is replaced,
-  which needs a ras-commander-fast-dss release with the
-  `write_ts_replace_mode` feature; with an older engine that export is refused
-  and nothing is written. `compare_native()` compares the records with a native
-  DSS file.
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
@@ -48,10 +48,23 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **`RasDssPlanExport` writes plan HDF hydrographs to the plan's DSS file.**
+  It derives 1D cross-section `STAGE` and `FLOW` series and writes them into an
+  existing DSS file on request only. A series already in the file is replaced,
+  which needs ras-commander-fast-dss 0.3.0; with an older engine that export is
+  refused and nothing is written. `compare_native()` compares the records with
+  a native DSS file. The DSS extras now request
+  `ras-commander-fast-dss>=0.3.0,<0.4`, also on macOS arm64 and x86_64.
+
 - **A one-point breakline stub outside a 2D area no longer fails that
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
 
 - **The Controller watchdog no longer refuses a run on a loaded host.**
   `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to

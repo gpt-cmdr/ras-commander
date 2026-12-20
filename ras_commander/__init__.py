@@ -351,6 +351,7 @@ _LAZY_EXPORTS = {
             'HdfResultsPlot', 'HdfFluvialPluvial', 'HdfBenefitAreas',
             'HdfChannelCapacity', 'HdfResultsAnalysis', 'HdfProject',
             'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
+            'GeometryHdfComparison', 'GeometryHdfDifference',
         )
     },
 }
@@ -600,6 +601,7 @@ __all__ = [
     'HdfPipe', 'HdfInfiltration', 'HdfLandCover', 'HdfHydraulicTables', 'HdfResultsBreach', 'RasBreach',
     'HdfBenefitAreas', 'HdfChannelCapacity', 'HdfResultsAnalysis',
     'HdfSlim', 'HdfSlimPolicy', 'HdfSlimError',
+    'GeometryHdfComparison', 'GeometryHdfDifference',
 
     # Plotting functionality
     'HdfPlot', 'HdfResultsPlot',
