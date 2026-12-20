@@ -1107,6 +1107,22 @@ Run from an interactive Windows session if a user needs to dismiss dialogs.
 For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
 blocks HEC-RAS.
 
+HEC-RAS reports some fatal input errors, such as a missing boundary DSS file, in
+its own error form instead of a message box, and does not continue when the form
+is closed. The watchdog recognizes such a form in this run's processes, also in
+session 0, and `compute_plan()` then cancels the plan:
+
+```python
+details = result.execution_details
+if details["failure_type"] == "RasBlockingDialogError":
+    for dialog in details["blocking_dialogs"]:
+        print(dialog["title"], dialog["body"])
+```
+
+`details["dialog_watchdog"]` records whether the watchdog was `requested` and
+`active`, and the `reason` when it was not. Without `pywin32` the plan is still
+launched with a warning, and an error form then blocks it until `max_runtime`.
+
 Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
 that the geometry preprocessor will be rerun to create the internal bridge
 curves. Pass `acknowledge_bridge_reprocess=True` to `compute_plan()`,

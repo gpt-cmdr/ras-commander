@@ -132,6 +132,13 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   those groups without deleting anything. Keep this guard on any new geometry-HDF delete path.
 - Be conservative with `max_workers * num_cores` when parallelizing runs.
 - Remote execution details live in [ras_commander/remote/AGENTS.md](remote/AGENTS.md).
+- `DialogWatchdog` inspects VB6 error forms only for registered PIDs and their
+  identity-verified descendants. `classify_ras_dialog()` decides which forms
+  block a run, `get_blocking_errors()` returns the recorded ones, and
+  `compute_plan()` cancels the plan with `failure_type="RasBlockingDialogError"`.
+  Never widen form dismissal to auto-discovered `Ras.exe` processes. In a
+  non-interactive session `_form_is_shown()` uses the form's own `WS_VISIBLE`
+  style, because `IsWindowVisible` is False for every window there.
 
 ## Testing Rules
 
