@@ -1,18 +1,22 @@
 ---
 title: Experimental Rust Geometry Preprocessing
-description: Run the experimental Rust geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
+description: Run the experimental opt-in Rust geometry preprocessor (fast-preprocess) and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
+social_image: assets/ras-commander-fast-preprocess_social.png
+social_image_alt: "RAS Commander Fast-Preprocess: Experimental Rust Geometry Preprocessor (Opt-In)"
 ---
 # Experimental Rust geometry preprocessing
 
-!!! warning "Experimental: qualify it on your model first"
-    The Rust geometry preprocessor is **experimental**. It is not a drop-in
-    replacement for native HEC-RAS preprocessing. Before any production use,
-    run `GeomPreprocessor.validate_rust_equivalence()` on your own model and
-    keep its report. That comparison is the preferred way to qualify the
-    experimental workflow. A result on one model, engine build or HEC-RAS
-    version does not qualify another. Equivalent property tables are not a
-    hydraulic review. The engine and every workflow on this page are
-    **not for regulatory use**.
+<p align="center"><img src="../../assets/ras-commander-fast-preprocess_logo.svg" alt="RAS Commander Fast-Preprocess: Experimental Rust Geometry Preprocessor (Opt-In)" width="450"></p>
+
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    The Rust geometry preprocessor (`fast-preprocess`) is **experimental** and strictly
+    **opt-in** — native HEC-RAS remains the default geometry preprocessor. It is not a
+    drop-in replacement for native HEC-RAS preprocessing. Run
+    `GeomPreprocessor.validate_rust_equivalence()` on your own model and inspect its
+    report so you can decide whether its outputs are fit for your **research and
+    non-regulatory** uses. A result on one model, engine build, or HEC-RAS version does
+    not qualify another. Equivalent property tables are not a hydraulic review. The
+    engine and every workflow on this page are **not for regulatory use**.
 
 RAS Commander can run an external Rust engine, `ras-preprocess`, that
 computes the 2D flow-area property tables native HEC-RAS 7.0.1 and 7.0.2

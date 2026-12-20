@@ -232,7 +232,21 @@ nav:
       - Architecture: https://rascommander.info/fasthdf/architecture/
       - Developer Documentation: https://rascommander.info/fasthdf/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-hdf
-    - Experimental Geometry Preprocessor: user-guide/experimental-rust-geometry-preprocessing.md
+    - Experimental Geometry Preprocessor (fast-preprocess):
+      - Overview & Benchmarks: https://rascommander.info/ras/native-engine/#preprocess-engine
+      - User Guide & Equivalence Harness: user-guide/experimental-rust-geometry-preprocessing.md
+      - Developer Documentation: https://rascommander.info/fastpreprocess/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-preprocess
+      - Package (PyPI): https://pypi.org/project/ras-commander-fast-preprocess/
+    - Experimental Plan Pre-Compute (fast-precompute):
+      - Overview & Scope: https://rascommander.info/ras/native-engine/#precompute-engine
+      - Developer Documentation: https://rascommander.info/fastprecompute/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-precompute
+    - Experimental Unsteady Engine (fast-unsteady):
+      - Overview & L1/L2 Harness: https://rascommander.info/ras/native-engine/#unsteady-engine
+      - Compare Native vs. Rust (RasValidate): https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine
+      - Developer Documentation: https://rascommander.info/fastunsteady/
+      - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-unsteady
     - Mapping Engine:
       - Guide: native-mapping-engine.md
       - Performance and Qualification: https://rascommander.info/ras/development/fim-mapping-performance/

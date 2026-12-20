@@ -28,12 +28,23 @@ fails and the overall result reports failure.
 
 ## Compare a plan with the Rust unsteady engine
 
+<p align="center"><img src="../../assets/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
+
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    `fast-unsteady` is **experimental** and strictly **opt-in** — native HEC-RAS
+    (`engine="native"`) stays the default solver. Use `RasValidate.compare_engines()`
+    below to run native HEC-RAS and `fast-unsteady` side by side on your own plan and
+    grade the result (**L1**, **L2**, **L3**, or **other / not at parity / refused**) so
+    you can decide whether its outputs are useful for your **research and non-regulatory**
+    work. Floodplain studies, permits, and regulatory submittals must use official HEC-RAS.
+
 The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
 bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
 installation and a compatible `fast-unsteady` CLI with the `capabilities` and
 `solve` commands. The CLI routes each plan by its content: 1D
 finite-difference, 1D finite-volume (including bridges and culverts), 2D
-diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
+diffusion wave, 2D SWE-ELM, 2D SWE-LIA (qualified one-area structure-free plans
+in `0.2.0-exp`), and 1D finite-difference reaches coupled to one 2D
 diffusion-wave area through lateral structures. The CLI reports supported
 features and refusals for the specific bundle; see
 [Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
@@ -118,9 +129,14 @@ print(comparison.parity_level, comparison.report_path)
 
 | Level | Criterion |
 |---|---|
-| L1 | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
-| L2 | Max absolute water surface elevation difference ≤ 0.01 ft. For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
-| L3 | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+| **L1** | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
+| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| **L3** | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+| **Other** (`not_at_parity` / `refused`) | `comparison.parity_level` is `None`. Either differences exceed the L1/L2/L3 bounds (detailed per dataset in `report.md` and `report.json`) or the scope guard refused an unsupported feature before writing output. |
+
+Use `comparison.status`, `comparison.parity_level`, and the retained `report.md`
+(timings plus worst per-dataset deltas) to decide whether `fast-unsteady` outputs
+are fit for your **research or non-regulatory** workflow.
 
 For Intel libm parity mode, pass `intel_libm=Path(...)` pointing at the native
 installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commander

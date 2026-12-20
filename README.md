@@ -96,6 +96,47 @@ data by default. Install it with `pip install "ras-commander[fast-mesh]"` (publi
 [gpt-cmdr/ras-commander-fast-mesh](https://github.com/gpt-cmdr/ras-commander-fast-mesh)). See
 [Mesh engine (fast-mesh)](https://rascommander.info/ras/native-engine/#mesh-engine).
 
+## Experimental Rust compute engines (opt-in only)
+
+> **Experimental · Opt-In Only · Not for Regulatory Use.** Native HEC-RAS remains the
+> default for every compute stage. These three independent open-source Rust engines are
+> strictly **opt-in**, refuse unsupported features fail-closed, and are **not for
+> regulatory use** (FEMA studies, permitting, or certification must use official HEC-RAS).
+
+| Stage | Engine | Purpose & Docs |
+|---|---|---|
+| Stage 1 · Geometry preprocessing | [**`fast-preprocess`**](https://github.com/gpt-cmdr/ras-commander-fast-preprocess) (`0.2.0`) | Computes 2D/SA+2D/1D/pipe geometry property tables and standalone `build-hdf`. Opt-in via `GeomPreprocessor` / `RasCmdr.compute_plan(preprocess_engine="rust")`; qualify with `GeomPreprocessor.validate_rust_equivalence()`. [Engine docs](https://rascommander.info/fastpreprocess/) · [User guide](https://rascommander.info/ras/native-engine/#preprocess-engine) |
+| Stage 2 · Plan pre-compute | [**`fast-precompute`**](https://github.com/gpt-cmdr/ras-commander-fast-precompute) (`0.1.0`) | Reproduces HEC-RAS "Completing Geometry, Flow and Plan" (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) for qualified fingerprinted plans; refuses unqualified/modified inputs before writing anything. [Engine docs](https://rascommander.info/fastprecompute/) · [Overview](https://rascommander.info/ras/native-engine/#precompute-engine) |
+| Stage 3 · Unsteady solve | [**`fast-unsteady`**](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) (`0.2.0-exp`) | Solves qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans from a pre-solve bundle. Opt-in via `RasCmdr.compute_plan(engine="rust")`. [Engine docs](https://rascommander.info/fastunsteady/) · [Overview](https://rascommander.info/ras/native-engine/#unsteady-engine) |
+
+**Compare native vs. `fast-unsteady` before relying on outputs:** RAS Commander wraps
+`fast-unsteady`'s comparison harness (`harness/compare.py`) in `RasValidate.compare_engines()`,
+running official HEC-RAS and `fast-unsteady` side by side on separate project copies and grading
+the result **L1** (bitwise exact), **L2** (within 0.01 ft WSE plus flow/volume checks), **L3**
+(statistical noise floor), or **other** (`not_at_parity` / `refused`) with a retained Markdown
+and JSON report so engineers can decide whether outputs are fit for their **research and
+non-regulatory** work:
+
+```python
+from pathlib import Path
+from ras_commander import RasValidate, init_ras_project
+
+project = init_ras_project(Path("models/JunctionHydraulics"), "7.0.2")
+comparison = RasValidate.compare_engines(
+    "04",
+    ras_object=project,
+    rust_executable=Path("tools/fast-unsteady.exe"),
+    compare_script=Path("tools/fast-unsteady/harness/compare.py"),
+    output_folder=Path("runs/junction-parity"),
+    num_cores=1,
+)
+print(comparison.status, comparison.parity_level, comparison.report_path)
+```
+
+See [Native Rust Engines](https://rascommander.info/ras/native-engine/),
+[Native Engine Compatibility](https://rascommander.info/ras/engine-compatibility/), and
+[Compare a plan with the Rust unsteady engine](https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine).
+
 ## Docker, Slurm, and Apptainer
 
 Use `RasDocker` for Wine preprocessing and native Linux unsteady computation
