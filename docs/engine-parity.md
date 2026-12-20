@@ -1,20 +1,33 @@
 ---
 title: Engine Parity by Model
-description: Every published HEC-RAS model on which RAS Commander's native Rust engines (fast-mesh, fast-preprocess and fast-unsteady) have been compared with native HEC-RAS, with the parity result each engine's repository records.
+description: Every published HEC-RAS model on which RAS Commander's native Rust engines (fast-mesh, fast-preprocess, fast-precompute, and fast-unsteady) have been compared with native HEC-RAS, with the parity result each engine's repository records.
 ---
 # Engine parity by model
 
-This page lists every HEC-RAS model that the engine repositories of fast-mesh,
-fast-preprocess and fast-unsteady record a comparison against native HEC-RAS
-for, and the result each repository states. It complements the feature-level
+This page lists the HEC-RAS models that the engine repositories of `fast-mesh`,
+`fast-preprocess`, and `fast-unsteady` record a comparison against native HEC-RAS
+for, and summarizes Stage 2 (`fast-precompute`). It complements the feature-level
 [Native Engine Compatibility](engine-compatibility.md) page. Each engine is an
 independent open-source project; none is HEC software, and none is reviewed or
-endorsed by HEC.
+endorsed by HEC. **`fast-preprocess`, `fast-precompute`, and `fast-unsteady` are
+experimental, opt-in only, and not for regulatory use.**
 
 Parity on these published models does not establish parity on your model.
 Compare each model with native HEC-RAS before relying on an engine, using the
-engine's own check: `RasEngineQualification.validate_mesh`,
-`GeomPreprocessor.validate_rust_equivalence` or `RasValidate.compare_engines`.
+engine's own comparison harness: `RasEngineQualification.validate_mesh`,
+`GeomPreprocessor.validate_rust_equivalence`, or `RasValidate.compare_engines`
+(which grades a native HEC-RAS vs. `fast-unsteady` run **L1**, **L2**, **L3**,
+or **other** — `not_at_parity` / `refused` — so engineers can decide whether the
+outputs are useful for their **research and non-regulatory** work).
+
+For **Stage 2 (`fast-precompute 0.1.0`, experimental, opt-in)**, qualification is
+tracked per fingerprinted plan in its own repository
+([`docs/equivalence.md`](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/equivalence.md)
+and [`docs/stock-702-plans.md`](https://github.com/gpt-cmdr/ras-commander-fast-precompute/blob/main/docs/stock-702-plans.md)):
+90 of 92 registered HEC-RAS 7.0.2 example plans pass (88 bitwise, 2 equivalent under
+a scoped allowlist), 11 of 11 `BaldEagleCrkMulti2D` one-core stock plans are
+equivalent on Windows, plus Klawitter `p01`, USGS Toro Negro Lower `p08` & Siletz `p08`,
+and FEMA eBFE Amite `WA2 p01` / `WA3 p01`. See [Plan pre-compute engine](native-engine.md#precompute-engine).
 
 ## How to read the table
 
