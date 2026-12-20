@@ -67,6 +67,9 @@ CORE_DEPENDENCIES = [
     'pandas',
     f'{FAST_HDF_REQUIREMENT}; {FAST_HDF_WHEEL_MARKER}',
     f'{TAUDEM_FAST_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
+    # RasDss.backend "auto" (the default) uses FAST-DSS when it is installed and ready,
+    # otherwise the Java backend.
+    FAST_DSS_DEPENDENCY,
 ]
 
 COMPUTE_DEPENDENCIES = [
@@ -273,13 +276,14 @@ setup(
         # polyline profile queries for velocity, WSE, flow, time-series,
         # pipe-network, and plan-difference renderers (Windows HEC-RAS install required)
         'mesh': ['pythonnet>=3.0.5'],
-        # DSS file operations. The default "java" backend needs pyjnius and a
-        # Java JRE/JDK 8+; the optional native engine (FAST-DSS) serves the
-        # "native" and "shadow" backends without Java.
+        # DSS file operations. FAST-DSS (a core dependency) serves the default
+        # "auto"/"native" backend. This extra adds pyjnius for the "java" and
+        # "shadow" backends, which also need a Java JRE/JDK 8+.
         'dss': ['pyjnius', FAST_DSS_DEPENDENCY],
         # pydsstools writes NumPy grids directly to DSS7 for
         # write_precip_grid_arrays on the "java" backend; FAST-DSS serves the
-        # "native" backend.
+        # "native" backend with affine and pyproj. pydsstools 3.1.0 needs NumPy<2
+        # on CPython 3.10-3.12, so it stays in this opt-in extra.
         'dss-native': ['pydsstools>=3.1.0,<4', 'pyproj', 'affine',
                        FAST_DSS_DEPENDENCY],
         # Everything (all optional dependencies)

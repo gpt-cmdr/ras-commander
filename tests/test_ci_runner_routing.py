@@ -100,6 +100,8 @@ def test_pull_request_jobs_do_not_execute_fork_code_locally(workflow):
 
 def test_dss_coverage_and_release_authorization_are_retained():
     dss = (WORKFLOWS / "native-dss.yml").read_text(encoding="utf-8")
+    assert len(re.findall(r"backend: default", dss)) == 2
+    assert "engine $expect" in dss and "--expect-backend auto" in dss
     assert len(re.findall(r"backend: native", dss)) == 2
     assert len(re.findall(r"backend: shadow", dss)) == 1
     assert "- os: linux" in dss and "- os: windows" in dss

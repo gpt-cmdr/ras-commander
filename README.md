@@ -292,7 +292,7 @@ Install only what you need using pip extras:
 | `gui` | GUI automation & screenshots (Pillow) | `pip install ras-commander[gui]` |
 | `usgs` | USGS gauge data (dataretrieval) | `pip install ras-commander[usgs]` |
 | `notebooks` | Example notebook deps (rasterio, pyproj, aiohttp, dataretrieval) | `pip install ras-commander[notebooks]` |
-| `dss` | DSS file operations (pyjnius; requires Java JRE/JDK 8+) | `pip install ras-commander[dss]` |
+| `dss` | Java backend for DSS (pyjnius; requires Java JRE/JDK 8+). The default native DSS engine, `ras-commander-fast-dss`, is a core dependency on Windows x64, Linux and macOS | `pip install ras-commander[dss]` |
 | `fast-mesh` | Released, opt-in Rust 2D mesh engine (`ras-commander-fast-mesh>=0.1.1,<0.2`, Windows x64 and Linux x86_64 wheels; HEC-RAS remains default) | `pip install "ras-commander[fast-mesh]"` |
 | `precip-huc12` | HUC12 watershed boundaries (pygeohydro) | `pip install ras-commander[precip-huc12]` |
 
