@@ -351,7 +351,9 @@ The solver reads the settings, geometry and event conditions inside the bundle.
 The call refuses a bundle that is older than the plan, geometry or flow text
 file, names another geometry or flow file, or holds a `.x##` file written for
 another plan. Preprocess the plan again in these cases. Changes to other inputs,
-such as DSS records or the geometry HDF, are not detected.
+such as DSS records or the geometry HDF, are not detected. The source is not
+locked during the copy: a HEC-RAS launch that starts and finishes within the copy
+and restores the project file with its original modification time is not detected.
 
 | Situation | Outcome |
 |---|---|
