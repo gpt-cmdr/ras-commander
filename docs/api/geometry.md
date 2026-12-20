@@ -771,7 +771,9 @@ targets `fim-hecras-wine:6.6-clb-v8`.
 
 - `get_bc_lines(geom_file)` - Read BC line identities and vertices from geometry text
 - `add_bc_lines(geom_file, lines, replace_existing=False)` - Add or upsert named geometry lines
+- `inspect_bc_line_blocks(geom_file)` - Strict inventory that also reports BC lines with no associated area
 - `delete_bc_line(geom_file, name)` - Delete a named geometry line
+- `delete_unassigned_bc_lines(geom_file, names, *, source_geometry, expected_geometry_sha256, active_boundary_names)` - Remove unassigned lines from a verified clone; see [Geometry operations](../user-guide/geometry-operations.md#inspect-and-remove-unassigned-boundary-condition-lines)
 - `rename_bc_line(geom_file, old_name, new_name)` - Rename a geometry line
 - `replace_bc_lines(...)` - Replace all target-area lines and supplied unsteady references
 - `set_bc_line_types(geom_file, line_types, *, hecras_dir=None, expected_geometry_sha256=None)` - Persist explicit `Internal`/`External` classifications in a current compiled geometry through native RAS Mapper APIs. Supply exact BC names and types from the authored placement; lines not named keep their current type. The method requires matching text/HDF BC identities and coordinates, retains a sibling HDF backup, and returns before/after hashes and `lines`, one type decision per compiled line (unnamed lines included, unchanged). It uses an isolated process with HEC-RAS's bundled HDF5; it does not edit BC coordinates or forcing. Re-run geometry preprocessing after a type changes to rebuild connectivity.
@@ -1197,6 +1199,16 @@ lists missing or malformed required products; the corresponding reason is
 `GEOMETRY_PRODUCTS_INCOMPLETE`. Both lists default to empty.
 `completion_contract` records the contract version, text hash, area counts,
 preservation/completeness decisions, invalidated tables and backup path.
+HEC-RAS can rewrite the land-cover Manning's n `Calibration Table` while it
+preprocesses. The contract compares override values by class and column, where
+NaN means no override. It accepts a dropped blank-name row, reordered rows,
+class names with `/` or `\` replaced by `-`, and added all-NaN rows, and records
+them in `completion_contract["calibration_table"]`. A removed named class, or a
+changed, lost or added base or regional override, fails with the reason in
+`calibration_table["issues"]`.
+Classes whose names collide after that replacement are compared by exact name
+and never merged. A table that existed before and is absent afterwards is
+reported as both a changed input and a missing product.
 It also records `lifecycle_verified` and `plan_restored`, both false until
 normal launcher/writer completion and exact original-plan restoration are
 positively established. Disabling restoration leaves `plan_restored=false`.
@@ -1584,8 +1596,10 @@ with the other `GeomPreprocessor` methods above.
       heading_level: 3
       show_source: false
       members:
+        - inspect_bc_line_blocks
         - add_bc_lines
         - delete_bc_line
+        - delete_unassigned_bc_lines
         - rename_bc_line
         - replace_bc_lines
         - set_bc_line_types

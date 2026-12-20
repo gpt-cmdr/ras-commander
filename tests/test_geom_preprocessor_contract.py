@@ -29,8 +29,9 @@ def calibration_case(tmp_path, before, after, dtype=CALIBRATION_DTYPE):
         hdf.create_dataset(CALIBRATION, data=np.array(before, dtype=dtype))
     captured = snapshot(text, path)
     expected["inputs"] = captured["inputs"]
-    if "calibration_skeleton_dtype" in captured:
-        expected["calibration_skeleton_dtype"] = captured["calibration_skeleton_dtype"]
+    for key in ("calibration_skeleton_dtype", "calibration_table"):
+        if key in captured:
+            expected[key] = captured[key]
     with h5py.File(path, "r+") as hdf:
         del hdf[CALIBRATION]
         if after is not None:
@@ -78,11 +79,13 @@ def test_regional_calibration_override_is_preserved_exactly(tmp_path, after):
 
 
 @pytest.mark.synthetic_hdf_layout
-def test_authored_calibration_row_order_stays_strict(tmp_path):
-    """Keep exact row-order protection for authored calibration tables."""
+def test_authored_calibration_row_order_is_not_an_override_change(tmp_path):
+    """Accept and report reordered rows that keep every class value."""
     before = [(b"Water", 0.03), (b"Forest", 0.08)]
-    changed, _, _ = calibration_case(tmp_path, before, before[::-1])
-    assert CALIBRATION in changed
+    changed, missing, evidence = calibration_case(tmp_path, before, before[::-1])
+    assert not changed and not missing
+    assert evidence["calibration_table"]["status"] == "equivalent_rewrite"
+    assert evidence["calibration_table"]["rows_reordered"]
 
 
 @pytest.mark.synthetic_hdf_layout
@@ -105,8 +108,9 @@ def test_unchanged_blank_calibration_table_passes(tmp_path, before):
 @pytest.mark.synthetic_hdf_layout
 def test_deleted_blank_calibration_table_is_rejected(tmp_path):
     """Require a captured blank table to remain present."""
-    changed, _, _ = calibration_case(tmp_path, [(b"", np.nan)], None)
-    assert CALIBRATION in changed
+    changed, missing, evidence = calibration_case(tmp_path, [(b"", np.nan)], None)
+    assert CALIBRATION in changed and CALIBRATION in missing
+    assert not evidence["products_complete"]
 
 
 @pytest.mark.synthetic_hdf_layout
@@ -153,6 +157,151 @@ def test_empty_calibration_skeleton_cannot_change_schema(tmp_path, dtype, row):
         hdf.create_dataset(CALIBRATION, data=np.array([row], dtype=dtype))
     changed, _, _ = validate(text, path, expected, time.time() - 1)
     assert CALIBRATION in changed
+
+
+# Incoming "Calibration Table" of the public BaldEagleCrkMulti2D example, geometry g09.
+G09_DTYPE = [*CALIBRATION_DTYPE, ("Main Channel", "f4")]
+G09_ROWS = [
+    (b"", np.nan, np.nan),
+    (b"NoData", 0.06, 0.04),
+    (b"Barren Land Rock/Sand/Clay", 0.04, 0.04),
+    (b"Cultivated Crops", 0.06, 0.04),
+    (b"Deciduous Forest", 0.1, 0.04),
+    (b"Developed, High Intensity", 0.15, 0.04),
+    (b"Developed, Low Intensity", 0.1, 0.04),
+    (b"Developed, Medium Intensity", 0.08, 0.04),
+    (b"Developed, Open Space", 0.04, 0.04),
+    (b"Emergent Herbaceous Wetlands", 0.08, 0.04),
+    (b"Evergreen Forest", 0.12, 0.04),
+    (b"Grassland/Herbaceous", 0.045, 0.04),
+    (b"Mixed Forest", 0.08, 0.04),
+    (b"Open Water", 0.035, 0.04),
+    (b"Pasture/Hay", 0.06, 0.04),
+    (b"Shrub/Scrub", 0.08, 0.04),
+    (b"Woody Wetlands", 0.12, 0.04),
+]
+
+
+def g09_rewrite():
+    """Every accepted rewrite at once: no blank row, new order, sanitized names."""
+    rows = [(name.replace(b"/", b"-"), base, region) for name, base, region in G09_ROWS[1:]]
+    return rows[::-1] + [(b"Perennial Snow-Ice", np.nan, np.nan)]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_g09_calibration_rewrite_is_accepted_and_reported(tmp_path):
+    """Accept a rewrite that keeps all base and regional overrides."""
+    changed, missing, evidence = calibration_case(tmp_path, G09_ROWS, g09_rewrite(), G09_DTYPE)
+    assert not changed and not missing
+    assert evidence["inputs_preserved"] and evidence["products_complete"]
+    assert evidence["calibration_table"] == {
+        "status": "equivalent_rewrite",
+        "blank_rows_dropped": 1,
+        "rows_reordered": True,
+        "renamed_classes": {
+            "Barren Land Rock/Sand/Clay": "Barren Land Rock-Sand-Clay",
+            "Grassland/Herbaceous": "Grassland-Herbaceous",
+            "Pasture/Hay": "Pasture-Hay",
+            "Shrub/Scrub": "Shrub-Scrub",
+        },
+        "added_empty_classes": ["Perennial Snow-Ice"],
+        "issues": [],
+    }
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_g09_unchanged_calibration_is_reported_unchanged(tmp_path):
+    changed, missing, evidence = calibration_case(tmp_path, G09_ROWS, G09_ROWS, G09_DTYPE)
+    assert not changed and not missing
+    assert evidence["calibration_table"]["status"] == "unchanged"
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_blank_row_with_zero_is_not_an_override(tmp_path):
+    """Geometry g01 of the same example stores 0 in the blank row."""
+    before = [(b"", 0.0, np.nan), *G09_ROWS[1:]]
+    changed, missing, _ = calibration_case(tmp_path, before, g09_rewrite(), G09_DTYPE)
+    assert not changed and not missing
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "name,values,issue",
+    [
+        (b"Shrub-Scrub", (0.09, 0.04), "override changed: Shrub/Scrub [Base Manning's n Value]"),
+        (b"Shrub-Scrub", (np.nan, 0.04), "override lost: Shrub/Scrub [Base Manning's n Value]"),
+        (b"Shrub-Scrub", (0.08, 0.05), "override changed: Shrub/Scrub [Main Channel]"),
+        (b"Shrub-Scrub", (0.08, np.nan), "override lost: Shrub/Scrub [Main Channel]"),
+        (b"Shrub-Scrub", None, "class removed: Shrub/Scrub"),
+        (b"Perennial Snow-Ice", (0.03, np.nan), "override added: Perennial Snow-Ice"),
+        (b"Perennial Snow-Ice", (np.nan, 0.03), "override added: Perennial Snow-Ice"),
+        (b"", (0.03, np.nan), "blank class name carries a numeric override"),
+    ],
+)
+def test_g09_calibration_override_change_is_rejected(tmp_path, name, values, issue):
+    """Reject each changed, lost or added override inside an accepted rewrite."""
+    after = [row for row in g09_rewrite() if row[0] != name]
+    if values is not None:
+        after.append((name, *values))
+    changed, _, evidence = calibration_case(tmp_path, G09_ROWS, after, G09_DTYPE)
+    assert changed == [CALIBRATION]
+    assert not evidence["inputs_preserved"]
+    assert evidence["calibration_table"]["status"] == "overrides_changed"
+    issues = evidence["calibration_table"]["issues"]
+    assert len(issues) == 1 and issues[0].startswith(issue)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_gained_override_on_empty_class_is_rejected(tmp_path):
+    """NaN to a number is a new override even when the class already exists."""
+    before = [*G09_ROWS[:-1], (b"Woody Wetlands", np.nan, 0.04)]
+    changed, _, evidence = calibration_case(tmp_path, before, G09_ROWS, G09_DTYPE)
+    assert changed == [CALIBRATION]
+    assert evidence["calibration_table"]["issues"][0].startswith("override added: Woody Wetlands")
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_lost_region_column_is_rejected(tmp_path):
+    text, path, expected = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf.create_dataset(CALIBRATION, data=np.array(G09_ROWS, dtype=G09_DTYPE))
+    captured = snapshot(text, path)
+    expected.update(inputs=captured["inputs"], calibration_table=captured["calibration_table"])
+    with h5py.File(path, "r+") as hdf:
+        del hdf[CALIBRATION]
+        hdf.create_dataset(
+            CALIBRATION, data=np.array([row[:2] for row in G09_ROWS], dtype=CALIBRATION_DTYPE)
+        )
+    changed, _, evidence = validate(text, path, expected, time.time() - 1)
+    assert changed == [CALIBRATION]
+    assert evidence["calibration_table"]["issues"] == ["table columns changed"]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_g09_deleted_calibration_table_is_incomplete(tmp_path):
+    """A table that disappears cannot pass as complete products."""
+    changed, missing, evidence = calibration_case(tmp_path, G09_ROWS, None, G09_DTYPE)
+    assert changed == missing == [CALIBRATION]
+    assert not evidence["inputs_preserved"] and not evidence["products_complete"]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("second", [0.08, 0.05, np.nan])
+def test_classes_colliding_after_sanitizing_are_not_merged(tmp_path, second):
+    """Two names that sanitize to one class need exact names, whatever their values."""
+    before = [(b"Shrub/Scrub", 0.08), (b"Shrub-Scrub", second)]
+    (tmp_path / "merged").mkdir()
+    changed, _, _ = calibration_case(tmp_path / "merged", before, [(b"Shrub-Scrub", 0.08)])
+    assert changed == [CALIBRATION]
+    (tmp_path / "both").mkdir()
+    changed, _, _ = calibration_case(
+        tmp_path / "both", before, [(b"Shrub-Scrub", 0.08), (b"Shrub-Scrub", second)]
+    )
+    assert changed == [CALIBRATION]
+    (tmp_path / "kept").mkdir()
+    changed, _, evidence = calibration_case(tmp_path / "kept", before, before[::-1])
+    assert not changed
+    assert evidence["calibration_table"]["ambiguous_sanitized_names"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

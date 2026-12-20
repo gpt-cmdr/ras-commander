@@ -31,39 +31,13 @@ alone does not identify a development checkout.
   `result_completion` stage. Only runs that already failed are affected.
   `ResultsParser.preprocessing_failure()` extracts them.
 
-- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
-  exits 4 when it admits and solves a plan but does not produce an output the
-  plan requests, such as the DSS file, a restart file, detailed output or
-  additional HDF variables, and lists each one in
-  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
-  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
-  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
-  omitted output at INFO and each family the engine could not check at
-  WARNING, and return them in `execution_details["omitted_outputs"]`.
-  ras-commander produces none of these outputs yet, so a run succeeds only
-  when the caller names every listed output in the new
-  `rust_accept_omitted_outputs` option (also on
-  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
-  before publication if only the solve lists it. An unknown family, an
-  unsupported record schema, or exit 4 without a record also fails. A record
-  that lists outputs is read the same way when the run exits 0.
-
-- **A one-point breakline stub outside a 2D area no longer fails that
-  area's containment audit.** `GeomMesh.audit_domain_containment()`
-  checks stubs inside the area or on its boundary. Other malformed
-  rows still fail the audit when their area cannot be determined.
-
-- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
-  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
-  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
-  spatial inputs such as gridded precipitation. Geometry is not transformed.
-
-- **The Controller watchdog no longer refuses a run on a loaded host.**
-  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
-  start and identify itself, and otherwise did not start the computation. It
-  now waits until the watchdog identifies itself or exits, within
-  `max_runtime`. A watchdog that exits early is reported at once with its exit
-  status.
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
 
 - **Experimental Rust geometry preprocessing: shared-geometry lock, resume
   check and recovery (#932).** The engine options below apply only to
@@ -101,6 +75,51 @@ alone does not identify a development checkout.
       compared by target and region instead of their `repr()`.
     - The selector's post-baseline budget check treats the exact deadline as
       expired, as `remaining()` does.
+
+- **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
+  exits 4 when it admits and solves a plan but does not produce an output the
+  plan requests, such as the DSS file, a restart file, detailed output or
+  additional HDF variables, and lists each one in
+  `<results HDF>.omitted_outputs.json`. `RasCmdr.compute_plan(engine="rust")`
+  and `RasFastUnsteady.check_bundle()` treated exit 4 as a failure. They now
+  read the record (schema `fast-unsteady-omitted-outputs/v1`), log each
+  omitted output at INFO and each family the engine could not check at
+  WARNING, and return them in `execution_details["omitted_outputs"]`.
+  ras-commander produces none of these outputs yet, so a run succeeds only
+  when the caller names every listed output in the new
+  `rust_accept_omitted_outputs` option (also on
+  `RasValidate.compare_engines()`); otherwise it fails before the solve, or
+  before publication if only the solve lists it. An unknown family, an
+  unsupported record schema, or exit 4 without a record also fails. A record
+  that lists outputs is read the same way when the run exits 0.
+
+- **A one-point breakline stub outside a 2D area no longer fails that
+  area's containment audit.** `GeomMesh.audit_domain_containment()`
+  checks stubs inside the area or on its boundary. Other malformed
+  rows still fail the audit when their area cannot be determined.
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
+- **The Controller watchdog no longer refuses a run on a loaded host.**
+  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
+  start and identify itself, and otherwise did not start the computation. It
+  now waits until the watchdog identifies itself or exits, within
+  `max_runtime`. A watchdog that exits early is reported at once with its exit
+  status.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
 
 ### 0.127.0 — 2026-12-14
 

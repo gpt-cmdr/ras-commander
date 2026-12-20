@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from .. import log_call
-from . import _aoi, _boundary, _boundary_inputs, _boundary_model, _engine, _one_d, _sloping, _storage_areas
+from . import _aoi, _boundary, _boundary_inputs, _boundary_model, _crs_realization, _engine, _one_d, _sloping, _storage_areas
 from ._boundary_terrain_sources import stage_native_terrain_sources
 from ._horizontal_engine import _write_geometry
 from .errors import FimEngineError, FimGeometryError, FimUnsupportedError
@@ -20,10 +20,9 @@ REQUEST_SCHEMA = "ras-commander-boundary-request/2"
 AOI_CLIPPING_METHOD = "unrounded-geos-intersection/1"
 
 
-def _terrain_header(hdf, terrain, declared_crs=None):
+def _terrain_header(hdf, terrain, declared_crs=None, crs_datum_realization="refuse"):
+    """Admit the terrain; return its CRS, shape, transform, units and any approved relabel."""
     import rasterio
-    from pyproj import CRS
-    from pyproj.exceptions import CRSError
     from ..hdf.HdfBase import HdfBase
     from ._source_crs import source_crs
 
@@ -43,16 +42,11 @@ def _terrain_header(hdf, terrain, declared_crs=None):
                 or source.scales != (1.0,) or source.offsets != (0.0,)):
             raise FimUnsupportedError("native boundaries require original unmodified float32 256-tiled terrain")
         shape = [source.height, source.width]
-    try:
-        model_crs = source_crs(HdfBase.get_projection(hdf))
-    except (CRSError, ValueError, TypeError) as exc:
-        raise FimUnsupportedError("model has no valid projected CRS") from exc
-    if crs != model_crs:
-        raise FimUnsupportedError("model and terrain CRS differ; no relabelling or reprojection")
+    relabel = _crs_realization.admit(hdf, crs, crs_datum_realization)
     units = HdfBase.get_result_unit_metadata(hdf)
     if units.get("unit_system") != "US Customary" or units.get("warnings") or units.get("contradictions"):
         raise FimUnsupportedError("native boundaries require unambiguous English result units")
-    return crs, shape, list(gt), units
+    return crs, shape, list(gt), units, relabel
 
 
 def _absolute(path, root):
@@ -135,13 +129,18 @@ def _stage_storage(hdf, root, selected, budget):
 
 @contextmanager
 def _prepare(hdf, terrain, root, selected, scope, engine, threads, working_mib,
-             prepared_mib, terrain_pin):
+             prepared_mib, terrain_pin, relabel=None):
     import shapely
     from .RasFim import RasFim
 
     dimension = scope.dimension
     if dimension == "2d":
-        with RasFim.prepare_sloping_model(hdf, terrain, profiles=selected,
+        prepare, approved = RasFim.prepare_sloping_model, {}
+        if relabel is not None:
+            # Not a public preparation option: only this route records the relabel.
+            from ._sloping_context import FimPreparedSlopingModel
+            prepare, approved = FimPreparedSlopingModel, {"_crs_relabel": relabel}
+        with prepare(hdf, terrain, profiles=selected, **approved,
                 engine_path=engine, threads=threads, max_working_mib=working_mib,
                 max_prepared_mib=prepared_mib, native_session=False,
                 terrain_crs_fnv1a64=terrain_pin) as context:
@@ -173,7 +172,7 @@ def _prepare(hdf, terrain, root, selected, scope, engine, threads, working_mib,
         with _boundary_model.prepare_boundary_xs(hdf, terrain, root, selected,
                 engine_path=engine, threads=threads,
                 max_working_mib=min(working_mib, prepared_mib),
-                scope="one_d" if dimension == "1d" else "coupled") as inputs:
+                scope="one_d" if dimension == "1d" else "coupled", crs_relabel=relabel) as inputs:
             receipt = inputs["receipt"]
             retained = (receipt["point_count"] * 128 + receipt["triangle_count"] * 256
                         + receipt["cross_section_count"] * 64)
@@ -248,7 +247,7 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
         polygon_layer=None, aoi_crs=None, engine_path=None, threads=1,
         max_inflight_profiles=1, max_working_mib=1024, max_prepared_mib=1024,
         timeout=None, terrain_crs_fnv1a64=None, allow_unqualified=False,
-        preserve_raw_geometry=False):
+        preserve_raw_geometry=False, crs_datum_realization="refuse"):
     """Map canonical signed surfaces with explicit unqualified native-order opt-in.
 
     Terrain sampling and vector merging run in Rust. Commander applies any final
@@ -263,7 +262,7 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
     from . import _boundary_raw
     _boundary_raw.validate_options(preserve_raw_geometry, method="native_serial",
         allow_unqualified=allow_unqualified, bbox=bbox, polygon=polygon,
-        polygon_layer=polygon_layer, aoi_crs=aoi_crs)
+        polygon_layer=polygon_layer, aoi_crs=aoi_crs, crs_datum_realization=crs_datum_realization)
     started = time.perf_counter()
     if not isinstance(allow_unqualified, bool):
         raise ValueError("allow_unqualified must be a boolean")
@@ -303,7 +302,11 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
     if any_crs:
         from ._effective_terrain import _terrain_hdf_crs
         declared = _terrain_hdf_crs(terrain_hdf)
-    crs, shape, transform, units = _terrain_header(hdf, terrain, declared)
+    crs, shape, transform, units, relabel = _terrain_header(hdf, terrain, declared, crs_datum_realization)
+    # The engine checks the terrain's own label, so preparation and the request
+    # use ``crs``. An approved relabel applies to the AOI and the products.
+    product_crs = relabel.model_crs if relabel is not None else crs
+    product_name = relabel.name if relabel is not None else crs.to_string()
     keys_folder = Path(tempfile.mkdtemp(prefix=".native-boundary-crs-"))
     try:
         identity = _engine.source_identity(engine, terrain, crs, terrain_crs_fnv1a64, crs_any=any_crs,
@@ -347,7 +350,9 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
         "options": {"profiles": selected, "allow_unqualified": True, "threads": threads,
                     "max_inflight_profiles": inflight, "max_working_mib": working_mib,
                     "max_prepared_mib": prepared_mib, "timeout": timeout,
-                    "preserve_raw_geometry": preserve_raw_geometry},
+                    "preserve_raw_geometry": preserve_raw_geometry,
+                    "crs_datum_realization": crs_datum_realization},
+        "crs_relabel": relabel.record if relabel is not None else None,
         "sources": {key: {"path": str(path), "identity": snapshots[key], "sha256": hashes[key]}
                     for key, path in watched.items()}}
     manifest = folder / "boundary_manifest.json"
@@ -356,11 +361,13 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
         with tempfile.TemporaryDirectory(prefix="native-boundary-") as temporary:
             root = Path(temporary)
             with _prepare(hdf, terrain, root, selected, scope, engine, threads,
-                    working_mib, prepared_mib, terrain_crs_fnv1a64) as prepared:
+                    working_mib, prepared_mib, terrain_crs_fnv1a64,
+                    **({"relabel": relabel} if relabel is not None else {})) as prepared:
                 unchanged()
                 prepared["check"]()
-                constraint = _aoi.resolve_aoi(bbox, polygon, polygon_layer, aoi_crs, default_crs=crs)
-                geometry = _aoi.geometry_in_crs(constraint, crs) if constraint is not None else None
+                constraint = _aoi.resolve_aoi(bbox, polygon, polygon_layer, aoi_crs, default_crs=product_crs)
+                grid_crs = relabel.aoi_grid_crs(constraint) if relabel is not None else crs
+                geometry = _aoi.geometry_in_crs(constraint, grid_crs) if constraint is not None else None
                 if geometry is not None and (geometry.has_z or getattr(geometry, "has_m", False)):
                     raise FimUnsupportedError("native boundary AOIs require two-dimensional XY polygons")
                 staged = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
@@ -403,14 +410,14 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
                     for unit, levels in zip(model["profiles"], storage["levels"]):
                         unit["storage_area_values_file"] = levels
                 if geometry is not None:
-                    details["aoi"] = {**constraint.describe(), "clip_crs": crs.to_string(),
+                    details["aoi"] = {**constraint.describe(), "clip_crs": product_name,
                                       "clip_geometry_wkb_hex": geometry.wkb_hex}
                     details["aoi_clipping_method"] = AOI_CLIPPING_METHOD
                 request_data = {"schema": REQUEST_SCHEMA, "interpolation": interpolation,
                     "contour_method": METHOD_ID, "model": model, "terrain_metadata": metadata,
                     "additional_terrains": extras}
                 if identity["epsg"] is None:
-                    # GDAL's WKT of the model CRS labels the GeoJSON verbatim.
+                    # GDAL's WKT of the terrain CRS labels the GeoJSON verbatim.
                     request_data["crs_wkt"] = crs.to_wkt()
                 if prepared["xs"] is not None:
                     request_data["one_d"] = prepared["xs"]
@@ -491,6 +498,8 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
                         product, counts = _clip_product(product, geometry, counts, working)
                         gis_delivery_seconds += time.perf_counter() - clip_tick
                     status = "empty" if counts[0] == 0 else "complete"
+                    if relabel is not None:
+                        product["crs"] = {"type": "name", "properties": {"name": product_name}}
                     unchanged()
                     prepared["check"]()
                     destination = folder / expected
@@ -499,7 +508,7 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
                     _boundary._atomic_json(destination, product)
                     delivered.append(destination)
                     rows.append(dict(zip(_boundary.COLUMNS, [name, selected[name], status,
-                        str(destination), interpolation, *counts, crs.to_string(), None])))
+                        str(destination), interpolation, *counts, product_name, None])))
                 prepared["check"]()
                 if invalid_profiles:
                     raw_folder = folder / "raw_geometry"
@@ -536,7 +545,8 @@ def map_native_boundaries(hdf_path, terrain_path, output_folder, *, terrain_hdf,
         frame = pd.DataFrame(rows, columns=_boundary.COLUMNS)
         frame.attrs.update(performance=details["performance"], method_id=METHOD_ID,
             native_vector_parity=False, qualified=False, manifest=str(manifest),
-            aoi_clipping_method=details["aoi_clipping_method"], aoi=details["aoi"])
+            aoi_clipping_method=details["aoi_clipping_method"], aoi=details["aoi"],
+            crs_relabel=details["crs_relabel"])
         return frame
     except BaseException as exc:
         for path in delivered:
