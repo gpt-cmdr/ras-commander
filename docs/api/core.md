@@ -348,14 +348,17 @@ print(replay.execution_details["result_hdf"])
 ```
 
 The solver reads the settings, geometry and event conditions inside the bundle.
-Later edits to the plan, geometry or flow text have no effect until the plan is
-preprocessed again.
+The call refuses a bundle that is older than the plan, geometry or flow text
+file, names another geometry or flow file, or holds a `.x##` file written for
+another plan. Preprocess the plan again in these cases. Changes to other inputs,
+such as DSS records or the geometry HDF, are not detected.
 
 | Situation | Outcome |
 |---|---|
-| Invalid argument, existing destination, unsupported runtime, incomplete or invalid bundle | `ValueError`; nothing is copied |
+| Invalid argument, existing destination, unsupported runtime, invalid or outdated bundle | `ValueError`; nothing is copied |
+| Single-plan claim or backup left in the source by a HEC-RAS 7.0.2 launch | `ValueError`; nothing is copied |
 | Solver or required input file missing, or the staging directory cannot be created | `OSError` |
-| Failure while copying or editing the staged project | Unsuccessful result, `failure_stage="project_staging"` |
+| Failure while copying or editing the staged project, or a bundle that changes during the copy | Unsuccessful result, `failure_stage="project_staging"` |
 | Solver error, `max_runtime` reached, or incomplete results | Unsuccessful result, `failure_stage="unsteady_solver"` |
 | Verified results could not be moved to `dest_folder` | Unsuccessful result, `failure_stage="result_publication"` |
 
@@ -363,9 +366,16 @@ An unsuccessful result keeps its staging directory, named in
 `execution_details["work_dir"]`. `max_runtime` has no default.
 
 Scope: clear-water unsteady plans, HEC-RAS 7.0.2, Windows or Windows Python
-under Wine. The result holds the unsteady solver output. It does not hold the
+under Wine. The result holds the unsteady solver output only, and
+`execution_details["result_scope"]` is `"unsteady_solver"`. It does not hold the
 detailed 1D post-processed profiles or the launcher's compute records, so use
-`compute_plan()` when those are needed.
+`compute_plan()` when those are needed. A successful call leaves
+`completion_verified` as `None`, because HEC-RAS did not run its complete
+process. The published folder omits post-processing and message files that an
+earlier run left in the source project.
+
+The [example notebook](../notebooks/118_precompiled_unsteady_runs.md) compares
+two solver-only runs with a normal run.
 
 #### WSL solver supervision
 

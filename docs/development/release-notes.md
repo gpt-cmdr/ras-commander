@@ -7,6 +7,16 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **Unsteady runs from compiled Windows inputs.**
+  `RasCmdr.compute_plan_precompiled()` runs the HEC-RAS 7.0.2 unsteady solver on
+  a `.p##.tmp.hdf`, `.b##` and `.x##` bundle that HEC-RAS already compiled, in a
+  new project copy. It repeats a run without repeating geometry preprocessing.
+  Outdated or mismatched bundles are refused. The result holds unsteady solver
+  output only, without detailed 1D post-processed profiles or compute records.
+  See [Precompiled Windows unsteady runs](../api/core.md#precompiled-windows-unsteady-runs).
+
 ### 0.128.0 — 2026-12-20
 
 - **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,

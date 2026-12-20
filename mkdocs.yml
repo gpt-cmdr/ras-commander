@@ -345,6 +345,7 @@ nav:
       - "115 - Real-Time Execution Monitoring with Callbacks": notebooks/115_real_time_execution_monitoring.md
       - "116 - HDF Output Options Read Benchmark": notebooks/116_hdf_output_options_benchmark.md
       - "117 - Monte Carlo Preparation and Ensemble Workflow": notebooks/117_monte_carlo_uncertainty.md
+      - "118 - Repeat an Unsteady Run from Compiled Inputs": notebooks/118_precompiled_unsteady_runs.md
       - "120 - Win32COM Automation": notebooks/120_automating_ras_with_win32com.md
       - "121 - HECRASController Profiles": notebooks/121_legacy_hecrascontroller_and_rascontrol.md
       - "122 - RASMapper Spatial Review": notebooks/122_rasmapper_spatial_review.md
