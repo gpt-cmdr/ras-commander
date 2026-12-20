@@ -38,6 +38,24 @@ alone does not identify a development checkout.
   warning (previously only the first), and `compute_plan()` records
   `requested`, `active` and `reason` in `execution_details["dialog_watchdog"]`.
   Pass `require_dialog_watchdog=True` to refuse the launch instead.
+- **`RasFim.build_effective_terrain()` stages the forms Fast-Map 0.23.0
+  advertises.** Rectangles, triangles, piers, trees, shape-Z polygons, short
+  ground-line profiles, and named controls and levees no longer need the RAS
+  Mapper export within the scope the engine advertises.
+  `read_terrain_modifications()` reports the same decision.
+    - `Levee1` and encroachment layers are refused with reason
+      `unproven_modification` unless `allow_unproven_modifications=True`,
+      because no RAS Mapper export has confirmed them through this library.
+      `Levee1`, and encroachment with both results files, need an installed
+      HEC-RAS 6.6 or 7.0.1, which opens scratch copies only.
+      `read_terrain_modifications()` describes these layers in
+      `unproven_modifications` and `native_preparation`.
+    - Single-source terrains can be downsampled for crops. A terrain with
+      several sources is refused with reason `multi_source_downsampling`
+      unless `allow_multi_source_downsampling=True`, because cells on a source
+      seam can differ from RAS Mapper's export by tens of feet.
+    - The receipt's `unqualified_options` lists the options used that the
+      engine's record marks as not qualified and the unproven forms built.
 
 ### 0.128.0 — 2026-12-20
 
