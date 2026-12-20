@@ -15,7 +15,8 @@
     "model",
     "files_compared",
     "differences",
-    "refusal_keys"
+    "refusal_keys",
+    "omitted_outputs"
   ],
   "properties": {
     "schema": {
@@ -80,6 +81,9 @@
               "type": "null"
             }
           ]
+        },
+        "intel_libm_sha256": {
+          "$ref": "#/$defs/sha256"
         }
       }
     },
@@ -171,7 +175,7 @@
         },
         "release": {
           "type": "string",
-          "pattern": "^(?:[0-9]+(?:\\.[0-9]+){0,3}|unknown)$",
+          "pattern": "^(?:[0-9]+(?:\\.[0-9]+){0,3}|unknown)(?![\\s\\S])",
           "maxLength": 30
         },
         "machine": {
@@ -381,8 +385,24 @@
       "uniqueItems": true,
       "items": {
         "type": "string",
-        "pattern": "^[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*$",
+        "pattern": "^[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*(?![\\s\\S])",
         "maxLength": 80
+      }
+    },
+    "omitted_outputs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "restart_write",
+          "dss_output",
+          "dss_calibrated_roughness",
+          "reference_output",
+          "connection_output",
+          "write_detailed",
+          "computation_level_output",
+          "hdf_additional_output"
+        ]
       }
     },
     "native_issue": {
@@ -397,7 +417,7 @@
   "$defs": {
     "sha256": {
       "type": "string",
-      "pattern": "^[a-f0-9]{64}$",
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "version": {

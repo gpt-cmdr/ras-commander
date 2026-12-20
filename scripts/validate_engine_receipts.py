@@ -90,6 +90,12 @@ def _validate_evidence(data):
     if ("native_issue" in data) != (status == "native_incomplete"):
         raise ValueError("Native completion status and issue code are inconsistent")
 
+    omitted = bool(data["omitted_outputs"])
+    if omitted and (stage != "unsteady" or status not in {"partial", "mismatch"}):
+        raise ValueError("Omitted outputs need a partial or mismatched unsteady receipt")
+    if "intel_libm_sha256" in data["engine"] and stage != "unsteady":
+        raise ValueError("Only the unsteady engine takes an Intel libm")
+
     rows = data["differences"]
     keys = {(row["artifact"], row["path_sha256"]) for row in rows}
     roles = {role for role, _ in keys}
@@ -112,6 +118,11 @@ def _validate_evidence(data):
             raise ValueError("Sidecar evidence must describe an exact byte comparison")
         if "dataset_name" in row and not {"missing_reference", "missing_candidate"} & set(row["issues"]):
             raise ValueError("Standard dataset names identify missing paths")
+        measured = {"values", "within_tolerance"} & set(row["issues"])
+        if not measured and (delta is not None or limit is not None):
+            raise ValueError("A row without a value difference cannot report one")
+        if "values" in measured and None not in (delta, limit) and delta <= limit:
+            raise ValueError("A value mismatch must exceed its tolerance")
         if "within_tolerance" in row["issues"] and (delta is None or limit is None or delta > limit):
             raise ValueError("L2 evidence needs a measured difference within its tolerance")
     issues = {issue for row in rows for issue in row["issues"]}
@@ -124,8 +135,10 @@ def _validate_evidence(data):
         raise ValueError("L1 receipts allow only documented volatile differences")
     if status == "L2" and ("within_tolerance" not in issues or "coverage" in issues):
         raise ValueError("L2 receipts must document a difference and complete coverage")
-    if status == "partial" and ("coverage" not in issues or stage != "geometry"):
-        raise ValueError("Partial receipts need a geometry coverage issue")
+    if status == "partial" and ("coverage" not in issues or not (omitted or stage == "geometry")):
+        raise ValueError("Partial receipts need a geometry coverage issue or omitted outputs")
+    if stage == "unsteady" and omitted != ("coverage" in issues):
+        raise ValueError("Omitted outputs and the coverage issue are inconsistent")
 
 
 def _cell(evidence):
@@ -142,6 +155,8 @@ def _cell(evidence):
             if "dataset_name" in row and "missing_candidate" in row["issues"]:
                 kind = "dataset alias" if row["object_kind"] == "dataset_alias" else "dataset"
                 label += f", missing {kind} {row['dataset_name']}"
+        if data["omitted_outputs"]:
+            label += f", omitted {' and '.join(data['omitted_outputs'])}"
         links.append(f"[{label}](engine-parity/submissions/{filename})")
     return f"{title} ({', '.join(links)})"
 
@@ -212,7 +227,9 @@ def main(argv=None):
         elif page != updated:
             PAGE.write_text(updated, encoding="utf-8")
     except (OSError, ValueError) as error:
-        print(f"Receipt validation failed: {error}", file=sys.stderr)
+        # An OSError message holds the local path, which users paste into pull requests.
+        detail = error.strerror if isinstance(error, OSError) else error
+        print(f"Receipt validation failed: {detail}", file=sys.stderr)
         return 1
     print(f"Validated {len(submissions)} engine receipts")
     return 0

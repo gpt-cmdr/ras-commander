@@ -134,11 +134,14 @@ def legacy_bridge_conversion_blocker(
     *,
     ras_exe: Optional[Union[str, Path]] = None,
     ras_version: Optional[str] = None,
+    acknowledge_bridge_reprocess: bool = False,
 ) -> Optional[str]:
     """Return an error when the launch would block on the bridge-conversion modal.
 
     Applies to HEC-RAS 7 and later, and to an unresolved version. Returns
-    ``None`` when the launch may proceed.
+    ``None`` when the launch may proceed. ``acknowledge_bridge_reprocess`` never
+    lifts the refusal, because a watchdog has not been shown to answer the modal
+    in a non-interactive session; the error then says so.
     """
     major = _ras_major_version(ras_exe, ras_version)
     if major is not None and major < 7:
@@ -158,6 +161,10 @@ def legacy_bridge_conversion_blocker(
         f"set '{LEGACY_BRIDGE_CONVERSION_KEY}= 0' in a copy of the plan after "
         "reviewing the bridge modeling (this changes the model configuration). "
         "The plan was not modified."
+        + (
+            " acknowledge_bridge_reprocess=True does not override this refusal."
+            if acknowledge_bridge_reprocess else ""
+        )
     )
 
 

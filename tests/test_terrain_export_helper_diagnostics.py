@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -550,16 +551,18 @@ def test_coverage_scan_bounds_wine_path_conversion(monkeypatch):
         raise subprocess.TimeoutExpired(["winepath"], timeout)
 
     monkeypatch.setattr(host, "_normalize_host_path", normalize)
-    import time
+    # A fixed clock: with the real one, ``(now + 30) - now`` can round above 30
+    # when both reads return the same Windows clock tick.
+    monkeypatch.setattr(host, "time", SimpleNamespace(monotonic=lambda: 1012.0))
 
     with pytest.raises(subprocess.TimeoutExpired):
         host.check_extent_source_coverage(
             [{"index": 0, "filename": "Z:\terrain\source.tif",
               "extent": {"min_x": 0, "min_y": 0, "max_x": 20, "max_y": 20}}],
             (0.0, 0.0, 20.0, 20.0),
-            deadline=time.monotonic() + 30,
+            deadline=1030.0,
         )
-    assert 0 < seen["timeout"] <= 30
+    assert seen["timeout"] == 18.0
 
 
 def test_out_of_memory_needs_the_exception_token():

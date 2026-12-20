@@ -529,7 +529,7 @@ class RasPermutation:
         Generate plan permutations from a template plan.
         """
         from .RasPlan import RasPlan
-        from .RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project, ras
+        from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project, ras
         from .RasUtils import RasUtils
 
         if not callable(apply_fn):
@@ -621,6 +621,7 @@ class RasPermutation:
                 load_results_summary=False,
                 hide_intro=True,
             )
+            _inherit_ras_version(batch_ras, source_ras)
 
             template_plan_path = RasPermutation._get_plan_path(
                 template_plan,
@@ -799,7 +800,7 @@ class RasPermutation:
                 instead of local compute_parallel().
         """
         from .RasCmdr import RasCmdr
-        from .RasPrj import RasPrj, _matching_copied_prj_file, init_ras_project, ras
+        from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project, ras
 
         if "master_log" not in plan_matrix:
             raise ValueError("plan_matrix must contain a 'master_log' entry")
@@ -842,6 +843,7 @@ class RasPermutation:
                 load_results_summary=False,
                 hide_intro=True,
             )
+            _inherit_ras_version(batch_ras, source_ras)
 
             plan_numbers = batch_log_df["plan_number"].tolist()
 

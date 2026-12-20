@@ -1,13 +1,20 @@
-"""Strict typed comparisons for engine-stage receipts."""
+"""Strict typed comparisons for engine-stage receipts.
+
+``HdfBase.compare_geometry_hdfs`` answers whether two geometry HDFs are
+equivalent and stops at the first difference. A receipt needs a row for every
+object, storage layout and hard-link topology, exact bytes (0.0 is not -0.0),
+other roots than ``/Geometry``, and the binary sidecars.
+"""
 
 import math
 from dataclasses import dataclass, field
 from hashlib import sha256
-from itertools import product
 from pathlib import Path
 
 import h5py
 import numpy as np
+
+from .hdf._geometry_compare import _blocks
 
 
 # The fast-unsteady parity harness identifies these run-clock attributes.
@@ -99,7 +106,8 @@ def _attributes(a, b, artifact):
         else:
             same = False
         if not same:
-            issue = "volatile" if _volatile(a.name, name, artifact) else "attributes"
+            # A missing attribute was not compared, so it is never only volatile.
+            issue = "volatile" if both and _volatile(a.name, name, artifact) else "attributes"
             if issue not in issues:
                 issues.append(issue)
     return issues
@@ -137,21 +145,6 @@ def _inventory(root):
     return objects
 
 
-def _blocks(dataset):
-    if not dataset.shape:
-        yield ()
-        return
-    # Bound memory even when a single leading-axis row is very wide.
-    remaining = max(1, _BLOCK_BYTES // max(dataset.dtype.itemsize, 1))
-    sizes = []
-    for length in reversed(dataset.shape):
-        width = max(1, min(length, remaining))
-        sizes.insert(0, width)
-        remaining = max(1, remaining // width)
-    for start in product(*(range(0, n, size) for n, size in zip(dataset.shape, sizes))):
-        yield tuple(slice(i, i + size) for i, size in zip(start, sizes))
-
-
 def _float_delta(a, b):
     a, b = a.astype(np.longdouble), b.astype(np.longdouble)
     if not np.array_equal(np.isnan(a), np.isnan(b)):
@@ -177,7 +170,7 @@ def _dataset(a, b, row, tolerance):
     if h5py.check_ref_dtype(a.dtype) is not None:
         raise ValueError("HDF references cannot be compared")
     changed, maximum = False, 0.0
-    for index in _blocks(a):
+    for index in _blocks(a.shape, a.dtype.itemsize, a.chunks, _BLOCK_BYTES):
         x, y = np.asarray(a[index]), np.asarray(b[index])
         if not _typed_equal(x, y):
             changed = True

@@ -7,7 +7,34 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
-### 0.127.0 — 2026-12-14
+### Unreleased
+
+- **Shareable engine receipts.** `RasValidate.compare_engines(..., receipt=True)`
+  writes `receipt.json`, a strict comparison of one engine stage with native
+  HEC-RAS that holds hashes, versions and differences. `stage="geometry"` and
+  `stage="precompute"` compare those engines. A run with omitted outputs gets a
+  `partial` receipt. `compare_script` is now required only for the unsteady
+  stage. See [Submitted receipts](../engine-parity.md#submitted-receipts).
+
+### 0.128.0 — 2026-12-20
+
+- **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,
+  computes and reads HEC-RAS 2025 beta projects (build 0.1.0.5048) through
+  `Ras8Install`, `Ras8Cli`, `Ras8Prj`, `Ras8Cmdr`, `Ras8Results` and
+  `Ras8Examples`. These classes may change without notice and are not exported
+  from the top level. A plan run succeeds only when it wrote a new result;
+  an earlier result of the same name is kept as `<name>.h5.previous-<N>`.
+  See [HEC-RAS 8 beta (Ras8)](../user-guide/hec-ras-8-beta.md).
+  `fast_results.temporal_reduce()` gains `magnitude=True`. The
+  `ras-commander-fast-hdf` requirement is unchanged.
+
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
@@ -21,18 +48,53 @@ alone does not identify a development checkout.
   (`ComputeResult.failure_reason`) and logged at ERROR, and
   `failure_stage="hec_ras_preprocessing_failed"` replaces the generic
   `result_completion` stage. Only runs that already failed are affected.
-  `ResultsParser.preprocessing_failure()` extracts them.
+  `ResultsParser.preprocessing_failure()` extracts them and leaves out known
+  warnings, such as the 2D bridge rating-curve banner.
 
-- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
-  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
-  connectivity, and retries the affected plan once after validating the repair.
-  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
-  needed by the precompute and executor images. The two affected Muncie plan 04
-  runs under Wine reproduced the expected 289-step flow hydrographs byte for
-  byte. The rebuilt precompute image handed off successfully to the native Linux
-  solver for those cases, a control without reference lines, and Bald Eagle with
-  a 6.6 geometry HDF.
+- **Native flood boundaries can accept terrain in another NAD83 realization.**
+  `RasFim.map_inundation_boundaries()` and `compare_inundation_boundaries()`
+  accept `crs_datum_realization="use_model_crs"` with `method="native_serial"`
+  when the terrain and model CRS definitions differ only in NAD83 realization,
+  such as EPSG:6588 and EPSG:2278. No coordinate is transformed, and the relabel
+  is recorded in `crs_relabel`. The default still refuses, and the error names
+  the option (#827).
 
+- **Experimental Rust geometry preprocessing: shared-geometry lock, resume
+  check and recovery (#932).** The engine options below apply only to
+  `preprocess_engine="rust"`/`"auto"` and
+  `run_geometry_preprocessor(engine="rust"|"auto")`; native preprocessing
+  remains the default.
+    - The Rust route holds an advisory operating-system lock on the geometry
+      (`<project>.ras-commander-g##.lock`) from its in-use check through the
+      write-back. `compute_plan()`, `run_geometry_preprocessor()` and
+      `RasPreprocess.preprocess_plan()`, with the native engine too, hold it
+      until the HEC-RAS process they launch is visible to that check, and
+      remote executors check it before staging. The operating system or file
+      server releases the lock when its owner exits. An empty lock file stays
+      in the project folder.
+    - A run rejected with `rust_preprocess_tables_recomputed` no longer
+      satisfies a later `skip_existing=True` resume with
+      `preprocess_engine="rust"`: the check outcome is bound to the result's
+      SHA-256, mtime and size in `<result>.ras-commander-preprocess.json`.
+      Results without a record stay eligible.
+    - `compute_plan()` keeps the pre-attempt geometry backup until the run
+      proves HEC-RAS used the Rust tables and reports its path otherwise
+      (`execution_details["preprocess_engine"]["geometry_backup"]`).
+    - The Rust write target and the harness's geometry selector come from
+      `geom_df`, reconciled with the plan's `Geom File=`; a mismatch is
+      refused (`geometry-metadata-mismatch`).
+    - With the Rust route, `run_geometry_preprocessor()` honours
+      `clear_messages`; `clear_geompre=True` raises for `"rust"` and runs
+      natively for `"auto"`.
+    - Native `run_geometry_preprocessor()` with a `max_wait` that expires
+      before the launch returns a timed-out result and does not start HEC-RAS.
+    - Equivalence harness: an `Info` count change is attributed to defect
+      V-1 only when both sides have the paired `Values` table, a dtype change
+      is never attributed, a product `Values` table missing from both sides is
+      reported (`missing_both`), and HDF5 object and region references are
+      compared by target and region instead of their `repr()`.
+    - The selector's post-baseline budget check treats the exact deadline as
+      expired, as `remaining()` does.
 
 - **fast-unsteady exit 4 is read as "solved, outputs omitted".** The engine
   exits 4 when it admits and solves a plan but does not produce an output the
@@ -51,10 +113,170 @@ alone does not identify a development checkout.
   unsupported record schema, or exit 4 without a record also fails. A record
   that lists outputs is read the same way when the run exits 0.
 
+- **`RasDssPlanExport` writes plan HDF hydrographs to the plan's DSS file.**
+  It derives 1D cross-section `STAGE` and `FLOW` series and writes them into an
+  existing DSS file on request only. A series already in the file is replaced,
+  which needs ras-commander-fast-dss 0.3.0; with an older engine that export is
+  refused and nothing is written. `compare_native()` compares the records with
+  a native DSS file. The DSS extras now request
+  `ras-commander-fast-dss>=0.3.0,<0.4`, also on macOS arm64 and x86_64.
+
+- **Releases upload to PyPI with an API token.** The publish job reads the token
+  from the protected `pypi` environment. Release files no longer carry PEP 740
+  attestations, which PyPI accepts only with trusted publishing.
+
+- **The HEC-RAS single-plan guard now covers every PsExec launch and stays on
+  for releases after 7.0.2.** HEC-RAS 7.0.2 `Ras.exe -c` computes every plan
+  listed in the project. The PsExec worker previously applied the guard only with
+  `force_geompre=True`. It now declares only the requested plan in the staged
+  project copy for every launch; that `.prj` is never copied back. The guard
+  now applies to 7.0.2 and every later release (7.0.3, 7.1, ...) until a release
+  is listed in `PLAN_ARGUMENT_QUALIFIED_RELEASES` as honoring the requested
+  plan; before, it applied to exactly 7.0.2. Releases through 7.0.1 are
+  unchanged.
+
 - **A one-point breakline stub outside a 2D area no longer fails that
   area's containment audit.** `GeomMesh.audit_domain_containment()`
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
+
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
+- **The Controller watchdog no longer refuses a run on a loaded host.**
+  `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
+  start and identify itself, and otherwise did not start the computation. It
+  now waits until the watchdog identifies itself or exits, within
+  `max_runtime`. A watchdog that exits early is reported at once with its exit
+  status.
+
+- **Behaviour change: the native DSS engine is the default backend.** `RasDss.backend`
+  now defaults to `"auto"`: `native` when `ras-commander-fast-dss` 0.1.3 or later is
+  installed and provides the features the default needs, otherwise `java`. The first DSS
+  call logs the choice once: `native` at INFO, the `java` fallback at WARNING with the
+  reason, the install command and the difference in missing values. Under `native`:
+    - missing time-series values are `NaN` instead of -3.4028235e38. Replace tests for
+      that number with `pandas.isna()`. Under `auto`, the first read that returns missing
+      values says so once at INFO;
+    - `start_date` and `end_date` are honored, errors are typed, and `get_catalog` on a
+      missing file raises `FileNotFoundError` instead of creating it;
+    - input that the Java path truncated or stored unreadably is refused.
+
+  Every difference is listed in
+  [DSS Read and Write Backends](../user-guide/dss-native-backend.md). **To keep Java,**
+  set `RasDss.backend = "java"` or the environment variable
+  `RAS_COMMANDER_DSS_BACKEND=java`, and install `ras-commander[dss]` (pyjnius) with
+  Java 8+. An explicit `java`, `native` or `shadow` is never overridden, and a call that
+  runs on `native` never falls back to Java.
+
+- **`ras-commander-fast-dss>=0.3.0,<0.4` is a core dependency** on CPython for Windows
+  x64, Linux x86_64/aarch64 and macOS arm64/x86_64. It requires only NumPy and pandas;
+  the default install does not pin NumPy below 2. 0.3.0 adds the macOS wheels.
+
+- **Java-route DSS6 grid writes no longer lose data.** HEC Monolith stored two kinds of
+  DSS6 grid with every cell missing and reported success. `write_grid_timeseries` on
+  `java` now refuses an uncompressed DSS6 grid with `DssUnsupportedRecordError`, whether
+  given as `compression="NONE"` or as HEC's numeric code 0 or 1. When it writes into an
+  existing DSS6 file without `dss_version`, it applies the scale and base that Monolith
+  needs, also for the numeric code 101001. Rewrite affected grids from their source; the
+  native route raises `DssFormatError` for them.
+
+- **Native DSS6 grid writes name the Java scale/base convention.** Under `native`,
+  `compression_base=100` with `compression_scale_factor=0` raises a `ValueError` that
+  explains the Java route's swapped DSS6 convention; the values are never reinterpreted.
+
+- **Behaviour change: time-series writes refuse times HEC-DSS would move, on every
+  backend.** `write_timeseries` and `write_timeseries_from_dataframe` check a regular
+  series before any write: fixed intervals need a constant step; week, month,
+  semi-month, tri-month and year intervals must follow HEC-DSS's calendar placement
+  (single values included); DSS6 yearly series from a leap year after 2 March are
+  refused for DSS6. HEC Monolith stored such values at other times and reported success.
+  The message names the value, where HEC would store it and what works. See
+  [Time placement](../user-guide/dss-native-backend.md#time-placement).
+
+- **Behaviour change for Java-only installs: calendar times need the engine.** When the
+  placement of week, month, semi-month, tri-month or year times cannot be qualified (no
+  `ras-commander-fast-dss`, an engine too old to probe, or a failed probe), the write
+  raises `DssCapabilityError` before the file is touched, naming the cause and the fix.
+  Pass `allow_unverified_calendar_times=True` to write such times unchecked, with a
+  WARNING. Minute, hour and day intervals and irregular series are unaffected.
+
+- `RasDss.get_capabilities().attrs` adds `backend_source`, `auto_backend` and
+  `default_backend_reason`. `RasDss.shutdown_jvm()` is a silent no-op under `auto` on the
+  native engine. `ras_commander.usgs` logs the geometry HDF file name at INFO and its
+  full path at DEBUG.
+
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.46`. The versions since 0.127.0 (`1.41`) include
+  `geometry_bc_line_blocks` and `hdf_bc_lines` (`1.44`), the Ras8 frames (`1.45`)
+  and the plan DSS export frames (`1.46`).
+
+- **Lost Manning's n overrides are reported for geometries with 2D structures.**
+  HEC-RAS can rename land-cover classes such as `Shrub/Scrub` while it
+  preprocesses geometry and drop their calibration overrides.
+  `GeomPreprocessor.run_geometry_preprocessor()` did not compare the table when
+  the geometry had 2D structures, so the loss was silent. It now logs a WARNING
+  that names each class and column and lists them in
+  `completion_contract["calibration_table"]`. These runs still succeed, with the
+  status `not_qualified_for_structures`. Without structures, a lost override
+  still fails the call.
+
+- **Multi-part 2D breaklines and refinement regions can be authored** in the
+  compiled geometry HDF with `GeomMesh.set_breakline_parts()` and
+  `GeomMesh.replace_refinement_regions()`. The `.g##` text has no part field, so
+  a later compile from text writes a single-part breakline back.
+- **`GeomStorage` reads and writes the HEC-RAS 7.x `2D Locked` key** through the
+  `locked` setting of `get_2d_flow_area_settings()` and
+  `set_2d_flow_area_settings()`.
+- **`HdfBase.compare_geometry_hdfs()` compares two compiled geometry HDFs** and
+  reports the first difference.
+- **`RasCmdr.compute_plan(acknowledge_bridge_reprocess=True)`** answers the
+  HEC-RAS 7.0.2 bridge-reprocess notice and records the result. The default is
+  unchanged.
+
+- **Geometry and mesh fixes.**
+    - A failed automatic perimeter repair in `GeomMesh.generate()` restores the
+      geometry text and HDF.
+    - The compiled-mesh consistency check detects changed coordinates, not only
+      changed counts.
+    - Preprocessing accepts a rewritten Manning's n calibration table when every
+      override value is intact. A lost override still fails the call for
+      geometries without 2D structures; with them, it logs a warning.
+    - Classification parameters set to the unset value `-9999` save and read back.
+    - HEC-RAS 5.0.3 geometry HDFs that hold both cross-section layouts are read
+      instead of returning no cross sections.
+
+- **Execution and staging fixes.**
+    - The HEC-RAS version is read only from version folders, so an unrelated
+      folder such as `hecras-0.2.5` is no longer taken for a release.
+    - Plan `Simulation Date=` times written as `HH:MM` are accepted.
+    - The HEC-RAS 2D bridge rating-curve extrapolation banner is a warning, not a
+      failed run.
+    - `RasApptainer` staging and SSH transfers keep file modification times.
+    - `RasPreprocess.preprocess_plan()` fails promptly when the process list stays
+      unreadable, and a blocked single-plan restore names the blocking processes.
+
+### 0.127.0 — 2026-12-14
+
+- **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
+  RAS Commander checks for internal-face records, asks HEC-RAS to rebuild missing
+  connectivity, and retries the affected plan once after validating the repair.
+  The shared Wine runtime supplies the Python.NET and RasMapper GDAL components
+  needed by the precompute and executor images. The two affected Muncie plan 04
+  runs under Wine reproduced the expected 289-step flow hydrographs byte for
+  byte. The rebuilt precompute image handed off successfully to the native Linux
+  solver for those cases, a control without reference lines, and Bald Eagle with
+  a 6.6 geometry HDF.
 
 - **`validate_unsteady_results()` no longer fails a run when no inflow
   hydrograph could be integrated.** When HEC-RAS reported boundary inflow but no

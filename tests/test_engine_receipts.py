@@ -48,6 +48,33 @@ def test_volatile_and_exact(tmp_path):
     assert {issue for row in rows for issue in row.issues} == {"volatile"}
 
 
+def test_missing_volatile_attribute_is_a_mismatch(tmp_path):
+    a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    _hdf(a)
+    _hdf(b)
+    with h5py.File(b, "r+") as hdf:
+        del hdf[RESULTS + "/Summary"].attrs["Run Time Window"]
+    for pair in ((a, b), (b, a)):
+        outcome, rows = _compare(*pair)
+        assert outcome == "mismatch"
+        assert next(row for row in rows if row.path.endswith("/Summary")).issues == ["attributes"]
+
+
+def test_comparison_reads_every_block(tmp_path, monkeypatch):
+    module = importlib.import_module("ras_commander._engine_receipt_compare")
+    monkeypatch.setattr(module, "_BLOCK_BYTES", 16)
+    a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    data = np.zeros((3, 7))
+    _hdf(a, data=data, layout=(2, 3))
+    for index in ((0, 0), (1, 4), (2, 6)):
+        changed = data.copy()
+        changed[index] = 2.0
+        _hdf(b, data=changed, layout=(2, 3))
+        outcome, rows = _compare(a, b)
+        assert outcome == "mismatch"
+        assert next(row for row in rows if row.path == WSE).max_abs_diff == 2.0
+
+
 @pytest.mark.parametrize(
     ("update", "issue"),
     [
@@ -163,6 +190,7 @@ def _receipt():
         "differences": [{"artifact": "results_hdf", "path_sha256": digest,
                          "issues": ["within_tolerance"], "max_abs_diff": 0.1, "abs_tolerance": 0.2}],
         "refusal_keys": [],
+        "omitted_outputs": [],
     }
 
 
@@ -193,7 +221,10 @@ def test_published_table_matches_the_submissions(submission):
     assert mod.main(["--check"]) == 0
 
 
-@pytest.mark.parametrize("defect", ["private_field", "wrong_count", "wrong_bound", "wrong_stage", "nan"])
+@pytest.mark.parametrize("defect", [
+    "private_field", "wrong_count", "wrong_bound", "wrong_stage", "nan", "hidden_difference",
+    "unmarked_omission", "omission_called_l2", "private_omission", "newline", "bounded_mismatch",
+])
 def test_invalid_submission(tmp_path, submission, defect):
     mod, validator = submission
     receipt = _receipt()
@@ -205,12 +236,69 @@ def test_invalid_submission(tmp_path, submission, defect):
         receipt["differences"][0]["abs_tolerance"] = 0.01
     elif defect == "wrong_stage":
         receipt["stage"] = "precompute"
+    elif defect == "hidden_difference":
+        receipt["status"] = "L1"
+        receipt["differences"][0]["issues"] = []
+    elif defect == "unmarked_omission":
+        receipt.update(status="partial", omitted_outputs=["dss_output"])
+    elif defect == "omission_called_l2":
+        receipt["omitted_outputs"] = ["dss_output"]
+    elif defect == "private_omission":
+        receipt.update(status="partial", omitted_outputs=["client_gauge"])
+        receipt["differences"][0]["issues"].append("coverage")
+    elif defect == "newline":
+        receipt["os"]["release"] = "11\n"
+    elif defect == "bounded_mismatch":
+        receipt["status"] = "mismatch"
+        receipt["differences"][0]["issues"] = ["values"]
     else:
         receipt["differences"][0]["max_abs_diff"] = float("nan")
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
     with pytest.raises(ValueError):
         mod.read_receipt(path, validator)
+
+
+def test_validator_errors_hide_local_paths(tmp_path, submission, capsys):
+    mod, _ = submission
+    assert mod.main(["--add", str(tmp_path / "ClientProject.json")]) == 1
+    message = capsys.readouterr().err
+    assert "Receipt validation failed" in message
+    assert "ClientProject" not in message and str(tmp_path) not in message
+
+
+def test_refusal_keys_exclude_model_text():
+    from ras_commander._engine_receipt import _refusal_keys
+
+    components = [{"component": "cross-sections", "reason": "smithcreek", "location": "smithcreek"},
+                  {"reason": "smithcreek"}]
+    assert _refusal_keys(components, {"reason": "unqualified-components", "message": "Smith Creek"}) == [
+        "cross-sections", "unqualified-components",
+    ]
+    with pytest.raises(RuntimeError, match="structured refusal key"):
+        _refusal_keys([{"reason": "smithcreek"}, "smithcreek"])
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("fast-unsteady 0.2.0-exp", "0.2.0-exp"),
+    ("engine 0.1.0.", "0.1.0"),
+    (r"cannot read \\192.168.10.20\share", None),
+    ("Python 3.14.0rc1", None),
+])
+def test_engine_version_is_a_whole_version(text, expected):
+    from ras_commander._engine_receipt import _version
+
+    if expected:
+        assert _version(text) == expected
+    else:
+        with pytest.raises(ValueError, match="recognized version"):
+            _version(text)
+
+
+def test_prerelease_tools_record_their_release():
+    from ras_commander._engine_receipt import _release
+
+    assert [_release(v) for v in ("3.14.0rc1", "2.5.5.dev0+g1", "0.128.0")] == ["3.14.0", "2.5.5", "0.128.0"]
 
 
 def test_precompute_v1_written_and_refused(monkeypatch, tmp_path):
@@ -316,7 +404,7 @@ def test_native_incomplete_skips_comparison(
     assert receipt["files_compared"] == 0 and receipt["differences"] == []
 
 
-def _solved(tmp_path, stub_source, monkeypatch, rust_data):
+def _solved(tmp_path, stub_source, monkeypatch, rust_data, **rust_details):
     """Simulate both solver runs and an L1 harness verdict."""
     from ras_commander.ComputeResults import ComputeResult
 
@@ -325,7 +413,7 @@ def _solved(tmp_path, stub_source, monkeypatch, rust_data):
 
     def compute_plan(*_, engine="native", **__):
         details = {"solver_report": {"engine_report": {"run_s": 1.0}},
-                   "result_hdf": str(tmp_path / "rust.hdf")} if engine == "rust" else {}
+                   "result_hdf": str(tmp_path / "rust.hdf"), **rust_details} if engine == "rust" else {}
         return ComputeResult(True, completion_verified=True, execution_details=details)
 
     level = {"pass": True, "reasons": []}
@@ -370,6 +458,33 @@ def test_unsteady_receipt_uses_the_compare_engines_runs(tmp_path, submission, st
         assert "Water Surface" not in text and "source" not in text
 
 
+@pytest.mark.parametrize(("rust_data", "status"), [((240.0, 241.0), "partial"), ((240.0, 242.0), "mismatch")])
+def test_omitted_outputs_never_read_as_a_match(tmp_path, submission, stub_source, monkeypatch, rust_data, status):
+    from ras_commander.RasFastUnsteady import OMISSION_FAMILIES
+
+    mod, validator = submission
+    schema = json.loads((mod.DIRECTORY / "receipt.schema.json").read_text(encoding="utf-8"))
+    assert schema["properties"]["omitted_outputs"]["items"]["enum"] == list(OMISSION_FAMILIES)
+    libm = tmp_path / "ClientFolder.dll"
+    _solved(tmp_path, stub_source, monkeypatch, rust_data, intel_libm=str(libm), omitted_outputs={
+        "entries": [{"family": "dss_output", "output": "Client Gauge", "reason": "Client Gauge",
+                     "requests": [{"plan_key": "DSS File", "value": "Client.dss"}]}],
+        "unchecked": [{"family": "restart_write", "reason": "Client"}],
+    })
+    result = RasValidate.compare_engines(
+        "01", ras_object=stub_source.source, output_folder=tmp_path / "out",
+        compare_script=stub_source.script, receipt=True,
+        rust_accept_omitted_outputs=("dss_output", "restart_write"),
+    )
+    # The harness verdict covers the results HDF only and is unchanged.
+    assert result.parity_level == "L1" and result.receipt_status == status
+    receipt, name, _ = mod.read_receipt(result.receipt_path, validator)
+    assert receipt["omitted_outputs"] == ["dss_output", "restart_write"]
+    assert receipt["engine"]["intel_libm_sha256"] == "1" * 64
+    assert "Client" not in result.receipt_path.read_text(encoding="utf-8")
+    assert "omitted dss_output and restart_write" in mod.render_table([(name, receipt)])
+
+
 def test_receipt_failure_keeps_the_parity_result(tmp_path, stub_source, monkeypatch):
     _solved(tmp_path, stub_source, monkeypatch, (240.0, 241.0))
     result = RasValidate.compare_engines(
@@ -403,6 +518,7 @@ def test_unsteady_refusal_is_recorded(tmp_path, submission, stub_source, monkeyp
 @pytest.mark.parametrize(("change", "partial", "receipt_status", "status", "level"), [
     (None, False, "L1", "at_parity", "L1"),
     (None, True, "partial", "not_at_parity", None),
+    (None, "stale", "partial", "not_at_parity", None),
     ((240.0, 242.0), False, "mismatch", "not_at_parity", None),
 ])
 def test_geometry_stage_uses_validate_rust_equivalence(
@@ -424,11 +540,11 @@ def test_geometry_stage_uses_validate_rust_equivalence(
 
     def equivalence(*_, **kwargs):
         calls.append(kwargs)
-        rows = [SimpleNamespace(category="product", status="bitwise")]
-        if partial:
-            rows.append(SimpleNamespace(category="product", status="not_compared"))
+        rows = [SimpleNamespace(category="product", status="bitwise", passed=True)]
+        if partial is True:
+            rows.append(SimpleNamespace(category="carried", status="not_compared", passed=True))
         return SimpleNamespace(
-            verdict="equivalent", comparisons=rows,
+            verdict="not equivalent" if partial == "stale" else "equivalent", comparisons=rows,
             native_geometry_hdfs=[tmp_path / "native.g01.hdf"],
             rust_geometry_hdf=tmp_path / "rust.g01.hdf",
         )

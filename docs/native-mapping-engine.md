@@ -2214,6 +2214,15 @@ The VRT supplies CRS evidence; it does not replace the original terrain samples.
 A bound CRS retains its projected source CRS and binding provenance. No datum,
 coordinate or unit transformation is applied.
 
+Terrain whose CRS differs from the model CRS is refused. When the two differ
+only in NAD83 realization, such as EPSG:6588 terrain with an EPSG:2278 model,
+`crs_datum_realization="use_model_crs"` admits it. Both definitions must have the
+same projection method, parameters, axis order and units. Coordinates are used as
+stored, products carry the model CRS, and `attrs["crs_relabel"]` and the manifest
+record the original terrain CRS, the CRS used and the option. Confirm first that
+the terrain and model were built in the same coordinates: the files cannot show
+this. See the [design note](development/crs-datum-realization-design.md).
+
 Terrain masks and perimeters are read by active tile row. Their backing files
 still count toward `max_prepared_mib`; this disk allowance is distinct from
 working RAM. Complete hydraulic geometry and the global stitch TIN remain

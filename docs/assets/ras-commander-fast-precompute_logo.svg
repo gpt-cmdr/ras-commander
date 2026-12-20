@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 450 320" width="450" height="320">
+  <!-- RAS Commander Fast-Precompute: Experimental Rust Plan Pre-Compute Engine; Opt-in experimental engine; no HEC/USACE marks -->
+  <defs>
+    <linearGradient id="bg-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#05386B" />
+      <stop offset="100%" stop-color="#0B93C7" />
+    </linearGradient>
+    <radialGradient id="loupe-bg" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </radialGradient>
+    <pattern id="circuit-pattern" patternUnits="userSpaceOnUse" width="50" height="50" patternTransform="rotate(45)">
+      <path d="M10,0 L10,50 M0,10 L50,10 M20,20 L30,20 L30,30 M40,10 L40,40 L30,40" fill="none" stroke="#5CDB95" stroke-width="0.5" stroke-opacity="0.3" />
+    </pattern>
+    <clipPath id="emblem-clip">
+      <circle cx="225" cy="139" r="95.5" />
+    </clipPath>
+  </defs>
+  <rect width="450" height="320" fill="url(#bg-gradient)" />
+  <rect width="450" height="320" fill="url(#circuit-pattern)" opacity="0.2" />
+
+  <path d="M220.11,37.12 L221.51,27.05 L228.49,27.05 L229.89,37.12 A102,102 0 0 1 237.87,37.82 L241.00,28.15 L247.88,29.36 L247.51,39.52 A102,102 0 0 1 255.25,41.59 L260.00,32.61 L266.57,35.00 L264.44,44.94 A102,102 0 0 1 271.70,48.32 L277.95,40.31 L284.00,43.80 L280.18,53.21 A102,102 0 0 1 286.74,57.81 L294.28,51.00 L299.63,55.49 L294.24,64.10 A102,102 0 0 1 299.90,69.76 L308.51,64.37 L313.00,69.72 L306.19,77.26 A102,102 0 0 1 310.79,83.82 L320.20,80.00 L323.69,86.05 L315.68,92.30 A102,102 0 0 1 319.06,99.56 L329.00,97.43 L331.39,104.00 L322.41,108.75 A102,102 0 0 1 324.48,116.49 L334.64,116.12 L335.85,123.00 L326.18,126.13 A102,102 0 0 1 326.88,134.11 L336.95,135.51 L336.95,142.49 L326.88,143.89 A102,102 0 0 1 326.18,151.87 L335.85,155.00 L334.64,161.88 L324.48,161.51 A102,102 0 0 1 322.41,169.25 L331.39,174.00 L329.00,180.57 L319.06,178.44 A102,102 0 0 1 315.68,185.70 L323.69,191.95 L320.20,198.00 L310.79,194.18 A102,102 0 0 1 306.19,200.74 L313.00,208.28 L308.51,213.63 L299.90,208.24 A102,102 0 0 1 294.24,213.90 L299.63,222.51 L294.28,227.00 L286.74,220.19 A102,102 0 0 1 280.18,224.79 L284.00,234.20 L277.95,237.69 L271.70,229.68 A102,102 0 0 1 264.44,233.06 L266.57,243.00 L260.00,245.39 L255.25,236.41 A102,102 0 0 1 247.51,238.48 L247.88,248.64 L241.00,249.85 L237.87,240.18 A102,102 0 0 1 229.89,240.88 L228.49,250.95 L221.51,250.95 L220.11,240.88 A102,102 0 0 1 212.13,240.18 L209.00,249.85 L202.12,248.64 L202.49,238.48 A102,102 0 0 1 194.75,236.41 L190.00,245.39 L183.43,243.00 L185.56,233.06 A102,102 0 0 1 178.30,229.68 L172.05,237.69 L166.00,234.20 L169.82,224.79 A102,102 0 0 1 163.26,220.19 L155.72,227.00 L150.37,222.51 L155.76,213.90 A102,102 0 0 1 150.10,208.24 L141.49,213.63 L137.00,208.28 L143.81,200.74 A102,102 0 0 1 139.21,194.18 L129.80,198.00 L126.31,191.95 L134.32,185.70 A102,102 0 0 1 130.94,178.44 L121.00,180.57 L118.61,174.00 L127.59,169.25 A102,102 0 0 1 125.52,161.51 L115.36,161.88 L114.15,155.00 L123.82,151.87 A102,102 0 0 1 123.12,143.89 L113.05,142.49 L113.05,135.51 L123.12,134.11 A102,102 0 0 1 123.82,126.13 L114.15,123.00 L115.36,116.12 L125.52,116.49 A102,102 0 0 1 127.59,108.75 L118.61,104.00 L121.00,97.43 L130.94,99.56 A102,102 0 0 1 134.32,92.30 L126.31,86.05 L129.80,80.00 L139.21,83.82 A102,102 0 0 1 143.81,77.26 L137.00,69.72 L141.49,64.37 L150.10,69.76 A102,102 0 0 1 155.76,64.10 L150.37,55.49 L155.72,51.00 L163.26,57.81 A102,102 0 0 1 169.82,53.21 L166.00,43.80 L172.05,40.31 L178.30,48.32 A102,102 0 0 1 185.56,44.94 L183.43,35.00 L190.00,32.61 L194.75,41.59 A102,102 0 0 1 202.49,39.52 L202.12,29.36 L209.00,28.15 L212.13,37.82 A102,102 0 0 1 220.11,37.12 Z" fill="#B7410E" stroke="#E5652E" stroke-width="2" stroke-linejoin="round" />
+  <circle cx="225" cy="139" r="98" fill="#05386B" stroke="#5CDB95" stroke-width="2.5" />
+  <g clip-path="url(#emblem-clip)">
+      <g transform="translate(0,-7)">
+      <circle cx="225" cy="146" r="98" fill="url(#loupe-bg)" />
+      <line x1="125" y1="60" x2="325" y2="60" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="78" x2="325" y2="78" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="96" x2="325" y2="96" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="114" x2="325" y2="114" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="132" x2="325" y2="132" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="150" x2="325" y2="150" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="125" y1="168" x2="325" y2="168" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="135" y1="50" x2="135" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="153" y1="50" x2="153" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="171" y1="50" x2="171" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="189" y1="50" x2="189" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="207" y1="50" x2="207" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="225" y1="50" x2="225" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="243" y1="50" x2="243" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="261" y1="50" x2="261" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="279" y1="50" x2="279" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="297" y1="50" x2="297" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <line x1="315" y1="50" x2="315" y2="180" stroke="#3B5BDB" stroke-width="0.6" stroke-opacity="0.14" />
+      <path d="M 187,90 L 207,90 C 216,90 216,111 226,111 L 236,111" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round" stroke-opacity="0.82" />
+      <path d="M 187,90 L 207,90 C 216,90 216,111 226,111 L 236,111" fill="none" stroke="#05386B" stroke-width="2.6" stroke-linecap="round" />
+      <path d="M 187,120 L 236,120" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round" stroke-opacity="0.82" />
+      <path d="M 187,120 L 236,120" fill="none" stroke="#05386B" stroke-width="2.6" stroke-linecap="round" />
+      <path d="M 187,150 L 207,150 C 216,150 216,129 226,129 L 236,129" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round" stroke-opacity="0.82" />
+      <path d="M 187,150 L 207,150 C 216,150 216,129 226,129 L 236,129" fill="none" stroke="#05386B" stroke-width="2.6" stroke-linecap="round" />
+      <path d="M 193,120 L 230,120" fill="none" stroke="#C2410C" stroke-width="3.0" stroke-linecap="round" />
+      <polygon points="228,115.5 236.5,120 228,124.5" fill="#C2410C" />
+      <rect x="155" y="79.5" width="32" height="21" rx="5.5" fill="#05386B" stroke="#0E7490" stroke-width="2.0" />
+      <text x="171" y="94.5" font-family="Consolas, monospace" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#EDF5E1">.g</text>
+      <rect x="155" y="109.5" width="32" height="21" rx="5.5" fill="#05386B" stroke="#0284C7" stroke-width="2.0" />
+      <text x="171" y="124.5" font-family="Consolas, monospace" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#EDF5E1">.u</text>
+      <rect x="155" y="139.5" width="32" height="21" rx="5.5" fill="#05386B" stroke="#3B5BDB" stroke-width="2.0" />
+      <text x="171" y="154.5" font-family="Consolas, monospace" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#EDF5E1">.p</text>
+      <polygon points="264,87 293.0,104.0 293.0,137.0 264,153 235.0,137.0 235.0,104.0" fill="#FFFFFF" fill-opacity="0.85" />
+      <polygon points="264,90 290.0,105.0 264,120 238.0,105.0" fill="#3B82F6" stroke="#05386B" stroke-width="2.0" stroke-linejoin="round" />
+      <polygon points="238.0,105.0 264,120 264,150 238.0,135.0" fill="#05386B" stroke="#05386B" stroke-width="2.0" stroke-linejoin="round" />
+      <polygon points="290.0,105.0 264,120 264,150 290.0,135.0" fill="#1E40AF" stroke="#05386B" stroke-width="2.0" stroke-linejoin="round" />
+      <line x1="243.5" y1="122.0" x2="258.5" y2="131.0" stroke="#5CDB95" stroke-width="2.0" stroke-linecap="round" />
+      <line x1="243.5" y1="129.5" x2="258.5" y2="138.5" stroke="#5CDB95" stroke-width="2.0" stroke-linecap="round" opacity="0.75" />
+      <line x1="269.5" y1="131.0" x2="284.5" y2="122.0" stroke="#93C5FD" stroke-width="2.0" stroke-linecap="round" />
+      <line x1="269.5" y1="138.5" x2="284.5" y2="129.5" stroke="#93C5FD" stroke-width="2.0" stroke-linecap="round" opacity="0.75" />
+      <circle cx="286.0" cy="101.0" r="11" fill="#C2410C" stroke="#FFFFFF" stroke-width="2.2" />
+      <path d="M 281.5,101.0 L 284.8,104.5 L 291.5,97.2" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+      </g>
+  </g>
+  <circle cx="225" cy="139" r="97" fill="none" stroke="#5CDB95" stroke-width="2.4" />
+
+  <rect x="55" y="174" width="340" height="50" fill="#05386B" stroke="#5CDB95" stroke-width="2" rx="2" ry="2" />
+  <text x="225" y="211" font-family="Arial, sans-serif" font-size="36" font-weight="bold" text-anchor="middle" fill="#EDF5E1">RAS-COMMANDER</text>
+
+  <!-- Engine pill + Experimental badge -->
+  <rect x="89.5" y="260" width="153.6" height="24" rx="12" ry="12" fill="#4338CA" stroke="#A5B4FC" stroke-width="1.2" stroke-opacity="0.7" />
+  <text x="166.3" y="276.8" font-family="Arial, sans-serif" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#FFFFFF">FAST-PRECOMPUTE</text>
+
+  <rect x="252.1" y="261" width="108.3" height="22" rx="11" ry="11" fill="#78350F" fill-opacity="0.88" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="4 2.5" />
+  <text x="306.3" y="276" font-family="Arial, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.4" text-anchor="middle" fill="#FDE68A">EXPERIMENTAL</text>
+
+  <!-- Tagline -->
+  <text x="225" y="306" font-family="Arial, sans-serif" font-size="16" font-style="italic" text-anchor="middle" fill="#8EE4AF">Rust Plan Pre-Compute Engine · Opt-In</text>
+</svg>

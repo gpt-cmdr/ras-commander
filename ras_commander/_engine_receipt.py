@@ -47,7 +47,8 @@ _ARTIFACTS = {
     "precompute": {"plan_hdf": "/", "boundary_sidecar": None, "execution_sidecar": None},
     "unsteady": {"results_hdf": "/Results/Unsteady"},
 }
-_VERSION = re.compile(r"\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b")
+# Reject fragments of longer dotted numbers, such as an address in a CLI message.
+_VERSION = re.compile(r"(?<![\w.])\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]*[a-zA-Z0-9])?(?!\.?\w)")
 _NATIVE_NAMES = {"ras.exe", "rasprocess.exe", "rasunsteady.exe", "rasgeompreprocess.exe"}
 _PROBE_SECONDS = 60  # --version and --help only
 _REFUSAL_KEY = re.compile(r"[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*")
@@ -62,6 +63,11 @@ def _version(text):
     if match is None:
         raise ValueError("Executable did not provide a recognized version")
     return match.group()
+
+
+def _release(text):
+    """Return the x.y.z release of a Python package, without any rc or dev suffix."""
+    return re.match(r"\d+\.\d+\.\d+", text).group()
 
 
 def _project_identity(source, number, flow_prefix):
@@ -151,18 +157,19 @@ def _engine_command(executable, args, timeout):
 
 
 def _refusal_keys(*entries):
+    """Collect engine-defined refusal identifiers.
+
+    Per-feature reasons are prose that can quote model names, so only the
+    reason code of a top-level refusal record is read.
+    """
     keys = set()
     for records in entries:
         if isinstance(records, dict):
-            records = [records]
+            records = [{"key": records.get("key") or records.get("reason")}]
         for record in records or ():
-            if isinstance(record, dict):
-                if record.get("support") == "supported":
-                    continue
-                value = (record.get("key") or record.get("component")
-                         or record.get("id") or record.get("reason"))
-            else:
-                value = record
+            if not isinstance(record, dict) or record.get("support") == "supported":
+                continue
+            value = record.get("key") or record.get("component") or record.get("id")
             if isinstance(value, str) and len(value) <= 80 and _REFUSAL_KEY.fullmatch(value):
                 keys.add(value)
     if not keys:
@@ -270,8 +277,14 @@ def _unsteady_artifacts(runs):
     return (
         {"results_hdf": Path(native["result_hdf"])},
         {"results_hdf": Path(rust["result_hdf"])},
-        [], False,
+        [], bool(_omitted_families(rust)),
     )
+
+
+def _omitted_families(rust):
+    """Name the output families the solver did not write or could not check."""
+    record = rust.get("omitted_outputs") or {}
+    return sorted({item["family"] for key in ("entries", "unchecked") for item in record.get(key) or ()})
 
 
 def _geometry(source, number, output, cli, timeout, version):
@@ -293,7 +306,10 @@ def _geometry(source, number, output, cli, timeout, version):
     if not any(row.category == "product" and row.status != "not_compared"
                for row in report.comparisons):
         raise ValueError("The geometry engine did not compare any regenerated products")
-    partial = any(row.status == "not_compared" for row in report.comparisons)
+    partial = any(row.status == "not_compared" for row in report.comparisons) or (
+        # The harness also fails products the engine left as it found them.
+        report.verdict != "equivalent" and all(row.passed for row in report.comparisons)
+    )
     return (
         {"geometry_hdf": report.native_geometry_hdfs[0]},
         {"geometry_hdf": report.rust_geometry_hdf},
@@ -403,7 +419,12 @@ class ReceiptSession:
                 raise RuntimeError("An engine binary changed during validation")
         if _project_identity(self.source, self.number, self.flow_prefix) != self.model:
             raise RuntimeError("Project inputs changed during validation")
-        data = self._document(status, differences, refusals, native_issue)
+        rust = result.runs.get("Rust") or {}
+        omitted = _omitted_families(rust) if differences and self.stage == "unsteady" else []
+        engine = dict(self.engine)
+        if self.cli is not None and rust.get("intel_libm"):
+            engine["intel_libm_sha256"] = _hash(rust["intel_libm"])
+        data = self._document(status, differences, refusals, native_issue, engine, omitted)
         path = output / "receipt.json"
         with path.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
@@ -412,7 +433,7 @@ class ReceiptSession:
         result.native_issue = native_issue
         logger.info("Engine receipt for %s records %s.", self.stage, status)
 
-    def _document(self, status, differences, refusals, native_issue):
+    def _document(self, status, differences, refusals, native_issue, engine, omitted):
         machine = platform.machine().lower()
         system = platform.system()
         release = re.match(r"[0-9]+(?:\.[0-9]+){0,3}", platform.release())
@@ -420,13 +441,13 @@ class ReceiptSession:
             "schema": "ras-engine-validation/v1",
             "stage": self.stage,
             "status": status,
-            "engine": self.engine,
+            "engine": engine,
             "hecras": self.runtime,
             "tools": {
-                "ras_commander": _version(__version__),
-                "python": platform.python_version(),
-                "h5py": _version(h5py.__version__),
-                "numpy": _version(np.__version__),
+                "ras_commander": _release(__version__),
+                "python": _release(platform.python_version()),
+                "h5py": _release(h5py.__version__),
+                "numpy": _release(np.__version__),
             },
             "os": {
                 "system": system if system in {"Windows", "Linux", "Darwin"} else "other",
@@ -445,6 +466,7 @@ class ReceiptSession:
                 for row in differences
             ],
             "refusal_keys": refusals,
+            "omitted_outputs": omitted,
         }
         if native_issue is not None:
             data["native_issue"] = native_issue

@@ -28,12 +28,23 @@ fails and the overall result reports failure.
 
 ## Compare a plan with the Rust unsteady engine
 
+<p align="center"><img src="../../assets/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
+
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    `fast-unsteady` is **experimental** and strictly **opt-in** — native HEC-RAS
+    (`engine="native"`) stays the default solver. Use `RasValidate.compare_engines()`
+    below to run native HEC-RAS and `fast-unsteady` side by side on your own plan and
+    grade the result (**L1**, **L2**, **L3**, or **other / not at parity / refused**) so
+    you can decide whether its outputs are useful for your **research and non-regulatory**
+    work. Floodplain studies, permits, and regulatory submittals must use official HEC-RAS.
+
 The experimental `fast-unsteady` engine starts from a HEC-RAS preprocessing
 bundle and writes an HDF with `Results/Unsteady`. Use a Windows HEC-RAS
 installation and a compatible `fast-unsteady` CLI with the `capabilities` and
 `solve` commands. The CLI routes each plan by its content: 1D
 finite-difference, 1D finite-volume (including bridges and culverts), 2D
-diffusion wave, 2D SWE-ELM, and 1D finite-difference reaches coupled to one 2D
+diffusion wave, 2D SWE-ELM, 2D SWE-LIA (qualified one-area structure-free plans
+in `0.2.0-exp`), and 1D finite-difference reaches coupled to one 2D
 diffusion-wave area through lateral structures. The CLI reports supported
 features and refusals for the specific bundle; see
 [Deploy the CLI for finite-volume and 2D plans](#deploy-the-cli-for-finite-volume-and-2d-plans). Keep referenced model inputs and output paths local to the
@@ -124,9 +135,14 @@ statuses and how to submit one.
 
 | Level | Criterion |
 |---|---|
-| L1 | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
-| L2 | Max absolute water surface elevation difference ≤ 0.01 ft. For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
-| L3 | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+| **L1** | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
+| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| **L3** | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
+| **Other** (`not_at_parity` / `refused`) | `comparison.parity_level` is `None`. Either differences exceed the L1/L2/L3 bounds (detailed per dataset in `report.md` and `report.json`) or the scope guard refused an unsupported feature before writing output. |
+
+Use `comparison.status`, `comparison.parity_level`, and the retained `report.md`
+(timings plus worst per-dataset deltas) to decide whether `fast-unsteady` outputs
+are fit for your **research or non-regulatory** workflow.
 
 For Intel libm parity mode, pass `intel_libm=Path(...)` pointing at the native
 installation's `x64/libmmd.dll`, or set `FAST_UNSTEADY_INTEL_LIBM`. RAS Commander
@@ -192,16 +208,30 @@ finite-difference plans carry none.
 Use an installed, registered 7.0.2 runtime and initialize the project with its
 exact version or executable path. On this release, the command-line launcher
 was observed to ignore the requested plan and compute the project's listed
-plans in sequence. RAS Commander applies a release-specific workaround in
-`RasCmdr.compute_plan()` and `RasPreprocess.preprocess_plan()`: it temporarily
-exposes only the requested `Plan File=` entry and matching `Current Plan=`.
-Other model files remain in place.
+plans in sequence. RAS Commander applies a release-specific workaround to
+every route that launches one plan through `Ras.exe -c`:
+`RasCmdr.compute_plan()` (and therefore `compute_parallel()`,
+`compute_test_mode()`, and the local remote worker),
+`RasPreprocess.preprocess_plan()`,
+`GeomPreprocessor.run_geometry_preprocessor()`, and the PsExec remote worker.
+It temporarily exposes only the requested `Plan File=` entry and matching
+`Current Plan=`. Other model files remain in place. The PsExec worker writes
+the single-plan declaration into its disposable staged project copy, whose
+`.prj` is never copied back.
+
+The guard applies to 7.0.2 and every later release until a release is
+qualified as honoring the requested plan. Hiding other plan declarations for
+one launch is harmless on a release that honors the plan argument; assuming a
+fix that is absent would compute and overwrite every plan in the project.
+Releases through 7.0.1 honor the plan argument (5.x uses `Current Plan=`) and
+never engage the guard.
 
 The guard takes an exclusive project claim and retains the original `.prj`
 bytes in `<project>.prj.single-plan.orig`. After owned processes are proved
 stopped, it restores the original bytes and mode and removes the backup and
-claim. `ComputeResult.execution_details["single_plan_project"]` records the
-transaction and restoration outcome. Failed cleanup or restoration fails the
+claim. `ComputeResult.execution_details["single_plan_project"]` (and
+`GeometryPreprocessResult.completion_contract["single_plan_project"]`) records
+the transaction and restoration outcome. Failed cleanup or restoration fails the
 API result and retains recovery files with an actionable diagnostic. If owned
 processes may still be running, the single-plan declaration stays in place;
 restore the original from backup only after those processes have stopped.
@@ -231,7 +261,13 @@ not qualify other patched builds, steady plans, or GUI/COM behavior.
 Native Windows checks on the public BaldEagle project preprocessed plans 03
 and 04 individually, completed and verified unsteady plan 03 without starting
 another plan, and restored the original project after a bounded timeout.
-The 7.0.1 preprocessing control did not engage the guard. These checks do not
+The 7.0.1 preprocessing control did not engage the guard.
+
+Before the guard covered `GeomPreprocessor.run_geometry_preprocessor()`, a
+7.0.2 call for public Muncie plan 03 started plan 01 first (`.b01`, `.x01`,
+and `.p01.tmp.hdf` were written). The 7.0.1 control wrote only plan 03
+outputs. With the guard, the same 7.0.2 call wrote only plan 03 outputs and
+restored the original `.prj`. These checks do not
 qualify steady plans, COM execution, parallel publication, or Linux/Wine
 execution on 7.0.2.
 
@@ -1076,6 +1112,15 @@ then raises `RuntimeError` if the watchdog is disabled or cannot start.
 Run from an interactive Windows session if a user needs to dismiss dialogs.
 For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
 blocks HEC-RAS.
+
+Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
+that the geometry preprocessor will be rerun to create the internal bridge
+curves. Pass `acknowledge_bridge_reprocess=True` to `compute_plan()`,
+`compute_parallel()`, `compute_test_mode()`, or `preprocess_plan()` to
+acknowledge that notice explicitly. For the three compute methods, each plan's
+`execution_details["bridge_reprocess_acknowledgement"]` records whether the
+notice appeared and was acknowledged. In a non-interactive session, these plans
+are still refused before launch with `LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE`.
 
 ## Error Handling
 

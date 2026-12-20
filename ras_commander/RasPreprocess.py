@@ -43,13 +43,25 @@ from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
 from .RasDialogWatchdog import _start_launch_dialog_watchdog
-from ._time_budget import deadline_after, describe_limit, validate_time_limit
+from ._time_budget import (
+    as_limit,
+    deadline_after,
+    describe_limit,
+    remaining_budget,
+    validate_time_limit,
+)
 from .RasPlan import RasPlan
 from .RasPrj import ras
+from ._geometry_exclusion import (
+    GeometryExclusionHeldError,
+    GeometryExclusionUnavailableError,
+    acquire_launch_gate,
+)
 from ._single_plan_project import (
     SinglePlanLaunchLifecycle,
     SinglePlanProjectError,
     SinglePlanProjectTransaction,
+    release_label,
     single_plan_project_required,
 )
 
@@ -150,10 +162,17 @@ class RasPreprocess:
         "Face Weights",
     )
     _GRIDDED_PRECIPITATION_STABLE_SECONDS = 2.0
-    # Consecutive failed process inventories tolerated after the launcher has
-    # exited during the BCO writer handoff wait. A retry bound on supervision
-    # errors only; live preprocessing is waited on without a time limit.
+    # Consecutive failed process inventories tolerated while waiting for the
+    # writer handoff, whether or not the launcher has exited. One successful
+    # inventory resets the count. A retry bound on supervision errors only;
+    # live preprocessing is waited on without a time limit.
     _HANDOFF_INSPECTION_FAILURE_LIMIT = 50
+    # Process-list reads attempted before cleanup reports that it cannot
+    # verify which launch-owned processes remain.
+    _CLEANUP_INVENTORY_ATTEMPTS = 5
+    _CLEANUP_INVENTORY_RETRY_SECONDS = 0.2
+    _PROCESS_ENUMERATION_UNAVAILABLE = "PROCESS_ENUMERATION_UNAVAILABLE"
+    _PROCESS_ENUMERATION_SIGNAL = "process_enumeration_unavailable"
 
     @staticmethod
     def _ras_compute_command_line(
@@ -258,7 +277,7 @@ class RasPreprocess:
         does not exist. Those releases would otherwise skip the geometry and
         write no 2D mesh.
 
-        Unpatched HEC-RAS 7.0.2 temporarily receives a project declaration containing only
+        Unpatched HEC-RAS 7.0.2 and later temporarily receives a project declaration containing only
         this plan. The original project bytes are restored after owned processes
         stop. An unproved stop retains the single-plan file, original backup,
         and claim and fails the result with a recovery diagnostic.
@@ -326,7 +345,10 @@ class RasPreprocess:
                 Bool-compatible: ``if preprocess_plan("01"):`` works.
                 ``precipitation_repair_attempts`` records each repair attempt,
                 and ``signal_source`` is ``"completepreprocess_repair"`` when
-                a repair completed the temporary HDF.
+                a repair completed the temporary HDF. When the process list
+                stays unreadable for a bounded number of consecutive attempts,
+                ``signal_source`` is ``"process_enumeration_unavailable"`` and
+                ``error`` starts with ``PROCESS_ENUMERATION_UNAVAILABLE``.
 
         Raises:
             ValueError: Invalid options or ``pre_solve_stop="solver_create"``
@@ -397,6 +419,36 @@ class RasPreprocess:
         if landcover_record is not None:
             result.landcover_association = landcover_record
         return result
+
+    @staticmethod
+    def _release_gate_when_visible(gate, launcher_pid: int) -> bool:
+        """Release a launch gate once the launcher has started HEC-RAS.
+
+        The owned launcher is a Python process, which the Rust route's process
+        inventory does not list. The gate therefore stays held until a process
+        that the inventory lists exists below the launcher. Without that proof
+        the gate is kept; the caller releases it when the launch has ended.
+        """
+        if gate is None or not gate.held:
+            return False
+        from ._process_inspection import _RAS_PROCESS_NAMES
+
+        try:
+            import psutil
+
+            children = psutil.Process(launcher_pid).children(recursive=True)
+        except Exception as exc:
+            logger.debug("Could not list the HEC-RAS launcher's processes: %s", exc)
+            return False
+        for child in children:
+            try:
+                name = child.name()
+            except Exception:
+                continue
+            if name.casefold() in _RAS_PROCESS_NAMES:
+                gate.release()
+                return True
+        return False
 
     @staticmethod
     def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
@@ -646,7 +698,48 @@ class RasPreprocess:
         if watchdog is not None:
             cleanup.callback(watchdog.stop)
 
-        # HEC-RAS 7.0.2 computes the project's listed plans in order and
+        # The geometry's advisory exclusion: never launch while the
+        # experimental Rust preprocessing route writes this geometry. It is
+        # taken before any project file changes and held until Ras.exe is
+        # visible to the Rust route's process inventory (see
+        # _release_gate_when_visible), or until this call returns.
+        launch_gate = None
+        try:
+            launch_gate = acquire_launch_gate(
+                project_folder, project_name, geometry_number,
+                owner="RasPreprocess.preprocess_plan",
+                purpose=f"preprocessing launch of plan {plan_num}",
+                wait=as_limit(remaining_budget(max_wait, time.time() - start_time)),
+            )
+        except (GeometryExclusionHeldError, GeometryExclusionUnavailableError) as e:
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                timed_out=isinstance(e, GeometryExclusionHeldError),
+                error=f"Could not launch HEC-RAS preprocessing: {e}",
+                elapsed_seconds=time.time() - start_time,
+            )
+        launch_limit = max_wait
+        if launch_gate is not None:
+            cleanup.callback(launch_gate.release)
+            if max_wait is not None and launch_gate.waited_seconds:
+                # Waiting for another owner spends the caller's budget.
+                launch_limit = max_wait - launch_gate.waited_seconds
+                if launch_limit <= 0:
+                    return make_result(
+                        success=False,
+                        plan_number=plan_num,
+                        geometry_number=geometry_number,
+                        timed_out=True,
+                        error=(
+                            f"Preprocessing used its {describe_limit(max_wait)} waiting "
+                            f"for geometry g{geometry_number}; HEC-RAS was not launched"
+                        ),
+                        elapsed_seconds=time.time() - start_time,
+                    )
+
+        # HEC-RAS 7.0.2+ computes the project's listed plans in order and
         # ignores the plan argument and Current Plan. Expose only the
         # requested plan for this owned launch; make_result and the enclosing
         # finally restore the original project bytes.
@@ -662,13 +755,17 @@ class RasPreprocess:
             try:
                 lifecycle.transaction.apply()
             except SinglePlanProjectError as e:
+                release = release_label(
+                    ras_exe_path=ras_exe,
+                    ras_version=getattr(ras_obj, "ras_version", None),
+                )
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
                     error=(
                         f"Could not expose plan {plan_num} as the only HEC-RAS "
-                        f"7.0.2 project plan: {e}"
+                        f"{release} project plan: {e}"
                     ),
                     elapsed_seconds=time.time() - start_time,
                 )
@@ -758,6 +855,12 @@ class RasPreprocess:
             artifacts = (tmp_hdf, b_file, x_file)
             captured_states = None
 
+            def supervise_direct_launch(process):
+                # Ras.exe itself is the launched process, so it is visible.
+                if launch_gate is not None:
+                    launch_gate.release()
+                return launch_dialog_probe(process, direct_ras_launch=True)
+
             def capture(deadline, cancelled=None):
                 nonlocal captured_states
                 hashes, captured_states = RasPreprocess._hash_solver_creation_handoff(
@@ -768,8 +871,8 @@ class RasPreprocess:
             try:
                 debug_stop = debug_run.run(
                     compute_command_line, str(ras_exe), str(project_folder),
-                    deadline_after(time.monotonic(), max_wait),
-                    lambda process: launch_dialog_probe(process, direct_ras_launch=True),
+                    deadline_after(time.monotonic(), launch_limit),
+                    supervise_direct_launch,
                     capture,
                 )
             except OSError as exc:
@@ -825,23 +928,78 @@ class RasPreprocess:
                     elapsed_seconds=time.time() - start_time,
                 )
 
+            # Exact launch-owned processes seen by earlier successful
+            # inventories, so cleanup can still stop them if the process list
+            # later becomes unreadable.
+            known_owned: Dict[Tuple[int, float], object] = {}
+
+            def remember_owned(inventory) -> None:
+                for candidate, info in inventory:
+                    if RasPreprocess._is_exact_preprocess_root(
+                        info, prj_file, plan_file, tmp_hdf, start_time,
+                    ):
+                        known_owned[
+                            (int(info["pid"]), float(info["create_time"]))
+                        ] = candidate
+
+            def stop_exact_residue():
+                return RasPreprocess._terminate_exact_preprocess_residue(
+                    project_file=prj_file,
+                    plan_file=plan_file,
+                    tmp_hdf=tmp_hdf,
+                    started_at=start_time,
+                    known_processes=tuple(known_owned.values()),
+                )
+
             def _owned_launch_quiescent() -> bool:
                 # Restore the project only after the owned launcher and any
                 # exact-plan residue from this launch window are stopped.
                 if process.poll() is None:
                     RasPreprocess._terminate_process_tree(process)
-                _stopped, surviving = RasPreprocess._terminate_exact_preprocess_residue(
-                    project_file=prj_file,
-                    plan_file=plan_file,
-                    tmp_hdf=tmp_hdf,
-                    started_at=start_time,
-                )
+                _stopped, surviving = stop_exact_residue()
                 return process.poll() is not None and not surviving
 
+            def stop_exact_launch(error: str) -> Tuple[bool, str]:
+                # A failed handoff must not leave a detached exact-plan
+                # writer holding model files. Stop only processes proven to
+                # belong to this launch, and report when that cannot be
+                # proved (for example, when process inventory keeps failing).
+                if process.poll() is None:
+                    RasPreprocess._terminate_process_tree(process)
+                stopped, surviving = stop_exact_residue()
+                if stopped:
+                    logger.warning(
+                        "Stopped exact-plan preprocessing residue for plan "
+                        "%s after a failed handoff: %s",
+                        plan_num,
+                        ", ".join(str(pid) for pid in stopped),
+                    )
+                if surviving or process.poll() is None:
+                    detail = (
+                        RasPreprocess._describe_surviving_processes(surviving)
+                        if surviving else "the launcher did not exit"
+                    )
+                    error = (
+                        f"{error.rstrip('.')}. PREPROCESS_SHUTDOWN_UNCONFIRMED: "
+                        "shutdown of exact launch-owned HEC-RAS processes could "
+                        f"not be proved ({detail})."
+                    )
+                    return False, error
+                return True, error
+
             lifecycle.prove_quiescent = _owned_launch_quiescent
-            blocking_condition = launch_dialog_probe(process)
+            dialog_condition = launch_dialog_probe(process)
 
             gridded_stability_state: Dict[str, object] = {}
+
+            def blocking_condition() -> Optional[str]:
+                RasPreprocess._release_gate_when_visible(launch_gate, process.pid)
+                return dialog_condition() or (
+                    RasPreprocess._enumeration_failure_reason(
+                        gridded_stability_state
+                    )
+                )
+
             solver_started = lambda: RasPreprocess._unsteady_compute_started(
                 process.pid,
                 tmp_hdf,
@@ -860,6 +1018,7 @@ class RasPreprocess:
                         artifact_baseline=artifact_baseline,
                         solver_started=solver_started,
                         defer_stat_quiescence=not require_linux_solver_ready,
+                        observe_inventory=remember_owned,
                     )
                 )
                 alternate_signal_description = (
@@ -887,7 +1046,7 @@ class RasPreprocess:
                 plan_number=plan_num,
                 project_name=project_name,
                 signal_string="Starting Unsteady Flow Computations",
-                max_wait_seconds=max_wait,
+                max_wait_seconds=launch_limit,
                 blocking_condition=blocking_condition,
                 alternate_signal_condition=alternate_signal_condition,
                 alternate_signal_description=alternate_signal_description,
@@ -924,6 +1083,20 @@ class RasPreprocess:
             )
             if signal_detected and signal_source is None:
                 signal_source = "bco"
+
+            if blocked_reason and blocked_reason.startswith(
+                RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE
+            ):
+                shutdown_confirmed, error = stop_exact_launch(blocked_reason)
+                return make_result(
+                    success=False,
+                    plan_number=plan_num,
+                    geometry_number=geometry_number,
+                    signal_source=RasPreprocess._PROCESS_ENUMERATION_SIGNAL,
+                    error=error,
+                    shutdown_confirmed=shutdown_confirmed,
+                    elapsed_seconds=time.time() - start_time,
+                )
 
             if blocked_reason:
                 if process.poll() is None:
@@ -969,6 +1142,7 @@ class RasPreprocess:
                                 solver_started=solver_started,
                                 allow_completed_hdf=launcher_exited,
                                 defer_stat_quiescence=True,
+                                observe_inventory=remember_owned,
                             )
                         ),
                         lambda: RasPreprocess._exact_launch_processes_alive(
@@ -977,45 +1151,13 @@ class RasPreprocess:
                             tmp_hdf=tmp_hdf,
                             started_at=start_time,
                         ),
+                        inspection_failure=lambda: (
+                            RasPreprocess._enumeration_failure_reason(
+                                gridded_stability_state
+                            )
+                        ),
                     )
                 )
-                def stop_exact_launch(error: str) -> Tuple[Optional[bool], str]:
-                    # A failed handoff must not leave a detached exact-plan
-                    # writer holding model files. Stop only processes proven to
-                    # belong to this launch, and report when that cannot be
-                    # proved (for example, when process inventory keeps failing).
-                    if process.poll() is None:
-                        RasPreprocess._terminate_process_tree(process)
-                    stopped, surviving = (
-                        RasPreprocess._terminate_exact_preprocess_residue(
-                            project_file=prj_file,
-                            plan_file=plan_file,
-                            tmp_hdf=tmp_hdf,
-                            started_at=start_time,
-                        )
-                    )
-                    if stopped:
-                        logger.warning(
-                            "Stopped exact-plan preprocessing residue for plan "
-                            "%s after a failed handoff: %s",
-                            plan_num,
-                            ", ".join(str(pid) for pid in stopped),
-                        )
-                    if surviving or process.poll() is None:
-                        detail = (
-                            "process inventory failed"
-                            if -1 in surviving
-                            else "surviving PIDs: "
-                            + ", ".join(str(pid) for pid in surviving)
-                        ) if surviving else "the launcher did not exit"
-                        error = (
-                            f"{error}. PREPROCESS_SHUTDOWN_UNCONFIRMED: shutdown "
-                            "of exact launch-owned HEC-RAS processes could not "
-                            f"be proved ({detail})."
-                        )
-                        return False, error
-                    return True, error
-
                 if handoff_ready:
                     signal_source = "bco_completepreprocess_writer_quiescent"
                     logger.info(
@@ -1028,7 +1170,13 @@ class RasPreprocess:
                         success=False,
                         plan_number=plan_num,
                         geometry_number=geometry_number,
-                        signal_source="launch_exited_without_handoff",
+                        signal_source=(
+                            RasPreprocess._PROCESS_ENUMERATION_SIGNAL
+                            if handoff_failure.startswith(
+                                RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE
+                            )
+                            else "launch_exited_without_handoff"
+                        ),
                         error=error,
                         shutdown_confirmed=shutdown_confirmed,
                         elapsed_seconds=time.time() - start_time,
@@ -1095,19 +1243,31 @@ class RasPreprocess:
             # compute correctly refuses to replace artifacts that may still be
             # open. Clean only processes from this launch window whose command
             # lines contain the exact project+plan pair or the exact temporary HDF.
-            stopped_residue, surviving_residue = (
-                RasPreprocess._terminate_exact_preprocess_residue(
-                    project_file=prj_file,
-                    plan_file=plan_file,
-                    tmp_hdf=tmp_hdf,
-                    started_at=start_time,
-                )
-            )
+            stopped_residue, surviving_residue = stop_exact_residue()
             if stopped_residue:
                 logger.info(
                     "Stopped detached HEC-RAS preprocessing residue for plan %s: %s",
                     plan_num,
                     ", ".join(str(pid) for pid in stopped_residue),
+                )
+            if -1 in surviving_residue:
+                return make_result(
+                    success=False,
+                    plan_number=plan_num,
+                    geometry_number=geometry_number,
+                    signal_source=RasPreprocess._PROCESS_ENUMERATION_SIGNAL,
+                    error=(
+                        f"{RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE}: "
+                        "the process list could not be read after "
+                        "preprocessing, so shutdown of the exact launch-owned "
+                        "HEC-RAS processes could not be verified ("
+                        + RasPreprocess._describe_surviving_processes(
+                            surviving_residue
+                        )
+                        + ")"
+                    ),
+                    shutdown_confirmed=False,
+                    elapsed_seconds=time.time() - start_time,
                 )
             if surviving_residue:
                 return make_result(
@@ -1486,7 +1646,15 @@ class RasPreprocess:
                 tmp_hdf=tmp_hdf,
                 started_at=attempt_started,
             )
-            if surviving:
+            if -1 in surviving:
+                stop_reason = (
+                    f"{RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE}: "
+                    "CompletePreProcess shutdown could not be verified ("
+                    + RasPreprocess._describe_surviving_processes(surviving)
+                    + ")"
+                )
+                errors = [stop_reason]
+            elif surviving:
                 stop_reason = (
                     "CompletePreProcess processes remained active after cleanup: "
                     + ", ".join(str(pid) for pid in surviving)
@@ -2099,9 +2267,34 @@ class RasPreprocess:
             return None
 
     @staticmethod
+    def _enumeration_failure_reason(state: Dict[str, object]) -> Optional[str]:
+        """Describe a process list that stayed unreadable for the whole bound."""
+        failures = int(state.get("enumeration_failures") or 0)
+        if failures < RasPreprocess._HANDOFF_INSPECTION_FAILURE_LIMIT:
+            return None
+        return (
+            f"{RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE}: the process "
+            f"list could not be read in {failures} consecutive attempts, so "
+            "the CompletePreProcess writer could not be supervised and the "
+            "preprocessing handoff was not verified"
+        )
+
+    @staticmethod
+    def _describe_surviving_processes(surviving: Tuple[int, ...]) -> str:
+        """Describe cleanup survivors without reporting the ``-1`` sentinel."""
+        details = []
+        if -1 in surviving:
+            details.append("process inventory failed")
+        pids = [str(pid) for pid in surviving if pid != -1]
+        if pids:
+            details.append("surviving PIDs: " + ", ".join(pids))
+        return "; ".join(details)
+
+    @staticmethod
     def _active_complete_preprocess_writers(
         tmp_hdf: Path,
         started_at: float,
+        observe_inventory: Optional[Callable[[List[Any]], None]] = None,
     ) -> Tuple[int, ...]:
         """Return exact launch-owned native event-writer PIDs.
 
@@ -2110,10 +2303,14 @@ class RasPreprocess:
         processes and only reports a process with the exact temporary HDF,
         ``CompletePreProcess`` or ``CompleteEventConditions`` action, and
         launch-window creation time. CompleteGeometry is not an event writer.
+        ``(-1,)`` means the process list could not be read; it is not a PID.
+        ``observe_inventory`` receives each successful inventory.
         """
         processes = RasPreprocess._preprocess_process_inventory()
         if processes is None:
             return (-1,)
+        if observe_inventory is not None:
+            observe_inventory(processes)
         writers = []
         for _candidate, info in processes:
             if RasPreprocess._is_exact_complete_preprocess_process(
@@ -2662,6 +2859,7 @@ class RasPreprocess:
         handoff_ready: Callable[[bool], bool],
         launch_alive: Callable[[], Optional[bool]],
         poll_interval: float = 0.1,
+        inspection_failure: Optional[Callable[[], Optional[str]]] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Wait after the BCO marker for the gridded-precipitation handoff.
 
@@ -2677,6 +2875,8 @@ class RasPreprocess:
         fails when nothing remains and the handoff is still not ready for the
         whole writer/stat quiescence window, or after
         ``_HANDOFF_INSPECTION_FAILURE_LIMIT`` consecutive inventory failures.
+        ``inspection_failure`` applies the same bound to the inventories made
+        by ``handoff_ready``, including while the launcher is still running.
         """
         quiet_window = RasPreprocess._GRIDDED_PRECIPITATION_STABLE_SECONDS
         none_alive_since: Optional[float] = None
@@ -2685,6 +2885,9 @@ class RasPreprocess:
             launcher_exited = process.poll() is not None
             if handoff_ready(launcher_exited):
                 return True, None
+            failure = inspection_failure() if inspection_failure else None
+            if failure:
+                return False, failure
             if launcher_exited:
                 alive = launch_alive()
                 if alive is None:
@@ -2695,6 +2898,7 @@ class RasPreprocess:
                         >= RasPreprocess._HANDOFF_INSPECTION_FAILURE_LIMIT
                     ):
                         return False, (
+                            f"{RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE}: "
                             "HEC-RAS reported the BCO computation-start marker "
                             "and the launcher exited, but launch-owned "
                             "preprocessing processes could not be inspected in "
@@ -2795,6 +2999,7 @@ class RasPreprocess:
         solver_started: Optional[Callable[[], bool]] = None,
         allow_completed_hdf: bool = False,
         defer_stat_quiescence: bool = False,
+        observe_inventory: Optional[Callable[[List[Any]], None]] = None,
     ) -> bool:
         """Return when an observed native writer has ended and artifacts are quiet.
 
@@ -2808,16 +3013,25 @@ class RasPreprocess:
         temporary HDF: HDF5 readers can deny Windows writer access.  The caller
         must stop its owned process tree and run completed-file structural and
         solver-readiness validation separately after this method returns true.
+
+        ``stability_state["enumeration_failures"]`` counts consecutive failed
+        inventories for :meth:`_enumeration_failure_reason`.
         """
         writers = RasPreprocess._active_complete_preprocess_writers(
             tmp_hdf,
             started_at,
+            observe_inventory,
         )
+        if writers != (-1,):
+            stability_state.pop("enumeration_failures", None)
         if writers:
             if writers == (-1,):
                 logger.warning(
                     "Could not enumerate CompletePreProcess writers; refusing "
                     "gridded-preprocessing handoff for this poll"
+                )
+                stability_state["enumeration_failures"] = (
+                    int(stability_state.get("enumeration_failures") or 0) + 1
                 )
                 # A failed current query cannot authorize handoff, but does
                 # not invalidate a previously observed exact writer. Require
@@ -3105,7 +3319,17 @@ class RasPreprocess:
 
         try:
             parent = psutil.Process(process.pid)
-            children = parent.children(recursive=True)
+            # Killing only the launcher orphans HEC-RAS, so retry a transient
+            # process-list failure before falling back to process.kill().
+            attempts = RasPreprocess._CLEANUP_INVENTORY_ATTEMPTS
+            for attempt in range(1, attempts + 1):
+                try:
+                    children = parent.children(recursive=True)
+                    break
+                except OSError:
+                    if attempt == attempts:
+                        raise
+                    time.sleep(RasPreprocess._CLEANUP_INVENTORY_RETRY_SECONDS)
 
             # Kill children first, then parent
             for child in reversed(children):
@@ -3178,6 +3402,7 @@ class RasPreprocess:
         tmp_hdf: Path,
         started_at: float,
         timeout_seconds: float = 10.0,
+        known_processes: Tuple[object, ...] = (),
     ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
         """Stop detached processes proven to belong to one preprocess launch.
 
@@ -3194,6 +3419,12 @@ class RasPreprocess:
         Descendants of those exact roots are included, then children are
         terminated before parents. The returned tuples contain stopped and
         surviving PIDs respectively.
+
+        A failed process inventory is retried a bounded number of times. If it
+        keeps failing, only ``known_processes`` (exact launch-owned processes
+        from an earlier successful inventory) are stopped, and the surviving
+        tuple contains the sentinel ``-1``: shutdown was not verified. The
+        sentinel is never a PID.
         """
         try:
             import psutil
@@ -3207,10 +3438,16 @@ class RasPreprocess:
         earliest_create_time = float(started_at) - 2.0
         roots = []
 
-        processes = RasPreprocess._preprocess_process_inventory()
-        if processes is None:
-            return (), (-1,)
-        for candidate, info in processes:
+        attempts = RasPreprocess._CLEANUP_INVENTORY_ATTEMPTS
+        for attempt in range(1, attempts + 1):
+            processes = RasPreprocess._preprocess_process_inventory()
+            if processes is not None or attempt == attempts:
+                break
+            time.sleep(RasPreprocess._CLEANUP_INVENTORY_RETRY_SECONDS)
+        unverified = processes is None
+        if unverified:
+            roots.extend(known_processes)
+        for candidate, info in processes or ():
             if RasPreprocess._is_exact_preprocess_root(
                 info, project_file, plan_file, tmp_hdf, started_at,
             ):
@@ -3228,10 +3465,12 @@ class RasPreprocess:
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, OSError):
-                return (), (-1,)
+                # The root is proven launch-owned and is still stopped, but
+                # its descendants are unknown.
+                unverified = True
 
         if not targets:
-            return (), ()
+            return (), ((-1,) if unverified else ())
 
         ordered = sorted(
             targets.items(),
@@ -3239,6 +3478,7 @@ class RasPreprocess:
             reverse=True,
         )
         requested = []
+        refused = []
         stopped = []
         for (pid, create_time), target in ordered:
             try:
@@ -3248,9 +3488,11 @@ class RasPreprocess:
                 requested.append(target)
             except psutil.NoSuchProcess:
                 stopped.append(pid)
-            except psutil.AccessDenied:
+            except (psutil.AccessDenied, OSError):
+                # Not waited on, but still checked as a survivor below.
+                refused.append(target)
                 logger.warning(
-                    "Access denied while stopping preprocessing PID %s",
+                    "Could not stop preprocessing PID %s",
                     pid,
                 )
 
@@ -3267,9 +3509,9 @@ class RasPreprocess:
                 target.kill()
             except psutil.NoSuchProcess:
                 stopped.append(int(target.pid))
-            except psutil.AccessDenied:
+            except (psutil.AccessDenied, OSError):
                 logger.warning(
-                    "Access denied while killing preprocessing PID %s",
+                    "Could not kill preprocessing PID %s",
                     target.pid,
                 )
 
@@ -3278,7 +3520,7 @@ class RasPreprocess:
             stopped.extend(int(item.pid) for item in gone)
 
         survivors = []
-        for target in alive:
+        for target in [*alive, *refused]:
             try:
                 if target.is_running():
                     survivors.append(int(target.pid))
@@ -3286,6 +3528,10 @@ class RasPreprocess:
                     stopped.append(int(target.pid))
             except psutil.NoSuchProcess:
                 stopped.append(int(target.pid))
+            except (psutil.AccessDenied, OSError):
+                survivors.append(int(target.pid))
+        if unverified:
+            survivors.append(-1)
 
         return tuple(sorted(set(stopped))), tuple(sorted(set(survivors)))
 
