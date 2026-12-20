@@ -47,7 +47,7 @@ def test_encroachment_copy_admission_checks_space_before_writing(tmp_path, monke
     target = tmp_path / "native-project"
     monkeypatch.setattr(et.shutil, "disk_usage", lambda path: SimpleNamespace(free=55))
     with pytest.raises(et.FimEngineError, match="need 56 free bytes"):
-        et._stage_encroachment_inputs(
+        et._stage_native_inputs(
             rasmap, terrain, source, "Encroachment", [results, results], target,
         )
     assert not target.exists()
@@ -75,7 +75,7 @@ def test_encroachment_stages_only_one_copy_of_a_shared_result(tmp_path, monkeypa
     target = tmp_path / "native-project"
     required = sum(p.stat().st_size for p in (terrain, source, results))
     monkeypatch.setattr(et.shutil, "disk_usage", lambda path: SimpleNamespace(free=required))
-    staged_map, staged_terrain, ancillary = et._stage_encroachment_inputs(
+    staged_map, staged_terrain, ancillary = et._stage_native_inputs(
         rasmap, terrain, source, "Encroachment", [results, results], target,
     )
     assert staged_map.is_file() and not ancillary

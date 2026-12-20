@@ -9,6 +9,7 @@ terrain-modification fixtures of ``test_fim_terrain_mods``.
 import json
 import logging
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -32,6 +33,7 @@ RECORD_KEYS = {
     "schema", "terrain_hdf", "method_id", "status", "refusal", "refusal_reason", "hecras_version",
     "hecras_version_basis", "length_units", "length_units_basis", "layers", "warnings",
     "native_preparation",
+    "unproven_modifications",
 }
 GROUND_LINE_FEATURE_KEYS = {
     "elevation_type", "top_width", "left_slope", "right_slope", "max_reach", "points",
@@ -541,14 +543,131 @@ def _nosed_pier(hdf):
                       [[10, 20, 8, 12, 888, 999, 17, 6, 0, 555, 333, 16, 7, 1, 45]])
 
 
+UNPROVEN = {"allow_unproven_modifications": True}
+
+
+@pytest.mark.parametrize("write,form,words,operation", [
+    (_levee1, "levee1", "Levee1", "prepare_levee"),
+    (_encroachment, "cached_encroachment", "cached TIN", None),
+    (lambda hdf: _encroachment(hdf, "base", "encroached"), "result_backed_encroachment",
+     "two results files", "prepare_encroachment"),
+], ids=["levee1", "cached", "result-backed"])
+def test_unproven_forms_are_refused_before_hecras_or_the_engine_runs(
+        tmp_path, monkeypatch, write, form, words, operation):
+    from ras_commander.fim import _effective_terrain, _engine
+    from ras_commander.native import terrain_export_host
+
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    write(hdf)
+    options = {"rasmap_path": rasmap, "hecras_version": "6.6"}
+    with monkeypatch.context() as patch:
+        for owner, name in ((terrain_export_host, "prepare_modification_tin"), (_engine, "run_engine"),
+                            (_effective_terrain, "stage")):
+            patch.setattr(owner, name, lambda *a, **k: pytest.fail("must not start"))
+        with pytest.raises(FimUnsupportedError) as refused:
+            RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", **options)
+    assert words in str(refused.value) and "allow_unproven_modifications=True" in str(refused.value)
+    assert refused.value.reason == "unproven_modification"
+    assert not (tmp_path / "out.tif").exists()
+    # The reader gives the same decision and still describes the layer.
+    record = RasFim.read_terrain_modifications(hdf, **options)
+    assert (record["status"], record["refusal"], record["refusal_reason"], record["layers"]) == (
+        "refused", str(refused.value), "unproven_modification", [])
+    [item] = record["unproven_modifications"]
+    assert item["form"] == form and item["priority"] == 0
+    assert (record["native_preparation"] or {}).get("operation") == operation
+    with pytest.raises(FimUnsupportedError, match="allow_unproven_modifications"):
+        RasFim.read_terrain_modifications(hdf, strict=True, **options)
+    allowed = RasFim.read_terrain_modifications(hdf, **options, **UNPROVEN)
+    assert allowed["status"] == "staged" and allowed["unproven_modifications"] == [item]
+    json.dumps(record, allow_nan=False)
+    # The keyword does not widen the scope: these bases and grids stay refused.
+    for other in ({"basis": "stored_map"}, {"downsample_factor": 2}):
+        with pytest.raises(FimUnsupportedError):
+            RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", **options, **other, **UNPROVEN)
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_allow_unproven_modifications_requires_a_boolean(tmp_path, value):
+    for call in (lambda: RasFim.build_effective_terrain(
+                     tmp_path / "missing.hdf", tmp_path / "out.tif", allow_unproven_modifications=value),
+                 lambda: RasFim.read_terrain_modifications(
+                     tmp_path / "missing.hdf", allow_unproven_modifications=value)):
+        with pytest.raises(ValueError, match="must be a Boolean"):
+            call()
+
+
+def test_proven_forms_do_not_need_the_unproven_keyword(tmp_path, monkeypatch):
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    _nosed_pier(hdf)
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1")
+    assert record["status"] == "staged" and record["unproven_modifications"] == []
+
+
+def test_levee1_preparation_opens_only_scratch_copies(tmp_path, monkeypatch):
+    """HEC-RAS is replaced here: this path was never run against it."""
+    import xml.etree.ElementTree as ElementTree
+
+    from ras_commander.fim import _effective_terrain
+    from ras_commander.native import terrain_export_host
+
+    hdf, rasmap = _registered(tmp_path, monkeypatch)
+    _levee1(hdf)
+    (tmp_path / "SP.prj").write_text("PROJCS[]", encoding="utf-8")
+    (tmp_path / "M.g01.hdf").write_bytes(b"geometry")
+    geometry = str(tmp_path / "M.g01.hdf")
+    rasmap.write_text(rasmap.read_text(encoding="utf-8").replace(
+        "<RASMapper>", "<RASMapper><Units>US Customary</Units>"
+        '<RASProjectionFilename Filename=".\\SP.prj" />'
+        f'<Geometries><Layer Name="G" Filename="{geometry}" /></Geometries>'), encoding="utf-8")
+    project = [path for path in tmp_path.iterdir() if path.is_file()]
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in project}
+    requests = []
+
+    class Prepared(Exception):
+        pass
+
+    def run_helper(helper, hecras_dir, config, request, stage, timeout, *args, **kwargs):
+        scratch = stage.parent
+        assert scratch.parent == tmp_path and scratch.name.startswith(".effective-terrain-")
+        paths = [Path(request["rasmap_path"]), Path(request["terrain_hdf_path"]), stage]
+        root = ElementTree.parse(request["rasmap_path"]).getroot()
+        named = [item.get("Filename") for item in root.iter() if item.get("Filename")]
+        assert len(named) == 2 and root.find("Geometries") is None
+        assert root.findtext("Units") == "US Customary"
+        paths += [paths[0].parent / name.replace("\\", "/") for name in named]
+        for path in paths:
+            assert path.exists() and path.resolve().is_relative_to(scratch.resolve())
+        assert (paths[1].parent / "T.only.tif").read_bytes() == before[tmp_path / "T.only.tif"][0]
+        # What a loader that writes would do.
+        for path in (paths[0], paths[1], paths[1].parent / "T.only.tif", paths[-1]):
+            path.write_bytes(b"changed")
+        requests.append(request)
+        return {"prepared_tin": {"points": [], "triangles": []}}
+
+    def prepared(*args, **kwargs):
+        raise Prepared
+
+    monkeypatch.setattr(terrain_export_host, "_resolve_hecras_source", lambda *a: ("6.6", tmp_path, None))
+    monkeypatch.setattr(terrain_export_host, "_stage_runtime", lambda stage, *a: (stage, stage, None))
+    monkeypatch.setattr(terrain_export_host, "_run_helper", run_helper)
+    monkeypatch.setattr(_effective_terrain, "stage", prepared)
+    with pytest.raises(Prepared):
+        RasFim.build_effective_terrain(
+            hdf, tmp_path / "out.tif", rasmap_path=rasmap, hecras_version="6.6", **UNPROVEN)
+    assert [request["operation"] for request in requests] == ["prepare_levee"]
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in project} == before
+    assert not list(tmp_path.glob(".effective-terrain-*"))
+
+
 def test_levee1_preflight_reports_the_native_preparation_the_build_runs(tmp_path, monkeypatch):
     hdf, rasmap = _registered(tmp_path, monkeypatch)
     _levee1(hdf)
-    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="6.6")
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="6.6", **UNPROVEN)
     assert (record["status"], record["refusal"]) == ("staged", None)
     assert record["native_preparation"] == {
         "layer": "levee", "operation": "prepare_levee", "hecras_release": "6.6", "results": []}
-    built, calls = _build_request(monkeypatch, tmp_path, hdf, rasmap, hecras_version="6.6")
+    built, calls = _build_request(monkeypatch, tmp_path, hdf, rasmap, hecras_version="6.6", **UNPROVEN)
     assert record["layers"] == [{**built[0], "features": []}]
     # No hidden limit is added when the caller sets none.
     (args, kwargs), = calls
@@ -563,7 +682,7 @@ def test_levee1_preflight_reports_the_native_preparation_the_build_runs(tmp_path
 def test_result_backed_encroachment_preflight_matches_the_build(tmp_path, monkeypatch):
     hdf, rasmap = _registered(tmp_path, monkeypatch)
     results = _encroachment(hdf, "base", "encroached")
-    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1")
+    record = RasFim.read_terrain_modifications(hdf, rasmap_path=rasmap, hecras_version="7.0.1", **UNPROVEN)
     assert record["status"] == "staged"
     assert record["native_preparation"] == {
         "layer": "encroachment", "operation": "prepare_encroachment", "hecras_release": "7.0.1",
@@ -672,12 +791,14 @@ def test_cached_encroachment_is_not_published_once_results_appear(tmp_path, monk
     monkeypatch.setattr(_engine, "run_engine", run_engine)
     output = tmp_path / "out.tif"
     with pytest.raises(FimEngineError, match="results appeared during the build"):
-        RasFim.build_effective_terrain(hdf, output, rasmap_path=rasmap, hecras_version="6.6")
+        RasFim.build_effective_terrain(hdf, output, rasmap_path=rasmap, hecras_version="6.6", **UNPROVEN)
     assert not output.exists()
     results[1].unlink()
     appear = False
-    RasFim.build_effective_terrain(hdf, output, rasmap_path=rasmap, hecras_version="6.6")
+    receipt = RasFim.build_effective_terrain(
+        hdf, output, rasmap_path=rasmap, hecras_version="6.6", **UNPROVEN)
     assert output.exists()
+    assert receipt["unqualified_options"] == ["allow_unproven_modifications:cached_encroachment"]
 
 
 def test_exhausted_preparation_budget_is_a_timeout(tmp_path, monkeypatch):
@@ -693,4 +814,4 @@ def test_exhausted_preparation_budget_is_a_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(_effective_terrain.time, "perf_counter", lambda: next(clock))
     with pytest.raises(FimEngineError, match="used the whole 30 s timeout"):
         RasFim.build_effective_terrain(
-            hdf, tmp_path / "out.tif", rasmap_path=rasmap, hecras_version="6.6", timeout=30)
+            hdf, tmp_path / "out.tif", rasmap_path=rasmap, hecras_version="6.6", timeout=30, **UNPROVEN)

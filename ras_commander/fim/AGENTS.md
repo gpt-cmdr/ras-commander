@@ -177,8 +177,14 @@ Parent `ras_commander/AGENTS.md` and root `AGENTS.md` still apply.
   staged layers identical to the build request: form eligibility lives only in
   `_effective_terrain.modification_options` and `check_layer_grid`, which the
   builder and the reader share. A layer that needs a TIN from an installed
-  HEC-RAS is `staged` with `native_preparation` set; the reader never runs or
-  checks that preparation. Report how each value was
+  HEC-RAS is reported with `native_preparation` set; the reader never runs or
+  checks that preparation, and the build gives HEC-RAS scratch copies only
+  (`_stage_native_inputs`). `Levee1` and encroachment layers are unproven: no RAS
+  Mapper export has confirmed them, so both callers run
+  `check_unproven_modifications` after `check_layer_grid` and refuse them
+  without `allow_unproven_modifications=True`. Any new caller of
+  `_terrain_mods.read_layers` must do the same. Remove a form from
+  `UNPROVEN_FORMS` only with a retained comparison. Report how each value was
   resolved (`*_basis`, `"default"` for assumed values), surface rasmap
   registration problems in `warnings` and do not apply the
   `ElevationModificationGroup` gate here (`top_priority_terrain_source` owns it).

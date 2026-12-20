@@ -1050,14 +1050,24 @@ receipt["method_id"], receipt["hecras_version"], receipt["modification_layers"]
 - Fast-Map 0.23.0 advertises further forms, each within its own scope:
   rectangles, triangles, piers, trees, single-ring shape-Z polygons, short
   ground-line profiles (one source), named controls (7.0.1 rule), named levees
-  under 6.6 and 6.7 Beta 4 and 5, and an encroachment layer with a cached TIN.
+  under 6.6 and 6.7 Beta 4 and 5. The 6.7 betas rest on the engine's own
+  qualification (three fixtures, two RAS Mapper exports per release); it was
+  not repeated in this library.
   Piers with noses need one source on a 2-, 4- or 8-ft grid in projected US
   survey feet.
+- `Levee1` layers and encroachment layers, with a cached TIN or with two results
+  files, are refused with reason `unproven_modification`. The engine advertises
+  them, but no RAS Mapper export has confirmed them through this library. Pass
+  `allow_unproven_modifications=True` to `build_effective_terrain` and
+  `read_terrain_modifications` to accept them; the receipt then lists, for
+  example, `allow_unproven_modifications:levee1` in `unqualified_options`.
 - `Levee1`, and an encroachment layer whose results files are both available,
-  need a TIN that RAS Mapper prepares. Pass `rasmap_path` and have the matching
+  also need a TIN that RAS Mapper prepares. Pass `rasmap_path` and have the matching
   HEC-RAS 6.6 or 7.0.1 installed; `ras_object`'s `Ras.exe` is used when it is
   that release. These layers need one source in projected US survey feet and
-  must be the only layer. The preparation has no default time limit.
+  must be the only layer. HEC-RAS opens scratch copies of the terrain, rasmap,
+  projection and results, so the project's own files are never written. The
+  preparation has no default time limit.
 - `downsample_factor`, terrain-sampled boundaries
   (`sample_terrain_boundaries=True`) and full base overviews are experimental:
   the engine's own record marks them `"qualified": false`. Downsampling is
@@ -1171,7 +1181,9 @@ The record (`ras-commander-terrain-modifications/1`) carries `terrain_hdf`,
 example `multi_ring_polygon` for a polygon with more than one ring, or `None`),
 `hecras_version` and `length_units` with their `*_basis` (`"default"` when no
 project file states the value and the 7.0.1 rules or feet are assumed),
-`warnings`, `layers` and `native_preparation`. The last is `None` when the
+`warnings`, `layers`, `unproven_modifications` and `native_preparation`.
+`unproven_modifications` names each `Levee1` or encroachment layer and its form,
+also when the record is `"refused"` for it. `native_preparation` is `None` when the
 engine alone builds the terrain. Otherwise it names the layer, the operation,
 the HEC-RAS release that must be installed and the results files read; the
 reader neither checks that installation nor runs the preparation. Layers

@@ -1435,6 +1435,7 @@ class RasFim:
         downsample_factor: int = 1,
         empty_extent: str = "fail",
         allow_multi_source_downsampling: bool = False,
+        allow_unproven_modifications: bool = False,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
@@ -1521,6 +1522,11 @@ class RasFim:
                 Bald Eagle Terrain50 (two sources, HEC-RAS 6.6 and 7.0.1),
                 86, 94 and 22 cells differ at factors 2, 4 and 8, by up to 16.5, 45.9
                 and 64.75 ft, while the valid-data mask is identical.
+            allow_unproven_modifications: Build a ``Levee1`` layer or an
+                encroachment layer (cached TIN or two results files). No RAS
+                Mapper export has confirmed these forms through this library,
+                so they are refused by default (``reason``
+                ``"unproven_modification"``).
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1557,7 +1563,10 @@ class RasFim:
             ``rasmap_warnings`` (as for :meth:`top_priority_terrain_source`),
             ``seconds`` and the engine ``engine_report``.
             ``unqualified_options`` lists the options used that the engine's
-            record marks as not qualified; it is absent when there are none.
+            record marks as not qualified, and each unproven form built, as
+            ``"allow_unproven_modifications:<form>"`` (``levee1``,
+            ``cached_encroachment`` or ``result_backed_encroachment``); it is
+            absent when there are none.
 
         Terrain modifications (engine ``rasmapper-effective-terrain/2`` with a
         ``modifications`` record): ground lines (high ground and channels, any
@@ -1579,8 +1588,15 @@ class RasFim:
         Rectangle, triangle and nose-free pier forms also require engine
         support. A pixel center on or numerically close to an edge is refused.
         A rectangular-trunk Tree uses separate elevations for its trunk
-        and root wad. A single stored encroachment TIN can be used on a
-        factor-1 export when its result files are unavailable.
+        and root wad. Named levees under 6.7 Beta 4 and 5 follow the engine's
+        qualification (three fixtures, two native repeats per release), which
+        was not repeated in this library.
+
+        ``Levee1`` and encroachment layers need
+        ``allow_unproven_modifications=True``. With it, a single stored
+        encroachment TIN can be used on a single-source factor-1 export when
+        its result files are unavailable and its polygon is stored.
+
         The 6.6 and 7.0.1 factor-1 export rules stage the exterior footprint
         of a constant SetValue polygon with one strictly contained ring.
         For eligible single-source foot exports, an unnamed ground line with
@@ -1596,7 +1612,9 @@ class RasFim:
         source in US survey feet and one SetIfHigher levee system with
         saved trapezoidal cross sections. For one Encroachment Polygon with
         both referenced results available, the matching runtime prepares the
-        surface on scratch copies for a factor-1 export, including crops.
+        surface for a factor-1 export, including crops. HEC-RAS is given
+        scratch copies of the terrain, rasmap, projection and results, never
+        the project's own files.
         Both preparation paths require the selected terrain's rasmap and a
         projected CRS in US survey feet.
 
@@ -1630,6 +1648,7 @@ class RasFim:
             should_sample_terrain_boundaries=sample_terrain_boundaries,
             extent=extent, downsample_factor=downsample_factor, empty_extent=empty_extent,
             allow_multi_source_downsampling=allow_multi_source_downsampling,
+            allow_unproven_modifications=allow_unproven_modifications,
         )
 
     @staticmethod
@@ -1680,6 +1699,7 @@ class RasFim:
         length_units: Optional[str] = None,
         strict: bool = False,
         engine_path: Optional[PathLike] = None,
+        allow_unproven_modifications: bool = False,
     ) -> Dict[str, Any]:
         """Read a terrain's modification layers as ``rasmapper-effective-terrain/2`` stages them.
 
@@ -1697,10 +1717,13 @@ class RasFim:
         ``Type=Levee``, subtypes ``Levee`` and ``Channel``), polygons
         (``Type=Polygon``) and ellipses (``Type=Circle``). With an engine that
         advertises them it also stages rectangles, triangles, piers (nose
-        forms on 2-, 4- or 8-ft grids), trees and cached encroachment TINs.
-        ``Levee1`` and result-backed encroachment layers are staged with
-        ``native_preparation`` set: the build needs an installed HEC-RAS of
-        that release to prepare their TIN. Layer types RAS Mapper ignores (for example
+        forms on 2-, 4- or 8-ft grids) and trees. ``Levee1`` and encroachment
+        layers are refused with ``refusal_reason``
+        ``"unproven_modification"`` and described in
+        ``unproven_modifications``; ``allow_unproven_modifications=True``
+        stages them, as in the build. ``Levee1`` and result-backed
+        encroachment also set ``native_preparation``: the build needs an
+        installed HEC-RAS of that release to prepare their TIN. Layer types RAS Mapper ignores (for example
         ``Type=Channel`` from older ras-commander writers) and layers without
         an ``Attributes`` table are skipped with a log warning, as are
         polygon and ellipse features whose ``Elevation Value`` is NaN. The
@@ -1754,6 +1777,7 @@ class RasFim:
                 found as there (environment, PATH, installed wheel); without
                 one, or with an engine that advertises no table, the Fast-Map
                 0.18.0 mapping applies.
+            allow_unproven_modifications: The value the build will be given.
 
         Returns:
             dict: A ``ras-commander-terrain-modifications/1`` record with the
@@ -1861,11 +1885,20 @@ class RasFim:
           (``"prepare_levee"`` or ``"prepare_encroachment"``),
           ``hecras_release`` (the HEC-RAS that must be installed) and
           ``results`` (the results files read). This reader does not check
-          the installation or run the preparation.
+          the installation or run the preparation. It is also set when the
+          only refusal is ``"unproven_modification"``.
+        - ``unproven_modifications`` (list of dict): ``{"layer", "form",
+          "priority"}`` for each layer in a form no RAS Mapper export has
+          confirmed (``"levee1"``, ``"cached_encroachment"`` or
+          ``"result_backed_encroachment"``), whether it was staged or refused
+          for that reason. Empty when another refusal came first.
 
         Refusal reasons (the first one met is reported; each is a form the
+        engine also refuses or whose order or export is unproven): RAS layer
         types without support in the selected engine (``Rectangle``,
         ``Triangle``, ``Pier``, ``Tree``, cached ``Encroachment Polygon``);
+        ``Levee1`` and encroachment layers without
+        ``allow_unproven_modifications=True`` (``"unproven_modification"``);
         ``Levee1`` and result-backed encroachment without ``rasmap_path``, a
         single source in projected US survey feet, or HEC-RAS 6.6 or 7.0.1,
         or beside another layer; pier noses outside their grid scope; a
@@ -1896,13 +1929,16 @@ class RasFim:
             FimUnsupportedError: With ``strict=True``, for a refusal; its
                 ``reason`` attribute carries the reason code when one is
                 assigned.
-            ValueError: ``length_units`` is not ``"feet"`` or ``"meters"``.
+            ValueError: ``length_units`` is not ``"feet"`` or ``"meters"``, or
+                ``allow_unproven_modifications`` is not a Boolean.
             OSError: The terrain HDF does not exist or cannot be opened.
         """
         from . import _effective_terrain, _terrain_mods, _terrain_scope
 
         if length_units is not None and length_units not in _terrain_mods.LENGTH_UNITS:
             raise ValueError(f"length_units must be one of {_terrain_mods.LENGTH_UNITS}")
+        if not isinstance(allow_unproven_modifications, bool):
+            raise ValueError("allow_unproven_modifications must be a Boolean")
         # Resolve links first, as build_effective_terrain does, so the project
         # folders searched for the version and units are the HDF's own.
         terrain_path = Path(terrain_hdf).resolve(strict=True)
@@ -1919,6 +1955,7 @@ class RasFim:
             "length_units_basis": None,
             "layers": [],
             "native_preparation": None,
+            "unproven_modifications": [],
             "warnings": _terrain_scope.rasmap_modification_warnings(terrain_path, rasmap_path),
         }
         try:
@@ -1967,6 +2004,10 @@ class RasFim:
             preparation = _effective_terrain.native_preparation(layers)
             if preparation is not None:
                 record["native_preparation"] = {**preparation, "hecras_release": release}
+            record["unproven_modifications"] = _effective_terrain.unproven_modifications(layers)
+            _effective_terrain.check_unproven_modifications(
+                record["unproven_modifications"], allow_unproven_modifications)
+            if preparation is not None:
                 layers = [{key: value for key, value in layer.items() if key != "native_results"}
                           for layer in layers]
         except FimUnsupportedError as exc:

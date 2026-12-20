@@ -20,7 +20,9 @@ Load rules followed (RasMapperLib 6.6, 6.7 Beta 4/5, 7.0, 7.0.1 and 7.0.2):
   ``Levee1``, and an ``Encroachment Polygon`` whose results files are both
   available, need a TIN prepared by an installed, version-matched HEC-RAS
   before the engine runs; they are staged as a layer without features, and
-  must be the terrain's only layer. Any other
+  must be the terrain's only layer. Callers refuse ``Levee1`` and encroachment
+  unless the user accepts unproven forms
+  (``_effective_terrain.check_unproven_modifications``). Any other
   ``Type`` is skipped by RAS Mapper and deleted on its next save, so it is
   skipped here too, with a warning. This covers ground lines written as
   ``Type=Channel`` by ras-commander before the #790 writer fix: RAS Mapper's

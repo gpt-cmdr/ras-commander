@@ -16,8 +16,10 @@ Terrain modifications (``rasmapper-effective-terrain/2``): every layer under
 ``/Modifications`` is staged by :mod:`._terrain_mods`, which raises
 :class:`FimUnsupportedError` for any form not qualified against HEC-RAS 7.0.1
 ``rasterize_modifications=True`` exports, so such terrains still go to the RAS
-Mapper export. ``Levee1`` and result-backed encroachment layers need a TIN that
-an installed HEC-RAS prepares first (:func:`native_preparation`). An engine that advertises only ``/1`` still refuses every
+Mapper export. ``Levee1`` and encroachment layers have no confirming export and
+need ``allow_unproven_modifications=True``; ``Levee1`` and result-backed
+encroachment also need a TIN that an installed HEC-RAS prepares first from
+scratch copies (:func:`native_preparation`). An engine that advertises only ``/1`` still refuses every
 modified terrain. Source priority is the one proven by
 :func:`._terrain_scope.top_priority_source` (``Priority`` attributes or the
 terrain VRT order), never inferred.
@@ -83,6 +85,14 @@ _EXPORT_TIN_LEGACY_EDGES = {
     "release": "6.6",
     "basis": BASIS_EXPORT,
     "scope": "single-source-level-zero",
+}
+#: ``reason`` of a form refused without ``allow_unproven_modifications=True``.
+UNPROVEN_MODIFICATION = "unproven_modification"
+#: Forms the engine advertises that no RAS Mapper export has confirmed through this library.
+UNPROVEN_FORMS = {
+    "levee1": "a Levee1 layer",
+    "cached_encroachment": "an encroachment layer with a cached TIN",
+    "result_backed_encroachment": "an encroachment layer built from two results files",
 }
 #: ``reason`` of a refused downsampled export of several sources.
 MULTI_SOURCE_DOWNSAMPLING = "multi_source_downsampling"
@@ -255,6 +265,36 @@ def modification_options(
         "can_use_pier_noses": (
             is_full_single_source and is_exact_release and can_stage_pier_noses(record, release)),
     }
+
+
+def unproven_modifications(layers: list) -> list[dict]:
+    """The staged layers in forms never compared with a RAS Mapper export here.
+
+    Each entry is ``{"layer", "form", "priority"}``; ``form`` is a key of
+    :data:`UNPROVEN_FORMS`.
+    """
+    found = []
+    for layer in layers:
+        if layer["kind"] == "prepared_levee":
+            form = "levee1"
+        elif layer["kind"] == "encroachment_polygon":
+            form = "result_backed_encroachment" if "native_results" in layer else "cached_encroachment"
+        else:
+            continue
+        found.append({"layer": layer["name"], "form": form, "priority": layer["priority"]})
+    return found
+
+
+def check_unproven_modifications(unproven: list[dict], allowed: bool) -> None:
+    """Refuse the layers :func:`unproven_modifications` found unless ``allowed``."""
+    if unproven and not allowed:
+        first = unproven[0]
+        raise FimUnsupportedError(
+            f"modification {first['layer']!r}: {UNPROVEN_FORMS[first['form']]} has not been compared with a "
+            f"RAS Mapper export [reason: {UNPROVEN_MODIFICATION}]; use the RAS Mapper export, or pass "
+            "allow_unproven_modifications=True to build it anyway",
+            reason=UNPROVEN_MODIFICATION,
+        )
 
 
 def native_preparation(layers: list) -> Optional[dict]:
@@ -850,17 +890,26 @@ def _copy_writable(source: Path, destination: Path) -> None:
     destination.chmod(destination.stat().st_mode | 0o200)
 
 
-def _stage_encroachment_inputs(
+def _stage_native_inputs(
     rasmap: Path, terrain_hdf: Path, source_tif: Path, layer_name: str,
     result_paths: list[Path], work: Path,
 ) -> tuple[Path, Path, list[dict]]:
-    """Give the native loader its own project and writable results HDFs."""
+    """Copy what the native loader opens into ``work``; return the copies.
+
+    The loader can write to its terrain, rasmap and results, so it is only
+    given copies. The staged rasmap names no file outside ``work``.
+    ``result_paths`` is empty for a layer without results files.
+    """
     import h5py
 
     root = ET.parse(rasmap)
     terrains = root.find("Terrains")
     if terrains is None:
-        raise FimUnsupportedError("Encroachment preparation requires a registered terrain")
+        raise FimUnsupportedError("Native TIN preparation requires a registered terrain")
+    for element in list(root.getroot()):
+        if element.tag not in ("Terrains", "RASProjectionFilename") and any(
+                name.lower() == "filename" for item in element.iter() for name in item.attrib):
+            root.getroot().remove(element)  # geometry, results and map layers
     staged_terrain = work / "Terrain" / terrain_hdf.name
     registered = []
     for layer in terrains.findall("Layer"):
@@ -870,13 +919,16 @@ def _stage_encroachment_inputs(
         else:
             terrains.remove(layer)
     if len(registered) != 1:
-        raise FimUnsupportedError("Encroachment preparation requires one matching terrain registration")
+        raise FimUnsupportedError("Native TIN preparation requires one matching terrain registration")
     terrain_name = os.path.join(".", os.path.relpath(staged_terrain, work))
     registered[0].set("Filename", terrain_name)
-    for layer in registered[0].iter("Layer"):
+    for layer in registered[0].iterfind(".//Layer"):
         filename = layer.get("Filename")
         if filename and (rasmap.parent / filename.replace("\\", "/")).resolve() == terrain_hdf:
             layer.set("Filename", terrain_name)
+        elif filename:
+            raise FimUnsupportedError(
+                f"Native TIN preparation: the registered terrain's layer {layer.get('Name')!r} names another file")
     projection = root.find("RASProjectionFilename")
     projection_path = None
     if projection is not None and projection.get("Filename"):
@@ -893,7 +945,7 @@ def _stage_encroachment_inputs(
     available = shutil.disk_usage(work.parent).free
     if required > available:
         raise FimEngineError(
-            f"encroachment input copies need {required} free bytes on {work.parent} with "
+            f"native TIN preparation: input copies need {required} free bytes on {work.parent} with "
             f"{available} bytes available"
         )
 
@@ -912,6 +964,8 @@ def _stage_encroachment_inputs(
         projection.set("Filename", os.path.join(".", staged_projection.name))
     staged_rasmap = work / rasmap.name
     root.write(staged_rasmap, encoding="utf-8", xml_declaration=True)
+    if not result_paths:
+        return staged_rasmap, staged_terrain, ancillary
 
     with h5py.File(staged_terrain, "r+") as hdf:
         layer = hdf["Modifications"][layer_name]
@@ -937,13 +991,14 @@ def _prepare_native_layer(
     from ..native.terrain_export_host import prepare_modification_tin
 
     inputs = {"rasmap": _input_identity(rasmap)}
-    terrain = Path(info["terrain_hdf"]).resolve()
-    if "native_results" in layer:
-        result_paths = layer.pop("native_results")
+    result_paths = layer.pop("native_results", [])
+    if result_paths:
         inputs["results"] = [_input_identity(path) for path in result_paths]
-        rasmap, terrain, inputs["ancillary"] = _stage_encroachment_inputs(
-            rasmap, terrain, Path(info["tif"]), layer["name"], result_paths, work / "native-project",
-        )
+    # HEC-RAS never opens the user's own files.
+    rasmap, terrain, inputs["ancillary"] = _stage_native_inputs(
+        rasmap, Path(info["terrain_hdf"]).resolve(), Path(info["tif"]), layer["name"], result_paths,
+        work / "native-project",
+    )
     remaining = None
     if timeout is not None:
         remaining = float(timeout) - (time.perf_counter() - started)
@@ -981,6 +1036,7 @@ def build(
     downsample_factor: int = 1,
     empty_extent: str = "fail",
     allow_multi_source_downsampling: bool = False,
+    allow_unproven_modifications: bool = False,
 ) -> dict:
     """Write the effective terrain GeoTIFF; return the receipt (also written as JSON)."""
     import rasterio
@@ -993,6 +1049,8 @@ def build(
         raise ValueError("downsample_factor requires the export basis")
     if not isinstance(allow_multi_source_downsampling, bool):
         raise ValueError("allow_multi_source_downsampling must be a Boolean")
+    if not isinstance(allow_unproven_modifications, bool):
+        raise ValueError("allow_unproven_modifications must be a Boolean")
     if empty_extent not in ("fail", "nodata"):
         raise ValueError("empty_extent must be 'fail' or 'nodata'")
     if empty_extent == "nodata" and basis != BASIS_EXPORT:
@@ -1143,6 +1201,8 @@ def build(
             ),
         )
         check_layer_grid(layers, info["tif"])
+        # Before any copy, HEC-RAS run or engine build.
+        check_unproven_modifications(unproven_modifications(layers), allow_unproven_modifications)
     elif legacy_edge_export or overview_order_export or versioned_stored_composition:
         try:
             rule, origin, candidate, _ = resolve_release(
@@ -1186,6 +1246,7 @@ def build(
             if layer["kind"] == "encroachment_polygon" and "native_results" not in layer
             for path in _terrain_mods.encroachment_results(info["terrain_hdf"], layer["name"])
         ]
+        unproven = unproven_modifications(layers)
         preparation = native_preparation(layers)
         if preparation is not None:
             native_inputs = _prepare_native_layer(
@@ -1357,7 +1418,8 @@ def build(
             "inputs": inputs,
             "engine_report": report,
         }
-        # Request options the engine's own record marks as not qualified.
+        # Request options the engine's own record marks as not qualified, then
+        # the unproven modification forms the caller accepted.
         unqualified = [
             option for option, capability, used in (
                 ("downsample_factor",
@@ -1366,6 +1428,7 @@ def build(
                 ("sample_terrain_boundaries", "terrain_sampled_boundaries", should_sample_terrain_boundaries),
             ) if used and (record.get(capability) or {}).get("qualified") is not True
         ]
+        unqualified += [f"allow_unproven_modifications:{item['form']}" for item in unproven]
         if unqualified:
             receipt["unqualified_options"] = unqualified
         if downsample_factor != 1:
