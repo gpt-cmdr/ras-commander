@@ -41,6 +41,20 @@ def test_jobs_use_local_runners_or_existing_protected_manual_routes(workflow):
                 r"(?m)^  (push|pull_request|schedule|workflow_run):", text
             )
             continue
+        if workflow.name == "native-dss-macos.yml":
+            assert name == "native-dss-macos" and route == "${{ matrix.runner }}"
+            runners = re.findall(r"(?m)^\s+- runner: (.+)$", job)
+            assert runners == ["macos-15", "macos-15-intel"]
+            assert (
+                "if: github.event_name == 'workflow_dispatch' && inputs.include_macos\n"
+                in job
+            )
+            assert re.search(r"(?m)^        default: false$", text)
+            assert not re.search(
+                r"(?m)^  (push|pull_request|schedule|workflow_run|workflow_call|release):",
+                text,
+            )
+            continue
         if route.startswith("["):
             labels = [value.strip(" \"'") for value in route.strip("[]").split(",")]
             assert "self-hosted" in labels, (workflow.name, name, route)
