@@ -16,6 +16,28 @@ alone does not identify a development checkout.
   Outdated or mismatched bundles are refused. The result holds unsteady solver
   output only, without detailed 1D post-processed profiles or compute records.
   See [Precompiled Windows unsteady runs](../api/core.md#precompiled-windows-unsteady-runs).
+- **`compute_plan()` fails fast on HEC-RAS blocking error forms.** HEC-RAS 6.x
+  reports fatal unsteady-flow input errors, such as a missing boundary DSS file,
+  in a VB6 form ("The following errors were found preparing unsteady flow data
+  for simulation:") rather than a Win32 message box, and Ras.exe does not
+  continue after the form is closed. The dialog watchdog now reads these forms
+  for the run's own process tree, closes them, and `compute_plan()` cancels the
+  plan and returns a failure with `failure_type="RasBlockingDialogError"` and the
+  form text in `execution_details["blocking_dialogs"]`. Before this change the
+  run waited until `max_runtime` (or indefinitely). A form shown by a child
+  process after the launcher exits is reported the same way. A form known only
+  by "error" in its title is not acted on while a HEC-RAS engine still computes.
+  The forms are also recognized in a non-interactive session, such as an SSH
+  session, where Windows reports no window as visible. `preprocess_plan()` and
+  `run_geometry_preprocessor()` stop on such a form too.
+  `DialogWatchdog.get_blocking_errors()` returns the recorded forms, and the
+  classifier is `ras_commander.RasDialogWatchdog.classify_ras_dialog()`.
+
+- **A launch without the dialog watchdog is reported every time.** Detection
+  needs pywin32. Without it HEC-RAS is still launched, each launch logs a
+  warning (previously only the first), and `compute_plan()` records
+  `requested`, `active` and `reason` in `execution_details["dialog_watchdog"]`.
+  Pass `require_dialog_watchdog=True` to refuse the launch instead.
 
 ### 0.128.0 — 2026-12-20
 

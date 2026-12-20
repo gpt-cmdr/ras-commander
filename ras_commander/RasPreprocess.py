@@ -42,7 +42,7 @@ from .ComputeResults import GeometryPreprocessResult, PreprocessResult
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
-from .RasDialogWatchdog import _start_launch_dialog_watchdog
+from .RasDialogWatchdog import _blocking_form_reason, _start_launch_dialog_watchdog
 from ._time_budget import (
     as_limit,
     deadline_after,
@@ -841,6 +841,7 @@ class RasPreprocess:
                         receipts=tcu_receipts, acceptance_state=tcu_acceptance_state,
                         **tcu_options,
                     )
+                    or _blocking_form_reason(watchdog)
                     # An active TCU acceptance owns its own window.
                     or (None if accept_tcu else RasPreprocess._owned_dialog_blocking_reason(watchdog))
                 )
@@ -1071,6 +1072,9 @@ class RasPreprocess:
                     )
                 raise
             blocked_reason = getattr(monitor, "blocked_reason", None)
+            if not blocked_reason and not signal_detected:
+                # HEC-RAS can exit between the last probe and the exit check.
+                blocked_reason = _blocking_form_reason(watchdog)
             monitor_source = getattr(monitor, "signal_source", None)
             signal_source = (
                 (

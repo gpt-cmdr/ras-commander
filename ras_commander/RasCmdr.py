@@ -427,6 +427,80 @@ class RasCmdr:
         return remaining
 
     @staticmethod
+    def _wait_for_launcher(
+        process,
+        watchdog,
+        deadline_monotonic: Optional[float],
+        *,
+        plan_number: Union[str, Number, Path],
+        max_runtime_seconds: Optional[float],
+        execution_details: Optional[dict] = None,
+        poll_seconds: float = 1.0,
+    ) -> int:
+        """Wait for the launcher, failing fast on a blocking HEC-RAS error dialog.
+
+        HEC-RAS 6.x can report a fatal input error (for example a missing DSS
+        file while preparing unsteady flow data) in a VB6 form and then wait
+        indefinitely, even after the form is closed. When the dialog watchdog
+        records such a form, raise ``RasBlockingDialogError`` so compute_plan
+        cancels the exact plan and returns a failure with the dialog text.
+        """
+        if watchdog is None:
+            return process.wait(
+                timeout=RasCmdr._remaining_runtime(
+                    deadline_monotonic,
+                    plan_number=plan_number,
+                    max_runtime_seconds=max_runtime_seconds,
+                )
+            )
+
+        while True:
+            # A recorded form explains the failure better than the deadline
+            # or the launcher's exit code, so it is checked before either.
+            RasCmdr._raise_for_blocking_dialog(
+                watchdog, plan_number, execution_details
+            )
+            remaining = RasCmdr._remaining_runtime(
+                deadline_monotonic,
+                plan_number=plan_number,
+                max_runtime_seconds=max_runtime_seconds,
+            )
+            wait_seconds = (
+                poll_seconds if remaining is None else min(poll_seconds, remaining)
+            )
+            try:
+                return_code = process.wait(timeout=wait_seconds)
+            except subprocess.TimeoutExpired:
+                continue
+            RasCmdr._raise_for_blocking_dialog(
+                watchdog, plan_number, execution_details
+            )
+            return return_code
+
+    @staticmethod
+    def _raise_for_blocking_dialog(
+        watchdog,
+        plan_number: Union[str, Number, Path],
+        execution_details: Optional[dict] = None,
+    ) -> None:
+        """Raise ``RasBlockingDialogError`` when the watchdog recorded a form."""
+        read_records = getattr(watchdog, "_blocking_error_records", None)
+        blocking = read_records() if read_records is not None else []
+        if not blocking:
+            return
+        from .RasDialogWatchdog import RasBlockingDialogError
+
+        records = [record.to_dict() for record in blocking]
+        if execution_details is not None:
+            execution_details["blocking_dialogs"] = records
+        first = records[0]
+        detail = first["body"] or "(no dialog text was readable)"
+        raise RasBlockingDialogError(
+            f"HEC-RAS showed a blocking error dialog for plan "
+            f"{plan_number}: {first['title']!r}: {detail}"
+        )
+
+    @staticmethod
     def _direct_windows_compute_command(
         executable: Union[str, Path],
         project_path: Union[str, Path],
@@ -2961,6 +3035,7 @@ class RasCmdr:
         deadline_monotonic: Optional[float] = None,
         max_runtime_seconds: Optional[float] = None,
         stage_callback: Optional[Callable[[str], None]] = None,
+        blocking_check: Optional[Callable[[], None]] = None,
     ) -> Optional[bool]:
         """
         Wait for a solver child process that outlives ``Ras.exe -c``.
@@ -2970,6 +3045,9 @@ class RasCmdr:
         Returning before that child exits lets parallel workers reuse the same
         folder early and can create false failure logs.  This helper only waits
         when there is concrete evidence of an active or partial async solve.
+
+        ``blocking_check`` runs at every poll and raises to end the wait, for
+        example when a child process shows a blocking HEC-RAS error form.
 
         Returns
         -------
@@ -3067,6 +3145,8 @@ class RasCmdr:
         inspection_failures = 0
 
         while time.monotonic() < deadline:
+            if blocking_check is not None:
+                blocking_check()
             verified = verify_completion()
             active = RasCmdr._rasunsteady_process_running_for_tmp_hdf(tmp_hdf_path)
             partial_exists = tmp_hdf_path.exists()
@@ -3140,6 +3220,8 @@ class RasCmdr:
             remaining = max(0.0, deadline - time.monotonic())
             time.sleep(min(poll_interval, remaining))
 
+        if blocking_check is not None:
+            blocking_check()
         logger.warning(
             "Timed out waiting for RasUnsteady to finish plan %s after %.0f seconds",
             plan_num,
@@ -4074,7 +4156,9 @@ class RasCmdr:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
                 ``PATH``.
             dialog_watchdog: Start an owned Windows dialog watchdog (default True).
-                Launching in Windows session 0 without a running watchdog logs a warning.
+                When it cannot run, HEC-RAS is still launched and a warning is logged.
+                Launching in Windows session 0 without a running watchdog also
+                logs a warning when the watchdog was disabled.
             require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
                 if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
@@ -4205,6 +4289,17 @@ class RasCmdr:
                 ``verify=False``, a zero exit that writes no result file fails
                 with ``failure_stage="result_missing"``. Both report
                 ``on_exec_complete(..., False, ...)``.
+            - On Windows, when the dialog watchdog sees a HEC-RAS error form
+                that blocks the run, the plan is cancelled with
+                ``failure_type="RasBlockingDialogError"`` and the form text in
+                ``execution_details["blocking_dialogs"]``. Without pywin32 the
+                watchdog cannot run: each launch logs a warning and such a form
+                blocks until ``max_runtime``, or indefinitely without one. Pass
+                ``require_dialog_watchdog=True`` to refuse the launch instead.
+            - ``execution_details["dialog_watchdog"]`` records whether the
+                watchdog was ``requested``, whether it was ``active`` at launch,
+                and the ``reason`` when it was not. It is ``None`` when no
+                launch was reached.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4814,6 +4909,11 @@ class RasCmdr:
         _launch_gate = None
         _landcover_before = None
 
+        def _check_blocking_dialogs() -> None:
+            RasCmdr._raise_for_blocking_dialog(
+                _watchdog, plan_number, _execution_details
+            )
+
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
             _active_failure_stage = stage
@@ -4835,6 +4935,7 @@ class RasCmdr:
             "execution_started_monotonic": None,
             "execution_ended_monotonic": None,
             "launch_details": None,
+            "dialog_watchdog": None,
             "runtime_timed_out": False,
             "failure_stage": None,
             "failure_type": None,
@@ -5378,7 +5479,9 @@ class RasCmdr:
                     _watchdog_options = dict(
                         allowed_dialog=_BRIDGE_REPROCESS_DIALOG, dismiss_others=True
                     )
+                _execution_details["dialog_watchdog"] = {}
                 _watchdog = _start_launch_dialog_watchdog(
+                    status=_execution_details["dialog_watchdog"],
                     enabled=dialog_watchdog,
                     required=require_dialog_watchdog,
                     operation="compute",
@@ -5653,7 +5756,17 @@ class RasCmdr:
                                     remaining,
                                 )
                             )
+                        if hasattr(_watchdog, "_blocking_error_records"):
+                            # Stop monitoring as soon as HEC-RAS reports a
+                            # blocking error dialog; the check after the
+                            # monitor then raises with the dialog text.
+                            bco_monitor.blocking_condition = lambda: (
+                                "HEC-RAS showed a blocking error dialog"
+                                if _watchdog._blocking_error_records()
+                                else None
+                            )
                         bco_monitor.monitor_until_signal(process)
+                        _check_blocking_dialogs()
                         RasCmdr._remaining_runtime(
                             _deadline_monotonic,
                             plan_number=plan_number,
@@ -5662,12 +5775,13 @@ class RasCmdr:
 
                     _active_failure_stage = "launcher_wait"
                     try:
-                        return_code = process.wait(
-                            timeout=RasCmdr._remaining_runtime(
-                                _deadline_monotonic,
-                                plan_number=plan_number,
-                                max_runtime_seconds=max_runtime_seconds,
-                            )
+                        return_code = RasCmdr._wait_for_launcher(
+                            process,
+                            _watchdog,
+                            _deadline_monotonic,
+                            plan_number=plan_number,
+                            max_runtime_seconds=max_runtime_seconds,
+                            execution_details=_execution_details,
                         )
                         RasCmdr._remaining_runtime(
                             _deadline_monotonic,
@@ -5714,6 +5828,7 @@ class RasCmdr:
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
+                        blocking_check=_check_blocking_dialogs,
                     )
                     if _execution_result_format == "hdf"
                     else None
@@ -5725,6 +5840,9 @@ class RasCmdr:
                         compute_ras,
                     )
                 )
+                # A form shown by a process that outlived the launcher is the
+                # reason the plan did not finish or quiesce.
+                _check_blocking_dialogs()
                 if not _execution_quiesced:
                     raise RuntimeError(
                         "Could not confirm exact-plan solver quiescence after "
@@ -5933,6 +6051,7 @@ class RasCmdr:
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
+                        blocking_check=_check_blocking_dialogs,
                     )
                     if _execution_result_format == "hdf"
                     else None
@@ -5944,6 +6063,9 @@ class RasCmdr:
                         compute_ras,
                     )
                 )
+                # A form shown by a process that outlived the launcher is the
+                # reason the plan did not finish or quiesce.
+                _check_blocking_dialogs()
                 if not _execution_quiesced:
                     raise RuntimeError(
                         "Could not confirm exact-plan solver quiescence after "
