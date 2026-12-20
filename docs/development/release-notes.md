@@ -9,6 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Unsteady runs from compiled Windows inputs.**
+  `RasCmdr.compute_plan_precompiled()` runs the HEC-RAS 7.0.2 unsteady solver on
+  a `.p##.tmp.hdf`, `.b##` and `.x##` bundle that HEC-RAS already compiled, in a
+  new project copy. It repeats a run without repeating geometry preprocessing.
+  Outdated or mismatched bundles are refused. The result holds unsteady solver
+  output only, without detailed 1D post-processed profiles or compute records.
+  See [Precompiled Windows unsteady runs](../api/core.md#precompiled-windows-unsteady-runs).
 - **`compute_plan()` fails fast on HEC-RAS blocking error forms.** HEC-RAS 6.x
   reports fatal unsteady-flow input errors, such as a missing boundary DSS file,
   in a VB6 form ("The following errors were found preparing unsteady flow data

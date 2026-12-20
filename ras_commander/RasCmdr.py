@@ -8347,6 +8347,402 @@ class RasCmdr:
 
     @staticmethod
     @log_call
+    def compute_plan_precompiled(
+        plan_number: Union[str, Number],
+        dest_folder: Union[str, Path],
+        ras_object: Optional['RasPrj'] = None,
+        *,
+        num_cores: Optional[int] = None,
+        max_runtime: Optional[float] = None,
+        disable_omp_affinity: bool = False,
+    ) -> 'ComputeResult':
+        """Run the HEC-RAS 7.0.2 Windows unsteady solver on compiled plan inputs.
+
+        The source project must contain the plan's completed `.p##.tmp.hdf`
+        and its `.b##` and `.x##` files. The solver reads the settings,
+        geometry, and event conditions embedded in that bundle. A bundle older
+        than the plan, geometry, or flow text file is rejected, so prepare a
+        fresh one after editing them. Changes to other inputs, such as DSS
+        records or the geometry HDF, are not detected.
+        Use a portable clear-water plan with output paths relative to the
+        project folder. The result contains the unsteady solver output. Use
+        standard plan execution for detailed 1D post-processed profiles and
+        launcher-level compute records.
+
+        Inputs are checked before anything is copied, and a failed check raises.
+        Once the isolated copy starts, a failure in staging, the solver, its
+        verification, or publication returns an unsuccessful result instead.
+        `execution_details` then names the `failure_stage` and the retained
+        staging directory (`work_dir`).
+
+        Args:
+            plan_number: Unsteady plan number in the initialized project.
+            dest_folder: New directory outside the source project. After
+                verification it receives the staged project and solver output.
+            ras_object: Initialized project. Defaults to the active project.
+            num_cores: Override the solver core count in the staged HDF.
+                Defaults to the counts recorded in the compiled HDF.
+            max_runtime: Optional limit in seconds for the solver process.
+            disable_omp_affinity: Disable Intel OpenMP affinity queries in the
+                solver process, for example under Wine.
+
+        Returns:
+            ComputeResult: Solver completion status, with the engine identity,
+            result path, and log path in `execution_details`. `result_scope`
+            is always `unsteady_solver`. `completion_verified` is `None` on
+            success because HEC-RAS did not run its complete process.
+            `failure_stage` is `tcu_preflight` (the HEC-RAS Terms and
+            Conditions are not accepted for this Windows user; nothing is
+            checked or copied), `project_staging`, `unsteady_solver`, or
+            `result_publication`.
+
+        Raises:
+            OSError: The Windows solver or a required input file is unavailable,
+                or the staging directory cannot be created.
+            ValueError: An argument is invalid, the destination exists, the
+                runtime is unsupported, another HEC-RAS launch holds the source
+                project, or the compiled bundle is incomplete, outdated,
+                mismatched, or invalid.
+        """
+        import h5py
+
+        from .RasApptainer import check_solver_ready
+        from .RasPlan import _iter_plan_key_lines
+        from ._single_plan_project import BACKUP_SUFFIX, CLAIM_SUFFIX, ras_release_tuple
+        from .geom import GeomPreprocessor
+
+        if not RasCmdr._is_windows():
+            raise OSError("The compiled Windows solver requires Windows or Windows Python under Wine")
+        timeout = RasCmdr._normalize_max_runtime(max_runtime)
+        environment = RasCmdr._openmp_subprocess_env(None, disable_omp_affinity)
+        cores = None if num_cores is None else RasCmdr._effective_linux_core_count(num_cores)
+        project = ras_object if ras_object is not None else ras
+        project.check_initialized()
+        if RasCmdr._tcu_blocks_launch(project):
+            # The same Terms and Conditions gate as compute_plan().
+            return ComputeResult(False, completion_verified=False, execution_details={
+                "engine": "precompiled_windows", "result_scope": "unsteady_solver",
+                "failure_stage": "tcu_preflight", "failure_type": "TcuAcceptanceRequired",
+                "failure_detail": "HEC-RAS Terms and Conditions acceptance was not confirmed",
+            })
+        ras_exe = Path(project.ras_exe_path)
+        release = ras_release_tuple(ras_exe_path=ras_exe, ras_version=project.ras_version)
+        if release != (7, 0, 2):
+            raise ValueError("Compiled Windows execution requires HEC-RAS 7.0.2")
+        executable, solver_hash = RasCmdr._resolve_executable_provenance(
+            ras_exe.parent / "x64" / "RasUnsteady.exe"
+        )
+
+        number = RasUtils.normalize_ras_number(plan_number)
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        if plan is None:
+            raise FileNotFoundError(f"Plan {number} was not found in the active project")
+        if RasPlan.get_plan_flow_type(number, ras_object=project) != "Unsteady":
+            raise ValueError(f"Plan {number} must be an unsteady flow plan")
+        geometry = GeomPreprocessor._resolve_geometry_number(plan, number, project)
+        flags = {
+            "".join(key.casefold().split()): value.strip()
+            for _, key, value in _iter_plan_key_lines(plan.read_text(encoding="latin-1").splitlines())
+            if key.casefold().startswith("run ")
+        }
+        if any(flags.get(key, "0") != "0" for key in ("runsediment", "runwqnet", "runrasmapper")):
+            raise ValueError("Compiled Windows execution requires clear-water flow with mapping disabled")
+        root = Path(project.project_folder).resolve()
+        destination = Path(dest_folder).resolve()
+        if destination == root or root in destination.parents or destination.exists():
+            raise ValueError("Use a new destination directory outside the source project")
+
+        name = project.project_name
+
+        def launch_marker(folder: Path) -> Optional[Path]:
+            # HEC-RAS 7.0.2 launches temporarily list one plan in the project file.
+            for suffix in (CLAIM_SUFFIX, BACKUP_SUFFIX):
+                marker = folder / f"{name}.prj{suffix}"
+                if marker.exists():
+                    return marker
+            return None
+
+        marker = launch_marker(root)
+        if marker is not None:
+            raise ValueError(
+                f"{marker.name} shows an active or unrecovered HEC-RAS launch in the source project"
+            )
+        compiled = root / f"{plan.name}.tmp.hdf"
+        boundary = root / f"{name}.b{number}"
+        geometry_input = root / f"{name}.x{geometry}"
+        bundle = (compiled, boundary, geometry_input)
+        for path in bundle:
+            if not path.is_file() or not path.stat().st_size:
+                raise FileNotFoundError(f"Required compiled plan input is missing or empty: {path.name}")
+
+        def identity(path: Path) -> tuple[int, int]:
+            status = path.stat()
+            return status.st_size, status.st_mtime_ns
+
+        bundle_identity = {path.name: identity(path) for path in bundle}
+        flow = str(RasPlan.get_plan_value(plan, "Flow File", ras_object=project) or "").strip()
+        geom_name, flow_name = f"{name}.g{geometry}", f"{name}.{flow}"
+        oldest = min(bundle, key=lambda path: bundle_identity[path.name][1])
+        text_inputs = (plan, root / geom_name, root / flow_name)
+        for path in text_inputs:
+            if not path.is_file():
+                raise FileNotFoundError(f"Project file is missing: {path.name}")
+        # Recorded once: the freshness check and the post-copy check use the
+        # same identities, so an edit between them cannot pass either one.
+        watched = [*bundle, root / f"{name}.prj", *text_inputs]
+        watched_identity = {
+            **bundle_identity,
+            **{path.name: identity(path) for path in (root / f"{name}.prj", *text_inputs)},
+        }
+        for path in text_inputs:
+            if watched_identity[path.name][1] > bundle_identity[oldest.name][1]:
+                raise ValueError(f"{path.name} is newer than {oldest.name}. Preprocess the plan again.")
+        for path in (boundary, geometry_input):
+            with path.open(encoding="latin-1") as stream:
+                if RasCmdr._ras_release_tuple(stream.readline()) != release:
+                    raise ValueError(f"{path.name} must be compiled using HEC-RAS 7.0.2")
+        for line in boundary.read_text(encoding="latin-1").splitlines():
+            value = line.strip().strip('"')
+            if value.casefold().endswith(".dss"):
+                dss_path = Path(value)
+                if dss_path.anchor or ".." in dss_path.parts:
+                    raise ValueError(f"{boundary.name} requires project-relative DSS paths")
+        if RasCmdr._tmp_hdf_ras_release(compiled) != release:
+            raise ValueError(f"{compiled.name} must be compiled using HEC-RAS 7.0.2")
+        with h5py.File(compiled, "r") as hdf:
+            if "Results" in hdf:
+                raise ValueError(f"{compiled.name} contains results already. Use a pre-solve HDF.")
+            info = hdf.get("Plan Data/Plan Information")
+            if info is None or info.attrs.get("Plan Filename") not in (plan.name, plan.name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected plan")
+            if info.attrs.get("Geometry Filename") not in (geom_name, geom_name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected geometry")
+            if info.attrs.get("Flow Filename") not in (flow_name, flow_name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected flow file")
+            # Every plan that uses this geometry writes the same .x## file. Its
+            # third line holds the short identifier of the plan that wrote it.
+            short_id = info.attrs.get("Plan ShortID", b"")
+            short_id = short_id.decode("latin-1") if isinstance(short_id, bytes) else str(short_id)
+            lines = geometry_input.read_text(encoding="latin-1").splitlines()
+            if len(lines) < 3 or lines[2].strip() != short_id.strip():
+                raise ValueError(
+                    f"{geometry_input.name} was compiled for another plan. Preprocess the plan again."
+                )
+            # Read again: a plan relabelled since initialization must count.
+            reader = getattr(project, "get_plan_entries", None)
+            plans = reader() if callable(reader) else getattr(project, "plan_df", None)
+            if plans is not None and {"plan_number", "Geom File", "Short Identifier"} <= set(plans.columns):
+                # The label is all .x## records; another plan with it is indistinguishable.
+                def suffix(value: Any) -> str:
+                    # "02" or "Project.g02" names the same geometry.
+                    match = re.search(r"(\d+)\s*$", str(value))
+                    return match.group(1).zfill(2) if match else ""
+
+                sharing = [
+                    suffix(row["plan_number"]) for _, row in plans.iterrows()
+                    if suffix(row["plan_number"]) != number
+                    and suffix(row["Geom File"]) == geometry
+                    and str(row["Short Identifier"]).strip() == short_id.strip()
+                ]
+                if sharing:
+                    raise ValueError(
+                        f"Plans {', '.join([number, *sharing])} share geometry {geometry} and the "
+                        f"short identifier {short_id.strip()!r}, so {geometry_input.name} cannot be "
+                        "tied to one plan. Give each plan a unique short identifier."
+                    )
+            parameters = hdf.get("Plan Data/Plan Parameters")
+            if parameters is None:
+                raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
+            if cores is not None and not any(
+                name in parameters.attrs for name in ("1D Cores", "2D Cores (per mesh)")
+            ):
+                raise ValueError(f"{compiled.name} has no solver core settings for num_cores to change")
+        try:
+            problems = check_solver_ready(compiled)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f"{compiled.name} is not a readable compiled plan: {exc}") from exc
+        if problems:
+            raise ValueError(f"{compiled.name} is not ready for the unsteady solver: " + "; ".join(problems))
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=".ras-pre-", dir=destination.parent))
+        result_hdf = work_dir / f"{plan.name}.hdf"
+        staged = work_dir / compiled.name
+        log = work_dir / f"_compute_precompiled_p{number}.log"
+        details = {
+            "engine": "precompiled_windows",
+            "result_scope": "unsteady_solver",
+            "selected_executable_path": str(executable),
+            "selected_executable_sha256": solver_hash,
+            "log_path": str(log),
+            "work_dir": str(work_dir),
+        }
+
+        stage = "project_staging"
+        try:
+            shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+            for folder in (root, work_dir):
+                marker = launch_marker(folder)
+                if marker is not None:
+                    raise RuntimeError(f"A HEC-RAS launch started while the project was being copied ({marker.name})")
+            for path in watched:
+                if any(identity(item) != watched_identity[path.name] for item in (path, work_dir / path.name)):
+                    raise RuntimeError(f"{path.name} changed while the project was being copied")
+            # Results and messages of an earlier run would read as part of this one.
+            for stale in (
+                result_hdf.name, f"{name}.O{number}", f"{name}.r{number}", f"{name}.bco{number}",
+                f"{plan.name}.comp_msgs.txt", f"{plan.name}.computeMsgs.txt",
+                f"{plan.name}.data_errors.txt", f"{plan.name}.data_warnings.txt",
+                f"_compute_p{number}.log",
+            ):
+                (work_dir / stale).unlink(missing_ok=True)
+            if cores is not None:
+                details["compiled_cores"] = RasCmdr._set_linux_hdf_num_cores(staged, cores)
+            solver_arguments = RasCmdr._native_solver_arguments(
+                RasCmdr._linux_solver_arguments_for_release(release),
+                tmp_hdf=staged, project_name=name, plan_number=number, geom_number=geometry,
+            )
+
+            stage = "unsteady_solver"
+            with log.open("wb") as output:
+                completed = subprocess.run(
+                    [str(executable), *solver_arguments],
+                    cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            details["returncode"] = completed.returncode
+            if completed.returncode:
+                raise RuntimeError(f"RasUnsteady exited with code {completed.returncode}")
+            success, reason = RasCmdr._validate_linux_solve(log, staged, number)
+            if not success:
+                raise RuntimeError(reason)
+            with h5py.File(staged, "r") as hdf:
+                summary = hdf.get("Results/Unsteady/Summary")
+                if summary is None or summary.attrs.get("Solution") not in (
+                    "Unsteady Finished Successfully", b"Unsteady Finished Successfully",
+                ):
+                    raise RuntimeError("The unsteady summary does not report successful completion")
+                window = RasCmdr._inspect_simulation_window(hdf)
+                if window["window_complete"] is not True:
+                    raise RuntimeError(window["detail"])
+
+            stage = "result_publication"
+            release_native_sessions(work_dir)
+            staged.replace(result_hdf)
+            work_dir.rename(destination)
+        except (
+            AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            detail = f"Missing entry {exc}" if isinstance(exc, KeyError) else str(exc)
+            logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, detail)
+            details.update(failure_stage=stage, failure_detail=detail)
+            return ComputeResult(False, completion_verified=False, execution_details=details)
+
+        if "compiled_cores" in details:
+            details["compiled_cores"]["path"] = str(destination / result_hdf.name)
+        details.update(
+            result_hdf=str(destination / result_hdf.name),
+            log_path=str(destination / log.name),
+            work_dir=str(destination),
+        )
+        return ComputeResult(True, execution_details=details)
+
+    @staticmethod
+    def _postprocess_precompiled(
+        replay_folder: Union[str, Path],
+        run_file: Union[str, Path],
+        dest_folder: Union[str, Path],
+        plan_number: Union[str, Number],
+        ras_exe_path: Union[str, Path],
+        *,
+        generate_post_process: bool = True,
+        max_runtime: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Replay HEC-RAS 7.0.2 1D post-processing on a precompiled result copy.
+
+        Qualification helper for :meth:`compute_plan_precompiled`. It starts
+        ``RasSteady.exe`` on the ``.r##`` run file and then, unless disabled,
+        ``RasProcess.exe GeneratePostProcess``, as the HEC-RAS launcher does.
+        ``RasSteady.exe`` opens ``.p##.hdf``; it does not read ``.p##.tmp.hdf``.
+        It returns 0 when it cannot open that file.
+        The launcher writes ``.r##`` after the unsteady solve and stores the
+        computed flows in it. ``run_file`` must therefore come from a complete
+        HEC-RAS run with the same solution. This helper cannot create it and
+        does not check that the two solutions match.
+
+        Returns:
+            dict: ``result_hdf``, ``log_path``, and the arguments and return
+            code of each entry in ``steps``. The replay folder is not changed.
+
+        Raises:
+            OSError: A required file is missing.
+            ValueError: The destination exists, the release is not 7.0.2, the
+                run file names an absolute path, or the result already holds
+                post-processed profiles.
+            RuntimeError: A step failed or wrote no post-processed profiles.
+            subprocess.TimeoutExpired: A step exceeded ``max_runtime``.
+        """
+        import h5py
+
+        from ._single_plan_project import ras_release_tuple
+
+        timeout = RasCmdr._normalize_max_runtime(max_runtime)
+        ras_exe = Path(ras_exe_path)
+        if ras_release_tuple(ras_exe_path=ras_exe) != (7, 0, 2):
+            raise ValueError("Post-processing replay requires HEC-RAS 7.0.2")
+        steady, _ = RasCmdr._resolve_executable_provenance(ras_exe.parent / "x64" / "RasSteady.exe")
+        process, _ = RasCmdr._resolve_executable_provenance(ras_exe.parent / "RasProcess.exe")
+        number = RasUtils.normalize_ras_number(plan_number)
+        replay, destination = Path(replay_folder).resolve(), Path(dest_folder).resolve()
+        if destination == replay or replay in destination.parents or destination.exists():
+            raise ValueError("Use a new destination directory outside the replay folder")
+        results = sorted(replay.glob(f"*.p{number}.hdf"))
+        if len(results) != 1:
+            raise FileNotFoundError(f"Expected one plan {number} result HDF, found {len(results)}")
+        with h5py.File(results[0], "r") as hdf:
+            # RasSteady.exe can exit 0 without writing; old profiles would then pass.
+            if "Results/Post Process" in hdf:
+                raise ValueError(f"{results[0].name} already holds post-processed profiles")
+        content = Path(run_file).read_bytes()
+        if RasCmdr._ras_release_tuple(content[:80].decode("latin-1")) != (7, 0, 2):
+            raise ValueError("The run file must be written by HEC-RAS 7.0.2")
+        if re.search(rb"(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\[A-Za-z0-9]", content):
+            raise ValueError("The run file names an absolute path and cannot be replayed elsewhere")
+
+        shutil.copytree(replay, destination, ignore=RasUtils.ignore_windows_reserved)
+        result_hdf = destination / results[0].name
+        name = result_hdf.name[: -len(f".p{number}.hdf")]
+        staged_run = destination / f"{name}.r{number}"
+        staged_run.write_bytes(content)
+        log = destination / f"_postprocess_precompiled_p{number}.log"
+        steps: List[Dict[str, Any]] = []
+
+        def run_step(executable: Path, *arguments: str) -> None:
+            with log.open("ab") as output:
+                completed = subprocess.run(
+                    [str(executable), *arguments], cwd=destination, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            steps.append({
+                "executable": executable.name, "arguments": list(arguments),
+                "returncode": completed.returncode,
+            })
+            if completed.returncode:
+                raise RuntimeError(f"{executable.name} exited with code {completed.returncode}")
+
+        run_step(steady, str(staged_run))
+        with h5py.File(result_hdf, "r") as hdf:
+            if "Results/Post Process/Steady/Output" not in hdf:
+                raise RuntimeError("RasSteady.exe wrote no post-processed profiles")
+            units = hdf.attrs["Units System"]
+        units = units.decode("latin-1") if isinstance(units, bytes) else str(units)
+        if generate_post_process:
+            run_step(process, "GeneratePostProcess", str(result_hdf), f"Units={units}")
+        return {"result_hdf": str(result_hdf), "log_path": str(log), "steps": steps}
+
+    @staticmethod
+    @log_call
     def compute_plan_linux(
         plan_number: Union[str, Number],
         ras_exe_dir: Union[str, Path],
@@ -8701,14 +9097,13 @@ class RasCmdr:
 
             try:
                 start_time = time.time()
-                # Argument convention differs by release (CLB-886):
-                #   cfile  (<6.3.1, e.g. 5.0.7, 6.1): <engine> {proj}.c{geom} b{plan}
-                #                                     (cwd-relative basenames)
-                #   tmphdf (6.3.1+):                  RasUnsteady {proj}.p{plan}.tmp.hdf x{geom}
-                if solver_arguments == "cfile":
-                    ras_args = [c_file.name, f"b{plan_num_str}"]
-                else:
-                    ras_args = [str(tmp_hdf), f"x{geom_num}"]
+                ras_args = RasCmdr._native_solver_arguments(
+                    solver_arguments,
+                    tmp_hdf=tmp_hdf,
+                    project_name=project_name,
+                    plan_number=plan_num_str,
+                    geom_number=geom_num,
+                )
                 with open(log_path, "w") as log_fh:
                     # Reassert modern result ownership immediately before
                     # every solver attempt, after log creation succeeds.
@@ -8924,6 +9319,32 @@ class RasCmdr:
         return "cfile" if padded < RasCmdr._LINUX_TMPHDF_FIRST_RELEASE else "tmphdf"
 
     @staticmethod
+    def _native_solver_arguments(
+        convention: str,
+        *,
+        tmp_hdf: Union[str, Path],
+        project_name: str,
+        plan_number: str,
+        geom_number: str,
+    ) -> List[str]:
+        """Return the arguments that follow the native unsteady solver executable.
+
+        ``cfile`` (before 6.3.1, e.g. 5.0.7, 6.1) takes the computed-geometry file
+        and the boundary token, both relative to the project folder (CLB-886).
+        ``tmphdf`` (6.3.1 and later) takes the compiled plan HDF and the geometry
+        token. Select ``convention`` with :meth:`_linux_solver_arguments_for_release`
+        or :meth:`_select_linux_solver_arguments`.
+
+        Raises:
+            ValueError: If ``convention`` is not a known convention.
+        """
+        if convention == "cfile":
+            return [f"{project_name}.c{geom_number}", f"b{plan_number}"]
+        if convention == "tmphdf":
+            return [str(tmp_hdf), f"x{geom_number}"]
+        raise ValueError(f"Unknown native solver argument convention: {convention!r}")
+
+    @staticmethod
     def _tmp_hdf_ras_release(tmp_hdf: Union[str, Path]) -> Optional[tuple]:
         """Read the release from a plan HDF root ``File Version``; ``None`` if unknown."""
         try:
@@ -8974,6 +9395,7 @@ class RasCmdr:
         if (
             isinstance(requested_cores, bool)
             or not isinstance(requested_cores, Number)
+            or (isinstance(requested_cores, float) and not math.isfinite(requested_cores))
             or int(requested_cores) != requested_cores
             or int(requested_cores) < 1
         ):
@@ -9994,13 +10416,13 @@ printf '__RAS_COMMANDER_WSL_RECOVERY__ status=%s term=%s kill=%s pid=%s start=%s
         project_name_q = shlex.quote(project_name)
         ras_exe_q = shlex.quote(ras_exe)
         ras_exe_dir_q = shlex.quote(ras_exe_dir)
-        if solver_arguments == "cfile":
-            # Pre-6.3.1: cwd-relative computed geometry and boundary tokens.
-            tmp_hdf_q = shlex.quote(f"{project_name}.c{geom_num}")
-            geom_arg_q = shlex.quote(f"b{plan_number}")
-        else:
-            tmp_hdf_q = shlex.quote(tmp_hdf_wsl)
-            geom_arg_q = shlex.quote(f"x{geom_num}")
+        tmp_hdf_q, geom_arg_q = map(shlex.quote, RasCmdr._native_solver_arguments(
+            solver_arguments,
+            tmp_hdf=tmp_hdf_wsl,
+            project_name=project_name,
+            plan_number=plan_number,
+            geom_number=geom_num,
+        ))
         log_path_q = shlex.quote(log_path_wsl)
         state_file_q = shlex.quote(state_path.name)
         lease_token_q = shlex.quote(str(wsl_plan_lease["token"]))

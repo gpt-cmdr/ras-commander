@@ -428,6 +428,45 @@ notebooks:
     or uncertainty estimate was computed.
   code_cells: 16
   executed_cells: 4
+- id: 118_precompiled_unsteady_runs
+  filename: 118_precompiled_unsteady_runs.ipynb
+  title: Repeat an Unsteady Run from Compiled Inputs
+  series: 100
+  series_name: Initialization & Execution
+  summary: Capture one compiled HEC-RAS 7.0.2 unsteady bundle, solve it twice with compute_plan_precompiled(),
+    and compare the solver-only results with a normal run.
+  tags:
+  - execution
+  - unsteady
+  - windows
+  difficulty: intermediate
+  est_runtime: 4 min
+  data_project: Muncie
+  functions_used:
+  - HdfResultsXsec.get_xsec_timeseries
+  - RasCmdr.compute_plan
+  - RasCmdr.compute_plan_precompiled
+  - RasExamples.extract_project
+  - RasPlan.set_num_cores
+  - RasPreprocess.preprocess_plan
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  input_families:
+  - Clear-water unsteady plan prepared with Windows HEC-RAS 7.0.2
+  operations:
+  - Capture the compiled plan inputs
+  - Run the unsteady solver from compiled inputs
+  - Compare solver-only and normal results
+  outputs:
+  - Plan HDF with unsteady solver output
+  - Dataset comparison table
+  runtime_requirements:
+  - Windows with HEC-RAS 7.0.2 and accepted terms
+  evidence_scope: Saved outputs compare Muncie plan 04 at one core with HEC-RAS 7.0.2; other plans were
+    not compared.
+  code_cells: 10
+  executed_cells: 10
 - id: 120_automating_ras_with_win32com
   filename: 120_automating_ras_with_win32com.ipynb
   title: Win32COM Automation
