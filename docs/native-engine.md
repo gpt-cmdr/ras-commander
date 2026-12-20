@@ -1025,7 +1025,9 @@ pipe-network tables, guarded 1D write-back (`write-back-1d`), and carrier-free s
 HDF creation (`build-hdf`). Any unqualified component is refused **before anything is written**
 (exit code 3). See
 [Experimental Rust Geometry Preprocessing](user-guide/experimental-rust-geometry-preprocessing.md)
-for the complete workflow, scope guard, currency rules, and write-back verification, and
+for the RAS Commander workflow, the
+[Fast-Preprocess Developer Docs](https://rascommander.info/fastpreprocess/) for full CLI usage,
+validation records, and known gaps, and
 [Native engine compatibility](engine-compatibility.md) for cross-engine stage coverage.
 
 <a id="preprocess-thread-scaling"></a>
@@ -1152,8 +1154,9 @@ Published **0.1.0** qualification record (receipt SHA-256 hashes in
 `ras-commander-fast-precompute` **0.1.0** (experimental, MIT license) is distributed via
 [GitHub Releases](https://github.com/gpt-cmdr/ras-commander-fast-precompute/releases) and source at
 [gpt-cmdr/ras-commander-fast-precompute](https://github.com/gpt-cmdr/ras-commander-fast-precompute)
-for Windows `x86_64` and Linux `x86_64` (glibc 2.28+). It is not published to PyPI or crates.io and
-is not installed automatically with RAS Commander.
+for Windows `x86_64` and Linux `x86_64` (glibc 2.28+), with full CLI usage, equivalence, and
+92-plan records in the [Fast-Precompute Developer Docs](https://rascommander.info/fastprecompute/).
+It is not published to PyPI or crates.io and is not installed automatically with RAS Commander.
 
 <a id="unsteady-engine"></a>
 
@@ -1194,7 +1197,9 @@ research and non-regulatory work:
 | **Other** (`not_at_parity` / `refused`) | Either differences exceed L1/L2/L3 bounds (retaining per-dataset worst deltas and timings in `report.md` and `report.json`) or the scope guard refused an unsupported feature with a named key before writing output. |
 
 See [Compare a plan with the Rust unsteady engine](user-guide/plan-execution.md#compare-a-plan-with-the-rust-unsteady-engine)
-for complete Python examples, omitted-output handling, and report interpretation.
+for complete Python examples, omitted-output handling, and report interpretation, and the
+[Fast-Unsteady Developer Docs](https://rascommander.info/fastunsteady/) for solver routes,
+rulesets, GPU/CPU benchmarks, and known gaps.
 
 ### Evidence and limits (0.2.0-exp)
 
