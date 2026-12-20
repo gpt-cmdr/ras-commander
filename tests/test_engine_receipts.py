@@ -282,7 +282,8 @@ def test_refusal_keys_exclude_model_text():
 @pytest.mark.parametrize(("text", "expected"), [
     ("fast-unsteady 0.2.0-exp", "0.2.0-exp"),
     ("engine 0.1.0.", "0.1.0"),
-    (r"cannot read \\192.168.10.20\share", None),
+    (r"cannot read \\192.0.2.10\share", None),
+    ("cannot connect to 192.0.2.10", None),
     ("Python 3.14.0rc1", None),
 ])
 def test_engine_version_is_a_whole_version(text, expected):
