@@ -88,6 +88,7 @@ plugins:
           - user-guide/apptainer-images.md
           - user-guide/plan-output-intervals-hdf-compression.md
           - user-guide/workflows-and-patterns.md
+          - user-guide/hec-ras-8-beta.md
           - user-guide/hdf-data-extraction.md
           - native-mapping-engine.md
           - user-guide/2d-profile-and-reference-workflows.md
@@ -264,6 +265,7 @@ nav:
       - Choose an Execution Backend: user-guide/execution-backends.md
       - Remote Execution: user-guide/remote-execution.md
       - Legacy COM Interface: user-guide/legacy-com-interface.md
+      - HEC-RAS 8 Beta (Experimental): user-guide/hec-ras-8-beta.md
     - Parallel Compute:
       - Overview: parallel-compute/index.md
       - Local Parallel: parallel-compute/local-parallel.md

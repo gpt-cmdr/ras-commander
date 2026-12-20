@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,
+  computes and reads HEC-RAS 2025 beta projects (build 0.1.0.5048) through
+  `Ras8Install`, `Ras8Cli`, `Ras8Prj`, `Ras8Cmdr`, `Ras8Results` and
+  `Ras8Examples`. These classes may change without notice and are not exported
+  from the top level. A plan run succeeds only when it wrote a new result;
+  an earlier result of the same name is kept as `<name>.h5.previous-<N>`.
+  See [HEC-RAS 8 beta (Ras8)](../user-guide/hec-ras-8-beta.md).
+  `fast_results.temporal_reduce()` gains `magnitude=True`. The
+  `ras-commander-fast-hdf` requirement is unchanged.
+
 - **Copied projects keep the source project's `ras_version`.**
   `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
   workers, fast-unsteady copies, permutation batches, local workers and 1D
