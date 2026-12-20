@@ -241,7 +241,8 @@ alone does not identify a development checkout.
     - The compiled-mesh consistency check detects changed coordinates, not only
       changed counts.
     - Preprocessing accepts a rewritten Manning's n calibration table when every
-      override value is intact, and still fails when one is lost.
+      override value is intact. A lost override still fails the call for
+      geometries without 2D structures; with them, it logs a warning.
     - Classification parameters set to the unset value `-9999` save and read back.
     - HEC-RAS 5.0.3 geometry HDFs that hold both cross-section layouts are read
       instead of returning no cross sections.
