@@ -159,7 +159,7 @@ def test_geometry_preprocessor_unguarded_release_leaves_project_untouched(tmp_pa
 
 def _run_psexec(
     tmp_path, monkeypatch, ras_exe_path, *,
-    project=PROJECT_BYTES, read_only=False,
+    project=PROJECT_BYTES, read_only=False, autoclean=False,
 ):
     source = tmp_path / "source"
     source.mkdir()
@@ -227,7 +227,7 @@ def _run_psexec(
 
     success = psexec_module.execute_psexec_plan(
         worker=worker, plan_number="01", ras_obj=ras_obj, num_cores=2,
-        clear_geompre=False, force_geompre=False, force_rerun=True, autoclean=False,
+        clear_geompre=False, force_geompre=False, force_rerun=True, autoclean=autoclean,
     )
     return success, source / "TestProject.prj", launches
 
@@ -265,11 +265,16 @@ def test_psexec_guard_handles_read_only_project(tmp_path, monkeypatch):
     assert launches[0]["project_bytes"] == FILTERED_BYTES
 
 
-def test_psexec_undeclared_plan_fails_before_launch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("autoclean", [True, False])
+def test_psexec_undeclared_plan_fails_before_launch(tmp_path, monkeypatch, autoclean):
     success, _source_prj, launches = _run_psexec(
         tmp_path, monkeypatch, r"C:\HEC-RAS\7.0.2\Ras.exe",
         project=PROJECT_BYTES.replace(b"Plan File=p01\r\n", b""),
+        autoclean=autoclean,
     )
 
     assert success is False
     assert launches == []
+    # Nothing was launched, so autoclean removes the staged copy.
+    staged = list((tmp_path / "share").glob("TestProject_01_SW1_*"))
+    assert len(staged) == (0 if autoclean else 1)

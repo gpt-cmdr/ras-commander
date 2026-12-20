@@ -588,12 +588,12 @@ def execute_psexec_plan(
                     prj_file, filtered_prj, stat.S_IMODE(prj_file.stat().st_mode)
                 )
             except (SinglePlanProjectError, OSError) as e:
-                logger.error(
-                    "Could not expose plan %s as the only staged project plan: %s",
-                    plan_number,
-                    e,
-                )
-                return False
+                # The handler below logs this, returns False and removes the
+                # staged copy when autoclean is on.
+                raise RuntimeError(
+                    f"Could not expose plan {plan_number} as the only staged "
+                    f"project plan: {e}"
+                ) from e
             logger.debug(
                 "Staged project declares only %s (hid %s)",
                 summary["exposed_plan"],
