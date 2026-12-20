@@ -4156,7 +4156,9 @@ class RasCmdr:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
                 ``PATH``.
             dialog_watchdog: Start an owned Windows dialog watchdog (default True).
-                Launching in Windows session 0 without a running watchdog logs a warning.
+                When it cannot run, HEC-RAS is still launched and a warning is logged.
+                Launching in Windows session 0 without a running watchdog also
+                logs a warning when the watchdog was disabled.
             require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
                 if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
@@ -4291,9 +4293,13 @@ class RasCmdr:
                 that blocks the run, the plan is cancelled with
                 ``failure_type="RasBlockingDialogError"`` and the form text in
                 ``execution_details["blocking_dialogs"]``. Without pywin32 the
-                watchdog cannot run: a warning is logged and such a form blocks
-                until ``max_runtime``. Pass ``require_dialog_watchdog=True`` to
-                refuse the launch instead.
+                watchdog cannot run: each launch logs a warning and such a form
+                blocks until ``max_runtime``, or indefinitely without one. Pass
+                ``require_dialog_watchdog=True`` to refuse the launch instead.
+            - ``execution_details["dialog_watchdog"]`` records whether the
+                watchdog was ``requested``, whether it was ``active`` at launch,
+                and the ``reason`` when it was not. It is ``None`` when no
+                launch was reached.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4929,6 +4935,7 @@ class RasCmdr:
             "execution_started_monotonic": None,
             "execution_ended_monotonic": None,
             "launch_details": None,
+            "dialog_watchdog": None,
             "runtime_timed_out": False,
             "failure_stage": None,
             "failure_type": None,
@@ -5472,7 +5479,9 @@ class RasCmdr:
                     _watchdog_options = dict(
                         allowed_dialog=_BRIDGE_REPROCESS_DIALOG, dismiss_others=True
                     )
+                _execution_details["dialog_watchdog"] = {}
                 _watchdog = _start_launch_dialog_watchdog(
+                    status=_execution_details["dialog_watchdog"],
                     enabled=dialog_watchdog,
                     required=require_dialog_watchdog,
                     operation="compute",

@@ -136,7 +136,9 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   identity-verified descendants. `classify_ras_dialog()` decides which forms
   block a run, `get_blocking_errors()` returns the recorded ones, and
   `compute_plan()` cancels the plan with `failure_type="RasBlockingDialogError"`.
-  Never widen form dismissal to auto-discovered `Ras.exe` processes.
+  Never widen form dismissal to auto-discovered `Ras.exe` processes. In a
+  non-interactive session `_form_is_shown()` uses the form's own `WS_VISIBLE`
+  style, because `IsWindowVisible` is False for every window there.
 
 ## Testing Rules
 

@@ -71,7 +71,9 @@ def test_generic_error_form_may_offer_report_buttons():
     [
         # Win32 message boxes keep the existing click-to-continue behavior.
         ("#32770", UNSTEADY_PREP_TITLE, ["OK"]),
-        # Progress form: never classified, even when its text mentions errors.
+        # Progress form: never classified, even when its text mentions errors
+        # or its Pause button is gone.
+        ("ThunderRT6FormDC", "HEC-RAS Computations", ["Close"]),
         ("ThunderRT6FormDC", "HEC-RAS Computations", ["Pause", "Close"]),
         ("ThunderRT6FormDC", "Errors during computation", ["Pause", "Close"]),
         ("ThunderRT6FormDC", "Loading File", []),
@@ -87,6 +89,15 @@ def test_generic_error_form_may_offer_report_buttons():
 )
 def test_non_blocking_windows_are_not_classified(window_class, title, buttons):
     assert classify_ras_dialog(window_class, title, "", buttons) is None
+
+
+def test_progress_form_text_is_not_evidence_of_an_error_form():
+    assert (
+        classify_ras_dialog(
+            "ThunderRT6FormDC", "HEC-RAS Computations", UNSTEADY_PREP_TITLE, ["Close"]
+        )
+        is None
+    )
 
 
 # -- watchdog capture ---------------------------------------------------------
@@ -312,6 +323,111 @@ def test_form_is_recorded_before_close_is_clicked(monkeypatch):
 
 
 CHILD_PID = 4101
+WS_VISIBLE = 0x10000000
+
+
+def _set_visibility(monkeypatch, *, desktop, form_style):
+    """Win32 visibility as measured: False for all without a visible desktop."""
+    fake = watchdog_module.win32gui
+    monkeypatch.setattr(fake, "GetDesktopWindow", lambda: 1, raising=False)
+    monkeypatch.setattr(
+        fake, "IsWindowVisible",
+        lambda hwnd: desktop and (hwnd == 1 or bool(form_style & WS_VISIBLE)),
+    )
+    monkeypatch.setattr(fake, "GetWindowLong", lambda hwnd, _index: form_style, raising=False)
+
+
+@pytest.mark.parametrize("desktop", [True, False])
+@pytest.mark.parametrize(
+    "form_style, shown",
+    # Styles read from HEC-RAS 6.3: the error form, and a form it keeps hidden.
+    [(0x16CD0000, True), (0x06C80000, False)],
+)
+def test_form_is_recognized_only_when_hec_ras_shows_it(
+    monkeypatch, desktop, form_style, shown
+):
+    watchdog, clicked, _ = _install(monkeypatch, TRACKED_PID, {TRACKED_PID})
+    _set_visibility(monkeypatch, desktop=desktop, form_style=form_style)
+    watchdog._scan_and_dismiss()
+    assert len(watchdog.get_blocking_errors()) == int(shown)
+    assert bool(clicked) is shown
+
+
+def test_visible_desktop_never_falls_back_to_the_style(monkeypatch):
+    watchdog, clicked, _ = _install(monkeypatch, TRACKED_PID, {TRACKED_PID})
+    _set_visibility(monkeypatch, desktop=True, form_style=0x16CD0000)
+    monkeypatch.setattr(watchdog_module.win32gui, "IsWindowVisible", lambda hwnd: hwnd == 1)
+    watchdog._scan_and_dismiss()
+    assert watchdog.get_blocking_errors() == []
+    assert clicked == []
+
+
+def test_message_boxes_are_not_dismissed_without_a_visible_desktop(monkeypatch):
+    watchdog, _, windows = _install(monkeypatch, TRACKED_PID, {TRACKED_PID})
+    windows[10] = ("#32770", "RAS")
+    _set_visibility(monkeypatch, desktop=False, form_style=0x16CD0000)
+    dismissed = []
+    monkeypatch.setattr(watchdog, "_dismiss", lambda *args: dismissed.append(args))
+    watchdog._scan_and_dismiss()
+    assert dismissed == []
+    _set_visibility(monkeypatch, desktop=True, form_style=0x16CD0000)
+    watchdog._scan_and_dismiss()
+    assert dismissed == [(10, TRACKED_PID)]
+
+
+@pytest.mark.parametrize(
+    "child, recorded",
+    [("RasUnsteady.exe", 0), ("RasGeomPreprocess.exe", 0), ("RasPlotDriver.exe", 1)],
+)
+def test_generic_error_form_never_stops_a_computing_run(monkeypatch, child, recorded):
+    table = {
+        TRACKED_PID: (1000.0, "Ras.exe", [CHILD_PID]),
+        CHILD_PID: (1001.0, child, []),
+    }
+    watchdog, clicked, windows = _install(
+        monkeypatch, TRACKED_PID, {TRACKED_PID}, table=table
+    )
+    windows[10] = ("ThunderRT6FormDC", "Geometry Errors")
+    for _ in range(5):
+        watchdog._scan_and_dismiss()
+    assert len(watchdog.get_blocking_errors()) == recorded
+    assert len(clicked) == recorded
+
+    # Once the engine has ended, the form does block the run.
+    del table[CHILD_PID]
+    watchdog._scan_and_dismiss()
+    assert len(watchdog.get_blocking_errors()) == 1
+
+
+def test_known_error_form_is_recorded_beside_an_engine(monkeypatch):
+    table = {
+        TRACKED_PID: (1000.0, "Ras.exe", [CHILD_PID]),
+        CHILD_PID: (1001.0, "RasProcess.exe", []),
+    }
+    watchdog, _, _ = _install(monkeypatch, TRACKED_PID, {TRACKED_PID}, table=table)
+    watchdog._scan_and_dismiss()
+    assert len(watchdog.get_blocking_errors()) == 1
+
+
+def test_forms_are_read_while_the_bridge_notice_is_acknowledged(monkeypatch):
+    watchdog, _, _ = _install(
+        monkeypatch, TRACKED_PID, set(), owned_only=True,
+        allowed_dialog=("Title", "Body"), dismiss_others=True,
+    )
+    watchdog._scan_and_dismiss()
+    (record,) = watchdog.get_blocking_errors()
+    assert record.acknowledged is False
+
+
+def test_list_box_error_result_reads_as_no_text(monkeypatch):
+    watchdog = DialogWatchdog()
+    sent = []
+    monkeypatch.setattr(
+        watchdog, "_send_message_timeout",
+        lambda *args, **_kwargs: sent.append(args) or 2**64 - 1,  # LB_ERR
+    )
+    assert watchdog._control_text(1, "ThunderRT6ListBox") == []
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("owned_only", [True, False])
@@ -583,6 +699,123 @@ def test_compute_plan_returns_the_form_as_the_failure(
     assert details["runtime_timed_out"] is False
     assert details["blocking_dialogs"][0]["body"] == BODY
     assert cancelled == [1]
+
+
+# -- other HEC-RAS launches ----------------------------------------------------
+
+
+def _recorded_watchdog():
+    return _FakeWatchdog(0, SimpleNamespace(waits=0))
+
+
+def test_geometry_preprocessor_wait_stops_on_a_blocking_form():
+    from ras_commander.geom.GeomPreprocessor import GeomPreprocessor
+
+    process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    with pytest.raises(RasBlockingDialogError, match="not found"):
+        GeomPreprocessor._monitor_compute_messages(
+            process, [], time.time(), 60, [], watchdog=_recorded_watchdog()
+        )
+
+
+def test_blocking_form_reason_names_the_form():
+    reason = watchdog_module._blocking_form_reason(_recorded_watchdog())
+    assert reason.startswith("HEC_RAS_BLOCKING_ERROR_DIALOG")
+    assert UNSTEADY_PREP_TITLE in reason and BODY in reason
+    for watchdog in (None, object(), DialogWatchdog()):
+        assert watchdog_module._blocking_form_reason(watchdog) is None
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("exits", [False, True])
+def test_preprocess_plan_reports_a_blocking_form(monkeypatch, tmp_path, exits):
+    preprocess_module = importlib.import_module("ras_commander.RasPreprocess")
+    from test_702_plan_selection import (
+        RELEASE_702,
+        _make_executable,
+        _patch_preprocess_route,
+        _PreprocessRas,
+        _write_project,
+    )
+
+    _write_project(tmp_path)
+    ras_obj = _PreprocessRas(tmp_path, _make_executable(tmp_path, RELEASE_702), "7.0.2")
+    _patch_preprocess_route(monkeypatch, tmp_path)
+    watchdog = _recorded_watchdog()
+    watchdog.add_pid = lambda pid: None
+    watchdog.stop = lambda: None
+    monkeypatch.setattr(
+        preprocess_module, "_start_launch_dialog_watchdog", lambda **_kwargs: watchdog
+    )
+
+    class Monitor:
+        enable_detailed_logging = staticmethod(lambda *_args: None)
+
+        def __init__(self, **options):
+            self.probe = options["blocking_condition"]
+            self.blocked_reason = None
+
+        def monitor_until_signal(self, _process):
+            if not exits:
+                self.blocked_reason = self.probe()
+            return False
+
+    monkeypatch.setattr(preprocess_module, "BcoMonitor", Monitor)
+    # The fake launch has no process tree for the Terms and Conditions probe.
+    monkeypatch.setattr(
+        preprocess_module.RasPreprocess, "_preprocessing_tcu_probe",
+        staticmethod(lambda *_args, **_kwargs: None),
+    )
+    result = preprocess_module.RasPreprocess.preprocess_plan(
+        "03", ras_object=ras_obj, clear_existing=False, fix_line_endings=False,
+        require_linux_solver_ready=False,
+    )
+    assert not result.success
+    assert "HEC_RAS_BLOCKING_ERROR_DIALOG" in result.error
+    assert BODY in result.error
+
+
+# -- watchdog availability in the result ---------------------------------------
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize(
+    "enabled, pywin32, reason",
+    [
+        (True, True, None),
+        (True, False, "pywin32 (win32gui) could not be imported"),
+        (False, True, "dialog_watchdog=False was passed"),
+    ],
+)
+def test_result_records_whether_the_watchdog_ran(
+    monkeypatch, tmp_path, caplog, enabled, pywin32, reason
+):
+    from test_rascmdr_compute_plan_control_flow import _make_skip_scenario
+
+    monkeypatch.setattr(RasCmdr, "_tcu_blocks_launch", lambda ras: False)
+    monkeypatch.setattr(RasCmdr, "_current_windows_session_id", lambda: 1)
+    monkeypatch.setattr(watchdog_module, "_WIN32", pywin32)
+    monkeypatch.setattr(DialogWatchdog, "_poll_loop", lambda self: self._stop.wait())
+
+    # Two launches: a missing watchdog is reported for each one.
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        ras_obj, _ = _make_skip_scenario(monkeypatch, tmp_path / name)
+        result = RasCmdr.compute_plan(
+            "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=enabled
+        )
+        assert result.success  # launched in every case
+        assert result.execution_details["dialog_watchdog"] == {
+            "requested": enabled, "active": enabled and pywin32, "reason": reason,
+        }
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if "no active dialog watchdog" in record.getMessage()
+    ]
+    assert len(warnings) == (2 if enabled and not pywin32 else 0)
+    for message in warnings:
+        assert "Install pywin32" in message
+        assert "indefinitely without one" in message
 
 
 # -- real HEC-RAS -------------------------------------------------------------

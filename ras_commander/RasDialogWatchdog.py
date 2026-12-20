@@ -105,8 +105,11 @@ _VB6_FORM_READY_SCANS = 3
 # Buttons that identify a progress or interactive form rather than an error
 # report. A form exposing any of these is never treated as a blocking error.
 _VB6_NON_ERROR_BUTTONS = frozenset({"pause", "stop", "cancel", "compute", "abort"})
-# Known non-error Ras.exe forms whose titles could otherwise match generically.
-_VB6_NON_ERROR_TITLES = frozenset({"hec-ras computations", "loading file", "ras"})
+# Progress forms. They show compute messages, so their text is never evidence of
+# a blocking error form.
+_VB6_PROGRESS_TITLES = frozenset({"hec-ras computations", "loading file"})
+# RAS-named helpers that do not compute; a run can still be blocked beside them.
+_NON_ENGINE_PROCESS_NAMES = frozenset({"ras.exe", "rasplotdriver.exe"})
 # Reviewed HEC-RAS blocking error forms: (classification, title/body phrase).
 _KNOWN_BLOCKING_ERROR_PHRASES = (
     (
@@ -122,6 +125,8 @@ _LB_GETTEXT = 0x0189
 _LB_GETTEXTLEN = 0x018A
 _WM_GETTEXT = 0x000D
 _BM_CLICK = 0x00F5
+_GWL_STYLE = -16
+_WS_VISIBLE = 0x10000000
 
 
 class RasBlockingDialogError(RuntimeError):
@@ -130,6 +135,36 @@ class RasBlockingDialogError(RuntimeError):
 
 def _is_vb6_form_class(window_class: str) -> bool:
     return str(window_class or "").casefold().startswith(_VB6_FORM_CLASS_PREFIXES)
+
+
+def _form_is_shown(hwnd) -> bool:
+    """Return True when a top-level form is shown, also without a display.
+
+    ``IsWindowVisible`` needs the window and every ancestor to be visible. On
+    the non-interactive window station of a service or SSH session the desktop
+    window itself is not visible, so it returns False for every window there.
+    Only in that case, use the form's own ``WS_VISIBLE`` style: HEC-RAS sets it
+    on the forms it shows and not on the ones it creates hidden. On an
+    interactive desktop the ``IsWindowVisible`` answer is final.
+    """
+    if win32gui.IsWindowVisible(hwnd):
+        return True
+    if win32gui.IsWindowVisible(win32gui.GetDesktopWindow()):
+        return False
+    return bool(win32gui.GetWindowLong(hwnd, _GWL_STYLE) & _WS_VISIBLE)
+
+
+def _blocking_form_reason(watchdog) -> Optional[str]:
+    """Describe the first blocking error form a watchdog recorded, if any."""
+    read_records = getattr(watchdog, "_blocking_error_records", None)
+    records = read_records() if read_records is not None else []
+    if not records:
+        return None
+    detail = records[0].body or "(no dialog text was readable)"
+    return (
+        "HEC_RAS_BLOCKING_ERROR_DIALOG: HEC-RAS showed an error dialog that "
+        f"stops this run: {records[0].title!r}: {detail}"
+    )
 
 
 def _normalized_button_label(label) -> str:
@@ -170,13 +205,11 @@ def _classify_ras_dialog(window_class, title, body="", button_labels=()):
     normalized_title = " ".join(str(title or "").split()).casefold()
     normalized_body = " ".join(str(body or "").split()).casefold()
     labels = {_normalized_button_label(label) for label in button_labels}
-    if labels & _VB6_NON_ERROR_BUTTONS:
+    if labels & _VB6_NON_ERROR_BUTTONS or normalized_title in _VB6_PROGRESS_TITLES:
         return None
     for classification, phrase in _KNOWN_BLOCKING_ERROR_PHRASES:
         if phrase in normalized_title or phrase in normalized_body:
             return classification
-    if normalized_title in _VB6_NON_ERROR_TITLES:
-        return None
     if not labels.intersection(_VB6_DISMISS_LABELS):
         return None
     if labels - set(_VB6_DISMISS_LABELS) - _VB6_REPORT_BUTTONS:
@@ -980,7 +1013,9 @@ class DialogWatchdog:
     VB6 error forms are inspected only for registered PIDs and their
     descendants, in every mode, and never when ``allowed_dialog`` restricts
     the watchdog to one exact dialog. They need psutil, which verifies each
-    process identity.
+    process identity. They are also recognized in a non-interactive session
+    (a service or SSH session), where Windows reports no window as visible.
+    Win32 message boxes are not: there they are still skipped.
     """
 
     def __init__(
@@ -1325,15 +1360,16 @@ class DialogWatchdog:
 
         def _enum_cb(hwnd, _):
             try:
-                if not win32gui.IsWindowVisible(hwnd):
-                    return True
                 window_class = win32gui.GetClassName(hwnd)
+                is_form = _is_vb6_form_class(window_class)
+                if window_class != _DIALOG_CLASS and not is_form:
+                    return True
                 _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if window_class == _DIALOG_CLASS:
-                    if pid in ras_pids:
-                        dialogs.append((hwnd, pid))
-                elif pid in tracked_pids and _is_vb6_form_class(window_class):
-                    forms.append((hwnd, pid, window_class))
+                if is_form:
+                    if pid in tracked_pids and _form_is_shown(hwnd):
+                        forms.append((hwnd, pid, window_class))
+                elif pid in ras_pids and win32gui.IsWindowVisible(hwnd):
+                    dialogs.append((hwnd, pid))
             except Exception:
                 pass
             return True
@@ -1446,8 +1482,10 @@ class DialogWatchdog:
 
         texts: List[str] = []
         if control_class.casefold() in _LISTBOX_CLASSES:
-            count = self._send_message_timeout(hwnd, _LB_GETCOUNT, 0, 0)
-            for index in range(min(int(count), _MAX_DIALOG_TEXT_ITEMS)):
+            count = int(self._send_message_timeout(hwnd, _LB_GETCOUNT, 0, 0))
+            if count > 0x7FFFFFFF:  # LB_ERR, read as an unsigned result
+                return texts
+            for index in range(min(count, _MAX_DIALOG_TEXT_ITEMS)):
                 length = self._send_message_timeout(hwnd, _LB_GETTEXTLEN, index, 0)
                 if length <= 0 or length > _MAX_DIALOG_TEXT_CHARS:
                     continue
@@ -1492,6 +1530,26 @@ class DialogWatchdog:
                 continue
         return " | ".join(body_parts)[:_MAX_DIALOG_TEXT_CHARS], buttons
 
+    def _engine_child_running(self, form_pid: int) -> bool:
+        """True while the run has a live HEC-RAS engine besides the form's owner."""
+        with self._lock:
+            known = dict(self._descendants)
+        for pid, (created, _) in known.items():
+            if pid == form_pid:
+                continue
+            try:
+                process = psutil.Process(pid)
+                name = process.name().casefold()
+                if (
+                    name.startswith("ras")
+                    and name not in _NON_ENGINE_PROCESS_NAMES
+                    and _same_process_start(process.create_time(), created)
+                ):
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return False
+
     def _inspect_vb6_form(self, hwnd: int, pid: int, window_class: str) -> tuple:
         """Record and dismiss a blocking HEC-RAS VB6 error form.
 
@@ -1523,6 +1581,10 @@ class DialogWatchdog:
                 window_class, title, body, [label for _, label in buttons]
             )
             if classification is None:
+                return key
+            if classification == "blocking_error" and self._engine_child_running(pid):
+                # Only its title identifies this form. While a HEC-RAS engine
+                # still computes, the run is not blocked: look again later.
                 return key
             button_hwnd = None
             button_text = "none"
@@ -1763,10 +1825,24 @@ class _DialogWatchdogRequiredError(RuntimeError):
 
 
 def _start_launch_dialog_watchdog(
-    *, enabled: bool, required: bool, operation: str, plan_number: str, **options
+    *,
+    enabled: bool,
+    required: bool,
+    operation: str,
+    plan_number: str,
+    status: Optional[dict] = None,
+    **options,
 ) -> Optional[DialogWatchdog]:
-    """Start an owned watchdog and apply the policy before launching HEC-RAS."""
+    """Start an owned watchdog and apply the policy before launching HEC-RAS.
+
+    ``status``, when given, receives ``requested``, ``active`` and ``reason``
+    (why no watchdog runs) for the caller's result.
+    """
     from .RasCmdr import RasCmdr
+
+    if status is None:
+        status = {}
+    status.update(requested=bool(enabled), active=False, reason=None)
 
     session_zero = RasCmdr._current_windows_session_id() == 0
     startup_error = None
@@ -1780,6 +1856,7 @@ def _start_launch_dialog_watchdog(
             watchdog = DialogWatchdog(owned_only=True, **options)
             watchdog.start()
             if watchdog._is_running():
+                status["active"] = True
                 return watchdog
         except Exception as exc:
             startup_error = exc
@@ -1788,6 +1865,7 @@ def _start_launch_dialog_watchdog(
         reason = "the dialog watchdog failed to start"
         if startup_error is not None:
             reason += f" ({startup_error})"
+    status["reason"] = reason
 
     session = " in Windows session 0" if session_zero else ""
     issue = (
@@ -1809,8 +1887,10 @@ def _start_launch_dialog_watchdog(
             issue, fix,
         )
     elif enabled:
-        if not _WIN32:
-            _warn_win32_unavailable()
-        else:
-            logger.warning("%s %s", issue, fix)
+        # Warn for every launch: each one can hang on its own.
+        logger.warning(
+            "%s HEC-RAS error dialogs cannot be detected, so a blocked run waits "
+            "until its time limit, or indefinitely without one. %s",
+            issue, fix,
+        )
     return None

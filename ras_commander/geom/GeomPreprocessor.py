@@ -69,7 +69,12 @@ from .._rasprocess_messages import iter_native_lines, native_warning_messages
 from ..ComputeResults import GeometryPreprocessResult
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
-from ..RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
+from ..RasDialogWatchdog import (
+    RasBlockingDialogError,
+    _blocking_form_reason,
+    _DialogWatchdogRequiredError,
+    _start_launch_dialog_watchdog,
+)
 from ..fast_hdf import read_attr, reraise_required
 from ..RasBco import BcoMonitor
 from ..RasPlan import RasPlan
@@ -926,6 +931,7 @@ class GeomPreprocessor:
                     signals=flow_start_signals
                     or GEOMETRY_PREPROCESSOR_FLOW_START_SIGNALS,
                     owned_registry=owned_registry,
+                    watchdog=_watchdog,
                 )
 
                 timed_out = monitor_result["timed_out"]
@@ -1643,8 +1649,12 @@ class GeomPreprocessor:
         max_wait: Optional[float],
         signals: List[str],
         owned_registry: Optional[dict] = None,
+        watchdog=None,
     ) -> dict:
         """Wait for normal exit, retaining message signals as diagnostics.
+
+        Raises ``RasBlockingDialogError`` when ``watchdog`` recorded an error
+        form that stops this launch; the caller then ends the owned processes.
 
         Never inspect the geometry HDF while the engine may own it. Quiet file
         statistics and nonempty topology cannot establish flush/close completion.
@@ -1669,6 +1679,9 @@ class GeomPreprocessor:
                     "errors": [] if process.poll() is not None else
                     ["launcher disappeared before its exit was observed"]}
         while process.poll() is None:
+            blocked_reason = _blocking_form_reason(watchdog)
+            if blocked_reason:
+                raise RasBlockingDialogError(blocked_reason)
             if time.monotonic() >= deadline:
                 return {"signal_detected": signal_detected, "timed_out": True,
                         "children": tuple(children.values()), "errors": []}
