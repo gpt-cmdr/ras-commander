@@ -73,6 +73,17 @@ alone does not identify a development checkout.
   `max_runtime`. A watchdog that exits early is reported at once with its exit
   status.
 
+- **Boundary condition lines with no 2D flow area can be inspected and removed.**
+  `GeomBcLines.inspect_bc_line_blocks()` reports them, and
+  `delete_unassigned_bc_lines()` removes named ones from a hash-verified clone
+  without changing any other byte.
+- **`HdfBndry.get_bc_lines()` keeps its columns and CRS when the group is absent.**
+  The empty frame now has the declared columns and
+  `attrs["boundary_condition_lines"]["status"] == "not_present_in_hdf"`.
+- **Portable receipts list weirs that HEC-RAS raised during the run** in
+  `compute_diagnostics["native_geometry_adjustments"]`.
+- `SCHEMA_VERSION` is `1.44` for `geometry_bc_line_blocks` and `hdf_bc_lines`.
+
 ### 0.127.0 — 2026-12-14
 
 - **HEC-RAS 7.0.2 under Wine repairs missing 2D reference-line connectivity.**
