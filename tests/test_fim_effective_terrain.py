@@ -53,6 +53,14 @@ def test_sampled_boundaries_requires_a_boolean(tmp_path, value):
         )
 
 
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_multi_source_downsampling_requires_a_boolean(tmp_path, value):
+    with pytest.raises(ValueError, match="must be a Boolean"):
+        RasFim.build_effective_terrain(
+            tmp_path / "missing.hdf", tmp_path / "out.tif", allow_multi_source_downsampling=value,
+        )
+
+
 @pytest.mark.parametrize("extent,basis", [
     ("1234", "export"),
     (b"1234", "export"),
@@ -173,6 +181,47 @@ def test_real_engine_on_a_synthetic_single_source_terrain(tmp_path):
 _CASE = os.environ.get("RAS_COMMANDER_FIM_EFFECTIVE_TERRAIN_CASE")
 
 
+def _is_same_crs(a, b, bounds) -> bool:
+    """Whether two definitions give the same coordinates (0.001 units) over ``bounds``.
+
+    RAS Mapper labels an export from the project's projection file and Fast-Map
+    from the source TIFF. The same CRS then often has rounded parameters in one
+    and an EPSG code in the other, which ``==`` reports as different.
+    """
+    from pyproj import CRS, Transformer
+
+    if not a or not b:
+        return not a and not b
+    if a == b:
+        return True
+    a, b = CRS.from_wkt(a.to_wkt()), CRS.from_wkt(b.to_wkt())
+    units = [{axis.unit_conversion_factor for axis in crs.axis_info} for crs in (a, b)]
+    if a.is_projected != b.is_projected or abs(max(units[0]) / max(units[1]) - 1) > 1e-9:
+        return False
+    if a.geodetic_crs.datum.name != b.geodetic_crs.datum.name:
+        return False
+    x = [bounds.left, bounds.right, bounds.left, bounds.right, (bounds.left + bounds.right) / 2]
+    y = [bounds.bottom, bounds.bottom, bounds.top, bounds.top, (bounds.bottom + bounds.top) / 2]
+    moved = Transformer.from_crs(a, b, always_xy=True).transform(x, y)
+    return bool(np.allclose(moved, (x, y), rtol=0, atol=1e-3))
+
+
+def test_same_crs_accepts_rounded_parameters_but_not_another_zone():
+    from types import SimpleNamespace
+
+    from rasterio.crs import CRS
+
+    bounds = SimpleNamespace(left=384977., right=424437., bottom=1788863., top=1811553.)
+    epsg = CRS.from_epsg(2965)
+    wkt = epsg.to_wkt(version="WKT1_GDAL")
+    rounded = CRS.from_wkt(wkt.replace(',AUTHORITY["EPSG","2965"]]', "]").replace(".333]", ".333333333]"))
+    assert rounded != epsg
+    assert _is_same_crs(rounded, epsg, bounds)
+    assert not _is_same_crs(CRS.from_epsg(2966), epsg, bounds)
+    assert not _is_same_crs(CRS.from_epsg(26973), epsg, bounds)
+    assert not _is_same_crs(None, epsg, bounds)
+
+
 @pytest.mark.skipif(not _CASE, reason="set RAS_COMMANDER_FIM_EFFECTIVE_TERRAIN_CASE for real qualification")
 def test_real_terrain_matches_the_rasmapper_export(tmp_path):
     suite = json.loads(Path(_CASE).read_text(encoding="utf-8"))
@@ -181,9 +230,8 @@ def test_real_terrain_matches_the_rasmapper_export(tmp_path):
         options = dict(threads=4, max_working_mib=6144) | case.get("build_options", {})
         RasFim.build_effective_terrain(case["terrain_hdf"], out, **options)
         with rasterio.open(out) as a, rasterio.open(case["export"]) as b:
-            assert (a.shape, a.transform, a.crs, a.nodata, a.dtypes) == (
-                b.shape, b.transform, b.crs, b.nodata, b.dtypes,
-            )
+            assert (a.shape, a.transform, a.nodata, a.dtypes) == (b.shape, b.transform, b.nodata, b.dtypes)
+            assert _is_same_crs(a.crs, b.crs, b.bounds), (a.crs, b.crs)
             for _, window in b.block_windows(1):
                 mask = b.read_masks(1, window=window) != 0
                 np.testing.assert_array_equal(a.read_masks(1, window=window) != 0, mask)
@@ -609,7 +657,13 @@ def test_mixed_crop_selects_registered_level_for_each_source(
         return SimpleNamespace(returncode=0, stderr="")
 
     monkeypatch.setattr(_effective_terrain._engine, "run_engine", run_engine)
-    receipt = RasFim.build_effective_terrain(hdf, tmp_path / "crop.tif", downsample_factor=2, extent=extent)
+    with pytest.raises(FimUnsupportedError, match="source seam") as refused:
+        RasFim.build_effective_terrain(hdf, tmp_path / "crop.tif", downsample_factor=2, extent=extent)
+    assert refused.value.reason == "multi_source_downsampling"
+    assert not (tmp_path / "crop.tif").exists()
+    receipt = RasFim.build_effective_terrain(
+        hdf, tmp_path / "crop.tif", downsample_factor=2, extent=extent, allow_multi_source_downsampling=True)
+    assert receipt["unqualified_options"] == ["downsample_factor"]
     assert receipt["base_overview_levels"] == expected_levels
     assert receipt["extent"] == extent
 

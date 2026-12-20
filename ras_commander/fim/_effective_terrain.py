@@ -84,6 +84,8 @@ _EXPORT_TIN_LEGACY_EDGES = {
     "basis": BASIS_EXPORT,
     "scope": "single-source-level-zero",
 }
+#: ``reason`` of a refused downsampled export of several sources.
+MULTI_SOURCE_DOWNSAMPLING = "multi_source_downsampling"
 _EXPORT_DOWNSAMPLING = {"request_field": "downsample_factor", "factors": [2, 4, 8]}
 _OVERVIEW_CELL_TOLERANCE_FT = 1e-5
 
@@ -978,6 +980,7 @@ def build(
     extent=None,
     downsample_factor: int = 1,
     empty_extent: str = "fail",
+    allow_multi_source_downsampling: bool = False,
 ) -> dict:
     """Write the effective terrain GeoTIFF; return the receipt (also written as JSON)."""
     import rasterio
@@ -988,6 +991,8 @@ def build(
         raise ValueError("downsample_factor must be one of 1, 2, 4, or 8")
     if downsample_factor != 1 and basis != BASIS_EXPORT:
         raise ValueError("downsample_factor requires the export basis")
+    if not isinstance(allow_multi_source_downsampling, bool):
+        raise ValueError("allow_multi_source_downsampling must be a Boolean")
     if empty_extent not in ("fail", "nodata"):
         raise ValueError("empty_extent must be 'fail' or 'nodata'")
     if empty_extent == "nodata" and basis != BASIS_EXPORT:
@@ -1062,6 +1067,16 @@ def build(
     info = _terrain_scope.top_priority_source(terrain_hdf, rasmap_path)
     if downsample_factor != 1 and not can_downsample_multiple_sources and len(info["sources"]) != 1:
         raise FimUnsupportedError("downsample_factor requires exactly one registered terrain source")
+    if downsample_factor != 1 and len(info["sources"]) != 1 and not allow_multi_source_downsampling:
+        # Measured on a public two-source terrain: up to 64.75 ft at the seam,
+        # with a valid-data mask identical to RAS Mapper's.
+        raise FimUnsupportedError(
+            f"{info['terrain_hdf'].name} has {len(info['sources'])} sources; a downsampled export of several "
+            "sources can differ from RAS Mapper by tens of feet in cells on a source seam "
+            f"[reason: {MULTI_SOURCE_DOWNSAMPLING}]; use the RAS Mapper export, downsample_factor=1, or "
+            "allow_multi_source_downsampling=True to accept those cells",
+            reason=MULTI_SOURCE_DOWNSAMPLING,
+        )
     composition_rule = (engine_stored_map_composition(engine)
                         if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 else None)
     if basis == BASIS_STORED_MAP and len(info["sources"]) != 1 and composition_rule is None:
@@ -1342,6 +1357,17 @@ def build(
             "inputs": inputs,
             "engine_report": report,
         }
+        # Request options the engine's own record marks as not qualified.
+        unqualified = [
+            option for option, capability, used in (
+                ("downsample_factor",
+                 "export_downsampling" if can_downsample_multiple_sources else "export_base_overview",
+                 downsample_factor != 1),
+                ("sample_terrain_boundaries", "terrain_sampled_boundaries", should_sample_terrain_boundaries),
+            ) if used and (record.get(capability) or {}).get("qualified") is not True
+        ]
+        if unqualified:
+            receipt["unqualified_options"] = unqualified
         if downsample_factor != 1:
             receipt.update(downsample_factor=downsample_factor, base_overview_levels=base_levels)
             if len(base_levels) == 1:

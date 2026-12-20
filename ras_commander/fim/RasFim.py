@@ -1434,6 +1434,7 @@ class RasFim:
         extent: Optional[Sequence[float]] = None,
         downsample_factor: int = 1,
         empty_extent: str = "fail",
+        allow_multi_source_downsampling: bool = False,
     ) -> Dict[str, Any]:
         """Build RAS Mapper's effective terrain in Rust, with qualified modifications.
 
@@ -1512,6 +1513,14 @@ class RasFim:
                 The base uses each source's first registered level at least
                 as coarse as the output, capped at the last available level.
                 Polygon boundary sampling uses level zero. The default is 1.
+                A terrain with several sources is refused (``reason``
+                ``"multi_source_downsampling"``) unless
+                ``allow_multi_source_downsampling=True``.
+            allow_multi_source_downsampling: Accept cells on source seams
+                that differ from RAS Mapper's downsampled export. On a crop of
+                Bald Eagle Terrain50 (two sources, HEC-RAS 6.6 and 7.0.1),
+                86, 94 and 22 cells differ at factors 2, 4 and 8, by up to 16.5, 45.9
+                and 64.75 ft, while the valid-data mask is identical.
             basis: ``"export"`` (default): RAS Mapper's terrain export, as
                 above. ``"stored_map"``: the terrain RAS Mapper's stored maps
                 read (rule ``rasmapper-stored-map-terrain/1``; engines that
@@ -1547,6 +1556,8 @@ class RasFim:
             ``sources_in_priority_order``, ``priority_basis``,
             ``rasmap_warnings`` (as for :meth:`top_priority_terrain_source`),
             ``seconds`` and the engine ``engine_report``.
+            ``unqualified_options`` lists the options used that the engine's
+            record marks as not qualified; it is absent when there are none.
 
         Terrain modifications (engine ``rasmapper-effective-terrain/2`` with a
         ``modifications`` record): ground lines (high ground and channels, any
@@ -1618,6 +1629,7 @@ class RasFim:
             hecras_version=hecras_version, ras_object=ras_object, basis=basis,
             should_sample_terrain_boundaries=sample_terrain_boundaries,
             extent=extent, downsample_factor=downsample_factor, empty_extent=empty_extent,
+            allow_multi_source_downsampling=allow_multi_source_downsampling,
         )
 
     @staticmethod

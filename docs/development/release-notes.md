@@ -7,6 +7,23 @@ check `ras_commander.__version__` and the documentation's
 [build provenance](https://rascommander.info/ras/version.json). A package version
 alone does not identify a development checkout.
 
+### Unreleased
+
+- **`RasFim.build_effective_terrain()` stages the forms Fast-Map 0.23.0
+  advertises.** Rectangles, triangles, piers, trees, shape-Z polygons, short
+  ground-line profiles, named controls and levees, and a cached encroachment
+  TIN no longer need the RAS Mapper export within the scope the engine
+  advertises. `Levee1` and an encroachment layer with both results files need
+  an installed HEC-RAS 6.6 or 7.0.1 to prepare their TIN.
+  `read_terrain_modifications()` reports the same decision and adds
+  `native_preparation`.
+    - Single-source terrains can be downsampled for crops. A terrain with
+      several sources is refused with reason `multi_source_downsampling`
+      unless `allow_multi_source_downsampling=True`, because cells on a source
+      seam can differ from RAS Mapper's export by tens of feet.
+    - The receipt's `unqualified_options` lists the options used that the
+      engine's record marks as not qualified.
+
 ### 0.128.0 — 2026-12-20
 
 - **Experimental HEC-RAS 8 beta support.** `ras_commander.ras8` loads,

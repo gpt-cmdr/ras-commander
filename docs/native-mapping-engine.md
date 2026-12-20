@@ -1061,7 +1061,15 @@ receipt["method_id"], receipt["hecras_version"], receipt["modification_layers"]
 - `downsample_factor`, terrain-sampled boundaries
   (`sample_terrain_boundaries=True`) and full base overviews are experimental:
   the engine's own record marks them `"qualified": false`. Downsampling is
-  limited to HEC-RAS 6.6 and 7.0.1 exports.
+  limited to HEC-RAS 6.6 and 7.0.1 exports. The receipt lists the ones used
+  in `unqualified_options`.
+- Downsampling a terrain with several sources is refused with reason
+  `multi_source_downsampling`. On a crop of Bald Eagle Terrain50 (two sources,
+  HEC-RAS 6.6 and 7.0.1), 86, 94 and 22 cells on the source seam differ from RAS
+  Mapper's export at factors 2, 4 and 8, by up to 16.5, 45.9 and 64.75 ft. The
+  valid-data masks are identical, so a mask check does not find these cells.
+  Use the RAS Mapper export, or pass `allow_multi_source_downsampling=True` to
+  accept them.
 - Other forms raise `FimUnsupportedError`: boundary
   elevations sampled from the terrain (without the opt-in), polygons with more
   than one ring outside the measured exceptions, named ground lines with a NaN
