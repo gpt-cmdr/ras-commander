@@ -145,3 +145,56 @@ The engines fall into two distinct groups:
   replaces, the model features each supports or refuses, and benchmark model sets.
 - **[Engine Parity by Model](engine-parity.md):** every published HEC-RAS, USGS, FEMA eBFE, and
   LWI model compared against native HEC-RAS, with each engine's recorded parity result.
+
+<script>
+(function () {
+  var LEGACY_FRAGMENTS = {
+    "hdf-engine": "../native-hdf-engine/",
+    "native-rust-hdf-engine": "../native-hdf-engine/",
+    "what-it-is-and-why": "../native-hdf-engine/#what-it-is-and-why",
+    "installation": "../native-hdf-engine/#installation",
+    "installing-the-extension": "../native-hdf-engine/#installing-the-extension",
+    "verify-the-installation": "../native-hdf-engine/#verify-the-installation",
+    "engine-modes": "../native-hdf-engine/#engine-modes",
+    "what-is-identical-and-how-it-was-proven": "../native-hdf-engine/#what-is-identical-and-how-it-was-proven",
+    "the-equivalence-contract": "../native-hdf-engine/#the-equivalence-contract",
+    "performance": "../native-hdf-engine/#performance",
+    "release-benchmark-public-methods": "../native-hdf-engine/#release-benchmark-public-methods",
+    "geometry-convenient-or-fast": "../native-hdf-engine/#geometry-convenient-or-fast",
+    "sessions-and-open-files": "../native-hdf-engine/#sessions-and-open-files",
+    "large-reads": "../native-hdf-engine/#large-reads",
+    "known-limitations-and-refusals": "../native-hdf-engine/#known-limitations-and-refusals",
+    "troubleshooting": "../native-hdf-engine/#troubleshooting",
+    "versions-and-licence": "../native-hdf-engine/#versions-and-licence",
+    "mapping-engine": "../native-mapping-engine/",
+    "mesh-engine": "../native-mesh-engine/",
+    "mesh-installation": "../native-mesh-engine/#mesh-installation",
+    "thread-scaling-and-peak-memory-public-ebfe-corpus": "../native-mesh-engine/#thread-scaling-and-peak-memory-public-ebfe-corpus",
+    "preprocess-engine": "../native-preprocess-engine/",
+    "preprocess-thread-scaling": "../native-preprocess-engine/#preprocess-thread-scaling",
+    "preprocess-installation": "../native-preprocess-engine/#preprocess-installation",
+    "precompute-engine": "../native-precompute-engine/",
+    "precompute-scope": "../native-precompute-engine/#precompute-scope",
+    "precompute-installation": "../native-precompute-engine/#precompute-installation",
+    "unsteady-engine": "../native-unsteady-engine/",
+    "unsteady-comparison-harness": "../native-unsteady-engine/#unsteady-comparison-harness",
+    "unsteady-preprocessing": "../native-unsteady-engine/#unsteady-preprocessing",
+    "unsteady-supported-inputs": "../native-unsteady-engine/#unsteady-supported-inputs",
+    "unsteady-thread-scaling": "../native-unsteady-engine/#unsteady-thread-scaling",
+    "unsteady-installation": "../native-unsteady-engine/#unsteady-installation",
+    "dss-engine": "../native-dss-engine/",
+    "dss-installation": "../native-dss-engine/#dss-installation",
+    "gridded-import-and-tools": "../native-dss-engine/#gridded-import-and-tools",
+    "dss-intended-differences": "../native-dss-engine/#dss-intended-differences",
+    "dss-0-1-2": "../native-dss-engine/#dss-0-1-2",
+    "dss-repair": "../native-dss-engine/#dss-repair",
+    "dss-sessions": "../native-dss-engine/#dss-sessions",
+    "dss-performance": "../native-dss-engine/#dss-performance",
+    "dss-attributions": "../native-dss-engine/#dss-attributions"
+  };
+  var frag = (window.location.hash || "").replace(/^#/, "");
+  if (frag && Object.prototype.hasOwnProperty.call(LEGACY_FRAGMENTS, frag)) {
+    window.location.replace(LEGACY_FRAGMENTS[frag]);
+  }
+})();
+</script>
