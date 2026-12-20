@@ -227,6 +227,14 @@ def test_cached_encroachment_refuses_if_results_can_be_regenerated(tmp_path):
         group.create_dataset("TIN Triangles", data=np.array([[0, 1, 2]], dtype="<i4"))
         group.attrs["BaseResultsSourceFilename"] = np.bytes_("base.p01.hdf")
         group.attrs["ResultsSourceFilename"] = np.bytes_("encroachment.p01.hdf")
+    # RAS Mapper ignores a cached TIN without the layer's polygon tables.
+    with pytest.raises(FimUnsupportedError, match="no stored polygon"):
+        _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
+    with h5py.File(hdf, "a") as file:
+        group = file["Modifications/Encroachment Polygon"]
+        group.create_dataset("Polygon Info", data=np.array([[0, 3, 0, 1]], np.int32))
+        group.create_dataset("Polygon Parts", data=np.array([[0, 3]], np.int32))
+        group.create_dataset("Polygon Points", data=np.array([[0, 0], [9, 0], [0, 9]], float))
     [layer] = _terrain_mods.read_layers(hdf, can_use_cached_encroachment=True)
     assert layer["kind"] == "encroachment_polygon"
     assert layer["features"] == [{"points": vertices, "triangles": [[0, 1, 2]]}]
@@ -1078,14 +1086,15 @@ def test_single_ring_polygon_is_still_staged(tmp_path):
     assert layer["kind"] == "polygon" and len(layer["features"][0]["rings"]) == 1
 
 
-def _disjoint_polygon_terrain(tmp_path, rings):
+def _disjoint_polygon_terrain(tmp_path, rings, origin=(-0.3137, 1024.8291)):
+    """``origin`` defaults to a grid with no cell center on a ring edge."""
     import rasterio
     from affine import Affine
 
     hdf = _terrain(tmp_path, ["only"], priorities=[0])
     with rasterio.open(tmp_path / "T.only.tif", "r+") as src:
         src.crs = rasterio.crs.CRS.from_epsg(2275)
-        src.transform = Affine(4, 0, 0, 0, -4, 1024)
+        src.transform = Affine(4, 0, origin[0], 0, -4, origin[1])
     with h5py.File(hdf, "a") as f:
         layer = _multi_ring_polygon(f.create_group("Modifications"), "Ground", rings)
         _gzip_layer_tables(layer)
@@ -1144,6 +1153,26 @@ def test_full_export_stages_disjoint_parts_as_two_ordered_features(
         group.create_dataset("Polygon Points", data=points)
     with pytest.raises(FimUnsupportedError, match="multi-ring polygon"):
         RasFim.build_effective_terrain(hdf, tmp_path / "out.tif", hecras_version=release)
+
+
+@pytest.mark.parametrize("rings,origin", [
+    # The line from (0, 0) to (44, 12) passes through the center at (22, 6).
+    ([[(0, 0), (28, 0), (28, 32), (0, 32), (0, 0)],
+      [(44, 12), (76, 12), (76, 40), (44, 40), (44, 12)]], (0, 1024)),
+    # Axis-aligned edges on cell centers.
+    ([[(0, 0), (28, 0), (28, 32), (0, 32), (0, 0)],
+      [(44.3, 12.1), (76.3, 12.1), (76.3, 40.1), (44.3, 40.1), (44.3, 12.1)]], (2, 1026)),
+], ids=["connector", "axis-aligned"])
+def test_disjoint_polygon_with_a_cell_center_on_an_edge_is_refused(tmp_path, rings, origin):
+    options = {"can_use_disjoint_rectangles": True, "ground_vertex_source": tmp_path / "T.only.tif"}
+    hdf = _disjoint_polygon_terrain(tmp_path, rings, origin)
+    with pytest.raises(FimUnsupportedError, match="multi-ring polygon") as caught:
+        _terrain_mods.read_layers(hdf, **options)
+    assert caught.value.reason == _terrain_mods.MULTI_RING_POLYGON
+    (tmp_path / "off").mkdir()
+    options["ground_vertex_source"] = tmp_path / "off" / "T.only.tif"
+    [layer] = _terrain_mods.read_layers(_disjoint_polygon_terrain(tmp_path / "off", rings), **options)
+    assert len(layer["features"]) == 2
 
 
 @pytest.mark.parametrize("other,station,elevation,admitted", [

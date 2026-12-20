@@ -1082,7 +1082,8 @@ receipt["method_id"], receipt["hecras_version"], receipt["modification_layers"]
 - A polygon feature with more than one ring (a hole in either winding, or
   separate or overlapping parts) is refused, apart from one strictly contained
   ring in a constant `SetValue` polygon and the two disjoint pairs the engine
-  advertises, while the layers are read, before
+  advertises (only when no cell center lies on a ring edge or on the line RAS
+  Mapper draws between the rings), while the layers are read, before
   the engine runs. RAS Mapper joins and triangulates such rings in a way that
   cannot be reproduced as a rule. The error's `reason` is
   `multi_ring_polygon`, and the message carries `[reason: multi_ring_polygon]`,

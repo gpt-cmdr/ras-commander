@@ -242,7 +242,7 @@ def modification_options(
             basis == BASIS_EXPORT and can_stage_named_ground_controls(record, version)),
         "supported_affine_shapes": supported_affine_shapes(record),
         "can_use_cached_encroachment": (
-            is_factor_one and can_stage_cached_encroachment(record, version)),
+            is_single_source and can_stage_cached_encroachment(record, version)),
         "can_use_nested_polygon_holes": is_factor_one and version in ("6.6", "7.0.1"),
         "can_use_disjoint_rectangles": (
             can_use_disjoint_polygon and can_stage_disjoint_rectangles(record, release)),

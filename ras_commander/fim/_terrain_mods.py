@@ -470,6 +470,28 @@ def _perimeter_control_points(ring, control_points, shape_z, tolerance) -> int:
     return count
 
 
+def _has_cell_center_on_edge(source_path, rings) -> bool:
+    """Whether a cell center of the north-up source lies on an edge of ``rings``."""
+    import rasterio
+
+    with rasterio.open(source_path) as source:
+        to_cell = ~source.transform
+    for ring in rings:
+        # Cell coordinates with centers on whole numbers.
+        cells = [tuple(v - 0.5 for v in to_cell * tuple(point)) for point in ring]
+        for (x0, y0), (x1, y1) in zip(cells, cells[1:]):
+            if abs(y1 - y0) < abs(x1 - x0):
+                x0, y0, x1, y1 = y0, x0, y1, x1
+            if y0 == y1:
+                continue
+            low, high = sorted((y0, y1))
+            rows = np.arange(np.ceil(low - 1e-6), np.floor(high + 1e-6) + 1)
+            columns = x0 + (rows - y0) * (x1 - x0) / (y1 - y0)
+            if np.any(np.abs(columns - np.round(columns)) < 1e-6):
+                return True
+    return False
+
+
 def _multi_ring_refusal(what: str, count: int) -> FimUnsupportedError:
     return FimUnsupportedError(
         f"{what}: multi-ring polygon ({count} rings: a hole or separate/overlapping "
@@ -578,6 +600,10 @@ def _polygon_layer(name, group, priority, length_units, hecras_version, *,
                 # The resulting ring can cross itself; its edges are inclusive.
                 second = rings.pop()
                 second_footprint = [rings[0][0], *second[1:], rings[0][0]]
+                # Whether RAS Mapper includes a center on such an edge follows
+                # no rule found so far: measured differences reach 6 ft.
+                if _has_cell_center_on_edge(source_path, [rings[0], second_footprint]):
+                    raise _multi_ring_refusal(what, part_count)
             else:
                 raise _multi_ring_refusal(what, part_count)
         if generate and not should_sample_terrain_boundaries and part_count == 1 and not _perimeter_control_points(
@@ -766,6 +792,13 @@ def _encroachment_layer(name, group, priority, can_prepare: bool) -> dict:
             or triangles.dtype.kind != "i" or triangles.dtype.itemsize != 4
             or info[0].tolist() != [0, points.shape[0], 0, triangles.shape[0]]):
         raise FimUnsupportedError(f"modification {name!r}: unexpected or empty cached encroachment TIN")
+    # RAS Mapper loads features from the polygon tables; without them it ignores
+    # the TIN and exports the unmodified terrain.
+    polygons = [group.get(key) for key in ("Polygon Info", "Polygon Parts", "Polygon Points")]
+    if any(not isinstance(dataset, h5py.Dataset) or len(dataset) == 0 for dataset in polygons):
+        raise FimUnsupportedError(
+            f"modification {name!r}: the encroachment has no stored polygon, so RAS Mapper "
+            "does not apply its cached TIN")
     xyz, indices = points[()], triangles[()]
     if not np.isfinite(xyz).all() or np.any(indices < 0) or np.any(indices >= len(xyz)):
         raise FimUnsupportedError(f"modification {name!r}: invalid cached encroachment TIN")
