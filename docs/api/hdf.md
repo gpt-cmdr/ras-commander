@@ -406,7 +406,7 @@ removed before v1.2.0:
   `get_mesh_summary_output` and `get_mesh_max_depth` is the **fast** output: a
   typed pandas DataFrame without geometry (stored value dtypes, `int64` IDs,
   string `mesh_name`). The default GeoDataFrame is the **convenient** output; see
-  [Geometry: convenient or fast](../native-engine.md#geometry-convenient-or-fast) and
+  [Geometry: convenient or fast](../native-hdf-engine.md#geometry-convenient-or-fast) and
   [Typed tables without geometry](../user-guide/hdf-data-extraction.md#typed-tables-without-geometry)
 - `get_mesh_max_depth(hdf_path)` - Maximum depth from stored HEC-RAS `Depth`
   when present, otherwise derived in memory from `Water Surface - Cells Minimum

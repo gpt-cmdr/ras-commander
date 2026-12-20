@@ -27,7 +27,7 @@ and [`docs/stock-702-plans.md`](https://github.com/gpt-cmdr/ras-commander-fast-p
 90 of 92 registered HEC-RAS 7.0.2 example plans pass (88 bitwise, 2 equivalent under
 a scoped allowlist), 11 of 11 `BaldEagleCrkMulti2D` one-core stock plans are
 equivalent on Windows, plus Klawitter `p01`, USGS Toro Negro Lower `p08` & Siletz `p08`,
-and FEMA eBFE Amite `WA2 p01` / `WA3 p01`. See [Plan pre-compute engine](native-engine.md#precompute-engine).
+and FEMA eBFE Amite `WA2 p01` / `WA3 p01`. See [Plan pre-compute engine](native-precompute-engine.md).
 
 ## How to read the table
 

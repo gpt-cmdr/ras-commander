@@ -161,7 +161,7 @@ finite-difference plans run in either CLI build.
   `RasValidate.compare_engines()` run the CLI default, oneMKL.
 - **Keep one thread.** fast-unsteady 0.1.1-exp adds `--threads N` for the SWE-ELM face loops;
   other routes run one worker. RAS Commander does not pass it. In the
-  [thread-scaling benchmark](../native-engine.md#unsteady-thread-scaling), every value above 1 was
+  [thread-scaling benchmark](../native-unsteady-engine.md#unsteady-thread-scaling), every value above 1 was
   slower on the qualified SWE-ELM plans (with bitwise-identical results), so one thread, the
   default, is the recommended setting.
 - **Put `mkl_rt.3.dll` (oneMKL 2026.1) on the `PATH`** of the Python process.

@@ -434,7 +434,7 @@ All 50 tested `(model, thread)` runs were `100%` cross-thread byte-deterministic
   post-stage time). 1D-only models (`latweir_1d`: `23 ms` internal vs `8.72 s` natively) are
   single-threaded.
 - **Full tables, bottlenecks & case-set notes:** See
-  [Native Rust Engines — Geometry preprocessing engine](../native-engine.md#preprocess-thread-scaling)
+  [Native Rust Engines — Geometry preprocessing engine](../native-preprocess-engine.md#preprocess-thread-scaling)
   and the engine repository's
   [2026-12-04 thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
 
