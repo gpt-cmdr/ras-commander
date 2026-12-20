@@ -597,18 +597,60 @@ its state before the attempt; otherwise the call fails.
 `hecras_geometry_preprocessor_ran`. The engine choice and any fallback are logged
 at INFO; a refusal under `"rust"` is logged at ERROR.
 
-### Known limitations of the engine selector
+### Shared geometry, resumes and recovery
 
-- **The shared-geometry check is not a lock.** Before the write, every plan
-  whose plan file names the geometry must be idle. A native HEC-RAS run of
-  another plan on the same geometry that starts after the check, while the
-  engine writes, is not blocked. Do not start other plans on the same
-  geometry while Rust preprocessing runs.
-- **A rejected run still leaves a complete native result.** When a run fails
-  with `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS
-  recomputed the tables itself and its plan HDF is a complete native result.
-  A later `compute_plan(..., skip_existing=True)` accepts that result. Use
-  `force_rerun=True` when the run must use the Rust tables.
+- **Geometry exclusion.** The Rust route holds an advisory lock on the
+  geometry, `<project>.ras-commander-g##.lock` beside the geometry text, from
+  the check that no plan on the geometry is running through the write-back.
+  `compute_plan()` holds it until its own launch. `RasCmdr.compute_plan()`,
+  `GeomPreprocessor.run_geometry_preprocessor()` and
+  `RasPreprocess.preprocess_plan()` hold the same lock until the HEC-RAS
+  process they launch is visible to that check. A launch waits for another
+  owner without a time limit, and logs the owner's name; `max_runtime` or
+  `max_wait` bounds the wait when you set it. Remote executors check the lock
+  before they stage a plan.
+- **Lock ownership.** The owner holds an operating-system byte-range lock, so
+  the lock also applies between computers that share a project folder, and the
+  operating system or file server releases it when the owner's process exits.
+  The lock file itself stays in the project folder, empty while no one holds
+  the lock. It does not block anything and does not need to be deleted. Where
+  the file system has no byte-range locks, `"rust"` fails, `"auto"` uses native
+  preprocessing, and native launches proceed with a warning.
+- **Limits of the lock.** The HEC-RAS GUI and other programs do not read it.
+  The check for running plans covers the local computer only: on a shared
+  folder, do not start Rust preprocessing while another computer runs a plan
+  on the same geometry.
+- **Resume after a rejected run.** `compute_plan()` fails with
+  `failure_stage="rust_preprocess_tables_recomputed"` when it cannot confirm
+  that HEC-RAS used the Rust tables. If HEC-RAS changed the tables or ran its
+  geometric preprocessor, it recomputed them, and the plan HDF was not computed
+  on the Rust tables. If the compute messages could not be read or the tables
+  could not be checked, the source of the tables is unknown. `failure_detail`
+  says which case applies. Each Rust run that reaches the post-run check
+  writes `<result>.ras-commander-preprocess.json`, which binds the outcome to the
+  result's SHA-256, modification time and size. A later
+  `compute_plan(..., skip_existing=True, preprocess_engine="rust")` reruns a
+  result whose record says HEC-RAS did not use the Rust tables. A result
+  without a record, or one that changed after its record was written, stays
+  eligible, and `"native"` and `"auto"` resumes are unchanged.
+- **Pre-attempt geometry backup.** `compute_plan(preprocess_engine="rust")`
+  keeps the writer's backup of the geometry HDF
+  (`<name>.<random>.pre-rust.bak`) until the post-run check proves HEC-RAS
+  used the Rust tables, then deletes it. A backup that cannot be deleted is
+  kept and reported, and the run still succeeds. When the run fails or is not
+  proved, the backup is kept, its path is in
+  `execution_details["preprocess_engine"]["geometry_backup"]` and
+  `failure_detail`, and it is never restored automatically.
+- **Geometry from project metadata.** The Rust write target is the geometry
+  HDF that `geom_df` records for the plan's live `Geom File=` reference. A
+  geometry that `geom_df` does not list (or lists twice), a recorded
+  `hdf_path` other than `<geometry text>.hdf`, or a different write target is
+  refused with reason `geometry-metadata-mismatch` (`"auto"` falls back to
+  native). The equivalence harness resolves geometry selectors the same way.
+- **Cleanup options.** With the Rust route, `run_geometry_preprocessor()`
+  honours `clear_messages` (stale compute messages of the plan are deleted
+  before the write) and treats `clear_geompre=True` as a native request:
+  `engine="rust"` raises `ValueError` and `"auto"` preprocesses natively.
 
 ### Plan run on the Rust tables, HEC-RAS 7.0.2 (2026-12-02)
 

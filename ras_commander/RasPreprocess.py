@@ -43,9 +43,20 @@ from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
 from .RasDialogWatchdog import _start_launch_dialog_watchdog
-from ._time_budget import deadline_after, describe_limit, validate_time_limit
+from ._time_budget import (
+    as_limit,
+    deadline_after,
+    describe_limit,
+    remaining_budget,
+    validate_time_limit,
+)
 from .RasPlan import RasPlan
 from .RasPrj import ras
+from ._geometry_exclusion import (
+    GeometryExclusionHeldError,
+    GeometryExclusionUnavailableError,
+    acquire_launch_gate,
+)
 from ._single_plan_project import (
     SinglePlanLaunchLifecycle,
     SinglePlanProjectError,
@@ -410,6 +421,36 @@ class RasPreprocess:
         return result
 
     @staticmethod
+    def _release_gate_when_visible(gate, launcher_pid: int) -> bool:
+        """Release a launch gate once the launcher has started HEC-RAS.
+
+        The owned launcher is a Python process, which the Rust route's process
+        inventory does not list. The gate therefore stays held until a process
+        that the inventory lists exists below the launcher. Without that proof
+        the gate is kept; the caller releases it when the launch has ended.
+        """
+        if gate is None or not gate.held:
+            return False
+        from ._process_inspection import _RAS_PROCESS_NAMES
+
+        try:
+            import psutil
+
+            children = psutil.Process(launcher_pid).children(recursive=True)
+        except Exception as exc:
+            logger.debug("Could not list the HEC-RAS launcher's processes: %s", exc)
+            return False
+        for child in children:
+            try:
+                name = child.name()
+            except Exception:
+                continue
+            if name.casefold() in _RAS_PROCESS_NAMES:
+                gate.release()
+                return True
+        return False
+
+    @staticmethod
     def _owned_dialog_blocking_reason(watchdog) -> Optional[str]:
         """Report an owned dialog that survived repeated dismissal scans."""
         if watchdog is None or not hasattr(watchdog, "blocking_dialogs"):
@@ -657,6 +698,47 @@ class RasPreprocess:
         if watchdog is not None:
             cleanup.callback(watchdog.stop)
 
+        # The geometry's advisory exclusion: never launch while the
+        # experimental Rust preprocessing route writes this geometry. It is
+        # taken before any project file changes and held until Ras.exe is
+        # visible to the Rust route's process inventory (see
+        # _release_gate_when_visible), or until this call returns.
+        launch_gate = None
+        try:
+            launch_gate = acquire_launch_gate(
+                project_folder, project_name, geometry_number,
+                owner="RasPreprocess.preprocess_plan",
+                purpose=f"preprocessing launch of plan {plan_num}",
+                wait=as_limit(remaining_budget(max_wait, time.time() - start_time)),
+            )
+        except (GeometryExclusionHeldError, GeometryExclusionUnavailableError) as e:
+            return make_result(
+                success=False,
+                plan_number=plan_num,
+                geometry_number=geometry_number,
+                timed_out=isinstance(e, GeometryExclusionHeldError),
+                error=f"Could not launch HEC-RAS preprocessing: {e}",
+                elapsed_seconds=time.time() - start_time,
+            )
+        launch_limit = max_wait
+        if launch_gate is not None:
+            cleanup.callback(launch_gate.release)
+            if max_wait is not None and launch_gate.waited_seconds:
+                # Waiting for another owner spends the caller's budget.
+                launch_limit = max_wait - launch_gate.waited_seconds
+                if launch_limit <= 0:
+                    return make_result(
+                        success=False,
+                        plan_number=plan_num,
+                        geometry_number=geometry_number,
+                        timed_out=True,
+                        error=(
+                            f"Preprocessing used its {describe_limit(max_wait)} waiting "
+                            f"for geometry g{geometry_number}; HEC-RAS was not launched"
+                        ),
+                        elapsed_seconds=time.time() - start_time,
+                    )
+
         # HEC-RAS 7.0.2+ computes the project's listed plans in order and
         # ignores the plan argument and Current Plan. Expose only the
         # requested plan for this owned launch; make_result and the enclosing
@@ -773,6 +855,12 @@ class RasPreprocess:
             artifacts = (tmp_hdf, b_file, x_file)
             captured_states = None
 
+            def supervise_direct_launch(process):
+                # Ras.exe itself is the launched process, so it is visible.
+                if launch_gate is not None:
+                    launch_gate.release()
+                return launch_dialog_probe(process, direct_ras_launch=True)
+
             def capture(deadline, cancelled=None):
                 nonlocal captured_states
                 hashes, captured_states = RasPreprocess._hash_solver_creation_handoff(
@@ -783,8 +871,8 @@ class RasPreprocess:
             try:
                 debug_stop = debug_run.run(
                     compute_command_line, str(ras_exe), str(project_folder),
-                    deadline_after(time.monotonic(), max_wait),
-                    lambda process: launch_dialog_probe(process, direct_ras_launch=True),
+                    deadline_after(time.monotonic(), launch_limit),
+                    supervise_direct_launch,
                     capture,
                 )
             except OSError as exc:
@@ -905,6 +993,7 @@ class RasPreprocess:
             gridded_stability_state: Dict[str, object] = {}
 
             def blocking_condition() -> Optional[str]:
+                RasPreprocess._release_gate_when_visible(launch_gate, process.pid)
                 return dialog_condition() or (
                     RasPreprocess._enumeration_failure_reason(
                         gridded_stability_state
@@ -957,7 +1046,7 @@ class RasPreprocess:
                 plan_number=plan_num,
                 project_name=project_name,
                 signal_string="Starting Unsteady Flow Computations",
-                max_wait_seconds=max_wait,
+                max_wait_seconds=launch_limit,
                 blocking_condition=blocking_condition,
                 alternate_signal_condition=alternate_signal_condition,
                 alternate_signal_description=alternate_signal_description,

@@ -220,6 +220,24 @@ def test_parallel_calls_agree_on_one_projection(small):
     assert small.project_crs == f"EPSG:{_epsg(prj)}"
 
 
+def test_projection_path_is_checked_while_no_other_call_is_writing(small, monkeypatch):
+    # On Windows, resolving a file that another call is creating can look like a
+    # path outside the project, so the check must hold the update lock.
+    from ras_commander.geom.GeomProjection import GeomProjection
+
+    lock = sys.modules["ras_commander.RasMap"]._PROJECT_PROJECTION_LOCK
+    check = GeomProjection._destination_projection_path
+    held = []
+
+    def record(*args, **kwargs):
+        held.append(lock.locked())
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(GeomProjection, "_destination_projection_path", staticmethod(record))
+    _set(small)
+    assert held == [True]
+
+
 @pytest.fixture(scope="module")
 def chippewa_source(tmp_path_factory):
     from ras_commander import RasExamples
