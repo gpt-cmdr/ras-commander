@@ -181,13 +181,10 @@ pip install rasterio pyproj
 ### DSS File Operations
 
 `pip install ras-commander` includes the native DSS engine
-(`ras-commander-fast-dss`) on CPython for Windows x64 and Linux x86_64 and aarch64.
-DSS reads and writes then need no Java: the default `RasDss` backend (`auto`) uses the
-engine wherever it is installed. Where it is not, `auto` uses Java and logs a warning.
-
-The current engine release, 0.2.0, has no macOS wheels; 0.3.0 is planned to have them,
-for arm64 and x86_64. Until then, on macOS use Java, or install the earlier 0.1.3 wheels
-with `pip install ras-commander-fast-dss==0.1.3`.
+(`ras-commander-fast-dss`) on CPython for Windows x64, Linux x86_64 and
+aarch64, and macOS arm64 and x86_64. DSS reads and writes then need no Java: the
+default `RasDss` backend (`auto`) uses the engine wherever it is installed. Where
+it is not, `auto` uses Java and logs a warning.
 
 !!! warning "Behaviour change: native DSS by default"
     Earlier releases read and wrote DSS through HEC Monolith (Java) by default. To

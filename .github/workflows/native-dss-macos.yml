@@ -1,8 +1,8 @@
 name: Native DSS engine (macOS, manual)
 
 # GitHub-hosted macOS leg of native-dss.yml (the "default" leg: no backend set, plain
-# install), on Apple silicon and Intel. ras-commander-fast-dss 0.2.0 has no macOS
-# wheels; 0.3.0 is the first release after it planned to have them. This workflow
+# install), on Apple silicon and Intel. ras-commander-fast-dss has macOS wheels for
+# both from 0.3.0, the lowest release ras-commander requests. This workflow
 # has no automatic trigger: it runs only from a manual dispatch with include_macos
 # set to true (off by default), and only after the maintainer approves that specific
 # run. A dispatch with the default input skips the jobs. An approved run fails if

@@ -149,13 +149,14 @@ This file is the canonical local instruction file for `ras_commander/dss/`.
 ## Dependency Rules
 
 - `pyjnius` and Java are optional runtime prerequisites and should fail with clear installation guidance when missing.
-- `ras_commander_fast_dss` (distribution `ras-commander-fast-dss`) is a core
-  dependency, with a marker limited to the CPython abi3 wheel platforms (Windows AMD64,
-  Linux x86_64/aarch64). Release 0.2.0 has no macOS wheels, so `setup.py` requests
-  `>=0.1.3,<0.3` without macOS. When 0.3.0 is on PyPI with macOS wheels, set
-  `FAST_DSS_MACOS_WHEELS_PUBLISHED = True` there: the floor becomes `>=0.3.0,<0.4` and
-  macOS arm64/x86_64 join the marker. Elsewhere `auto` selects
-  `java`. The `dss`, `dss-native` and `all` extras repeat the requirement. `RasDss.repair` wraps the
+- `setup.py` also requests the engine as a core dependency, because `auto` (the default)
+  uses it. Where it is not installed, `auto` selects `java`.
+- `ras_commander_fast_dss` (distribution `ras-commander-fast-dss`, on PyPI from
+  0.1.0) is requested by `setup.py` as `ras-commander-fast-dss>=0.3.0,<0.4` in the
+  `dss`, `dss-native` and `all` extras, with a marker limited to the published
+  CPython abi3 wheel platforms (Windows AMD64, Linux x86_64/aarch64 and, from 0.3.0,
+  macOS arm64/x86_64); never make
+  it a core dependency while `java` is the default. `RasDss.repair` wraps the
   engine's `repair` (gated on the `repair_copy_out` feature, on every backend).
   The `dss-native` extra also keeps pydsstools for
   `write_precip_grid_arrays` on the `java` backend. `native` without it raises `ImportError`. `shadow` without it

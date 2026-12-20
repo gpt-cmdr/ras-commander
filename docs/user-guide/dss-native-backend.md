@@ -10,7 +10,7 @@ the engine is installed and ready, and `java` elsewhere.
 !!! warning "Behaviour change: native is the default"
     From this release `RasDss.backend` defaults to `auto`, which selects `native`
     when `ras-commander-fast-dss` 0.1.3 or later is installed (it is a default dependency on
-    Windows x64 and Linux x86_64/aarch64; for macOS see
+    Windows x64, Linux x86_64/aarch64 and macOS arm64/x86_64; see
     [Installing](#installing-ras-commander-fast-dss)). Results differ from the Java
     path only as listed on this page: missing values are `NaN`, `start_date` and
     `end_date` are honored, errors are typed, and some input the Java path
@@ -73,7 +73,7 @@ the reason: `native` at INFO, the `java` fallback at WARNING, because results th
 from the native ones:
 
 ```text
-INFO     DSS backend: native (ras-commander-fast-dss 0.2.0)
+INFO     DSS backend: native (ras-commander-fast-dss 0.3.0)
 WARNING  DSS backend: java (ras-commander-fast-dss is not installed or failed to load). ...
 ```
 
@@ -92,7 +92,7 @@ to `native`. `RasDss.shutdown_jvm()` is a silent no-op under `auto`.
 ## Installing ras-commander-fast-dss
 
 `ras-commander-fast-dss` (import name `ras_commander_fast_dss`) is the engine of
-the native backend and a core dependency of ras-commander. The current release is 0.2.0
+the native backend. The current release is 0.3.0
 ([pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/);
 source: [gpt-cmdr/ras-commander-fast-dss](https://github.com/gpt-cmdr/ras-commander-fast-dss)).
 
@@ -101,12 +101,12 @@ pip install ras-commander             # includes ras-commander-fast-dss where wh
 pip install "ras-commander[dss]"      # adds pyjnius for the java and shadow backends
 ```
 
-`ras-commander` requests it on CPython for Windows x64 and Linux x86_64 and aarch64.
-Elsewhere it is not requested and `auto` selects `java` unless you install it yourself.
-Release 0.2.0 has no macOS wheels; 0.3.0 is planned to have them for arm64 and x86_64,
-and ras-commander will request it on macOS from that release. Until then
-`pip install ras-commander-fast-dss==0.1.3` installs the earlier macOS wheels (see
-[Installation](../native-engine.md#dss-installation)).
+The `dss`, `dss-native` and `all` extras request `ras-commander-fast-dss>=0.3.0,<0.4`
+on the platforms with published wheels: CPython on Windows x64, Linux x86_64 and
+aarch64, and macOS arm64 and x86_64
+(see [Installation](../native-engine.md#dss-installation)). Elsewhere, build it with
+`pip install ras-commander-fast-dss` and a Rust toolchain. Installing it does
+not change a backend you selected explicitly.
 
 If `ras-commander-fast-dss` is not installed:
 

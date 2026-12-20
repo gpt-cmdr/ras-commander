@@ -21,15 +21,12 @@ FAST_HDF_WHEEL_MARKER = (
     ' or (platform_system == "Linux" and platform_machine == "x86_64")'
     ' or (platform_system == "Darwin" and platform_machine == "arm64"))'
 )
-# The native DSS engine (FAST-DSS) is a default dependency: RasDss.backend "auto"
-# (the default) uses it when it is installed and ready, otherwise the Java backend.
-# It is published as abi3 wheels for CPython 3.10+ on Windows x64 and Linux
-# x86_64/aarch64 (manylinux and musllinux). The marker keeps pip from compiling the
-# Rust source distribution elsewhere (Windows ARM64, PyPy).
-# TODO before this is released: 0.2.0 has no macOS wheels; 0.3.0 is planned as the next
-# release that does. Once it is on PyPI, set FAST_DSS_MACOS_WHEELS_PUBLISHED = True:
-# the requirement becomes >=0.3.0,<0.4 and the marker includes macOS.
-FAST_DSS_MACOS_WHEELS_PUBLISHED = False
+# The native DSS engine (FAST-DSS) is published as abi3 wheels for CPython 3.10+ on
+# Windows x64, Linux x86_64/aarch64 (manylinux and musllinux) and, from 0.3.0, macOS
+# arm64/x86_64. The marker keeps pip from compiling the Rust source distribution
+# elsewhere (Windows ARM64, PyPy). 0.3.0 is also the first release with
+# write_batch(mode="replace").
+FAST_DSS_MACOS_WHEELS_PUBLISHED = True
 FAST_DSS_REQUIREMENT = ('ras-commander-fast-dss>=0.3.0,<0.4' if FAST_DSS_MACOS_WHEELS_PUBLISHED
                         else 'ras-commander-fast-dss>=0.1.3,<0.3')
 # taudem-fast (Rust TauDEM) is RasTauDem's default engine. Its wheels carry the
@@ -70,6 +67,8 @@ CORE_DEPENDENCIES = [
     'pandas',
     f'{FAST_HDF_REQUIREMENT}; {FAST_HDF_WHEEL_MARKER}',
     f'{TAUDEM_FAST_REQUIREMENT}; {FAST_MAP_WHEEL_MARKER}',
+    # RasDss.backend "auto" (the default) uses FAST-DSS when it is installed and ready,
+    # otherwise the Java backend.
     FAST_DSS_DEPENDENCY,
 ]
 

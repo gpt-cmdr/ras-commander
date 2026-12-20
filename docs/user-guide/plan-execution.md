@@ -1071,6 +1071,15 @@ Run from an interactive Windows session if a user needs to dismiss dialogs.
 For `compute_plan()`, use `max_runtime` to bound the wait if a dialog still
 blocks HEC-RAS.
 
+Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
+that the geometry preprocessor will be rerun to create the internal bridge
+curves. Pass `acknowledge_bridge_reprocess=True` to `compute_plan()`,
+`compute_parallel()`, `compute_test_mode()`, or `preprocess_plan()` to
+acknowledge that notice explicitly. For the three compute methods, each plan's
+`execution_details["bridge_reprocess_acknowledgement"]` records whether the
+notice appeared and was acknowledged. In a non-interactive session, these plans
+are still refused before launch with `LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE`.
+
 ## Error Handling
 
 ```python

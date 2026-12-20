@@ -1,9 +1,9 @@
 """CI guards for the native DSS engine job (.github/workflows/native-dss.yml).
 
-``python scripts/ci/native_dss_ci_guard.py engine [--expect-backend NAME]``
-    Fails unless ras-commander-fast-dss is installed at 0.1.3 or later (below 0.4),
-    imports, advertises the features the wrappers use, and RasDss reports it. With
-    --expect-backend, RasDss.get_backend() must also return NAME. ``auto`` (the default
+``python scripts/ci/native_dss_ci_guard.py engine``
+    Fails unless ras-commander-fast-dss is installed at 0.3.0 or later (below 0.4),
+    imports, advertises the features the wrappers use, and RasDss reports it.
+    With ``--expect-backend NAME``, RasDss.get_backend() must also return NAME. ``auto`` (the default
     leg) expects what the automatic default must select: ``native`` when the engine's
     own ``__version__`` is a release of at least 0.1.3, otherwise ``java``.
 
@@ -56,16 +56,10 @@ def _version_tuple(text: str):
     return tuple(int(part) for part in text.split(".")[:3])
 
 
-#: Installed distributions the job accepts: both states of the requirement in setup.py
-#: (>=0.1.3,<0.3 until a release after 0.2.0 has macOS wheels, then >=0.3.0,<0.4).
-INSTALLABLE = ((0, 1, 3), (0, 4, 0))
-
-
 def check_engine(expect_backend=None) -> int:
     version = importlib.metadata.version("ras-commander-fast-dss")
-    low, high = INSTALLABLE
-    if not low <= _version_tuple(version) < high:
-        print(f"ras-commander-fast-dss {version} is outside >=0.1.3,<0.4")
+    if not (0, 3, 0) <= _version_tuple(version) < (0, 4, 0):
+        print(f"ras-commander-fast-dss {version} is outside >=0.3.0,<0.4")
         return 1
     import ras_commander_fast_dss as engine
     from ras_commander import RasDss

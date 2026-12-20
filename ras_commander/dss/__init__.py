@@ -22,7 +22,7 @@ Backends:
 Dependencies:
     Native backend:
         - ras-commander-fast-dss: a default dependency on CPython for Windows x64,
-          and Linux x86_64/aarch64 (macOS arm64/x86_64 from 0.3.0)
+          Linux x86_64/aarch64 and macOS arm64/x86_64
 
     Java backend (lazy loaded):
         - pyjnius: pip install pyjnius (or the dss extra)

@@ -9,62 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
-- **Behaviour change: the native DSS engine is the default backend.** `RasDss.backend`
-  now defaults to `"auto"`: `native` when `ras-commander-fast-dss` 0.1.3 or later is
-  installed and provides the features the default needs, otherwise `java`. The first DSS
-  call logs the choice once: `native` at INFO, the `java` fallback at WARNING with the
-  reason, the install command and the difference in missing values. Under `native`:
-    - missing time-series values are `NaN` instead of -3.4028235e38. Replace tests for
-      that number with `pandas.isna()`. Under `auto`, the first read that returns missing
-      values says so once at INFO;
-    - `start_date` and `end_date` are honored, errors are typed, and `get_catalog` on a
-      missing file raises `FileNotFoundError` instead of creating it;
-    - input that the Java path truncated or stored unreadably is refused.
-
-  Every difference is listed in
-  [DSS Read and Write Backends](../user-guide/dss-native-backend.md). **To keep Java,**
-  set `RasDss.backend = "java"` or the environment variable
-  `RAS_COMMANDER_DSS_BACKEND=java`, and install `ras-commander[dss]` (pyjnius) with
-  Java 8+. An explicit `java`, `native` or `shadow` is never overridden, and a call that
-  runs on `native` never falls back to Java.
-
-- **`ras-commander-fast-dss` is a core dependency** on CPython for Windows x64 and Linux
-  x86_64/aarch64. It requires only NumPy and pandas; the default install does not pin
-  NumPy below 2. Engine release 0.2.0 has no macOS wheels, so macOS is not requested yet;
-  0.3.0 is planned to have them.
-
-- **Java-route DSS6 grid writes no longer lose data.** HEC Monolith stored two kinds of
-  DSS6 grid with every cell missing and reported success. `write_grid_timeseries` on
-  `java` now refuses an uncompressed DSS6 grid with `DssUnsupportedRecordError`, whether
-  given as `compression="NONE"` or as HEC's numeric code 0 or 1. When it writes into an
-  existing DSS6 file without `dss_version`, it applies the scale and base that Monolith
-  needs, also for the numeric code 101001. Rewrite affected grids from their source; the
-  native route raises `DssFormatError` for them.
-
-- **Native DSS6 grid writes name the Java scale/base convention.** Under `native`,
-  `compression_base=100` with `compression_scale_factor=0` raises a `ValueError` that
-  explains the Java route's swapped DSS6 convention; the values are never reinterpreted.
-
-- **Behaviour change: time-series writes refuse times HEC-DSS would move, on every
-  backend.** `write_timeseries` and `write_timeseries_from_dataframe` check a regular
-  series before any write: fixed intervals need a constant step; week, month,
-  semi-month, tri-month and year intervals must follow HEC-DSS's calendar placement
-  (single values included); DSS6 yearly series from a leap year after 2 March are
-  refused for DSS6. HEC Monolith stored such values at other times and reported success.
-  The message names the value, where HEC would store it and what works. See
-  [Time placement](../user-guide/dss-native-backend.md#time-placement).
-
-- **Behaviour change for Java-only installs: calendar times need the engine.** When the
-  placement of week, month, semi-month, tri-month or year times cannot be qualified (no
-  `ras-commander-fast-dss`, an engine too old to probe, or a failed probe), the write
-  raises `DssCapabilityError` before the file is touched, naming the cause and the fix.
-  Pass `allow_unverified_calendar_times=True` to write such times unchecked, with a
-  WARNING. Minute, hour and day intervals and irregular series are unaffected.
-
-- `RasDss.get_capabilities().attrs` adds `backend_source`, `auto_backend` and
-  `default_backend_reason`. `RasDss.shutdown_jvm()` is a silent no-op under `auto` on the
-  native engine. `ras_commander.usgs` logs the geometry HDF file name at INFO and its
-  full path at DEBUG.
+- **Copied projects keep the source project's `ras_version`.**
+  `compute_plan(dest_folder=...)`, `compute_test_mode()`, `compute_parallel()`
+  workers, fast-unsteady copies, permutation batches, local workers and 1D
+  breakouts opened the copy from the executable path alone, so the version
+  given to `init_ras_project()` was lost or replaced by that path. When the
+  path does not name a release, `compute_test_mode()` could not choose a result
+  format and computed no plans.
 
 - **`compute_plan()` reports why HEC-RAS stopped while preparing a plan.**
   When RasProcess fails while writing the geometry or event conditions, for
@@ -102,12 +53,73 @@ alone does not identify a development checkout.
   checks stubs inside the area or on its boundary. Other malformed
   rows still fail the audit when their area cannot be determined.
 
+- **`RasMap.set_project_projection()` sets the RAS Mapper projection.** It
+  writes an ESRI `.prj` inside the project, points the `.rasmap` at it, and
+  refreshes `rasmap_df` and `project_crs`. HEC-RAS needs this projection for
+  spatial inputs such as gridded precipitation. Geometry is not transformed.
+
 - **The Controller watchdog no longer refuses a run on a loaded host.**
   `RasControl.run_plan(use_watchdog=True)` gave the watchdog process 5 s to
   start and identify itself, and otherwise did not start the computation. It
   now waits until the watchdog identifies itself or exits, within
   `max_runtime`. A watchdog that exits early is reported at once with its exit
   status.
+
+- **Behaviour change: the native DSS engine is the default backend.** `RasDss.backend`
+  now defaults to `"auto"`: `native` when `ras-commander-fast-dss` 0.1.3 or later is
+  installed and provides the features the default needs, otherwise `java`. The first DSS
+  call logs the choice once: `native` at INFO, the `java` fallback at WARNING with the
+  reason, the install command and the difference in missing values. Under `native`:
+    - missing time-series values are `NaN` instead of -3.4028235e38. Replace tests for
+      that number with `pandas.isna()`. Under `auto`, the first read that returns missing
+      values says so once at INFO;
+    - `start_date` and `end_date` are honored, errors are typed, and `get_catalog` on a
+      missing file raises `FileNotFoundError` instead of creating it;
+    - input that the Java path truncated or stored unreadably is refused.
+
+  Every difference is listed in
+  [DSS Read and Write Backends](../user-guide/dss-native-backend.md). **To keep Java,**
+  set `RasDss.backend = "java"` or the environment variable
+  `RAS_COMMANDER_DSS_BACKEND=java`, and install `ras-commander[dss]` (pyjnius) with
+  Java 8+. An explicit `java`, `native` or `shadow` is never overridden, and a call that
+  runs on `native` never falls back to Java.
+
+- **`ras-commander-fast-dss>=0.3.0,<0.4` is a core dependency** on CPython for Windows
+  x64, Linux x86_64/aarch64 and macOS arm64/x86_64. It requires only NumPy and pandas;
+  the default install does not pin NumPy below 2. 0.3.0 adds the macOS wheels.
+
+- **Java-route DSS6 grid writes no longer lose data.** HEC Monolith stored two kinds of
+  DSS6 grid with every cell missing and reported success. `write_grid_timeseries` on
+  `java` now refuses an uncompressed DSS6 grid with `DssUnsupportedRecordError`, whether
+  given as `compression="NONE"` or as HEC's numeric code 0 or 1. When it writes into an
+  existing DSS6 file without `dss_version`, it applies the scale and base that Monolith
+  needs, also for the numeric code 101001. Rewrite affected grids from their source; the
+  native route raises `DssFormatError` for them.
+
+- **Native DSS6 grid writes name the Java scale/base convention.** Under `native`,
+  `compression_base=100` with `compression_scale_factor=0` raises a `ValueError` that
+  explains the Java route's swapped DSS6 convention; the values are never reinterpreted.
+
+- **Behaviour change: time-series writes refuse times HEC-DSS would move, on every
+  backend.** `write_timeseries` and `write_timeseries_from_dataframe` check a regular
+  series before any write: fixed intervals need a constant step; week, month,
+  semi-month, tri-month and year intervals must follow HEC-DSS's calendar placement
+  (single values included); DSS6 yearly series from a leap year after 2 March are
+  refused for DSS6. HEC Monolith stored such values at other times and reported success.
+  The message names the value, where HEC would store it and what works. See
+  [Time placement](../user-guide/dss-native-backend.md#time-placement).
+
+- **Behaviour change for Java-only installs: calendar times need the engine.** When the
+  placement of week, month, semi-month, tri-month or year times cannot be qualified (no
+  `ras-commander-fast-dss`, an engine too old to probe, or a failed probe), the write
+  raises `DssCapabilityError` before the file is touched, naming the cause and the fix.
+  Pass `allow_unverified_calendar_times=True` to write such times unchecked, with a
+  WARNING. Minute, hour and day intervals and irregular series are unaffected.
+
+- `RasDss.get_capabilities().attrs` adds `backend_source`, `auto_backend` and
+  `default_backend_reason`. `RasDss.shutdown_jvm()` is a silent no-op under `auto` on the
+  native engine. `ras_commander.usgs` logs the geometry HDF file name at INFO and its
+  full path at DEBUG.
 
 ### 0.127.0 — 2026-12-14
 

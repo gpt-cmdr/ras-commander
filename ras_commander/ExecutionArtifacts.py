@@ -500,6 +500,31 @@ def remove_plan_execution_artifacts(
     )
 
 
+# A folder name that is wholly a HEC-RAS version, e.g. "6.6", "7.0.2" or
+# "6.7 Beta 5".
+_VERSION_FOLDER = re.compile(
+    r"\d{1,2}\.\d{1,2}(?:\.\d{1,2})?(?: Beta \d+)?", re.IGNORECASE
+)
+
+
+def _executable_version_major(executable: object) -> Optional[int]:
+    """Return the major version named by the folders of a ``Ras.exe`` path.
+
+    The executable's own folder may carry the version anywhere in its name.
+    A folder above it counts only when its whole name is a version, because
+    unrelated folders such as ``hecras-0.2.5`` also contain version-like text.
+    The nearest folder wins.
+    """
+    parent = Path(str(executable)).parent
+    major = program_version_major(parent.name)
+    if major is not None:
+        return major
+    for folder in reversed(parent.parts[:-1]):
+        if _VERSION_FOLDER.fullmatch(folder):
+            return program_version_major(folder)
+    return None
+
+
 def infer_execution_result_format(ras_object: RasPrj) -> ResultFormat:
     """Resolve the output family from the actual configured execution engine.
 
@@ -507,15 +532,14 @@ def infer_execution_result_format(ras_object: RasPrj) -> ResultFormat:
     permanent deletion of the opposing result family before computation.
     """
     configured_version = getattr(ras_object, "ras_version", None)
-    configured_major = program_version_major(configured_version)
+    # ``init_ras_project`` stores the caller's value, which may be a Ras.exe path.
+    configured_major = (
+        _executable_version_major(configured_version)
+        if str(configured_version).strip().lower().endswith(".exe")
+        else program_version_major(configured_version)
+    )
     executable = getattr(ras_object, "ras_exe_path", None)
-    executable_major = None
-    if executable:
-        path = Path(str(executable))
-        for part in reversed(path.parts[:-1]):
-            executable_major = program_version_major(part)
-            if executable_major is not None:
-                break
+    executable_major = _executable_version_major(executable) if executable else None
 
     configured_format = (
         None

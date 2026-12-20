@@ -1331,7 +1331,7 @@ imports, reports a `__version__` that is a final release of at least 0.1.3, prov
 the writers and lists the features `grid_srs_monolith_parity`, `write_sync_modes` and
 `repair_copy_out` in `FEATURES`. Otherwise it selects `java`. The first DSS call logs
 the choice once: at INFO for `native` (`DSS backend: native (ras-commander-fast-dss
-0.2.0)`), at WARNING for the `java` fallback, with the reason, the install command and
+0.3.0)`), at WARNING for the `java` fallback, with the reason, the install command and
 the main difference in results (Java returns missing time-series values as
 -3.4028235e38 instead of `NaN`). A broken wheel counts as absent. A call that runs on
 `native` never falls back to Java, whatever it raises.
@@ -1519,7 +1519,7 @@ HEC-RAS is run only through RAS Commander's APIs.
 ### Installation {#dss-installation}
 
 !!! note "Published on PyPI"
-    The current release of `ras-commander-fast-dss` is **0.2.0**:
+    The current release of `ras-commander-fast-dss` is **0.3.0**:
     [pypi.org/project/ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/)
     ([changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)).
     The source is the public repository
@@ -1530,26 +1530,25 @@ HEC-RAS is run only through RAS Commander's APIs.
 pip install ras-commander-fast-dss
 ```
 
-`pip install ras-commander` installs it: the package is a core dependency on CPython for
-Windows x64 and Linux x86_64 and aarch64. The extras add the Java route and pydsstools:
+`pip install ras-commander` already includes it, as a core dependency on CPython
+wherever a wheel exists. You can also install it on its own, as above,
+or install it with the DSS extras, which request
+`ras-commander-fast-dss>=0.3.0,<0.4`:
 
 ```bash
 pip install "ras-commander[dss]"          # + pyjnius, for the java and shadow backends
 pip install "ras-commander[dss-native]"   # + pydsstools, affine, pyproj
 ```
 
-Wheels (abi3, CPython 3.10 and later) are published for Windows x64 and for
-Linux x86_64 and aarch64 (manylinux and musllinux).
+Wheels (abi3, CPython 3.10 and later) are published for Windows x64, for Linux
+x86_64 and aarch64 (manylinux and musllinux) and, from 0.3.0, for macOS arm64
+and x86_64. ras-commander requests the engine only on those platforms. On any
+other platform or interpreter (Windows ARM64, PyPy),
+`pip install ras-commander-fast-dss` builds it from the source distribution,
+which needs a Rust toolchain; installing ras-commander or its DSS extras never
+starts a Rust build.
 
-**macOS.** Release 0.2.0 has no macOS wheels; 0.3.0 is planned to have them for arm64
-and x86_64, and ras-commander will request the engine on macOS from that release. Until
-then `auto` selects `java` on macOS unless you install the engine yourself, either the
-earlier 0.1.3 wheels (`pip install ras-commander-fast-dss==0.1.3`) or a build of the
-source distribution, which needs a Rust toolchain.
-
-On any other platform or interpreter (Windows ARM64, PyPy) ras-commander does not request
-the engine, so installing ras-commander never starts a Rust build; `auto` selects `java`
-there.
+Where the engine is not installed, `auto` selects `java`.
 
 pydsstools 3.1.0 requires NumPy below 2 on CPython 3.10 to 3.12. It is only in the
 opt-in `dss-native` extra (used by `write_precip_grid_arrays` under `java`), so the
