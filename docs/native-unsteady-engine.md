@@ -101,17 +101,19 @@ entry; native 8-core exclusive node vs. GTX 1660 Ti 6 GB for GPU runs):
 
 | Plan | Configuration | 0.3.0-exp wall | × HEC-RAS 1c / 8c | 0.2.0-exp wall | Native HEC-RAS 1c / 8c | WSE envelope vs. HEC-RAS |
 |---|---|---:|---:|---:|---:|---:|
-| 980k cells, 3 h (628 steps) | `--solver faer --threads 8` (CPU) | **372.8 s** | **11.9× / 2.83×** | 646.6 s | 4,422.4 s / 1,056.1 s | 0.014 ft |
-| 980k cells, 3 h (628 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **185.3 s** | **23.9× / 5.70×** | 195.9 s | 4,422.4 s / 1,056.1 s | 0.015 ft |
+| 980k cells, 3 h (628 steps) | `--solver faer --threads 8` (CPU) | **372.8 s** | **11.9× / 2.83×** | 646.6 s | 4,422.4 s / 1,056.1 s | 0.014 ft (not L2) |
+| 980k cells, 3 h (628 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **185.3 s** | **23.9× / 5.70×** | 195.9 s | 4,422.4 s / 1,056.1 s | 0.015 ft env / 0.590 ft max series (0.029 ft vs. CPU; not L2) |
 | 292k cells, 6 h (480 steps) | `--solver faer --threads 8` (CPU) | **45.8 s** | **5.41× / 1.88×** | 71.4 s | 248.0 s / 86.0 s | 0.0007 ft |
-| 292k cells, 6 h (480 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8 s** | **7.13× / 2.47×** | 40.4 s | 248.0 s / 86.0 s | 0.0006 ft |
+| 292k cells, 6 h (480 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8 s** | **7.13× / 2.47×** | 40.4 s | 248.0 s / 86.0 s | 0.0006 ft env / 0.0012 ft max series |
 
 These two rows compare **different anonymous watersheds and simulation windows** (292k cells / 480
 steps vs. 980k cells / 628 steps), so they report measured end-to-end speedups rather than a
-controlled single-watershed mesh-refinement sweep. Across those two production-scale plans,
-`gpu-amg-vram` delivers **7.13×** 1-core / **2.47×** 8-core HEC-RAS on the 292k-cell plan and
-**23.9×** 1-core / **5.70×** 8-core HEC-RAS on the 980k-cell plan while holding
-`0.0006–0.015 ft` WSE envelope continuity (`0.0012 ft` max series delta on 292k). For the
+controlled single-watershed mesh-refinement sweep. On the 292k-cell plan, `gpu-amg-vram` reaches
+**7.13×** 1-core / **2.47×** 8-core HEC-RAS within `0.0012 ft` max WSE (`0.0006 ft` envelope); on
+the 980k-cell plan it reaches **23.9×** 1-core / **5.70×** 8-core HEC-RAS with a `0.015 ft` WSE
+envelope (`0.029 ft` envelope vs. CPU `faer` 8c, and `0.590 ft` largest instantaneous WSE delta
+at isolated cycling cells — **not at L2 parity**; see
+[docs/gpu-dw-vram.md](https://rascommander.info/fastunsteady/gpu-dw-vram/)). For the
 architectural complexity analysis and per-phase solver breakdowns behind linear `O(N)` scaling,
 see the [FloodProofs preprint](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)
 and the engine's [GPU benchmark reports](https://rascommander.info/fastunsteady/benchmarks/2026-12-17-gpu-wave5/).
@@ -127,14 +129,16 @@ Single-area 2D SWE-ELM and SWE-LIA plans can step in VRAM via
 |---|---:|---:|---:|---:|---|
 | OB-Ref SWE-ELM with rain, first 0.5 h (released build) | 252,000 | 122.30 | **20.86** | **5.86×** | No native run yet (ungraded); 0.0022 ft max WSE envelope vs. 8-core CPU |
 | BaldEagle p19, breach disabled, 72 h | 4,026 | 81.70 | **75.97** | **1.08×** | **L2** vs. HEC-RAS 7.0.2 (0.0066 ft max WSE, 0 wet/dry) |
-| Chippewa SWE-LIA / SWE-ELM (fixed 20 s / Courant) | 433 | 0.41 / 0.62 | 1.22 / 1.68 | 0.34× / 0.37× | **L2** vs. HEC-RAS 7.0.2 (small meshes stay faster on CPU) |
+| Chippewa SWE-LIA / SWE-ELM (fixed 20 s / Courant) | 433 | 0.41 / 0.62 | 1.22 / 1.68 | 0.34× / 0.37× | **L2** vs. HEC-RAS 7.0.2 (433-cell Chippewa plans stay faster on CPU) |
 
 ### Concurrent & multi-GPU storm ensembles (`solve-ensemble`, 0.3.0-exp)
 
 `fast-unsteady solve-ensemble` shares one host copy of the plan and reference-counted static mesh
-arrays per CUDA device, spreading concurrent storms across visible GPUs (`--gpu-devices auto`).
-Every storm is **bitwise identical** to running that storm alone (GTX 1660 Ti 6 GB, 8 host CPUs;
-see [GPU DW VRAM docs](https://rascommander.info/fastunsteady/gpu-dw-vram/)):
+arrays per CUDA device. On one card (GTX 1660 Ti 6 GB, 8 host CPUs; see
+[GPU DW VRAM docs](https://rascommander.info/fastunsteady/gpu-dw-vram/)), every concurrent storm
+is **bitwise identical** to running that storm alone. Spreading storms across several cards
+(`--gpu-devices auto`) is implemented and unit-tested with simulated devices, but has not yet been
+tested or timed on real multi-card hardware:
 
 | Mesh, window | Concurrent storms | Throughput (storms/h) | Device VRAM | Host RSS (shared plan) | Parity vs. solo run |
 |---|---:|---:|---:|---:|---|
