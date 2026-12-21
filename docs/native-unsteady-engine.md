@@ -102,11 +102,15 @@ entry; native 8-core exclusive node vs. GTX 1660 Ti 6 GB for GPU runs):
 | 292k cells, 6 h (480 steps) | `--solver faer --threads 8` (CPU) | **45.8 s** | **5.41× / 1.88×** | 71.4 s | 248.0 s / 86.0 s | 0.0007 ft |
 | 292k cells, 6 h (480 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8 s** | **7.13× / 2.47×** | 40.4 s | 248.0 s / 86.0 s | 0.0006 ft |
 
-Notice the scaling curve across the 3.35× cell jump from 292k to 980k cells: native one-core
-HEC-RAS slows by **17.8×** (248.0 s → 4,422.4 s even on a shorter 3 h window) due to sparse direct
-factorization fill-in, whereas `gpu-amg-vram` scales near-linearly per cell-step and widens its
-advantage from **7.13×** (292k) to **23.9×** 1-core / **5.70×** 8-core HEC-RAS (980k) while
-holding `0.0006–0.015 ft` WSE envelope continuity (`0.0012 ft` max series delta on 292k).
+These two rows compare **different anonymous watersheds and simulation windows** (292k cells / 480
+steps vs. 980k cells / 628 steps), so they report measured end-to-end speedups rather than a
+controlled single-watershed mesh-refinement sweep. Across those two production-scale plans,
+`gpu-amg-vram` delivers **7.13×** 1-core / **2.47×** 8-core HEC-RAS on the 292k-cell plan and
+**23.9×** 1-core / **5.70×** 8-core HEC-RAS on the 980k-cell plan while holding
+`0.0006–0.015 ft` WSE envelope continuity (`0.0012 ft` max series delta on 292k). For the
+architectural complexity analysis and per-phase solver breakdowns behind linear `O(N)` scaling,
+see the [FloodProofs preprint](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)
+and the engine's [GPU benchmark reports](https://rascommander.info/fastunsteady/benchmarks/2026-12-17-gpu-wave5/).
 
 ### VRAM-resident GPU SWE-ELM / SWE-LIA (0.3.0-exp, opt-in)
 
@@ -199,7 +203,17 @@ record on every run and logs each entry. A run succeeds only when every listed o
 family the engine could not check, is named in `rust_accept_omitted_outputs`; RAS Commander produces
 none of them for a Rust run.
 
-| Input | Status in 0.1.1-exp | Scope-guard behaviour |
+The table below summarizes the baseline `0.1.1-exp` scope guard; **`0.3.0-exp`** additionally
+admits by default (on graded forms) 2D SWE-LIA, 1D pump rules/ramps, inline ungated weirs and
+culverts, encroachments, slice limits, graded 2D hydrology (Green-Ampt with dry spells on
+fixed-step DW/SWE-ELM with gridded rain, constant ET beside deficit-and-constant, curve-number
+restarts on fixed-step DW), and one sluice-gate or circular-culvert group beside a 1D→2D lateral
+weir (one reach, one area), plus opt-in `plan.breach` and GPU paths. Always run
+`fast-unsteady capabilities <plan HDF>` and check
+[docs/known-gaps.md](https://rascommander.info/fastunsteady/known-gaps/) for the authoritative
+`0.3.0-exp` scope guard on a given plan.
+
+| Input | Baseline status (0.1.1-exp; see note above for 0.3.0-exp additions) | Scope-guard behaviour |
 |---|---|---|
 | 1D cross sections and junctions, finite difference | **Supported** for the qualified plan classes (31 HEC example plans and 12 USGS ScienceBase plans, L1) | `plan.1d_finite_difference`, `geometry.cross_sections`, `geometry.junctions` |
 | 1D finite volume | **Supported**: river reaches, junctions, rated river crossings (oneMKL), a level-pool lateral weir | `plan.1d_finite_volume`; FV with 2D areas refused (`plan.2d_with_fv1d`) |
