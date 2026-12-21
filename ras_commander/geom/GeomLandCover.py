@@ -15,6 +15,10 @@ List of Functions:
 - set_region_mannings_n() - Write regional Manning's n overrides
 - set_mannings_region_polygons() - Write regional Manning's n polygon geometry
 - remove_mannings_region() - Delete one regional Manning's n calibration region
+- screen_flow_roughness_table() - Screen a Flow Roughness Factor table for rating-curve fold risk
+- get_flow_roughness_factors() - Read 2D Calibration Region Flow Roughness Factor curves
+- set_flow_roughness_factors() - Write/upsert a 2D Calibration Region Flow Roughness Factor curve
+- remove_flow_roughness_factors() - Remove 2D Calibration Region Flow Roughness Factor curve(s)
 - override_2d_mannings_n() - Fail-closed legacy name; use durable text
   setters, native property-table recomputation, and final-result auditing
 
@@ -1266,3 +1270,324 @@ class GeomLandCover:
         return restore_region_mappings(
             Path(source_geom_hdf_path), Path(target_geom_hdf_path), hecras_version
         )
+
+    # ==================== 2D CALIBRATION REGION FLOW ROUGHNESS FACTORS ====================
+
+    @staticmethod
+    @log_call
+    def screen_flow_roughness_table(table: Any) -> pd.DataFrame:
+        """
+        Screen a 2D Calibration Region Flow Roughness Factor table for fold risk.
+
+        Evaluates each piecewise-linear segment ``(Q_i, f_i) -> (Q_j, f_j)`` against
+        the exact monotonicity criterion ``f_j + s * Q_j >= 0`` (equivalently
+        zero-crossing ``Z_j = Q_j + f_j / |s| >= 2 * Q_j`` and end elasticity
+        ``epsilon(Q_j^-) >= -1``).
+
+        Args:
+            table: DataFrame (Flow / Roughness Factor or 2 columns), mapping
+                ``{flow: factor}``, or sequence of ``(flow, factor)`` pairs.
+
+        Returns:
+            pd.DataFrame: Segment-by-segment screening results with
+                ``df.attrs['is_monotone']`` and ``df.attrs['violating_segments']``.
+        """
+        from .._flow_roughness import screen_flow_roughness_table
+
+        return screen_flow_roughness_table(table)
+
+    @staticmethod
+    def _warn_if_2d_base_n_exceeds_guard(
+        geom_file_path: Path,
+        lines: list[str],
+        region_name: str,
+    ) -> None:
+        """Warn if base/region Manning's n exceeds HEC-RAS 2D's 0.09 cutoff."""
+        from .._flow_roughness import FLOW_ROUGHNESS_2D_MAX_BASE_N
+
+        high_sources: list[str] = []
+
+        for line in lines:
+            if line.startswith("Storage Area Mannings="):
+                raw_val = line.split("=", 1)[1].strip()
+                try:
+                    n_val = float(raw_val)
+                except ValueError:
+                    continue
+                if math.isfinite(n_val) and n_val > FLOW_ROUGHNESS_2D_MAX_BASE_N:
+                    high_sources.append(f"Storage Area Mannings={n_val:g}")
+
+        try:
+            base_df = GeomLandCover.get_base_mannings_n(geom_file_path)
+            if not base_df.empty and "Base Mannings n Value" in base_df.columns:
+                vals = pd.to_numeric(base_df["Base Mannings n Value"], errors="coerce")
+                high_base = base_df[vals > FLOW_ROUGHNESS_2D_MAX_BASE_N]
+                if not high_base.empty:
+                    max_n = float(vals[vals > FLOW_ROUGHNESS_2D_MAX_BASE_N].max())
+                    high_sources.append(
+                        f"{len(high_base)} base land-cover class(es) (max n={max_n:g})"
+                    )
+        except Exception:
+            pass
+
+        try:
+            reg_df = GeomLandCover.get_region_mannings_n(geom_file_path)
+            if not reg_df.empty and "Region Name" in reg_df.columns:
+                reg_rows = reg_df[reg_df["Region Name"].astype(str).str.strip() == region_name]
+                if not reg_rows.empty and "MainChannel" in reg_rows.columns:
+                    vals = pd.to_numeric(reg_rows["MainChannel"], errors="coerce")
+                    high_reg = reg_rows[vals > FLOW_ROUGHNESS_2D_MAX_BASE_N]
+                    if not high_reg.empty:
+                        max_n = float(vals[vals > FLOW_ROUGHNESS_2D_MAX_BASE_N].max())
+                        high_sources.append(
+                            f"{len(high_reg)} override class(es) in region {region_name!r} (max n={max_n:g})"
+                        )
+        except Exception:
+            pass
+
+        if high_sources:
+            logger.warning(
+                "Geometry %s has Manning's n > %.2f (%s). In HEC-RAS 2D, Flow Roughness "
+                "Factor curves are silently skipped where base Manning's n > %.2f even "
+                "though the HDF 'Flow Roughness Factor' time series still prints the table "
+                "value; compare against a no-curve run to verify hydraulic effect.",
+                geom_file_path.name,
+                FLOW_ROUGHNESS_2D_MAX_BASE_N,
+                "; ".join(high_sources),
+                FLOW_ROUGHNESS_2D_MAX_BASE_N,
+            )
+
+    @staticmethod
+    @log_call
+    def get_flow_roughness_factors(
+        geom_file: Union[str, Path],
+        region_name: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """
+        Read 2D Calibration Region Flow Roughness Factor curves from a ``.g##`` file.
+
+        Parses ``Roughness Change=`` blocks paired with
+        ``Roughness Change Calib Region=<name>``.
+
+        Args:
+            geom_file: Path to the HEC-RAS geometry text file (``.g##``).
+            region_name: Optional calibration region name to filter by (exact match
+                after stripping whitespace).
+
+        Returns:
+            pd.DataFrame: Columns ``['Region Name', 'Flow', 'Roughness Factor',
+                'Block Index']``. Empty DataFrame with those columns if none exist.
+        """
+        import io
+
+        from .._flow_roughness import parse_roughness_change_blocks
+
+        geom_file_path = Path(geom_file)
+        if not geom_file_path.exists():
+            raise FileNotFoundError(f"Geometry file not found: {geom_file_path}")
+
+        text = geom_file_path.read_bytes().decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+        blocks = [b for b in parse_roughness_change_blocks(lines) if b["kind"] == "2d_region"]
+
+        target_region = str(region_name).strip() if region_name is not None else None
+        columns = ["Region Name", "Flow", "Roughness Factor", "Block Index"]
+        rows = []
+        for idx, block in enumerate(blocks):
+            if target_region is not None and block["region_name"] != target_region:
+                continue
+            for q_val, f_val in block["pairs"]:
+                rows.append(
+                    {
+                        "Region Name": block["region_name"],
+                        "Flow": q_val,
+                        "Roughness Factor": f_val,
+                        "Block Index": idx,
+                    }
+                )
+        return pd.DataFrame(rows, columns=columns)
+
+    @staticmethod
+    @log_call
+    def set_flow_roughness_factors(
+        geom_file: Union[str, Path],
+        region_name: str,
+        table: Any,
+        *,
+        require_region: bool = True,
+        screen: bool = True,
+        allow_non_monotone: bool = True,
+        check_n0_guard: bool = True,
+        create_backup: bool = True,
+    ) -> bool:
+        """
+        Write or update a 2D Calibration Region Flow Roughness Factor curve in ``.g##``.
+
+        Writes the geometry-file ``Roughness Change=`` block with blank 1D reach fields,
+        8-column fixed-width ``(Flow, Roughness Factor)`` pairs, and
+        ``Roughness Change Calib Region=<region_name>``. HEC-RAS compiles the curve into
+        the geometry HDF and ``.x##`` sidecar during geometry preprocessing (run with
+        ``force_geompre=True`` after modifying ``.g##``).
+
+        Args:
+            geom_file: Path to the HEC-RAS geometry text file (``.g##``).
+            region_name: Calibration region name (matching ``LCMann Region Name=``).
+            table: DataFrame, mapping ``{flow: factor}``, or sequence of ``(flow, factor)``.
+                Flow values are in project flow units (e.g., cfs or m³/s) and correspond
+                to the calibration region's previous-step ``Outflow - Perimeter``.
+            require_region: If True (default), raise ``ValueError`` when ``region_name``
+                is not defined by an ``LCMann Region Name=`` block in ``geom_file``.
+            screen: If True (default), screen segments against the exact monotonicity
+                criterion (``Z_j >= 2 * Q_j`` / ``epsilon >= -1``) and log a warning
+                on violating segments.
+            allow_non_monotone: If False, raise ``ValueError`` when any segment violates
+                the monotonicity criterion. Defaults to True (warn only).
+            check_n0_guard: If True (default), warn when any base/region Manning's n
+                exceeds ``0.09`` (HEC-RAS 2D's silent-skip threshold).
+            create_backup: If True (default), write a ``.bak`` backup beside ``.g##``.
+
+        Returns:
+            bool: True when the geometry file was updated.
+        """
+        import io
+
+        from .._flow_roughness import (
+            coerce_flow_roughness_table,
+            format_roughness_change_block,
+            parse_roughness_change_blocks,
+            warn_or_raise_non_monotone,
+        )
+        from .._ras_text import _replace_ras_bytes
+
+        geom_file_path = Path(geom_file)
+        if not geom_file_path.exists():
+            raise FileNotFoundError(f"Geometry file not found: {geom_file_path}")
+
+        region = str(region_name).strip()
+        if not region:
+            raise ValueError("region_name cannot be empty.")
+
+        pairs = coerce_flow_roughness_table(table)
+        warn_or_raise_non_monotone(
+            pairs,
+            context=f"2D calibration region {region!r} in {geom_file_path.name}",
+            screen=screen,
+            allow_non_monotone=allow_non_monotone,
+        )
+
+        raw_bytes = geom_file_path.read_bytes()
+        newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+        text = raw_bytes.decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+
+        if require_region:
+            existing_regions = {
+                line.split("=", 1)[1].strip()
+                for line in lines
+                if line.startswith("LCMann Region Name=")
+            }
+            if region not in existing_regions:
+                raise ValueError(
+                    f"Calibration region {region!r} not found in {geom_file_path.name} "
+                    f"(found: {sorted(existing_regions)}). Create the region polygon first "
+                    "or pass require_region=False."
+                )
+
+        if check_n0_guard:
+            GeomLandCover._warn_if_2d_base_n_exceeds_guard(geom_file_path, lines, region)
+
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] = lines[-1] + newline
+
+        new_block = format_roughness_change_block(
+            pairs=pairs,
+            region_name=region,
+            newline=newline,
+        )
+
+        blocks = [b for b in parse_roughness_change_blocks(lines) if b["kind"] == "2d_region"]
+        matching = [b for b in blocks if b["region_name"] == region]
+
+        if matching:
+            first = matching[0]
+            out_lines = list(lines)
+            for extra in reversed(matching[1:]):
+                del out_lines[extra["start_idx"] : extra["end_idx"]]
+            out_lines[first["start_idx"] : first["end_idx"]] = new_block
+        else:
+            out_lines = lines + new_block
+
+        if create_backup:
+            GeomParser.create_backup(geom_file_path)
+
+        _replace_ras_bytes(
+            geom_file_path,
+            "".join(out_lines).encode("utf-8", errors="surrogateescape"),
+        )
+        logger.info(
+            "Updated 2D Flow Roughness Factor (%d pairs) for region %r in %s",
+            len(pairs),
+            region,
+            geom_file_path.name,
+        )
+        return True
+
+    @staticmethod
+    @log_call
+    def remove_flow_roughness_factors(
+        geom_file: Union[str, Path],
+        region_name: Optional[str] = None,
+        *,
+        create_backup: bool = True,
+    ) -> int:
+        """
+        Remove 2D Calibration Region Flow Roughness Factor block(s) from ``.g##``.
+
+        Args:
+            geom_file: Path to the HEC-RAS geometry text file (``.g##``).
+            region_name: Optional region name to remove; if None, removes all 2D
+                Flow Roughness Factor curves in the geometry file.
+            create_backup: If True (default), write a ``.bak`` backup beside ``.g##``.
+
+        Returns:
+            int: Number of 2D Flow Roughness Factor blocks removed.
+        """
+        import io
+
+        from .._flow_roughness import parse_roughness_change_blocks
+        from .._ras_text import _replace_ras_bytes
+
+        geom_file_path = Path(geom_file)
+        if not geom_file_path.exists():
+            raise FileNotFoundError(f"Geometry file not found: {geom_file_path}")
+
+        text = geom_file_path.read_bytes().decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+        blocks = [b for b in parse_roughness_change_blocks(lines) if b["kind"] == "2d_region"]
+
+        target_region = str(region_name).strip() if region_name is not None else None
+        to_remove = [
+            b
+            for b in blocks
+            if target_region is None or b["region_name"] == target_region
+        ]
+        if not to_remove:
+            return 0
+
+        out_lines = list(lines)
+        for block in reversed(to_remove):
+            del out_lines[block["start_idx"] : block["end_idx"]]
+
+        if create_backup:
+            GeomParser.create_backup(geom_file_path)
+
+        _replace_ras_bytes(
+            geom_file_path,
+            "".join(out_lines).encode("utf-8", errors="surrogateescape"),
+        )
+        logger.info(
+            "Removed %d 2D Flow Roughness Factor block(s) from %s",
+            len(to_remove),
+            geom_file_path.name,
+        )
+        return len(to_remove)
