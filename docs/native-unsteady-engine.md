@@ -77,8 +77,12 @@ Why this matters for large regional 2D models:
   Lean 4 theorems).
 
 As the preprint emphasizes, large-mesh speedups do not substitute for project-level validation:
-use `RasValidate.compare_engines()` / `harness/compare.py` to grade your own plan against native
-HEC-RAS before relying on outputs for research or non-regulatory work.
+validate the exact solver configuration you intend to use before relying on outputs for research
+or non-regulatory work. `RasValidate.compare_engines()` invokes `compute_plan(engine="rust")` with
+the default oneMKL solver; to grade a non-default `--solver faer` or GPU (`--solver gpu-amg`,
+`--solver gpu-amg-vram`) run, run `fast-unsteady solve` with those exact flags and pass the
+native one-core HDF and candidate HDF directly to
+`harness/compare.py --baseline <native.p##.hdf> --candidate <rust.p##.hdf> --out-dir <dir>`.
 
 ## Benchmarks and evidence (0.3.0-exp) {#unsteady-benchmarks}
 
@@ -149,8 +153,11 @@ see [GPU DW VRAM docs](https://rascommander.info/fastunsteady/gpu-dw-vram/)):
   new 0.3.0-exp 1D structure, 2D hydrology, and 1D→2D lateral culvert/gate fixtures reach **L2**.
   The opt-in `faer` solver reaches L1 or L2 on qualified diffusion-wave and select FV plans, and
   is not qualified on every SWE-ELM or river-crossing plan. Large regional meshes and opt-in GPU
-  runs above are **benchmarks, not qualified parity rows** — validate any model against native
-  HEC-RAS with the comparison harness before relying on it.
+  runs above are **benchmarks, not qualified parity rows** — validate any model with the exact
+  solver configuration you plan to use (use `RasValidate.compare_engines()` for the default oneMKL
+  solver, or run `fast-unsteady solve --solver ...` and grade its HDF directly against one-core
+  native HEC-RAS with `harness/compare.py --baseline ... --candidate ... --out-dir ...` for
+  `faer` and GPU runs) before relying on it.
 - **Platforms & release builds.** Windows x86-64 is the qualified platform (standard oneMKL 2026.1
   archive for HEC-RAS 7.0 and 6.6 DW, plus a dedicated `hecras66` oneMKL 2021.3 archive for 6.6
   SWE-ELM). Linux archives are also published (experimental). The opt-in CUDA GPU solvers
