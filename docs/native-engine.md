@@ -118,11 +118,13 @@ The engines fall into two distinct groups:
 
     <p align="center"><img src="../assets/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="260"></p>
 
-    Solves qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D plans (`0.2.0-exp`).
-    Grade native vs. Rust runs **L1 / L2 / L3 / other** with `RasValidate.compare_engines()`.
+    Solves qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D plans (`0.3.0-exp`),
+    with linear-scaling GPU AMG preserving 6.x/7.x implicit continuity. Grade native vs. Rust runs
+    **L1 / L2 / L3 / other** with `RasValidate.compare_engines()`.
 
     [:octicons-arrow-right-24: Unsteady Engine guide](native-unsteady-engine.md) ·
-    [Developer docs](https://rascommander.info/fastunsteady/)
+    [Developer docs](https://rascommander.info/fastunsteady/) ·
+    [FloodProofs paper](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)
 
 </div>
 
@@ -136,7 +138,7 @@ The engines fall into two distinct groups:
 | **Mesh Engine** (`fast-mesh`, opt-in) | Stage 0: build 2D meshes with HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` on PyPI/crates.io. Opt-in; HEC-RAS remains the default. | [Mesh Engine](native-mesh-engine.md) |
 | **Geometry Preprocessor** (`fast-preprocess`, **experimental, opt-in**) | Stage 1: compute 2D/SA+2D/1D/pipe geometry property tables and standalone `build-hdf` | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` **0.2.0** on PyPI/crates.io. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Preprocess Engine](native-preprocess-engine.md) |
 | **Plan Pre-Compute** (`fast-precompute`, **experimental, opt-in**) | Stage 2: reproduce HEC-RAS "Completing Geometry, Flow and Plan" (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) | External CLI (`fast-precompute capabilities` / `build`) | External `ras-commander-fast-precompute` **0.1.0** on GitHub. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Pre-Compute Engine](native-precompute-engine.md) |
-| **Unsteady Engine** (`fast-unsteady`, **experimental, opt-in**) | Stage 3: solve qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` **0.2.0-exp** archive on GitHub. **Experimental, opt-in only, not for regulatory use.** Includes L1/L2/L3 comparison harness; HEC-RAS remains the default. | [Unsteady Engine](native-unsteady-engine.md) |
+| **Unsteady Engine** (`fast-unsteady`, **experimental, opt-in**) | Stage 3: solve qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` **0.3.0-exp** archive on GitHub. **Experimental, opt-in only, not for regulatory use.** Includes L1/L2/L3 comparison harness; HEC-RAS remains the default. | [Unsteady Engine](native-unsteady-engine.md) |
 | **TauDEM Engine** (`taudem-fast`) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet) | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI/crates.io), installed with RAS Commander on Windows x64 and Linux x86_64. Does not replace a HEC-RAS stage. | [RasTauDem](api/terrain.md#rastaudem) |
 
 ## Cross-Engine Compatibility and Parity

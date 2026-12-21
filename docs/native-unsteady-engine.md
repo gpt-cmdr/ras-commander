@@ -1,6 +1,6 @@
 ---
 title: Experimental Rust Unsteady Engine (fast-unsteady)
-description: Opt-in experimental Rust unsteady-flow solver engine (ras-commander-fast-unsteady 0.2.0-exp) with built-in native-vs-Rust L1/L2/L3 comparison harness for research and non-regulatory use.
+description: Opt-in experimental Rust unsteady-flow solver engine (ras-commander-fast-unsteady 0.3.0-exp) with linear-scaling GPU AMG, 0.3.0-exp CPU/GPU benchmarks, and a built-in native-vs-Rust L1/L2/L3 comparison harness for research and non-regulatory use.
 social_image: assets/ras-commander-fast-unsteady_social.png
 social_image_alt: "RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)"
 ---
@@ -20,11 +20,14 @@ social_image_alt: "RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow 
     refused**) so you can decide whether its outputs are useful for your **research and
     non-regulatory** work.
 
-`fast-unsteady` (**0.2.0-exp**) reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes
+`fast-unsteady` (**0.3.0-exp**) reads the pre-solve bundle that HEC-RAS 7.0.2 preprocessing writes
 and writes a `Results/Unsteady` tree in the plan HDF layout, so RAS Commander's `Hdf*` readers open
-it like a native run. It routes each plan by its content: 1D finite difference, 1D finite volume,
-2D diffusion wave, 2D SWE-ELM, 2D SWE-LIA (one-area structure-free plans with flow and stage
-boundaries), and a 1D finite-difference reach coupled to one 2D diffusion-wave area. A plan with
+it like a native run. It routes each plan by its content: 1D finite difference (including pump
+curves/rules/ramps, inline culverts and ungated weirs, and encroachments in qualified forms), 1D
+finite volume, 2D diffusion wave (including graded Green-Ampt with dry spells, constant ET with
+deficit-and-constant, and curve-number restarts), 2D SWE-ELM, 2D SWE-LIA (one-area structure-free
+plans with flow and stage boundaries), and a 1D finite-difference reach coupled to one 2D
+diffusion-wave area (lateral weirs plus one sluice-gate or circular-culvert group). A plan with
 any unsupported feature is **refused before any output is written** (exit code 3).
 
 ## Native vs. fast-unsteady comparison harness (L1, L2, L3, or other) {#unsteady-comparison-harness}
@@ -47,26 +50,124 @@ for complete Python examples, omitted-output handling, and report interpretation
 [Fast-Unsteady Developer Docs](https://rascommander.info/fastunsteady/) for solver routes,
 rulesets, GPU/CPU benchmarks, and known gaps.
 
-## Evidence and limits (0.2.0-exp)
+## Research paper: linear scaling with HEC-RAS 6.x/7.x implicit continuity {#unsteady-research-paper}
+
+The solver architecture and scaling model behind `fast-unsteady`'s GPU diffusion-wave engine are
+documented in the FloodProofs working preprint:
+
+> **[Semi-Implicit 2D Subgrid Diffusion-Wave Hydrodynamics on GPUs: Unscaled Aggregation AMG, Two-Tier Casulli Matrix Reuse, and Formally Checked Exact-Arithmetic Model Properties](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)**
+> — William M. Katzenmeyer, P.E., C.F.M. (CLB Engineering Corporation, 2026-12-12, working preprint; not journal peer-reviewed and not for regulatory use).
+
+Why this matters for large regional 2D models:
+
+- **Explicit GPU solvers scale linearly, but break solver continuity.** Explicit finite-volume GPU
+  codes achieve O(N) scaling with mesh size, yet are bound by global explicit CFL stability steps
+  and solve a different discrete formulation whose outputs diverge from HEC-RAS 6.x/7.x baselines.
+- **Traditional semi-implicit direct solvers preserve continuity, but scale superlinearly.**
+  Standard HEC-RAS semi-implicit Casulli subgrid runs permit large timesteps on irregular meshes,
+  but sparse direct Cholesky/PARDISO factorization incurs superlinear fill-in and solve cost on
+  large 200k–1M+ cell meshes.
+- **`fast-unsteady` combines linear O(N) mesh scaling with HEC-RAS 6.x/7.x implicit continuity.**
+  By pairing **unscaled double-pairwise aggregation algebraic multigrid (AMG)** with **two-tier
+  Casulli matrix reuse** and **VRAM-resident 2D diffusion-wave kernels**, `fast-unsteady` avoids
+  repeated sparse direct refactorization. Its work scales **linearly with mesh size like explicit
+  GPU methods** while **maintaining computational continuity with the semi-implicit solver
+  solutions from the HEC-RAS 6.x/7.x solver series** (targeting L2 stage parity ≤ 0.01 ft
+  on qualifying 2D diffusion-wave plans, with exact-arithmetic model properties checked by 207
+  Lean 4 theorems).
+
+As the preprint emphasizes, large-mesh speedups do not substitute for project-level validation:
+validate the exact solver configuration you intend to use before relying on outputs for research
+or non-regulatory work. `RasValidate.compare_engines()` invokes `compute_plan(engine="rust")` with
+the default oneMKL solver; to grade a non-default `--solver faer` or GPU (`--solver gpu-amg`,
+`--solver gpu-amg-vram`) run, run `fast-unsteady solve` with those exact flags and pass the
+native one-core HDF and candidate HDF directly to
+`harness/compare.py --baseline <native.p##.hdf> --candidate <rust.p##.hdf> --out-dir <dir>`.
+
+## Benchmarks and evidence (0.3.0-exp) {#unsteady-benchmarks}
+
+The latest production experimental release, **`0.3.0-exp`** (2026-12-21), delivers faster CPU
+direct solves (improved nested-dissection ordering for `faer`, path refactorization, and
+thread-invariant parallel non-solver loops), faster VRAM-resident GPU diffusion wave (now also
+supporting multi-area, storage-pool, two-mesh-link, outlet-free same-mesh fixed-step, Prior WS,
+and restart plans), experimental opt-in VRAM-resident GPU SWE-ELM/SWE-LIA, and batched multi-GPU
+storm ensembles (`solve-ensemble`).
+
+### Large 2D diffusion-wave meshes (0.3.0-exp vs. 0.2.0-exp vs. HEC-RAS 7.0.2)
+
+Measured on the same anonymous benchmark watersheds, simulation windows, and hardware as
+`0.2.0-exp`, graded against one-core HEC-RAS 7.0.2 of the same window (one or two runs per
+entry; native 8-core exclusive node vs. GTX 1660 Ti 6 GB for GPU runs):
+
+| Plan | Configuration | 0.3.0-exp wall | × HEC-RAS 1c / 8c | 0.2.0-exp wall | Native HEC-RAS 1c / 8c | WSE envelope vs. HEC-RAS |
+|---|---|---:|---:|---:|---:|---:|
+| 980k cells, 3 h (628 steps) | `--solver faer --threads 8` (CPU) | **372.8 s** | **11.9× / 2.83×** | 646.6 s | 4,422.4 s / 1,056.1 s | 0.014 ft (not L2) |
+| 980k cells, 3 h (628 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **185.3 s** | **23.9× / 5.70×** | 195.9 s | 4,422.4 s / 1,056.1 s | 0.015 ft env / 0.590 ft max series (0.029 ft vs. CPU; not L2) |
+| 292k cells, 6 h (480 steps) | `--solver faer --threads 8` (CPU) | **45.8 s** | **5.41× / 1.88×** | 71.4 s | 248.0 s / 86.0 s | 0.0007 ft |
+| 292k cells, 6 h (480 steps) | `--solver gpu-amg-vram`, GTX 1660 Ti (opt-in) | **34.8 s** | **7.13× / 2.47×** | 40.4 s | 248.0 s / 86.0 s | 0.0006 ft env / 0.0012 ft max series |
+
+These two rows compare **different anonymous watersheds and simulation windows** (292k cells / 480
+steps vs. 980k cells / 628 steps), so they report measured end-to-end speedups rather than a
+controlled single-watershed mesh-refinement sweep. On the 292k-cell plan, `gpu-amg-vram` reaches
+**7.13×** 1-core / **2.47×** 8-core HEC-RAS within `0.0012 ft` max WSE (`0.0006 ft` envelope); on
+the 980k-cell plan it reaches **23.9×** 1-core / **5.70×** 8-core HEC-RAS with a `0.015 ft` WSE
+envelope (`0.029 ft` envelope vs. CPU `faer` 8c, and `0.590 ft` largest instantaneous WSE delta
+at isolated cycling cells — **not at L2 parity**; see
+[docs/gpu-dw-vram.md](https://rascommander.info/fastunsteady/gpu-dw-vram/)). For the
+architectural complexity analysis and per-phase solver breakdowns behind linear `O(N)` scaling,
+see the [FloodProofs preprint](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave)
+and the engine's [GPU benchmark reports](https://rascommander.info/fastunsteady/benchmarks/2026-12-17-gpu-wave5/).
+
+### VRAM-resident GPU SWE-ELM / SWE-LIA (0.3.0-exp, opt-in)
+
+Single-area 2D SWE-ELM and SWE-LIA plans can step in VRAM via
+`--solver gpu-amg-vram --allow-unqualified-feature solver.gpu_swe` (median of 3 runs on one node:
+8-core Intel i9-11900K `--solver mkl --threads 8` vs. GTX 1660 Ti; see
+[GPU SWE-ELM/SWE-LIA docs](https://rascommander.info/fastunsteady/gpu-swe-vram/)):
+
+| Plan | Cells | 8-core CPU (s) | GPU (s) | GPU speedup | Parity note |
+|---|---:|---:|---:|---:|---|
+| OB-Ref SWE-ELM with rain, first 0.5 h (released build) | 252,000 | 122.30 | **20.86** | **5.86×** | No native run yet (ungraded); 0.0022 ft max WSE envelope vs. 8-core CPU |
+| BaldEagle p19, breach disabled, 72 h | 4,026 | 81.70 | **75.97** | **1.08×** | **L2** vs. HEC-RAS 7.0.2 (0.0066 ft max WSE, 0 wet/dry) |
+| Chippewa SWE-LIA / SWE-ELM (fixed 20 s / Courant) | 433 | 0.41 / 0.62 | 1.22 / 1.68 | 0.34× / 0.37× | **L2** vs. HEC-RAS 7.0.2 (433-cell Chippewa plans stay faster on CPU) |
+
+### Concurrent & multi-GPU storm ensembles (`solve-ensemble`, 0.3.0-exp)
+
+`fast-unsteady solve-ensemble` shares one host copy of the plan and reference-counted static mesh
+arrays per CUDA device. On one card (GTX 1660 Ti 6 GB, 8 host CPUs; see
+[GPU DW VRAM docs](https://rascommander.info/fastunsteady/gpu-dw-vram/)), every concurrent storm
+is **bitwise identical** to running that storm alone. Spreading storms across several cards
+(`--gpu-devices auto`) is implemented and unit-tested with simulated devices, but has not yet been
+tested or timed on real multi-card hardware:
+
+| Mesh, window | Concurrent storms | Throughput (storms/h) | Device VRAM | Host RSS (shared plan) | Parity vs. solo run |
+|---|---:|---:|---:|---:|---|
+| 292k cells, 6 h | 1 (34.8 s) | 103.5 | 988 MiB | 2,318 MiB | Bitwise identical |
+| 292k cells, 6 h | 4 (92.3 s) | **156.1** | 2,050 MiB | 3,147 MiB | 4/4 bitwise identical |
+| 292k cells, 6 h | 8 | 150.6 | 3,358 MiB | 4,580 MiB | 8/8 bitwise identical |
+| 980k cells, 3 h | 1 (185.3 s) | 19.4 | 2,018 MiB | 4,215 MiB | Bitwise identical |
+| 980k cells, 3 h | 4 | **21.5** | 4,874 MiB | 7,254 MiB | 4/4 bitwise identical |
+
+### Qualified parity record and platforms
 
 - **Parity.** The qualified plan classes are listed in the engine repository's
   [equivalence record](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/equivalence/evidence.json).
   With the default oneMKL solver, most qualified 1D FD, 1D FV, 2D diffusion-wave, and 2D SWE-ELM
-  plans reproduce one-core HEC-RAS 7.0.2 results bit for bit (**L1**), and qualified 2D SWE-LIA
-  plans reach **L2**. The opt-in `faer` solver reaches L1 or L2 on qualified diffusion-wave and
-  select FV plans, and is not qualified on every SWE-ELM or river-crossing plan.
-- **Large diffusion-wave meshes (0.2.0-exp benchmarks).** On anonymous 2D diffusion-wave benchmark
-  watersheds graded against one-core HEC-RAS 7.0.2, `--solver faer --threads 8` ran a 980k-cell
-  (3 h) plan in 646.6 s (`6.84×` 1-core / `1.63×` 8-core HEC-RAS, `0.014 ft` max WSE envelope) and
-  a 292k-cell (6 h) plan in 71.4 s (`3.47×` / `1.20×`, `0.0007 ft` envelope); an opt-in
-  VRAM-resident CUDA solver (`--solver gpu-amg-vram`, GTX 1660 Ti) ran those in 195.9 s
-  (`0.041 ft` envelope) and 40.4 s (`0.0020 ft` envelope), and a 138k-cell plan with two same-mesh
-  connections ran 88 h on `faer` 8c (`0.0003 ft` envelope). These large-mesh runs are **benchmarks,
-  not qualified parity rows** — validate any large model against native HEC-RAS with the comparison
-  harness before relying on it.
-- **Platforms.** Windows x86-64 is the qualified platform (standard oneMKL 2026.1 build for HEC-RAS
-  7.0 and 6.6 DW, plus a dedicated oneMKL 2021.3 archive for HEC-RAS 6.6 SWE-ELM). Linux builds are
-  experimental.
+  plans reproduce one-core HEC-RAS 7.0.2 results bit for bit (**L1**), and qualified 2D SWE-LIA,
+  new 0.3.0-exp 1D structure, 2D hydrology, and 1D→2D lateral culvert/gate fixtures reach **L2**.
+  The opt-in `faer` solver reaches L1 or L2 on qualified diffusion-wave and select FV plans, and
+  is not qualified on every SWE-ELM or river-crossing plan. Large regional meshes and opt-in GPU
+  runs above are **benchmarks, not qualified parity rows** — validate any model with the exact
+  solver configuration you plan to use (use `RasValidate.compare_engines()` for the default oneMKL
+  solver, or run `fast-unsteady solve --solver ...` and grade its HDF directly against one-core
+  native HEC-RAS with `harness/compare.py --baseline ... --candidate ... --out-dir ...` for
+  `faer` and GPU runs) before relying on it.
+- **Platforms & release builds.** Windows x86-64 is the qualified platform (standard oneMKL 2026.1
+  archive for HEC-RAS 7.0 and 6.6 DW, plus a dedicated `hecras66` oneMKL 2021.3 archive for 6.6
+  SWE-ELM). Linux archives are also published (experimental). The opt-in CUDA GPU solvers
+  (`--solver gpu-amg`, `gpu-amg-vram`) require a build with `--features gpu-amg` and the
+  separately built CUDA plugin; the shipped CPU archives refuse GPU flags cleanly without silent
+  fallback.
 
 ## How it relates to preprocessing and pre-compute {#unsteady-preprocessing}
 
@@ -113,7 +214,17 @@ record on every run and logs each entry. A run succeeds only when every listed o
 family the engine could not check, is named in `rust_accept_omitted_outputs`; RAS Commander produces
 none of them for a Rust run.
 
-| Input | Status in 0.1.1-exp | Scope-guard behaviour |
+The table below summarizes the baseline `0.1.1-exp` scope guard; **`0.3.0-exp`** additionally
+admits by default (on graded forms) 2D SWE-LIA, 1D pump rules/ramps, inline ungated weirs and
+culverts, encroachments, slice limits, graded 2D hydrology (Green-Ampt with dry spells on
+fixed-step DW/SWE-ELM with gridded rain, constant ET beside deficit-and-constant, curve-number
+restarts on fixed-step DW), and one sluice-gate or circular-culvert group beside a 1D→2D lateral
+weir (one reach, one area), plus opt-in `plan.breach` and GPU paths. Always run
+`fast-unsteady capabilities <plan HDF>` and check
+[docs/known-gaps.md](https://rascommander.info/fastunsteady/known-gaps/) for the authoritative
+`0.3.0-exp` scope guard on a given plan.
+
+| Input | Baseline status (0.1.1-exp; see note above for 0.3.0-exp additions) | Scope-guard behaviour |
 |---|---|---|
 | 1D cross sections and junctions, finite difference | **Supported** for the qualified plan classes (31 HEC example plans and 12 USGS ScienceBase plans, L1) | `plan.1d_finite_difference`, `geometry.cross_sections`, `geometry.junctions` |
 | 1D finite volume | **Supported**: river reaches, junctions, rated river crossings (oneMKL), a level-pool lateral weir | `plan.1d_finite_volume`; FV with 2D areas refused (`plan.2d_with_fv1d`) |
