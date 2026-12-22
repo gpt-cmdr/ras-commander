@@ -217,6 +217,46 @@ def test_hecras_66_writeback_requires_legacy_sort(tmp_path, sort):
     assert not list(g.parent.glob(g.name + ".*pre-rust.bak"))
 
 
+@pytest.mark.parametrize("sort", ["introsort", "unknown-sort", None])
+def test_hecras_66_writeback_storing_every_profile_still_requires_legacy_sort(tmp_path, sort):
+    # A 6.6 label on a file that stores all three profile datasets omits nothing,
+    # and the legacy sort is still required.
+    g = _make_geometry(tmp_path / "m.g01.hdf", V66, stored=ALL_PRODUCTS)
+    before = _sha(g)
+    with pytest.raises(RustPreprocessError, match="sort='legacy'"):
+        rp.write_bundle(g, _bundle(tmp_path / "b"), sort=sort, warn_on_mismatch=False)
+    assert _sha(g) == before
+    assert not list(g.parent.glob(g.name + ".*pre-rust.bak"))
+
+
+def test_hecras_66_writeback_storing_every_profile_writes_with_legacy_sort(tmp_path):
+    g = _make_geometry(tmp_path / "m.g01.hdf", V66, stored=ALL_PRODUCTS)
+    receipt = rp.write_bundle(g, _bundle(tmp_path / "b"), sort="legacy", warn_on_mismatch=False)
+    assert receipt["areas"][AREA]["omitted_datasets"] == []
+    assert receipt["hecras_66_writeback"] is None
+    assert receipt["datasets_written"] == len(ALL_PRODUCTS)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("Faces Profile Values", lambda a: np.where(np.arange(a.size).reshape(a.shape) == 3, np.nan, a)),
+        ("Faces Profile Values", lambda a: np.where(np.arange(a.size).reshape(a.shape) == 0, np.inf, a)),
+        ("Faces Profile Info", lambda a: np.vstack([a, [[8, 0]]])),
+        ("Faces Profile Info", lambda a: a[:, :1].copy()),
+    ],
+)
+def test_hecras_66_omitted_face_profiles_are_validated_before_omission(tmp_path, name, bad):
+    g = _make_geometry(tmp_path / "m.g01.hdf", V66, stored=STORED_66)
+    products = _products(rows_per_face=3)
+    products[name] = bad(products[name]).astype(products[name].dtype)
+    before = _sha(g)
+    with pytest.raises(RustPreprocessError, match="Faces Profile"):
+        rp.write_bundle(g, _bundle(tmp_path / "b", products), sort="legacy", warn_on_mismatch=False)
+    assert _sha(g) == before
+    assert not list(g.parent.glob(g.name + ".*pre-rust.bak"))
+
+
 def test_hecras_66_other_missing_dataset_still_fails_closed(tmp_path):
     stored = [n for n in STORED_66 if n != "Cells Surface Area"]
     g = _make_geometry(tmp_path / "m.g01.hdf", V66, stored=stored)

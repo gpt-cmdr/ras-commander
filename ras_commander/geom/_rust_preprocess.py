@@ -1658,19 +1658,25 @@ def write_bundle(
                         "rows exactly once")
             # The full engine output is validated, skipped datasets included.
             skipped = sorted(omitted.get(area, ()))
+            validation = _validate_area(t, g)
+            if skipped:
+                validation += _validate_unstored(t, g, skipped)
             rec["areas"][area] = {
-                "validation": _validate_area(t, g),
+                "validation": validation,
                 "attributes_verified": sorted(am["attributes"]),
                 "datasets": sorted(set(t) - set(skipped)),
                 "omitted_datasets": skipped,
             }
     rec["hecras_66_writeback"] = None
+    # Every write-back into a 6.6-labeled file needs the legacy sort, whether or not
+    # the file stores the face profiles (a property-table recompute can leave the
+    # 6.6 label on a file that does).
+    if hecras_66 and sort != HECRAS_66_REQUIRED_SORT:
+        raise RustPreprocessError(
+            f"{geom_hdf.name}: a HEC-RAS 6.6 write-back needs a bundle computed with "
+            f"sort='{HECRAS_66_REQUIRED_SORT}' (engine --sort {HECRAS_66_REQUIRED_SORT}), the order whose 6.6 "
+            f"tables match native; got sort={sort!r}. Nothing was written.")
     if omitted:
-        if sort != HECRAS_66_REQUIRED_SORT:
-            raise RustPreprocessError(
-                f"{geom_hdf.name}: a HEC-RAS 6.6 write-back needs a bundle computed with "
-                f"sort='{HECRAS_66_REQUIRED_SORT}' (engine --sort {HECRAS_66_REQUIRED_SORT}), the order whose 6.6 "
-                f"tables match native; got sort={sort!r}. Nothing was written.")
         for area, names in omitted.items():
             for ds in names:
                 by_area[area].pop(ds)
@@ -2174,6 +2180,27 @@ def _jsonable(v: Any) -> Any:
 #
 # Every other difference, including one outside the gate in an otherwise
 # explained dataset, stays a mismatch and fails the run.
+
+
+def _validate_unstored(t: Dict[str, np.ndarray], g, names: List[str]) -> List[str]:
+    """Check the engine's face profiles that a HEC-RAS 6.6 write-back validates but does not write.
+
+    ``_validate_area`` already checks ``FacePoints Elevation``. The face-profile
+    tables must still be well formed before they are omitted: one ``Info`` row
+    per face, two-dimensional ``Values``, and only finite values.
+    """
+    checked = []
+    if "Faces Profile Info" in names or "Faces Profile Values" in names:
+        n_faces = g["Faces FacePoint Indexes"].shape[0]
+        info, vals = t.get("Faces Profile Info"), t.get("Faces Profile Values")
+        if info is not None:
+            _check(info.shape == (n_faces, 2), "Faces Profile Info: one (start, count) row per face")
+            _check(bool(np.all(np.asarray(info) >= 0)), "Faces Profile Info: offsets and counts must be >= 0")
+        if vals is not None:
+            _check(vals.ndim == 2, "Faces Profile Values: a two-dimensional table")
+            _check(bool(np.all(np.isfinite(vals))), "Faces Profile Values must be finite")
+        checked.append("unstored face profiles well formed and finite")
+    return checked
 
 
 def _covers(info: np.ndarray, values: np.ndarray) -> bool:

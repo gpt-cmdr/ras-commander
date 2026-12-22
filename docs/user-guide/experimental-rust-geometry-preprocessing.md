@@ -824,7 +824,28 @@ leaves the file unchanged in these cases:
   version warning still applies).
 
 Qualify each 6.6 model with `validate_rust_equivalence()` before you rely on
-the tables.
+the tables, and select native HEC-RAS 6.6 and the legacy sort explicitly:
+
+```python
+report = GeomPreprocessor.validate_rust_equivalence(
+    r"C:\Work\copy\Model66.prj",
+    "01",
+    work_dir=r"C:\Work\qualify66",
+    hecras_version="6.6",
+    sort="legacy",
+)
+```
+
+By default (`hecras_version=None`) the harness picks installed HEC-RAS 7.0.2
+or 7.0.1 and first converts the staged 6.6 geometry with that version (see
+below), so its report qualifies the converted 7.0.x model, not the original
+6.6 write-back. Running with another `hecras_version` than 7.0.1 or 7.0.2
+logs that it is unchecked.
+
+Every write-back into a 6.6-labeled file requires `sort="legacy"`, also when
+the file stores all three face-profile datasets (a property-table recompute
+can leave the 6.6 label in place). The engine's face profiles are validated
+(shape and finite values) before they are omitted.
 
 ### Native version in the harness
 
