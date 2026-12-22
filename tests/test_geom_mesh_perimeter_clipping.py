@@ -1,6 +1,7 @@
 """Regression tests for perimeter clipping of mesh breakline constraints."""
 
 from shapely.geometry import LineString, box
+import pytest
 
 from ras_commander.geom.GeomMesh import (
     _build_breaklines,
@@ -74,3 +75,15 @@ def test_mesh_constraint_builder_clips_breakline_without_editing_source():
     assert [(p.X, p.Y) for p in original.points] == [
         (-5, 5), (5, 5), (15, 5)
     ]
+
+
+def test_mesh_constraint_builder_fails_closed_for_unusable_perimeter():
+    class FeatureLayer:
+        def __init__(self, _name):
+            pass
+
+    d2fa = type("Area", (), {"Geometry": object()})()
+    ns = {"Polyline": object, "PolylineFeatureLayer": FeatureLayer}
+
+    with pytest.raises(ValueError, match="invalid perimeter"):
+        _build_breaklines(d2fa, ns, perimeter=object())

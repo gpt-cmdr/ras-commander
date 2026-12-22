@@ -732,6 +732,13 @@ def _build_breaklines(d2fa, ns: dict, refinement_region_constraints: bool = Fals
             if hasattr(perimeter, "geom_type")
             else _perimeter_shapely_polygon(perimeter)
         )
+        if (
+            perimeter is None
+            or perimeter.is_empty
+            or not perimeter.is_valid
+            or perimeter.area <= 0
+        ):
+            raise ValueError("Cannot clip mesh line constraints to an invalid perimeter")
 
     combined = PolylineFeatureLayer("bl")
     n = 0
