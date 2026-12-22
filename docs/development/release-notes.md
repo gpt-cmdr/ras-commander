@@ -9,6 +9,17 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Rust geometry write-back into HEC-RAS 6.6 geometry.**
+  `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
+  the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
+  `Faces Profile Info does not exist`. HEC-RAS 6.6 does not store the face
+  profiles or `FacePoints Elevation`, so the write-back skips those datasets
+  where the file lacks them. It lists them in
+  `writeback["hecras_66_writeback"]` and each area's `omitted_datasets`, and it
+  never creates a dataset. A 6.6 write-back requires `sort="legacy"`. Any other
+  missing dataset or version still fails closed and leaves the file unchanged.
+  See [HEC-RAS 6.6 geometry](../user-guide/experimental-rust-geometry-preprocessing.md#hec-ras-66-geometry).
+
 - **Unsteady runs from compiled Windows inputs.**
   `RasCmdr.compute_plan_precompiled()` runs the HEC-RAS 7.0.2 unsteady solver on
   a `.p##.tmp.hdf`, `.b##` and `.x##` bundle that HEC-RAS already compiled, in a
