@@ -2802,7 +2802,13 @@ class GeomPreprocessor:
                 (unless ``units`` is given), exactly the engine's former
                 corrected mode; ``True`` adds nothing.
             sort: Stage 1 sort tie order, ``introsort`` (fresh RASMapper and
-                plan-compute producers) or ``legacy``.
+                plan-compute producers) or ``legacy``. A HEC-RAS 6.6 geometry
+                HDF requires ``legacy``: 6.6 does not store the face profiles
+                or ``FacePoints Elevation``, so the write-back skips them
+                (listed in ``result.writeback["hecras_66_writeback"]``) and
+                writes the other 2D tables, which matched native 6.6 only with
+                ``legacy``. Any other sort on 6.6 geometry is refused before
+                the file is written.
             units: Stage 3 conveyance constant: ``None`` (the engine
                 default, ``us``, which native HEC-RAS applies), ``us``,
                 ``si`` or ``root``.

@@ -789,6 +789,43 @@ The label records the HEC-RAS version that created, or last fully rewrote,
 the geometry HDF. A RAS Mapper property-table recompute does not update it, so
 the label is not proof of which preprocessor last ran.
 
+### HEC-RAS 6.6 geometry
+
+A HEC-RAS 6.6 geometry HDF (`File Version` `HEC-RAS 6.6 ...`) does not store
+the face profiles (`Faces Profile Info`, `Faces Profile Values`) or
+`FacePoints Elevation`, which the engine computes for 7.0.x. The 2D writer
+skips each of these datasets that a 6.6 file lacks. It still validates the
+engine's values for them and never creates them. Two small HEC-RAS 6.6 2D
+models were checked against native 6.6. With `sort="legacy"`, the other 2D
+tables matched bitwise. The default `introsort` order left some face and cell
+tables different. A 6.6 write-back therefore requires `sort="legacy"`:
+
+```python
+result = GeomPreprocessor.compute_rust_experimental(
+    r"C:\Work\copy\Model66.g01.hdf",
+    out_path=r"C:\Work\copy\rust\Model66.g01.hdf",
+    sort="legacy",
+)
+print(result.writeback["hecras_66_writeback"])
+# {'profile': 'hecras-6.6-unstored-face-profiles', 'sort': 'legacy',
+#  'omitted_datasets': {'Perimeter 1': ['FacePoints Elevation',
+#                                       'Faces Profile Info', 'Faces Profile Values']}}
+```
+
+Each area's `writeback["areas"][area]["omitted_datasets"]` lists what was
+skipped, and one WARNING is logged. The write-back still fails closed and
+leaves the file unchanged in these cases:
+
+- the 6.6 bundle was computed with another sort (or `write_bundle()` was
+  called without `sort`);
+- any other dataset is missing;
+- the face profiles are missing from a file with any other label;
+- `require_supported_version=True` (6.6 is not a supported label; the usual
+  version warning still applies).
+
+Qualify each 6.6 model with `validate_rust_equivalence()` before you rely on
+the tables.
+
 ### Native version in the harness
 
 `validate_rust_equivalence(hecras_version=None)` uses the newest checked

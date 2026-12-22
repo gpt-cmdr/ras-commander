@@ -200,6 +200,17 @@ PRODUCT_DATASETS = (
 )
 LONG_FACE_POINTS = 1000  # L-1: native integrates these faces with a racy parallel loop
 
+# HEC-RAS 6.6 write-back profile. A 6.6 geometry HDF does not store the face
+# profiles the engine computes for 7.0.x (``Faces Profile Info``/``Values``)
+# or ``FacePoints Elevation``. Its other 2D tables matched native 6.6
+# bitwise on the models checked only with ``--sort legacy`` (the default sort
+# left some face and cell tables different). On a 6.6 file the write-back
+# therefore skips exactly these datasets where the file has none, records
+# them in the receipt, and requires ``sort="legacy"``; it never creates them.
+HECRAS_66_UNSTORED_DATASETS = ("Faces Profile Info", "Faces Profile Values", "FacePoints Elevation")
+HECRAS_66_REQUIRED_SORT = "legacy"
+HECRAS_66_WRITEBACK_PROFILE = "hecras-6.6-unstored-face-profiles"
+
 # Currency attributes. A native HEC-RAS 7.0.1 RAS Mapper recompute
 # (``RasMap.recompute_property_tables``) changes exactly these attributes and
 # nothing else outside the product datasets, as an attribute-only diff of
@@ -888,6 +899,7 @@ def _write_component_bundle(
     target: Path, bundle: Path, engine: RustEngineInfo, *,
     restore_mtime: bool = True, restamp_currency: bool = True,
     require_supported_version: bool = False, timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
+    sort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``target``: 2D tables, 1D tables and pipe networks.
 
@@ -918,7 +930,7 @@ def _write_component_bundle(
         receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
                                restamp_currency=restamp_currency,
                                require_supported_version=require_supported_version, warn_on_mismatch=False,
-                               deadline=deadline)
+                               deadline=deadline, sort=sort)
         receipt["land_cover_regions"] = region_record
         return receipt
 
@@ -990,7 +1002,7 @@ def _write_component_bundle(
             if manifest.get("areas"):
                 receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
                                        require_supported_version=require_supported_version, warn_on_mismatch=False,
-                                       deadline=deadline)
+                                       deadline=deadline, sort=sort)
             else:
                 receipt = {"areas": {}, "currency": {}}
             shutil.copymode(target, staged)
@@ -1258,6 +1270,12 @@ def _label_hecras_version(file_version: Optional[str]) -> Optional[str]:
     if len(parts) >= 2 and parts[0].upper() == "HEC-RAS":
         return parts[1]
     return None
+
+
+def _is_hecras_66(file_version: Optional[str]) -> bool:
+    """Whether a ``File Version`` label names HEC-RAS 6.6 (``6.6`` or ``6.6.x``)."""
+    version = _label_hecras_version(file_version)
+    return version is not None and (version == "6.6" or version.startswith("6.6."))
 
 
 def resolve_version_policy(
@@ -1531,6 +1549,7 @@ def write_bundle(
     warn_on_mismatch: bool = True,
     allow_file_version_mismatch: Optional[bool] = None,
     deadline: Optional[float] = None,
+    sort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``geom_hdf`` in place, guarded, and return a receipt.
 
@@ -1538,13 +1557,22 @@ def write_bundle(
     is checked before the file is changed and again before the receipt is
     returned; expiry after the change rolls the file back.
 
+    ``sort`` is the engine ``--sort`` the bundle was computed with (``None``
+    when unknown). It matters only for HEC-RAS 6.6 geometry: a 6.6 file does
+    not store :data:`HECRAS_66_UNSTORED_DATASETS`, so each of them that the
+    file lacks is skipped (listed in the area's ``omitted_datasets`` and in
+    ``hecras_66_writeback``), and only for ``sort="legacy"``, the order whose
+    6.6 tables matched native. Any other version, or any other missing
+    dataset, is refused as before: no dataset is ever created.
+
     Preconditions: a supported ``File Version`` (HEC-RAS 7.0.1 or 7.0.2; any
     other label is written with a warning recorded in the receipt's
     ``file_version`` and ``version_warning``, or refused with
     ``require_supported_version=True``; ``allow_file_version_mismatch`` is
     the deprecated spelling), ``Complete Geometry=True``,
     every target dataset already present with the same dtype (no dataset is
-    created; one is resized only where its ``maxshape`` allows), and the
+    created; one is resized only where its ``maxshape`` allows; on HEC-RAS 6.6
+    geometry the unstored face profiles are skipped, see ``sort``), and the
     engine's area attributes equal to the file's. Products are validated
     first. A full-file backup is restored on any failure, every write is
     read back exactly, and the receipt proves that no dataset outside the
@@ -1586,6 +1614,8 @@ def write_bundle(
     rec["corrections"] = engine_corrections(None, manifest)
     if not complete:
         raise RustPreprocessError(f"{geom_hdf.name}: Complete Geometry is not True")
+    hecras_66 = _is_hecras_66(fv)
+    omitted: Dict[str, List[str]] = {}
     with h5py.File(geom_hdf, "r") as f:
         for am in manifest["areas"]:
             area = am["area"]
@@ -1596,7 +1626,17 @@ def write_bundle(
             t = by_area.get(area, {})
             for ds, a in t.items():
                 if ds not in g:
-                    raise RustPreprocessError(f"{area}/{ds} does not exist; the write-back never creates datasets")
+                    if hecras_66 and ds in HECRAS_66_UNSTORED_DATASETS:
+                        omitted.setdefault(area, []).append(ds)
+                        continue
+                    hint = ""
+                    if ds in HECRAS_66_UNSTORED_DATASETS:
+                        hint = (f"; only HEC-RAS 6.6 geometry may omit {', '.join(HECRAS_66_UNSTORED_DATASETS)}, "
+                                "and this file is not labeled 6.6")
+                    shown = repr(fv) if fv else "missing"
+                    raise RustPreprocessError(
+                        f"{area}/{ds} does not exist in {geom_hdf.name} (File Version {shown}); the write-back "
+                        f"never creates datasets{hint}")
                 d = g[ds]
                 if d.dtype.newbyteorder("=") != a.dtype.newbyteorder("="):
                     raise RustPreprocessError(f"{area}/{ds}: dtype {a.dtype} != stored {d.dtype}")
@@ -1616,11 +1656,34 @@ def write_bundle(
                     raise RustPreprocessError(
                         f"{area}/{info_name}: the packed layout written with {values_name} does not cover its "
                         "rows exactly once")
+            # The full engine output is validated, skipped datasets included.
+            skipped = sorted(omitted.get(area, ()))
             rec["areas"][area] = {
                 "validation": _validate_area(t, g),
                 "attributes_verified": sorted(am["attributes"]),
-                "datasets": sorted(t),
+                "datasets": sorted(set(t) - set(skipped)),
+                "omitted_datasets": skipped,
             }
+    rec["hecras_66_writeback"] = None
+    if omitted:
+        if sort != HECRAS_66_REQUIRED_SORT:
+            raise RustPreprocessError(
+                f"{geom_hdf.name}: a HEC-RAS 6.6 write-back needs a bundle computed with "
+                f"sort='{HECRAS_66_REQUIRED_SORT}' (engine --sort {HECRAS_66_REQUIRED_SORT}), the order whose 6.6 "
+                f"tables match native; got sort={sort!r}. Nothing was written.")
+        for area, names in omitted.items():
+            for ds in names:
+                by_area[area].pop(ds)
+        rec["hecras_66_writeback"] = {
+            "profile": HECRAS_66_WRITEBACK_PROFILE,
+            "sort": sort,
+            "omitted_datasets": {area: sorted(names) for area, names in sorted(omitted.items())},
+        }
+        logger.warning(
+            "%s: HEC-RAS 6.6 geometry does not store %s; the engine's values for them were validated but not "
+            "written (2D areas %s). The other tables were written as computed with --sort %s.",
+            geom_hdf.name, ", ".join(sorted({ds for names in omitted.values() for ds in names})),
+            ", ".join(sorted(omitted)), sort)
     rec["sha256_before"] = _sha256(geom_hdf)
     before = _dataset_hashes(geom_hdf)
     attrs_before = _attribute_snapshot(geom_hdf)
@@ -3068,7 +3131,7 @@ def compute_rust_experimental(
             receipt = _write_component_bundle(target, bundle, engine, restore_mtime=restore_mtime,
                                    restamp_currency=restamp_currency,
                                    require_supported_version=strict,
-                                   timeout=left())
+                                   timeout=left(), sort=options["sort"])
         except Exception:
             if not in_place:
                 target.unlink(missing_ok=True)
@@ -3605,7 +3668,8 @@ def validate_rust_equivalence(
         return report
     report.components = list(rust_report.get("components") or [])
     report.refused = rust_report.get("refused")
-    receipt = _write_component_bundle(rust_hdf, bundle, engine, require_supported_version=strict, timeout=timeout)
+    receipt = _write_component_bundle(rust_hdf, bundle, engine, require_supported_version=strict, timeout=timeout,
+                                      sort=options["sort"])
     Path(receipt["backup"]).unlink(missing_ok=True)
     report.notices = engine_notices(rust_report) or list(receipt.get("notices") or [])
     log_notices(report.notices, g_hdf.name)
