@@ -1423,25 +1423,31 @@ class TestDomainContainmentAudit:
             "structure": 0,
         }
 
-    def test_generate_refuses_before_loading_native_mesher(self, monkeypatch, tmp_path):
+    def test_generate_clips_breakline_before_loading_native_mesher(self, monkeypatch, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(
             tmp_path,
             breaklines=[("too-close", [(50.0, 500.0), (500.0, 500.0)])],
         )
         loaded = []
+
+        def stop_after_gate(hecras_dir=None):
+            loaded.append(hecras_dir)
+            raise RuntimeError("stop after containment gate")
+
         monkeypatch.setattr(
             geom_mesh_module,
             "_load_dlls",
-            lambda hecras_dir=None: loaded.append(hecras_dir),
+            stop_after_gate,
         )
 
         result = GeomMesh.generate(geom_text, mesh_name="MainArea")
 
         assert not result.ok
-        assert "Pre-mesh domain containment failed" in result.error_message
+        assert "stop after containment gate" in result.error_message
         assert result.domain_containment is not None
-        assert result.domain_containment.violations[0].feature_name == "too-close"
-        assert loaded == []
+        assert result.domain_containment.ok
+        assert result.domain_containment.checked_counts["breakline"] == 1
+        assert len(loaded) == 1
 
     def test_one_point_breakline_of_another_area_is_not_audited(self, tmp_path):
         geom_text, _hdf_path = _write_containment_fixture(

@@ -76,15 +76,24 @@ def test_invalid_policy_fails_fast_without_side_effects(tmp_path, monkeypatch, e
     assert _snapshot(tmp_path) == before
 
 
-def test_strict_default_still_refuses_real_near_perimeter_breakline(tmp_path):
+def test_generate_clips_real_near_perimeter_breakline_and_preserves_geometry(
+    monkeypatch, tmp_path
+):
     project, ras = _bald_eagle(tmp_path)
-    before = (project / "BaldEagleDamBrk.g02").read_bytes()
+    geometry = project / "BaldEagleDamBrk.g02"
+    before = geometry.read_bytes()
+
+    def stop_after_gate(hecras_dir=None):
+        raise RuntimeError("stop after containment gate")
+
+    monkeypatch.setattr(geom_mesh_module, "_load_dlls", stop_after_gate)
     result = GeomMesh.generate("02", ras_object=ras, allow_boundary_connections=True)
+
     assert not result.ok
-    assert "Pre-mesh domain containment failed" in result.error_message
-    assert "Breakline 1" in result.error_message
+    assert "stop after containment gate" in result.error_message
+    assert result.domain_containment is not None and result.domain_containment.ok
     assert result.premesh_policy == "strict" and result.premesh_warnings == []
-    assert (project / "BaldEagleDamBrk.g02").read_bytes() == before
+    assert geometry.read_bytes() == before
 
 
 def _containment(violations):
