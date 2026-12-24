@@ -9,6 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Run prepared HEC-RAS 7.0.2 bundles under Wine from Linux Python.**
+  [`RasCmdr.compute_plan_prepared_wine()`](../api/core.md#standalone-prepared-bundles-on-linux-with-wine)
+  and the `execute-prepared-wine` CLI command accept a standalone
+  `.p##.tmp.hdf`, `.b##` and `.x##` set. Each trial gets its own Wine
+  prefix and DSS output directory. The runner records wall time and checks
+  solver completion and the output HDF before publishing the result.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with

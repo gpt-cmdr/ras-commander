@@ -8347,6 +8347,60 @@ class RasCmdr:
 
     @staticmethod
     @log_call
+    def compute_plan_prepared_wine(
+        tmp_hdf: str | Path,
+        dest_folder: str | Path,
+        *,
+        ras_unsteady_exe: str | Path | None = None,
+        wine_prefix: str | Path | None = None,
+        wine_binary: str | Path | None = None,
+        num_cores: int = 1,
+        cpu_ids: Iterable[int] | None = None,
+        max_runtime: float | None = None,
+        simulation_hours: float | None = None,
+    ) -> 'ComputeResult':
+        """Run a standalone HEC-RAS 7.0.2 unsteady bundle under Wine on Linux.
+
+        Supply a trusted, solver-ready bundle and an initialized win64 prefix
+        with the HEC-RAS terms accepted. Each call copies the prefix and stages
+        the inputs under a private Z drive. No initialized project is needed.
+
+        Args:
+            tmp_hdf: Pre-solve .p##.tmp.hdf or directory containing exactly one.
+                The matching .b## and geometry .x## must be beside it.
+            dest_folder: New trial directory outside the bundle and prefix.
+            ras_unsteady_exe: Windows C drive path or host path inside the
+                seed drive_c. Defaults to RAS_COMMANDER_RAS_UNSTEADY_EXE.
+            wine_prefix: Seed directory. Defaults to RAS_COMMANDER_WINE_PREFIX_SEED,
+                then WINEPREFIX. The seed must be idle.
+            wine_binary: Wine executable. Defaults to WINE, then wine on PATH.
+            num_cores: Solver and OpenMP/MKL thread count, capped to available CPUs.
+            cpu_ids: Optional distinct logical CPU IDs for taskset. Choose one
+                per physical core for a physical-core benchmark.
+            max_runtime: Optional wall time limit in seconds for the command.
+            simulation_hours: Optionally shorten the staged simulation to this
+                many hours from its start, in whole minutes.
+
+        Returns:
+            ComputeResult: Solver-only status. execution_details includes the work
+            directory, combined log, elapsed seconds, and verified result path
+            on success or failure stage and detail on failure.
+
+        Raises:
+            OSError: A required file is unavailable or the host is not Linux.
+            RuntimeError: A required command is missing from the runtime.
+            ValueError: Invalid bundle, runtime configuration or trial settings.
+        """
+        from ._prepared_wine import run_prepared
+
+        return run_prepared(
+            tmp_hdf, dest_folder, ras_unsteady_exe=ras_unsteady_exe,
+            wine_prefix=wine_prefix, wine_binary=wine_binary, num_cores=num_cores,
+            cpu_ids=cpu_ids, max_runtime=max_runtime, simulation_hours=simulation_hours,
+        )
+
+    @staticmethod
+    @log_call
     def compute_plan_precompiled(
         plan_number: Union[str, Number],
         dest_folder: Union[str, Path],
@@ -8613,18 +8667,7 @@ class RasCmdr:
             details["returncode"] = completed.returncode
             if completed.returncode:
                 raise RuntimeError(f"RasUnsteady exited with code {completed.returncode}")
-            success, reason = RasCmdr._validate_linux_solve(log, staged, number)
-            if not success:
-                raise RuntimeError(reason)
-            with h5py.File(staged, "r") as hdf:
-                summary = hdf.get("Results/Unsteady/Summary")
-                if summary is None or summary.attrs.get("Solution") not in (
-                    "Unsteady Finished Successfully", b"Unsteady Finished Successfully",
-                ):
-                    raise RuntimeError("The unsteady summary does not report successful completion")
-                window = RasCmdr._inspect_simulation_window(hdf)
-                if window["window_complete"] is not True:
-                    raise RuntimeError(window["detail"])
+            RasCmdr._verify_precompiled_result(log, staged, number)
 
             stage = "result_publication"
             release_native_sessions(work_dir)
@@ -8647,6 +8690,24 @@ class RasCmdr:
             work_dir=str(destination),
         )
         return ComputeResult(True, execution_details=details)
+
+    @staticmethod
+    def _verify_precompiled_result(log: Path, staged: Path, number: str) -> None:
+        """Check the solver log, unsteady output, summary and simulation clock."""
+        import h5py
+
+        success, reason = RasCmdr._validate_linux_solve(log, staged, number)
+        if not success:
+            raise RuntimeError(reason)
+        with h5py.File(staged, "r") as hdf:
+            summary = hdf.get("Results/Unsteady/Summary")
+            if summary is None or summary.attrs.get("Solution") not in (
+                "Unsteady Finished Successfully", b"Unsteady Finished Successfully",
+            ):
+                raise RuntimeError("The unsteady summary does not report successful completion")
+            window = RasCmdr._inspect_simulation_window(hdf)
+            if window["window_complete"] is not True:
+                raise RuntimeError(window["detail"])
 
     @staticmethod
     def _postprocess_precompiled(
