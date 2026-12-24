@@ -1,8 +1,9 @@
-"""Command-line entry point for portable steady HEC-RAS requests."""
+"""Command-line entry point for portable requests and prepared Wine runs."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import shutil
@@ -372,7 +373,7 @@ def _execute_with_wine(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Return the ``execute-request`` command-line parser."""
+    """Return the execution command-line parser."""
     parser = argparse.ArgumentParser(prog="ras-commander")
     subparsers = parser.add_subparsers(dest="command", required=True)
     execute = subparsers.add_parser(
@@ -380,12 +381,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="execute one immutable one-core HEC-RAS plan request (steady or unsteady)",
     )
     execute.add_argument("request", type=Path)
+    prepared = subparsers.add_parser(
+        "execute-prepared-wine",
+        help="run a standalone HEC-RAS 7.0.2 pre-solve bundle on Linux",
+    )
+    prepared.add_argument("tmp_hdf", type=Path, help="plan .tmp.hdf or single-bundle directory")
+    prepared.add_argument("dest_folder", type=Path, help="new trial directory")
+    prepared.add_argument("--ras-unsteady-exe", help="C drive path to RasUnsteady.exe in the seed")
+    prepared.add_argument("--wine-prefix", type=Path, help="initialized win64 seed to copy")
+    prepared.add_argument("--wine-binary", help="Wine executable")
+    prepared.add_argument("--num-cores", type=int, default=1)
+    prepared.add_argument("--cpu-ids", type=int, nargs="+", help="logical CPU IDs for taskset")
+    prepared.add_argument("--max-runtime", type=float, help="command timeout in seconds")
+    prepared.add_argument("--simulation-hours", type=float, help="shorten the staged simulation")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the portable request CLI and return a process exit code."""
     args = build_parser().parse_args(argv)
+    if args.command == "execute-prepared-wine":
+        from ..RasCmdr import RasCmdr
+
+        try:
+            options = vars(args).copy()
+            options.pop("command")
+            result = RasCmdr.compute_plan_prepared_wine(**options)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"ras-commander execute-prepared-wine: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"success": result.success, **result.execution_details}))
+        return 0 if result.success else 1
     if args.command == "execute-request":
         request_path = args.request.resolve()
         try:

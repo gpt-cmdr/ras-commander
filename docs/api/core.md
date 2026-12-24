@@ -240,6 +240,7 @@ treated as requiring manual review.
         - compute_plan
         - compute_plan_linux
         - compute_plan_precompiled
+        - compute_plan_prepared_wine
         - compute_test_mode
         - inspect_execution_evidence
         - inspect_plan_processes
@@ -379,6 +380,73 @@ earlier run left in the source project.
 
 The [example notebook](../notebooks/118_precompiled_unsteady_runs.md) compares
 two solver-only runs with a normal run.
+
+#### Standalone prepared bundles on Linux with Wine
+
+Use `RasCmdr.compute_plan_prepared_wine()` to repeat a clear-water unsteady
+simulation with the HEC-RAS 7.0.2 Windows solver from Linux Python. The
+bundle supplies the plan, geometry and event data. You do not need a
+project tree, an initialized `RasPrj`, or Windows Python.
+
+For example, if `River.p04.tmp.hdf` identifies `River.g02`, place
+`River.b04` and `River.x02` beside the HDF. The plan and geometry numbers
+can differ. Supply the HDF path or a directory containing exactly one
+`.tmp.hdf`. Use a completed pre-solve bundle with no `Results` group.
+The runner also copies the matching `.c##` and adjacent `.ic`, `.rst`
+and `.dss` files. Keep the source directory unchanged during staging.
+
+Install Wine, `wineserver`, `xvfb-run` and util-linux `script`. Use an idle,
+initialized win64 prefix with HEC-RAS 7.0.2 installed and its terms accepted.
+Set `WINEPREFIX` or `RAS_COMMANDER_WINE_PREFIX_SEED` to that directory
+(the latter takes precedence). Set `RAS_COMMANDER_RAS_UNSTEADY_EXE` to the
+solver's Windows C drive path or its Linux path inside the seed's
+`drive_c`. The runner uses `WINE` or searches for `wine` on `PATH`.
+The arguments `wine_prefix`, `ras_unsteady_exe` and `wine_binary` override
+these settings.
+
+```python
+from ras_commander import RasCmdr
+
+result = RasCmdr.compute_plan_prepared_wine(
+    "inputs/River.p04.tmp.hdf", "trials/run-01", num_cores=4, max_runtime=3600,
+)
+if not result:
+    raise RuntimeError(result.failure_reason)
+details = result.execution_details
+print(details["result_hdf"], details["wall_seconds"])
+```
+
+The equivalent CLI command writes a JSON result. Exit codes are 0 for
+success, 1 for a failed trial and 2 for invalid input or configuration.
+
+```bash
+python -m ras_commander.remote.execute_request execute-prepared-wine \
+    inputs/River.p04.tmp.hdf trials/run-01 --num-cores 4 --max-runtime 3600
+```
+
+Give each trial a new destination outside the source and seed. Allow space
+beside it for a full temporary copy of the prefix per concurrent run. The
+private Z drive maps `Z:\job\Input` to the trial's `job/Input` directory,
+so two runs can write the same DSS filename independently. Use trusted
+bundles with flat, relative DSS paths or paths under that directory.
+The runner removes the temporary prefix and keeps the staged files and
+combined console log in the trial directory.
+
+`num_cores` defaults to 1. The runner caps it to the available CPU count
+and sets the staged HDF core attributes, `OMP_NUM_THREADS` and
+`MKL_NUM_THREADS`. For explicit placement, install `taskset` and pass
+`cpu_ids` (`--cpu-ids`) from the process's allowed CPU set. For physical
+cores, select one logical CPU per core. To shorten a trial, pass
+`simulation_hours` (`--simulation-hours`) in whole-minute increments.
+This updates the staged boundary and HDF end times together.
+
+`wall_seconds` measures the command including display and Wine startup,
+excluding staging, server shutdown and verification. The runner checks the
+exit code, solver version and completion messages, populated unsteady output,
+solution status and simulation clock before renaming the staged HDF to
+`.p##.hdf`. Like `compute_plan_precompiled()`, it returns solver output only.
+On failure, inspect `failure_stage`, `failure_detail` and `log_path` in
+`execution_details`. A failure before launch may have no log.
 
 #### WSL solver supervision
 
