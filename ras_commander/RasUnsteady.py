@@ -122,6 +122,7 @@ import os
 import tempfile
 import warnings
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from ._fixed_width import _format_fixed_width_value
 from .RasPrj import ras
@@ -190,6 +191,13 @@ class RasUnsteady:
         ("Ground Water Interflow=", "Ground Water Interflow"),
         ("Navigation Dam=", "Navigation Dam"),
         ("Rule Operation=", "Rule Operation"),
+    )
+    # Boundary types that "Flow Hydrograph QMult=" scales.
+    _FLOW_MULTIPLIER_TYPES = (
+        "Flow Hydrograph",
+        "Lateral Inflow Hydrograph",
+        "Uniform Lateral Inflow Hydrograph",
+        "Uniform Lateral Inflow",
     )
     _GLOBAL_TRAILER_PREFIXES = (
         "Met Station=",
@@ -12290,6 +12298,125 @@ class RasUnsteady:
         return subbasins
 
     @staticmethod
+    def _find_station_blocks(
+        blocks: List[Dict[str, Any]], river_station: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Return the boundary blocks a ``river_station`` selector names.
+
+        The full ``Boundary Location=`` value wins, then an exact station,
+        connection, area, pump station or BC line name, then an equal station
+        number (``.4`` is ``0.40``). When none exists, the downstream station
+        of a lateral range is tried the same way, and then a text selector
+        matches as a substring. Those two must match one block: more than one
+        raises ``ValueError``, as does an empty selector. A number never
+        matches part of a location, so ``0.4`` cannot select ``10.4``.
+        """
+        key = river_station.strip()
+        if not key:
+            raise ValueError("river_station is empty")
+        number = RasUnsteady._station_number(key)
+        # HEC-RAS can pad fields with NUL, and a malformed location can be short
+        named = [
+            (b, [part.replace("\x00", "").strip() for part in b["parts"]] + [""] * 4)
+            for b in blocks
+        ]
+
+        def equal_number(field: int) -> List[Dict[str, Any]]:
+            return [
+                b for b, parts in named
+                if number and RasUnsteady._station_number(parts[field]) == number
+            ]
+
+        exact = (
+            [b for b in blocks if b["location"].strip() == key]
+            or [b for b, parts in named if key in (parts[2:3] + parts[4:8])]
+            or equal_number(2)
+        )
+        if exact:
+            return exact
+        matches = [b for b, parts in named if key == parts[3]] or equal_number(3)
+        if not matches and not number:
+            matches = [
+                b for b in blocks if river_station in f"Boundary Location={b['location']}"
+            ]
+        if len(matches) > 1:
+            RasUnsteady._raise_ambiguous_station(river_station, matches)
+        return matches
+
+    @staticmethod
+    def _station_number(station: str) -> Optional[Tuple[Decimal, str]]:
+        """Return a station's (number, interpolation ``*``), or None if not numeric."""
+        match = re.fullmatch(r'(-?(?:\d+\.?\d*|\.\d+))(\*?)', station)
+        return (Decimal(match[1]), match[2]) if match else None
+
+    @staticmethod
+    def _find_station_block(
+        blocks: List[Dict[str, Any]], river_station: str, for_multiplier: bool
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Return the one boundary block named by ``river_station``, or None.
+
+        One location can hold a gate block and a flow block. A multiplier
+        applies only to the flow block, so prefer it when setting one. Blocks
+        at different locations stay ambiguous, whatever their types.
+        """
+        matches = RasUnsteady._find_station_blocks(blocks, river_station)
+        if for_multiplier and len({b["location"].strip() for b in matches}) == 1:
+            matches = [
+                b for b in matches if b["bc_type"] in RasUnsteady._FLOW_MULTIPLIER_TYPES
+            ] or matches
+        if len(matches) > 1:
+            RasUnsteady._raise_ambiguous_station(river_station, matches)
+        return matches[0] if matches else None
+
+    @staticmethod
+    def _raise_ambiguous_station(river_station: str, blocks: List[Dict[str, Any]]) -> None:
+        """Raise ValueError listing the locations a selector matched."""
+        locations = [b["location"].strip() for b in blocks]
+        if len(set(locations)) == 1:
+            advice = "They share one Boundary Location, so river_station cannot tell them apart."
+        else:
+            advice = "Pass one full Boundary Location value to select it."
+        raise ValueError(
+            f"river_station {river_station!r} matches {len(blocks)} boundaries: "
+            f"{locations}. {advice}"
+        )
+
+    @staticmethod
+    def _replace_dss_a_part(
+        line: str, new_a_part: str, old_a_part: Optional[str]
+    ) -> Optional[str]:
+        """
+        Return a ``DSS Path=`` line with the first name of its pathname replaced.
+
+        That is the A-part, or the B-part when only A is empty: ``//B/C/D/E/F/``
+        becomes ``//NEW/C/D/E/F/``. The other parts stay in position. Returns
+        None if A and B are both empty, for a blank or malformed pathname, or
+        for another ``old_a_part``.
+        """
+        dss_path = line[len('DSS Path='):].strip()
+        parts = list(RasUnsteady._parse_dss_path(dss_path).values())
+        # A pathname that is not its six parts between slashes is malformed.
+        lead, _, tail = dss_path.partition('/'.join(parts))
+        if lead not in ('/', '//') or not (tail == '/' or (tail == '' and parts[5])):
+            return None
+        first = 0 if parts[0] else 1
+        if not parts[first] or (old_a_part is not None and parts[first] != old_a_part):
+            return None
+        parts[first] = new_a_part
+        if dss_path.startswith('//'):  # empty A, or the legacy //A/B/C/D/E/F/
+            return f"DSS Path=//{'/'.join(parts[first:])}/\n"
+        return f"DSS Path=/{'/'.join(parts)}{tail}\n"
+
+    @staticmethod
+    def _insert_line(lines: List[str], idx: int, new_line: str) -> None:
+        """Insert a line, first ending the line above if the file did not."""
+        if not lines[idx - 1].endswith('\n'):
+            lines[idx - 1] += '\n'
+        lines.insert(idx, new_line)
+
+    @staticmethod
     @log_call
     def update_dss_path_by_station(
         unsteady_file: Union[str, Path],
@@ -12305,24 +12432,44 @@ class RasUnsteady:
         A-part (first segment) from one value to another. Useful for mapping HMS
         subbasins to different DSS outputs.
 
+        "A-part" here means the first name in the pathname. HEC-HMS writes
+        ``//SUBBASIN/FLOW/...`` with an empty DSS A-part, so there the subbasin
+        name is replaced: ``//NEW/FLOW/...``. Example notebook 312 describes
+        this differently (project A-part, not the B-part subbasin).
+
         Parameters
         ----------
         unsteady_file : str or Path
             Path to the unsteady flow file (.u##)
         river_station : str
-            River station identifier (partial match supported)
+            Full ``Boundary Location=`` value, or an exact river station,
+            storage connection, area, pump station or BC line name. An equal
+            station number also matches (``.4`` finds ``0.40``). If none
+            exists, the downstream station of a lateral range is used, then
+            part of a location's text; each must find only one boundary. A
+            plain number, with or without a trailing ``*``, must be a whole
+            station: ``0.4`` does not find ``10.4``.
         new_a_part : str
             New A-part value (e.g., "A120A")
         old_a_part : str, optional
-            Only replace if current A-part matches this value. If None, replaces
-            regardless of current value.
+            Only replace if current A-part (first name) matches this value. If
+            None, replaces regardless of current value.
         ras_object : optional
             Custom RAS object to use instead of the global one
 
         Returns
         -------
         int
-            Number of DSS paths updated
+            Number of DSS paths updated. Every boundary at an exact match is
+            updated, for example the same station on two rivers. A blank or
+            malformed ``DSS Path=`` is left as it is and not counted.
+
+        Raises
+        ------
+        ValueError
+            If ``river_station`` is empty, or there is no exact match and it
+            is the downstream station or part of the text of more than one
+            location. The file is not changed.
 
         Example
         -------
@@ -12351,35 +12498,16 @@ class RasUnsteady:
             lines = f.readlines()
 
         update_count = 0
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-
-            # Find matching Boundary Location
-            if line.startswith('Boundary Location=') and river_station in line:
-                # Look for DSS Path within this boundary block (search forward)
-                j = i + 1
-                while j < len(lines) and j < i + 50:
-                    if lines[j].startswith('Boundary Location='):
-                        break  # Next boundary block
-                    if lines[j].startswith('DSS Path='):
-                        dss_path = lines[j].replace('DSS Path=', '').strip()
-                        # Parse current A-part
-                        clean_path = dss_path.strip('/')
-                        parts = clean_path.split('/')
-                        if len(parts) >= 1:
-                            current_a_part = parts[0]
-                            # Check if we should update (old_a_part matches or not specified)
-                            if old_a_part is None or current_a_part == old_a_part:
-                                # Build new path with new A-part
-                                parts[0] = new_a_part
-                                new_dss_path = '//' + '/'.join(parts) + '/'
-                                lines[j] = f'DSS Path={new_dss_path}\n'
-                                update_count += 1
-                                logger.debug(f"Updated DSS Path at line {j+1}: A-part '{current_a_part}' -> '{new_a_part}'")
-                        break
-                    j += 1
-            i += 1
+        blocks = RasUnsteady._find_boundary_blocks(lines)
+        for block in RasUnsteady._find_station_blocks(blocks, river_station):
+            for j in range(block['start_idx'] + 1, block['end_idx']):
+                if lines[j].startswith('DSS Path='):
+                    new_line = RasUnsteady._replace_dss_a_part(lines[j], new_a_part, old_a_part)
+                    if new_line is not None:
+                        logger.debug(f"Updated DSS Path at line {j+1}: A-part -> '{new_a_part}'")
+                        lines[j] = new_line
+                        update_count += 1
+                    break
 
         if update_count > 0:
             _write_ras_text(unsteady_path, "".join(lines), encoding="utf-8")
@@ -12411,7 +12539,13 @@ class RasUnsteady:
         unsteady_file : str or Path
             Path to the unsteady flow file (.u##)
         river_station : str
-            River station identifier (partial match supported)
+            Full ``Boundary Location=`` value, or an exact river station,
+            storage connection, area, pump station or BC line name. An equal
+            station number also matches (``.4`` finds ``0.40``). If none
+            exists, the downstream station of a lateral range is used, then
+            part of a location's text; each must find only one boundary. A
+            plain number, with or without a trailing ``*``, must be a whole
+            station: ``0.4`` does not find ``10.4``.
         new_multiplier : float
             New multiplier value (e.g., 0.5, 1.0)
         ras_object : optional
@@ -12421,6 +12555,13 @@ class RasUnsteady:
         -------
         bool
             True if multiplier was updated/inserted, False if boundary not found
+
+        Raises
+        ------
+        ValueError
+            If ``river_station`` is empty or names more than one boundary. A
+            flow block is chosen over a gate or stage block only when both have
+            the same full location. The file is not changed.
 
         Example
         -------
@@ -12457,62 +12598,46 @@ class RasUnsteady:
             lines = f.readlines()
 
         updated = False
-        i = 0
-        while i < len(lines):
-            line = lines[i]
+        block = RasUnsteady._find_station_block(
+            RasUnsteady._find_boundary_blocks(lines), river_station, for_multiplier=True
+        )
+        if block is not None:
+            boundary_idx = block['start_idx']
+            block_end_idx = block['end_idx']
+            qmult_idx = None
+            flow_hydro_idx = None
+            for j in range(boundary_idx + 1, block_end_idx):
+                if lines[j].startswith('Flow Hydrograph QMult='):
+                    qmult_idx = j
+                if lines[j].startswith('Flow Hydrograph='):
+                    flow_hydro_idx = j
 
-            # Find matching Boundary Location
-            if line.startswith('Boundary Location=') and river_station in line:
-                boundary_idx = i
-                qmult_idx = None
-                flow_hydro_idx = None
-                block_end_idx = None
+            # Format the new QMult line
+            qmult_line = f'Flow Hydrograph QMult= {new_multiplier}\n'
 
-                # Scan the boundary block
-                j = i + 1
-                while j < len(lines) and j < i + 50:
-                    current_line = lines[j]
-                    if current_line.startswith('Boundary Location='):
-                        block_end_idx = j
+            if qmult_idx is not None:
+                # Update existing line
+                old_value = lines[qmult_idx].replace('Flow Hydrograph QMult=', '').strip()
+                lines[qmult_idx] = qmult_line
+                logger.debug(f"Updated QMult at line {qmult_idx+1}: {old_value} -> {new_multiplier}")
+                updated = True
+            elif flow_hydro_idx is not None:
+                # Insert after Flow Hydrograph line (skip the data values first)
+                # Find the end of hydrograph data by looking for next key=value line
+                insert_idx = flow_hydro_idx + 1
+                while insert_idx < block_end_idx:
+                    test_line = lines[insert_idx].strip()
+                    if '=' in test_line and not test_line[0].isdigit():
                         break
-                    if current_line.startswith('Flow Hydrograph QMult='):
-                        qmult_idx = j
-                    if current_line.startswith('Flow Hydrograph='):
-                        flow_hydro_idx = j
-                    j += 1
-
-                if block_end_idx is None:
-                    block_end_idx = len(lines)
-
-                # Format the new QMult line
-                qmult_line = f'Flow Hydrograph QMult= {new_multiplier}\n'
-
-                if qmult_idx is not None:
-                    # Update existing line
-                    old_value = lines[qmult_idx].replace('Flow Hydrograph QMult=', '').strip()
-                    lines[qmult_idx] = qmult_line
-                    logger.debug(f"Updated QMult at line {qmult_idx+1}: {old_value} -> {new_multiplier}")
-                    updated = True
-                elif flow_hydro_idx is not None:
-                    # Insert after Flow Hydrograph line (skip the data values first)
-                    # Find the end of hydrograph data by looking for next key=value line
-                    insert_idx = flow_hydro_idx + 1
-                    while insert_idx < block_end_idx:
-                        test_line = lines[insert_idx].strip()
-                        if '=' in test_line and not test_line[0].isdigit():
-                            break
-                        insert_idx += 1
-                    lines.insert(insert_idx, qmult_line)
-                    logger.debug(f"Inserted QMult at line {insert_idx+1}: {new_multiplier}")
-                    updated = True
-                else:
-                    # No Flow Hydrograph found, insert after Boundary Location
-                    lines.insert(boundary_idx + 1, qmult_line)
-                    logger.debug(f"Inserted QMult at line {boundary_idx+2}: {new_multiplier}")
-                    updated = True
-
-                break  # Found and processed the matching boundary
-            i += 1
+                    insert_idx += 1
+                RasUnsteady._insert_line(lines, insert_idx, qmult_line)
+                logger.debug(f"Inserted QMult at line {insert_idx+1}: {new_multiplier}")
+                updated = True
+            else:
+                # No Flow Hydrograph found, insert after Boundary Location
+                RasUnsteady._insert_line(lines, boundary_idx + 1, qmult_line)
+                logger.debug(f"Inserted QMult at line {boundary_idx+2}: {new_multiplier}")
+                updated = True
 
         if updated:
             _write_ras_text(unsteady_path, "".join(lines), encoding="utf-8")
@@ -12542,8 +12667,11 @@ class RasUnsteady:
             Path to the unsteady flow file (.u##)
         updates : List[Dict[str, Any]]
             List of update dictionaries. Each dict can contain:
-            - river_station: str (required) - partial match supported
-            - new_a_part: str (optional) - new DSS A-part value
+            - river_station: str (required) - matched as in
+              update_flow_multiplier_by_station(); an update without one is
+              skipped with a warning
+            - new_a_part: str (optional) - new DSS A-part value; replaces the
+              first name, as in update_dss_path_by_station()
             - old_a_part: str (optional) - only replace if current A-part matches
             - new_multiplier: float (optional) - new QMult value
         ras_object : optional
@@ -12553,6 +12681,12 @@ class RasUnsteady:
         -------
         int
             Total number of updates applied
+
+        Raises
+        ------
+        ValueError
+            If any ``river_station`` names more than one boundary. No update in
+            the list is written.
 
         Example
         -------
@@ -12591,10 +12725,11 @@ class RasUnsteady:
             lines = f.readlines()
 
         total_updates = 0
+        blocks = RasUnsteady._find_boundary_blocks(lines)
 
         for update in updates:
             river_station = update.get('river_station')
-            if not river_station:
+            if not river_station or not river_station.strip():
                 logger.warning("Update missing 'river_station' key, skipping")
                 continue
 
@@ -12603,77 +12738,63 @@ class RasUnsteady:
             new_multiplier = update.get('new_multiplier')
 
             # Find the boundary block
-            i = 0
-            while i < len(lines):
-                line = lines[i]
+            block = RasUnsteady._find_station_block(
+                blocks, river_station, for_multiplier=new_multiplier is not None
+            )
+            if block is not None:
+                boundary_idx = block['start_idx']
+                block_end_idx = block['end_idx']
+                dss_path_idx = None
+                qmult_idx = None
+                flow_hydro_idx = None
+                for j in range(boundary_idx + 1, block_end_idx):
+                    if lines[j].startswith('DSS Path='):
+                        dss_path_idx = j
+                    if lines[j].startswith('Flow Hydrograph QMult='):
+                        qmult_idx = j
+                    if lines[j].startswith('Flow Hydrograph='):
+                        flow_hydro_idx = j
 
-                if line.startswith('Boundary Location=') and river_station in line:
-                    boundary_idx = i
-                    block_end_idx = None
-                    dss_path_idx = None
-                    qmult_idx = None
-                    flow_hydro_idx = None
+                # Update DSS A-part if requested
+                if new_a_part and dss_path_idx is not None:
+                    new_line = RasUnsteady._replace_dss_a_part(
+                        lines[dss_path_idx], new_a_part, old_a_part
+                    )
+                    if new_line is not None:
+                        lines[dss_path_idx] = new_line
+                        total_updates += 1
+                        logger.debug(f"Updated A-part for station '{river_station}': -> '{new_a_part}'")
 
-                    # Scan the boundary block
-                    j = i + 1
-                    while j < len(lines) and j < i + 50:
-                        current_line = lines[j]
-                        if current_line.startswith('Boundary Location='):
-                            block_end_idx = j
-                            break
-                        if current_line.startswith('DSS Path='):
-                            dss_path_idx = j
-                        if current_line.startswith('Flow Hydrograph QMult='):
-                            qmult_idx = j
-                        if current_line.startswith('Flow Hydrograph='):
-                            flow_hydro_idx = j
-                        j += 1
+                # Update/insert QMult if requested
+                if new_multiplier is not None:
+                    qmult_line = f'Flow Hydrograph QMult= {new_multiplier}\n'
 
-                    if block_end_idx is None:
-                        block_end_idx = len(lines)
+                    if qmult_idx is not None:
+                        lines[qmult_idx] = qmult_line
+                        total_updates += 1
+                        logger.debug(f"Updated QMult for station '{river_station}': {new_multiplier}")
+                    elif flow_hydro_idx is not None:
+                        # Find insertion point after hydrograph data
+                        insert_idx = flow_hydro_idx + 1
+                        while insert_idx < block_end_idx:
+                            test_line = lines[insert_idx].strip()
+                            if '=' in test_line and not test_line[0].isdigit():
+                                break
+                            insert_idx += 1
+                        RasUnsteady._insert_line(lines, insert_idx, qmult_line)
+                        total_updates += 1
+                        logger.debug(f"Inserted QMult for station '{river_station}': {new_multiplier}")
+                    else:
+                        RasUnsteady._insert_line(lines, boundary_idx + 1, qmult_line)
+                        total_updates += 1
+                        logger.debug(f"Inserted QMult for station '{river_station}': {new_multiplier}")
 
-                    # Update DSS A-part if requested
-                    if new_a_part and dss_path_idx is not None:
-                        dss_path = lines[dss_path_idx].replace('DSS Path=', '').strip()
-                        clean_path = dss_path.strip('/')
-                        parts = clean_path.split('/')
-                        if len(parts) >= 1:
-                            current_a_part = parts[0]
-                            if old_a_part is None or current_a_part == old_a_part:
-                                parts[0] = new_a_part
-                                new_dss_path = '//' + '/'.join(parts) + '/'
-                                lines[dss_path_idx] = f'DSS Path={new_dss_path}\n'
-                                total_updates += 1
-                                logger.debug(f"Updated A-part for station '{river_station}': '{current_a_part}' -> '{new_a_part}'")
-
-                    # Update/insert QMult if requested
-                    if new_multiplier is not None:
-                        qmult_line = f'Flow Hydrograph QMult= {new_multiplier}\n'
-
-                        if qmult_idx is not None:
-                            lines[qmult_idx] = qmult_line
-                            total_updates += 1
-                            logger.debug(f"Updated QMult for station '{river_station}': {new_multiplier}")
-                        elif flow_hydro_idx is not None:
-                            # Find insertion point after hydrograph data
-                            insert_idx = flow_hydro_idx + 1
-                            while insert_idx < block_end_idx:
-                                test_line = lines[insert_idx].strip()
-                                if '=' in test_line and not test_line[0].isdigit():
-                                    break
-                                insert_idx += 1
-                            lines.insert(insert_idx, qmult_line)
-                            # Adjust indices for subsequent operations
-                            block_end_idx += 1
-                            total_updates += 1
-                            logger.debug(f"Inserted QMult for station '{river_station}': {new_multiplier}")
-                        else:
-                            lines.insert(boundary_idx + 1, qmult_line)
-                            total_updates += 1
-                            logger.debug(f"Inserted QMult for station '{river_station}': {new_multiplier}")
-
-                    break  # Found and processed this station
-                i += 1
+                    if qmult_idx is None:
+                        # A line was inserted: adjust indices for later updates
+                        block['end_idx'] += 1
+                        for later in blocks[block['boundary_index'] + 1:]:
+                            later['start_idx'] += 1
+                            later['end_idx'] += 1
 
         if total_updates > 0:
             _write_ras_text(unsteady_path, "".join(lines), encoding="utf-8")

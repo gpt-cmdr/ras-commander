@@ -9,6 +9,29 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Station-based unsteady edits change the boundary you name.**
+  `RasUnsteady.update_flow_multiplier_by_station()`,
+  `update_dss_path_by_station()` and `update_boundary_dss_paths()` matched
+  `river_station` as text anywhere in the location, so `"0.4"` could edit
+  station `10.4`. An exact station, area, connection or BC line name now wins,
+  then an equal station number (`.4` and `0.40`), then the downstream station
+  of a lateral inflow if only one boundary has it. A number must be a whole
+  station: `"12727"` no longer finds `12727.63`, nor `"5.26"` the interpolated
+  `5.26*`; both count as not found. Other text can still match part of a
+  location. If it finds several boundaries, the call raises `ValueError` and
+  does not change the file. The multiplier and batch methods also raise when an
+  exact name occurs at several locations, such as one station number on two
+  rivers; pass the full `Boundary Location=` value. An empty `river_station`
+  raises, and the batch method skips it. All three methods now read the whole
+  boundary block, so a table longer than about 45 lines no longer gets a second
+  `Flow Hydrograph QMult=` line or hides its `DSS Path=`.
+- **DSS A-part edits no longer shift the other pathname parts.**
+  `update_dss_path_by_station()` and `update_boundary_dss_paths()` added a slash
+  to `/A/B/C/D/E/F/`, which moved every part one position. They now return
+  `/NEW/B/C/D/E/F/`. In `//SUBBASIN/FLOW/...`, the form HEC-HMS writes, they
+  replace the first name (the subbasin), as before; example notebook 312
+  describes this differently. A blank or malformed `DSS Path=` stays as it is.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
