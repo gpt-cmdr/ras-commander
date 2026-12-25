@@ -9,6 +9,52 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **SA/2D bridge edits change only the edited record.**
+  `GeomLateral.set_bridge_deck()`, `set_bridge_piers()`, `set_bridge_xs()`,
+  `set_bridge_approach_xs()` and `set_bridge_coefficients()` rewrote every
+  `Conn BR:` record from a partial model. That cleared the pier skew, the deck
+  low and high chord limits and the last deck and pier fields, and deleted
+  record types the library does not read. In files with a `BR Skew` record the
+  approach sections were not read, so an edit cleared them. Each method now
+  replaces its own record, updates `Connection Last Edited Time` and leaves the
+  text of every other line as it was. As with the other geometry writers, the
+  file is saved with CRLF line endings, so a file with LF endings changes on
+  every line.
+    - A blank low chord reads as `NaN` and is written back as a blank field.
+      Before, it shifted the values after it.
+    - Pier width and elevation lists longer than 10 points are read in full.
+    - `set_bridge_deck()` keeps the existing distance and weir coefficient when
+      `deck_distance` or `weir_coef` is omitted. Before, it reset them to 50.0
+      and 2.6. A new deck still gets those defaults.
+    - Station, elevation, width and Manning's n values are written with as many
+      decimals as fit the 8-character field, not rounded to 2 (3 for Manning's
+      n). Numbers in comma-separated fields keep every decimal, and numeric
+      text is written as supplied.
+    - `set_bridge_piers()` edits each existing pier at most once. It finds the
+      pier by `PierIndex`, then by its two stations, then by position if the
+      number of piers is unchanged. Any other pier is new and copies nothing
+      from an existing pier. A missing value (`NaN` or `None`) in a table or a
+      dict means the existing value stays; pass `[]` to clear a width or
+      elevation list and `""` to blank the skew.
+    - A bridge record whose point counts are not whole numbers or do not match
+      its data, or a deck record without its line of values, now raises
+      `ValueError` when it is read or edited. Before, the extra points were
+      dropped.
+    - These cases also raise `ValueError` before anything is written:
+        - a deck, section or coefficient record that occurs twice;
+        - a deck row whose `Location` is not `upstream` or `downstream`;
+        - a header value that is not a finite number, a new pier without both
+          stations, or an empty pier record (an empty list still removes all
+          piers);
+        - pier width and elevation lists of different lengths, or Manning's n
+          points that are not pairs;
+        - a repeated or invalid `PierIndex`, or piers at the same stations
+          without one;
+        - adding, removing or reordering piers when other lines stand between
+          them;
+        - a connection name that matches more than one connection, or a
+          connection with more than one bridge.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with

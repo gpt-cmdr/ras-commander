@@ -44,6 +44,7 @@ Example Usage:
 """
 
 import math
+import re
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -57,6 +58,9 @@ if TYPE_CHECKING:
 from .._ras_text import _replace_ras_bytes, _write_ras_text
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
+from .GeomBridge import GeomBridge
+from .GeomCrossSection import GeomCrossSection
+from .GeomNetwork import GeomNetwork
 from .GeomParser import GeomParser
 from .GeomStorage import GeomStorage
 
@@ -94,6 +98,21 @@ class GeomLateral:
         "LCMann Time=",
         "Chan Stop Cuts=",
         "Observed WS=",
+    )
+
+    # "Conn BR:" records in the order HEC-RAS writes them.
+    BRIDGE_DECK_RECORD = "Deck Dist Width WeirC"
+    BRIDGE_PIER_RECORD = "Pier Skew, UpSta & Num, DnSta & Num="
+    BRIDGE_PIER_VECTORS = (
+        'UpstreamWidths', 'UpstreamElevations', 'DownstreamWidths', 'DownstreamElevations',
+    )
+    BRIDGE_RECORD_ORDER = (
+        "Bridge=", BRIDGE_DECK_RECORD,
+        "BR SE=1,", "BR Bank Stations=1,", "BR Mann=1,",
+        "BR SE=2,", "BR Bank Stations=2,", "BR Mann=2,",
+        BRIDGE_PIER_RECORD, "BR Coef=", "BR Skew=",
+        "XS SE=1,", "XS Bank Stations=1,", "XS Mann=1,",
+        "XS SE=2,", "XS Bank Stations=2,", "XS Mann=2,",
     )
 
     CONNECTION_DATA_COLUMNS = [
@@ -2923,22 +2942,50 @@ class GeomLateral:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _find_bridge_subrecord_range(block_lines: List[str]) -> Optional[Tuple[int, int]]:
-        """Return (start, end) local indices for Conn BR: sub-records in a block."""
-        start = None
-        end = None
-        for i, line in enumerate(block_lines):
-            if line.startswith("Conn BR:"):
-                if start is None:
-                    start = i
-                end = i + 1
-                while end < len(block_lines) and not block_lines[end].startswith(("Conn BR:", "Connection=", "SA/2D Area Conn=", "Storage Area=")):
-                    if '=' in block_lines[end]:
-                        break
-                    end += 1
-        if start is None:
-            return None
-        return start, end
+    def _whole_number(value: Any, label: str, minimum: int = 0) -> int:
+        """Return a count or index as int, or raise ValueError."""
+        number = GeomBridge._parse_optional_float(value)
+        if number is None or not number.is_integer() or number < minimum:
+            raise ValueError(f"{label} must be a whole number of at least {minimum}, got {value!r}")
+        return int(number)
+
+    @staticmethod
+    def _bridge_record_starts(block_lines: List[str], record: str) -> List[int]:
+        """Return the index of each ``Conn BR: <record>`` line, ignoring spaces."""
+        key = f"Conn BR: {record}".replace(' ', '')
+        # The added comma finds a header that ends after its side, without a point count.
+        return [
+            i for i, line in enumerate(block_lines)
+            if f"{''.join(line.split())},".startswith(key)
+        ]
+
+    @staticmethod
+    def _read_bridge_vectors(
+        block_lines: List[str], start: int, header: str, counts: Sequence[int], blanks: Sequence[int] = ()
+    ) -> Tuple[List[List[float]], int]:
+        """Read the vectors of a bridge record, one per point count. Returns (vectors, next_idx).
+
+        Raises ValueError when the point counts and the data disagree: values after
+        the count, a blank value (except in the vectors numbered in ``blanks``), or
+        data rows after the last vector.
+        """
+        width, per_line = GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE
+        header = header.strip()
+        vectors = []
+        for number, count in enumerate(counts):
+            values, end = GeomBridge._read_fixed_width_values(block_lines, start, count)
+            for row, line in enumerate(block_lines[start:end]):
+                if line[min(count - row * per_line, per_line) * width:].strip():
+                    raise ValueError(f"More data than the point counts of {header!r}")
+            if number not in blanks and not all(math.isfinite(value) for value in values):
+                raise ValueError(f"Less data than the point counts of {header!r}")
+            vectors.append(values)
+            start = end
+
+        following = next((line for line in block_lines[start:] if line.strip()), '=')
+        if '=' not in following and ':' not in following:
+            raise ValueError(f"More data than the point counts of {header!r}")
+        return vectors, start
 
     @staticmethod
     def _parse_conn_br_deck(block_lines: List[str], start_idx: int) -> Tuple[Dict[str, Any], int]:
@@ -2950,196 +2997,105 @@ class GeomLateral:
             'MaxSubmerge': 0.0, 'IsOgee': 0,
         }
 
-        if i >= len(block_lines) or not block_lines[i].startswith("Conn BR: Deck"):
-            return deck, i
+        params = block_lines[i + 1] if i + 1 < len(block_lines) else ''
+        parts = [p.strip() for p in params.split(',')]
+        if len(parts) < 6 or any(p and GeomLateral._parse_optional_float(p) is None for p in parts[:6]):
+            raise ValueError(f"Expected the deck values after {block_lines[i].strip()!r}, got {params.strip()!r}")
+        deck['Distance'] = GeomLateral._parse_optional_float(parts[0]) or 0.0
+        deck['Width'] = GeomLateral._parse_optional_float(parts[1]) or 0.0
+        deck['WeirCoef'] = GeomLateral._parse_optional_float(parts[2]) or 0.0
+        deck['Skew'] = GeomLateral._parse_optional_float(parts[3]) or 0.0
+        deck['NumUp'] = GeomLateral._whole_number(parts[4] or 0, "Deck NumUp")
+        deck['NumDn'] = GeomLateral._whole_number(parts[5] or 0, "Deck NumDn")
+        if len(parts) > 6: deck['MinLoCord'] = GeomLateral._parse_optional_float(parts[6])
+        if len(parts) > 7: deck['MaxHiCord'] = GeomLateral._parse_optional_float(parts[7])
+        if len(parts) > 8 and parts[8]: deck['MaxSubmerge'] = GeomLateral._parse_optional_float(parts[8]) or 0.0
+        if len(parts) > 9: deck['IsOgee'] = GeomLateral._parse_optional_int(parts[9]) or 0
 
-        i += 1
-        if i < len(block_lines):
-            parts = [p.strip() for p in block_lines[i].split(',')]
-            if len(parts) > 0 and parts[0]: deck['Distance'] = GeomLateral._parse_optional_float(parts[0]) or 0.0
-            if len(parts) > 1 and parts[1]: deck['Width'] = GeomLateral._parse_optional_float(parts[1]) or 0.0
-            if len(parts) > 2 and parts[2]: deck['WeirCoef'] = GeomLateral._parse_optional_float(parts[2]) or 0.0
-            if len(parts) > 3 and parts[3]: deck['Skew'] = GeomLateral._parse_optional_float(parts[3]) or 0.0
-            if len(parts) > 4: deck['NumUp'] = GeomLateral._parse_optional_int(parts[4]) or 0
-            if len(parts) > 5: deck['NumDn'] = GeomLateral._parse_optional_int(parts[5]) or 0
-            if len(parts) > 8 and parts[8]: deck['MaxSubmerge'] = GeomLateral._parse_optional_float(parts[8]) or 0.0
-            if len(parts) > 9: deck['IsOgee'] = GeomLateral._parse_optional_int(parts[9]) or 0
-            i += 1
-
-        num_up = deck['NumUp']
-        num_dn = deck['NumDn']
-        total_deck_values = (num_up + num_dn) * 3
-        deck_values: List[float] = []
-
-        while len(deck_values) < total_deck_values and i < len(block_lines):
-            if block_lines[i].startswith("Conn BR:") or '=' in block_lines[i]:
-                break
-            deck_values.extend(GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN))
-            i += 1
-
-        up_vals = deck_values[:num_up * 3]
-        dn_vals = deck_values[num_up * 3:(num_up + num_dn) * 3]
-
-        up_data = []
-        if num_up > 0 and len(up_vals) >= num_up * 3:
-            for j in range(num_up):
-                up_data.append({'Location': 'upstream', 'Station': up_vals[j],
-                                'Elevation': up_vals[num_up + j], 'LowChord': up_vals[num_up * 2 + j]})
-
-        dn_data = []
-        if num_dn > 0 and len(dn_vals) >= num_dn * 3:
-            for j in range(num_dn):
-                dn_data.append({'Location': 'downstream', 'Station': dn_vals[j],
-                                'Elevation': dn_vals[num_dn + j], 'LowChord': dn_vals[num_dn * 2 + j]})
-
-        deck['Points'] = up_data + dn_data
+        # Station, high chord and low chord are separate vectors for each face.
+        # HEC-RAS leaves a low chord blank where there is none.
+        vectors, i = GeomLateral._read_bridge_vectors(
+            block_lines, i + 2, params, [deck['NumUp']] * 3 + [deck['NumDn']] * 3, blanks=(2, 5)
+        )
+        deck['Points'] = [
+            {'Location': location, 'Station': station, 'Elevation': elevation, 'LowChord': low_chord}
+            for location, face in (('upstream', vectors[:3]), ('downstream', vectors[3:]))
+            for station, elevation, low_chord in zip(*face)
+        ]
         return deck, i
 
     @staticmethod
-    def _parse_conn_br_xs(block_lines: List[str], start_idx: int, prefix: str, side: int) -> Tuple[Dict[str, Any], int]:
-        """Parse a Conn BR: BR SE= or XS SE= record with bank stations and Manning's n."""
-        keyword = f"Conn BR: {prefix} SE={side},"
-        xs_data: Dict[str, Any] = {'Side': side, 'Prefix': prefix, 'NumPoints': 0,
-                                    'Stations': [], 'Elevations': [],
-                                    'BankStationLeft': None, 'BankStationRight': None,
-                                    'ManningsN': []}
-        i = start_idx
-
-        if i >= len(block_lines) or not block_lines[i].startswith(keyword):
-            return xs_data, i
-
-        count_str = block_lines[i][len(keyword):].strip()
-        num_points = GeomLateral._parse_optional_int(count_str) or 0
-        xs_data['NumPoints'] = num_points
-        i += 1
-
-        if num_points > 0:
-            total_values = num_points * 2
-            values: List[float] = []
-            while len(values) < total_values and i < len(block_lines):
-                if block_lines[i].startswith("Conn BR:") or '=' in block_lines[i]:
-                    break
-                values.extend(GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN))
-                i += 1
-            xs_data['Stations'] = values[0::2][:num_points]
-            xs_data['Elevations'] = values[1::2][:num_points]
-
-        bank_keyword = f"Conn BR: {prefix} Bank Stations={side},"
-        if i < len(block_lines) and block_lines[i].startswith(bank_keyword):
-            bank_parts = block_lines[i][len(bank_keyword):].split(',')
-            if len(bank_parts) >= 1:
-                xs_data['BankStationLeft'] = GeomLateral._parse_optional_float(bank_parts[0])
-            if len(bank_parts) >= 2:
-                xs_data['BankStationRight'] = GeomLateral._parse_optional_float(bank_parts[1])
-            i += 1
-
-        mann_keyword = f"Conn BR: {prefix} Mann={side},"
-        if i < len(block_lines) and block_lines[i].startswith(mann_keyword):
-            mann_count_str = block_lines[i][len(mann_keyword):].strip()
-            mann_count = GeomLateral._parse_optional_int(mann_count_str) or 0
-            i += 1
-            mann_values: List[float] = []
-            while len(mann_values) < mann_count * 2 and i < len(block_lines):
-                if block_lines[i].startswith("Conn BR:") or '=' in block_lines[i]:
-                    break
-                mann_values.extend(GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN))
-                i += 1
-            xs_data['ManningsN'] = list(zip(mann_values[0::2], mann_values[1::2]))
-
-        return xs_data, i
+    def _parse_conn_br_pairs(block_lines: List[str], start_idx: int) -> Tuple[int, List[float], int]:
+        """Parse a Conn BR: SE= or Mann= record. Returns (pair_count, values, next_idx)."""
+        header = block_lines[start_idx].strip()
+        fields = [f.strip() for f in header.split('=', 1)[1].split(',')]
+        count = GeomLateral._whole_number(''.join(fields[1:2]) or 0, f"Point count of {header!r}")
+        (values,), end = GeomLateral._read_bridge_vectors(block_lines, start_idx + 1, header, [count * 2])
+        return count, values, end
 
     @staticmethod
-    def _parse_conn_br_piers(block_lines: List[str], start_idx: int) -> Tuple[List[Dict[str, Any]], int]:
-        """Parse all consecutive Conn BR: Pier records. Returns (pier_list, next_idx)."""
-        piers: List[Dict[str, Any]] = []
-        i = start_idx
-        pier_keyword = "Conn BR: Pier Skew, UpSta & Num, DnSta & Num="
+    def _parse_conn_br_xs(block_lines: List[str], prefix: str, side: int) -> Optional[Dict[str, Any]]:
+        """Parse the BR or XS SE= record of a side, with bank stations and Manning's n."""
+        def first(table):
+            return GeomLateral._bridge_record_starts(block_lines, f"{prefix} {table}={side},")[:1]
 
-        while i < len(block_lines) and block_lines[i].startswith(pier_keyword):
-            value_str = block_lines[i][len(pier_keyword):].strip()
-            parts = [p.strip() for p in value_str.split(',')]
+        xs_data = None
+        for i in first("SE"):
+            count, values, _ = GeomLateral._parse_conn_br_pairs(block_lines, i)
+            xs_data = {'Side': side, 'Prefix': prefix, 'NumPoints': count,
+                       'Stations': values[0::2], 'Elevations': values[1::2],
+                       'BankStationLeft': None, 'BankStationRight': None, 'ManningsN': []}
+            for j in first("Bank Stations"):
+                banks = [GeomLateral._parse_optional_float(f) for f in block_lines[j].split(',')[1:3]]
+                xs_data['BankStationLeft'], xs_data['BankStationRight'] = (banks + [None, None])[:2]
+            for j in first("Mann"):
+                _, values, _ = GeomLateral._parse_conn_br_pairs(block_lines, j)
+                xs_data['ManningsN'] = list(zip(values[0::2], values[1::2]))
+        return xs_data
 
-            pier: Dict[str, Any] = {
-                'PierIndex': len(piers) + 1,
-                'Skew': GeomLateral._parse_optional_float(parts[0]) if len(parts) > 0 else None,
-                'UpstreamStation': GeomLateral._parse_optional_float(parts[1]) if len(parts) > 1 else None,
-                'NumUpstreamPoints': GeomLateral._parse_optional_int(parts[2]) if len(parts) > 2 else 0,
-                'DownstreamStation': GeomLateral._parse_optional_float(parts[3]) if len(parts) > 3 else None,
-                'NumDownstreamPoints': GeomLateral._parse_optional_int(parts[4]) if len(parts) > 4 else 0,
-                'UpstreamWidths': [], 'UpstreamElevations': [],
-                'DownstreamWidths': [], 'DownstreamElevations': [],
-            }
-            i += 1
-            num_up = pier['NumUpstreamPoints'] or 0
-            num_dn = pier['NumDownstreamPoints'] or 0
-
-            if num_up > 0 and i + 1 < len(block_lines):
-                if '=' not in block_lines[i]:
-                    pier['UpstreamWidths'] = GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN)[:num_up]
-                    i += 1
-                if i < len(block_lines) and '=' not in block_lines[i]:
-                    pier['UpstreamElevations'] = GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN)[:num_up]
-                    i += 1
-
-            if num_dn > 0 and i + 1 < len(block_lines):
-                if '=' not in block_lines[i]:
-                    pier['DownstreamWidths'] = GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN)[:num_dn]
-                    i += 1
-                if i < len(block_lines) and '=' not in block_lines[i]:
-                    pier['DownstreamElevations'] = GeomParser.parse_fixed_width(block_lines[i], GeomLateral.FIXED_WIDTH_COLUMN)[:num_dn]
-                    i += 1
-
-            piers.append(pier)
-
-        return piers, i
+    @staticmethod
+    def _parse_conn_br_pier(block_lines: List[str], start_idx: int) -> Tuple[Dict[str, Any], int]:
+        """Parse one Conn BR: Pier record. Returns (pier_dict, next_idx)."""
+        parts = [p.strip() for p in block_lines[start_idx].split('=', 1)[1].split(',')]
+        pier: Dict[str, Any] = {
+            'Skew': GeomLateral._parse_optional_float(parts[0]) if len(parts) > 0 else None,
+            'UpstreamStation': GeomLateral._parse_optional_float(parts[1]) if len(parts) > 1 else None,
+            'NumUpstreamPoints': GeomLateral._whole_number((parts[2] if len(parts) > 2 else 0) or 0, "Pier NumUp"),
+            'DownstreamStation': GeomLateral._parse_optional_float(parts[3]) if len(parts) > 3 else None,
+            'NumDownstreamPoints': GeomLateral._whole_number((parts[4] if len(parts) > 4 else 0) or 0, "Pier NumDn"),
+        }
+        up, down = pier['NumUpstreamPoints'], pier['NumDownstreamPoints']
+        vectors, i = GeomLateral._read_bridge_vectors(
+            block_lines, start_idx + 1, block_lines[start_idx], [up, up, down, down]
+        )
+        pier.update(zip(GeomLateral.BRIDGE_PIER_VECTORS, vectors))
+        return pier, i
 
     @staticmethod
     def _parse_bridge_subrecords(block_lines: List[str]) -> Dict[str, Any]:
         """Parse all Conn BR: sub-records in a connection block into a structured dict."""
-        result: Dict[str, Any] = {
-            'bridge_params': None,
-            'deck': None,
-            'bridge_xs': [None, None],
-            'piers': [],
-            'coefficients': None,
-            'approach_xs': [None, None],
+        # HEC-RAS versions add record types (for example "BR Skew"), so read each
+        # record by its keyword, not by its position, and pass over the others.
+        def starts(record):
+            return GeomLateral._bridge_record_starts(block_lines, record)
+
+        def first_fields(record):
+            for i in starts(record):
+                return [p.strip() for p in block_lines[i].split('=', 1)[1].split(',')]
+            return None
+
+        decks = starts(GeomLateral.BRIDGE_DECK_RECORD)
+        return {
+            'bridge_params': first_fields("Bridge="),
+            'deck': GeomLateral._parse_conn_br_deck(block_lines, decks[0])[0] if decks else None,
+            'bridge_xs': [GeomLateral._parse_conn_br_xs(block_lines, "BR", side) for side in (1, 2)],
+            'piers': [
+                {'PierIndex': number, **GeomLateral._parse_conn_br_pier(block_lines, i)[0]}
+                for number, i in enumerate(starts(GeomLateral.BRIDGE_PIER_RECORD), 1)
+            ],
+            'coefficients': first_fields("BR Coef="),
+            'approach_xs': [GeomLateral._parse_conn_br_xs(block_lines, "XS", side) for side in (1, 2)],
         }
-
-        br_range = GeomLateral._find_bridge_subrecord_range(block_lines)
-        if br_range is None:
-            return result
-
-        i = br_range[0]
-
-        if i < len(block_lines) and block_lines[i].startswith("Conn BR: Bridge="):
-            param_str = block_lines[i][len("Conn BR: Bridge="):].strip()
-            result['bridge_params'] = [p.strip() for p in param_str.split(',')]
-            i += 1
-
-        if i < len(block_lines) and block_lines[i].startswith("Conn BR: Deck"):
-            result['deck'], i = GeomLateral._parse_conn_br_deck(block_lines, i)
-
-        for side in (1, 2):
-            keyword = f"Conn BR: BR SE={side},"
-            if i < len(block_lines) and block_lines[i].startswith(keyword):
-                xs_data, i = GeomLateral._parse_conn_br_xs(block_lines, i, "BR", side)
-                result['bridge_xs'][side - 1] = xs_data
-
-        if i < len(block_lines) and block_lines[i].startswith("Conn BR: Pier Skew"):
-            result['piers'], i = GeomLateral._parse_conn_br_piers(block_lines, i)
-
-        if i < len(block_lines) and block_lines[i].startswith("Conn BR: BR Coef="):
-            coef_str = block_lines[i][len("Conn BR: BR Coef="):].strip()
-            result['coefficients'] = [p.strip() for p in coef_str.split(',')]
-            i += 1
-
-        for side in (1, 2):
-            keyword = f"Conn BR: XS SE={side},"
-            if i < len(block_lines) and block_lines[i].startswith(keyword):
-                xs_data, i = GeomLateral._parse_conn_br_xs(block_lines, i, "XS", side)
-                result['approach_xs'][side - 1] = xs_data
-
-        return result
 
     # ------------------------------------------------------------------
     # Bridge connection public read methods
@@ -3207,7 +3163,8 @@ class GeomLateral:
             connection_name: Connection name
 
         Returns:
-            pd.DataFrame with columns: Location, Station, Elevation, LowChord
+            pd.DataFrame with columns: Location, Station, Elevation, LowChord.
+            LowChord is NaN where the file leaves it blank.
 
         Raises:
             FileNotFoundError: If geometry file doesn't exist
@@ -3308,174 +3265,275 @@ class GeomLateral:
         return pd.DataFrame({'Station': xs['Stations'], 'Elevation': xs['Elevations']})
 
     # ------------------------------------------------------------------
-    # Bridge sub-record formatters
+    # Bridge sub-record editing
+    #
+    # Each writer replaces the text of its own record only. Everything else in
+    # the block, including record types and fields this class does not read,
+    # stays as it was read.
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _format_conn_br_deck(deck: Dict[str, Any]) -> List[str]:
-        """Format deck definition as Conn BR: lines."""
-        lines: List[str] = []
-        lines.append("Conn BR: Deck Dist Width WeirC Skew NumUp NumDn MinLoCord MaxHiCord MaxSubmerge Is_Ogee\n")
-        num_up = deck.get('NumUp', 0)
-        num_dn = deck.get('NumDn', 0)
-        min_lo = deck.get('MinLoCord') or ''
-        max_hi = deck.get('MaxHiCord') or ''
-        lines.append(
-            f"{deck.get('Distance', 0)},{deck.get('Width', 0)},{deck.get('WeirCoef', 0)},"
-            f"{deck.get('Skew', 0)}, {num_up}, {num_dn}, {min_lo}, {max_hi}, "
-            f"{deck.get('MaxSubmerge', 0.98)}, {deck.get('IsOgee', 0)}, 0,0,,\n"
-        )
-
-        points = deck.get('Points', [])
-        up_pts = [p for p in points if p['Location'] == 'upstream']
-        dn_pts = [p for p in points if p['Location'] == 'downstream']
-
-        for group in (up_pts, dn_pts):
-            if group:
-                stations = [p['Station'] for p in group]
-                elevations = [p['Elevation'] for p in group]
-                lowchords = [p['LowChord'] for p in group]
-                lines.extend(GeomParser.format_fixed_width(stations, GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-                lines.extend(GeomParser.format_fixed_width(elevations, GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-                lines.extend(GeomParser.format_fixed_width(lowchords, GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-
-        return lines
-
-    @staticmethod
-    def _format_conn_br_xs(xs_data: Dict[str, Any], prefix: str) -> List[str]:
-        """Format a bridge or approach cross-section (BR or XS) as Conn BR: lines."""
-        side = xs_data.get('Side', 1)
-        num_points = xs_data.get('NumPoints', 0)
-        lines: List[str] = []
-
-        lines.append(f"Conn BR: {prefix} SE={side},{num_points}\n")
-        if num_points > 0:
-            values = []
-            for s, e in zip(xs_data.get('Stations', []), xs_data.get('Elevations', [])):
-                values.extend([s, e])
-            lines.extend(GeomParser.format_fixed_width(values, GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-
-        left = xs_data.get('BankStationLeft')
-        right = xs_data.get('BankStationRight')
-        left_str = '' if left is None else str(left)
-        right_str = '' if right is None else str(right)
-        lines.append(f"Conn BR: {prefix} Bank Stations={side},{left_str},{right_str}\n")
-
-        mann_n = xs_data.get('ManningsN', [])
-        lines.append(f"Conn BR: {prefix} Mann={side},{len(mann_n)}\n")
-        if mann_n:
-            mann_values = []
-            for station, n_val in mann_n:
-                mann_values.extend([station, n_val])
-            lines.extend(GeomParser.format_fixed_width(mann_values, GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE, precision=3))
-
-        return lines
-
-    @staticmethod
-    def _format_conn_br_piers(piers: List[Dict[str, Any]]) -> List[str]:
-        """Format pier records as Conn BR: lines."""
-        lines: List[str] = []
-        for p in piers:
-            up_sta = p.get('UpstreamStation', 0)
-            num_up = p.get('NumUpstreamPoints', 0)
-            dn_sta = p.get('DownstreamStation', 0)
-            num_dn = p.get('NumDownstreamPoints', 0)
-            lines.append(
-                f"Conn BR: Pier Skew, UpSta & Num, DnSta & Num="
-                f"  ,{up_sta}, {num_up} ,{dn_sta}, {num_dn} , 0 , 0 , 0 ,,\n"
-            )
-            if num_up > 0:
-                lines.extend(GeomParser.format_fixed_width(
-                    p.get('UpstreamWidths', []), GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-                lines.extend(GeomParser.format_fixed_width(
-                    p.get('UpstreamElevations', []), GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-            if num_dn > 0:
-                lines.extend(GeomParser.format_fixed_width(
-                    p.get('DownstreamWidths', []), GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-                lines.extend(GeomParser.format_fixed_width(
-                    p.get('DownstreamElevations', []), GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE))
-        return lines
-
-    @staticmethod
-    def _format_bridge_subrecords(bridge_data: Dict[str, Any]) -> List[str]:
-        """Format a complete set of Conn BR: sub-records."""
-        lines: List[str] = []
-
-        params = bridge_data.get('bridge_params', ['-1', '0', '-1', '-1', '0'])
-        lines.append(f"Conn BR: Bridge={','.join(str(p) for p in params)}\n")
-
-        deck = bridge_data.get('deck')
-        if deck is not None:
-            lines.extend(GeomLateral._format_conn_br_deck(deck))
-        else:
-            lines.append("Conn BR: Deck Dist Width WeirC Skew NumUp NumDn MinLoCord MaxHiCord MaxSubmerge Is_Ogee\n")
-            lines.append("0,0,0,0, 0, 0, , , 0.98, 0, 0,0,,\n")
-
-        for side_idx in range(2):
-            xs = bridge_data.get('bridge_xs', [None, None])[side_idx]
-            if xs is not None:
-                lines.extend(GeomLateral._format_conn_br_xs(xs, "BR"))
-            else:
-                side = side_idx + 1
-                lines.append(f"Conn BR: BR SE={side},0\n")
-                lines.append(f"Conn BR: BR Bank Stations={side},,\n")
-                lines.append(f"Conn BR: BR Mann={side},0\n")
-
-        piers = bridge_data.get('piers', [])
-        if piers:
-            lines.extend(GeomLateral._format_conn_br_piers(piers))
-
-        coefs = bridge_data.get('coefficients', ['-1', '0', '0', '', '', '0.8', '0', '', '0', ''])
-        lines.append(f"Conn BR: BR Coef={','.join(str(c) for c in coefs)}\n")
-
-        for side_idx in range(2):
-            xs = bridge_data.get('approach_xs', [None, None])[side_idx]
-            if xs is not None:
-                lines.extend(GeomLateral._format_conn_br_xs(xs, "XS"))
-            else:
-                side = side_idx + 1
-                lines.append(f"Conn BR: XS SE={side},0\n")
-                lines.append(f"Conn BR: XS Bank Stations={side},,\n")
-                lines.append(f"Conn BR: XS Mann={side},0\n")
-
-        return lines
 
     @staticmethod
     def _build_empty_bridge_skeleton() -> List[str]:
         """Generate the minimal empty Conn BR: skeleton."""
-        return GeomLateral._format_bridge_subrecords({})
+        return [
+            "Conn BR: Bridge=-1,0,-1,-1,0\n",
+            "Conn BR: Deck Dist Width WeirC Skew NumUp NumDn MinLoCord MaxHiCord MaxSubmerge Is_Ogee\n",
+            "0,0,0,0, 0, 0, , , 0.98, 0, 0,0,,\n",
+            "Conn BR: BR SE=1,0\n",
+            "Conn BR: BR Bank Stations=1,,\n",
+            "Conn BR: BR Mann=1,0\n",
+            "Conn BR: BR SE=2,0\n",
+            "Conn BR: BR Bank Stations=2,,\n",
+            "Conn BR: BR Mann=2,0\n",
+            "Conn BR: BR Coef=-1,0,0,,,0.8,0,,0,\n",
+            "Conn BR: XS SE=1,0\n",
+            "Conn BR: XS Bank Stations=1,,\n",
+            "Conn BR: XS Mann=1,0\n",
+            "Conn BR: XS SE=2,0\n",
+            "Conn BR: XS Bank Stations=2,,\n",
+            "Conn BR: XS Mann=2,0\n",
+        ]
+
+    @staticmethod
+    def _read_bridge_block(
+        geom_file: Path, connection_name: str
+    ) -> Tuple[List[str], slice, List[str]]:
+        """Return (file lines, block position, block lines) for editing a bridge.
+
+        Bytes that are not UTF-8 are kept as surrogate escapes for the rewrite.
+        """
+        with open(geom_file, 'r', encoding='utf-8', errors='surrogateescape') as f:
+            lines = f.readlines()
+
+        # The readers show such bytes as U+FFFD, so match names in that form.
+        shown = [
+            line.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace') for line in lines
+        ]
+        spans = [
+            slice(start, end) for start, end, _, header in GeomLateral._iter_connection_blocks(shown)
+            if GeomLateral._connection_name_matches(header, connection_name)
+        ]
+        if not spans:
+            raise ValueError(f"Connection not found: {connection_name}")
+        if len(spans) > 1:
+            raise ValueError(f"Multiple connection blocks named {connection_name}")
+
+        span = spans[0]
+        block_lines = lines[span]
+        if not block_lines[-1].endswith('\n'):
+            block_lines[-1] += '\n'  # _write_bridge_block takes it off again
+        bridges = GeomLateral._bridge_record_starts(block_lines, "Bridge=")
+        if not bridges:
+            raise ValueError(f"No bridge sub-records for connection {connection_name}")
+        if len(bridges) > 1:
+            raise ValueError(f"Connection {connection_name} has more than one Conn BR: Bridge= record")
+        return lines, span, block_lines
+
+    @staticmethod
+    def _write_bridge_block(
+        geom_file: Path,
+        lines: List[str],
+        span: slice,
+        block_lines: List[str],
+        create_backup: bool,
+    ) -> Optional[Path]:
+        """Put an edited connection block back and write the geometry file."""
+        unterminated = not lines[-1].endswith('\n')
+        lines[span] = block_lines
+        GeomLateral._stamp_connection(lines, span.start)
+        if unterminated:
+            lines[-1] = lines[-1].rstrip('\n')
+        return GeomParser.safe_write_geometry(
+            geom_file, lines, create_backup=create_backup, errors='surrogateescape'
+        )
+
+    @staticmethod
+    def _find_bridge_records(block_lines: List[str], record: str) -> List[Tuple[int, int]]:
+        """Return (start, end) of each ``Conn BR: <record>``, with its data lines."""
+        ranges = []
+        for start in GeomLateral._bridge_record_starts(block_lines, record):
+            if record == GeomLateral.BRIDGE_DECK_RECORD:
+                _, end = GeomLateral._parse_conn_br_deck(block_lines, start)
+            elif record == GeomLateral.BRIDGE_PIER_RECORD:
+                _, end = GeomLateral._parse_conn_br_pier(block_lines, start)
+            elif " SE=" in record or " Mann=" in record:
+                _, _, end = GeomLateral._parse_conn_br_pairs(block_lines, start)
+            else:
+                _, end = GeomLateral._read_bridge_vectors(block_lines, start + 1, block_lines[start], [])
+            ranges.append((start, end))
+        return ranges
+
+    @staticmethod
+    def _find_bridge_record(block_lines: List[str], record: str) -> Tuple[int, int]:
+        """Return (start, end) of a record that a bridge has once.
+
+        When it is missing, both are the line where it belongs in native order.
+        """
+        found = GeomLateral._find_bridge_records(block_lines, record)
+        if len(found) > 1:
+            raise ValueError(f"More than one Conn BR: {record} record")
+        if found:
+            return found[0]
+        order = GeomLateral.BRIDGE_RECORD_ORDER
+        position = max(
+            end for earlier in order[:order.index(record)]
+            for _, end in GeomLateral._find_bridge_records(block_lines, earlier)
+        )
+        return position, position
+
+    @staticmethod
+    def _set_bridge_fields(line: str, values: Dict[int, Any]) -> str:
+        """Set numeric comma fields by position; None or '' blanks a field.
+
+        A number equal to the one in the file keeps its text. A numeric string is
+        written as supplied.
+        """
+        body, _ = GeomBridge._split_line_ending(line)
+        # The deck values are on a line of their own, without a keyword.
+        is_header = ''.join(body.split()).startswith("ConnBR:")
+        prefix, separator, payload = body.partition('=') if is_header else ('', '', body)
+        fields = payload.split(',')
+        for index, value in values.items():
+            old = fields[index].strip() if index < len(fields) else None
+            new = '' if value is None else str(value).strip()
+            if new == old:
+                continue
+            if new:
+                number = GeomBridge._parse_optional_float(value)
+                if number is None or not math.isfinite(number):
+                    raise ValueError(f"Field {index + 1} of {body!r} must be a finite number, got {value!r}")
+                # float() also reads forms such as "1_0", which are not geometry text.
+                if not isinstance(value, str) or not re.fullmatch(r'[-+.0-9eE]+', new):
+                    if number == GeomBridge._parse_optional_float(old):
+                        continue
+                    new = GeomNetwork._format_number(number)
+            GeomBridge._set_comma_field(fields, index, new)
+        return f"{prefix}{separator}{','.join(fields)}\n"
+
+    @staticmethod
+    def _format_bridge_values(values: Sequence[Any], allow_blank: bool = False) -> List[str]:
+        """Format one vector as HEC-RAS does; a missing low chord is a blank field."""
+        width, per_line = GeomLateral.FIXED_WIDTH_COLUMN, GeomLateral.VALUES_PER_LINE
+        fields = [
+            ' ' * width if allow_blank and GeomBridge._is_missing(value)
+            else GeomCrossSection._format_native_field(value, width)
+            for value in values
+        ]
+        return [
+            ''.join(fields[i:i + per_line]) + '\n' for i in range(0, len(fields), per_line)
+        ]
+
+    @staticmethod
+    def _set_bridge_section(
+        geom_file: Path,
+        connection_name: str,
+        prefix: str,
+        sta_elev_df: pd.DataFrame,
+        side: int,
+        bank_stations: Optional[Tuple[float, float]],
+        mannings_n: Optional[List[Tuple[float, float]]],
+        create_backup: bool,
+    ) -> Optional[Path]:
+        """Write the supplied parts of a bridge (BR) or approach (XS) section."""
+        if side not in (1, 2):
+            raise ValueError(f"side must be 1 (upstream) or 2 (downstream), got {side!r}")
+        side = int(side)
+
+        lines, span, block_lines = GeomLateral._read_bridge_block(geom_file, connection_name)
+        start, end = GeomLateral._find_bridge_record(block_lines, f"{prefix} SE={side},")
+        is_new = start == end
+
+        def put(table, empty, supplied, values, pairs=()):
+            if not supplied and not is_new:
+                return
+            record = f"{prefix} {table}={side},"
+            start, end = GeomLateral._find_bridge_record(block_lines, record)
+            # A new section also gets the empty records HEC-RAS writes with it.
+            if not supplied and end > start:
+                return
+            header = block_lines[start] if end > start else f"Conn BR: {record}{empty}\n"
+            block_lines[start:end] = [
+                GeomLateral._set_bridge_fields(header, values),
+                *GeomLateral._format_bridge_values([value for pair in pairs for value in pair]),
+            ]
+
+        points = list(zip(sta_elev_df['Station'].tolist(), sta_elev_df['Elevation'].tolist()))
+        put("SE", "0", True, {1: len(points)}, points)
+        banks = {}
+        if bank_stations:
+            banks[1], banks[2] = bank_stations
+        put("Bank Stations", ",", bool(bank_stations), banks)
+        try:
+            n_values = [(station, n) for station, n in mannings_n] if mannings_n is not None else []
+        except TypeError as e:
+            raise ValueError(f"Manning's n points must be (station, n) pairs: {e}") from e
+        put("Mann", "0", mannings_n is not None, {1: len(n_values)}, n_values)
+
+        return GeomLateral._write_bridge_block(geom_file, lines, span, block_lines, create_backup)
+
+    @staticmethod
+    def _match_existing_piers(
+        piers: List[Dict[str, Any]], existing: List[Dict[str, Any]]
+    ) -> List[Optional[int]]:
+        """Return the index of the existing pier each supplied pier edits, or None if new.
+
+        Each existing pier is used once. Ambiguous input raises ValueError.
+        """
+        def stations(pier):
+            return tuple(
+                GeomBridge._parse_optional_float(pier.get(key))
+                for key in ('UpstreamStation', 'DownstreamStation')
+            )
+
+        matches: List[Optional[int]] = [None] * len(piers)
+        old_stations = [stations(pier) for pier in existing]
+        numbers = {}
+        for i, pier in enumerate(piers):
+            if GeomBridge._is_missing(pier.get('PierIndex')):
+                continue
+            number = GeomLateral._whole_number(pier['PierIndex'], "PierIndex", 1)
+            if number in numbers.values():
+                raise ValueError(f"PierIndex {number} is supplied more than once")
+            numbers[i] = number
+            if number <= len(existing):
+                matches[i] = number - 1
+            elif stations(pier) in old_stations:
+                raise ValueError(
+                    f"PierIndex {number} is not in the file, but a pier at its stations is. "
+                    "Read the piers again, or omit PierIndex"
+                )
+
+        unnumbered = [i for i in range(len(piers)) if i not in numbers]
+        new_stations = [stations(pier) for pier in piers]
+        for i in unnumbered:
+            key = new_stations[i]
+            if key == (None, None):
+                continue
+            found = [k for k, old in enumerate(old_stations) if old == key and k not in matches]
+            if len(found) > 1 or new_stations.count(key) > 1:
+                raise ValueError(f"More than one pier at stations {key}; supply PierIndex")
+            if found:
+                matches[i] = found[0]
+        if len(piers) == len(existing):
+            for i in unnumbered:
+                if matches[i] is None and i not in matches:
+                    matches[i] = i
+
+        # Omitted stations come from the matched pier, so check the final pairs too.
+        final_stations = []
+        for new, match in zip(new_stations, matches):
+            old = old_stations[match] if match is not None else (None, None)
+            final_stations.append(tuple(o if n is None else n for n, o in zip(new, old)))
+        for i in unnumbered:
+            if final_stations.count(final_stations[i]) > 1:
+                raise ValueError(
+                    f"More than one pier at stations {final_stations[i]}; supply PierIndex"
+                )
+        return matches
 
     # ------------------------------------------------------------------
     # Bridge connection public write methods
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _replace_bridge_subrecords(
-        geom_file: Path,
-        connection_name: str,
-        new_bridge_lines: List[str],
-        create_backup: bool = True,
-    ) -> Optional[Path]:
-        """Replace bridge sub-records in an existing connection block."""
-        with open(geom_file, 'r', encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
-
-        block = GeomLateral._find_connection_block(lines, connection_name)
-        if block is None:
-            raise ValueError(f"Connection not found: {connection_name}")
-
-        start_idx, end_idx, block_lines, _ = block
-        br_range = GeomLateral._find_bridge_subrecord_range(block_lines)
-
-        if br_range is not None:
-            abs_start = start_idx + br_range[0]
-            abs_end = start_idx + br_range[1]
-            lines[abs_start:abs_end] = new_bridge_lines
-        else:
-            lines[end_idx:end_idx] = new_bridge_lines
-
-        GeomLateral._stamp_connection(lines, start_idx)
-        return GeomParser.safe_write_geometry(geom_file, lines, create_backup=create_backup)
 
     @staticmethod
     @log_call
@@ -3484,19 +3542,27 @@ class GeomLateral:
         connection_name: str,
         deck_df: pd.DataFrame,
         *,
-        deck_distance: float = 50.0,
-        weir_coef: float = 2.6,
+        deck_distance: Optional[float] = None,
+        weir_coef: Optional[float] = None,
         create_backup: bool = True,
     ) -> Optional[Path]:
         """
         Write deck geometry for a bridge connection.
 
+        Only the deck record changes. Its other fields (width, skew, low and
+        high chord limits, submergence, ogee flag and the last four fields)
+        keep the text already in the file.
+
         Parameters:
             geom_file: Path to geometry file
             connection_name: Connection name
-            deck_df: DataFrame with columns Location, Station, Elevation, LowChord
-            deck_distance: Distance between upstream and downstream faces
-            weir_coef: Weir discharge coefficient for deck overflow
+            deck_df: DataFrame with columns Location, Station, Elevation, LowChord.
+                A missing LowChord (NaN or None) is written as a blank field.
+            deck_distance: Distance between upstream and downstream faces. When
+                omitted, an existing deck keeps its value; a deck record without
+                points keeps a nonzero value, else gets 50.0.
+            weir_coef: Weir discharge coefficient for deck overflow. Omitted as
+                for deck_distance, with a default of 2.6.
             create_backup: Create .bak backup before writing (default True)
 
         Returns:
@@ -3507,24 +3573,33 @@ class GeomLateral:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            data = GeomLateral.get_bridge_data(geom_file, connection_name)
-            up_pts = deck_df[deck_df['Location'] == 'upstream'].to_dict('records')
-            dn_pts = deck_df[deck_df['Location'] == 'downstream'].to_dict('records')
+            lines, span, block_lines = GeomLateral._read_bridge_block(geom_file, connection_name)
+            locations = ('upstream', 'downstream')
+            if not deck_df['Location'].isin(locations).all():
+                raise ValueError("Location must be 'upstream' or 'downstream' in every row")
+            faces = [deck_df[deck_df['Location'] == location] for location in locations]
 
-            data['deck'] = {
-                'Distance': deck_distance,
-                'Width': data['deck']['Width'] if data['deck'] else 0.0,
-                'WeirCoef': weir_coef,
-                'Skew': data['deck']['Skew'] if data['deck'] else 0.0,
-                'NumUp': len(up_pts),
-                'NumDn': len(dn_pts),
-                'MaxSubmerge': data['deck']['MaxSubmerge'] if data['deck'] else 0.98,
-                'IsOgee': data['deck']['IsOgee'] if data['deck'] else 0,
-                'Points': up_pts + dn_pts,
-            }
+            start, end = GeomLateral._find_bridge_record(block_lines, GeomLateral.BRIDGE_DECK_RECORD)
+            source = block_lines[start:end] or GeomLateral._build_empty_bridge_skeleton()[1:3]
+            header, params = source[:2]
+            has_points = len(source) > 2
 
-            new_lines = GeomLateral._format_bridge_subrecords(data)
-            return GeomLateral._replace_bridge_subrecords(geom_file, connection_name, new_lines, create_backup)
+            values = {4: len(faces[0]), 5: len(faces[1])}
+            fields = GeomBridge._parse_csv_values(params)
+            for index, value, default in ((0, deck_distance, 50.0), (2, weir_coef, 2.6)):
+                if value is None and not has_points and not GeomBridge._parse_optional_float(fields[index]):
+                    value = default
+                if value is not None:
+                    values[index] = value
+
+            new_lines = [header, GeomLateral._set_bridge_fields(params, values)]
+            for face in faces:
+                for column in ('Station', 'Elevation', 'LowChord'):
+                    new_lines.extend(GeomLateral._format_bridge_values(
+                        face[column].tolist(), allow_blank=column == 'LowChord'
+                    ))
+            block_lines[start:end] = new_lines
+            return GeomLateral._write_bridge_block(geom_file, lines, span, block_lines, create_backup)
 
         except FileNotFoundError:
             raise
@@ -3546,6 +3621,19 @@ class GeomLateral:
         """
         Write pier definitions for a bridge connection.
 
+        The supplied piers replace the existing ones; no other record changes.
+        A pier edits the existing pier with its ``PierIndex``, as
+        ``get_bridge_piers`` numbers the current file. Without a ``PierIndex``
+        it edits the pier at the same stations, else the pier at the same
+        position when the number of piers is unchanged. Each existing pier is
+        edited once; any other pier is new and needs both stations. An edited
+        pier keeps the header fields after the point counts, and the value of
+        every key it omits. A missing value (NaN or None) counts as omitted,
+        because pandas fills absent cells that way; pass ``[]`` to clear a width
+        or elevation list and ``''`` to blank the skew. Point counts come from
+        the width and elevation lists. An empty list or DataFrame removes all
+        piers.
+
         Parameters:
             geom_file: Path to geometry file
             connection_name: Connection name
@@ -3554,22 +3642,73 @@ class GeomLateral:
 
         Returns:
             Optional[Path]: Backup path when create_backup=True, else None
+
+        Raises:
+            ValueError: If a pier is incomplete or not numeric, if it is unclear
+                which existing pier it edits, or if piers are added, removed or
+                reordered while other records stand between the existing piers
         """
         geom_file = Path(geom_file)
         if not geom_file.exists():
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            if isinstance(piers, pd.DataFrame):
-                pier_list = piers.to_dict('records')
+            records = piers.to_dict('records') if isinstance(piers, pd.DataFrame) else list(piers)
+            pier_list = [
+                {
+                    key: value for key, value in pier.items()
+                    if not (pd.api.types.is_scalar(value) and GeomBridge._is_missing(value))
+                }
+                for pier in records
+            ]
+
+            lines, span, block_lines = GeomLateral._read_bridge_block(geom_file, connection_name)
+            record = GeomLateral.BRIDGE_PIER_RECORD
+            ranges = GeomLateral._find_bridge_records(block_lines, record)
+            existing = [GeomLateral._parse_conn_br_pier(block_lines, start)[0] for start, _ in ranges]
+
+            if not all(pier_list):
+                raise ValueError("A pier record is empty; pass an empty list to remove all piers")
+            matches = GeomLateral._match_existing_piers(pier_list, existing)
+            keys = GeomLateral.BRIDGE_PIER_VECTORS
+            new_blocks = []
+            for match, pier in zip(matches, pier_list):
+                for key in ('UpstreamStation', 'DownstreamStation'):
+                    if (match is None or key in pier) and not str(pier.get(key, '')).strip():
+                        raise ValueError(f"{key} is required")
+                old = existing[match] if match is not None else {key: [] for key in keys}
+                old_lines = block_lines[slice(*ranges[match])] if match is not None else []
+                vectors = [pier.get(key, old[key]) for key in keys]
+                vectors = [list(v) if pd.api.types.is_list_like(v) else [v] for v in vectors]
+                for i in (0, 2):
+                    if len(vectors[i]) != len(vectors[i + 1]):
+                        raise ValueError(f"{keys[i]} and {keys[i + 1]} must have the same length")
+                fields = {0: 'Skew', 1: 'UpstreamStation', 3: 'DownstreamStation'}
+                header = GeomLateral._set_bridge_fields(
+                    old_lines[0] if old_lines else f"Conn BR: {record}  ,, 0 ,, 0 , 0 , 0 , 0 ,,\n",
+                    {
+                        **{index: pier[key] for index, key in fields.items() if key in pier},
+                        2: len(vectors[0]), 4: len(vectors[2]),
+                    },
+                )
+                rows = old_lines[1:]
+                if vectors != [old[key] for key in keys]:
+                    rows = [line for v in vectors for line in GeomLateral._format_bridge_values(v)]
+                new_blocks.append([header, *rows])
+
+            if matches == list(range(len(ranges))):
+                for (start, end), new_lines in reversed(list(zip(ranges, new_blocks))):
+                    block_lines[start:end] = new_lines
+            elif any(end != start for (_, end), (start, _) in zip(ranges, ranges[1:])):
+                raise ValueError(
+                    "Other lines stand between the piers, so piers cannot be added, "
+                    "removed or reordered"
+                )
             else:
-                pier_list = list(piers)
-
-            data = GeomLateral.get_bridge_data(geom_file, connection_name)
-            data['piers'] = pier_list
-
-            new_lines = GeomLateral._format_bridge_subrecords(data)
-            return GeomLateral._replace_bridge_subrecords(geom_file, connection_name, new_lines, create_backup)
+                start = ranges[0][0] if ranges else GeomLateral._find_bridge_record(block_lines, record)[0]
+                end = ranges[-1][1] if ranges else start
+                block_lines[start:end] = [line for new_lines in new_blocks for line in new_lines]
+            return GeomLateral._write_bridge_block(geom_file, lines, span, block_lines, create_backup)
 
         except FileNotFoundError:
             raise
@@ -3599,8 +3738,8 @@ class GeomLateral:
             connection_name: Connection name
             sta_elev_df: DataFrame with Station and Elevation columns
             side: 1 for upstream, 2 for downstream
-            bank_stations: (left, right) bank station tuple
-            mannings_n: List of (station, n_value) tuples
+            bank_stations: (left, right) bank station tuple; omitted, the existing record is kept
+            mannings_n: List of (station, n_value) tuples; omitted, the existing record is kept
             create_backup: Create .bak backup before writing (default True)
 
         Returns:
@@ -3611,25 +3750,10 @@ class GeomLateral:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            data = GeomLateral.get_bridge_data(geom_file, connection_name)
-
-            xs_data = {
-                'Side': side,
-                'Prefix': 'BR',
-                'NumPoints': len(sta_elev_df),
-                'Stations': sta_elev_df['Station'].tolist(),
-                'Elevations': sta_elev_df['Elevation'].tolist(),
-                'BankStationLeft': bank_stations[0] if bank_stations else (
-                    data['bridge_xs'][side - 1]['BankStationLeft'] if data['bridge_xs'][side - 1] else None),
-                'BankStationRight': bank_stations[1] if bank_stations else (
-                    data['bridge_xs'][side - 1]['BankStationRight'] if data['bridge_xs'][side - 1] else None),
-                'ManningsN': mannings_n if mannings_n is not None else (
-                    data['bridge_xs'][side - 1]['ManningsN'] if data['bridge_xs'][side - 1] else []),
-            }
-            data['bridge_xs'][side - 1] = xs_data
-
-            new_lines = GeomLateral._format_bridge_subrecords(data)
-            return GeomLateral._replace_bridge_subrecords(geom_file, connection_name, new_lines, create_backup)
+            return GeomLateral._set_bridge_section(
+                geom_file, connection_name, "BR", sta_elev_df, side,
+                bank_stations, mannings_n, create_backup,
+            )
 
         except FileNotFoundError:
             raise
@@ -3659,8 +3783,8 @@ class GeomLateral:
             connection_name: Connection name
             sta_elev_df: DataFrame with Station and Elevation columns
             side: 1 for upstream, 2 for downstream
-            bank_stations: (left, right) bank station tuple
-            mannings_n: List of (station, n_value) tuples
+            bank_stations: (left, right) bank station tuple; omitted, the existing record is kept
+            mannings_n: List of (station, n_value) tuples; omitted, the existing record is kept
             create_backup: Create .bak backup before writing (default True)
 
         Returns:
@@ -3671,25 +3795,10 @@ class GeomLateral:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            data = GeomLateral.get_bridge_data(geom_file, connection_name)
-
-            xs_data = {
-                'Side': side,
-                'Prefix': 'XS',
-                'NumPoints': len(sta_elev_df),
-                'Stations': sta_elev_df['Station'].tolist(),
-                'Elevations': sta_elev_df['Elevation'].tolist(),
-                'BankStationLeft': bank_stations[0] if bank_stations else (
-                    data['approach_xs'][side - 1]['BankStationLeft'] if data['approach_xs'][side - 1] else None),
-                'BankStationRight': bank_stations[1] if bank_stations else (
-                    data['approach_xs'][side - 1]['BankStationRight'] if data['approach_xs'][side - 1] else None),
-                'ManningsN': mannings_n if mannings_n is not None else (
-                    data['approach_xs'][side - 1]['ManningsN'] if data['approach_xs'][side - 1] else []),
-            }
-            data['approach_xs'][side - 1] = xs_data
-
-            new_lines = GeomLateral._format_bridge_subrecords(data)
-            return GeomLateral._replace_bridge_subrecords(geom_file, connection_name, new_lines, create_backup)
+            return GeomLateral._set_bridge_section(
+                geom_file, connection_name, "XS", sta_elev_df, side,
+                bank_stations, mannings_n, create_backup,
+            )
 
         except FileNotFoundError:
             raise
@@ -3714,7 +3823,9 @@ class GeomLateral:
         Parameters:
             geom_file: Path to geometry file
             connection_name: Connection name
-            coefficients: List of coefficient strings matching Conn BR: BR Coef= format
+            coefficients: List of coefficient strings matching Conn BR: BR Coef= format.
+                A numeric string is written as supplied; None or '' blanks a field.
+                Fields after the end of a shorter list keep their values.
             create_backup: Create .bak backup before writing (default True)
 
         Returns:
@@ -3725,11 +3836,14 @@ class GeomLateral:
             raise FileNotFoundError(f"Geometry file not found: {geom_file}")
 
         try:
-            data = GeomLateral.get_bridge_data(geom_file, connection_name)
-            data['coefficients'] = coefficients
-
-            new_lines = GeomLateral._format_bridge_subrecords(data)
-            return GeomLateral._replace_bridge_subrecords(geom_file, connection_name, new_lines, create_backup)
+            lines, span, block_lines = GeomLateral._read_bridge_block(geom_file, connection_name)
+            record = "BR Coef="
+            start, end = GeomLateral._find_bridge_record(block_lines, record)
+            header = block_lines[start] if end > start else f"Conn BR: {record}\n"
+            block_lines[start:end] = [
+                GeomLateral._set_bridge_fields(header, dict(enumerate(coefficients)))
+            ]
+            return GeomLateral._write_bridge_block(geom_file, lines, span, block_lines, create_backup)
 
         except FileNotFoundError:
             raise
