@@ -636,6 +636,15 @@ class RasFlowOptimization:
             ras_object=ras_object,
             **compute_kwargs,
         )
+        details = getattr(compute_result, "execution_details", None) or {}
+        if details.get("failure_stage") == "dss_input_check":
+            # The plan did not run, so any trials on disk are from an earlier run.
+            return {
+                "compute_result": compute_result,
+                "trial_results": pd.DataFrame(
+                    columns=RasFlowOptimization.TRIAL_RESULT_COLUMNS
+                ),
+            }
         trial_plan = RasFlowOptimization._resolve_trial_plan_after_compute(
             plan_number,
             ras_object=ras_object,

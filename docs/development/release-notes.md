@@ -9,6 +9,37 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Smart skip now notices rewritten inflow DSS files.** `compute_plan()`, the
+  local and PsExec workers and `RasCurrency.are_plan_results_current()` compared
+  the results only with the plan, geometry and flow files. When HEC-HMS rewrote
+  the DSS file a plan reads, the plan was skipped and the old results were
+  returned as current. The check now includes each DSS file used by a boundary
+  or gate opening with `Use DSS` enabled, or by enabled gridded precipitation.
+  Some plans that were skipped before will now rerun.
+    When a DSS file is the only possible reason to rerun:
+
+    - No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
+    - An input DSS file is newer and the run can read all of them: the plan reruns.
+    - An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
+
+    Equal times count as current. A newer DSS file that HEC-RAS also writes (the
+    project's own DSS file or the plan's `DSS File`) gives a warning only.
+    `force_rerun=True` runs the plan in every case.
+
+    - "Can read" includes reading the same file as the original project. DSS
+      files outside the project folder are still not copied to `dest_folder`
+      or to workers. For PsExec, a path with a drive letter counts as
+      unreadable, because the other computer has its own drives. A plan that
+      runs there for another reason logs a warning.
+    - A run in `dest_folder` or a worker uses the files as they were copied. If
+      an input is rewritten after it is copied, the results still count as
+      current, as before for the plan, geometry and flow files.
+    - `RasFlowOptimization.compute_plan_and_get_trials()` returns no trials when
+      the plan is refused for this reason, instead of those of the earlier run.
+    - The skip message names the files that were checked. Terrain, land cover,
+      restart files, raster precipitation, and DSS weather other than gridded
+      precipitation are still not checked.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
