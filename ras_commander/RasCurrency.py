@@ -41,7 +41,7 @@ class DssInputUnavailableError(RuntimeError):
         super().__init__(
             f"Plan {plan_number} was not run and its results are out of date. DSS input "
             f"{', '.join(newer)} is newer than the results, but the run could not read "
-            f"{', '.join(unavailable)}, or would read a different file. Nothing was changed. "
+            f"{', '.join(unavailable)}, or would read a different file. The project was not changed. "
             "Make that DSS file available, or use force_rerun=True to run anyway."
         )
         self.reason = reason

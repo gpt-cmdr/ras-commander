@@ -276,9 +276,9 @@ Results are skipped if ALL conditions met:
 Equal modification times count as current.
 
 **DSS rule**, when a DSS file is the only possible reason to rerun:
-- No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+- No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
 - An input DSS file is newer and the run can read all of them: the plan reruns.
-- An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+- An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
 
 A warning or error names the files and suggests `force_rerun=True`, which runs the plan
 anyway. A plan that must rerun for another reason is not held back.
@@ -291,6 +291,11 @@ anyway. A plan that must rerun for another reason is not held back.
 - **Shared output**: HEC-RAS also writes the project's own DSS file and the plan's
   `DSS File`, so a newer time on these does not count as newer. It gives a warning.
   Keep inflows in a separate DSS file to avoid this.
+- **Files that change or are locked while a copy is made**: a run in `dest_folder` or a
+  worker uses the files as they were copied. If an input is rewritten after it is copied,
+  the results still count as current, so do not let HEC-HMS write during a run. A DSS file
+  that another program has locked makes the copy fail. With `overwrite_dest=True` the old
+  destination is removed before the copy, so a failure after that does not bring it back.
 
 **Not checked**: terrain, land cover, restart files, raster precipitation, and DSS
 weather other than gridded precipitation.

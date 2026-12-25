@@ -18,9 +18,9 @@ alone does not identify a development checkout.
   Some plans that were skipped before will now rerun.
     When a DSS file is the only possible reason to rerun:
 
-    - No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+    - No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
     - An input DSS file is newer and the run can read all of them: the plan reruns.
-    - An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+    - An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
 
     Equal times count as current. A newer DSS file that HEC-RAS also writes (the
     project's own DSS file or the plan's `DSS File`) gives a warning only.
@@ -31,6 +31,11 @@ alone does not identify a development checkout.
       or to workers. For PsExec, a path with a drive letter counts as
       unreadable, because the other computer has its own drives. A plan that
       runs there for another reason logs a warning.
+    - A run in `dest_folder` or a worker uses the files as they were copied. If
+      an input is rewritten after it is copied, the results still count as
+      current, as before for the plan, geometry and flow files.
+    - `RasFlowOptimization.compute_plan_and_get_trials()` returns no trials when
+      the plan is refused for this reason, instead of those of the earlier run.
     - The skip message names the files that were checked. Terrain, land cover,
       restart files, raster precipitation, and DSS weather other than gridded
       precipitation are still not checked.

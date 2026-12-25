@@ -4043,9 +4043,9 @@ class RasCmdr:
                 When False (default), checks file modification times and skips if results are current.
                 When a DSS file is the only possible reason to rerun:
 
-                - No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+                - No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
                 - An input DSS file is newer and the run can read all of them: the plan reruns.
-                - An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+                - An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
 
                 See ``RasCurrency.are_plan_results_current()`` for the files that are checked.
                 When True, always executes regardless of result currency.

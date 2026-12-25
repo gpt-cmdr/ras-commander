@@ -1,7 +1,7 @@
 """Results currency must follow the DSS files an unsteady flow file reads.
 
 A newer DSS file means a rerun, if the run can read every DSS file the plan uses.
-If it cannot, the plan fails and nothing changes. With no newer DSS file, one that
+If it cannot, the plan fails and the project is not changed. With no newer DSS file, one that
 cannot be checked is a warning and the results are kept.
 
 The text records use the layout HEC-RAS writes in the BaldEagleDamBrk example
@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 
+import h5py
 import pytest
 from _plan_hdf_doubles import write_minimal_plan_hdf
 
@@ -21,6 +22,7 @@ from ras_commander import RasPrj, init_ras_project
 from ras_commander._preprocess_inputs import _missing_preprocess_inputs
 from ras_commander.RasCmdr import RasCmdr
 from ras_commander.RasCurrency import RasCurrency
+from ras_commander.RasFlowOptimization import RasFlowOptimization
 
 RESULT_TIME = 1_700_000_000
 OLD, NEW = RESULT_TIME - 3600, RESULT_TIME + 3600
@@ -877,3 +879,33 @@ def test_table_rows_are_not_decoded(tmp_path):
     lines = module._input_lines(flow, settings_only=True)
     assert len(lines) < 20
     assert list(module._file_records(lines)) == list(module._file_records(module._input_lines(flow)))
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["in-place", "dest-folder"])
+def test_refused_plan_returns_no_earlier_optimization_trials(tmp_path, launches, staged):
+    project = _project(tmp_path, _boundary("inflow.dss") + _boundary("gone.dss", station="1"))
+    dss = _stamp(project.project_folder / "inflow.dss", OLD)
+    results = project.project_folder / "Demo.p01.hdf"
+    with h5py.File(results, "a") as hdf:
+        messages = hdf["Results/Summary/Compute Messages (text)"]
+        text = messages[()]
+        text = text[0] if messages.shape else text
+        del hdf["Results/Summary/Compute Messages (text)"]
+        hdf["Results/Summary/Compute Messages (text)"] = [
+            b"Hydro Flow Optimization Stage, Target 3963.5 ft at Vantage\n"
+            b"Optimization trial # 1 Ratio 0.900 Difference 0.1 Target 3963.5 Computed 3963.6\n"
+            + text
+        ]
+    os.utime(results, (RESULT_TIME, RESULT_TIME))
+    assert len(RasFlowOptimization.get_trial_results("01", ras_object=project)) == 1
+    os.utime(dss, (NEW, NEW))
+    options = {"dest_folder": tmp_path / "copy"} if staged else {}
+
+    result = RasFlowOptimization.compute_plan_and_get_trials("01", ras_object=project, **options)
+
+    assert not result["compute_result"]
+    assert "The project was not changed." in result["compute_result"].execution_details["failure_detail"]
+    assert result["trial_results"].empty
+    assert list(result["trial_results"].columns) == RasFlowOptimization.TRIAL_RESULT_COLUMNS
+    assert launches == []
+    assert not (tmp_path / "copy").exists()
