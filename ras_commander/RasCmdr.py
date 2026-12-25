@@ -4034,12 +4034,20 @@ class RasCmdr:
                 RasProcess.exe before running the plan. During the plan run, HEC-RAS
                 recomputes all internal-boundary rating curves. The original plan
                 flags are restored after the run.
-                Implies force_rerun: the currency check compares only .p##/.g##/.u## mtimes against
-                the results HDF, so it cannot detect changes to land-cover sidecars. Skipping
-                would silently drop the reprocessing request. The RasProcess.exe request is
-                best effort; if unavailable, the plan still runs after .c## clearing.
+                Implies force_rerun: the currency check compares only .p##/.g##/.u## and inflow
+                DSS mtimes against the results HDF, so it cannot detect changes to land-cover
+                sidecars. Skipping would silently drop the reprocessing request. The
+                RasProcess.exe request is best effort; if unavailable, the plan still runs
+                after .c## clearing.
             force_rerun (bool, optional): Force execution even if results are current. Defaults to False.
                 When False (default), checks file modification times and skips if results are current.
+                When a DSS file is the only possible reason to rerun:
+
+                - No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+                - An input DSS file is newer and the run can read all of them: the plan reruns.
+                - An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+
+                See ``RasCurrency.are_plan_results_current()`` for the files that are checked.
                 When True, always executes regardless of result currency.
             num_cores (int, optional): Number of cores to use for the plan execution.
                 If None, the current setting in the plan file is not changed.
@@ -5031,6 +5039,17 @@ class RasCmdr:
                     compute_ras = ras_obj
                     compute_prj_path = ras_obj.prj_file
                 else:
+                    if not force_rerun and not skip_existing and not force_geompre:
+                        # Refuse a run that cannot read its DSS files before the
+                        # destination is touched. The copy is checked again below.
+                        from .RasCurrency import RasCurrency
+                        RasCurrency._are_plan_results_current_for_execution(
+                            plan_number,
+                            ras_obj,
+                            output_format=infer_execution_result_format(ras_obj),
+                            run_folder=dest_folder,
+                            warn=False,
+                        )
                     if dest_folder.exists():
                         if overwrite_dest:
                             if not RasUtils.remove_with_retry(dest_folder, ras_object=ras_obj):
@@ -5134,8 +5153,8 @@ class RasCmdr:
 
             # Smart skip: check file modification times (unless force_rerun or skip_existing)
             # Note: Smart skip is bypassed when skip_existing=True since that provides explicit skip logic
-            # force_geompre also bypasses the skip: currency only
-            # compares .p##/.g##/.u## mtimes against the results HDF, so it cannot
+            # force_geompre also bypasses the skip: currency only compares
+            # .p##/.g##/.u## and inflow DSS mtimes against the results HDF, so it cannot
             # see sidecar-only changes. Skipping would silently drop the native
             # reprocessing request and return success.
             if not force_rerun and not skip_existing and not force_geompre:
@@ -5145,6 +5164,9 @@ class RasCmdr:
                         plan_number,
                         compute_ras,
                         output_format=_execution_result_format,
+                        source_folder=(
+                            Path(ras_obj.project_folder) if dest_folder is not None else None
+                        ),
                     )
                 )
                 if is_current:
@@ -5158,6 +5180,10 @@ class RasCmdr:
                     )
                 else:
                     logger.debug(f"Plan {plan_number} needs execution: {reason}")
+
+            if dest_folder is not None:
+                from .RasCurrency import RasCurrency
+                RasCurrency._warn_unreachable_staged_dss(plan_number, ras_obj, dest_folder)
 
             # A plan that requests legacy energy-bridge conversion makes
             # HEC-RAS 7 show a modal notice that nobody can answer in a
@@ -6192,6 +6218,15 @@ class RasCmdr:
             failure_type = (
                 "TimeoutError" if runtime_timed_out else type(e).__name__
             )
+            from .RasCurrency import DssInputUnavailableError
+            if isinstance(e, DssInputUnavailableError):
+                _execution_details.update(
+                    {
+                        "failure_stage": "dss_input_check",
+                        "failure_type": failure_type,
+                        "failure_detail": str(e),
+                    }
+                )
             if _did_execute and not _launch_observed:
                 _execution_details.update(
                     {
@@ -7063,6 +7098,7 @@ class RasCmdr:
             # result families and stale messages inside the disposable worker
             # folders so a zero-exit/no-output run cannot promote source data
             # as a fresh worker result. Preserve .tmp.hdf preprocessing input.
+            from .RasCurrency import RasCurrency
             for worker_id, plan_num in plan_assignments:
                 worker_ras = worker_ras_objects[worker_id]
                 if worker_ras is None:
@@ -7072,6 +7108,9 @@ class RasCmdr:
                     result_format="both",
                     include_message_sidecars=True,
                     ras_object=worker_ras,
+                )
+                RasCurrency._warn_unreachable_staged_dss(
+                    plan_num, ras_obj, worker_ras.project_folder
                 )
 
             def run_worker(worker_id):
@@ -7976,6 +8015,10 @@ class RasCmdr:
                         result_format="both",
                         include_message_sidecars=True,
                         ras_object=compute_ras,
+                    )
+                    from .RasCurrency import RasCurrency
+                    RasCurrency._warn_unreachable_staged_dss(
+                        current_plan_number, ras_obj, compute_folder
                     )
                 start_time = time.time()
                 try:

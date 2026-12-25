@@ -491,7 +491,7 @@ for plan, success in results.items():
 ```python
 # Default: Smart skip - automatically skips if results are current
 RasCmdr.compute_plan("01")  # Skips if HDF newer than inputs
-# Logs: "Skipping plan 01: Results are current (HDF newer than inputs)"
+# Logs: "Skipping plan 01: Plan 01 hdf results are current (not older than Model.p01, ...)"
 
 # Force re-run even if current
 RasCmdr.compute_plan("01", force_rerun=True)  # Always executes

@@ -267,15 +267,39 @@ RasCmdr.compute_plan("01", force_geompre=True)
 **Smart Skip Logic (default behavior)**:
 Results are skipped if ALL conditions met:
 1. Plan HDF exists AND contains "Complete Process"
-2. Plan HDF mtime > Plan file (.p##) mtime
-3. Plan HDF mtime > Geometry file (.g##) mtime
-4. Plan HDF mtime > Flow file (.u##/.f##) mtime
+2. Plan file (.p##) is not newer than the plan HDF
+3. Geometry file (.g##) is not newer than the plan HDF
+4. Flow file (.u##/.f##) is not newer than the plan HDF
+5. No DSS file the unsteady flow file reads is newer than the plan HDF (boundaries and
+   gate openings with `Use DSS=True`, and enabled gridded precipitation)
+
+Equal modification times count as current.
+
+**DSS rule**, when a DSS file is the only possible reason to rerun:
+- No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+- An input DSS file is newer and the run can read all of them: the plan reruns.
+- An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+
+A warning or error names the files and suggests `force_rerun=True`, which runs the plan
+anyway. A plan that must rerun for another reason is not held back.
+
+- **Can read** means that the file opens, and that a run in a copy of the project
+  (`dest_folder` or a worker) reads the same file as the original project. DSS files
+  outside the project folder are not copied, so a relative path such as
+  `..\HMS\inflow.dss` can fail there. For PsExec, a path
+  with a drive letter counts as unreadable, because the other computer has its own drives.
+- **Shared output**: HEC-RAS also writes the project's own DSS file and the plan's
+  `DSS File`, so a newer time on these does not count as newer. It gives a warning.
+  Keep inflows in a separate DSS file to avoid this.
+
+**Not checked**: terrain, land cover, restart files, raster precipitation, and DSS
+weather other than gridded precipitation.
 
 **Examples**:
 ```python
 # Smart skip (default) - skips if results are current
 RasCmdr.compute_plan("01")
-# Logs: "Skipping plan 01: Results are current (HDF newer than inputs)"
+# Logs: "Skipping plan 01: Plan 01 hdf results are current (not older than Model.p01, ...)"
 
 # Force re-run even if current
 RasCmdr.compute_plan("01", force_rerun=True)
@@ -582,7 +606,7 @@ hdf_path = ras.plan_df.loc[ras.plan_df['plan_number'] == '01', 'HDF_Results_Path
 
 **Automatic skip when results are current** (default behavior):
 - Checks file modification times before execution
-- Skips execution if HDF is newer than all input files
+- Skips execution if no plan, geometry, flow or inflow DSS file is newer than the HDF
 - Logs informative message: "Skipping plan 01: Results are current"
 
 **Time Savings Example**:
