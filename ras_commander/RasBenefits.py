@@ -31,10 +31,11 @@ from rasterio.features import geometry_mask, geometry_window, shapes
 from rasterio.windows import Window
 from scipy import ndimage
 from shapely import make_valid
-from shapely.geometry import mapping, Polygon, shape
+from shapely.geometry import box, mapping, Polygon, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
+from ._areal_scale import extent_points, require_area_true
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .fast_hdf import read_attr
@@ -1431,7 +1432,13 @@ class RasBenefits:
         polygon_simplify_tolerance: Optional[float] = None,
         lock_timeout: float = 600.0,
     ) -> BenefitAreaResult:
-        """Create a categorical BenefitArea GeoTIFF and optional polygon file."""
+        """Create a categorical BenefitArea GeoTIFF and optional polygon file.
+
+        Raises:
+            ValueError: An input is invalid, or the CRS of the Depth rasters distorts area
+                by more than 2% over them, or over ``analysis_boundary`` within them (as Web
+                Mercator does in the US). The acres would be wrong.
+        """
 
         terrain_path = RasBenefits.validate_terrain_tif(terrain_tif)
         pre_depth_path = Path(pre_depth_tif)
@@ -1524,6 +1531,13 @@ class RasBenefits:
                         pre_meta.crs,
                         boundary_role="analysis",
                     )
+                    analyzed = box(*pre_meta.bounds)
+                    if analysis is not None:
+                        analyzed = analyzed.intersection(analysis)
+                    if not analyzed.is_empty:
+                        require_area_true(
+                            pre_meta.crs, extent_points(analyzed.bounds), "Depth raster CRS"
+                        )
                     improvement = RasBenefits._load_boundary_geometry(
                         improvement_boundary,
                         pre_meta.crs,
