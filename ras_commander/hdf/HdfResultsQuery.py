@@ -23,6 +23,8 @@ from .HdfMesh import HdfMesh
 from .HdfPlan import HdfPlan
 from .HdfResultsMesh import HdfResultsMesh
 from .HdfResultsPlan import HdfResultsPlan
+from ._model_scale import model_metres_per_unit, perimeter_points
+from .._areal_scale import feet_per_unit
 from ..Decorators import standardize_input, log_call
 from ..fast_hdf import read_attr, read_typed, reraise_required
 from ..RasPrj import ras
@@ -2785,9 +2787,26 @@ class HdfResultsQuery:
         Compute domain-wide wet/dry extent statistics for a 2D result state.
 
         Active filters are AND-combined.
+
+        ``wet_area_sqft`` and ``wet_area_acres`` are square feet and acres for every model.
+        Depths, velocities and their thresholds stay in the model's own units: ft and ft/s, or
+        m and m/s. ``dv_threshold`` and ``max_dv`` are depth times velocity: ft^2/s or m^2/s.
+
+        Raises:
+            ValueError: The model's files do not establish its length unit, or its
+                projection distorts area by more than 2% (as Web Mercator does in the US).
         """
         geom_hdf_path = _resolve_geometry_hdf(hdf_path, ras_object=ras_object)
         cache = _get_kdtree(geom_hdf_path, ras_object=ras_object)
+        points = perimeter_points(geom_hdf_path)
+        # A loaded project can supply the geometry, whose areas are in its own unit
+        units = {
+            feet_per_unit(model_metres_per_unit(path, points))
+            for path in dict.fromkeys((hdf_path, geom_hdf_path))
+        }
+        if len(units) > 1:
+            raise ValueError(f"{geom_hdf_path} is not in the length unit of {hdf_path}")
+        feet = units.pop()
         steady_plan = HdfResultsPlan.is_steady_plan(hdf_path)
 
         depth = _get_variable_values(
@@ -2841,7 +2860,7 @@ class HdfResultsQuery:
         wet_cells = int(np.sum(wet_mask))
         total_cells = int(len(depth))
         dry_cells = total_cells - wet_cells
-        wet_area_sqft = float(np.nansum(cell_areas[wet_mask]))
+        wet_area_sqft = float(np.nansum(cell_areas[wet_mask])) * feet ** 2
         wet_depths = depth[wet_mask]
 
         result = {
