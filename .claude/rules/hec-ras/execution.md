@@ -288,6 +288,8 @@ anyway. A plan that must rerun for another reason is not held back.
   outside the project folder are not copied, so a relative path such as
   `..\HMS\inflow.dss` can fail there. For PsExec, a path
   with a drive letter counts as unreadable, because the other computer has its own drives.
+  Network paths are tested only from this computer, with your account. That does not prove
+  that the account on the other computer can open the file.
 - **Shared output**: HEC-RAS also writes the project's own DSS file and the plan's
   `DSS File`, so a newer time on these does not count as newer. It gives a warning.
   Keep inflows in a separate DSS file to avoid this.

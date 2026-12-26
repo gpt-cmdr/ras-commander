@@ -147,8 +147,9 @@ alone does not identify a development checkout.
     - "Can read" includes reading the same file as the original project. DSS
       files outside the project folder are still not copied to `dest_folder`
       or to workers. For PsExec, a path with a drive letter counts as
-      unreadable, because the other computer has its own drives. A plan that
-      runs there for another reason logs a warning.
+      unreadable, because the other computer has its own drives. Network paths
+      are tested only from this computer, not with the account on the other
+      one. A plan that runs there for another reason logs a warning.
     - A run in `dest_folder` or a worker uses the files as they were copied. If
       an input is rewritten after it is copied, the results still count as
       current, as before for the plan, geometry and flow files.
