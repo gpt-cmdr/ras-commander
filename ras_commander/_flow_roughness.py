@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -146,6 +146,39 @@ def coerce_flow_roughness_table(table: Any) -> List[Tuple[float, float]]:
         pairs.append((q, f))
 
     return pairs
+
+
+def _format_field(value: float) -> str:
+    """Format one flow or factor as the 8-character field HEC-RAS stores."""
+    return _format_fixed_width_value(
+        value,
+        width=8,
+        max_decimals=6,
+        min_decimals=0,
+        trim_trailing_zeros=True,
+    )
+
+
+def stored_flow_roughness_pairs(table: Any) -> List[Tuple[float, float]]:
+    """Validate ``table`` and return the pairs HEC-RAS will read back.
+
+    Rounding to 8-character fields can merge neighbouring flows, turn a small
+    factor into zero, or move a segment across the monotonicity limit. Writers
+    must therefore validate and screen these values, not the input values.
+
+    Raises:
+        ValueError: If the table is invalid as given or after rounding, or if a
+            value does not fit an 8-character field.
+    """
+    pairs = coerce_flow_roughness_table(table)
+    stored = [(float(_format_field(q)), float(_format_field(f))) for q, f in pairs]
+    try:
+        return coerce_flow_roughness_table(stored)
+    except ValueError as exc:
+        raise ValueError(
+            "Flow roughness factor table is not valid after rounding to the "
+            f"8-character fields HEC-RAS stores: {exc}"
+        ) from exc
 
 
 def screen_flow_roughness_table(table: Any) -> pd.DataFrame:
@@ -303,21 +336,7 @@ def format_roughness_change_block(
     data_lines: List[str] = []
     chunk: List[str] = []
     for q_val, f_val in pairs:
-        q_str = _format_fixed_width_value(
-            q_val,
-            width=8,
-            max_decimals=6,
-            min_decimals=0,
-            trim_trailing_zeros=True,
-        )
-        f_str = _format_fixed_width_value(
-            f_val,
-            width=8,
-            max_decimals=6,
-            min_decimals=0,
-            trim_trailing_zeros=True,
-        )
-        chunk.append(q_str + f_str)
+        chunk.append(_format_field(q_val) + _format_field(f_val))
         if len(chunk) == 5:
             data_lines.append("".join(chunk) + newline)
             chunk = []
@@ -330,12 +349,59 @@ def format_roughness_change_block(
     return out
 
 
-def parse_roughness_change_blocks(
+def upsert_roughness_change_block(
     lines: Sequence[str],
+    matching: Sequence[Mapping[str, Any]],
+    new_block: Sequence[str],
     *,
-    skip_description: bool = False,
-) -> List[Dict[str, Any]]:
+    insert_idx: int,
+    newline: str,
+) -> List[str]:
+    """Return ``lines`` with ``new_block`` replacing ``matching`` or inserted.
+
+    The first matching block is replaced and later duplicates are removed. With
+    no match, the block goes in at ``insert_idx``. A missing final newline is
+    added only when the block is inserted directly after that line.
+    """
+    out = list(lines)
+    if matching:
+        first = matching[0]
+        for extra in reversed(matching[1:]):
+            del out[extra["start_idx"] : extra["end_idx"]]
+        out[first["start_idx"] : first["end_idx"]] = new_block
+        return out
+
+    if insert_idx > 0 and not out[insert_idx - 1].endswith(("\n", "\r")):
+        out[insert_idx - 1] += newline
+    out[insert_idx:insert_idx] = new_block
+    return out
+
+
+def description_line_indices(lines: Sequence[str]) -> Set[int]:
+    """Return the indices of lines in ``BEGIN``/``END DESCRIPTION`` blocks.
+
+    A ``BEGIN DESCRIPTION`` with no ``END DESCRIPTION`` before the next one is
+    not a block, so an unterminated description cannot hide model records.
+    """
+    indices: Set[int] = set()
+    begin: Optional[int] = None
+    for idx, line in enumerate(lines):
+        marker = line.strip().upper()
+        if marker.startswith("BEGIN DESCRIPTION"):
+            begin = idx
+            if "END DESCRIPTION" in marker:
+                indices.add(idx)
+                begin = None
+        elif begin is not None and marker.startswith("END DESCRIPTION"):
+            indices.update(range(begin, idx + 1))
+            begin = None
+    return indices
+
+
+def parse_roughness_change_blocks(lines: Sequence[str]) -> List[Dict[str, Any]]:
     """Parse all ``Roughness Change=`` blocks from a plan or geometry text file.
+
+    Text inside ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` is ignored.
 
     Returns a list of block dicts with keys:
     - ``kind``: ``"2d_region"`` or ``"1d_reach"``
@@ -345,25 +411,13 @@ def parse_roughness_change_blocks(
     - ``pairs``: ``List[Tuple[float, float]]``
     """
     blocks: List[Dict[str, Any]] = []
-    in_description = False
+    description = description_line_indices(lines)
     i = 0
     total = len(lines)
 
     while i < total:
         line = lines[i]
-        if skip_description:
-            marker = line.strip().upper()
-            if in_description:
-                if marker.startswith("END DESCRIPTION"):
-                    in_description = False
-                i += 1
-                continue
-            if marker.startswith("BEGIN DESCRIPTION"):
-                in_description = "END DESCRIPTION" not in marker
-                i += 1
-                continue
-
-        if not line.startswith("Roughness Change="):
+        if i in description or not line.startswith("Roughness Change="):
             i += 1
             continue
 

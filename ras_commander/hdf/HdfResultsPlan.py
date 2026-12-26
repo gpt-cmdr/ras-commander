@@ -34,11 +34,12 @@ Note:
     All methods are static and designed to be used without class instantiation.
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from pathlib import Path
 import h5py
 import pandas as pd
 from ..Decorators import standardize_input, log_call
+from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
 from ._stored_data import _stored_label, _observation_datetime
 from ..LoggingConfig import get_logger
@@ -842,8 +843,14 @@ class HdfResultsPlan:
 
         Returns:
             pd.DataFrame: Tidy DataFrame with columns ``['Time', 'Region Name', ...]``.
-                Returns an empty DataFrame if the Calibration Regions output group
-                is absent.
+                ``Time`` uses ``Time Date Stamp (ms)`` when the file has it. Returns
+                an empty DataFrame if the Calibration Regions output group is absent
+                or has no datasets.
+
+        Raises:
+            KeyError: If a requested variable is not in the output group.
+            ValueError: If the output group is present but cannot be read, for
+                example because a timestamp is malformed.
         """
         try:
             with h5py.File(hdf_path, "r") as hdf_file:
@@ -864,7 +871,9 @@ class HdfResultsPlan:
                     and obj.ndim == 2
                     and np.issubdtype(obj.dtype, np.number)
                 ]
-                if not available_vars:
+                if not available_vars and not variables:
+                    if len(cr_group):
+                        raise ValueError(f"no 2D numeric datasets in '{cr_path}'")
                     return pd.DataFrame()
 
                 if variables is not None:
@@ -881,17 +890,13 @@ class HdfResultsPlan:
                 first_shape = cr_group[selected_vars[0]].shape
                 n_times, n_regions = int(first_shape[0]), int(first_shape[1])
 
-                # Resolve timestamps (Time Date Stamp if present, else numeric Time days)
+                # Resolve timestamps (millisecond clock, then seconds, else numeric Time days)
                 time_values: Any
-                if f"{ts_base}/Time Date Stamp" in hdf_file:
-                    raw_stamps = hdf_file[f"{ts_base}/Time Date Stamp"][:]
-                    parsed_stamps = []
-                    for s in raw_stamps:
-                        converted = HdfUtils.convert_ras_string(s)
-                        if isinstance(converted, str):
-                            converted = HdfUtils.parse_ras_datetime(converted)
-                        parsed_stamps.append(converted)
-                    time_values = pd.to_datetime(parsed_stamps)
+                if any(
+                    f"{ts_base}/{name}" in hdf_file
+                    for name in ("Time Date Stamp (ms)", "Time Date Stamp")
+                ):
+                    time_values = pd.to_datetime(HdfBase.get_unsteady_timestamps(hdf_file))
                 elif f"{ts_base}/Time" in hdf_file:
                     time_values = hdf_file[f"{ts_base}/Time"][:].astype("float64")
                 else:
@@ -903,9 +908,7 @@ class HdfResultsPlan:
                 if attrs_path in hdf_file:
                     attrs = hdf_file[attrs_path][()]
                     if attrs.dtype.names and "Name" in attrs.dtype.names:
-                        candidate_names = [
-                            HdfUtils.convert_ras_string(n) for n in attrs["Name"]
-                        ]
+                        candidate_names = [_stored_label(n) for n in attrs["Name"]]
                         if len(candidate_names) == n_regions:
                             region_names = candidate_names
                 if not region_names:
@@ -934,8 +937,11 @@ class HdfResultsPlan:
             raise
         except Exception as e:
             reraise_required(e)
-            logger.error(f"Error reading calibration region timeseries: {str(e)}")
-            return pd.DataFrame()
+            message = (
+                f"Could not read Calibration Regions output from {Path(hdf_path).name}: {e}"
+            )
+            logger.error(message)
+            raise ValueError(message) from e
 
     # ==================== STEADY STATE METHODS ====================
 

@@ -56,6 +56,7 @@ class GeomLandCover:
     """
 
     _TABLE_END_PREFIXES = (
+        'Roughness Change=',
         'LCMann',
         'Chan Stop',
         'Geom Raster',
@@ -96,6 +97,7 @@ class GeomLandCover:
         'LCMann Table=',
         'LCMann Time=',
         'LCMann Region Time=',
+        'Roughness Change=',
         'Chan Stop',
         'Geom Raster',
         'GIS ',
@@ -516,6 +518,7 @@ class GeomLandCover:
                 _stop = (
                     ',' not in line
                     or line.startswith('LCMann')
+                    or line.startswith('Roughness Change=')
                     or line.startswith('Chan Stop')
                     or line.startswith('Geom Raster')
                     or line.startswith('GIS ')
@@ -803,7 +806,7 @@ class GeomLandCover:
                 continue
 
             # Stop reading when we hit a line without a comma or starting with LCMann
-            if reading_region_table and (',' not in line or line.startswith('LCMann')):
+            if reading_region_table and (',' not in line or line.startswith(('LCMann', 'Roughness Change='))):
                 reading_region_table = False
                 continue
 
@@ -1121,6 +1124,8 @@ class GeomLandCover:
         other record keep their exact bytes and line endings. The
         ``LCMann Region Time=`` stamp is set to the current time, as the
         other region setters do, so HEC-RAS sees that the regions changed.
+        Flow Roughness Factor curves stay in the file, including one for the
+        removed region; delete that with ``remove_flow_roughness_factors()``.
 
         The geometry HDF still holds the old region until HEC-RAS
         preprocesses the geometry again. Rebuild it, for example with
@@ -1427,7 +1432,9 @@ class GeomLandCover:
         8-column fixed-width ``(Flow, Roughness Factor)`` pairs, and
         ``Roughness Change Calib Region=<region_name>``. HEC-RAS compiles the curve into
         the geometry HDF and ``.x##`` sidecar during geometry preprocessing (run with
-        ``force_geompre=True`` after modifying ``.g##``).
+        ``force_geompre=True`` after modifying ``.g##``). Validation and screening use
+        the values as stored, after rounding to 8-character fields. Text inside
+        ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION`` is never read or changed.
 
         Args:
             geom_file: Path to the HEC-RAS geometry text file (``.g##``).
@@ -1452,9 +1459,11 @@ class GeomLandCover:
         import io
 
         from .._flow_roughness import (
-            coerce_flow_roughness_table,
+            description_line_indices,
             format_roughness_change_block,
             parse_roughness_change_blocks,
+            stored_flow_roughness_pairs,
+            upsert_roughness_change_block,
             warn_or_raise_non_monotone,
         )
         from .._ras_text import _replace_ras_bytes
@@ -1467,7 +1476,7 @@ class GeomLandCover:
         if not region:
             raise ValueError("region_name cannot be empty.")
 
-        pairs = coerce_flow_roughness_table(table)
+        pairs = stored_flow_roughness_pairs(table)
         warn_or_raise_non_monotone(
             pairs,
             context=f"2D calibration region {region!r} in {geom_file_path.name}",
@@ -1480,10 +1489,13 @@ class GeomLandCover:
         text = raw_bytes.decode("utf-8", errors="surrogateescape")
         lines = io.StringIO(text, newline="").readlines()
 
+        description = description_line_indices(lines)
+        active_lines = [line for idx, line in enumerate(lines) if idx not in description]
+
         if require_region:
             existing_regions = {
                 line.split("=", 1)[1].strip()
-                for line in lines
+                for line in active_lines
                 if line.startswith("LCMann Region Name=")
             }
             if region not in existing_regions:
@@ -1494,10 +1506,7 @@ class GeomLandCover:
                 )
 
         if check_n0_guard:
-            GeomLandCover._warn_if_2d_base_n_exceeds_guard(geom_file_path, lines, region)
-
-        if lines and not lines[-1].endswith(("\n", "\r")):
-            lines[-1] = lines[-1] + newline
+            GeomLandCover._warn_if_2d_base_n_exceeds_guard(geom_file_path, active_lines, region)
 
         new_block = format_roughness_change_block(
             pairs=pairs,
@@ -1508,14 +1517,9 @@ class GeomLandCover:
         blocks = [b for b in parse_roughness_change_blocks(lines) if b["kind"] == "2d_region"]
         matching = [b for b in blocks if b["region_name"] == region]
 
-        if matching:
-            first = matching[0]
-            out_lines = list(lines)
-            for extra in reversed(matching[1:]):
-                del out_lines[extra["start_idx"] : extra["end_idx"]]
-            out_lines[first["start_idx"] : first["end_idx"]] = new_block
-        else:
-            out_lines = lines + new_block
+        out_lines = upsert_roughness_change_block(
+            lines, matching, new_block, insert_idx=len(lines), newline=newline
+        )
 
         if create_backup:
             GeomParser.create_backup(geom_file_path)

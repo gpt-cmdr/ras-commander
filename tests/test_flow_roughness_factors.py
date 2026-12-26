@@ -11,6 +11,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ras_commander import RasPrj, init_ras_project
+from ras_commander._flow_roughness import (
+    format_roughness_change_block,
+    parse_roughness_change_blocks,
+)
 from ras_commander.RasPlan import RasPlan
 from ras_commander.geom.GeomLandCover import GeomLandCover
 from ras_commander.hdf.HdfResultsPlan import HdfResultsPlan
@@ -315,3 +320,264 @@ class TestHdfCalibrationRegionTimeseries:
         with h5py.File(hdf_path, "w") as hf:
             hf.create_group("Results/Unsteady")
         assert HdfResultsPlan.get_calibration_region_timeseries(hdf_path).empty
+
+
+def _write_calibration_hdf(
+    path: Path,
+    *,
+    names=(b"Chan", b"Overbank"),
+    stamps=None,
+    stamps_ms=None,
+    values=((1.0, 1.0), (1.5, 1.0)),
+) -> Path:
+    ts_base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
+    with h5py.File(path, "w") as hf:
+        attrs = np.array([(n,) for n in names], dtype=[("Name", "S16")])
+        hf.create_dataset("Geometry/Land Cover (Manning's n)/Attributes", data=attrs)
+        if stamps is not None:
+            hf[f"{ts_base}/Time Date Stamp"] = np.array(stamps, dtype="S20")
+        if stamps_ms is not None:
+            hf[f"{ts_base}/Time Date Stamp (ms)"] = np.array(stamps_ms, dtype="S24")
+        hf[f"{ts_base}/Calibration Regions/Flow Roughness Factor"] = np.array(
+            values, dtype=np.float32
+        )
+    return path
+
+
+class TestStoredCurveIsValidated:
+    """The 8-character fields, not the input values, must be valid and screened."""
+
+    @pytest.mark.parametrize(
+        "table",
+        [
+            [(1000000.1, 1.0), (1000000.2, 1.0)],  # flows merge
+            [(0.0, 1.0), (0.0000001, 1.0)],  # flow becomes zero
+            [(0.0, 0.0000001)],  # factor becomes zero
+        ],
+    )
+    @pytest.mark.parametrize("kind", ["plan", "geometry"])
+    def test_rounding_that_breaks_the_table_is_rejected(self, tmp_path, table, kind):
+        path = tmp_path / ("flume.p01" if kind == "plan" else "flume.g01")
+        text = SAMPLE_PLAN_TEXT if kind == "plan" else _sample_geom_text()
+        path.write_bytes(text.encode())
+        with pytest.raises(ValueError, match="after rounding"):
+            if kind == "plan":
+                RasPlan.set_flow_roughness_factors(path, "River", "Reach", 200, 0, table)
+            else:
+                GeomLandCover.set_flow_roughness_factors(path, "Chan", table)
+        assert path.read_bytes() == text.encode()
+        assert list(tmp_path.iterdir()) == [path]  # no backup of a rejected edit
+
+    def test_strict_mode_screens_the_stored_factors(self, tmp_path):
+        # Marginal as given; the stored factors 2.000001 and 1 violate.
+        table = [(0.0, 2.0000006), (1.0, 1.0000003)]
+        assert RasPlan.screen_flow_roughness_table(table).attrs["is_monotone"]
+        p01 = tmp_path / "flume.p01"
+        p01.write_bytes(SAMPLE_PLAN_TEXT.encode())
+        g01 = tmp_path / "flume.g01"
+        g01.write_bytes(_sample_geom_text().encode())
+        with pytest.raises(ValueError, match="monotonicity criterion"):
+            RasPlan.set_flow_roughness_factors(
+                p01, "River", "Reach", 200, 0, table, allow_non_monotone=False
+            )
+        with pytest.raises(ValueError, match="monotonicity criterion"):
+            GeomLandCover.set_flow_roughness_factors(
+                g01, "Chan", table, allow_non_monotone=False
+            )
+        assert p01.read_bytes() == SAMPLE_PLAN_TEXT.encode()
+        assert g01.read_bytes() == _sample_geom_text().encode()
+
+
+class TestMissingPlanFile:
+    def test_missing_file_name_never_edits_the_projects_plan(self, tmp_path, monkeypatch):
+        project = tmp_path / "project"
+        project.mkdir()
+        plan = project / "Flume.p01"
+        original = SAMPLE_PLAN_TEXT.replace(
+            "XS Output Flag",
+            "Roughness Change=River           ,Reach           ,200     ,0       , 1 \r\n"
+            "       0       1\r\nXS Output Flag",
+        ).encode()
+        plan.write_bytes(original)
+        (project / "Flume.prj").write_text(
+            "Proj Title=Flume\nCurrent Plan=p01\nPlan File=p01\n", encoding="utf-8"
+        )
+        ras_obj = init_ras_project(project, "6.6", ras_object=RasPrj(), load_results_summary=False)
+        monkeypatch.chdir(tmp_path)
+
+        assert len(RasPlan.get_flow_roughness_factors("01", ras_object=ras_obj)) == 1
+        for missing in ("other.p01", Path("other.p01"), tmp_path / "other.p01"):
+            with pytest.raises(FileNotFoundError):
+                RasPlan.get_flow_roughness_factors(missing, ras_object=ras_obj)
+            with pytest.raises(FileNotFoundError):
+                RasPlan.set_flow_roughness_factors(
+                    missing, "River", "Reach", 200, 0, MONO, ras_object=ras_obj
+                )
+            with pytest.raises(FileNotFoundError):
+                RasPlan.remove_flow_roughness_factors(missing, ras_object=ras_obj)
+        assert plan.read_bytes() == original
+
+
+class TestGeometryNeighbours:
+    CURVE = [(0.0, 1.2), (500.0, 1.0)]
+
+    def _geometry(self, tmp_path, text=None):
+        g01 = tmp_path / "flume.g01"
+        text = text or _sample_geom_text().replace("Composite Channel Slope=5\r\n", "")
+        g01.write_bytes(text.encode())
+        return g01
+
+    def test_removing_the_last_region_keeps_appended_curves(self, tmp_path):
+        g01 = self._geometry(tmp_path)
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", self.CURVE, create_backup=False)
+        before = GeomLandCover.get_flow_roughness_factors(g01)
+        assert GeomLandCover.remove_mannings_region(g01, "Overbank", create_backup=False)
+        pd.testing.assert_frame_equal(GeomLandCover.get_flow_roughness_factors(g01), before)
+        assert b"LCMann Region Name=Overbank" not in g01.read_bytes()
+
+    def test_curve_after_manning_tables_is_not_read_as_a_land_cover_row(self, tmp_path):
+        base = "Geom Title=2D Flume\r\nLCMann Table=1\r\nOpen Water,0.03\r\n"
+        g01 = self._geometry(tmp_path, base)
+        GeomLandCover.set_flow_roughness_factors(
+            g01, "Chan", self.CURVE, require_region=False, create_backup=False
+        )
+        table = GeomLandCover.get_base_mannings_n(g01)
+        assert table["Land Cover Name"].tolist() == ["Open Water"]
+        GeomLandCover.replace_base_mannings_n(g01, table)
+        assert len(GeomLandCover.get_flow_roughness_factors(g01)) == 2
+
+        g01 = self._geometry(
+            tmp_path, base + "LCMann Region Name=Chan\r\nLCMann Region Table=1\r\nOpen Water,0.04\r\n"
+        )
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", self.CURVE, create_backup=False)
+        assert GeomLandCover.get_region_mannings_n(g01)["Land Cover Name"].tolist() == ["Open Water"]
+
+    def test_description_text_is_neither_read_nor_changed(self, tmp_path):
+        description = (
+            "BEGIN DESCRIPTION:\r\n"
+            "LCMann Region Name=Example\r\n"
+            "Storage Area Mannings=0.5\r\n"
+            "Roughness Change=                ,                ,        ,        , 1 \r\n"
+            "       0       9\r\n"
+            "Roughness Change Calib Region=Chan\r\n"
+            "END DESCRIPTION:\r\n"
+        )
+        g01 = self._geometry(tmp_path, description + _sample_geom_text())
+        original = g01.read_bytes()
+        assert GeomLandCover.get_flow_roughness_factors(g01).empty
+        assert GeomLandCover.remove_flow_roughness_factors(g01) == 0
+        with pytest.raises(ValueError, match="not found"):
+            GeomLandCover.set_flow_roughness_factors(g01, "Example", self.CURVE)
+        assert g01.read_bytes() == original
+
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", self.CURVE, create_backup=False)
+        assert g01.read_bytes().startswith(original)
+        assert len(GeomLandCover.get_flow_roughness_factors(g01)) == 2
+
+    def test_unterminated_description_does_not_hide_records(self, tmp_path):
+        g01 = self._geometry(tmp_path, "BEGIN DESCRIPTION:\r\nno end\r\n" + _sample_geom_text())
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", self.CURVE, create_backup=False)
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", self.CURVE, create_backup=False)
+        assert len(GeomLandCover.get_flow_roughness_factors(g01)) == 2
+
+
+class TestFinalLineBytes:
+    """A missing final newline is added only where a curve is appended to it."""
+
+    def test_plan_insert_replace_and_remove_keep_the_last_line(self, tmp_path):
+        p01 = tmp_path / "flume.p01"
+        original = SAMPLE_PLAN_TEXT.encode().removesuffix(b"\r\n")
+        p01.write_bytes(original)
+        for table in (MONO, EP45):  # insert, then replace
+            RasPlan.set_flow_roughness_factors(
+                p01, "River", "Reach", 200, 0, table, create_backup=False
+            )
+            assert p01.read_bytes().endswith(b"\r\nSpecific Gage Flag= 0 ")
+        RasPlan.remove_flow_roughness_factors(p01, create_backup=False)
+        assert p01.read_bytes() == original
+
+    def test_plan_append_terminates_the_line_before_the_curve(self, tmp_path):
+        p01 = tmp_path / "flume.p01"
+        p01.write_bytes(b"Plan Title=Flume\r\nEcho Output=False")
+        RasPlan.set_flow_roughness_factors(
+            p01, "River", "Reach", 200, 0, [(0, 1)], create_backup=False
+        )
+        assert p01.read_bytes().startswith(
+            b"Plan Title=Flume\r\nEcho Output=False\r\nRoughness Change="
+        )
+
+    def test_geometry_replace_keeps_the_last_line(self, tmp_path):
+        g01 = tmp_path / "flume.g01"
+        g01.write_bytes(_sample_geom_text().encode())
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", [(0, 1)], create_backup=False)
+        g01.write_bytes(g01.read_bytes() + b"Chan Stop Cuts=-1 ")
+        GeomLandCover.set_flow_roughness_factors(g01, "Chan", [(0, 2)], create_backup=False)
+        assert g01.read_bytes().endswith(b"Region=Chan\r\nChan Stop Cuts=-1 ")
+
+        GeomLandCover.set_flow_roughness_factors(g01, "Overbank", [(0, 1)], create_backup=False)
+        assert b"\r\nChan Stop Cuts=-1 \r\nRoughness Change=" in g01.read_bytes()
+
+
+class TestCalibrationRegionTimeseriesInputs:
+    SECONDS = [b"01Jan2000 00:00:00", b"01Jan2000 00:00:00"]
+    MILLIS = [b"01Jan2000 00:00:00:000", b"01Jan2000 00:00:00:500"]
+
+    @pytest.mark.parametrize("with_seconds", [True, False])
+    def test_millisecond_clock_is_preferred(self, tmp_path, with_seconds):
+        hdf_path = _write_calibration_hdf(
+            tmp_path / "ms.p01.hdf",
+            stamps=self.SECONDS if with_seconds else None,
+            stamps_ms=self.MILLIS,
+        )
+        df = HdfResultsPlan.get_calibration_region_timeseries(hdf_path, region_name="Chan")
+        assert df["Time"].tolist() == [
+            pd.Timestamp("2000-01-01 00:00:00"),
+            pd.Timestamp("2000-01-01 00:00:00.500"),
+        ]
+
+    def test_region_names_stay_text(self, tmp_path):
+        hdf_path = _write_calibration_hdf(
+            tmp_path / "names.p01.hdf", names=(b"True", b"12"), stamps_ms=self.MILLIS
+        )
+        df = HdfResultsPlan.get_calibration_region_timeseries(hdf_path)
+        assert df["Region Name"].unique().tolist() == ["True", "12"]
+        assert len(HdfResultsPlan.get_calibration_region_timeseries(hdf_path, "True")) == 2
+
+    def test_malformed_output_raises(self, tmp_path):
+        bad_time = _write_calibration_hdf(
+            tmp_path / "bad.p01.hdf", stamps=[b"01Jan2000 00:00:00", b"not a time"]
+        )
+        with pytest.raises(ValueError, match="Could not read Calibration Regions output"):
+            HdfResultsPlan.get_calibration_region_timeseries(bad_time)
+
+        short_time = _write_calibration_hdf(
+            tmp_path / "short.p01.hdf", stamps=[b"01Jan2000 00:00:00"]
+        )
+        with pytest.raises(ValueError, match="Could not read Calibration Regions output"):
+            HdfResultsPlan.get_calibration_region_timeseries(short_time)
+
+        flat = _write_calibration_hdf(tmp_path / "flat.p01.hdf", values=(1.0, 1.0))
+        with pytest.raises(ValueError, match="no 2D numeric datasets"):
+            HdfResultsPlan.get_calibration_region_timeseries(flat)
+
+
+def test_native_example_24_blocks_are_reproduced():
+    """Blocks copied from HEC-RAS Applications Guide Example 24, plan 05."""
+    native = (
+        "Roughness Change=Mississippi     ,Upper Miss      ,43.7    ,29.09   , 15 \r\n"
+        "  100000    1.05  150000    1.05  200000    1.05  250000    1.05  300000    1.07\r\n"
+        "  350000    1.07  400000    1.11  450000    1.09  500000    1.12  550000    1.12\r\n"
+        "  600000    1.12  650000    1.12  700000    1.12  750000    1.12  800000    1.12\r\n"
+    ).splitlines(keepends=True)
+    (block,) = parse_roughness_change_blocks(native)
+    assert len(block["pairs"]) == 15
+    assert (
+        format_roughness_change_block(
+            pairs=block["pairs"],
+            river=block["river"],
+            reach=block["reach"],
+            upstream_rs=block["upstream_rs"],
+            downstream_rs=block["downstream_rs"],
+        )
+        == native
+    )

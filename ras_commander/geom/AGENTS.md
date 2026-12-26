@@ -13,6 +13,10 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Cross sections: `GeomCrossSection`
 - 1D network topology (reaches, junctions): `GeomNetwork`
 - Storage and 2D areas: `GeomStorage`, `GeomLandCover`
+- 2D calibration-region Flow Roughness Factors: `GeomLandCover.get_flow_roughness_factors()`,
+  `set_flow_roughness_factors()`, `remove_flow_roughness_factors()`, `screen_flow_roughness_table()`.
+  Curves are global `Roughness Change=` blocks appended to the `.g##` file. Any reader or writer
+  that finds the end of a Manning's table or region must stop at that prefix.
 - Structures: `GeomLateral`, `GeomInlineWeir`, `GeomBridge`, `GeomCulvert`, `GeomCulvertGIS`
 - HTAB logic: `GeomHtab`, `GeomHtabUtils`
 - Metadata and reference features: `GeomMetadata`, `GeomReferenceFeatures`

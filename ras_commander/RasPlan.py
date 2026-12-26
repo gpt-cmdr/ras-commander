@@ -6653,27 +6653,15 @@ class RasPlan:
     # ==================== FLOW ROUGHNESS FACTORS (1D PLAN-LEVEL) ====================
 
     @staticmethod
-    def _resolve_plan_file_path(
+    def _require_plan_file_path(
         plan_number_or_path: Union[str, Number, Path],
         ras_object: Optional['RasPrj'] = None,
     ) -> Path:
-        """Resolve a plan number or explicit path to an existing ``.p##`` file."""
-        if isinstance(plan_number_or_path, (str, Path)):
-            candidate = Path(plan_number_or_path)
-            if candidate.is_file():
-                return candidate
-            if (
-                isinstance(plan_number_or_path, Path)
-                or "/" in str(plan_number_or_path)
-                or "\\" in str(plan_number_or_path)
-            ):
-                raise FileNotFoundError(f"Plan file not found: {plan_number_or_path}")
-        resolved = RasPlan.get_plan_path(plan_number_or_path, ras_object)
-        if resolved is None or not Path(resolved).is_file():
-            raise FileNotFoundError(
-                f"Plan file not found for plan number: {plan_number_or_path!r}"
-            )
-        return Path(resolved)
+        """Resolve a plan number or path as ``_resolve_plan_file_path``, or raise."""
+        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        if plan_path is None or not Path(plan_path).is_file():
+            raise FileNotFoundError(f"Plan file not found: {plan_number_or_path}")
+        return Path(plan_path)
 
     @staticmethod
     @log_call
@@ -6726,12 +6714,12 @@ class RasPlan:
 
         from ._flow_roughness import parse_roughness_change_blocks
 
-        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        plan_path = RasPlan._require_plan_file_path(plan_number_or_path, ras_object)
         text = plan_path.read_bytes().decode("utf-8", errors="surrogateescape")
         lines = io.StringIO(text, newline="").readlines()
         blocks = [
             b
-            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            for b in parse_roughness_change_blocks(lines)
             if b["kind"] == "1d_reach"
         ]
 
@@ -6783,6 +6771,8 @@ class RasPlan:
         When ``screen=True``, checks each falling segment against the exact
         monotonicity threshold (``Z_j >= 2 * Q_j`` / ``epsilon >= -1``) and logs a
         warning (or raises ``ValueError`` when ``allow_non_monotone=False``).
+        Validation and screening use the values as stored, after rounding to
+        8-character fields.
 
         Args:
             plan_number_or_path: Plan number (e.g., ``"01"``) or path to ``.p##``.
@@ -6799,13 +6789,20 @@ class RasPlan:
 
         Returns:
             Path: Path to the updated ``.p##`` file.
+
+        Raises:
+            FileNotFoundError: If the plan file does not exist. A missing file
+                name such as ``other.p01`` is never read as a plan number.
+            ValueError: If the reach identifiers are empty, or the table is
+                invalid as given or as stored.
         """
         import io
 
         from ._flow_roughness import (
-            coerce_flow_roughness_table,
             format_roughness_change_block,
             parse_roughness_change_blocks,
+            stored_flow_roughness_pairs,
+            upsert_roughness_change_block,
             warn_or_raise_non_monotone,
         )
         from ._ras_text import _replace_ras_bytes
@@ -6817,7 +6814,7 @@ class RasPlan:
         if not river_str or not reach_str or not up_str or not down_str:
             raise ValueError("river, reach, upstream_rs, and downstream_rs must be non-empty.")
 
-        pairs = coerce_flow_roughness_table(table)
+        pairs = stored_flow_roughness_pairs(table)
         warn_or_raise_non_monotone(
             pairs,
             context=f"1D reach ({river_str}, {reach_str}, RS {up_str}..{down_str})",
@@ -6825,14 +6822,11 @@ class RasPlan:
             allow_non_monotone=allow_non_monotone,
         )
 
-        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        plan_path = RasPlan._require_plan_file_path(plan_number_or_path, ras_object)
         raw_bytes = plan_path.read_bytes()
         newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
         text = raw_bytes.decode("utf-8", errors="surrogateescape")
         lines = io.StringIO(text, newline="").readlines()
-
-        if lines and not lines[-1].endswith(("\n", "\r")):
-            lines[-1] = lines[-1] + newline
 
         new_block = format_roughness_change_block(
             pairs=pairs,
@@ -6845,7 +6839,7 @@ class RasPlan:
 
         blocks = [
             b
-            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            for b in parse_roughness_change_blocks(lines)
             if b["kind"] == "1d_reach"
         ]
         target_key = (river_str, reach_str, up_str, down_str)
@@ -6855,25 +6849,19 @@ class RasPlan:
             if (b["river"], b["reach"], b["upstream_rs"], b["downstream_rs"]) == target_key
         ]
 
-        if matching:
-            # Replace first match and remove any duplicates for the same key.
-            first = matching[0]
-            out_lines = list(lines)
-            for extra in reversed(matching[1:]):
-                del out_lines[extra["start_idx"] : extra["end_idx"]]
-            out_lines[first["start_idx"] : first["end_idx"]] = new_block
+        # A new curve goes after the last existing 1D Roughness Change block,
+        # or before XS Output Flag= / Specific Gage Flag=, or at EOF.
+        insert_idx = len(lines)
+        if blocks:
+            insert_idx = blocks[-1]["end_idx"]
         else:
-            # Insert immediately after the last existing 1D Roughness Change block,
-            # or before XS Output Flag= / Specific Gage Flag=, or at EOF.
-            insert_idx = len(lines)
-            if blocks:
-                insert_idx = blocks[-1]["end_idx"]
-            else:
-                for idx, key, _ in _iter_plan_key_lines(lines):
-                    if key in ("XS Output Flag", "Specific Gage Flag"):
-                        insert_idx = idx
-                        break
-            out_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
+            for idx, key, _ in _iter_plan_key_lines(lines):
+                if key in ("XS Output Flag", "Specific Gage Flag"):
+                    insert_idx = idx
+                    break
+        out_lines = upsert_roughness_change_block(
+            lines, matching, new_block, insert_idx=insert_idx, newline=newline
+        )
 
         if create_backup:
             from .geom.GeomParser import GeomParser
@@ -6921,13 +6909,13 @@ class RasPlan:
         from ._flow_roughness import parse_roughness_change_blocks
         from ._ras_text import _replace_ras_bytes
 
-        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        plan_path = RasPlan._require_plan_file_path(plan_number_or_path, ras_object)
         text = plan_path.read_bytes().decode("utf-8", errors="surrogateescape")
         lines = io.StringIO(text, newline="").readlines()
 
         blocks = [
             b
-            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            for b in parse_roughness_change_blocks(lines)
             if b["kind"] == "1d_reach"
         ]
         river_f = str(river).strip() if river is not None else None
