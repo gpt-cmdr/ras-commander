@@ -87,6 +87,23 @@ alone does not identify a development checkout.
     - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
       cells wide may not be, which shifts the stream threshold.
 
+- **Long inline hydrographs and rating curves are read in full.**
+  `RasUnsteady.get_inline_hydrograph_boundaries()` stopped after 5,010 values,
+  so it could miss a later peak, and `validate_unsteady_results()` left the
+  inflow of a longer run unchecked. It now reads the number of values in the
+  table header. It also no longer takes a number from an indented keyword line,
+  or skips a data line that starts with `.` or `+`; a text line ends the table.
+  `extract_boundary_and_tables()`, `identify_tables()` and `extract_tables()`
+  read a `Rating Curve=` count as values, but it counts (stage, flow) pairs, so
+  they returned only part of the curve. They now return both values of every
+  pair. A header count larger than the data no longer reads into the next
+  record or past the end of the file, and `extract_tables()` no longer returns
+  fields after the declared count.
+  Not changed: `extract_tables()` still reads only part of an
+  `Observed Stage and Flow Hydrograph=` table (use
+  `get_stage_flow_hydrograph()`), and `extract_boundary_and_tables()` still
+  leaves out that table and `Uniform Lateral Inflow Hydrograph=`.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
