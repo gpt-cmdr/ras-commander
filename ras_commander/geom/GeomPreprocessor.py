@@ -85,6 +85,7 @@ from .._single_plan_project import (
     SinglePlanProjectTransaction,
     _write_file_atomically,
     active_project_launches,
+    ensure_project_available,
     release_label,
     describe_launch_blockers,
     single_plan_project_required,
@@ -713,6 +714,10 @@ class GeomPreprocessor:
                     error=f"HEC-RAS executable not found: {ras_exe_path}",
                     elapsed_seconds=time.time() - start_time,
                 )
+
+            # Refuse a project that another launch has reduced to its own plan,
+            # before this call changes the plan or its messages.
+            ensure_project_available(prj_file)
 
             message_paths = GeomPreprocessor._compute_message_paths(
                 project_folder, project_name, plan_num

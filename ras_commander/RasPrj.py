@@ -89,6 +89,7 @@ from ras_commander._rasmap_schema import (
     rasmap_dataframe_is_usable,
 )
 from ._ras_text import _write_ras_text
+from ._single_plan_project import ensure_project_available, read_declared_project
 
 logger = get_logger(__name__)
 
@@ -153,6 +154,25 @@ def read_file_with_fallback_encoding(file_path, encodings=['utf-8', 'latin1', 'c
     
     logger.error(f"Failed to read file {file_path} with any of the attempted encodings: {encodings}")
     return None, None
+
+
+def _read_project_text(prj_file):
+    """Read a project file like ``read_file_with_fallback_encoding``.
+
+    While a HEC-RAS 7.0.2+ launch exposes one plan in the file, this returns
+    the full declaration, so the other plans are not reported as missing.
+    """
+    try:
+        data = read_declared_project(prj_file)
+    except OSError as e:
+        logger.error(f"Error reading project file {prj_file}: {e}")
+        return None, None
+    for encoding in ("utf-8", "latin1"):  # latin1 decodes any byte
+        try:
+            return data.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+
 
 class RasPrj:
     
@@ -1021,7 +1041,7 @@ class RasPrj:
         pattern = re.compile(rf"{entry_type} File=(\w+)")
 
         try:
-            content, encoding = read_file_with_fallback_encoding(self.prj_file)
+            content, encoding = _read_project_text(self.prj_file)
             if content is None:
                 raise IOError(
                     f"Could not read project file {self.prj_file} with any supported encoding"
@@ -1629,7 +1649,8 @@ class RasPrj:
             plan_number (Union[str, int]): The plan number to set as current (e.g., "01" or 1)
 
         Raises:
-            RuntimeError: If the project has not been initialized
+            RuntimeError: If the project has not been initialized, or if a
+                HEC-RAS 7.0.2+ launch has reduced the project file to one plan
             ValueError: If the plan number is invalid or not found
             IOError: If there's an error reading or writing the project file
 
@@ -1652,6 +1673,8 @@ class RasPrj:
                 f"Plan {plan_number_str} not found in project. "
                 f"Available plans: {available_plans}"
             )
+
+        ensure_project_available(self.prj_file)
 
         try:
             # Read the project file
@@ -1855,7 +1878,7 @@ class RasPrj:
         geom_entries = []
 
         try:
-            content, encoding = read_file_with_fallback_encoding(self.prj_file)
+            content, encoding = _read_project_text(self.prj_file)
             if content is None:
                 raise IOError(
                     f"Could not read project file {self.prj_file} with any supported encoding"

@@ -79,6 +79,7 @@ from numbers import Number
 from .LoggingConfig import get_logger
 from .Decorators import log_call
 from ._ras_text import _write_ras_text
+from ._single_plan_project import ensure_project_available
 
 
 logger = get_logger(__name__)
@@ -1266,6 +1267,7 @@ class RasUtils:
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
         
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()
@@ -1304,6 +1306,7 @@ class RasUtils:
         prefix = file_type[0].lower()
         target = f"{file_type} File={prefix}{number}"
 
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()
@@ -1346,6 +1349,7 @@ class RasUtils:
         old_line = f"{file_type} File={prefix}{old_number}"
         new_line_content = f"{file_type} File={prefix}{new_number}"
 
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()

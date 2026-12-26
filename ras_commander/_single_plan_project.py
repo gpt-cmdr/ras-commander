@@ -14,6 +14,16 @@ original project bytes afterwards.  It never deletes or renames model files and
 it never changes what ``RasPrj`` reports; the mutation is a file transaction
 with a recoverable backup, an exclusive per-project claim, and verification of
 every step.  Nothing here runs HEC-RAS.
+
+While the declaration is in place, other processes can meet the project:
+
+- :func:`read_declared_project` gives ``RasPrj`` the full declaration from the
+  backup, so a valid plan is never reported as missing.
+- :func:`ensure_project_available` stops a launch or a ``.prj`` edit while
+  another launch owns the project, and first recovers the file that a crashed
+  launch left.
+- :func:`copy_project_folder` and :func:`settle_copied_project` give a folder
+  copy the full declaration and leave the claim and backup behind.
 """
 
 from __future__ import annotations
@@ -23,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import time
@@ -59,6 +70,18 @@ BACKUP_SUFFIX = ".single-plan.orig"
 TEMP_SUFFIX = ".single-plan.tmp"
 REWRITE_SUFFIX = ".single-plan.rewritten-"
 CLAIM_FORMAT = "ras-commander single-plan project claim v1"
+RECOVERY_SUFFIX = ".recovery"
+
+#: How long a file operation waits for another process to let go of the file.
+_SHARING_WAIT_SECONDS = 2.0
+#: How long a reader waits for another process to finish changing the files.
+_SETTLE_SECONDS = 2.0
+_POLL_SECONDS = 0.02
+
+_IN_USE_ADVICE = (
+    "To compute plans of one project at the same time, give each run its own "
+    "project copy with dest_folder=, or use RasCmdr.compute_parallel()"
+)
 
 _RELEASE_PATTERN = re.compile(r"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?")
 _PLAN_ENTRY = re.compile(rb"^Plan File=\s*([pP]\d\d)\s*$")
@@ -283,9 +306,26 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _retry_while_open(operation: Callable[[], Any]) -> Any:
+    """Run one file operation, waiting briefly for other processes.
+
+    Several processes read, replace and delete the project, claim and backup
+    files. Windows refuses to replace or delete a file that another process has
+    open, and refuses to open one that is being deleted.
+    """
+    deadline = time.monotonic() + (_SHARING_WAIT_SECONDS if os.name == "nt" else 0.0)
+    while True:
+        try:
+            return operation()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_POLL_SECONDS)
+
+
 def _read_bytes(path: Path) -> Optional[bytes]:
     try:
-        return path.read_bytes()
+        return _retry_while_open(path.read_bytes)
     except FileNotFoundError:
         return None
 
@@ -314,7 +354,7 @@ def _write_file_atomically(path: Path, data: bytes, mode: Optional[int]) -> None
                 os.chmod(path, current_mode | stat.S_IWUSR)
             except OSError:
                 pass
-        os.replace(temp, path)
+        _retry_while_open(lambda: os.replace(temp, path))
     finally:
         try:
             if temp.exists():
@@ -343,7 +383,7 @@ def _remove_quietly(path: Optional[Path]) -> bool:
     if path is None:
         return True
     try:
-        path.unlink()
+        _retry_while_open(path.unlink)
     except FileNotFoundError:
         return True
     except OSError as exc:
@@ -554,6 +594,202 @@ def active_project_launches(project_path: Path) -> Tuple[List[str], bool]:
     return conflicts, complete
 
 
+def _load_claim(path: Path) -> Optional[Dict[str, Any]]:
+    """Return a claim record, or ``None`` when there is no claim.
+
+    Its owner creates the file and then writes it, so an incomplete record is
+    read again for a moment before ``ValueError`` is raised.
+    """
+    deadline = time.monotonic() + _SETTLE_SECONDS
+    while True:
+        data = _read_bytes(path)
+        if data is None:
+            return None
+        try:
+            record = json.loads(data.decode("utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("claim is not a JSON object")
+            if record.get("format") != CLAIM_FORMAT:
+                raise ValueError("claim format is not recognized")
+            return record
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(_POLL_SECONDS)
+
+
+def _claim_owner(record: Dict[str, Any]) -> Dict[str, Any]:
+    owner = record.get("owner")
+    return owner if isinstance(owner, dict) else {}
+
+
+def _describe_claim(record: Dict[str, Any]) -> str:
+    owner = _claim_owner(record)
+    return (
+        f"{record.get('launch_owner', 'unknown launcher')} pid "
+        f"{owner.get('pid')} on {owner.get('host')} since "
+        f"{record.get('created_at')} for plan {record.get('plan_number')}"
+    )
+
+
+def _sibling(project_path: Path, suffix: str) -> Path:
+    return project_path.with_name(project_path.name + suffix)
+
+
+def read_declared_project(project_path: Any) -> bytes:
+    """Return the project's own bytes, also while one plan is exposed.
+
+    A launch that exposes one plan keeps the original declaration in a verified
+    backup. Its bytes are returned while the project file holds the reduced
+    declaration, also after a crash of that launch. Nothing is written.
+
+    Raises:
+        FileNotFoundError: The project file does not exist.
+        SinglePlanProjectError: The project file is reduced, or may be, and the
+            original declaration cannot be proved (``kind="claim_conflict"``).
+    """
+    project = Path(project_path)
+    claim = _sibling(project, CLAIM_SUFFIX)
+    backup_path = _sibling(project, BACKUP_SUFFIX)
+    deadline = time.monotonic() + _SETTLE_SECONDS
+    while True:
+        # The project is read before the claim: the owner restores the project
+        # before it removes the claim, so a second equal read without a claim
+        # cannot be the reduced declaration.
+        current = _retry_while_open(project.read_bytes)
+        try:
+            record = _load_claim(claim)
+        except ValueError as exc:
+            if not backup_path.exists():
+                # The backup is written after the claim and before the project
+                # changes, so the project was never reduced.
+                logger.warning(
+                    "Ignored the unreadable single-plan claim %s (%s)", claim, exc
+                )
+                return current
+            record, problem = {}, f"its claim {claim} is unreadable ({exc})"
+        else:
+            if record is None:
+                if _read_bytes(project) == current:
+                    return current
+                continue
+            problem = f"{_describe_claim(record)} exposes one plan of it"
+        current_sha = _sha256(current)
+        if current_sha == record.get("original_sha256"):
+            return current
+        reduced = current_sha == record.get("filtered_sha256")
+        alive = _claim_owner_alive(_claim_owner(record))
+        backup = _read_bytes(backup_path)
+        if backup is not None and _sha256(backup) == record.get("original_sha256"):
+            # A live owner restores the backup even if HEC-RAS rewrote the
+            # project file during the run.
+            if reduced or alive:
+                logger.debug("Read the full plan list of %s from %s: %s",
+                             project.name, backup_path.name, problem)
+                return backup
+        if record and not reduced and alive is False:
+            logger.warning(
+                "%s was changed after a single-plan launch ended without cleanup "
+                "(%s). Its current contents are used. Compare it with %s, then "
+                "delete %s",
+                project.name, _describe_claim(record), backup_path, claim,
+            )
+            return current
+        if time.monotonic() >= deadline:
+            raise SinglePlanProjectError(
+                f"The full plan list of {project.name} cannot be read: {problem}, "
+                f"and {backup_path.name} does not prove the original project file. "
+                "Wait for that run to finish. If it is known to be dead, restore "
+                f"the full plan list in {project.name}, then delete {claim}",
+                kind="claim_conflict",
+            )
+        time.sleep(_POLL_SECONDS)
+
+
+def ensure_project_available(project_path: Any) -> None:
+    """Refuse a project that another launch has reduced to one plan.
+
+    Call it before a launch or a ``.prj`` edit changes any file. A project
+    without a claim returns at once. The original declaration that a crashed
+    launch left in the backup is restored first, if no HEC-RAS process still
+    uses the project.
+
+    Raises:
+        SinglePlanProjectError: Another launch owns the project, or its state
+            cannot be proved. No file was changed.
+    """
+    project = Path(project_path)
+    claim = _sibling(project, CLAIM_SUFFIX)
+    if not claim.exists():
+        return
+    transaction = SinglePlanProjectTransaction(project, "01")  # never applied
+    # Name a live owner before looking at processes: HEC-RAS may not have
+    # started yet.
+    try:
+        record = _load_claim(claim)
+    except ValueError:
+        record = {}
+    if record is None:
+        return
+    if _claim_owner_alive(_claim_owner(record)) is False:
+        transaction._refuse_active_launches("using the project again")
+    transaction._recover_stale_claim(_read_bytes(project) or b"")
+
+
+def settle_copied_project(source_project: Any, copied_folder: Any) -> None:
+    """Give a copied project folder the full declaration of its source.
+
+    The copy starts without the claim and backup of a launch that is using the
+    source. Nothing happens when the folder has no copy of the project file.
+    """
+    source = Path(source_project)
+    copied = Path(copied_folder) / source.name
+    if not (source.is_file() and copied.is_file()):
+        return
+    declared = read_declared_project(source)
+    if copied.read_bytes() != declared:
+        _write_file_atomically(copied, declared, stat.S_IMODE(os.stat(copied).st_mode))
+    for name in _launch_file_names(source.name):
+        _remove_quietly(copied.with_name(name))
+
+
+def _launch_file_names(project_name: str) -> Tuple[str, ...]:
+    return tuple(
+        project_name + suffix
+        for suffix in (CLAIM_SUFFIX, BACKUP_SUFFIX, TEMP_SUFFIX,
+                       CLAIM_SUFFIX + RECOVERY_SUFFIX)
+    )
+
+
+def copy_project_folder(
+    source_folder: Any,
+    destination: Any,
+    project_file: Any,
+    *,
+    dirs_exist_ok: bool = False,
+) -> None:
+    """Copy a project folder for a run of its own.
+
+    ``project_file`` names the project whose full declaration the copy gets,
+    also while another launch exposes one plan of the source.
+    """
+    from .RasUtils import RasUtils
+
+    source_folder = Path(source_folder)
+    project_name = Path(project_file).name if project_file else ""
+    launch_files = set(_launch_file_names(project_name)) if project_name else set()
+
+    def ignore(directory: str, names: List[str]) -> set:
+        ignored = set(RasUtils.ignore_windows_reserved(directory, names))
+        if Path(directory) == source_folder:
+            ignored |= launch_files.intersection(names)
+        return ignored
+
+    shutil.copytree(source_folder, destination, dirs_exist_ok=dirs_exist_ok, ignore=ignore)
+    if project_name:
+        settle_copied_project(source_folder / project_name, destination)
+
+
 class SinglePlanProjectTransaction:
     """Expose one plan in a project file for one owned launch, then restore it.
 
@@ -644,30 +880,20 @@ class SinglePlanProjectTransaction:
                 f"project file not found: {project}", kind="io"
             )
 
-        conflicts, complete = active_project_launches(project)
-        if not complete:
-            raise SinglePlanProjectError(
-                "the HEC-RAS process inventory could not be read completely, "
-                f"so no pre-existing launch of {project.name} can be ruled out; "
-                "the project file was not modified",
-                kind="inventory_incomplete",
-            )
-        if conflicts:
-            raise SinglePlanProjectError(
-                f"HEC-RAS is already using {project.name}: "
-                + ", ".join(conflicts)
-                + ". Wait for or stop that launch before requesting plan "
-                f"{self.plan_number}; the project file was not "
-                "modified",
-                kind="active_launch",
-            )
-
+        self._refuse_active_launches()
         # A leftover claim is either a competing launch (fail closed) or a
         # provably stale predecessor whose original bytes are recovered before
         # this declaration is validated against the project file.
         if self.claim_path.exists():
             self._recover_stale_claim(_read_bytes(project) or b"")
-        original, filtered, summary, file_stat = self._read_and_filter()
+        try:
+            original, filtered, summary, file_stat = self._read_and_filter()
+        except SinglePlanProjectError:
+            # A launch that claimed the project after the check above hides the
+            # requested plan. Report that launch, not a missing plan.
+            if self.claim_path.exists():
+                self._recover_stale_claim(_read_bytes(project) or b"")
+            original, filtered, summary, file_stat = self._read_and_filter()
         self._acquire_claim(original, filtered, file_stat)
         if self.backup_path.exists():
             _remove_quietly(self.claim_path)
@@ -762,6 +988,27 @@ class SinglePlanProjectTransaction:
             self.claim_path,
         )
 
+    def _refuse_active_launches(self, action: Optional[str] = None) -> None:
+        """Raise when a HEC-RAS process uses, or may use, the project."""
+        project = self.project_path
+        conflicts, complete = active_project_launches(project)
+        if not complete:
+            raise SinglePlanProjectError(
+                "the HEC-RAS process inventory could not be read completely, "
+                f"so no pre-existing launch of {project.name} can be ruled out; "
+                "the project file was not modified",
+                kind="inventory_incomplete",
+            )
+        if conflicts:
+            raise SinglePlanProjectError(
+                f"HEC-RAS is already using {project.name}: "
+                + ", ".join(conflicts)
+                + ". Wait for or stop that launch before "
+                f"{action or f'requesting plan {self.plan_number}'}; the project file was not "
+                f"modified. {_IN_USE_ADVICE}",
+                kind="active_launch",
+            )
+
     def _read_and_filter(self) -> Tuple[bytes, bytes, Dict[str, Any], os.stat_result]:
         project = self.project_path
         try:
@@ -827,9 +1074,44 @@ class SinglePlanProjectTransaction:
             _remove_quietly(self.claim_path)
             raise
 
+    def _stale_claim_record(self) -> Optional[Dict[str, Any]]:
+        """Return the claim of a dead owner, or ``None`` when it is gone.
+
+        Raises when the owner is alive or unknown, or the claim is unreadable.
+        """
+        claim = self.claim_path
+        project = self.project_path
+        try:
+            record = _load_claim(claim)
+        except (OSError, ValueError) as exc:
+            raise SinglePlanProjectError(
+                f"{project.name} carries an unreadable single-plan claim "
+                f"({claim}: {exc}). Confirm no HEC-RAS process is using the "
+                f"project, compare {project.name} with any "
+                f"{self.backup_path.name} backup, then delete the claim",
+                kind="claim_conflict",
+            ) from exc
+        if record is None:
+            return None  # its owner finished in the meantime
+        alive = _claim_owner_alive(_claim_owner(record))
+        description = _describe_claim(record)
+        if alive is not False:
+            state = "is still running" if alive else "could not be verified"
+            raise SinglePlanProjectError(
+                f"{project.name} is already exposed as a single-plan project by "
+                f"another launch ({description}); its owner {state}. Wait for "
+                "that launch to finish. If it is known to be dead, confirm "
+                f"{project.name} matches {self.backup_path.name} (or copy the "
+                f"backup over it), then delete {claim}. {_IN_USE_ADVICE}",
+                kind="claim_conflict",
+            )
+        return record
+
     def _recover_stale_claim(self, current: bytes) -> None:
         """Serialize stale recovery so competing recoverers cannot undo a new claim."""
-        recovery = self.claim_path.with_name(self.claim_path.name + ".recovery")
+        if self._stale_claim_record() is None:
+            return
+        recovery = self.claim_path.with_name(self.claim_path.name + RECOVERY_SUFFIX)
         try:
             descriptor = os.open(str(recovery), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError as exc:
@@ -852,37 +1134,10 @@ class SinglePlanProjectTransaction:
         """
         claim = self.claim_path
         project = self.project_path
-        try:
-            record = json.loads(claim.read_text(encoding="utf-8"))
-            if not isinstance(record, dict):
-                raise ValueError("claim is not a JSON object")
-            if record.get("format") != CLAIM_FORMAT:
-                raise ValueError("claim format is not recognized")
-        except (OSError, ValueError) as exc:
-            raise SinglePlanProjectError(
-                f"{project.name} carries an unreadable single-plan claim "
-                f"({claim}: {exc}). Confirm no HEC-RAS process is using the "
-                f"project, compare {project.name} with any "
-                f"{self.backup_path.name} backup, then delete the claim",
-                kind="claim_conflict",
-            ) from exc
-        owner = record.get("owner") if isinstance(record.get("owner"), dict) else {}
-        alive = _claim_owner_alive(owner)
-        description = (
-            f"{record.get('launch_owner', 'unknown launcher')} pid "
-            f"{owner.get('pid')} on {owner.get('host')} since "
-            f"{record.get('created_at')} for plan {record.get('plan_number')}"
-        )
-        if alive is not False:
-            state = "is still running" if alive else "could not be verified"
-            raise SinglePlanProjectError(
-                f"{project.name} is already exposed as a single-plan project by "
-                f"another launch ({description}); its owner {state}. Wait for "
-                "that launch to finish. If it is known to be dead, confirm "
-                f"{project.name} matches {self.backup_path.name} (or copy the "
-                f"backup over it), then delete {claim}",
-                kind="claim_conflict",
-            )
+        record = self._stale_claim_record()
+        if record is None:
+            return
+        description = _describe_claim(record)
         backup = _read_bytes(self.backup_path)
         recorded_original = record.get("original_sha256")
         recorded_filtered = record.get("filtered_sha256")
