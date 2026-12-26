@@ -63,12 +63,16 @@ def test_polygon_simplify_tolerance_must_be_nonnegative_number(tolerance, tmp_pa
         )
 
 
+# Feet from a corner in Houston: a CRS is refused where it distorts area
+CRS_FT = "+proj=tmerc +lat_0=29.5 +lon_0=-95.5 +datum=NAD83 +units=us-ft"
+
+
 def _write_raster(
     path: Path,
     data: np.ndarray,
     *,
     transform: Affine = Affine(10.0, 0.0, 1000.0, 0.0, -10.0, 2000.0),
-    crs: str | None = "EPSG:2278",
+    crs: str | None = CRS_FT,
     nodata: float | int | None = -9999.0,
 ) -> Path:
     array = np.asarray(data)
@@ -236,7 +240,7 @@ def test_create_benefit_area_writes_categorical_geotiff_and_metadata(tmp_path):
         assert src.count == 1
         assert src.dtypes == ("uint8",)
         assert src.nodata == 0
-        assert src.crs.to_epsg() == 2278
+        assert src.crs == rasterio.crs.CRS.from_string(CRS_FT)
         assert src.transform == transform
         assert src.descriptions == ("Benefit Area",)
         assert src.tags()["benefit_area_schema"] == "benefit-area-depth-v1"
@@ -658,6 +662,31 @@ def test_area_statistics_use_43560_square_feet_per_acre():
 
     assert statistics["Fully Benefited"]["area_map_units"] == 43560.0
     assert statistics["Fully Benefited"]["area_acres"] == pytest.approx(1.0)
+
+
+def test_depth_rasters_need_true_area_where_they_are_analyzed(tmp_path):
+    """Web Mercator is right at the equator and 11% off at 18 degrees north."""
+    from ras_commander import RasBenefits
+
+    pre, post, terrain = (
+        _write_raster(
+            tmp_path / f"{name}.tif",
+            np.full((20, 20), value, dtype=np.float32),
+            transform=Affine(100_000.0, 0.0, 0.0, 0.0, -100_000.0, 2_000_000.0),
+            crs="EPSG:3857",
+        )
+        for name, value in (("pre", 2.0), ("post", 0.0), ("terrain", 1.0))
+    )
+    output = tmp_path / "out" / "benefit.tif"
+
+    with pytest.raises(ValueError, match="^Depth raster CRS .* does not preserve area here"):
+        RasBenefits.create_benefit_area(pre, post, terrain, output)
+    assert not list(tmp_path.glob("out/*"))
+
+    result = RasBenefits.create_benefit_area(
+        str(pre), str(post), str(terrain), str(output), analysis_boundary=box(0, 0, 5e5, 5e5)
+    )
+    assert result.statistics["Fully Benefited"]["cell_count"] == 25
 
 
 def test_optional_polygon_writes_empty_layer_when_no_cells_are_classified(tmp_path):
