@@ -552,6 +552,36 @@ The writer inserts a zero-depth start ordinate when needed. It rounds cumulative
 
 Cover the simulation window explicitly. Check the written boundary and the final HDF precipitation at matching times before interpreting hydraulic differences. [Notebook 721](../notebooks/721_precipitation_hyetograph_comparison.md) retains a bounded HEC-RAS 7.0 Davis comparison; it does not qualify other versions, SI models, or other boundary-start configurations.
 
+#### Subhourly rainfall in HEC-RAS 7.0, 7.0.1 and 7.0.2
+
+These versions apply correctly written inline rainfall incorrectly at some subhourly interval ends. The computation step that ends there uses the rate of the next interval. The cumulative depth changes by the rate change multiplied by the step length, so it can be too high or too low. On the public Davis example, a written 0.50-inch storm with five-minute intervals and a 10-second step produced 0.5067 inches in HEC-RAS 7.0 and 7.0.2. Moving one pulse by five minutes produced 0.4933 inches.
+
+| Interval | First affected interval ends, in minutes from simulation start | Native Davis runs |
+| --- | --- | --- |
+| 1 min | 25, 29, 47, 50, 55, 58 | Error observed |
+| 5 min | 25, 50, 55, 100, 110, 200 | Error observed |
+| 6 min | 414, 426 | Error observed in an 8-hour run |
+| 10 min | 50, 100, 110 | Error observed |
+| 20 min | 100, 200, 220 | Error observed |
+| 15 min | None | Matched over 8 hours |
+| 30 min, 1 hour | None | Matched over 3 hours |
+
+A smaller computation step reduces the error in proportion. It does not remove it. Dividing the same storm into one-minute intervals does not remove it either. Do not change rainfall depths to compensate.
+
+When the project uses one of these versions and the boundary starts with the simulation, `set_precipitation_hyetograph()` logs a warning with the number of affected interval ends and the expected change in total depth. It writes the rainfall unchanged. After any run, compare the written and applied depths:
+
+```python
+from ras_commander import HdfResultsMesh
+
+check = HdfResultsMesh.compare_precipitation_depths("01")
+print(check[["mesh_name", "authored_depth", "native_depth",
+             "max_abs_difference", "known_timing_difference", "within_tolerance"]])
+```
+
+`known_timing_difference` is the part of the final difference that this defect explains at a fixed computation step. A `depth_difference` that does not match it has another cause. Errors can cancel in the total, so also read `max_abs_difference`.
+
+The rule for affected interval ends is inferred from results, not from HEC-RAS source code. It matched all rate changes in 25 fixed-step Davis runs in US units. SI models, DSS-backed boundaries, adaptive time steps and other versions were not evaluated. The check covers rainfall input and does not establish hydraulic acceptance. See [issue 398](https://github.com/gpt-cmdr/ras-commander/issues/398).
+
 ### Multi-AEP Batch Workflow
 
 Generate and execute a suite of AEP design storms:

@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Subhourly inline rainfall in HEC-RAS 7.0, 7.0.1 and 7.0.2.** At some subhourly
+  interval ends, these versions apply the next interval's rate one computation step early.
+  The native total then differs from the written total. The written rainfall is correct and
+  stays unchanged. `RasUnsteady.set_precipitation_hyetograph()` now warns when the
+  project's version and the table match the conditions shown in native runs. The new
+  `HdfResultsMesh.compare_precipitation_depths()` compares written and applied depths after
+  a run. See
+  [Subhourly rainfall](../user-guide/atlas14-precipitation.md#subhourly-rainfall-in-hec-ras-70-701-and-702)
+  and [issue 398](https://github.com/gpt-cmdr/ras-commander/issues/398).
+
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was

@@ -127,6 +127,7 @@ from pathlib import Path
 from ._fixed_width import _format_fixed_width_value
 from .RasPrj import ras
 from .LoggingConfig import get_logger
+from ._precip_timing import affected_version, early_rate_changes
 from .fast_hdf import release_native_sessions
 from .Decorators import log_call
 from .fast_hdf import read_attr, read_attrs, read_typed
@@ -5697,6 +5698,11 @@ class RasUnsteady:
         - Native interval timing was checked on the HEC-RAS 7.0 Davis example;
           other versions, units and boundary-start configurations need their own
           solver-level check. This method does not establish hydraulic acceptance.
+        - HEC-RAS 7.0, 7.0.1 and 7.0.2 apply the next interval's rate one computation
+          step early at some subhourly interval ends. A warning reports the affected
+          count when ``ras_object`` uses one of these versions and the boundary starts
+          with the simulation. The written depths are not changed. After the run, use
+          :meth:`HdfResultsMesh.compare_precipitation_depths`.
 
         See Also
         --------
@@ -5851,6 +5857,38 @@ class RasUnsteady:
             f"{num_values} ordinates including time-zero anchor, interval={interval_str}, "
             f"input depth={total_depth:.6f}, serialized depth={rounded_cumulative[-1]:.2f}"
         )
+        if not any(
+            line.strip() == "Use Fixed Start Time=True"
+            for line in lines[block["start_idx"]:block["end_idx"]]
+        ):
+            RasUnsteady._warn_early_precipitation_rates(
+                unsteady_path, precip_values, interval_minutes, ras_obj
+            )
+
+    @staticmethod
+    def _warn_early_precipitation_rates(
+        unsteady_path: Path, depths: np.ndarray, interval_minutes: int, ras_obj: Any
+    ) -> None:
+        """Warn when the project's HEC-RAS version misapplies rates in this table."""
+        folder = getattr(ras_obj, "project_folder", None)
+        if folder is None or Path(folder).resolve() != unsteady_path.resolve().parent:
+            return  # The version belongs to another project.
+        version = affected_version(getattr(ras_obj, "ras_version", None))
+        if version is None:
+            return
+        hours = np.arange(len(depths)) * interval_minutes / 60
+        changes = early_rate_changes(hours, depths)
+        count = int(np.count_nonzero(changes))
+        if count:
+            logger.warning(
+                "HEC-RAS %s applies the next interval's rainfall rate one computation "
+                "step early at %d of %d interval ends in %s. With a fixed step, native "
+                "total depth differs from the written total by %+.4f depth units per "
+                "10 s of step. The written rainfall is correct and was not changed. "
+                "After the run, check HdfResultsMesh.compare_precipitation_depths().",
+                version, count, len(depths) - 1, unsteady_path.name,
+                changes.sum() * 10 / 3600,
+            )
 
     @staticmethod
     @log_call

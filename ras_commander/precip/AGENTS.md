@@ -47,7 +47,12 @@ This file is the canonical local instruction file for `ras_commander/precip/`.
 - Keep units explicit. Depth, duration, timestep, and interval handling must stay unambiguous.
 - Inline precipitation uses interval-end depths and one zero-depth start ordinate.
   Align observed timestamps to the existing boundary start, cover the simulation
-  window explicitly, and compare native cumulative forcing at matching times.
+  window explicitly, and compare native cumulative forcing at matching times with
+  `HdfResultsMesh.compare_precipitation_depths()`.
+- HEC-RAS 7.0, 7.0.1 and 7.0.2 misapply correct inline rainfall at some subhourly
+  interval ends (issue #398). Never adjust depths or times to hide it. The rule and
+  version list are in `ras_commander/_precip_timing.py`; extend them only with native
+  evidence in `tests/data/precip_subhourly_timing.json`.
 - Observed or analysis gridded precipitation must use `historic=True` (or an
   explicit `ratio=1.0`). Generic boundary setters reject a retained non-unit
   text or HDF ratio until the caller explicitly chooses unit observed rainfall

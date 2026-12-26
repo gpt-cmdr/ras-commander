@@ -29,7 +29,7 @@ Each entry of :data:`DATAFRAME_SCHEMAS`:
 """
 
 # Schema contract version -- bump when the documented column surface changes meaningfully.
-SCHEMA_VERSION = "1.46"
+SCHEMA_VERSION = "1.47"
 
 _GEOMETRY_ASSOCIATION_COLUMNS = [
     {"name": "geom_number", "dtype": "str", "description": "Normalized geometry identifier."},
@@ -527,6 +527,26 @@ DATAFRAME_SCHEMAS = {
             {"name": "hour", "dtype": "float64", "description": "Elapsed hours; zero start followed by five-minute interval ends."},
             {"name": "incremental_depth", "dtype": "float64", "description": "Rainfall depth in inches for the ending interval; zero at the start."},
             {"name": "cumulative_depth", "dtype": "float64", "description": "Cumulative rainfall depth in inches through the interval end."},
+        ],
+    },
+    "precipitation_depth_comparison": {
+        "description": "Inline 2D-area precipitation compared with the cumulative depth applied by HEC-RAS.",
+        "accessor": "HdfResultsMesh.compare_precipitation_depths(hdf_path, mesh_name=None, tolerance=0.001, ras_object=None)",
+        "source": "HdfResultsMesh.compare_precipitation_depths()",
+        "extra_columns": False,
+        "dynamic": False,
+        "columns": [
+            {"name": "mesh_name", "dtype": "string", "description": "Exact native 2D flow area name."},
+            {"name": "hecras_version", "dtype": "string", "description": "Version and build text from the plan HDF, without the HEC-RAS prefix."},
+            {"name": "units", "dtype": "string", "description": "Native cumulative precipitation depth units."},
+            {"name": "last_output_hours", "dtype": "float64", "description": "Last output time in hours from simulation start. A run that stopped early ends before the plan window."},
+            {"name": "authored_depth", "dtype": "float64", "description": "Cumulative inline depth stored in the plan HDF at the last output time."},
+            {"name": "native_depth", "dtype": "float64", "description": "Cumulative depth applied by HEC-RAS at the last output time, for the physical cell with the largest final error."},
+            {"name": "depth_difference", "dtype": "float64", "description": "native_depth minus authored_depth."},
+            {"name": "max_abs_difference", "dtype": "float64", "description": "Largest absolute cumulative difference over all physical cells and output times."},
+            {"name": "max_abs_difference_hours", "dtype": "float64", "description": "Output time of max_abs_difference, in hours from simulation start."},
+            {"name": "known_timing_difference", "dtype": "float64", "description": "Final difference expected from the HEC-RAS 7.0, 7.0.1 and 7.0.2 subhourly timing defect at a fixed base computation step. NaN for other versions."},
+            {"name": "within_tolerance", "dtype": "bool", "description": "True when max_abs_difference does not exceed the caller's tolerance."},
         ],
     },
     "mesh_perimeter_faces": {

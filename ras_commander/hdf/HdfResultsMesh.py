@@ -57,6 +57,7 @@ Understanding when each return type is used:
 - get_mesh_max_ws_err(): Get maximum water surface error → pd.DataFrame
 - get_mesh_max_iter(): Get maximum iteration count → gpd.GeoDataFrame
 - get_boundary_conditions_timeseries(): Get all BC timeseries → xr.Dataset
+- compare_precipitation_depths(): Compare inline rainfall with native cumulative depth → pd.DataFrame
 - write_cell_subset(): Write a mapping-only child plan HDF for exact parent cells
 
 ## Private Functions
@@ -116,6 +117,7 @@ from .._rasmap_schema import rasmap_dataframe_is_usable
 from ..Decorators import log_call, standardize_input
 from ..LoggingConfig import get_logger
 from .. import fast_results
+from .._precip_timing import affected_version, early_rate_changes
 from ..fast_hdf import (
     FastHdfError,
     mesh_series_domain,
@@ -2096,6 +2098,134 @@ class HdfResultsMesh:
             reraise_required(e)
             logger.error(f"Error in get_mesh_cells_timeseries: {str(e)}")
             raise ValueError(f"Error processing timeseries output data: {e}")
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='plan_hdf')
+    def compare_precipitation_depths(
+        hdf_path: Path,
+        mesh_name: Optional[str] = None,
+        *,
+        tolerance: float = 0.001,
+        ras_object: Optional[Any] = None,
+    ) -> pd.DataFrame:
+        """Compare inline precipitation with the cumulative depth HEC-RAS applied.
+
+        Reads the interval depths stored in the plan HDF and
+        ``Cell Cumulative Precipitation Depth`` for every physical cell at every
+        output time. Nothing is modified. The check covers rainfall input, not
+        hydraulic results, and is valid only when the inline 2D-area hyetograph is
+        the only precipitation source.
+
+        Args:
+            hdf_path: Plan number, plan HDF path or open HDF accepted by
+                ``standardize_input``.
+            mesh_name: Exact 2D flow area name. Default: every area with an inline
+                precipitation hydrograph.
+            tolerance: Largest accepted absolute difference, in the native depth
+                units. A numerical screen, not an engineering criterion.
+            ras_object: Project used to resolve a plan number.
+
+        Returns:
+            pd.DataFrame: One row per area with ``mesh_name``, ``hecras_version``,
+            ``units``, ``last_output_hours``, ``authored_depth``, ``native_depth``
+            (cell with the largest final error), ``depth_difference`` (native minus
+            authored), ``max_abs_difference`` over all cells and times,
+            ``max_abs_difference_hours``, ``known_timing_difference`` and
+            ``within_tolerance``. Depths are at the last output time, so compare
+            ``last_output_hours`` with the plan window to find an incomplete run.
+
+            ``known_timing_difference`` is the final difference expected from the
+            HEC-RAS 7.0, 7.0.1 and 7.0.2 subhourly timing defect if every step
+            equals the base computation interval. It is NaN for other versions.
+
+        Raises:
+            ValueError: No inline 2D precipitation hydrograph, no matching area, an
+                unsupported table, or no cumulative precipitation output.
+        """
+        if not np.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("tolerance must be a finite, nonnegative depth")
+        tables_path = "Event Conditions/Unsteady/Boundary Conditions/Precipitation Hydrographs"
+        base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
+        decode = HdfResultsMesh._decode_hdf_attr
+        rows = []
+        with h5py.File(hdf_path, "r") as hdf:
+            tables = {
+                decode(item.attrs["2D Flow Area"]).strip(): item
+                for item in hdf.get(tables_path, {}).values()
+                if "2D Flow Area" in item.attrs
+            }
+            if mesh_name is not None:
+                tables = {name: item for name, item in tables.items() if name == mesh_name}
+            if not tables:
+                wanted = "" if mesh_name is None else f" for 2D flow area {mesh_name!r}"
+                raise ValueError(f"No inline precipitation hydrograph{wanted} in {hdf_path}")
+            version_text = decode(hdf.attrs.get("File Version", "")).strip()
+            counts = HdfResultsMesh._physical_cell_counts(hdf)
+            for name, table in tables.items():
+                kind = decode(table.attrs.get("Data Type", "")).strip()
+                interval = decode(table.attrs.get("Interval", "")).strip()
+                if kind != "PER-CUM" or interval != "Days" or len(table) < 2:
+                    raise ValueError(
+                        f"Unsupported precipitation table for {name!r}: "
+                        f"data type {kind!r}, interval {interval!r}, {len(table)} rows"
+                    )
+                depth_path = f"{base}/2D Flow Areas/{name}/Cell Cumulative Precipitation Depth"
+                if depth_path not in hdf or f"{base}/Time" not in hdf:
+                    raise ValueError(
+                        f"{hdf_path} has no 'Cell Cumulative Precipitation Depth' output for {name!r}"
+                    )
+                dataset = hdf[depth_path]
+                stored = table[:]
+                # Interval ends are whole seconds; float32 days are not exact.
+                seconds = np.rint(stored[:, 0].astype(np.float64) * 86400)
+                depths = stored[:, 1].astype(np.float64)
+                times = hdf[f"{base}/Time"][:].astype(np.float64) * 86400
+                # The zero-time ordinate carries no depth interval.
+                curve = np.cumsum(np.r_[0.0, depths[1:]])
+                authored = np.interp(times, seconds, curve)
+                cells = HdfResultsMesh._physical_cell_count(counts, name, False)
+                largest, largest_index = -1.0, 0
+                step = max(1, dataset.chunks[0] if dataset.chunks else 256)
+                for start in range(0, len(times), step):
+                    block = dataset[start:start + step, :cells].astype(np.float64)
+                    # NaN must fail the check, so compare with a NaN-propagating maximum.
+                    errors = np.abs(block - authored[start:start + step, None]).max(axis=1)
+                    index = int(np.argmax(errors))
+                    if not errors[index] <= largest:
+                        largest, largest_index = float(errors[index]), start + index
+                    if np.isnan(largest):
+                        break
+                final = dataset[len(times) - 1, :cells].astype(np.float64)
+                native = float(final[np.argmax(np.abs(final - authored[-1]))])
+                version = affected_version(version_text)
+                known = np.nan
+                step_text = decode(
+                    hdf["Plan Data/Plan Information"].attrs.get("Computation Time Step Base", "")
+                    if "Plan Data/Plan Information" in hdf else ""
+                ).strip().upper()
+                from ..RasPlan import RasPlan
+
+                if version and step_text in RasPlan.VALID_PLAN_INTERVALS:
+                    changes = early_rate_changes(seconds / 3600, depths, stored[:, 0])
+                    reached = seconds <= times[-1] + 0.5
+                    known = float(
+                        changes[reached].sum() * RasPlan.interval_to_seconds(step_text) / 3600
+                    )
+                rows.append({
+                    "mesh_name": name,
+                    "hecras_version": version_text.removeprefix("HEC-RAS "),
+                    "units": decode(dataset.attrs.get("Units", "")).strip(),
+                    "last_output_hours": float(times[-1] / 3600),
+                    "authored_depth": float(authored[-1]),
+                    "native_depth": native,
+                    "depth_difference": native - float(authored[-1]),
+                    "max_abs_difference": largest,
+                    "max_abs_difference_hours": float(times[largest_index] / 3600),
+                    "known_timing_difference": known,
+                    "within_tolerance": bool(largest <= tolerance),
+                })
+        return pd.DataFrame(rows)
 
     @staticmethod
     @log_call
