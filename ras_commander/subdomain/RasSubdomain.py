@@ -762,6 +762,11 @@ class RasSubdomain:
 
         Returns:
             SubdomainBreakoutSet
+
+        Raises:
+            FileExistsError: ``dest_folder`` exists and ``overwrite_dest`` is False.
+            RuntimeError: Another RAS Commander run uses ``dest_folder``.
+                Nothing is deleted.
         """
         from ._breakouts import apply_breakouts
 

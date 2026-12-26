@@ -159,6 +159,21 @@ alone does not identify a development checkout.
       restart files, raster precipitation, and DSS weather other than gridded
       precipitation are still not checked.
 
+- **Runs that share a destination folder no longer delete each other's files.** With
+  `overwrite_dest=True`, `RasCmdr.compute_plan()`, `compute_parallel()` and
+  `compute_test_mode()` cleared the folder without checking for a run of another project
+  in it. Each run now leases its destination from before the clear until it ends, and a
+  second run stops before it deletes anything. `Ras8Cmdr`,
+  `RasPermutation.generate_plans()`, `GeomProjection.reproject_model_geometry()` and
+  `RasSubdomain.apply_breakouts()` do the same. Two `compute_parallel()` runs of one
+  project no longer clear each other's worker folders.
+    - A native run now also refuses to clear a folder that holds a
+      `.ras-commander-promotion.lock` file, as the Rust engine already did. If a crashed run
+      left the file, delete it.
+    - Copied projects no longer include promotion lock files.
+
+    See [Destination folder lease](../user-guide/plan-execution.md#destination-folder-lease).
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with

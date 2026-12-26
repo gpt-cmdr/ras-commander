@@ -59,7 +59,9 @@ project_parent/
 
 If `overwrite_dest=True`, the entire `dest_folder` is removed before the
 project is copied. Use a dedicated output location, never a directory that
-contains unrelated files.
+contains unrelated files. If another RAS Commander run uses the folder,
+`compute_parallel()` raises `RuntimeError` before it removes anything. See
+[Destination folder lease](../user-guide/plan-execution.md#destination-folder-lease).
 
 ### 2. Plan Distribution
 
