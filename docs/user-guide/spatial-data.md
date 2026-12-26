@@ -733,6 +733,84 @@ soil_path = soils_layers.iloc[0]["resolved_path"]
 # See Infiltration Data Handling section below
 ```
 
+## Areas and volumes
+
+HEC-RAS stores results in the units of the model, which are based on feet or meters. These
+functions convert areas to the unit in the name of the result:
+
+- `HdfInfiltration.get_infiltration_stats()` and `get_soil_raster_stats()`
+- `HdfResultsQuery.flood_extent()`
+- `HdfBenefitAreas.identify_benefit_areas()`, by the unit of the existing plan. The proposed
+  plan is not checked.
+- `RasModPuls.extract_storage_outflow()`, also for flow
+
+They raise `ValueError` if the model's files do not establish its unit, or if its projection
+distorts area at a sampled point of the model.
+
+**Unit system.** These statements in the files of the model must agree:
+
+- the line `SI Units` or `English Units` in the project file, for example `Model.prj` beside
+  `Model.p01.hdf`
+- the attributes `Units System` and `SI Units` of the plan HDF and of the geometry HDF that
+  the plan names
+- the `Units` of `Water Surface`, `Depth`, `Maximum Water Surface` and `Face Flow` in the 2D
+  results
+- the unit of the projection
+
+Other statements are not read, such as the `Units` of `Face Velocity`. RAS Mapper writes
+`SI Units` = `False` into the geometry of SI models too. That value is inconclusive: alone it
+is no evidence, and next to it an SI `Units System` needs a second statement. So an SI model
+without its project file can be refused. If a model is refused, put the right line into its
+project file and correct what contradicts it.
+
+**Files.** The geometry HDF is the one that the plan HDF or its plan file names. If it is not
+where the name says, it is looked for beside the plan HDF. The two names must not lead to
+different geometries. A plan HDF with another name than its model, such as `Archived.p01.hdf`
+for a plan of `Model`, is refused if `Model.prj` or `Model.rasmap` is beside it and the
+geometry HDF is not. Rename it after the model, or compute the plan again.
+
+**Other projects.** Their files do not count for the unit and projection, whether they are
+loaded or in the same folder. `flood_extent()` makes one exception. If the plan HDF has no
+mesh, its geometry HDF is not beside it, and no plan file beside it names a geometry, it can
+take the geometry of a loaded project, from the plan with the same number. That can be another
+project, also if the plan HDF names a geometry in another folder. It then checks the unit and
+projection of that geometry too, and the unit must be that of the plan. So a loaded project
+can decide whether such a call gives a result or an error. Whether it is the right geometry is
+not checked.
+
+**Projection.** The plan and geometry HDFs and the projection file named in `Model.rasmap`
+must have one projection, with one datum, origin, axis direction and unit. If none of them
+has one, that of the terrains in `Model.rasmap` counts. A projection file that is missing is
+an error only if nothing else gives the projection. A model that names no projection gives a
+result and a warning.
+
+Planar area is compared with ground area at nine points of an extent: corners, edge
+midpoints and center. Each ratio must be within 2% of 1. The extent is
+
+- that of each 2D mesh for `flood_extent()` and `extract_storage_outflow()`. If a mesh has no
+  perimeter, a model with a projection is refused.
+- that of all 2D meshes together for the infiltration functions and
+  `identify_benefit_areas()`
+- that of the DEM for `RasTauDem.delineate()`
+- that of the Depth rasters, or of their part in the analysis boundary, for
+  `RasBenefits.create_benefit_area()`
+
+This finds a projection that is wrong for the place, but is no bound for every cell. State
+Plane and UTM zones pass within their own areas, and equal-area projections within their
+valid domain. Web Mercator (EPSG:3857) passes only near the equator: at 41°N its areas are
+1.76 times too large. Transform refused data, for example with `gdalwarp -t_srs`. Giving the
+same coordinates another CRS does not transform them.
+
+**Feet.** US survey feet and international feet both count as feet, so an acre is 43,560
+square feet of either. Meters are converted to international feet. The square meters in the
+infiltration tables use the exact foot of the projection, or 0.3048 m if there is none, and
+their acres are square meters times 0.000247105. The two feet differ by 4 parts per million
+in area and 6 in volume.
+
+**Not checked.** The infiltration functions do not check that the soil and land cover rasters
+are in the projection of the geometry. `identify_benefit_areas()` does not check that both
+plans have the same units, projection and vertical datum.
+
 ## Automating Stored Map Generation
 
 HEC-RAS can generate stored maps (raster outputs like depth and water surface elevation) through the GUI. RAS Commander provides two approaches for automation:

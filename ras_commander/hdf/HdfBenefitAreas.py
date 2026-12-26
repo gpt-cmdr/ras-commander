@@ -17,6 +17,7 @@ import numpy as np
 from shapely.geometry import Point
 from shapely.ops import unary_union
 
+from ras_commander._areal_scale import extent_points, feet_per_unit
 from ras_commander.LoggingConfig import log_call
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ class HdfBenefitAreas:
         >>>
         >>> # Access results
         >>> benefit = results['benefit_polygons']
-        >>> print(f"Benefit area: {benefit.geometry.area.sum() / 43560:.1f} acres")
+        >>> print(f"Benefit area: {benefit['area_acres'].sum():.1f} acres")
     """
 
     @staticmethod
@@ -96,9 +97,10 @@ class HdfBenefitAreas:
                               - Plan number (e.g., "02")
                               - HDF filename (e.g., "plan.p02.hdf")
                               - Full path (e.g., "/path/to/plan.p02.hdf")
-            min_delta: Minimum WSE difference threshold (feet). Points with
+            min_delta: Minimum WSE difference threshold (feet, or meters for an SI
+                      model). Points with
                       |wse_difference| < min_delta are excluded from polygon creation.
-                      Default: 0.1 feet
+                      Default: 0.1
             match_precision: Decimal precision for coordinate matching between plans.
                             Points are matched by rounding x,y to this many decimals.
                             Default: 6 (sub-millimeter precision)
@@ -128,12 +130,17 @@ class HdfBenefitAreas:
         Raises:
             FileNotFoundError: If plan HDF files not found
             ValueError: If plans have incompatible mesh structures or no matching points
+            ValueError: If the files of the existing plan do not establish its length unit,
+                or its projection distorts area by more than 2% (as Web Mercator does in
+                the US)
 
         Notes:
             - WSE difference = proposed - existing
             - Negative difference = benefit (WSE reduced)
             - Positive difference = rise (WSE increased)
-            - Area calculations assume coordinates are in feet (area_sqft = polygon.area)
+            - area_sqft is polygon.area, converted from the length unit of the existing plan
+            - The two plans must have the same units, projection and vertical datum. This is
+              not checked
             - area_acres = area_sqft / 43560
 
         Example:
@@ -159,8 +166,8 @@ class HdfBenefitAreas:
             >>> # Print summary
             >>> benefit = results['benefit_polygons']
             >>> rise = results['rise_polygons']
-            >>> print(f"Benefit area: {benefit.geometry.area.sum() / 43560:.1f} acres")
-            >>> print(f"Rise area: {rise.geometry.area.sum() / 43560:.1f} acres")
+            >>> print(f"Benefit area: {benefit['area_acres'].sum():.1f} acres")
+            >>> print(f"Rise area: {rise['area_acres'].sum():.1f} acres")
             >>>
             >>> # Export to GeoPackage
             >>> benefit.to_file("benefit_areas.gpkg", layer="benefit", driver="GPKG")
@@ -168,6 +175,7 @@ class HdfBenefitAreas:
         """
         # Import inside method to avoid circular imports
         from ras_commander.hdf import HdfResultsMesh, HdfMesh, HdfUtils
+        from ras_commander.hdf._model_scale import model_metres_per_unit
         from ras_commander import ras as global_ras
 
         # Use provided ras_object or global
@@ -242,6 +250,10 @@ class HdfBenefitAreas:
                 f"preprocessor-created mesh datasets if they are missing."
             )
 
+        feet = feet_per_unit(
+            model_metres_per_unit(existing_path, extent_points(cells_gdf.total_bounds))
+        )
+
         # Step 5: Build contiguous polygons
         logger.debug("Building contiguous benefit areas...")
         benefit_polygons = HdfBenefitAreas._build_contiguous_polygons(
@@ -254,6 +266,11 @@ class HdfBenefitAreas:
             rise_points, cells_gdf, "Rise Area", adjacency_method, dissolve,
             existing_path if adjacency_method == "topology" else None
         )
+
+        # They were measured in the model's length unit
+        for polygons in (benefit_polygons, rise_polygons):
+            polygons['area_sqft'] *= feet ** 2
+            polygons['area_acres'] = polygons['area_sqft'] / 43560.0
 
         # Step 6: Prepare output GeoDataFrames
         # Add column renames to match expected schema
@@ -818,7 +835,7 @@ class HdfBenefitAreas:
                 if merged_geom is None or not merged_geom.is_valid:
                     continue
 
-                # Calculate area (assume coordinates in feet)
+                # In squared coordinate units; the caller converts to square feet
                 area_sqft = merged_geom.area
 
                 features.append({
