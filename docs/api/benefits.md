@@ -33,6 +33,11 @@ The output is a one-band `uint8` GeoTIFF with a categorical color table:
 | `2` | Partially Benefited | The depth reduction qualifies, but post-project Depth remains greater than `0.05` |
 | `3` | Fully Benefited | The depth reduction qualifies and the post-project cell is dry |
 
+`area_acres` in the statistics and polygons is computed in the CRS of the Depth
+rasters. A CRS that distorts area where they are analyzed, such as Web Mercator
+away from the equator, raises `ValueError`; see
+[Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes).
+
 If `analysis_boundary` is supplied, classification is limited to cells whose
 centers fall inside it. Cells inside `improvement_boundary` are excluded from
 that analysis domain. Boundary datasets must contain polygon geometry. A bare

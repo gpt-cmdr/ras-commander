@@ -9,6 +9,79 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Areas, volumes and flows are converted to the unit in their name.** Five functions
+  labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
+  without converting them. The release given is the first in which the error was
+  demonstrated. It was present up to 0.128.0. Column and key names do not change.
+    - `HdfInfiltration.get_infiltration_stats()` and `get_soil_raster_stats()` (0.73.0), for
+      models in feet: areas were 10.76 times too large. Up to 0.98.2 the tables also left out
+      all land cover classes but the first.
+    - `HdfResultsQuery.flood_extent()` (0.94.0) and
+      `HdfBenefitAreas.identify_benefit_areas()` (0.99.1), for SI models: areas were 10.76
+      times too small.
+    - `RasModPuls.extract_storage_outflow()` (0.90.0), for SI models: storage and outflow
+      were 35.3 times too small.
+
+    These functions, `RasTauDem.delineate()` (0.108.1) and
+    `RasBenefits.create_benefit_area()` (0.99.1) also accepted projections whose planar area
+    is not ground area. In Web Mercator (EPSG:3857) it is 1.3 times too large at 29°N, 1.76
+    times at 41°N and 2.2 times at 47.6°N. They now raise `ValueError` if planar area is
+    more than 2% off at any of nine sampled points of the extent that they use.
+
+    For such models and rasters, run these functions again. Then redo what used their
+    results, such as infiltration and loss volumes, Modified Puls tables in HEC-HMS, flooded
+    and benefited acres, drainage areas and stream networks. Transform data in a distorting
+    projection first; giving the same coordinates another CRS does not transform them.
+    Compute the results again instead of scaling the old ones, and check the inputs for the
+    known errors below.
+
+- **Errors for models with unclear units or projection.** The five functions above read
+  both from the model's own files, never from another loaded project.
+  [Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes) lists the statements
+  that they read. Other statements are not compared. The functions raise `ValueError`:
+    - if these files do not state the unit system, contradict each other or use unknown
+      words. RAS Mapper writes `SI Units` = `False` into every new geometry, so that value is
+      inconclusive. An SI model is refused if its files say nothing more than this and
+      `Units System` = `SI Units`, for example if its project file is missing.
+    - if a projection cannot be read or the only one named is in a missing file. For
+      `flood_extent()` and `extract_storage_outflow()` also if a model has a projection, but
+      not the perimeter of every 2D mesh to check it at.
+    - if a plan HDF and its plan file name two different geometry HDFs, or if a plan HDF is
+      not named after its model and that model's `.prj` or `.rasmap` file beside it would be
+      left out.
+
+    A model with known units that names no projection gives a result and a warning. Its foot
+    is taken as 0.3048 m. `flood_extent()` now needs pyproj if the model has a projection.
+
+- **Known errors in areas and volumes that remain.**
+    - The infiltration functions do not check that soil and land cover rasters are in the
+      projection of the geometry. If they are not, the table is empty or describes another
+      place. The total can look right while the shares of the classes are wrong. A missing
+      or unreadable layer file gives an empty or partial table.
+    - `get_soils_raster_stats()` and `get_landcover_raster_stats()` accept rasters in a
+      projection that distorts area.
+    - For a file of one project while another is loaded: the infiltration functions use the
+      layers of the loaded project if none are passed. `extract_storage_outflow()` takes the
+      mesh faces, and the `HdfResultsQuery` functions the geometry of a plan HDF without a
+      mesh, from the loaded plan of the same number.
+    - `HdfResultsQuery` functions use the first mesh that a Python session read at a path,
+      also after the geometry was rebuilt there.
+    - `HdfStorageArea.compute_stage_storage_curve()`, for an SI model whose geometry says
+      `SI Units` = `False`: storage can be cubic meters divided by 43,560 and labeled
+      acre-feet (0.99.1 and later), and `storage_area_acres` can be 10.76 times too small
+      (0.97.1 and later).
+    - `HdfFluvialPluvial` and the 2D cell area check of `RasCheck` accept a projection that
+      distorts area.
+    - `identify_benefit_areas()` does not check that both plans have the same units,
+      projection and vertical datum.
+    - `extract_storage_outflow()` adds up absolute face flows, and takes storage as depth
+      above the lowest point of a cell times its full area. That can overstate the volume
+      many times over.
+    - `flood_extent()` and `extract_storage_outflow()` count a cell with a missing (NaN)
+      level as dry.
+    - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
+      cells wide may not be, which shifts the stream threshold.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
