@@ -4826,7 +4826,8 @@ class RasUnsteady:
             pd.DataFrame: DataFrame containing boundary conditions with the following columns:
                 - River Name, Reach Name, River Station: Location information
                 - DSS File: Associated DSS file path if any
-                - Tables: Dictionary containing DataFrames of time-series values
+                - Tables: Dictionary containing DataFrames of table values. A
+                  Rating Curve holds stage, flow, stage, flow, ... in one column
 
         Example:
             # Get the path to unsteady flow file "02"
@@ -4916,14 +4917,17 @@ class RasUnsteady:
                     current_table = line.split('=')
                     current_table_name = current_table[0].strip()
                     num_values = int(current_table[1])
+                    if current_table_name == 'Rating Curve':
+                        num_values *= 2  # The header counts (stage, flow) pairs
                     table_values = []
                     
                     # Read the table values
                     rows_needed = RasUnsteady._fixed_width_data_line_count(num_values)
                     for _ in range(rows_needed):
-                        i += 1
-                        if i >= len(lines):
+                        # A count above the data must not consume the next record
+                        if i + 1 >= len(lines) or '=' in lines[i + 1]:
                             break
+                        i += 1
                         row = lines[i].rstrip('\r\n')
                         # Parse fixed-width values (8 characters each)
                         j = 0
@@ -5223,9 +5227,16 @@ class RasUnsteady:
 
         def finish_table(table_info, next_header_idx=None):
             table_name, start_line, record_count = table_info
+            if table_name == 'Rating Curve=':
+                record_count *= 2  # The header counts (stage, flow) pairs
             expected_end = start_line + RasUnsteady._fixed_width_data_line_count(record_count)
+            # A count above the data must not reach past the file or the next record
+            expected_end = min(expected_end, len(lines))
             if next_header_idx is not None:
                 expected_end = min(expected_end, next_header_idx)
+            for idx in range(start_line, expected_end):
+                if '=' in lines[idx]:
+                    return (table_name, start_line, idx)
             return (table_name, start_line, expected_end)
 
         for i, line in enumerate(lines):
@@ -5324,8 +5335,11 @@ class RasUnsteady:
 
         Returns:
             Dict[str, pd.DataFrame]: Dictionary where:
-                - Keys are table names (e.g., 'Flow Hydrograph=')
-                - Values are DataFrames with a 'Value' column containing numeric data
+                - Keys are table names (e.g., 'Flow Hydrograph='). When a file has
+                  several tables of one type, only the last one is returned; use
+                  extract_boundary_and_tables() to read them per boundary
+                - Values are DataFrames with a 'Value' column containing numeric data.
+                  'Rating Curve=' holds stage, flow, stage, flow, ... in that column
 
         Example:
             # Extract all tables from the unsteady flow file
@@ -5359,7 +5373,11 @@ class RasUnsteady:
         
         for table_name, start, end in tables:
             df = RasUnsteady.parse_fixed_width_table(lines, start, end)
-            extracted_tables[table_name] = df
+            # Drop fields after the declared count; these two tables count pairs
+            count = int(lines[start - 1].split('=')[1])
+            if table_name in ('Rating Curve=', 'Observed Stage and Flow Hydrograph='):
+                count *= 2
+            extracted_tables[table_name] = df = df.head(count).copy()
             logger.debug(f"Extracted table '{table_name}' with {len(df)} values")
         
         return extracted_tables
@@ -9198,27 +9216,23 @@ class RasUnsteady:
         while len(values) < expected_count and i < len(lines):
             line = lines[i]
 
-            # Check if line looks like data
-            if line.strip() and (line[0].isspace() or line[0].isdigit() or line[0] == '-'):
-                # Parse 8-char fixed-width format
-                for j in range(0, min(len(line), 80), 8):
-                    chunk = line[j:j+8].strip()
-                    if chunk:
-                        try:
-                            values.append(float(chunk))
-                        except ValueError:
-                            # Try regex for merged numbers
-                            nums = re.findall(r'-?\d+\.?\d*', chunk)
-                            values.extend([float(n) for n in nums])
-            elif '=' in line:
-                # Hit a keyword, stop parsing
+            # A keyword or text line ends the table, even when it is indented or
+            # starts with a digit. Blank lines hold no values and are skipped.
+            if re.search(r'[^\d\s.+\-eE*]', line):
                 break
+
+            # Parse 8-char fixed-width format
+            for j in range(0, min(len(line), 80), 8):
+                chunk = line[j:j+8].strip()
+                if chunk:
+                    try:
+                        values.append(float(chunk))
+                    except ValueError:
+                        # Try regex for merged numbers
+                        nums = re.findall(r'-?\d+\.?\d*', chunk)
+                        values.extend([float(n) for n in nums])
 
             i += 1
-
-            # Safety limit
-            if i > start_idx + 500:
-                break
 
         return np.array(values[:expected_count]) if values else None
 
@@ -12434,8 +12448,7 @@ class RasUnsteady:
 
         "A-part" here means the first name in the pathname. HEC-HMS writes
         ``//SUBBASIN/FLOW/...`` with an empty DSS A-part, so there the subbasin
-        name is replaced: ``//NEW/FLOW/...``. Example notebook 312 describes
-        this differently (project A-part, not the B-part subbasin).
+        name is replaced: ``//NEW/FLOW/...``.
 
         Parameters
         ----------

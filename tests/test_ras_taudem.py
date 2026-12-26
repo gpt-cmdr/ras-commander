@@ -293,6 +293,16 @@ def test_refuses_geographic_dem(tmp_path):
         RasTauDem.delineate(dem, tmp_path / "out")
 
 
+@pytest.mark.parametrize("form", [str, Path])
+def test_refuses_a_dem_in_a_projection_without_true_area(tmp_path, no_installed_taudem_fast, form):
+    """stream_area_sqmi and the catchment areas would be too large."""
+    fast = _fake_taudem_fast(tmp_path)
+    dem = _write_dem(tmp_path / "dem.tif", _two_valley_dem(20), 10.0, crs="EPSG:3857")
+    with pytest.raises(ValueError, match="^DEM CRS .* does not preserve area here"):
+        RasTauDem.delineate(form(dem), tmp_path / "out", taudem_fast_path=fast)
+    assert not list(tmp_path.glob("out/*"))
+
+
 @pytest.mark.parametrize("engine", ENGINE_PARAMS)
 @pytest.mark.parametrize("num_processes", [1, 2])
 def test_delineates_two_valleys(tmp_path, num_processes, engine):

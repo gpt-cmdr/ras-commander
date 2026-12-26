@@ -66,6 +66,8 @@ from typing import (
 import warnings
 from .HdfBase import HdfBase
 from .HdfUtils import HdfUtils
+from ._model_scale import model_metres_per_unit
+from .._areal_scale import extent_points
 from ..Decorators import standardize_input, log_call
 from ..LoggingConfig import get_logger
 from ..fast_hdf import read_typed, reraise_required
@@ -1386,7 +1388,7 @@ class HdfInfiltration:
             DataFrame with combined statistics for each 2D flow area, including:
             - mesh_name: Name of the 2D flow area
             - combined_type: Combined land cover and soil type (e.g. "Mixed Forest : B")
-            - percentage: Percentage of 2D flow area covered by this combination
+            - percentage: Estimated percentage of 2D flow area covered by this combination
             - area_sqm: Area in square meters
             - area_acres: Area in acres
             - area_sqmiles: Area in square miles
@@ -1394,9 +1396,16 @@ class HdfInfiltration:
             - abstraction_ratio: Abstraction ratio for this combination
             - min_infiltration_rate: Minimum infiltration rate for this combination
         
+        Raises
+        ------
+        ValueError
+            The model's files do not establish its length unit, or its projection
+            distorts area by more than 2% (as Web Mercator does in the US)
+
         Notes
         -----
-        Requires the rasterstats package to be installed.
+        Requires the rasterstats package to be installed. The rasters must be in the
+        projection of the geometry. This is not checked.
         """
         try:
             from rasterstats import zonal_stats
@@ -1495,6 +1504,8 @@ class HdfInfiltration:
             logger.error(f"No soil raster file found at {soil_tif_path}")
             return pd.DataFrame()
         
+        metres = model_metres_per_unit(geom_hdf_path, extent_points(mesh_areas.total_bounds))
+
         # List to store all results
         all_results = []
         total_meshes = len(mesh_areas)
@@ -1541,7 +1552,7 @@ class HdfInfiltration:
                         
                         # Create a cross-tabulation of land cover and soil types
                         # This is an approximation since we don't have the exact pixel-by-pixel overlap
-                        mesh_area_sqm = mesh_row['geometry'].area
+                        mesh_area_sqm = mesh_row['geometry'].area * metres ** 2
                         
                         # Calculate percentage of each land cover type
                         landcover_pct = {k: v/landcover_total for k, v in landcover_stats.items() if k is not None and k != landcover_nodata}
@@ -1659,7 +1670,7 @@ class HdfInfiltration:
             DataFrame with combined statistics for each 2D flow area, including:
             - mesh_name: Name of the 2D flow area
             - combined_type: Combined land cover and soil type (e.g. "Mixed Forest : B")
-            - percentage: Percentage of 2D flow area covered by this combination
+            - percentage: Estimated percentage of 2D flow area covered by this combination
             - area_sqm: Area in square meters
             - area_acres: Area in acres
             - area_sqmiles: Area in square miles
@@ -1667,9 +1678,16 @@ class HdfInfiltration:
             - abstraction_ratio: Abstraction ratio for this combination
             - min_infiltration_rate: Minimum infiltration rate for this combination
         
+        Raises
+        ------
+        ValueError
+            The model's files do not establish its length unit, or its projection
+            distorts area by more than 2% (as Web Mercator does in the US)
+
         Notes
         -----
-        Requires the rasterstats package to be installed.
+        Requires the rasterstats package to be installed. The rasters must be in the
+        projection of the geometry. This is not checked.
         """
         try:
             from rasterstats import zonal_stats
@@ -1768,6 +1786,8 @@ class HdfInfiltration:
             logger.error(f"No soil raster file found at {soil_tif_path}")
             return pd.DataFrame()
         
+        metres = model_metres_per_unit(geom_hdf_path, extent_points(mesh_areas.total_bounds))
+
         # List to store all results
         all_results = []
         total_meshes = len(mesh_areas)
@@ -1814,7 +1834,7 @@ class HdfInfiltration:
                         
                         # Create a cross-tabulation of land cover and soil types
                         # This is an approximation since we don't have the exact pixel-by-pixel overlap
-                        mesh_area_sqm = mesh_row['geometry'].area
+                        mesh_area_sqm = mesh_row['geometry'].area * metres ** 2
                         
                         # Calculate percentage of each land cover type
                         landcover_pct = {k: v/landcover_total for k, v in landcover_stats.items() if k is not None and k != landcover_nodata}
