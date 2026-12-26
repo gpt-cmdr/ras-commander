@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`RasPreprocess.preprocess_plan()` ends a launch that is alive but idle.** A HEC-RAS
+  7.0.2 launch in session 0 sat without CPU use, file changes or a window for more than an
+  hour, and the call kept waiting. It now fails with
+  `signal_source="native_process_stalled"` when its processes show no activity of any kind
+  for the new `stall_window` (default 1800 seconds; `None` turns the check off), and stops
+  only the processes it started. The error starts with `NATIVE_PROCESS_STALLED` and gives
+  the PIDs, session, CPU growth, last project write and thread states. This is not a time
+  limit: any activity, or a signal that cannot be read, restarts the window. See
+  [Stalled preprocessing](../user-guide/plan-execution.md#stalled-preprocessing).
+
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was

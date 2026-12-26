@@ -10,6 +10,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from ._native_stall import blocked_signal_source
+
 
 _DEBUG_PROCESS = 0x00000001
 _EXCEPTION_DEBUG_EVENT = 1
@@ -212,7 +214,7 @@ class _SolverCreationRun:
                     with probe_lock:
                         reason = probe()
                     if reason:
-                        return _SolverCreationOutcome("blocked_legal_dialog", reason)
+                        return _SolverCreationOutcome(blocked_signal_source(reason), reason)
                     finished.wait(0.5)
             return outcome.result()
         finally:
