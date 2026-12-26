@@ -17,6 +17,7 @@ Available Functions:
         - get_runtime_data: Extract runtime and compute time data
         - get_reference_timeseries: Extract reference line/point timeseries
         - get_reference_summary: Extract reference line/point summary
+        - get_calibration_region_timeseries: Extract 2D calibration region timeseries (Flow Roughness Factor, perimeter flows, WSE Avg, Volume)
 
     Steady Flow:
         - is_steady_plan: Check if HDF contains steady state results
@@ -801,6 +802,139 @@ class HdfResultsPlan:
         except Exception as e:
             reraise_required(e)
             logger.error(f"Error reading reference {reftype} summary: {str(e)}")
+            return pd.DataFrame()
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type='plan_hdf')
+    def get_calibration_region_timeseries(
+        hdf_path: Path,
+        region_name: Optional[str] = None,
+        variables: Optional[List[str]] = None,
+        *,
+        drop_startup_records: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Extract 2D Calibration Region unsteady time series from a plan HDF file.
+
+        Reads datasets under
+        ``Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Calibration Regions``
+        (such as ``Flow Roughness Factor``, ``Outflow - Perimeter``,
+        ``Inflow - Perimeter``, ``Net Inflow - Perimeter``, ``WSE Avg``, and ``Volume``)
+        and joins region names from ``Geometry/Land Cover (Manning's n)/Attributes``.
+
+        Note:
+            - The input decorator accepts keyword-only ``ras_object`` for
+              project-number resolution; it is not in the underlying signature.
+            - In HEC-RAS 2D, ``Flow Roughness Factor`` is reported even when a
+              region's base Manning's n exceeds ``0.09`` and the factor is not
+              applied hydraulically; compare hydraulics against a no-curve run.
+            - Set ``drop_startup_records=True`` to drop the first two output
+              records, where HEC-RAS 6.6 can write spurious perimeter-flow values.
+
+        Args:
+            hdf_path (Path): Path to the HEC-RAS plan HDF file (or plan number).
+            region_name (Optional[str]): Filter to a single calibration region name.
+            variables (Optional[List[str]]): Subset of dataset names to extract.
+                Defaults to all 2D numeric datasets in the Calibration Regions group.
+            drop_startup_records (bool): If True, omit the first 2 time steps per
+                region. Defaults to False.
+
+        Returns:
+            pd.DataFrame: Tidy DataFrame with columns ``['Time', 'Region Name', ...]``.
+                Returns an empty DataFrame if the Calibration Regions output group
+                is absent.
+        """
+        try:
+            with h5py.File(hdf_path, "r") as hdf_file:
+                ts_base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
+                cr_path = f"{ts_base}/Calibration Regions"
+                if cr_path not in hdf_file:
+                    logger.debug(
+                        "Calibration Regions time series not found in %s",
+                        Path(hdf_path).name,
+                    )
+                    return pd.DataFrame()
+
+                cr_group = hdf_file[cr_path]
+                available_vars = [
+                    name
+                    for name, obj in cr_group.items()
+                    if isinstance(obj, h5py.Dataset)
+                    and obj.ndim == 2
+                    and np.issubdtype(obj.dtype, np.number)
+                ]
+                if not available_vars:
+                    return pd.DataFrame()
+
+                if variables is not None:
+                    missing = [v for v in variables if v not in available_vars]
+                    if missing:
+                        raise KeyError(
+                            f"Calibration Region variable(s) not found: {missing}. "
+                            f"Available: {available_vars}"
+                        )
+                    selected_vars = list(variables)
+                else:
+                    selected_vars = available_vars
+
+                first_shape = cr_group[selected_vars[0]].shape
+                n_times, n_regions = int(first_shape[0]), int(first_shape[1])
+
+                # Resolve timestamps (Time Date Stamp if present, else numeric Time days)
+                time_values: Any
+                if f"{ts_base}/Time Date Stamp" in hdf_file:
+                    raw_stamps = hdf_file[f"{ts_base}/Time Date Stamp"][:]
+                    parsed_stamps = []
+                    for s in raw_stamps:
+                        converted = HdfUtils.convert_ras_string(s)
+                        if isinstance(converted, str):
+                            converted = HdfUtils.parse_ras_datetime(converted)
+                        parsed_stamps.append(converted)
+                    time_values = pd.to_datetime(parsed_stamps)
+                elif f"{ts_base}/Time" in hdf_file:
+                    time_values = hdf_file[f"{ts_base}/Time"][:].astype("float64")
+                else:
+                    time_values = np.arange(n_times, dtype=np.int64)
+
+                # Resolve calibration region names from Geometry/Land Cover attributes
+                region_names: List[str] = []
+                attrs_path = "Geometry/Land Cover (Manning's n)/Attributes"
+                if attrs_path in hdf_file:
+                    attrs = hdf_file[attrs_path][()]
+                    if attrs.dtype.names and "Name" in attrs.dtype.names:
+                        candidate_names = [
+                            HdfUtils.convert_ras_string(n) for n in attrs["Name"]
+                        ]
+                        if len(candidate_names) == n_regions:
+                            region_names = candidate_names
+                if not region_names:
+                    region_names = [f"Region {i}" for i in range(n_regions)]
+
+                start_row = 2 if drop_startup_records else 0
+                target_region = str(region_name).strip() if region_name is not None else None
+
+                frames = []
+                for reg_idx, reg_label in enumerate(region_names):
+                    if target_region is not None and reg_label != target_region:
+                        continue
+                    data: Dict[str, Any] = {
+                        "Time": time_values[start_row:],
+                        "Region Name": reg_label,
+                    }
+                    for var in selected_vars:
+                        data[var] = cr_group[var][start_row:, reg_idx].astype("float64")
+                    frames.append(pd.DataFrame(data))
+
+                if not frames:
+                    return pd.DataFrame(columns=["Time", "Region Name", *selected_vars])
+                return pd.concat(frames, ignore_index=True)
+
+        except KeyError:
+            raise
+        except Exception as e:
+            reraise_required(e)
+            logger.error(f"Error reading calibration region timeseries: {str(e)}")
             return pd.DataFrame()
 
     # ==================== STEADY STATE METHODS ====================

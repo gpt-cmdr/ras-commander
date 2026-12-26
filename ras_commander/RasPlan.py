@@ -72,6 +72,10 @@ List of Functions in RasPlan:
 - renumber_unsteady(): Renumber an unsteady flow file and update references
 - delete_steady(): Delete a steady flow file
 - renumber_steady(): Renumber a steady flow file and update references
+- screen_flow_roughness_table(): Screen a Flow Roughness Factor table for rating-curve fold risk
+- get_flow_roughness_factors(): Read 1D plan-level Flow Roughness Factor curves
+- set_flow_roughness_factors(): Write/upsert a 1D plan-level Flow Roughness Factor curve
+- remove_flow_roughness_factors(): Remove 1D plan-level Flow Roughness Factor curve(s)
 
 
         
@@ -6645,3 +6649,319 @@ class RasPlan:
         n_created = len(report[report['status'] == 'created'])
         logger.info(f"Created {n_created}/{len(variants)} plan variants from plan p{base_plan}")
         return report
+
+    # ==================== FLOW ROUGHNESS FACTORS (1D PLAN-LEVEL) ====================
+
+    @staticmethod
+    def _resolve_plan_file_path(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object: Optional['RasPrj'] = None,
+    ) -> Path:
+        """Resolve a plan number or explicit path to an existing ``.p##`` file."""
+        if isinstance(plan_number_or_path, (str, Path)):
+            candidate = Path(plan_number_or_path)
+            if candidate.is_file():
+                return candidate
+            if (
+                isinstance(plan_number_or_path, Path)
+                or "/" in str(plan_number_or_path)
+                or "\\" in str(plan_number_or_path)
+            ):
+                raise FileNotFoundError(f"Plan file not found: {plan_number_or_path}")
+        resolved = RasPlan.get_plan_path(plan_number_or_path, ras_object)
+        if resolved is None or not Path(resolved).is_file():
+            raise FileNotFoundError(
+                f"Plan file not found for plan number: {plan_number_or_path!r}"
+            )
+        return Path(resolved)
+
+    @staticmethod
+    @log_call
+    def screen_flow_roughness_table(table: Any) -> pd.DataFrame:
+        """
+        Screen a Flow Roughness Factor table for rating-curve fold risk.
+
+        Evaluates each piecewise-linear segment ``(Q_i, f_i) -> (Q_j, f_j)`` against
+        the exact monotonicity criterion ``f_j + s * Q_j >= 0`` (equivalently
+        zero-crossing ``Z_j = Q_j + f_j / |s| >= 2 * Q_j`` and end elasticity
+        ``epsilon(Q_j^-) >= -1``). Segments violating this threshold fold the steady
+        Manning balance ``G(Q) = Q * f(Q)`` and can cause rising/falling hysteresis,
+        multiple steady states, or constant-inflow limit cycles in HEC-RAS.
+
+        Args:
+            table: DataFrame (with Flow / Roughness Factor columns or 2 columns),
+                mapping ``{flow: factor}``, or sequence of ``(flow, factor)`` pairs.
+
+        Returns:
+            pd.DataFrame: Segment-by-segment screening table with ``Monotone`` and
+                ``Status`` (``'PASS'``, ``'MARGINAL'``, ``'VIOLATES'``) columns and
+                ``df.attrs['is_monotone']`` / ``df.attrs['violating_segments']``.
+        """
+        from ._flow_roughness import screen_flow_roughness_table
+
+        return screen_flow_roughness_table(table)
+
+    @staticmethod
+    @log_call
+    def get_flow_roughness_factors(
+        plan_number_or_path: Union[str, Number, Path],
+        ras_object: Optional['RasPrj'] = None,
+    ) -> pd.DataFrame:
+        """
+        Read 1D plan-level Flow Roughness Factor curves from a ``.p##`` file.
+
+        Parses ``Roughness Change=<river>,<reach>,<rs_up>,<rs_down>,<N>`` blocks
+        outside ``BEGIN DESCRIPTION`` ... ``END DESCRIPTION``.
+
+        Args:
+            plan_number_or_path: Plan number (e.g., ``"01"``) or path to ``.p##``.
+            ras_object: Optional ``RasPrj`` object for plan-number resolution.
+
+        Returns:
+            pd.DataFrame: Columns ``['River', 'Reach', 'Upstream RS', 'Downstream RS',
+                'Flow', 'Roughness Factor', 'Block Index']``. Empty DataFrame with
+                those columns when no 1D curves are present.
+        """
+        import io
+
+        from ._flow_roughness import parse_roughness_change_blocks
+
+        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        text = plan_path.read_bytes().decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+        blocks = [
+            b
+            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            if b["kind"] == "1d_reach"
+        ]
+
+        columns = [
+            "River",
+            "Reach",
+            "Upstream RS",
+            "Downstream RS",
+            "Flow",
+            "Roughness Factor",
+            "Block Index",
+        ]
+        rows = []
+        for idx, block in enumerate(blocks):
+            for q_val, f_val in block["pairs"]:
+                rows.append(
+                    {
+                        "River": block["river"],
+                        "Reach": block["reach"],
+                        "Upstream RS": block["upstream_rs"],
+                        "Downstream RS": block["downstream_rs"],
+                        "Flow": q_val,
+                        "Roughness Factor": f_val,
+                        "Block Index": idx,
+                    }
+                )
+        return pd.DataFrame(rows, columns=columns)
+
+    @staticmethod
+    @log_call
+    def set_flow_roughness_factors(
+        plan_number_or_path: Union[str, Number, Path],
+        river: str,
+        reach: str,
+        upstream_rs: Union[str, Number],
+        downstream_rs: Union[str, Number],
+        table: Any,
+        *,
+        screen: bool = True,
+        allow_non_monotone: bool = True,
+        create_backup: bool = True,
+        ras_object: Optional['RasPrj'] = None,
+    ) -> Path:
+        """
+        Write or update a 1D plan-level Flow Roughness Factor curve in a ``.p##`` file.
+
+        Upserts the ``Roughness Change=`` block matching ``(river, reach, upstream_rs,
+        downstream_rs)`` while preserving unrelated lines and line endings byte-for-byte.
+        When ``screen=True``, checks each falling segment against the exact
+        monotonicity threshold (``Z_j >= 2 * Q_j`` / ``epsilon >= -1``) and logs a
+        warning (or raises ``ValueError`` when ``allow_non_monotone=False``).
+
+        Args:
+            plan_number_or_path: Plan number (e.g., ``"01"``) or path to ``.p##``.
+            river: HEC-RAS river name (up to 16 chars in fixed-width header).
+            reach: HEC-RAS reach name (up to 16 chars in fixed-width header).
+            upstream_rs: Upstream river station (str or numeric).
+            downstream_rs: Downstream river station (str or numeric).
+            table: DataFrame, mapping ``{flow: factor}``, or sequence of ``(flow, factor)``.
+            screen: If True (default), screen segments for rating-curve fold risk.
+            allow_non_monotone: If False, raise ``ValueError`` when any segment fails
+                the monotonicity screening check. Defaults to True (warn only).
+            create_backup: If True (default), write a ``.bak`` backup beside ``.p##``.
+            ras_object: Optional ``RasPrj`` object for plan-number resolution.
+
+        Returns:
+            Path: Path to the updated ``.p##`` file.
+        """
+        import io
+
+        from ._flow_roughness import (
+            coerce_flow_roughness_table,
+            format_roughness_change_block,
+            parse_roughness_change_blocks,
+            warn_or_raise_non_monotone,
+        )
+        from ._ras_text import _replace_ras_bytes
+
+        river_str = str(river).strip()
+        reach_str = str(reach).strip()
+        up_str = str(upstream_rs).strip()
+        down_str = str(downstream_rs).strip()
+        if not river_str or not reach_str or not up_str or not down_str:
+            raise ValueError("river, reach, upstream_rs, and downstream_rs must be non-empty.")
+
+        pairs = coerce_flow_roughness_table(table)
+        warn_or_raise_non_monotone(
+            pairs,
+            context=f"1D reach ({river_str}, {reach_str}, RS {up_str}..{down_str})",
+            screen=screen,
+            allow_non_monotone=allow_non_monotone,
+        )
+
+        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        raw_bytes = plan_path.read_bytes()
+        newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+        text = raw_bytes.decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] = lines[-1] + newline
+
+        new_block = format_roughness_change_block(
+            pairs=pairs,
+            river=river_str,
+            reach=reach_str,
+            upstream_rs=up_str,
+            downstream_rs=down_str,
+            newline=newline,
+        )
+
+        blocks = [
+            b
+            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            if b["kind"] == "1d_reach"
+        ]
+        target_key = (river_str, reach_str, up_str, down_str)
+        matching = [
+            b
+            for b in blocks
+            if (b["river"], b["reach"], b["upstream_rs"], b["downstream_rs"]) == target_key
+        ]
+
+        if matching:
+            # Replace first match and remove any duplicates for the same key.
+            first = matching[0]
+            out_lines = list(lines)
+            for extra in reversed(matching[1:]):
+                del out_lines[extra["start_idx"] : extra["end_idx"]]
+            out_lines[first["start_idx"] : first["end_idx"]] = new_block
+        else:
+            # Insert immediately after the last existing 1D Roughness Change block,
+            # or before XS Output Flag= / Specific Gage Flag=, or at EOF.
+            insert_idx = len(lines)
+            if blocks:
+                insert_idx = blocks[-1]["end_idx"]
+            else:
+                for idx, key, _ in _iter_plan_key_lines(lines):
+                    if key in ("XS Output Flag", "Specific Gage Flag"):
+                        insert_idx = idx
+                        break
+            out_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
+
+        if create_backup:
+            from .geom.GeomParser import GeomParser
+
+            GeomParser.create_backup(plan_path)
+
+        _replace_ras_bytes(
+            plan_path,
+            "".join(out_lines).encode("utf-8", errors="surrogateescape"),
+        )
+        logger.info(
+            "Updated 1D Flow Roughness Factor (%d pairs) for (%s, %s, RS %s..%s) in %s",
+            len(pairs),
+            river_str,
+            reach_str,
+            up_str,
+            down_str,
+            plan_path.name,
+        )
+        return plan_path
+
+    @staticmethod
+    @log_call
+    def remove_flow_roughness_factors(
+        plan_number_or_path: Union[str, Number, Path],
+        river: Optional[str] = None,
+        reach: Optional[str] = None,
+        upstream_rs: Optional[Union[str, Number]] = None,
+        downstream_rs: Optional[Union[str, Number]] = None,
+        *,
+        create_backup: bool = True,
+        ras_object: Optional['RasPrj'] = None,
+    ) -> int:
+        """
+        Remove matching 1D ``Roughness Change=`` block(s) from a ``.p##`` file.
+
+        Any filter left as ``None`` matches all values for that field (so passing no
+        filters removes all 1D Flow Roughness Factor curves in the plan).
+
+        Returns:
+            int: Number of 1D ``Roughness Change=`` blocks removed.
+        """
+        import io
+
+        from ._flow_roughness import parse_roughness_change_blocks
+        from ._ras_text import _replace_ras_bytes
+
+        plan_path = RasPlan._resolve_plan_file_path(plan_number_or_path, ras_object)
+        text = plan_path.read_bytes().decode("utf-8", errors="surrogateescape")
+        lines = io.StringIO(text, newline="").readlines()
+
+        blocks = [
+            b
+            for b in parse_roughness_change_blocks(lines, skip_description=True)
+            if b["kind"] == "1d_reach"
+        ]
+        river_f = str(river).strip() if river is not None else None
+        reach_f = str(reach).strip() if reach is not None else None
+        up_f = str(upstream_rs).strip() if upstream_rs is not None else None
+        down_f = str(downstream_rs).strip() if downstream_rs is not None else None
+
+        to_remove = [
+            b
+            for b in blocks
+            if (river_f is None or b["river"] == river_f)
+            and (reach_f is None or b["reach"] == reach_f)
+            and (up_f is None or b["upstream_rs"] == up_f)
+            and (down_f is None or b["downstream_rs"] == down_f)
+        ]
+        if not to_remove:
+            return 0
+
+        out_lines = list(lines)
+        for block in reversed(to_remove):
+            del out_lines[block["start_idx"] : block["end_idx"]]
+
+        if create_backup:
+            from .geom.GeomParser import GeomParser
+
+            GeomParser.create_backup(plan_path)
+
+        _replace_ras_bytes(
+            plan_path,
+            "".join(out_lines).encode("utf-8", errors="surrogateescape"),
+        )
+        logger.info(
+            "Removed %d 1D Flow Roughness Factor block(s) from %s",
+            len(to_remove),
+            plan_path.name,
+        )
+        return len(to_remove)

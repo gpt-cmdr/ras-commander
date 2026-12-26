@@ -728,6 +728,7 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
         - get_1d_unsteady_options
         - get_2d_flow_options
         - get_flow_path
+        - get_flow_roughness_factors
         - get_geom_path
         - get_hdf_output_options
         - get_hdf_output_variables
@@ -749,13 +750,16 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
         - read_flow_description
         - read_geom_description
         - read_plan_description
+        - remove_flow_roughness_factors
         - remove_hdf_output_variable
         - renumber_geom
         - renumber_plan
         - renumber_steady
         - renumber_unsteady
+        - screen_flow_roughness_table
         - set_2d_equation_set
         - set_2d_flow_options
+        - set_flow_roughness_factors
         - set_geom
         - set_geom_preprocessor
         - set_hdf_output_options
