@@ -46,6 +46,7 @@ class FimPreparedSlopingModel:
         hydraulic_cache_mib=64,
         validation_cache_mib=8,
         terrain_crs_fnv1a64=None,
+        _crs_relabel=None,
     ):
         from .RasFim import RasFim, _file_identity, _positive_int
         import rasterio
@@ -164,6 +165,9 @@ class FimPreparedSlopingModel:
             self._cells, self._invalid_records = _invalid_cells.load_cells(
                 self._hdf, policy=self._invalid_policy, threads=self._threads
             )
+            if _crs_relabel is not None:
+                # Approved by the boundary route: coordinates stay as stored.
+                self._cells = self._cells.set_crs(_crs_relabel.terrain_crs, allow_override=True)
             cell_seconds = time.perf_counter() - cell_started
             _invalid_cells.require_cells(
                 self._cells, self._invalid_records, self._invalid_policy

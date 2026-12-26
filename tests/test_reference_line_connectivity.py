@@ -606,6 +606,30 @@ def test_completion_is_skipped_while_a_sibling_plan_uses_the_geometry(
     assert result.execution_details["failure_stage"] == "result_verification"
 
 
+def test_completion_holds_the_geometry_exclusion_until_the_relaunch(failed_project, monkeypatch):
+    from ras_commander import _geometry_exclusion as ge
+
+    held = []
+
+    def is_held():
+        return ge._key(ge.geometry_lock_path(failed_project, STEM, "01")) in ge._HELD
+
+    def attempt(plan_number, **kwargs):
+        held.append(("attempt", is_held()))
+        return _failed_attempt(failed_project)
+
+    def complete(geom_hdf, ras_object=None, **kwargs):
+        held.append(("completion", is_held()))
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(RasCmdr, "_compute_plan_attempt", staticmethod(attempt))
+    monkeypatch.setattr(rlc, "complete_reference_line_connectivity", complete)
+    with pytest.raises(RuntimeError, match="stop here"):
+        RasCmdr.compute_plan("01", ras_object=_Project())
+    assert held == [("attempt", False), ("completion", True)]
+    assert not is_held()
+
+
 def test_relaunch_gets_only_the_remaining_runtime_budget(failed_project, monkeypatch):
     attempts = []
 

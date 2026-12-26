@@ -45,6 +45,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from .._areal_scale import extent_points, require_area_true
 from ..LoggingConfig import get_logger, log_call
 
 logger = get_logger(__name__)
@@ -395,8 +396,9 @@ class RasTauDem:
         on C++ TauDEM otherwise (see ``get_taudem_info``).
 
         Args:
-            dem_path: DEM raster in a projected CRS with square, north-up cells
-                (for example from ``RasTerrain.export_rasmapper_terrain``).
+            dem_path: DEM raster with square, north-up cells (for example from
+                ``RasTerrain.export_rasmapper_terrain``), in a projected CRS that
+                preserves area, such as State Plane, UTM or Albers.
             dest_folder: Output folder. Must be empty or absent unless ``overwrite``.
             stream_area_sqmi: Contributing area, in square miles, at which a
                 stream begins (Threshold on D8 accumulation).
@@ -426,7 +428,8 @@ class RasTauDem:
         Raises:
             TauDemNotFoundError: Neither engine is installed, or the requested one is not found.
             TauDemError: A tool failed, or the threshold produced no streams.
-            ValueError: The DEM is not projected or its cells are not square and north-up.
+            ValueError: The DEM is not projected, its cells are not square and north-up, or
+                its CRS distorts area by more than 2% (as Web Mercator does in the US).
             FileExistsError: ``dest_folder`` is not empty and ``overwrite`` is False.
         """
         import geopandas as gpd
@@ -481,6 +484,7 @@ class RasTauDem:
             from pyproj import CRS
             pcrs = CRS.from_user_input(crs.to_wkt())
             ft_per_unit = _ft_per_unit(pcrs)
+            require_area_true(pcrs, extent_points(src.bounds), "DEM CRS")
             native = abs(transform.a)
             target = float(cell_size) if cell_size is not None else native
             scale = target / native

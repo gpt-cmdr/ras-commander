@@ -62,7 +62,7 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   `validate_rust_equivalence()`, not `run_geometry_preprocessor(engine="rust"|"auto")`):
   follow the canonical policy in the root `AGENTS.md` ("Experimental Engines") — typically
   `threads=6` single-job on 8+ core hosts, or `threads=4` for concurrent batches, small
-  (`< 50k`-cell), or modification-heavy models (`docs/native-engine.md#preprocess-thread-scaling`).
+  (`< 50k`-cell), or modification-heavy models (`docs/native-preprocess-engine.md#preprocess-thread-scaling`).
 
 ## Critical Geometry Rules
 
@@ -199,7 +199,7 @@ Reconstruct and validate culvert placement from geometry; complements `GeomCulve
 - Delete methods: `GeomBridge.delete_bridges` (Type 3), `GeomInlineWeir.delete_inline_structures`
   (Type 5), `GeomLateral.delete_lateral_structures` (Type 6), `GeomLateral.delete_connection`,
   `GeomStorage.delete_storage_areas` (non-2D), `GeomStorage.delete_2d_flow_areas`,
-  `GeomBcLines.delete_bc_line`.
+  `GeomBcLines.delete_bc_line`, `GeomBcLines.delete_unassigned_bc_lines` (hash-bound, clones only).
 - Node and area deletes prove the block extent from record grammar and raise before writing on an
   unknown record, an absent or wrong-type object, or a remaining reference. Never leave a dangling
   reference: delete referencing objects first (laterals and connections before areas, boundary

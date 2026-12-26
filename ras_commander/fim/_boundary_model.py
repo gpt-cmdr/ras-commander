@@ -60,7 +60,7 @@ def _adapt(receipt, folder, profiles, hdf, terrain):
 
 @contextmanager
 def prepare_boundary_xs(hdf, terrain, root, profiles, *, engine_path, threads,
-                        max_working_mib, scope="one_d"):
+                        max_working_mib, scope="one_d", crs_relabel=None):
     """Yield managed canonical XS descriptors; revalidate bindings on exit.
 
     Internal unqualified preparation is explicit. Callers must enforce their
@@ -87,6 +87,8 @@ def prepare_boundary_xs(hdf, terrain, root, profiles, *, engine_path, threads,
         folder = Path(temporary) / "prepared"
         kwargs = {"profiles": selected, "allow_unqualified": True,
                   "max_working_mib": max_working_mib}
+        if crs_relabel is not None:
+            kwargs["_crs_relabel"] = crs_relabel
         if scope == "one_d":
             prepared = _one_d.prepare_one_d_model(hdf, terrain, folder, **kwargs)
         else:

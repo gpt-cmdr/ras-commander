@@ -49,7 +49,9 @@ ras_commander.geom.GeomReferenceFeatures.add_reference_lines : Sibling
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Union
@@ -57,7 +59,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
 
-from .._ras_text import _write_ras_text
+from .._ras_text import _replace_ras_bytes, _split_ras_records, _write_ras_text
 from ..Decorators import log_call
 from ..fast_hdf import release_native_sessions
 from ..LoggingConfig import get_logger
@@ -71,6 +73,105 @@ _BC_NAME_KEY = "BC Line Name="
 _BC_STORAGE_AREA_KEY = "BC Line Storage Area="
 _BC_TEXT_POSITION_KEY = "BC Line Text Position="
 _TEXT_POSITION_SENTINEL = " 1.79769313486232E+308 , 1.79769313486232E+308 "
+
+
+_BC_POSITION_KEYS = ("BC Line Start Position=", "BC Line Middle Position=", "BC Line End Position=")
+
+
+def _scan_bc_line_blocks(file_lines: List[str]) -> List[dict]:
+    """Parse every BC line block strictly and return it with its exact extent.
+
+    Unlike ``get_bc_lines``, a blank storage area is kept and any record that
+    does not belong to a BC line block is an error, so ``start``/``end`` never
+    cover unrelated geometry.
+    """
+    blocks: List[dict] = []
+    names = set()
+    index = 0
+    while index < len(file_lines):
+        line = file_lines[index]
+        if not line.startswith("BC Line "):
+            index += 1
+            continue
+        if not line.startswith(_BC_NAME_KEY):
+            raise ValueError(f"BC line record outside a BC line block at line {index + 1}")
+        start = index
+        name = line[len(_BC_NAME_KEY):].strip()
+        if not name or name in names:
+            raise ValueError(f"BC line at line {start + 1} has an empty or duplicate name: {name!r}")
+        names.add(name)
+        values: Dict[str, str] = {}
+        coordinates = None
+        index += 1
+        while index < len(file_lines) and not file_lines[index].startswith(_BC_TEXT_POSITION_KEY):
+            line = file_lines[index].rstrip("\r\n")
+            key = line.split("=", 1)[0] + "="
+            if key not in (_BC_STORAGE_AREA_KEY, "BC Line Type=", "BC Line Arc=", *_BC_POSITION_KEYS):
+                raise ValueError(
+                    f"BC line at line {start + 1} contains an unexpected record at line "
+                    f"{index + 1}: {line[:80]!r}"
+                )
+            if key in values:
+                raise ValueError(f"BC line at line {start + 1} repeats {key[:-1]!r} at line {index + 1}")
+            values[key] = line.split("=", 1)[1].strip()
+            index += 1
+            if key in _BC_POSITION_KEYS:
+                position = [float(value) for value in values[key].split(",")]
+                if len(position) != 2 or not np.isfinite(position).all():
+                    raise ValueError(f"BC line at line {start + 1} has a malformed {key[:-1]!r}")
+            elif key == "BC Line Arc=":
+                point_count = int(values[key])
+                if point_count < 2:
+                    raise ValueError(f"BC line at line {start + 1} must contain at least two points")
+                coordinates, index = _parse_reference_line_coordinates(
+                    file_lines, index, point_count, start, feature_label="BC line",
+                )
+        if index >= len(file_lines):
+            raise ValueError(f"BC line at line {start + 1} is missing its text-position terminator")
+        if _BC_STORAGE_AREA_KEY not in values or coordinates is None:
+            raise ValueError(f"BC line at line {start + 1} lacks a storage-area or arc record")
+        index += 1
+        blocks.append({
+            "name": name,
+            "storage_area": values[_BC_STORAGE_AREA_KEY],
+            "coordinates": coordinates,
+            "authored_type": values.get("BC Line Type="),
+            "start": start,
+            "end": index,
+        })
+    return blocks
+
+
+def _unaliased_geometry_file(value: Union[str, Path]) -> Path:
+    """Return a regular geometry file reached without links or shared identity.
+
+    The filesystem anchor is trusted: a Wine drive is itself a reparse point.
+    Wine also reports container bind mounts as directory reparse points, so a
+    directory is accepted when it resolves to its own path. A reparse point on
+    the file itself is always refused.
+    """
+    path = Path(value).absolute()
+    for component in (path, *path.parents):
+        if component == Path(path.anchor):
+            continue
+        info = component.lstat()
+        reparse = bool(
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        )
+        mount = (
+            reparse and stat.S_ISDIR(info.st_mode)
+            and component.resolve(strict=True) == component.absolute()
+        )
+        if stat.S_ISLNK(info.st_mode) or (reparse and not mount):
+            raise ValueError(
+                "Geometry paths cannot contain symlinks or redirecting reparse points "
+                f"below the filesystem anchor: {component}"
+            )
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"A regular geometry file without hardlink aliases is required: {path}")
+    return path.resolve(strict=True)
 
 
 def _arc_length_midpoint(coords: np.ndarray) -> np.ndarray:
@@ -279,6 +380,141 @@ class GeomBcLines:
         return pd.DataFrame(records, columns=[
             "name", "storage_area", "coordinates", "coordinate_count",
         ])
+
+    @staticmethod
+    @log_call
+    def inspect_bc_line_blocks(geom_file: Union[str, Path]) -> pd.DataFrame:
+        """Inventory authored BC lines, including lines with no associated area.
+
+        ``get_bc_lines`` requires every BC line to name a storage area. Some
+        legacy geometry holds drawn lines whose area is blank. This method
+        reports them as ``unassigned`` and reads each block strictly: an
+        unknown or repeated record, an unrelated record inside a block, a
+        duplicate name or a missing terminator is an error. The file is only
+        read.
+
+        Args:
+            geom_file: Path to a plain-text HEC-RAS geometry file (.g##).
+
+        Returns:
+            pd.DataFrame: One row per BC line in file order with columns
+            ``name``, ``storage_area`` (empty when blank), ``coordinates``
+            (list of (x, y) float tuples in source units; no CRS is inferred),
+            ``authored_type`` (str, or None when the file stores no type) and
+            ``area_association_status`` (``assigned`` or ``unassigned``). The
+            same columns are returned for a file without BC lines.
+            ``attrs["source_sha256"]`` is the hash of the file that was read.
+
+        Raises:
+            FileNotFoundError: If geom_file does not exist.
+            ValueError: If a block is malformed, incomplete or duplicated.
+            UnicodeDecodeError: If the file cannot be decoded as UTF-8.
+        """
+        raw = Path(geom_file).read_bytes()
+        columns = ["name", "storage_area", "coordinates", "authored_type"]
+        blocks = _scan_bc_line_blocks(_split_ras_records(raw.decode("utf-8")))
+        frame = pd.DataFrame([{key: block[key] for key in columns} for block in blocks], columns=columns)
+        frame["area_association_status"] = [
+            "assigned" if block["storage_area"] else "unassigned" for block in blocks
+        ]
+        frame.attrs["source_sha256"] = hashlib.sha256(raw).hexdigest()
+        return frame
+
+    @staticmethod
+    @log_call
+    def delete_unassigned_bc_lines(
+        geom_file: Union[str, Path],
+        names: List[str],
+        *,
+        source_geometry: Union[str, Path],
+        expected_geometry_sha256: str,
+        active_boundary_names: List[str],
+    ) -> Dict[str, Any]:
+        """Remove named unassigned BC lines from a verified clone.
+
+        ``delete_bc_line`` removes any named line in place. This method is for
+        delivered models: it changes only a byte-identical copy of the source
+        geometry, refuses a line that has an associated area or an active flow
+        boundary, and leaves every other byte of the file unchanged. Run
+        geometry preprocessing and review the result before hydraulic use.
+
+        Args:
+            geom_file: Clone to modify, outside the source directory.
+            names: Exact names of the unassigned lines to remove.
+            source_geometry: Delivered geometry file; read only.
+            expected_geometry_sha256: SHA-256 that both files must have.
+            active_boundary_names: BC line names used by the flow files that
+                run with this geometry. Pass an empty list when there are none.
+
+        Returns:
+            Dict[str, Any]: Receipt with ``schema``
+            (``ras-delete-unassigned-bc-lines/v1``), ``geom_file``,
+            ``source_geometry``, ``before_sha256``, ``after_sha256``,
+            ``backup_path``, ``removed`` (name, point count and block hash of
+            each line), ``remaining_boundary_names``,
+            ``active_boundary_names`` and ``native_rebuild_required`` (True).
+
+        Raises:
+            FileNotFoundError: If either file does not exist.
+            ValueError: If the files are links or aliases, the clone is in the
+                source directory, a hash differs, the geometry is malformed,
+                or a name is unknown, assigned or active. The clone and the
+                source are unchanged.
+        """
+        path = _unaliased_geometry_file(geom_file)
+        source = _unaliased_geometry_file(source_geometry)
+        if path.is_relative_to(source.parent):
+            raise ValueError("geom_file must be a clone outside the source geometry directory")
+        for label, values in (("names", names), ("active_boundary_names", active_boundary_names)):
+            if not isinstance(values, list) or any(not isinstance(name, str) for name in values):
+                raise ValueError(f"{label} must be a list of BC line names")
+        if not names or len(names) != len(set(names)):
+            raise ValueError("names must list at least one BC line, each once")
+
+        raw = path.read_bytes()
+        if raw != source.read_bytes() or hashlib.sha256(raw).hexdigest() != expected_geometry_sha256:
+            raise ValueError("Source and clone geometry must both match expected_geometry_sha256")
+        file_lines = _split_ras_records(raw.decode("utf-8"))
+        blocks = _scan_bc_line_blocks(file_lines)
+        by_name = {block["name"]: block for block in blocks}
+        active = {name.strip() for name in active_boundary_names}
+        for name in names:
+            if name not in by_name:
+                raise ValueError(f"BC line {name!r} not found in {path.name}")
+            if by_name[name]["storage_area"]:
+                raise ValueError(f"BC line {name!r} is assigned to {by_name[name]['storage_area']!r}")
+            if name in active:
+                raise ValueError(f"BC line {name!r} is used by an active flow boundary")
+
+        removed = []
+        for block in sorted((by_name[name] for name in names), key=lambda item: -item["start"]):
+            text = "".join(file_lines[block["start"]:block["end"]])
+            removed.insert(0, {
+                "name": block["name"],
+                "point_count": len(block["coordinates"]),
+                "block_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            })
+            del file_lines[block["start"]:block["end"]]
+        candidate = "".join(file_lines).encode("utf-8")
+
+        backup_path = GeomParser.create_backup(path)
+        if path.read_bytes() != raw or source.read_bytes() != raw:
+            raise ValueError("Source or clone geometry changed while it was being read")
+        # safe_write_geometry normalizes newlines; this write keeps every other byte.
+        _replace_ras_bytes(path, candidate)
+        logger.info("Deleted %d unassigned BC line(s) from %s", len(removed), path.name)
+        return {
+            "schema": "ras-delete-unassigned-bc-lines/v1",
+            "geom_file": str(path),
+            "source_geometry": str(source),
+            "before_sha256": expected_geometry_sha256,
+            "after_sha256": hashlib.sha256(candidate).hexdigest(),
+            "backup_path": str(backup_path),
+            "removed": removed,
+            "remaining_boundary_names": [b["name"] for b in blocks if b["name"] not in names],
+            "active_boundary_names": list(active_boundary_names),
+            "native_rebuild_required": True,
+        }
 
     @staticmethod
     @log_call

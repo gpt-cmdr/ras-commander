@@ -25,6 +25,7 @@ from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shlex
@@ -564,6 +565,25 @@ def validate_receipt(payload: Any) -> dict:
 # Transport (pluggable, mockable)
 # --------------------------------------------------------------------------
 
+def _keep_source_times(source: Path, destination: Path) -> None:
+    """Give ``destination`` the access and modification times of ``source``."""
+    stat = Path(source).stat()
+    os.utime(destination, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def _copy_keeping_times(source: Path, destination: Path) -> None:
+    """Copy file bytes and keep the source access and modification times.
+
+    HEC-RAS decides whether preprocessor outputs are current by comparing
+    file modification times, so staged project files must keep them. Only
+    the times are copied, not the permission bits (unlike ``shutil.copy2``):
+    a read-only source would otherwise give a read-only staged copy that the
+    preparation job cannot update.
+    """
+    shutil.copyfile(source, destination)
+    _keep_source_times(source, destination)
+
+
 @dataclass(frozen=True)
 class CommandResult:
     returncode: int
@@ -587,7 +607,12 @@ class ApptainerTransport:
 
 
 class SshApptainerTransport(ApptainerTransport):
-    """OpenSSH/scp transport. Host keys are always checked (StrictHostKeyChecking=yes)."""
+    """OpenSSH/scp transport. Host keys are always checked (StrictHostKeyChecking=yes).
+
+    Trees are copied with ``scp -rp`` so file modification times survive both
+    directions: HEC-RAS compares geometry, plan, and preprocessor-output mtimes
+    to decide whether preprocessing results are current.
+    """
 
     def __init__(self, profile: ApptainerSiteProfile):
         self.profile = profile
@@ -612,14 +637,14 @@ class SshApptainerTransport(ApptainerTransport):
         return CommandResult(done.returncode, done.stdout, done.stderr)
 
     def put_tree(self, local_dir: Path, remote_dir: str) -> None:
-        command = [self.profile.scp_executable, "-r", *self._options("-P"),
+        command = [self.profile.scp_executable, "-rp", *self._options("-P"),
                    f"{Path(local_dir)}/.", f"{self._target()}:{remote_dir}/"]
         subprocess.run(command, check=True, capture_output=True, text=True)
 
     def get_tree(self, remote_dir: str, local_dir: Path) -> None:
         local_dir = Path(local_dir)
         local_dir.mkdir(parents=True, exist_ok=False)
-        command = [self.profile.scp_executable, "-r", *self._options("-P"),
+        command = [self.profile.scp_executable, "-rp", *self._options("-P"),
                    f"{self._target()}:{remote_dir}/.", str(local_dir)]
         subprocess.run(command, check=True, capture_output=True, text=True)
 
@@ -1584,7 +1609,7 @@ def _stage_gridded_dss_dependency(
         raise FileExistsError(f"Staged DSS filename collision: {staged_dss.name}")
     if sha256_file(source_dss) != dependency["source_sha256"]:
         raise RuntimeError("Gridded DSS dependency changed while the job was being rendered")
-    shutil.copyfile(source_dss, staged_dss)
+    _copy_keeping_times(source_dss, staged_dss)
     staged_sha256 = sha256_file(staged_dss)
     if staged_sha256 != dependency["source_sha256"]:
         raise RuntimeError("Staged gridded DSS hash does not match its source dependency")
@@ -1925,7 +1950,7 @@ class RasApptainer:
             data = source.read_bytes() if not binary else None
             if data is None:
                 # Large HDF / binary computed geometry: stream copy, never text-converted.
-                shutil.copyfile(source, inputs / name)
+                _copy_keeping_times(source, inputs / name)
             else:
                 (inputs / name).write_bytes(data.replace(b"\r\n", b"\n"))  # LF for Linux solver
         input_names = list(names)
@@ -1964,6 +1989,11 @@ class RasApptainer:
             )
             if problems:
                 raise InputCheckError(inputs / names[0], problems)
+        # The line-ending conversion above and the rebinding, DSS-output, and core-count edits
+        # all rewrite staged copies, so restore the source times only once staging is finished.
+        # HEC-RAS compares these times to decide whether preprocessor outputs are current.
+        for name in names:
+            _keep_source_times(project_folder / name, inputs / name)
         staged = {n: sha256_file(inputs / n) for n in input_names}
         (inputs / "SHA256SUMS").write_text(
             "".join(f"{staged[n]}  {n}\n" for n in sorted(input_names)), encoding="utf-8", newline="\n")
@@ -2106,7 +2136,7 @@ class RasApptainer:
                 raise ValueError(f"Unsupported project path for staging: {relative!r}")
             destination = inputs / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            _copy_keeping_times(source, destination)
             staged[relative] = sha256_file(destination)
         (inputs / "SHA256SUMS").write_text(
             "".join(f"{staged[n]}  {n}\n" for n in sorted(staged)), encoding="utf-8", newline="\n")

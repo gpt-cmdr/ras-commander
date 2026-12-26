@@ -1284,6 +1284,50 @@ def mesh_face_lines(hdf_path, mesh_name, *, backend="auto"):
     return coordinates, offsets
 
 
+@_one_read
+def ras8_face_lines(hdf_path, area, *, backend="auto"):
+    """Native packed face polylines of one Ras8 (HEC-RAS 2025) flow area, or ``None``.
+
+    Same contract as :func:`mesh_face_lines`, for the Ras8 result layout
+    (``Node Coordinates`` plus ``Face Internal Points`` with ``Start``/``Count``
+    attributes). Face ``i`` is ``coordinates[offsets[i]:offsets[i + 1]]``.
+    ``None`` (build in Python) with h5py, with an extension that predates
+    ``HdfSession.read_ras8_face_lines`` (engine 0.5.2), and in ``auto`` mode on
+    any native refusal or failure. ``native`` mode raises :class:`FastHdfError`.
+    """
+    mode = _mode(backend)
+    module = _native(mode)
+    if module is None:
+        return None
+    if not hasattr(getattr(module, "HdfSession", None), "read_ras8_face_lines"):
+        if mode != "auto":
+            raise FastHdfError("This ras-commander-fast-hdf predates read_ras8_face_lines (needs 0.5.2)")
+        return None
+    try:
+        with _session(module, hdf_path, None, any_threads=True) as session:
+            packed = session.read_ras8_face_lines(area)
+        coordinates = np.asarray(packed["coordinates"])
+        offsets = np.asarray(packed["offsets"])
+        face_ids = np.asarray(packed["face_ids"])
+        count = len(face_ids)
+        if (coordinates.dtype != np.float64 or coordinates.ndim != 2 or coordinates.shape[1] != 2
+                or offsets.dtype != np.int64 or offsets.shape != (count + 1,)
+                or offsets[0] != 0 or offsets[-1] != len(coordinates)
+                or (np.diff(offsets) < 2).any()
+                or not np.array_equal(face_ids, np.arange(count))):
+            raise FastHdfError("Native Ras8 face lines are not a packed line buffer in face order")
+    except Exception as exc:
+        if mode != "auto":
+            if isinstance(exc, FastHdfError):
+                raise
+            raise FastHdfError(f"Native Ras8 face lines failed for {hdf_path} area {area!r}: {exc}") from exc
+        logger.debug("Python Ras8 face lines for %s/%s after native refusal: %s", hdf_path, area, exc)
+        return None
+    from ._fast_hdf_typed import _record
+    _record(f"/Geometry/2D Flow Areas/{area}", "native-typed", "read_ras8_face_lines")
+    return coordinates, offsets
+
+
 def _try_mesh_polygons(hdf_path, *, backend="auto", threads=None, strict=None):
     """Internal compatibility hook; None means use the original polygonizer.
 

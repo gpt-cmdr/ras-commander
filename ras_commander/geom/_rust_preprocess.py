@@ -200,6 +200,17 @@ PRODUCT_DATASETS = (
 )
 LONG_FACE_POINTS = 1000  # L-1: native integrates these faces with a racy parallel loop
 
+# HEC-RAS 6.6 write-back profile. A 6.6 geometry HDF does not store the face
+# profiles the engine computes for 7.0.x (``Faces Profile Info``/``Values``)
+# or ``FacePoints Elevation``. Its other 2D tables matched native 6.6
+# bitwise on the models checked only with ``--sort legacy`` (the default sort
+# left some face and cell tables different). On a 6.6 file the write-back
+# therefore skips exactly these datasets where the file has none, records
+# them in the receipt, and requires ``sort="legacy"``; it never creates them.
+HECRAS_66_UNSTORED_DATASETS = ("Faces Profile Info", "Faces Profile Values", "FacePoints Elevation")
+HECRAS_66_REQUIRED_SORT = "legacy"
+HECRAS_66_WRITEBACK_PROFILE = "hecras-6.6-unstored-face-profiles"
+
 # Currency attributes. A native HEC-RAS 7.0.1 RAS Mapper recompute
 # (``RasMap.recompute_property_tables``) changes exactly these attributes and
 # nothing else outside the product datasets, as an attribute-only diff of
@@ -888,6 +899,7 @@ def _write_component_bundle(
     target: Path, bundle: Path, engine: RustEngineInfo, *,
     restore_mtime: bool = True, restamp_currency: bool = True,
     require_supported_version: bool = False, timeout: Optional[float] = DEFAULT_ENGINE_TIMEOUT,
+    sort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``target``: 2D tables, 1D tables and pipe networks.
 
@@ -918,7 +930,7 @@ def _write_component_bundle(
         receipt = write_bundle(target, bundle, restore_mtime=restore_mtime,
                                restamp_currency=restamp_currency,
                                require_supported_version=require_supported_version, warn_on_mismatch=False,
-                               deadline=deadline)
+                               deadline=deadline, sort=sort)
         receipt["land_cover_regions"] = region_record
         return receipt
 
@@ -990,7 +1002,7 @@ def _write_component_bundle(
             if manifest.get("areas"):
                 receipt = write_bundle(staged, bundle, restore_mtime=False, restamp_currency=restamp_currency,
                                        require_supported_version=require_supported_version, warn_on_mismatch=False,
-                                       deadline=deadline)
+                                       deadline=deadline, sort=sort)
             else:
                 receipt = {"areas": {}, "currency": {}}
             shutil.copymode(target, staged)
@@ -1041,14 +1053,63 @@ def _decode(value: Any) -> str:
     return str(value)
 
 
-def _value_bytes(value: Any) -> bytes:
+def _reference_identity(ref: Any, h5file: Any) -> tuple:
+    """Comparable identity of an HDF5 object or region reference.
+
+    An object reference is its target's type and path; a region reference
+    adds the dataspace selection (points or hyperslab blocks). References
+    cannot be compared by their Python representation, which two different
+    references can share, so one without its file, to an anonymous object, or
+    with an unreadable selection raises :class:`TypeError`.
+    """
+    import h5py
+
+    if not ref:
+        return ("null-reference",)
+    if h5file is None:
+        raise TypeError("an HDF5 reference cannot be compared without the file that holds it")
+    try:
+        target = h5file[ref]
+    except Exception as exc:
+        raise TypeError(f"an HDF5 reference cannot be resolved ({exc})") from exc
+    if target.name is None:
+        raise TypeError("an HDF5 reference to an anonymous object cannot be compared")
+    identity = ("reference", type(target).__name__, target.name)
+    if isinstance(ref, h5py.RegionReference):
+        try:
+            space = h5py.h5r.get_region(ref, target.id)
+            kind = space.get_select_type()
+            if kind == h5py.h5s.SEL_POINTS:
+                selection = ("points", np.asarray(space.get_select_elem_pointlist()).tolist())
+            elif kind == h5py.h5s.SEL_HYPERSLABS:
+                selection = ("hyperslabs", np.asarray(space.get_select_hyper_blocklist()).tolist())
+            elif kind == h5py.h5s.SEL_ALL:
+                selection = ("all", list(space.shape))
+            else:
+                selection = ("none",)
+        except Exception as exc:
+            raise TypeError(f"the region of an HDF5 region reference cannot be read ({exc})") from exc
+        identity += ("region",) + selection
+    return identity
+
+
+def _value_bytes(value: Any, h5file: Any = None) -> bytes:
     """Stable bytes of an HDF value: raw bytes for fixed-width data, the
-    decoded values (with dtype and shape) for object-backed data."""
+    decoded values (with dtype and shape) for object-backed data.
+
+    HDF5 object and region references are encoded by target and region and
+    need ``h5file``, the open file that holds them (see
+    :func:`_reference_identity`).
+    """
+    import h5py
+
     a = np.asarray(value)
     if a.dtype.hasobject:
         def plain(v):
             if isinstance(v, (bytes, np.bytes_)):
                 return bytes(v)
+            if isinstance(v, h5py.h5r.Reference):  # object and region references
+                return _reference_identity(v, h5file)
             if isinstance(v, np.ndarray):
                 return [plain(x) for x in v.tolist()]
             if isinstance(v, (list, tuple)):
@@ -1066,7 +1127,7 @@ def _dataset_hashes(path: Path) -> Dict[str, str]:
         def visit(name, obj):
             if isinstance(obj, h5py.Dataset):
                 out[name] = hashlib.sha256(str(obj.dtype).encode() + str(obj.shape).encode()
-                                           + _value_bytes(obj[()])).hexdigest()
+                                           + _value_bytes(obj[()], f)).hexdigest()
         f.visititems(visit)
     return out
 
@@ -1209,6 +1270,12 @@ def _label_hecras_version(file_version: Optional[str]) -> Optional[str]:
     if len(parts) >= 2 and parts[0].upper() == "HEC-RAS":
         return parts[1]
     return None
+
+
+def _is_hecras_66(file_version: Optional[str]) -> bool:
+    """Whether a ``File Version`` label names HEC-RAS 6.6 (``6.6`` or ``6.6.x``)."""
+    version = _label_hecras_version(file_version)
+    return version is not None and (version == "6.6" or version.startswith("6.6."))
 
 
 def resolve_version_policy(
@@ -1437,7 +1504,7 @@ def _attribute_snapshot(path: Path) -> Dict[str, bytes]:
         def rec(name, obj):
             for k in obj.attrs:
                 aid = obj.attrs.get_id(k)
-                out[f"{name or '/'}@{k}"] = str(aid.dtype).encode() + b"|" + _value_bytes(obj.attrs[k])
+                out[f"{name or '/'}@{k}"] = str(aid.dtype).encode() + b"|" + _value_bytes(obj.attrs[k], f)
         rec("", f)
         f.visititems(rec)
     return out
@@ -1482,6 +1549,7 @@ def write_bundle(
     warn_on_mismatch: bool = True,
     allow_file_version_mismatch: Optional[bool] = None,
     deadline: Optional[float] = None,
+    sort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write an engine bundle into ``geom_hdf`` in place, guarded, and return a receipt.
 
@@ -1489,13 +1557,22 @@ def write_bundle(
     is checked before the file is changed and again before the receipt is
     returned; expiry after the change rolls the file back.
 
+    ``sort`` is the engine ``--sort`` the bundle was computed with (``None``
+    when unknown). It matters only for HEC-RAS 6.6 geometry: a 6.6 file does
+    not store :data:`HECRAS_66_UNSTORED_DATASETS`, so each of them that the
+    file lacks is skipped (listed in the area's ``omitted_datasets`` and in
+    ``hecras_66_writeback``), and only for ``sort="legacy"``, the order whose
+    6.6 tables matched native. Any other version, or any other missing
+    dataset, is refused as before: no dataset is ever created.
+
     Preconditions: a supported ``File Version`` (HEC-RAS 7.0.1 or 7.0.2; any
     other label is written with a warning recorded in the receipt's
     ``file_version`` and ``version_warning``, or refused with
     ``require_supported_version=True``; ``allow_file_version_mismatch`` is
     the deprecated spelling), ``Complete Geometry=True``,
     every target dataset already present with the same dtype (no dataset is
-    created; one is resized only where its ``maxshape`` allows), and the
+    created; one is resized only where its ``maxshape`` allows; on HEC-RAS 6.6
+    geometry the unstored face profiles are skipped, see ``sort``), and the
     engine's area attributes equal to the file's. Products are validated
     first. A full-file backup is restored on any failure, every write is
     read back exactly, and the receipt proves that no dataset outside the
@@ -1537,6 +1614,8 @@ def write_bundle(
     rec["corrections"] = engine_corrections(None, manifest)
     if not complete:
         raise RustPreprocessError(f"{geom_hdf.name}: Complete Geometry is not True")
+    hecras_66 = _is_hecras_66(fv)
+    omitted: Dict[str, List[str]] = {}
     with h5py.File(geom_hdf, "r") as f:
         for am in manifest["areas"]:
             area = am["area"]
@@ -1547,7 +1626,17 @@ def write_bundle(
             t = by_area.get(area, {})
             for ds, a in t.items():
                 if ds not in g:
-                    raise RustPreprocessError(f"{area}/{ds} does not exist; the write-back never creates datasets")
+                    if hecras_66 and ds in HECRAS_66_UNSTORED_DATASETS:
+                        omitted.setdefault(area, []).append(ds)
+                        continue
+                    hint = ""
+                    if ds in HECRAS_66_UNSTORED_DATASETS:
+                        hint = (f"; only HEC-RAS 6.6 geometry may omit {', '.join(HECRAS_66_UNSTORED_DATASETS)}, "
+                                "and this file is not labeled 6.6")
+                    shown = repr(fv) if fv else "missing"
+                    raise RustPreprocessError(
+                        f"{area}/{ds} does not exist in {geom_hdf.name} (File Version {shown}); the write-back "
+                        f"never creates datasets{hint}")
                 d = g[ds]
                 if d.dtype.newbyteorder("=") != a.dtype.newbyteorder("="):
                     raise RustPreprocessError(f"{area}/{ds}: dtype {a.dtype} != stored {d.dtype}")
@@ -1567,11 +1656,40 @@ def write_bundle(
                     raise RustPreprocessError(
                         f"{area}/{info_name}: the packed layout written with {values_name} does not cover its "
                         "rows exactly once")
+            # The full engine output is validated, skipped datasets included.
+            skipped = sorted(omitted.get(area, ()))
+            validation = _validate_area(t, g)
+            if skipped:
+                validation += _validate_unstored(t, g, skipped)
             rec["areas"][area] = {
-                "validation": _validate_area(t, g),
+                "validation": validation,
                 "attributes_verified": sorted(am["attributes"]),
-                "datasets": sorted(t),
+                "datasets": sorted(set(t) - set(skipped)),
+                "omitted_datasets": skipped,
             }
+    rec["hecras_66_writeback"] = None
+    # Every write-back into a 6.6-labeled file needs the legacy sort, whether or not
+    # the file stores the face profiles (a property-table recompute can leave the
+    # 6.6 label on a file that does).
+    if hecras_66 and sort != HECRAS_66_REQUIRED_SORT:
+        raise RustPreprocessError(
+            f"{geom_hdf.name}: a HEC-RAS 6.6 write-back needs a bundle computed with "
+            f"sort='{HECRAS_66_REQUIRED_SORT}' (engine --sort {HECRAS_66_REQUIRED_SORT}), the order whose 6.6 "
+            f"tables match native; got sort={sort!r}. Nothing was written.")
+    if omitted:
+        for area, names in omitted.items():
+            for ds in names:
+                by_area[area].pop(ds)
+        rec["hecras_66_writeback"] = {
+            "profile": HECRAS_66_WRITEBACK_PROFILE,
+            "sort": sort,
+            "omitted_datasets": {area: sorted(names) for area, names in sorted(omitted.items())},
+        }
+        logger.warning(
+            "%s: HEC-RAS 6.6 geometry does not store %s; the engine's values for them were validated but not "
+            "written (2D areas %s). The other tables were written as computed with --sort %s.",
+            geom_hdf.name, ", ".join(sorted({ds for names in omitted.values() for ds in names})),
+            ", ".join(sorted(omitted)), sort)
     rec["sha256_before"] = _sha256(geom_hdf)
     before = _dataset_hashes(geom_hdf)
     attrs_before = _attribute_snapshot(geom_hdf)
@@ -1698,8 +1816,9 @@ class RustDatasetComparison:
         status: ``bitwise``, ``within_tolerance``, ``matches_other_native_run``,
             ``expected_difference`` (every differing ID is explained by a
             known HEC-RAS defect the engine follows the fix of, such as V-1
-            against a native 7.0.1 oracle), ``different``, ``missing_native``
-            or ``missing_rust``.
+            against a native 7.0.1 oracle), ``different``, ``missing_native``,
+            ``missing_rust`` or ``missing_both`` (an expected dataset, such as
+            the ``Values`` table of a product ``Info`` table, absent from both).
         passed: Whether the dataset counts as equivalent.
         values: Number of values compared.
         n_different: Values that are not bitwise equal.
@@ -1948,11 +2067,20 @@ def compare_area_arrays(
     """
     counts = _area_counts(native) or _area_counts(rust)
     names = sorted(set(native) | set(rust)) if datasets is None else list(datasets)
+    # A product Info table describes rows of its Values table: a pair whose
+    # Values is absent from both sides is reported, never passed silently.
+    for name in list(names):
+        if name.endswith(" Info"):
+            values = name[: -len("Info")] + "Values"
+            if (_is_product(values) and values not in names
+                    and values not in native and values not in rust):
+                names.append(values)
     out: List[RustDatasetComparison] = []
     for name in names:
         category = "product" if _is_product(name) else "input"
         if name not in native or name not in rust:
-            status = "missing_native" if name not in native else "missing_rust"
+            status = ("missing_both" if name not in native and name not in rust
+                      else "missing_native" if name not in native else "missing_rust")
             out.append(RustDatasetComparison(area=area, dataset=name, category=category, status=status, passed=False))
             continue
         a, b = np.asarray(native[name]), np.asarray(rust[name])
@@ -2054,6 +2182,27 @@ def _jsonable(v: Any) -> Any:
 # explained dataset, stays a mismatch and fails the run.
 
 
+def _validate_unstored(t: Dict[str, np.ndarray], g, names: List[str]) -> List[str]:
+    """Check the engine's face profiles that a HEC-RAS 6.6 write-back validates but does not write.
+
+    ``_validate_area`` already checks ``FacePoints Elevation``. The face-profile
+    tables must still be well formed before they are omitted: one ``Info`` row
+    per face, two-dimensional ``Values``, and only finite values.
+    """
+    checked = []
+    if "Faces Profile Info" in names or "Faces Profile Values" in names:
+        n_faces = g["Faces FacePoint Indexes"].shape[0]
+        info, vals = t.get("Faces Profile Info"), t.get("Faces Profile Values")
+        if info is not None:
+            _check(info.shape == (n_faces, 2), "Faces Profile Info: one (start, count) row per face")
+            _check(bool(np.all(np.asarray(info) >= 0)), "Faces Profile Info: offsets and counts must be >= 0")
+        if vals is not None:
+            _check(vals.ndim == 2, "Faces Profile Values: a two-dimensional table")
+            _check(bool(np.all(np.isfinite(vals))), "Faces Profile Values must be finite")
+        checked.append("unstored face profiles well formed and finite")
+    return checked
+
+
 def _covers(info: np.ndarray, values: np.ndarray) -> bool:
     """Whether a packed ``Info`` table accounts for every ``Values`` row exactly once."""
     info = np.asarray(info)
@@ -2080,20 +2229,28 @@ def _differing_owners(name: str, native: Mapping[str, np.ndarray], rust: Mapping
     if name not in native or name not in rust:
         return None
     a, b = np.asarray(native[name]), np.asarray(rust[name])
+    if a.dtype != b.dtype:
+        # A dtype change is not a value difference V-1 can cause: never
+        # attribute it to an owner (the comparison stays a mismatch).
+        return None
     if name.endswith(" Info"):
         if a.shape != b.shape or a.ndim != 2 or a.shape[1] < 2 or not (_contiguous(a) and _contiguous(b)):
             return None
         values = name[: -len("Info")] + "Values"
-        if values in native or values in rust:
-            # A count change can only be attributed to its owner when each
-            # Info table accounts for every row of its Values table.
-            if values not in native or values not in rust:
-                return None
-            if not (_covers(a, np.asarray(native[values])) and _covers(b, np.asarray(rust[values]))):
-                return None
+        # A count change can only be attributed to its owner when both sides
+        # have the Values table and each Info table accounts for every row of
+        # it. Without both Values arrays the coverage cannot be shown.
+        if values not in native or values not in rust:
+            return None
+        if np.asarray(native[values]).dtype != np.asarray(rust[values]).dtype:
+            return None
+        if not (_covers(a, np.asarray(native[values])) and _covers(b, np.asarray(rust[values]))):
+            return None
         return a[:, 1] != b[:, 1]
     info = name[: -len("Values")] + "Info" if name.endswith(" Values") else None
     if info and info in native and info in rust:
+        if np.asarray(native[info]).dtype != np.asarray(rust[info]).dtype:
+            return None
         ia, ib = np.asarray(native[info]).astype(np.int64), np.asarray(rust[info]).astype(np.int64)
         if ia.shape != ib.shape or ia.ndim != 2 or a.shape[1:] != b.shape[1:]:
             return None
@@ -3001,7 +3158,7 @@ def compute_rust_experimental(
             receipt = _write_component_bundle(target, bundle, engine, restore_mtime=restore_mtime,
                                    restamp_currency=restamp_currency,
                                    require_supported_version=strict,
-                                   timeout=left())
+                                   timeout=left(), sort=options["sort"])
         except Exception:
             if not in_place:
                 target.unlink(missing_ok=True)
@@ -3067,18 +3224,39 @@ def _resolve_project(project: Union[str, Path]) -> Tuple[Path, Optional[Path]]:
 
 
 def _resolve_geom(ras_obj, geom: Union[str, int, Path]) -> Tuple[str, Path]:
-    """Return (geometry number, plain-text geometry path) in the initialized project."""
-    folder = Path(ras_obj.project_folder)
-    name = ras_obj.project_name
+    """Return (geometry number, plain-text geometry path) in the initialized project.
+
+    The geometry comes from project metadata (``geom_df``), not from a path
+    built from the project name. A numeric selector names a ``geom_df`` row;
+    a path selector must name the text (or HDF) of that row. A selector that
+    ``geom_df`` does not list, or lists more than once, raises ``ValueError``,
+    as does a recorded ``hdf_path`` other than ``<geometry text>.hdf``, which
+    the Rust route refuses too.
+    """
+    from ._preprocess_engine import _geometry_metadata_row, _metadata_paths, _recorded_hdf_mismatch
+
     if isinstance(geom, Path) or (isinstance(geom, str) and ("." in geom or os.sep in geom or "/" in geom)):
         g = Path(geom)
         text = g.name[:-4] if g.name.lower().endswith(".hdf") else g.name
         suffix = text.rsplit(".", 1)[-1]
         if not (suffix[:1].lower() == "g" and suffix[1:].isdigit()):
             raise ValueError(f"not a geometry file: {geom}")
-        return suffix[1:].zfill(2), folder / text
-    num = str(geom).strip().lower().removeprefix("g").zfill(2)
-    return num, folder / f"{name}.g{num}"
+        num = suffix[1:].zfill(2)
+    else:
+        num = str(geom).strip().lower().removeprefix("g").zfill(2)
+        text = None
+    row, reason = _geometry_metadata_row(ras_obj, num)
+    if row is None:
+        raise ValueError(f"geometry selector {geom!r}: {reason}")
+    meta_text, expected_hdf, recorded_hdf = _metadata_paths(row)
+    if not meta_text.name.lower().endswith(f".g{num}"):
+        raise ValueError(f"geometry selector {geom!r}: geom_df names {meta_text.name} for g{num}")
+    mismatch = _recorded_hdf_mismatch(meta_text, expected_hdf, recorded_hdf)
+    if mismatch:
+        raise ValueError(f"geometry selector {geom!r}: {mismatch}")
+    if text is not None and text.lower() != meta_text.name.lower():
+        raise ValueError(f"geometry selector {geom!r} does not match {meta_text.name}, the g{num} of geom_df")
+    return num, Path(ras_obj.project_folder) / meta_text.name
 
 
 def _plan_for_geom(ras_obj, geom_num: str, plan_number: Optional[str]) -> Optional[str]:
@@ -3517,7 +3695,8 @@ def validate_rust_equivalence(
         return report
     report.components = list(rust_report.get("components") or [])
     report.refused = rust_report.get("refused")
-    receipt = _write_component_bundle(rust_hdf, bundle, engine, require_supported_version=strict, timeout=timeout)
+    receipt = _write_component_bundle(rust_hdf, bundle, engine, require_supported_version=strict, timeout=timeout,
+                                      sort=options["sort"])
     Path(receipt["backup"]).unlink(missing_ok=True)
     report.notices = engine_notices(rust_report) or list(receipt.get("notices") or [])
     log_notices(report.notices, g_hdf.name)

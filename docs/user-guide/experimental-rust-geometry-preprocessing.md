@@ -1,18 +1,22 @@
 ---
 title: Experimental Rust Geometry Preprocessing
-description: Run the experimental Rust geometry preprocessor and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
+description: Run the experimental opt-in Rust geometry preprocessor (fast-preprocess) and prove its equivalence to native HEC-RAS 7.0.1 or 7.0.2 preprocessing on your own model with the built-in validation harness.
+social_image: assets/ras-commander-fast-preprocess_social.png
+social_image_alt: "RAS Commander Fast-Preprocess: Experimental Rust Geometry Preprocessor (Opt-In)"
 ---
 # Experimental Rust geometry preprocessing
 
-!!! warning "Experimental: qualify it on your model first"
-    The Rust geometry preprocessor is **experimental**. It is not a drop-in
-    replacement for native HEC-RAS preprocessing. Before any production use,
-    run `GeomPreprocessor.validate_rust_equivalence()` on your own model and
-    keep its report. That comparison is the preferred way to qualify the
-    experimental workflow. A result on one model, engine build or HEC-RAS
-    version does not qualify another. Equivalent property tables are not a
-    hydraulic review. The engine and every workflow on this page are
-    **not for regulatory use**.
+<p align="center"><img src="../../assets/ras-commander-fast-preprocess_logo.svg" alt="RAS Commander Fast-Preprocess: Experimental Rust Geometry Preprocessor (Opt-In)" width="450"></p>
+
+!!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
+    The Rust geometry preprocessor (`fast-preprocess`) is **experimental** and strictly
+    **opt-in** — native HEC-RAS remains the default geometry preprocessor. It is not a
+    drop-in replacement for native HEC-RAS preprocessing. Run
+    `GeomPreprocessor.validate_rust_equivalence()` on your own model and inspect its
+    report so you can decide whether its outputs are fit for your **research and
+    non-regulatory** uses. A result on one model, engine build, or HEC-RAS version does
+    not qualify another. Equivalent property tables are not a hydraulic review. The
+    engine and every workflow on this page are **not for regulatory use**.
 
 RAS Commander can run an external Rust engine, `ras-preprocess`, that
 computes the 2D flow-area property tables native HEC-RAS 7.0.1 and 7.0.2
@@ -430,7 +434,7 @@ All 50 tested `(model, thread)` runs were `100%` cross-thread byte-deterministic
   post-stage time). 1D-only models (`latweir_1d`: `23 ms` internal vs `8.72 s` natively) are
   single-threaded.
 - **Full tables, bottlenecks & case-set notes:** See
-  [Native Rust Engines — Geometry preprocessing engine](../native-engine.md#preprocess-thread-scaling)
+  [Native Rust Engines — Geometry preprocessing engine](../native-preprocess-engine.md#preprocess-thread-scaling)
   and the engine repository's
   [2026-12-04 thread-scaling benchmark](https://github.com/gpt-cmdr/ras-commander-fast-preprocess/blob/main/docs/benchmarks/2026-12-04-thread-scaling.md).
 
@@ -597,18 +601,60 @@ its state before the attempt; otherwise the call fails.
 `hecras_geometry_preprocessor_ran`. The engine choice and any fallback are logged
 at INFO; a refusal under `"rust"` is logged at ERROR.
 
-### Known limitations of the engine selector
+### Shared geometry, resumes and recovery
 
-- **The shared-geometry check is not a lock.** Before the write, every plan
-  whose plan file names the geometry must be idle. A native HEC-RAS run of
-  another plan on the same geometry that starts after the check, while the
-  engine writes, is not blocked. Do not start other plans on the same
-  geometry while Rust preprocessing runs.
-- **A rejected run still leaves a complete native result.** When a run fails
-  with `failure_stage="rust_preprocess_tables_recomputed"`, HEC-RAS
-  recomputed the tables itself and its plan HDF is a complete native result.
-  A later `compute_plan(..., skip_existing=True)` accepts that result. Use
-  `force_rerun=True` when the run must use the Rust tables.
+- **Geometry exclusion.** The Rust route holds an advisory lock on the
+  geometry, `<project>.ras-commander-g##.lock` beside the geometry text, from
+  the check that no plan on the geometry is running through the write-back.
+  `compute_plan()` holds it until its own launch. `RasCmdr.compute_plan()`,
+  `GeomPreprocessor.run_geometry_preprocessor()` and
+  `RasPreprocess.preprocess_plan()` hold the same lock until the HEC-RAS
+  process they launch is visible to that check. A launch waits for another
+  owner without a time limit, and logs the owner's name; `max_runtime` or
+  `max_wait` bounds the wait when you set it. Remote executors check the lock
+  before they stage a plan.
+- **Lock ownership.** The owner holds an operating-system byte-range lock, so
+  the lock also applies between computers that share a project folder, and the
+  operating system or file server releases it when the owner's process exits.
+  The lock file itself stays in the project folder, empty while no one holds
+  the lock. It does not block anything and does not need to be deleted. Where
+  the file system has no byte-range locks, `"rust"` fails, `"auto"` uses native
+  preprocessing, and native launches proceed with a warning.
+- **Limits of the lock.** The HEC-RAS GUI and other programs do not read it.
+  The check for running plans covers the local computer only: on a shared
+  folder, do not start Rust preprocessing while another computer runs a plan
+  on the same geometry.
+- **Resume after a rejected run.** `compute_plan()` fails with
+  `failure_stage="rust_preprocess_tables_recomputed"` when it cannot confirm
+  that HEC-RAS used the Rust tables. If HEC-RAS changed the tables or ran its
+  geometric preprocessor, it recomputed them, and the plan HDF was not computed
+  on the Rust tables. If the compute messages could not be read or the tables
+  could not be checked, the source of the tables is unknown. `failure_detail`
+  says which case applies. Each Rust run that reaches the post-run check
+  writes `<result>.ras-commander-preprocess.json`, which binds the outcome to the
+  result's SHA-256, modification time and size. A later
+  `compute_plan(..., skip_existing=True, preprocess_engine="rust")` reruns a
+  result whose record says HEC-RAS did not use the Rust tables. A result
+  without a record, or one that changed after its record was written, stays
+  eligible, and `"native"` and `"auto"` resumes are unchanged.
+- **Pre-attempt geometry backup.** `compute_plan(preprocess_engine="rust")`
+  keeps the writer's backup of the geometry HDF
+  (`<name>.<random>.pre-rust.bak`) until the post-run check proves HEC-RAS
+  used the Rust tables, then deletes it. A backup that cannot be deleted is
+  kept and reported, and the run still succeeds. When the run fails or is not
+  proved, the backup is kept, its path is in
+  `execution_details["preprocess_engine"]["geometry_backup"]` and
+  `failure_detail`, and it is never restored automatically.
+- **Geometry from project metadata.** The Rust write target is the geometry
+  HDF that `geom_df` records for the plan's live `Geom File=` reference. A
+  geometry that `geom_df` does not list (or lists twice), a recorded
+  `hdf_path` other than `<geometry text>.hdf`, or a different write target is
+  refused with reason `geometry-metadata-mismatch` (`"auto"` falls back to
+  native). The equivalence harness resolves geometry selectors the same way.
+- **Cleanup options.** With the Rust route, `run_geometry_preprocessor()`
+  honours `clear_messages` (stale compute messages of the plan are deleted
+  before the write) and treats `clear_geompre=True` as a native request:
+  `engine="rust"` raises `ValueError` and `"auto"` preprocesses natively.
 
 ### Plan run on the Rust tables, HEC-RAS 7.0.2 (2026-12-02)
 
@@ -742,6 +788,64 @@ now the default behavior.
 The label records the HEC-RAS version that created, or last fully rewrote,
 the geometry HDF. A RAS Mapper property-table recompute does not update it, so
 the label is not proof of which preprocessor last ran.
+
+### HEC-RAS 6.6 geometry
+
+A HEC-RAS 6.6 geometry HDF (`File Version` `HEC-RAS 6.6 ...`) does not store
+the face profiles (`Faces Profile Info`, `Faces Profile Values`) or
+`FacePoints Elevation`, which the engine computes for 7.0.x. The 2D writer
+skips each of these datasets that a 6.6 file lacks. It still validates the
+engine's values for them and never creates them. Two small HEC-RAS 6.6 2D
+models were checked against native 6.6. With `sort="legacy"`, the other 2D
+tables matched bitwise. The default `introsort` order left some face and cell
+tables different. A 6.6 write-back therefore requires `sort="legacy"`:
+
+```python
+result = GeomPreprocessor.compute_rust_experimental(
+    r"C:\Work\copy\Model66.g01.hdf",
+    out_path=r"C:\Work\copy\rust\Model66.g01.hdf",
+    sort="legacy",
+)
+print(result.writeback["hecras_66_writeback"])
+# {'profile': 'hecras-6.6-unstored-face-profiles', 'sort': 'legacy',
+#  'omitted_datasets': {'Perimeter 1': ['FacePoints Elevation',
+#                                       'Faces Profile Info', 'Faces Profile Values']}}
+```
+
+Each area's `writeback["areas"][area]["omitted_datasets"]` lists what was
+skipped, and one WARNING is logged. The write-back still fails closed and
+leaves the file unchanged in these cases:
+
+- the 6.6 bundle was computed with another sort (or `write_bundle()` was
+  called without `sort`);
+- any other dataset is missing;
+- the face profiles are missing from a file with any other label;
+- `require_supported_version=True` (6.6 is not a supported label; the usual
+  version warning still applies).
+
+Qualify each 6.6 model with `validate_rust_equivalence()` before you rely on
+the tables, and select native HEC-RAS 6.6 and the legacy sort explicitly:
+
+```python
+report = GeomPreprocessor.validate_rust_equivalence(
+    r"C:\Work\copy\Model66.prj",
+    "01",
+    work_dir=r"C:\Work\qualify66",
+    hecras_version="6.6",
+    sort="legacy",
+)
+```
+
+By default (`hecras_version=None`) the harness picks installed HEC-RAS 7.0.2
+or 7.0.1 and first converts the staged 6.6 geometry with that version (see
+below), so its report qualifies the converted 7.0.x model, not the original
+6.6 write-back. Running with another `hecras_version` than 7.0.1 or 7.0.2
+logs that it is unchecked.
+
+Every write-back into a 6.6-labeled file requires `sort="legacy"`, also when
+the file stores all three face-profile datasets (a property-table recompute
+can leave the 6.6 label in place). The engine's face profiles are validated
+(shape and finite values) before they are omitted.
 
 ### Native version in the harness
 

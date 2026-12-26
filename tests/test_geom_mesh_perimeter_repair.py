@@ -60,6 +60,12 @@ def repair_project(tmp_path, monkeypatch):
             group.create_dataset("Polygon Info", data=np.array([[0, len(ring), 0, 1]]))
             group.create_dataset("Polygon Parts", data=np.array([[0, len(ring)]]))
             group.create_dataset("Polygon Points", data=ring)
+            # HEC-RAS compiles the authored computation points as cell centers.
+            seeds = GeomStorage.get_2d_computation_points(path, "MainArea").geometry
+            if len(seeds):
+                group["MainArea/Cells Center Coordinate"][...] = np.column_stack(
+                    (seeds.x, seeds.y)
+                )
 
     compile_hdf()
     ras = SimpleNamespace(

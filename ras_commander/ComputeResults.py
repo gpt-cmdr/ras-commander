@@ -814,6 +814,8 @@ class PreprocessResult:
             ``bco_completepreprocess_writer_quiescent``, ``natural_completion``,
             ``full_result_copy``, ``completepreprocess_repair``, ``timeout``,
             ``solver_create_debug_event``, ``no_solver_child``, ``solver_create_debug_error``,
+            ``process_enumeration_unavailable`` (the process list stayed
+            unreadable; ``error`` starts with ``PROCESS_ENUMERATION_UNAVAILABLE``),
             or a blocking-condition identifier.
         full_result_copied: Whether a naturally completed ``p##.hdf`` supplied
             the temporary HDF fallback.

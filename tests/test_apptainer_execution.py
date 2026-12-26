@@ -400,6 +400,55 @@ def test_gridded_dss_dependency_rejects_directory_and_staging_collision(project)
         assert hdf[PRECIP].attrs["DSS Filename"] == source_reference
 
 
+def _stamp_source_times(paths):
+    """Give each file its own old modification time; return ``{path: mtime_ns}``."""
+    stamps = {}
+    for offset, path in enumerate(paths):
+        stamps[path] = 1_489_571_344_000_000_000 + offset * 1_000_000_000
+        os.utime(path, ns=(stamps[path], stamps[path]))
+    return stamps
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_render_job_keeps_source_modification_times(project, profile, tmp_path):
+    # HEC-RAS compares geometry, plan, and preprocessor-output mtimes. Every staged
+    # file here is rewritten after it is copied: line endings and the DSS output path
+    # in the b-file, line endings in the x-file, and the DSS rebinding and core-count
+    # attributes in the HDF.
+    rainfall = _configure_gridded_dss(project)
+    (project / "TEST.b08").write_bytes(
+        b"Write DSS File        =        T\r\nC:\\models\\TEST.dss\r\n")
+    (project / "TEST.x02").write_bytes(b"xdata\r\n")
+    sources = [project / name for name in ("TEST.p08.tmp.hdf", "TEST.b08", "TEST.x02")]
+    stamps = _stamp_source_times([*sources, rainfall])
+
+    job = RasApptainer.render_job(project, "TEST", 8, profile, tmp_path / "job")
+
+    inputs = job.job_directory / "inputs"
+    request = json.loads((job.job_directory / "job.json").read_text())["request"]
+    staged = {source: inputs / source.name for source in sources}
+    staged[rainfall] = inputs / request["gridded_dss_input"]["staged_name"]
+    for source in sources:
+        assert staged[source].read_bytes() != source.read_bytes(), source.name
+    for source, stamp in stamps.items():
+        assert staged[source].stat().st_mtime_ns == stamp, source.name
+        assert source.stat().st_mtime_ns == stamp, source.name
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_render_job_stages_writable_copies_of_read_only_sources(project, profile, tmp_path):
+    sources = [project / "TEST.p08.tmp.hdf", project / "TEST.b08"]
+    for source in sources:
+        source.chmod(0o444)
+    try:
+        job = RasApptainer.render_job(project, "TEST", 8, profile, tmp_path / "job")
+    finally:
+        for source in sources:
+            source.chmod(0o644)
+    for source in sources:
+        assert os.access(job.job_directory / "inputs" / source.name, os.W_OK), source.name
+
+
 @pytest.mark.synthetic_hdf_layout
 def test_windows_dss_output_path_is_rewritten_only_in_staged_flow(project, profile, tmp_path):
     source = project / "TEST.b08"

@@ -21,8 +21,12 @@ _FIXED = 4 << 20
 
 
 def validate_options(preserve_raw_geometry=False, *, method, allow_unqualified,
-                     bbox=None, polygon=None, polygon_layer=None, aoi_crs=None):
-    """Validate the explicit opt-in before engine/native execution."""
+                     bbox=None, polygon=None, polygon_layer=None, aoi_crs=None,
+                     crs_datum_realization="refuse"):
+    """Validate the explicit opt-ins before engine/native execution."""
+    from ._crs_realization import REFUSE, validate_policy
+    if validate_policy(crs_datum_realization) != REFUSE and method != "native_serial":
+        raise ValueError("crs_datum_realization applies only to method='native_serial'")
     if not isinstance(preserve_raw_geometry, bool):
         raise TypeError("preserve_raw_geometry must be a boolean")
     if not preserve_raw_geometry:
@@ -32,6 +36,9 @@ def validate_options(preserve_raw_geometry=False, *, method, allow_unqualified,
             "raw boundary diagnostics require native_serial and allow_unqualified=True")
     if any(value is not None for value in (bbox, polygon, polygon_layer, aoi_crs)):
         raise FimUnsupportedError("raw boundary diagnostics require full extent without AOI options")
+    if crs_datum_realization != REFUSE:
+        # Raw artifacts keep the engine's bytes, and with them the terrain CRS label.
+        raise FimUnsupportedError("raw boundary diagnostics do not support crs_datum_realization")
     return True
 
 

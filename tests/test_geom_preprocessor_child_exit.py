@@ -135,13 +135,34 @@ def test_nonzero_exit_still_fails_the_completion_wait(monkeypatch, release):
 
 
 @windows_only
-def test_child_gone_before_its_handle_opens_is_unverified_not_success(monkeypatch, release):
-    child = _orphan(0, release)
-    release.touch()
-    stop = time.monotonic() + 60
-    while psutil.pid_exists(child.pid):
-        assert time.monotonic() < stop
-        time.sleep(0.02)
+def test_exited_child_held_by_another_handle_reports_its_exit_code(release):
+    """An exited process stays openable while any process holds a handle to it."""
+    child = _orphan(7, release)
+    other = _NativeExitHandle.open(child.pid, child.create_time())
+    try:
+        release.touch()
+        assert other.wait(60) == (7, False)
+        # Windows can list the PID for a moment after the exit is signalled.
+        stop = time.monotonic() + 60
+        while psutil.pid_exists(child.pid):
+            assert time.monotonic() < stop, "exited child is still listed"
+            time.sleep(0.02)
+        record = _finish(GP._watch_preprocess_child(child, time.monotonic() + 60))
+    finally:
+        other.close()
+    assert record["error"] is None
+    assert record["exit_code"] == 7
+
+
+@windows_only
+def test_child_gone_before_its_handle_opens_is_unverified_not_success(monkeypatch):
+    # A PID that was never assigned takes the same OpenProcess failure as a
+    # child whose process object is gone. A real exited child is not reliable
+    # here: ``psutil.pid_exists`` turns False at exit, but OpenProcess still
+    # succeeds while another process (antivirus, for example) holds a handle.
+    child = _FakeChild()
+    child.pid = 2147483644
+    assert not psutil.pid_exists(child.pid)
     record = GP._watch_preprocess_child(child, time.monotonic() + 60)
     assert record["finished"] and record["exit_code"] is None
     assert "exit status unobservable" in record["error"]

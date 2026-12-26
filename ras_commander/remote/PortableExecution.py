@@ -804,6 +804,57 @@ def _legacy_volume_accounting(legacy: dict) -> tuple[Union[dict, None], list[str
     return attributes, net_terms
 
 
+_WEIR_RAISE_PATTERN = re.compile(
+    r"The weir was raised a maximum of:\s*(?P<amount>{0})\s+at station:\s*(?P<station>{0})".format(
+        r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?"
+    ),
+    re.IGNORECASE,
+)
+
+
+def _native_geometry_adjustment_diagnostics(messages: str, diagnostics: dict) -> dict:
+    """Add weir elevations that HEC-RAS raised by itself to the diagnostics.
+
+    HEC-RAS can raise a weir to the minimum elevation of the connected 2D cells
+    and continue. The run then uses geometry that differs from the authored
+    weir, so each raise counts as a warning. Amounts and stations stay in model
+    units. ``connection_context`` is the most recent SA/2D connection heading.
+    Completion and error fields are not changed.
+    """
+    connection = None
+    adjustments = []
+    for line_number, line in enumerate(messages.splitlines(), 1):
+        heading = re.search(r"The SA 2D Connection at\s+(.+?)\s*$", line, re.IGNORECASE)
+        if heading:
+            connection = heading.group(1)
+        raised = _WEIR_RAISE_PATTERN.search(line)
+        if raised:
+            adjustments.append({
+                "reason_code": "NATIVE_STRUCTURE_ELEVATION_AUTOMATICALLY_RAISED",
+                "connection_context": connection,
+                "maximum_raise_model_units": float(raised["amount"]),
+                "station_model_units": float(raised["station"]),
+                "line_number": line_number,
+                "native_message": line.strip(),
+            })
+    result = dict(diagnostics)
+    if adjustments:
+        # A raise inside a labeled HEC-RAS warning is already counted once.
+        counted = {
+            text
+            for item in diagnostics.get("diagnostics", [])
+            for text in (item["message"], *item.get("details", []))
+        }
+        new = sum(item["native_message"] not in counted for item in adjustments)
+        result.update(
+            native_geometry_adjustments=adjustments,
+            engineering_review_required=True,
+            has_warnings=True,
+            warning_count=int(diagnostics.get("warning_count", 0)) + new,
+        )
+    return result
+
+
 def validate_unsteady_results(
     hdf_path: Union[str, Path],
     flow_path: Union[str, Path],
@@ -1082,6 +1133,8 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     for ``.f##`` and ``validate_unsteady_results`` for ``.u##``. The plan type,
     flow file, and validator are recorded in the receipt's
     ``compute_diagnostics["plan"]``. Any other flow file fails the receipt.
+    ``compute_diagnostics["native_geometry_adjustments"]`` lists weirs that
+    HEC-RAS raised during the run, when there are any.
     ``compute_diagnostics["ras_commander_version"]`` records the ras-commander
     version that ran the request.
 
@@ -1230,7 +1283,9 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
         )
         if hdf_path.is_file() and hdf_path.stat().st_size > 0:
             messages = HdfResultsPlan.get_compute_messages_hdf_only(hdf_path) or ""
-            diagnostics = ResultsParser.parse_compute_messages(messages)
+            diagnostics = _native_geometry_adjustment_diagnostics(
+                messages, ResultsParser.parse_compute_messages(messages)
+            )
             result_hdf_digest = sha256_file(hdf_path)
             fresh_result_evidence = {
                 "passed": True,

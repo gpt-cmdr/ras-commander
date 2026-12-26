@@ -233,6 +233,15 @@ command fails without a trustworthy job ID, reconcile the allocation on the
 cluster before submitting again. Do not treat a transport error as proof that
 Slurm never accepted the job.
 
+### Weirs raised by HEC-RAS
+
+HEC-RAS can raise a weir to the minimum elevation of the connected 2D cells and
+continue the run. The receipt lists each raise in
+`compute_diagnostics["native_geometry_adjustments"]` with the amount, the station
+and the native message, in model units, and sets `engineering_review_required`.
+Each raise counts as a warning. It does not fail the run, so compare the authored
+weir with the terrain before accepting the results.
+
 ## Troubleshooting
 
 | Symptom | Check and next action |

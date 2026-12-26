@@ -30,6 +30,10 @@ Key Methods:
         - get_dataset_info(): Explore HDF structure
         - get_polylines_from_parts(): Extract geometric polylines
 
+    Comparison:
+        - fingerprint_model_inputs(): Hash compiled model inputs of one file
+        - compare_geometry_hdfs(): Compare two compiled geometry HDFs
+
 Example:
     ```python
     from ras_commander import HdfBase
@@ -43,7 +47,7 @@ from datetime import datetime, timedelta
 import h5py
 import numpy as np
 import pandas as pd
-from typing import TYPE_CHECKING, List, Tuple, Union, Optional, Dict, Any
+from typing import TYPE_CHECKING, Iterable, List, Mapping, Tuple, Union, Optional, Dict, Any
 from pathlib import Path
 import logging
 
@@ -54,6 +58,7 @@ from ..LoggingConfig import setup_logging, get_logger
 
 if TYPE_CHECKING:
     from shapely.geometry import LineString
+    from ._geometry_compare import GeometryHdfComparison
 
 logger = get_logger(__name__)
 _missing_projection_warning_paths: set[str] = set()
@@ -115,6 +120,78 @@ class HdfBase:
             raise ValueError("groups must be distinct and must not overlap")
         from ._fingerprint import fingerprint_model_inputs
         return fingerprint_model_inputs(Path(hdf_path), normalized, block_bytes)
+
+    @staticmethod
+    @log_call
+    def compare_geometry_hdfs(
+        first_hdf: Union[str, Path],
+        second_hdf: Union[str, Path],
+        *,
+        ignore_attributes: Iterable[str] = ("Geometry Time",),
+        tolerance: Union[None, float, Mapping[str, float]] = None,
+        block_bytes: int = 16777216,
+    ) -> 'GeometryHdfComparison':
+        """Compare two compiled geometry HDFs and report the first difference.
+
+        Compares every group, dataset, attribute and link in both files (1D, 2D,
+        structures and pipe networks), in path order, and stops at the first
+        difference. Both files are opened read-only.
+
+        Missing items, different types and different shapes are differences,
+        even when the values would agree. Values must be equal; NaN equals NaN,
+        and 0.0 equals -0.0. Strings are compared with their type, length and
+        encoding. Byte order, compound padding, chunking, compression and
+        timestamps of the files themselves are not compared.
+
+        Equivalence is a statement about file contents. It does not show that
+        the two files give the same hydraulic results in HEC-RAS.
+
+        Args:
+            first_hdf: First compiled geometry HDF (``.g##.hdf``).
+            second_hdf: Second compiled geometry HDF.
+            ignore_attributes: Exact attribute names to ignore wherever they
+                occur. The default ignores ``Geometry Time``, which HEC-RAS
+                rewrites on each compile. Pass ``()`` to ignore nothing. Every
+                ignored attribute found is listed in ``ignored`` with its
+                state and both values.
+            tolerance: Absolute tolerance for floating-point dataset values, in
+                the dataset's units. ``None`` (default) requires equal values.
+                A mapping is looked up by dataset path, then dataset name, then
+                ``"*"``. Integers, strings and attributes are always exact.
+                Datasets accepted only by the tolerance are listed in
+                ``within_tolerance``.
+            block_bytes: Approximate size of each block read from a dataset.
+
+        Returns:
+            GeometryHdfComparison: True in a boolean context when equivalent.
+            ``first_difference`` gives the kind, path, attribute or compound
+            field, array index and both values; ``str()`` gives one line.
+            ``identical`` is true only when equivalence did not depend on the
+            ignore list, the tolerance, or an external link that was not read.
+            ``to_dict()`` returns a JSON-safe record.
+
+        Raises:
+            FileNotFoundError: A file does not exist.
+            OSError: A file cannot be read as HDF5.
+            TypeError: ``ignore_attributes`` is not an iterable of names, or a
+                file holds HDF region references.
+            ValueError: A file has no ``Geometry`` group, ``tolerance`` is
+                negative or not finite, or ``block_bytes`` is not positive.
+
+        Example:
+            >>> result = HdfBase.compare_geometry_hdfs("base.g01.hdf", "rerun.g01.hdf")
+            >>> if not result:
+            ...     print(result.first_difference)
+        """
+        from ._geometry_compare import compare_geometry_hdfs
+
+        return compare_geometry_hdfs(
+            Path(first_hdf),
+            Path(second_hdf),
+            ignore_attributes=ignore_attributes,
+            tolerance=tolerance,
+            block_bytes=block_bytes,
+        )
 
     @staticmethod
     @standardize_input(file_type='plan_hdf')

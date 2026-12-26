@@ -467,6 +467,58 @@ def test_versioned_executable_is_authoritative_within_result_family(
     assert infer_execution_result_format(execution_engine) == "hdf"
 
 
+@pytest.mark.parametrize(
+    ("folders", "expected"),
+    [
+        # Installed layouts: the version is the folder that holds Ras.exe.
+        ("HEC/HEC-RAS/4.1.0", "legacy"),
+        ("HEC/HEC-RAS/5.0.7", "hdf"),
+        ("HEC/HEC-RAS/6.6", "hdf"),
+        ("HEC/HEC-RAS/6.7 Beta 5", "hdf"),
+        # Copied runtimes may decorate their own folder name.
+        ("runtimes/HEC-RAS 4.1", "legacy"),
+        # Nested below a version folder.
+        ("HEC/HEC-RAS/6.6/x64", "hdf"),
+        ("HEC/HEC-RAS/6.7 Beta 5/x64", "hdf"),
+        # The nearest version folder wins over an unrelated one above it.
+        ("tools/2.1/HEC-RAS/6.6", "hdf"),
+        ("tools/2.1/HEC-RAS/6.6/x64", "hdf"),
+        ("tools/6.6/HEC-RAS/4.1.0/bin", "legacy"),
+    ],
+)
+def test_execution_format_reads_version_from_install_folder(
+    folders: str, expected: str
+) -> None:
+    executable = Path("root", "tmp-0.2.5", folders, "Ras.exe")
+    for configured in (None, str(executable)):
+        engine = SimpleNamespace(ras_version=configured, ras_exe_path=executable)
+        assert infer_execution_result_format(engine) == expected
+
+
+@pytest.mark.parametrize(
+    "ancestor", ["tmp-0.2.5", "tmp-final-0.2.5-h", "hecras-0.2.5", "v2.1-tools", "2024"]
+)
+@pytest.mark.parametrize(("configured", "expected"), [("6.6", "hdf"), ("4.10", "legacy")])
+def test_version_like_ancestor_folder_does_not_override_configured_version(
+    ancestor: str, configured: str, expected: str
+) -> None:
+    # Issue #793: "tmp-0.2.5" above an unversioned folder read as HEC-RAS 0.2.5.
+    engine = SimpleNamespace(
+        ras_version=configured,
+        ras_exe_path=Path("root", ancestor, "runtime", "Ras.exe"),
+    )
+    assert infer_execution_result_format(engine) == expected
+
+
+def test_execution_format_fails_closed_for_an_unversioned_executable_path() -> None:
+    # init_ras_project(folder, "<path>/Ras.exe") keeps the path as ras_version.
+    executable = Path("root", "hecras-0.2.5", "runtime", "Ras.exe")
+    for configured in (None, str(executable)):
+        engine = SimpleNamespace(ras_version=configured, ras_exe_path=executable)
+        with pytest.raises(ValueError, match="Could not determine"):
+            infer_execution_result_format(engine)
+
+
 def test_compute_skip_existing_is_read_only_for_single_hdf(
     tmp_path: Path,
     monkeypatch,

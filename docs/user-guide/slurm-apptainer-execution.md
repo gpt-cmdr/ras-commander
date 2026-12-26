@@ -355,6 +355,7 @@ rendered request's engine, policy and image.
   hashes and the staged hashes are both recorded in `job.json`). If `Write DSS File = T` is
   followed by a Windows-absolute DSS path, the staged `.b` copy rewrites that path to the relative
   `<project>.dss`; the original is untouched and the request and receipt record the rewrite.
+  Every staged input keeps its source modification time, including the copies that staging edits.
 - Copy-back goes to `out/<jobid>.partial`, is hash-verified, then renamed. Scratch is kept when the
   job fails and removed only after a verified success.
 - The staged HDF core attributes (`1D Cores`, `2D Cores (per mesh)`) are rewritten to `num_cores`;

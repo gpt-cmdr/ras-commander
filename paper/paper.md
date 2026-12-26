@@ -92,9 +92,10 @@ installation selects `ras-commander-fast-hdf` on supported CPython
 platforms. Automatic HDF5 reads use the native reader where eligible and
 fall back to h5py for unsupported or failed reads. `RasFim` uses
 `ras-commander-fast-map` as an optional mapping dependency for depth and
-water surface elevation rasters. In `RasDss`, the optional
+water surface elevation rasters. In `RasDss`, the
 `ras-commander-fast-dss` backend reads and writes supported DSS6 and DSS7
-records without a JVM. Java remains the default DSS backend.
+records without a JVM and is the default where it is installed; the Java
+backend remains selectable.
 
 HEC-RAS supplies the default meshing, geometry preprocessing, and hydraulic
 computation. `RasEngineQualification` compares the opt-in

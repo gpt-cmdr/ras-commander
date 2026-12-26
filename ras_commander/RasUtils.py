@@ -236,21 +236,29 @@ class RasUtils:
         contents: list[str],
     ) -> set[str]:
         """
-        Ignore function for shutil.copytree that skips Windows reserved device names.
+        Ignore function for shutil.copytree that skips Windows reserved device names
+        and RAS Commander geometry lock files.
 
         Windows lists virtual device names (NUL, CON, PRN, etc.) in directory
         listings even though they are not real files. shutil.copytree fails
-        when it tries to copy them. This function filters them out.
+        when it tries to copy them. This function filters them out. Geometry
+        lock files (``<project>.ras-commander-g##.lock``) describe the source
+        folder, so a copied project starts without them.
 
         Parameters:
             directory: The directory being copied (provided by copytree)
             contents: List of names in the directory (provided by copytree)
 
         Returns:
-            set: Names to ignore (Windows reserved device names)
+            set: Names to ignore (reserved device names and geometry lock files)
         """
+        from ._geometry_exclusion import is_geometry_lock_file
+
         ignored = set()
         for name in contents:
+            if is_geometry_lock_file(name):
+                ignored.add(name)
+                continue
             stem = Path(name).stem.upper()
             if stem in RasUtils._WINDOWS_RESERVED_NAMES:
                 logger.debug(f"Skipping Windows reserved name: {name} in {directory}")

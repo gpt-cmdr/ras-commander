@@ -29,7 +29,7 @@ from .RasNetworkConflation import (
     NetworkEdgeCoverageResult,
     RasNetworkConflation,
 )
-from .RasPrj import RasPrj
+from .RasPrj import RasPrj, _inherit_ras_version
 from ._ras_text import _write_ras_text
 
 
@@ -1100,6 +1100,7 @@ class RasBreakout1D:
             load_results_summary=False,
             load_hdf_metadata=False,
         )
+        _inherit_ras_version(destination_ras, template_source.ras_object)
         validation = RasBreakout1D._validate_multi_source_assembly(
             destination_ras,
             station_map_gdf=assembly["station_map_gdf"],
@@ -1655,6 +1656,7 @@ class RasBreakout1D:
             load_results_summary=False,
             load_hdf_metadata=False,
         )
+        _inherit_ras_version(destination_ras, source_ras)
 
         validation = RasBreakout1D.validate(
             source_ras,

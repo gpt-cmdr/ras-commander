@@ -9,7 +9,7 @@ See [Example Projects](example-projects.md) for the CRS-valid source catalog and
 !!! tip "New here? Start with the 100s."
     Run **100 → 101 → 110** for the core initialize → inspect → execute loop, then branch into the series that matches your work: **200s** geometry & calibration, **300s** unsteady & DSS, **400s** HDF results, **900s** data integration & forecasting.
 
-*147 notebooks indexed - 136 with runtime data, 11 without.*
+*148 notebooks indexed - 137 with runtime data, 11 without.*
 
 ## Selected Workflow Contracts
 
@@ -46,6 +46,18 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
     | Contract | Scope |
     | --- | --- |
     | Evidence scope | Saved outputs demonstrate model inspection and sampling only; no hydraulic ensemble or uncertainty estimate was computed. |
+
+??? info "118 - Repeat an Unsteady Run from Compiled Inputs"
+
+    [Open notebook](../notebooks/118_precompiled_unsteady_runs.md)
+
+    | Contract | Scope |
+    | --- | --- |
+    | Inputs | Clear-water unsteady plan prepared with Windows HEC-RAS 7.0.2 |
+    | Operations | Capture the compiled plan inputs; Run the unsteady solver from compiled inputs; Compare solver-only and normal results |
+    | Outputs | Plan HDF with unsteady solver output; Dataset comparison table |
+    | Runtime requirements | Windows with HEC-RAS 7.0.2 and accepted terms |
+    | Evidence scope | Saved outputs compare Muncie plan 04 at one core with HEC-RAS 7.0.2; other plans were not compared. |
 
 ??? info "207 - Reference Lines and Points for 2D Calibration"
 
@@ -320,6 +332,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [115 - Real-Time Execution Monitoring with Callbacks](../notebooks/115_real_time_execution_monitoring.md)<br>This notebook demonstrates how to use execution callbacks for real-time monitoring of HEC-RAS plan execution. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/115_real_time_execution_monitoring.ipynb) | 1.4 min |
 | [116 - HDF Output Options Read Benchmark](../notebooks/116_hdf_output_options_benchmark.md)<br>Use the `BaldEagleCrkMulti2D` example project and plan `06` to compare HDF write settings by measuring ras-commander HDF read performance after the plans have been computed. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/116_hdf_output_options_benchmark.ipynb) | 13.8 min |
 | [117 - Monte Carlo Preparation and Ensemble Workflow](../notebooks/117_monte_carlo_uncertainty.md)<br>Inspect a real model and generate parameter samples; retain an unexecuted ensemble recipe with explicit convergence and failure-handling requirements. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/117_monte_carlo_uncertainty.ipynb) | 10.4 min |
+| [118 - Repeat an Unsteady Run from Compiled Inputs](../notebooks/118_precompiled_unsteady_runs.md)<br>Capture one compiled HEC-RAS 7.0.2 unsteady bundle, solve it twice with compute_plan_precompiled(), and compare the solver-only results with a normal run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/118_precompiled_unsteady_runs.ipynb) | 3.6 min |
 | [120 - Win32COM Automation](../notebooks/120_automating_ras_with_win32com.md)<br>Demonstrate Windows HEC-RAS GUI automation helpers for dialogs, RAS Mapper, and stored-map workflows that require an interactive desktop. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/120_automating_ras_with_win32com.ipynb) | 13 s |
 | [121 - HECRASController Profiles](../notebooks/121_legacy_hecrascontroller_and_rascontrol.md)<br>Use the Windows HECRASController through RasControl to execute configured legacy plans and extract steady profiles or unsteady time series. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/121_legacy_hecrascontroller_and_rascontrol.ipynb) | 2.2 min |
 | [122 - RASMapper Spatial Review](../notebooks/122_rasmapper_spatial_review.md)<br>Inspect RAS Mapper layer inventories, control map views and visibility, and capture screenshots and spatial review packages. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/122_rasmapper_spatial_review.ipynb) | 1.1 min |

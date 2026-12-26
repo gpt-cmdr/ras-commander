@@ -26,6 +26,9 @@ Semantics (identical for both backends):
 - Ties keep the first row. Indices are row positions, not times.
 - ``threshold`` is finite, rounded to ``float32`` and inclusive
   (``value >= threshold``). Counts are samples, not durations.
+- ``magnitude=True`` reduces ``abs(value)``: the absolute value of each
+  ``float32`` sample is taken before any offset, clipping or threshold (signed
+  series such as face velocity). Needs engine 0.5.2 natively.
 """
 
 from __future__ import annotations
@@ -112,7 +115,8 @@ def _check_shape(dataset):
 @log_call
 @_one_read
 def native_temporal_reduce(dataset, offset=None, *, threshold=None, backend="auto",
-                           threads=None, max_block_bytes=_DEFAULT_BLOCK_BYTES, parallel=True):
+                           threads=None, max_block_bytes=_DEFAULT_BLOCK_BYTES, parallel=True,
+                           magnitude=False):
     """Run the native reduction, or return ``None`` where policy permits Python.
 
     Returns ``None`` in Python mode, or in auto mode when the extension or this
@@ -140,10 +144,14 @@ def native_temporal_reduce(dataset, offset=None, *, threshold=None, backend="aut
     offset = _offset(dataset, offset)
     if max_block_bytes <= 0:
         raise ValueError("max_block_bytes must be positive")
+    # Only pass ``magnitude`` when requested, so signed calls keep working on
+    # extensions that predate it; an older extension refuses magnitude=True.
+    extra = {"magnitude": True} if magnitude else {}
     try:
         raw = module.temporal_reduce(
             os.fsdecode(dataset.file.filename), dataset.name, offset=offset,
             threshold=threshold, max_block_bytes=int(max_block_bytes), threads=threads, parallel=parallel,
+            **extra,
         )
     except Exception as exc:
         if mode == "auto":
@@ -185,7 +193,7 @@ def native_temporal_reduce(dataset, offset=None, *, threshold=None, backend="aut
         raise FastHdfError(f"Native reduction returned a malformed result for {dataset.name}: {exc}") from exc
 
 
-def _python_reduce(dataset, offset, threshold, max_block_bytes):
+def _python_reduce(dataset, offset, threshold, max_block_bytes, magnitude=False):
     started = perf_counter()
     times, elements = dataset.shape
     maximum = np.full(elements, np.nan, dtype=np.float32)
@@ -199,6 +207,8 @@ def _python_reduce(dataset, offset, threshold, max_block_bytes):
     rows = max(1, int(max_block_bytes) // max(1, elements * dataset.dtype.itemsize))
     for start in range(0, times if elements else 0, rows):
         values = np.array(dataset[start:start + rows, :], dtype=np.float32, copy=True)
+        if magnitude:
+            np.abs(values, out=values)
         if offset is not None:
             np.subtract(values, offset[np.newaxis, :], out=values)
         finite = np.isfinite(values)
@@ -239,16 +249,19 @@ def _python_reduce(dataset, offset, threshold, max_block_bytes):
 
 @log_call
 def temporal_reduce(dataset, offset=None, *, threshold=None, backend="auto", threads=None,
-                    max_block_bytes=_DEFAULT_BLOCK_BYTES, parallel=True) -> TemporalReduction:
+                    max_block_bytes=_DEFAULT_BLOCK_BYTES, parallel=True,
+                    magnitude=False) -> TemporalReduction:
     """Reduce a ``(time, element)`` dataset with the module semantics."""
     _check_shape(dataset)
     result = native_temporal_reduce(dataset, offset, threshold=threshold, backend=backend,
-                                    threads=threads, max_block_bytes=max_block_bytes, parallel=parallel)
+                                    threads=threads, max_block_bytes=max_block_bytes, parallel=parallel,
+                                    magnitude=magnitude)
     if result is not None:
         return result
     if max_block_bytes <= 0:
         raise ValueError("max_block_bytes must be positive")
-    return _python_reduce(dataset, _offset(dataset, offset), _threshold(threshold), max_block_bytes)
+    return _python_reduce(dataset, _offset(dataset, offset), _threshold(threshold), max_block_bytes,
+                          magnitude=bool(magnitude))
 
 
 def _epoch_ms(value) -> int:

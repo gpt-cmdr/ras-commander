@@ -448,10 +448,12 @@ def _validate_current_plan(project_file: Path, ras_object: RasPrj) -> str:
 
 
 def _parse_ras_time(value: str) -> Optional[datetime]:
-    match = re.fullmatch(r"(\d{1,2}[A-Za-z]{3}\d{4}),(\d{4})", value.strip())
+    # HEC-RAS writes HHMM (0000, 2400) or, in some versions, HH:MM (00:00, 24:00).
+    match = re.fullmatch(r"(\d{1,2}[A-Za-z]{3}\d{4}),(\d{2}):?(\d{2})", value.strip())
     if not match:
         return None
-    date_text, time_text = match.groups()
+    date_text, hh, mm = match.groups()
+    time_text = hh + mm
     hours, minutes = int(time_text[:2]), int(time_text[2:])
     try:
         parsed = datetime.strptime(date_text.title(), "%d%b%Y").replace(tzinfo=timezone.utc)

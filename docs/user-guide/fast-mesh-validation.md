@@ -10,7 +10,7 @@ official HEC software. HEC-RAS stays RAS Commander's default mesh engine. This p
 shows how to prove, on your own project, that fast-mesh reproduces HEC-RAS 7.0.1's
 mesh. It also covers saving an approval so that `engine="auto"` uses fast-mesh, and
 reporting a gap when the engines differ. The engine itself is described in
-[Mesh engine (fast-mesh)](../native-engine.md#mesh-engine).
+[Mesh engine (fast-mesh)](../native-mesh-engine.md).
 
 ## Prerequisites
 

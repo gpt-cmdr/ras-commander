@@ -1155,8 +1155,19 @@ def _spawn_watchdog(parent_pid: int, ras_pid: int, ras_create_time: float,
                 return _WatchdogIdentity(int(proc.pid), None, None)
             if state != 'exact':
                 return _WatchdogIdentity(int(proc.pid), None, None)
-            deadline = time.monotonic() + 5.0
+            # Interpreter startup can take many seconds on a loaded host, so
+            # wait for the worker to publish or exit. The caller's runtime
+            # limit is the only time bound.
+            deadline = time.monotonic() + max_runtime
             while not identity_file.is_file():
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    if identity_file.is_file():
+                        break  # Published between the two checks.
+                    raise RuntimeError(
+                        "watchdog worker exited with status "
+                        f"{exit_code} before publishing its identity"
+                    )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("watchdog worker identity handshake timed out")

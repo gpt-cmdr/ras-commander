@@ -26,6 +26,7 @@ def _write_geom_hdf(
     )
 
     with h5py.File(path, "w") as hdf:
+        hdf.attrs["Units System"] = "US Customary"
         hdf.create_dataset("Geometry/2D Flow Areas/Attributes", data=attrs_data)
         for name, (xmin, ymin, xmax, ymax) in mesh_specs:
             perimeter = np.array(

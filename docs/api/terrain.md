@@ -592,7 +592,13 @@ was found.
 `Length`, `Slope`, `DSContArea` (DEM units squared) and `contributing_area_sqmi`.
 Each LineString starts at the link outlet. `catchments` (schema
 `taudem_catchments`) is the polygonized StreamNet watershed grid. The DEM must
-be in a projected CRS with square, north-up cells; geographic DEMs are refused.
+be in a projected CRS with square, north-up cells; geographic DEMs are refused,
+and so are DEMs in a CRS that distorts area where they lie, such as Web Mercator
+away from the equator (see
+[Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes)). That
+check samples nine points of the DEM and accepts up to 2% difference from ground
+area, so accepted drainage areas can still be off by about that much, and places
+between the points are not checked.
 `cell_size` resamples the DEM (average) before delineation, which keeps
 HUC-scale runs tractable: the Salt Draw (HUC-8 13070004) 10 ft terrain at
 `cell_size=100` delineated 3,204 links in 18 s on a workstation.

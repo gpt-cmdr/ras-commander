@@ -81,6 +81,8 @@ _LAZY_EXPORTS = {
 _LAZY_EXPORTS["HdfResultView"] = (".HdfResultView", "HdfResultView")
 for _name in ("HdfSlim", "HdfSlimPolicy", "HdfSlimError"):
     _LAZY_EXPORTS[_name] = (".HdfSlim", _name)
+for _name in ("GeometryHdfComparison", "GeometryHdfDifference"):
+    _LAZY_EXPORTS[_name] = ("._geometry_compare", _name)
 _LAZY_EXPORTS["MeshCellPolygonError"] = (".HdfMesh", "MeshCellPolygonError")
 _LAZY_EXPORTS["MeshSeriesAvailabilityError"] = (".HdfResultsMesh", "MeshSeriesAvailabilityError")
 _LAZY_EXPORTS["MeshResultsSubset"] = ("._results_subset", "MeshResultsSubset")
@@ -131,6 +133,7 @@ sys.modules[__name__].__class__ = _LazyHdfModule
 __all__ = [
     # Core
     'HdfBase', 'HdfCompletion', 'HdfUtils', 'HdfPlan',
+    'GeometryHdfComparison', 'GeometryHdfDifference',
     # Geometry
     'HdfMesh', 'MeshCellPolygonError', 'HdfXsec', 'HdfBndry', 'HdfStruc', 'HdfStorageArea', 'HdfStruc1D', 'HdfHydraulicTables',
     # Results

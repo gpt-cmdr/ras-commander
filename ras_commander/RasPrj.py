@@ -2715,6 +2715,19 @@ def _copied_prj_init_kwargs(target_folder, source_prj_file):
     return {"prj_file": prj_file} if prj_file is not None else {}
 
 
+def _inherit_ras_version(copied_ras, source_ras):
+    """
+    Carry the source project's ``ras_version`` label to its copied project.
+
+    ``initialize()`` takes only the executable path, so a copy opened with it
+    has no ``ras_version``. Call this right after opening a copy that uses the
+    source project's own ``ras_exe_path``.
+    """
+    version = getattr(source_ras, "ras_version", None)
+    if version:
+        copied_ras.ras_version = version
+
+
 ras = RasPrj()
 
 # END OF CLASS DEFINITION

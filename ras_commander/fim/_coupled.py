@@ -16,7 +16,7 @@ from ..Decorators import log_call
 from .errors import FimUnsupportedError, FimEngineError
 from . import _native_grid
 from ._source_crs import source_crs, describe_crs
-from ._one_d import (digest, write_json, _profile_selection, canonical_arrays,
+from ._one_d import (_model_crs, digest, write_json, _profile_selection, canonical_arrays,
                      _plan_delivery_aoi, METHOD_ID as XS_METHOD_ID,
                      REQUEST_SCHEMA as XS_SCHEMA, STORAGE_METHOD_ID, STORAGE_SCHEMA,
                      COMPOSITION_METHOD_ID as STORAGE_COMPOSITION_METHOD_ID,
@@ -602,10 +602,10 @@ class FimPreparedCoupledModel:
                         or source_crs(terrain.crs) != declared_crs):
                     raise ValueError("grid or CRS differs from bound terrain")
                 terrain_definition = describe_crs(terrain.crs)
-            model_definition = HdfBase.get_projection(receipt["source_hdf"])
+            expected_crs, model_definition = _model_crs(receipt["source_hdf"], declared_crs, receipt.get("crs_relabel"))
             if (not declared_crs.is_projected
                     or any(abs(axis.unit_conversion_factor - 1200/3937) > 1e-12 for axis in declared_crs.axis_info[:2])
-                    or declared_crs != source_crs(model_definition)):
+                    or declared_crs != expected_crs):
                 raise ValueError("CRS differs from bound source model")
             if "crs_provenance" in receipt and receipt["crs_provenance"] != {
                     "policy": "bound-source-identity/1", "model": describe_crs(model_definition),
@@ -639,7 +639,8 @@ class FimPreparedCoupledModel:
 
 def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=None,
                         allow_unqualified=False, max_working_mib=1024, engine_path=None, threads=1,
-                        grid_contract=None, storage_overlap="refuse", invalid_cells=None):
+                        grid_contract=None, storage_overlap="refuse", invalid_cells=None,
+                        _crs_relabel=None):
     invalid_cells = _coupled_invalid_cells(invalid_cells)
     import rasterio
     from pyproj.exceptions import CRSError
@@ -672,8 +673,12 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
         if geometry_path is not None:
             metadata_sources[str(geometry_path)] = _source_identity(geometry_path)
         try:
-            model_definition = HdfBase.get_projection(hdf)
-            crs = source_crs(model_definition)
+            if _crs_relabel is None:
+                model_definition = HdfBase.get_projection(hdf)
+                crs = source_crs(model_definition)
+            else:
+                # Approved by the boundary route: coordinates stay as stored.
+                model_definition, crs = _crs_relabel.model_definition, _crs_relabel.terrain_crs
         except CRSError as exc:
             raise FimUnsupportedError("model has no valid projected CRS") from exc
         if not crs.is_projected or any(abs(a.unit_conversion_factor-1200/3937) > 1e-12 for a in crs.axis_info[:2]):
@@ -782,6 +787,7 @@ def prepare_coupled_model(hdf_path, terrain_path, output_folder, *, profiles=Non
                    "stored_profile_names": data["stored_profile_names"],
                    "source_hdf": str(hdf), "terrain": str(terrain), "grid": grid,
                    "crs_provenance": crs_provenance,
+                   **({"crs_relabel": _crs_relabel.record} if _crs_relabel is not None else {}),
                    "units": units, "files": files, "levels": levels,
                    "profiles": list(data["profiles"]), "profile_ids": profile_ids,
                    "cross_section_count": len(data["Attributes"]),

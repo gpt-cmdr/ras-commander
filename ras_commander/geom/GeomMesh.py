@@ -696,9 +696,29 @@ def _generate_seeds_via_net(
                 logger.warning(f"Failed to remove temp breakline FID {rm_fid}")
 
 
+def _line_parts_inside_perimeter(line, perimeter):
+    """Return line parts clipped to a perimeter, omitting outside portions."""
+    from shapely.geometry import LineString, MultiLineString, GeometryCollection
+
+    clipped = line.intersection(perimeter)
+    if clipped.is_empty:
+        return []
+    if isinstance(clipped, LineString):
+        parts = [clipped]
+    elif isinstance(clipped, (MultiLineString, GeometryCollection)):
+        parts = [part for part in clipped.geoms if isinstance(part, LineString)]
+    else:
+        parts = []
+    return [list(part.coords) for part in parts if len(part.coords) >= 2 and part.length > 0]
+
+
 def _build_breaklines(d2fa, ns: dict, refinement_region_constraints: bool = False,
-                      *, strict: bool = False):
+                      *, strict: bool = False, perimeter=None):
     """Collect saved-point compile constraints, or the RAS Mapper constraint set.
+
+    When a perimeter is provided, line constraints are intersected with it
+    before they reach the cell generator. This clips only the temporary mesh
+    constraint; the authored breakline and structure geometry is unchanged.
 
     Region boundaries influence RegenerateMeshPoints in either mode. The
     saved-point text compiler does not receive the HDF region polygons.
@@ -706,6 +726,19 @@ def _build_breaklines(d2fa, ns: dict, refinement_region_constraints: bool = Fals
     """
     Polyline = ns["Polyline"]
     PolylineFeatureLayer = ns["PolylineFeatureLayer"]
+    if perimeter is not None:
+        perimeter = (
+            perimeter
+            if hasattr(perimeter, "geom_type")
+            else _perimeter_shapely_polygon(perimeter)
+        )
+        if (
+            perimeter is None
+            or perimeter.is_empty
+            or not perimeter.is_valid
+            or perimeter.area <= 0
+        ):
+            raise ValueError("Cannot clip mesh line constraints to an invalid perimeter")
 
     combined = PolylineFeatureLayer("bl")
     n = 0
@@ -721,8 +754,22 @@ def _build_breaklines(d2fa, ns: dict, refinement_region_constraints: bool = Fals
                     if strict:
                         raise ValueError(f"Invalid {layer_name} constraint")
                     continue
-                combined.AddFeature(feature)
-                n += 1
+                if perimeter is None or layer_name == "MeshRegions":
+                    combined.AddFeature(feature)
+                    n += 1
+                    continue
+                from shapely.geometry import LineString
+
+                line = LineString([
+                    (float(feature.PointM(i).X), float(feature.PointM(i).Y))
+                    for i in range(feature.Count)
+                ])
+                for coords in _line_parts_inside_perimeter(line, perimeter):
+                    points = ns["PointMs"]()
+                    for x, y in coords:
+                        points.Add(float(x), float(y))
+                    combined.AddFeature(Polyline(points))
+                    n += 1
         except Exception:
             if strict:
                 raise
@@ -740,8 +787,8 @@ def _screen_mesh_robustness(perim, seeds, d2fa, ratio, requested_ratio, ns,
     if d2fa.FeatureCount() != 1:
         raise ValueError("Robustness screening currently supports one 2D flow area")
     constraints = {
-        "saved_points": _build_breaklines(d2fa, ns, False, strict=True),
-        "mapper_regions": _build_breaklines(d2fa, ns, True, strict=True),
+        "saved_points": _build_breaklines(d2fa, ns, False, strict=True, perimeter=perim),
+        "mapper_regions": _build_breaklines(d2fa, ns, True, strict=True, perimeter=perim),
         "unconstrained_stress": None,
     }
     ratios = list(dict.fromkeys([requested_ratio, ratio, 0.05, 0.1]))
@@ -3176,6 +3223,7 @@ def _audit_domain_containment_hdf(
     base_cell_spacing: float,
     strict_refinement_containment: bool = False,
     allow_boundary_connections: bool = False,
+    clip_breaklines: bool = False,
 ) -> DomainContainmentResult:
     """Audit mesh-owned features against a one-cell inward domain buffer."""
     import h5py
@@ -3241,6 +3289,11 @@ def _audit_domain_containment_hdf(
             if geometry is not None and not reason:
                 if geometry.is_empty or not geometry.is_valid:
                     reason = "invalid_or_empty_geometry"
+                elif feature_type == "breakline" and clip_breaklines:
+                    # Mesh generation clips the constraint to the selected
+                    # perimeter before constructing cells; the authored
+                    # geometry remains unchanged.
+                    pass
                 elif (
                     allow_boundary_connections
                     and feature_type == "structure"
@@ -3327,8 +3380,13 @@ def _mesh_hdf_consistency_issues(
     *,
     mesh_name: str | None = None,
     ignore_seed_count: bool = False,
+    compare_seed_coordinates: bool = True,
 ) -> list[str]:
-    """Return content mismatches between geometry text seeds and HDF metadata."""
+    """Return content mismatches between geometry text seeds and HDF metadata.
+
+    ``ignore_seed_count`` skips both seed checks, for callers that replace the
+    computation points. ``compare_seed_coordinates=False`` keeps the count check.
+    """
     text_metadata = _read_mesh_metadata_from_text(geom_text_path)
     if mesh_name is not None:
         text_metadata = {
@@ -3382,6 +3440,54 @@ def _mesh_hdf_consistency_issues(
                     f"{area_name}: text Spacing {axis}={text_spacing:g} "
                     f"but HDF Spacing {axis}={float(hdf_spacing):g}"
                 )
+
+        if (
+            compare_seed_coordinates
+            and not ignore_seed_count
+            and isinstance(text_seed_count, int)
+            and text_seed_count > 0
+        ):
+            import h5py
+            import numpy as np
+            from .GeomParser import GeomParser
+            from .GeomStorage import GeomStorage
+
+            try:
+                lines = geom_text_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
+                block = GeomStorage._find_storage_area_block(lines, area_name)[2]
+                info = GeomStorage._inspect_storage_area_block(block)
+                start = info["points_idx"] + 1
+                values = []
+                rows = block[start:start + (text_seed_count + 1) // 2]
+                if len(rows) != (text_seed_count + 1) // 2:
+                    raise ValueError("Incomplete computation point rows")
+                for index, line in enumerate(rows):
+                    row = line.rstrip("\r\n")
+                    field_count = min(4, 2 * text_seed_count - 4 * index)
+                    if ("=" in row or len(row) < field_count * 16
+                            or row[field_count * 16:].strip()):
+                        raise ValueError("Incomplete or invalid computation point row")
+                    # Validate whole fields before the shared parser can apply
+                    # its permissive numeric fallback to a following record.
+                    for offset in range(0, field_count * 16, 16):
+                        float(row[offset:offset + 16])
+                    values.extend(GeomParser.parse_fixed_width(line, 16))
+                points = np.asarray(values, dtype=float).reshape((-1, 2))
+                with h5py.File(hdf_path, "r") as hdf:
+                    centers = read_typed(hdf[
+                        f"Geometry/2D Flow Areas/{area_name}/Cells Center Coordinate"
+                    ])
+                # Cell Count excludes ghost cells; trailing ghosts may also have
+                # been removed by the compiled-mesh staging path.
+                if hdf_count_source == "Attributes/Cell Count":
+                    centers = centers[:hdf_cell_count]
+                if (len(points) != text_seed_count or points.shape != centers.shape
+                        or not np.isfinite(points).all()
+                        or not np.isfinite(centers).all()
+                        or not np.allclose(points, centers, rtol=0.0, atol=1e-6)):
+                    issues.append(f"{area_name}: text computation points do not match HDF cell centers")
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                issues.append(f"{area_name}: computation point comparison failed; {exc}")
 
         try:
             text_perimeter = _text_flow_area_perimeter(geom_text_path, area_name)
@@ -6870,6 +6976,7 @@ class GeomMesh:
                 float(cell_size),
                 strict_refinement_containment=strict_refinement_containment,
                 allow_boundary_connections=allow_boundary_connections,
+                clip_breaklines=True,
             )
             result.domain_containment = domain_containment
             result.mesh_name = domain_containment.mesh_name
@@ -6950,7 +7057,8 @@ class GeomMesh:
             )
 
             breaklines = _build_breaklines(
-                d2fa, ns, refinement_region_constraints=refinement_region_constraints
+                d2fa, ns, refinement_region_constraints=refinement_region_constraints,
+                perimeter=perim,
             )
 
             # ── Step 4: Generate seeds via .NET ──────────────────────────
@@ -7066,6 +7174,7 @@ class GeomMesh:
                     hdf_path, mesh_name, float(cell_size),
                     strict_refinement_containment=strict_refinement_containment,
                     allow_boundary_connections=allow_boundary_connections,
+                    clip_breaklines=True,
                 )
                 result.domain_containment = containment
                 if not _apply_premesh_policy(
@@ -7083,7 +7192,8 @@ class GeomMesh:
                 if current_perim is None or current_perim.Count < 3:
                     raise RuntimeError("Recompiled HDF has an empty repaired perimeter")
                 breaklines = _build_breaklines(
-                    d2fa, ns, refinement_region_constraints=refinement_region_constraints
+                    d2fa, ns, refinement_region_constraints=refinement_region_constraints,
+                    perimeter=current_perim,
                 )
                 repair_evidence: dict = {}
                 current_seeds_pm = _generate_seeds_via_net(
@@ -7655,6 +7765,9 @@ class GeomMesh:
             require_current=True,
             ras_object=ras_object,
             recompile_via_rasexe=recompile_via_rasexe,
+            # generate() replaces every area's computation points, so changed
+            # seeds are expected here, as in generate().
+            ignore_seed_count=True,
             require_complete_products=require_complete_products,
             preprocess_timeout=preprocess_timeout,
         )

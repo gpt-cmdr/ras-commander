@@ -37,6 +37,7 @@ List of Functions in RasCmdr:
         
 """
 import hashlib
+import json
 import math
 import ntpath
 import os
@@ -49,7 +50,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import cycle
 from numbers import Number
 from pathlib import Path
@@ -91,6 +92,7 @@ from .RasPlan import RasPlan
 from .RasPrj import (
     RasPrj,
     _copied_prj_init_kwargs,
+    _inherit_ras_version,
     _matching_copied_prj_file,
     init_ras_project,
     ras,
@@ -423,6 +425,80 @@ class RasCmdr:
                 f"{max_runtime_seconds} seconds"
             )
         return remaining
+
+    @staticmethod
+    def _wait_for_launcher(
+        process,
+        watchdog,
+        deadline_monotonic: Optional[float],
+        *,
+        plan_number: Union[str, Number, Path],
+        max_runtime_seconds: Optional[float],
+        execution_details: Optional[dict] = None,
+        poll_seconds: float = 1.0,
+    ) -> int:
+        """Wait for the launcher, failing fast on a blocking HEC-RAS error dialog.
+
+        HEC-RAS 6.x can report a fatal input error (for example a missing DSS
+        file while preparing unsteady flow data) in a VB6 form and then wait
+        indefinitely, even after the form is closed. When the dialog watchdog
+        records such a form, raise ``RasBlockingDialogError`` so compute_plan
+        cancels the exact plan and returns a failure with the dialog text.
+        """
+        if watchdog is None:
+            return process.wait(
+                timeout=RasCmdr._remaining_runtime(
+                    deadline_monotonic,
+                    plan_number=plan_number,
+                    max_runtime_seconds=max_runtime_seconds,
+                )
+            )
+
+        while True:
+            # A recorded form explains the failure better than the deadline
+            # or the launcher's exit code, so it is checked before either.
+            RasCmdr._raise_for_blocking_dialog(
+                watchdog, plan_number, execution_details
+            )
+            remaining = RasCmdr._remaining_runtime(
+                deadline_monotonic,
+                plan_number=plan_number,
+                max_runtime_seconds=max_runtime_seconds,
+            )
+            wait_seconds = (
+                poll_seconds if remaining is None else min(poll_seconds, remaining)
+            )
+            try:
+                return_code = process.wait(timeout=wait_seconds)
+            except subprocess.TimeoutExpired:
+                continue
+            RasCmdr._raise_for_blocking_dialog(
+                watchdog, plan_number, execution_details
+            )
+            return return_code
+
+    @staticmethod
+    def _raise_for_blocking_dialog(
+        watchdog,
+        plan_number: Union[str, Number, Path],
+        execution_details: Optional[dict] = None,
+    ) -> None:
+        """Raise ``RasBlockingDialogError`` when the watchdog recorded a form."""
+        read_records = getattr(watchdog, "_blocking_error_records", None)
+        blocking = read_records() if read_records is not None else []
+        if not blocking:
+            return
+        from .RasDialogWatchdog import RasBlockingDialogError
+
+        records = [record.to_dict() for record in blocking]
+        if execution_details is not None:
+            execution_details["blocking_dialogs"] = records
+        first = records[0]
+        detail = first["body"] or "(no dialog text was readable)"
+        raise RasBlockingDialogError(
+            f"HEC-RAS showed a blocking error dialog for plan "
+            f"{plan_number}: {first['title']!r}: {detail}"
+        )
 
     @staticmethod
     def _direct_windows_compute_command(
@@ -2014,6 +2090,47 @@ class RasCmdr:
         return terminal
 
     @staticmethod
+    def _record_preprocess_failure(
+        compute_ras: 'RasPrj',
+        plan_number: Union[str, Number],
+        start_time: float,
+        execution_details: Dict[str, Any],
+        prior_result_snapshot: Optional[tuple] = None,
+    ) -> list[str]:
+        """Attach the reason HEC-RAS stopped while preparing the plan. Never raises.
+
+        When RasProcess fails while writing the geometry or event conditions
+        (for example a gridded DSS precipitation record with no project
+        projection), Ras.exe leaves a partial plan HDF whose compute messages
+        are the only record of the cause; its console output and the ``.bco``
+        file do not contain it. The error lines of messages this run wrote
+        (``ResultsParser.preprocessing_failure``) are added to
+        ``execution_details["preprocess_errors"]`` and ``failure_detail`` and
+        logged at ERROR.
+        """
+        from .results.ResultsParser import ResultsParser
+
+        messages = RasCmdr._fresh_compute_messages(
+            compute_ras, plan_number, start_time, prior_result_snapshot
+        )
+        if not messages:
+            return []
+        try:
+            failure = ResultsParser.preprocessing_failure(messages)
+        except Exception as exc:
+            logger.debug("Could not parse compute messages: %s", exc)
+            return []
+        if not failure:
+            return []
+        lines = list(failure["messages"])
+        summary = "HEC-RAS stopped while preparing the plan: " + "; ".join(lines)
+        logger.error("Plan %s: %s", RasUtils.normalize_ras_number(plan_number), summary)
+        execution_details["preprocess_errors"] = lines
+        detail = execution_details.get("failure_detail")
+        execution_details["failure_detail"] = f"{detail}; {summary}" if detail else summary
+        return lines
+
+    @staticmethod
     def _snapshot_data_errors(
         compute_ras: 'RasPrj', plan_number: Union[str, Number]
     ) -> Optional[tuple]:
@@ -2918,6 +3035,7 @@ class RasCmdr:
         deadline_monotonic: Optional[float] = None,
         max_runtime_seconds: Optional[float] = None,
         stage_callback: Optional[Callable[[str], None]] = None,
+        blocking_check: Optional[Callable[[], None]] = None,
     ) -> Optional[bool]:
         """
         Wait for a solver child process that outlives ``Ras.exe -c``.
@@ -2927,6 +3045,9 @@ class RasCmdr:
         Returning before that child exits lets parallel workers reuse the same
         folder early and can create false failure logs.  This helper only waits
         when there is concrete evidence of an active or partial async solve.
+
+        ``blocking_check`` runs at every poll and raises to end the wait, for
+        example when a child process shows a blocking HEC-RAS error form.
 
         Returns
         -------
@@ -3024,6 +3145,8 @@ class RasCmdr:
         inspection_failures = 0
 
         while time.monotonic() < deadline:
+            if blocking_check is not None:
+                blocking_check()
             verified = verify_completion()
             active = RasCmdr._rasunsteady_process_running_for_tmp_hdf(tmp_hdf_path)
             partial_exists = tmp_hdf_path.exists()
@@ -3097,6 +3220,8 @@ class RasCmdr:
             remaining = max(0.0, deadline - time.monotonic())
             time.sleep(min(poll_interval, remaining))
 
+        if blocking_check is not None:
+            blocking_check()
         logger.warning(
             "Timed out waiting for RasUnsteady to finish plan %s after %.0f seconds",
             plan_num,
@@ -3730,6 +3855,128 @@ class RasCmdr:
         return result.matched_count > 0 and result.quiescence_confirmed is True
     
     @staticmethod
+    def _acquire_launch_gate(ras_obj, plan_path, plan_number, wait=None):
+        """Hold the advisory exclusion of the plan's geometry for a launch.
+
+        Returns the held :class:`GeometryExclusion`, or ``None`` when the
+        plan's geometry cannot be resolved (the launch then proceeds as
+        before). Waits for another live owner (such as the experimental Rust
+        preprocessing route) until it releases the geometry; with ``wait``
+        seconds, raises :class:`GeometryExclusionHeldError` when they expire.
+        """
+        from ._geometry_exclusion import acquire_launch_gate
+        from .geom import GeomPreprocessor
+
+        try:
+            geometry_number = GeomPreprocessor._resolve_geometry_number(
+                Path(plan_path), str(plan_number), ras_obj,
+            )
+        except Exception as exc:
+            logger.debug("No geometry exclusion for plan %s: %s", plan_number, exc)
+            return None
+        return acquire_launch_gate(
+            ras_obj.project_folder,
+            ras_obj.project_name,
+            geometry_number,
+            owner="RasCmdr.compute_plan",
+            purpose=f"launch of plan {plan_number}",
+            wait=wait,
+        )
+
+    #: Suffix of the record that binds a plan result to the experimental Rust
+    #: preprocessing check of the run that wrote it.
+    RUST_CHECK_SUFFIX = ".ras-commander-preprocess.json"
+
+    @staticmethod
+    def _result_identity(path: Path) -> Dict[str, Any]:
+        import hashlib
+
+        stat = path.stat()
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        return {"sha256": digest.hexdigest(), "mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
+
+    @staticmethod
+    def _plan_result_path(plan_number, ras_obj, output_format: str) -> Path:
+        paths = get_plan_result_artifact_paths(plan_number, ras_object=ras_obj)
+        return Path(paths.hdf if output_format == "hdf" else paths.legacy_output)
+
+    @staticmethod
+    def _record_rust_check(plan_number, ras_obj, output_format: str, *, rust_tables_used: bool,
+                           selection=None) -> Optional[Path]:
+        """Bind the Rust preprocessing check outcome to the result it judged.
+
+        Writes ``<result>.ras-commander-preprocess.json`` with the result's
+        SHA-256, mtime and size. A later ``skip_existing=True`` resume with
+        ``preprocess_engine="rust"`` reads it (see
+        :meth:`_rust_resume_eligible`). Returns the record path, or ``None``
+        when there is no result to bind.
+        """
+        try:
+            result_path = RasCmdr._plan_result_path(plan_number, ras_obj, output_format)
+            if not result_path.is_file():
+                return None
+            record = {
+                "schema": 1,
+                "preprocess_engine": "rust",
+                "rust_tables_used": bool(rust_tables_used),
+                "result": result_path.name,
+                **RasCmdr._result_identity(result_path),
+                "geometry_number": getattr(selection, "geometry_number", None),
+                "changed_by_run": list(getattr(selection, "changed_by_run", None) or []),
+                "hecras_geometry_preprocessor_ran": getattr(
+                    selection, "hecras_geometry_preprocessor_ran", None
+                ),
+                "recorded_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            record_path = result_path.with_name(result_path.name + RasCmdr.RUST_CHECK_SUFFIX)
+            tmp = record_path.with_name(record_path.name + ".tmp")
+            tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+            os.replace(tmp, record_path)
+            return record_path
+        except Exception as exc:
+            logger.warning("Could not record the Rust preprocessing check of plan %s: %s",
+                           plan_number, exc)
+            return None
+
+    @staticmethod
+    def _rust_resume_eligible(plan_number, ras_obj, preprocess_engine: str, output_format: str) -> bool:
+        """Whether ``skip_existing`` may accept the existing result.
+
+        Only a ``preprocess_engine="rust"`` resume is restricted: it does not
+        accept a result whose bound Rust check record (same SHA-256, mtime and
+        size) says HEC-RAS did not use the Rust tables. A result without a
+        record, or whose record no longer matches it, stays eligible.
+        """
+        if preprocess_engine != "rust":
+            return True
+        try:
+            result_path = RasCmdr._plan_result_path(plan_number, ras_obj, output_format)
+            record_path = result_path.with_name(result_path.name + RasCmdr.RUST_CHECK_SUFFIX)
+            if not record_path.is_file():
+                return True
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            identity = RasCmdr._result_identity(result_path)
+        except Exception as exc:
+            logger.warning(
+                "Plan %s: the Rust preprocessing check record could not be read (%s); "
+                "rerunning instead of skipping", plan_number, exc,
+            )
+            return False
+        if any(record.get(k) != identity[k] for k in ("sha256", "mtime_ns", "size")):
+            return True  # the result changed since: the record does not describe it
+        if record.get("rust_tables_used") is True:
+            return True
+        logger.info(
+            "Plan %s: the existing result was rejected by the Rust preprocessing check "
+            "(HEC-RAS did not use the Rust tables); skip_existing reruns it",
+            plan_number,
+        )
+        return False
+
+    @staticmethod
     @log_call
     def compute_plan(
         plan_number: Union[str, Number, Path],
@@ -3760,6 +4007,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
         Execute a single HEC-RAS plan in a specified location.
@@ -3886,18 +4134,31 @@ class RasCmdr:
                 requested and used engine, the fallback reason, the refused
                 components and the engine provenance; the choice is logged at
                 INFO. The smart skip and ``skip_existing`` are evaluated first,
-                so a skipped run does not preprocess. Known limitations: the
-                check that no other plan on the same geometry is running is not
-                a lock (do not start such plans while Rust preprocessing runs),
-                and a run rejected with ``rust_preprocess_tables_recomputed``
-                leaves a complete native result that ``skip_existing`` accepts
-                later (use ``force_rerun=True``).
+                so a skipped run does not preprocess. The geometry's advisory
+                exclusion (``<project>.ras-commander-g##.lock``) is held from
+                the check that no other plan on the geometry is running
+                through this plan's launch. Launches by ``compute_plan``,
+                ``GeomPreprocessor.run_geometry_preprocessor`` and
+                ``RasPreprocess.preprocess_plan`` honour it: they wait for
+                another owner without a time limit, or for at most
+                ``max_runtime`` (``max_wait``) seconds when the caller sets
+                it. The write target is the geometry HDF that
+                ``geom_df`` records for the plan's ``Geom File=``. The
+                pre-attempt geometry backup is kept until the run proves
+                HEC-RAS used the Rust tables and is otherwise reported in
+                ``execution_details["preprocess_engine"]["geometry_backup"]``.
+                The check outcome is bound to the result in
+                ``<result>.ras-commander-preprocess.json``, so a later
+                ``skip_existing=True`` resume with ``preprocess_engine="rust"``
+                reruns a result that HEC-RAS computed on recomputed tables.
             rust_engine_path (str or Path, optional): ``ras-preprocess``
                 executable for ``"rust"`` and ``"auto"``. Default:
                 ``RAS_COMMANDER_PREPROCESS_ENGINE``, then ``ras-preprocess`` on
                 ``PATH``.
             dialog_watchdog: Start an owned Windows dialog watchdog (default True).
-                Launching in Windows session 0 without a running watchdog logs a warning.
+                When it cannot run, HEC-RAS is still launched and a warning is logged.
+                Launching in Windows session 0 without a running watchdog also
+                logs a warning when the watchdog was disabled.
             require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
                 if the dialog watchdog cannot run (default False).
             engine: Use "native" for HEC-RAS or "rust" for fast-unsteady.
@@ -3921,6 +4182,20 @@ class RasCmdr:
                 publication (stage ``omitted_outputs``). Accepted omissions
                 are logged and returned in
                 ``execution_details["omitted_outputs"]``. Default: none.
+            acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
+                7.0.2 notice that the geometry preprocessor will be rerun to
+                create the internal bridge curves (default False), as in
+                ``RasPreprocess.preprocess_plan``. The launch watchdog answers
+                that exact dialog with its OK button, and
+                ``execution_details["bridge_reprocess_acknowledgement"]``
+                records whether the notice appeared and was acknowledged.
+                Without this flag the watchdog still dismisses the notice like
+                any other owned dialog, but records no acknowledgement.
+                Requires ``dialog_watchdog=True``. It does not override the
+                ``LEGACY_BRIDGE_CONVERSION_NONINTERACTIVE`` refusal in a
+                non-interactive Windows session. ``engine="rust"`` already
+                acknowledges the notice whenever ``dialog_watchdog=True`` and
+                does not write this record.
 
         Returns:
             ComputeResult: Result object with ``success`` bool and ``results_df_row`` (pd.Series or None).
@@ -3944,7 +4219,8 @@ class RasCmdr:
         Raises:
             RuntimeError: If ``require_dialog_watchdog=True`` and no watchdog can run.
             TypeError: If ``disable_omp_affinity`` is not a bool.
-            ValueError: If ``max_runtime`` is not a positive finite number
+            ValueError: If ``acknowledge_bridge_reprocess`` is not a bool or is
+                combined with ``dialog_watchdog=False``; if ``max_runtime`` is not a positive finite number
                 within the Windows subprocess-wait range, or ``None``; if
                 ``preprocess_engine`` is not ``"native"``, ``"rust"`` or
                 ``"auto"``; or if ``force_geompre=True`` is combined with a
@@ -4013,6 +4289,17 @@ class RasCmdr:
                 ``verify=False``, a zero exit that writes no result file fails
                 with ``failure_stage="result_missing"``. Both report
                 ``on_exec_complete(..., False, ...)``.
+            - On Windows, when the dialog watchdog sees a HEC-RAS error form
+                that blocks the run, the plan is cancelled with
+                ``failure_type="RasBlockingDialogError"`` and the form text in
+                ``execution_details["blocking_dialogs"]``. Without pywin32 the
+                watchdog cannot run: each launch logs a warning and such a form
+                blocks until ``max_runtime``, or indefinitely without one. Pass
+                ``require_dialog_watchdog=True`` to refuse the launch instead.
+            - ``execution_details["dialog_watchdog"]`` records whether the
+                watchdog was ``requested``, whether it was ``active`` at launch,
+                and the ``reason`` when it was not. It is ``None`` when no
+                launch was reached.
             - Actual runs permanently remove the opposing result family and
                 stale compute-message sidecars before launch, then remove any
                 opposing result recreated by HEC-RAS after completion. Skipped
@@ -4021,7 +4308,7 @@ class RasCmdr:
                 after the engine deadline when necessary, so wall-clock return
                 time can exceed ``max_runtime`` while ras-commander proves a
                 safe terminal state.
-            - Unpatched HEC-RAS 7.0.2 temporarily receives a project declaration containing
+            - Unpatched HEC-RAS 7.0.2 and later temporarily receives a project declaration containing
                 only this plan because its launcher runs every listed plan.
                 The original project is restored after owned processes stop.
                 An unproved stop retains the single-plan file and original
@@ -4098,6 +4385,7 @@ class RasCmdr:
             rust_executable=rust_executable,
             intel_libm=intel_libm,
             rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+            acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
         if (
@@ -4234,6 +4522,7 @@ class RasCmdr:
                 source_ras.ras_exe_path,
                 **_copied_prj_init_kwargs(project_path.parent, source_ras.prj_file),
             )
+            _inherit_ras_version(compute_ras, source_ras)
         record: Dict[str, Any] = {
             "failure_form": failure_form,
             "first_attempt": {
@@ -4324,6 +4613,11 @@ class RasCmdr:
             return True
 
         if failure_form == "internal_faces_missing":
+            from ._geometry_exclusion import (
+                GeometryExclusionHeldError,
+                GeometryExclusionUnavailableError,
+                acquire_launch_gate,
+            )
             from .geom._preprocess_engine import (
                 GeometryInUseError,
                 ensure_geometry_not_in_use,
@@ -4331,28 +4625,46 @@ class RasCmdr:
 
             # CompleteGeometry rewrites the geometry HDF in place; never do
             # that while another plan that uses this geometry may be running.
+            # The geometry's exclusion is held from the check through the
+            # rewrite; the relaunch below takes it again.
+            gate = None
             try:
-                ensure_geometry_not_in_use(compute_ras, geom_number, plan_number)
-            except GeometryInUseError as in_use_error:
-                return _stopped("geometry_in_use", str(in_use_error))
-            if _budget_exhausted():
-                return _stopped(
-                    "runtime_budget_message",
-                    f"max_runtime={max_runtime_seconds} s was used by the first launch",
+                gate = acquire_launch_gate(
+                    project_path.parent,
+                    stem,
+                    geom_number,
+                    owner="RasCmdr.compute_plan",
+                    purpose=f"reference-line completion for plan {plan_number}",
+                    wait=_budget_left(),
                 )
-            logger.warning(
-                "Plan %s has incomplete 2D reference-line connectivity in %s. "
-                "Requesting native geometry completion before relaunching once.",
-                plan_number,
-                geom_hdf.name,
-            )
-            left = _budget_left()
-            completion_timeout = (
-                None if left is None else max(1, int(left))
-            )
-            completion = _rlc.complete_reference_line_connectivity(
-                geom_hdf, ras_object=compute_ras, timeout=completion_timeout
-            )
+                ensure_geometry_not_in_use(compute_ras, geom_number, plan_number)
+                if _budget_exhausted():
+                    return _stopped(
+                        "runtime_budget_message",
+                        f"max_runtime={max_runtime_seconds} s was used by the first launch",
+                    )
+                logger.warning(
+                    "Plan %s has incomplete 2D reference-line connectivity in %s. "
+                    "Requesting native geometry completion before relaunching once.",
+                    plan_number,
+                    geom_hdf.name,
+                )
+                left = _budget_left()
+                completion_timeout = (
+                    None if left is None else max(1, int(left))
+                )
+                completion = _rlc.complete_reference_line_connectivity(
+                    geom_hdf, ras_object=compute_ras, timeout=completion_timeout
+                )
+            except (
+                GeometryInUseError,
+                GeometryExclusionHeldError,
+                GeometryExclusionUnavailableError,
+            ) as in_use_error:
+                return _stopped("geometry_in_use", str(in_use_error))
+            finally:
+                if gate is not None:
+                    gate.release()
             record["native_completion"] = completion
             if not completion["success"]:
                 return _guided_failure(result, details, True)
@@ -4460,6 +4772,27 @@ class RasCmdr:
         return None
 
     @staticmethod
+    def _bridge_reprocess_record(watchdog) -> Dict[str, Any]:
+        """Return the JSON-safe bridge-reprocess acknowledgement of one launch."""
+        dialogs = [
+            {
+                "pid": record.pid,
+                "process_name": record.process_name,
+                "title": record.title,
+                "body": record.body,
+                "button": record.button,
+            }
+            for record in (watchdog.dismissed if watchdog is not None else ())
+            if record.acknowledged
+        ]
+        return {
+            "requested": True,
+            "watchdog_active": watchdog is not None,
+            "acknowledged": bool(dialogs),
+            "dialogs": dialogs,
+        }
+
+    @staticmethod
     def _compute_plan_attempt(
         plan_number: Union[str, Number, Path],
         dest_folder=None,
@@ -4489,10 +4822,19 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
         if type(disable_omp_affinity) is not bool:
             raise TypeError("disable_omp_affinity must be a bool")
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        if acknowledge_bridge_reprocess and not dialog_watchdog:
+            raise ValueError(
+                "acknowledge_bridge_reprocess=True requires dialog_watchdog=True: "
+                "the bridge-reprocess notice is answered by the launch dialog "
+                "watchdog"
+            )
         from .geom._preprocess_engine import normalize_engine as _normalize_preprocess_engine
         preprocess_engine = _normalize_preprocess_engine(preprocess_engine, "preprocess_engine")
         if force_geompre and preprocess_engine != "native":
@@ -4563,7 +4905,14 @@ class RasCmdr:
         _original_preprocessor_plan = None
         _original_preprocessor_plan_stat = None
         _preprocess_selection = None
+        _geometry_exclusion = None
+        _launch_gate = None
         _landcover_before = None
+
+        def _check_blocking_dialogs() -> None:
+            RasCmdr._raise_for_blocking_dialog(
+                _watchdog, plan_number, _execution_details
+            )
 
         def _record_async_stage(stage: str) -> None:
             nonlocal _active_failure_stage
@@ -4586,6 +4935,7 @@ class RasCmdr:
             "execution_started_monotonic": None,
             "execution_ended_monotonic": None,
             "launch_details": None,
+            "dialog_watchdog": None,
             "runtime_timed_out": False,
             "failure_stage": None,
             "failure_type": None,
@@ -4708,6 +5058,7 @@ class RasCmdr:
                             dest_folder, ras_obj.prj_file
                         ),
                     )
+                    _inherit_ras_version(compute_ras, ras_obj)
                     compute_prj_path = compute_ras.prj_file
             if dest_folder is None:
                 compute_ras = ras_obj
@@ -4762,6 +5113,11 @@ class RasCmdr:
                     compute_ras,
                     output_format=_execution_result_format,
                     check_errors=False,
+                ) and RasCmdr._rust_resume_eligible(
+                    plan_number,
+                    compute_ras,
+                    preprocess_engine,
+                    _execution_result_format,
                 ):
                     logger.info(
                         "Skipping plan %s: verified %s results already exist",
@@ -4810,6 +5166,7 @@ class RasCmdr:
             _bridge_blocker = legacy_bridge_conversion_blocker(
                 compute_plan_path,
                 ras_exe=getattr(compute_ras, "ras_exe_path", None),
+                acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
             )
             if _bridge_blocker:
                 raise RuntimeError(_bridge_blocker)
@@ -4906,28 +5263,56 @@ class RasCmdr:
                 _rust_geom_number = GeomPreprocessor._resolve_geometry_number(
                     Path(compute_plan_path), str(plan_number), compute_ras,
                 )
-                _rust_geom_hdf = (
-                    Path(compute_ras.project_folder)
-                    / f"{compute_ras.project_name}.g{_rust_geom_number}.hdf"
-                )
+                # The write target comes from project metadata (geom_df); the
+                # engine selector refuses one that does not match it.
+                from .geom._preprocess_engine import rust_geometry_hdf
+                _rust_geom_hdf = rust_geometry_hdf(compute_ras, _rust_geom_number)
                 try:
+                    # The geometry's advisory exclusion is held from the
+                    # in-use check through this plan's own launch, so no
+                    # other RAS Commander launch on the geometry can start
+                    # while the Rust tables are written.
+                    from ._geometry_exclusion import (
+                        GeometryExclusion,
+                        GeometryExclusionUnavailableError,
+                    )
+                    _geometry_exclusion = GeometryExclusion(
+                        compute_ras.project_folder,
+                        compute_ras.project_name,
+                        _rust_geom_number,
+                        owner="RasCmdr.compute_plan",
+                        purpose=f"Rust geometry preprocessing for plan {plan_number}",
+                        wait=max_runtime_seconds,
+                    )
+                    try:
+                        _geometry_exclusion.acquire()
+                    except GeometryExclusionUnavailableError as unlocked:
+                        if preprocess_engine != "auto" or not unlocked.unsupported:
+                            raise
+                        from .geom._preprocess_engine import unlocked_fallback
+                        _preprocess_selection = unlocked_fallback(
+                            preprocess_engine, unlocked
+                        )
                     # Every plan that uses this geometry (this one included)
                     # must be proved idle before the shared geometry HDF is
                     # read or written; unknown ownership refuses.
-                    from .geom._preprocess_engine import ensure_geometry_not_in_use
-                    ensure_geometry_not_in_use(
-                        compute_ras,
-                        _rust_geom_number,
-                        RasUtils.normalize_ras_number(plan_number),
-                    )
-                    _preprocess_selection = select_and_run_rust(
-                        RasUtils.normalize_ras_number(plan_number),
-                        _rust_geom_number,
-                        _rust_geom_hdf,
-                        compute_ras,
-                        engine=preprocess_engine,
-                        rust_engine_path=rust_engine_path,
-                    )
+                    if _geometry_exclusion.held:
+                        from .geom._preprocess_engine import ensure_geometry_not_in_use
+                        ensure_geometry_not_in_use(
+                            compute_ras,
+                            _rust_geom_number,
+                            RasUtils.normalize_ras_number(plan_number),
+                        )
+                        _preprocess_selection = select_and_run_rust(
+                            RasUtils.normalize_ras_number(plan_number),
+                            _rust_geom_number,
+                            _rust_geom_hdf,
+                            compute_ras,
+                            engine=preprocess_engine,
+                            rust_engine_path=rust_engine_path,
+                            # Kept until the run proves HEC-RAS used the tables.
+                            keep_backup=True,
+                        )
                 except Exception as rust_error:
                     detail = str(rust_error)
                     _execution_details["preprocess_engine"] = {
@@ -4953,6 +5338,25 @@ class RasCmdr:
                     raise
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
                 _active_failure_stage = None
+
+            # The geometry's advisory exclusion, held from here (geometry
+            # cache clearing) until the launcher is visible to the process
+            # inventory: a launch never starts while the experimental Rust
+            # route writes this geometry. Reentrant when the Rust section
+            # above already holds it.
+            try:
+                _launch_gate = RasCmdr._acquire_launch_gate(
+                    compute_ras, compute_plan_path, plan_number,
+                    wait=max_runtime_seconds,
+                )
+            except Exception as exclusion_error:
+                _execution_details.update(
+                    failure_stage="geometry_exclusion",
+                    failure_type=type(exclusion_error).__name__,
+                    failure_detail=str(exclusion_error),
+                )
+                logger.error("Plan %s not run: %s", plan_number, exclusion_error)
+                raise
 
             # Handle geometry preprocessor clearing
             if force_geompre:
@@ -5068,11 +5472,21 @@ class RasCmdr:
             # Execute the HEC-RAS command
             start_time = None
             try:
+                _watchdog_options = {}
+                if acknowledge_bridge_reprocess:
+                    from .RasPreprocess import _BRIDGE_REPROCESS_DIALOG
+
+                    _watchdog_options = dict(
+                        allowed_dialog=_BRIDGE_REPROCESS_DIALOG, dismiss_others=True
+                    )
+                _execution_details["dialog_watchdog"] = {}
                 _watchdog = _start_launch_dialog_watchdog(
+                    status=_execution_details["dialog_watchdog"],
                     enabled=dialog_watchdog,
                     required=require_dialog_watchdog,
                     operation="compute",
                     plan_number=plan_number,
+                    **_watchdog_options,
                 )
 
                 # Both callback and non-callback runs use one exact launch
@@ -5116,7 +5530,7 @@ class RasCmdr:
                             legacy_plan_number,
                         )
 
-                    # HEC-RAS 7.0.2 computes the project's listed plans in
+                    # HEC-RAS 7.0.2+ computes the project's listed plans in
                     # order and ignores both the plan argument and Current
                     # Plan. Expose only the requested plan for this owned
                     # launch; the original bytes are restored after
@@ -5255,6 +5669,10 @@ class RasCmdr:
                         shell=False,
                     )
                     _launch_observed = True
+                    # The launcher is now visible to every process inventory.
+                    for _held in (_launch_gate, _geometry_exclusion):
+                        if _held is not None:
+                            _held.release()
                     _active_failure_stage = "launcher_identity"
                     launcher_pid = process.pid
                     if (
@@ -5338,7 +5756,17 @@ class RasCmdr:
                                     remaining,
                                 )
                             )
+                        if hasattr(_watchdog, "_blocking_error_records"):
+                            # Stop monitoring as soon as HEC-RAS reports a
+                            # blocking error dialog; the check after the
+                            # monitor then raises with the dialog text.
+                            bco_monitor.blocking_condition = lambda: (
+                                "HEC-RAS showed a blocking error dialog"
+                                if _watchdog._blocking_error_records()
+                                else None
+                            )
                         bco_monitor.monitor_until_signal(process)
+                        _check_blocking_dialogs()
                         RasCmdr._remaining_runtime(
                             _deadline_monotonic,
                             plan_number=plan_number,
@@ -5347,12 +5775,13 @@ class RasCmdr:
 
                     _active_failure_stage = "launcher_wait"
                     try:
-                        return_code = process.wait(
-                            timeout=RasCmdr._remaining_runtime(
-                                _deadline_monotonic,
-                                plan_number=plan_number,
-                                max_runtime_seconds=max_runtime_seconds,
-                            )
+                        return_code = RasCmdr._wait_for_launcher(
+                            process,
+                            _watchdog,
+                            _deadline_monotonic,
+                            plan_number=plan_number,
+                            max_runtime_seconds=max_runtime_seconds,
+                            execution_details=_execution_details,
                         )
                         RasCmdr._remaining_runtime(
                             _deadline_monotonic,
@@ -5399,6 +5828,7 @@ class RasCmdr:
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
+                        blocking_check=_check_blocking_dialogs,
                     )
                     if _execution_result_format == "hdf"
                     else None
@@ -5410,6 +5840,9 @@ class RasCmdr:
                         compute_ras,
                     )
                 )
+                # A form shown by a process that outlived the launcher is the
+                # reason the plan did not finish or quiesce.
+                _check_blocking_dialogs()
                 if not _execution_quiesced:
                     raise RuntimeError(
                         "Could not confirm exact-plan solver quiescence after "
@@ -5618,6 +6051,7 @@ class RasCmdr:
                         deadline_monotonic=_deadline_monotonic,
                         max_runtime_seconds=max_runtime_seconds,
                         stage_callback=_record_async_stage,
+                        blocking_check=_check_blocking_dialogs,
                     )
                     if _execution_result_format == "hdf"
                     else None
@@ -5629,6 +6063,9 @@ class RasCmdr:
                         compute_ras,
                     )
                 )
+                # A form shown by a process that outlived the launcher is the
+                # reason the plan did not finish or quiesce.
+                _check_blocking_dialogs()
                 if not _execution_quiesced:
                     raise RuntimeError(
                         "Could not confirm exact-plan solver quiescence after "
@@ -5821,8 +6258,15 @@ class RasCmdr:
             else:
                 raise
         finally:
+            for _held in (_launch_gate, _geometry_exclusion):
+                if _held is not None:
+                    _held.release()
             if _watchdog:
                 _watchdog.stop()
+            if acknowledge_bridge_reprocess and _did_execute:
+                _execution_details["bridge_reprocess_acknowledgement"] = (
+                    RasCmdr._bridge_reprocess_record(_watchdog)
+                )
             if _wmic_compat_dir is not None:
                 try:
                     _wmic_compat_dir.cleanup()
@@ -6025,6 +6469,25 @@ class RasCmdr:
                     _rust_tables_kept = False
                     _preprocess_selection.tables_unchanged_by_run = None
                     logger.error("Could not check the Rust-written geometry tables: %s", check_error)
+                if _rust_tables_kept:
+                    from .geom._preprocess_engine import discard_geometry_backup
+                    try:
+                        discard_geometry_backup(_preprocess_selection)
+                    except Exception as discard_error:
+                        # The run is verified. A backup that cannot be deleted
+                        # (a Windows file lock, for example) is kept and
+                        # reported below; the project restore must still run.
+                        _execution_details["geometry_backup_cleanup_error"] = {
+                            "error_type": type(discard_error).__name__,
+                            "error_detail": str(discard_error),
+                        }
+                RasCmdr._record_rust_check(
+                    plan_number,
+                    compute_ras,
+                    _execution_result_format,
+                    rust_tables_used=_rust_tables_kept,
+                    selection=_preprocess_selection,
+                )
                 _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
                 if not _rust_tables_kept:
                     _success = False
@@ -6046,6 +6509,31 @@ class RasCmdr:
                                 "the Rust-written geometry tables could not be checked after the run"
                             ),
                         )
+
+            if (
+                _preprocess_selection is not None
+                and _preprocess_selection.geometry_backup
+            ):
+                # The run did not prove that HEC-RAS used the Rust tables, or
+                # the backup could not be deleted. Keep the pre-attempt
+                # geometry for recovery; it is never restored automatically
+                # while solver quiescence is unproved.
+                _backup_note = (
+                    "The geometry HDF as it was before the Rust attempt is kept at "
+                    f"{_preprocess_selection.geometry_backup}"
+                )
+                _execution_details["preprocess_engine"] = _preprocess_selection.to_dict()
+                _discard_error = _execution_details.get("geometry_backup_cleanup_error")
+                if _discard_error:
+                    _backup_note += (
+                        "; the run used the Rust tables, but the backup could not be "
+                        f"deleted: {_discard_error['error_detail']}"
+                    )
+                elif _execution_details.get("failure_detail"):
+                    _execution_details["failure_detail"] = (
+                        f"{_execution_details['failure_detail']}. {_backup_note}"
+                    )
+                logger.warning("Plan %s: %s", plan_number, _backup_note)
 
             if verify and _did_execute and _completion_verified is None:
                 _completion_verified = False
@@ -6095,6 +6583,24 @@ class RasCmdr:
                     _success = False
                     _set_hec_ras_diagnosis(
                         "hec_ras_simulation_terminated", "HecRasSimulationTerminated"
+                    )
+                # A failed preprocessing step leaves a partial plan HDF whose
+                # messages are the only record of the cause. Report them for
+                # a run that already failed; success is never changed here.
+                if (
+                    not _success
+                    and RasCmdr._record_preprocess_failure(
+                        compute_ras,
+                        plan_number,
+                        start_time,
+                        _execution_details,
+                        prior_result_snapshot=_prior_result_artifact_snapshot,
+                    )
+                    and _execution_details.get("failure_stage")
+                    in (None, "result_completion")
+                ):
+                    _set_hec_ras_diagnosis(
+                        "hec_ras_preprocessing_failed", "HecRasPreprocessingError"
                     )
 
             if _single_plan_guard is not None and _single_plan_guard.applied:
@@ -6229,6 +6735,8 @@ class RasCmdr:
         skip_existing: bool = False,
         verify: bool = False,
         max_runtime: Optional[float] = None,
+        *,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeParallelResult':
         """
         Execute multiple HEC-RAS plans in parallel using multiple worker instances.
@@ -6289,6 +6797,8 @@ class RasCmdr:
             verify (bool): If True, verify each selected result family after
                 execution. Defaults to False.
                 Plans that fail verification are marked False in results.
+            acknowledge_bridge_reprocess (bool): Passed to ``compute_plan`` for
+                every plan. Defaults to False.
 
         Returns:
             ComputeParallelResult: Result object backward compatible with Dict[str, bool].
@@ -6387,6 +6897,8 @@ class RasCmdr:
               assigned plans sequentially. Uncertain cancellation blocks reuse
               and retains that worker's artifacts instead of publishing them.
         """
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
         max_runtime = RasCmdr._normalize_max_runtime(max_runtime)
         _require_process_supervision("RasCmdr.compute_parallel()")
         execution_results: Dict[str, bool] = {}
@@ -6534,6 +7046,7 @@ class RasCmdr:
                         ras_object=worker_ras,
                         hide_intro=True,
                     )
+                    _inherit_ras_version(worker_ras_object, ras_obj)
                     worker_ras_objects[worker_id] = worker_ras_object
                 except Exception as e:
                     logger.critical(f"Failed to initialize RAS project for worker {worker_id}: {str(e)}")
@@ -6590,6 +7103,8 @@ class RasCmdr:
                     )
                     if max_runtime is not None:
                         kwargs["max_runtime"] = max_runtime
+                    if acknowledge_bridge_reprocess:
+                        kwargs["acknowledge_bridge_reprocess"] = True
                     try:
                         computed = RasCmdr.compute_plan(plan_num, **kwargs)
                         details = getattr(computed, "execution_details", None)
@@ -7182,7 +7697,9 @@ class RasCmdr:
         ras_object=None,
         overwrite_dest=False,
         skip_existing: bool = False,
-        verify: bool = False
+        verify: bool = False,
+        *,
+        acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeParallelResult':
         """
         Execute HEC-RAS plans sequentially in a separate test folder.
@@ -7232,6 +7749,8 @@ class RasCmdr:
             verify (bool, optional): If True, verify each selected result family
                 after execution. Defaults to False.
                 Plans that fail verification are marked False in results.
+            acknowledge_bridge_reprocess (bool, optional): Passed to
+                ``compute_plan`` for every plan. Defaults to False.
 
         Returns:
             ComputeParallelResult: Result object backward compatible with Dict[str, bool].
@@ -7322,6 +7841,12 @@ class RasCmdr:
 
             - verify is passed through to compute_plan() for each plan execution.
         """
+        if not isinstance(acknowledge_bridge_reprocess, bool):
+            raise ValueError("acknowledge_bridge_reprocess must be a bool")
+        bridge_options = (
+            {"acknowledge_bridge_reprocess": True}
+            if acknowledge_bridge_reprocess else {}
+        )
         _require_process_supervision("RasCmdr.compute_test_mode()")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         try:
@@ -7380,6 +7905,7 @@ class RasCmdr:
                         compute_folder, ras_obj.prj_file
                     ),
                 )
+                _inherit_ras_version(compute_ras, ras_obj)
                 compute_prj_path = compute_ras.prj_file
                 execution_result_format = infer_execution_result_format(
                     compute_ras
@@ -7461,7 +7987,8 @@ class RasCmdr:
                         force_rerun=True,  # Always force execution in test folder - bypass broken smart skip from copytree timestamp preservation
                         num_cores=num_cores,
                         skip_existing=skip_existing,  # Still respected (skip_existing check happens before force_rerun check)
-                        verify=verify
+                        verify=verify,
+                        **bridge_options,
                     )
                     # Extract bool from ComputeResult for execution_results dict
                     execution_results[current_plan_number] = bool(compute_result)
@@ -7820,6 +8347,402 @@ class RasCmdr:
 
     @staticmethod
     @log_call
+    def compute_plan_precompiled(
+        plan_number: Union[str, Number],
+        dest_folder: Union[str, Path],
+        ras_object: Optional['RasPrj'] = None,
+        *,
+        num_cores: Optional[int] = None,
+        max_runtime: Optional[float] = None,
+        disable_omp_affinity: bool = False,
+    ) -> 'ComputeResult':
+        """Run the HEC-RAS 7.0.2 Windows unsteady solver on compiled plan inputs.
+
+        The source project must contain the plan's completed `.p##.tmp.hdf`
+        and its `.b##` and `.x##` files. The solver reads the settings,
+        geometry, and event conditions embedded in that bundle. A bundle older
+        than the plan, geometry, or flow text file is rejected, so prepare a
+        fresh one after editing them. Changes to other inputs, such as DSS
+        records or the geometry HDF, are not detected.
+        Use a portable clear-water plan with output paths relative to the
+        project folder. The result contains the unsteady solver output. Use
+        standard plan execution for detailed 1D post-processed profiles and
+        launcher-level compute records.
+
+        Inputs are checked before anything is copied, and a failed check raises.
+        Once the isolated copy starts, a failure in staging, the solver, its
+        verification, or publication returns an unsuccessful result instead.
+        `execution_details` then names the `failure_stage` and the retained
+        staging directory (`work_dir`).
+
+        Args:
+            plan_number: Unsteady plan number in the initialized project.
+            dest_folder: New directory outside the source project. After
+                verification it receives the staged project and solver output.
+            ras_object: Initialized project. Defaults to the active project.
+            num_cores: Override the solver core count in the staged HDF.
+                Defaults to the counts recorded in the compiled HDF.
+            max_runtime: Optional limit in seconds for the solver process.
+            disable_omp_affinity: Disable Intel OpenMP affinity queries in the
+                solver process, for example under Wine.
+
+        Returns:
+            ComputeResult: Solver completion status, with the engine identity,
+            result path, and log path in `execution_details`. `result_scope`
+            is always `unsteady_solver`. `completion_verified` is `None` on
+            success because HEC-RAS did not run its complete process.
+            `failure_stage` is `tcu_preflight` (the HEC-RAS Terms and
+            Conditions are not accepted for this Windows user; nothing is
+            checked or copied), `project_staging`, `unsteady_solver`, or
+            `result_publication`.
+
+        Raises:
+            OSError: The Windows solver or a required input file is unavailable,
+                or the staging directory cannot be created.
+            ValueError: An argument is invalid, the destination exists, the
+                runtime is unsupported, another HEC-RAS launch holds the source
+                project, or the compiled bundle is incomplete, outdated,
+                mismatched, or invalid.
+        """
+        import h5py
+
+        from .RasApptainer import check_solver_ready
+        from .RasPlan import _iter_plan_key_lines
+        from ._single_plan_project import BACKUP_SUFFIX, CLAIM_SUFFIX, ras_release_tuple
+        from .geom import GeomPreprocessor
+
+        if not RasCmdr._is_windows():
+            raise OSError("The compiled Windows solver requires Windows or Windows Python under Wine")
+        timeout = RasCmdr._normalize_max_runtime(max_runtime)
+        environment = RasCmdr._openmp_subprocess_env(None, disable_omp_affinity)
+        cores = None if num_cores is None else RasCmdr._effective_linux_core_count(num_cores)
+        project = ras_object if ras_object is not None else ras
+        project.check_initialized()
+        if RasCmdr._tcu_blocks_launch(project):
+            # The same Terms and Conditions gate as compute_plan().
+            return ComputeResult(False, completion_verified=False, execution_details={
+                "engine": "precompiled_windows", "result_scope": "unsteady_solver",
+                "failure_stage": "tcu_preflight", "failure_type": "TcuAcceptanceRequired",
+                "failure_detail": "HEC-RAS Terms and Conditions acceptance was not confirmed",
+            })
+        ras_exe = Path(project.ras_exe_path)
+        release = ras_release_tuple(ras_exe_path=ras_exe, ras_version=project.ras_version)
+        if release != (7, 0, 2):
+            raise ValueError("Compiled Windows execution requires HEC-RAS 7.0.2")
+        executable, solver_hash = RasCmdr._resolve_executable_provenance(
+            ras_exe.parent / "x64" / "RasUnsteady.exe"
+        )
+
+        number = RasUtils.normalize_ras_number(plan_number)
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        if plan is None:
+            raise FileNotFoundError(f"Plan {number} was not found in the active project")
+        if RasPlan.get_plan_flow_type(number, ras_object=project) != "Unsteady":
+            raise ValueError(f"Plan {number} must be an unsteady flow plan")
+        geometry = GeomPreprocessor._resolve_geometry_number(plan, number, project)
+        flags = {
+            "".join(key.casefold().split()): value.strip()
+            for _, key, value in _iter_plan_key_lines(plan.read_text(encoding="latin-1").splitlines())
+            if key.casefold().startswith("run ")
+        }
+        if any(flags.get(key, "0") != "0" for key in ("runsediment", "runwqnet", "runrasmapper")):
+            raise ValueError("Compiled Windows execution requires clear-water flow with mapping disabled")
+        root = Path(project.project_folder).resolve()
+        destination = Path(dest_folder).resolve()
+        if destination == root or root in destination.parents or destination.exists():
+            raise ValueError("Use a new destination directory outside the source project")
+
+        name = project.project_name
+
+        def launch_marker(folder: Path) -> Optional[Path]:
+            # HEC-RAS 7.0.2 launches temporarily list one plan in the project file.
+            for suffix in (CLAIM_SUFFIX, BACKUP_SUFFIX):
+                marker = folder / f"{name}.prj{suffix}"
+                if marker.exists():
+                    return marker
+            return None
+
+        marker = launch_marker(root)
+        if marker is not None:
+            raise ValueError(
+                f"{marker.name} shows an active or unrecovered HEC-RAS launch in the source project"
+            )
+        compiled = root / f"{plan.name}.tmp.hdf"
+        boundary = root / f"{name}.b{number}"
+        geometry_input = root / f"{name}.x{geometry}"
+        bundle = (compiled, boundary, geometry_input)
+        for path in bundle:
+            if not path.is_file() or not path.stat().st_size:
+                raise FileNotFoundError(f"Required compiled plan input is missing or empty: {path.name}")
+
+        def identity(path: Path) -> tuple[int, int]:
+            status = path.stat()
+            return status.st_size, status.st_mtime_ns
+
+        bundle_identity = {path.name: identity(path) for path in bundle}
+        flow = str(RasPlan.get_plan_value(plan, "Flow File", ras_object=project) or "").strip()
+        geom_name, flow_name = f"{name}.g{geometry}", f"{name}.{flow}"
+        oldest = min(bundle, key=lambda path: bundle_identity[path.name][1])
+        text_inputs = (plan, root / geom_name, root / flow_name)
+        for path in text_inputs:
+            if not path.is_file():
+                raise FileNotFoundError(f"Project file is missing: {path.name}")
+        # Recorded once: the freshness check and the post-copy check use the
+        # same identities, so an edit between them cannot pass either one.
+        watched = [*bundle, root / f"{name}.prj", *text_inputs]
+        watched_identity = {
+            **bundle_identity,
+            **{path.name: identity(path) for path in (root / f"{name}.prj", *text_inputs)},
+        }
+        for path in text_inputs:
+            if watched_identity[path.name][1] > bundle_identity[oldest.name][1]:
+                raise ValueError(f"{path.name} is newer than {oldest.name}. Preprocess the plan again.")
+        for path in (boundary, geometry_input):
+            with path.open(encoding="latin-1") as stream:
+                if RasCmdr._ras_release_tuple(stream.readline()) != release:
+                    raise ValueError(f"{path.name} must be compiled using HEC-RAS 7.0.2")
+        for line in boundary.read_text(encoding="latin-1").splitlines():
+            value = line.strip().strip('"')
+            if value.casefold().endswith(".dss"):
+                dss_path = Path(value)
+                if dss_path.anchor or ".." in dss_path.parts:
+                    raise ValueError(f"{boundary.name} requires project-relative DSS paths")
+        if RasCmdr._tmp_hdf_ras_release(compiled) != release:
+            raise ValueError(f"{compiled.name} must be compiled using HEC-RAS 7.0.2")
+        with h5py.File(compiled, "r") as hdf:
+            if "Results" in hdf:
+                raise ValueError(f"{compiled.name} contains results already. Use a pre-solve HDF.")
+            info = hdf.get("Plan Data/Plan Information")
+            if info is None or info.attrs.get("Plan Filename") not in (plan.name, plan.name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected plan")
+            if info.attrs.get("Geometry Filename") not in (geom_name, geom_name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected geometry")
+            if info.attrs.get("Flow Filename") not in (flow_name, flow_name.encode()):
+                raise ValueError(f"{compiled.name} does not identify the selected flow file")
+            # Every plan that uses this geometry writes the same .x## file. Its
+            # third line holds the short identifier of the plan that wrote it.
+            short_id = info.attrs.get("Plan ShortID", b"")
+            short_id = short_id.decode("latin-1") if isinstance(short_id, bytes) else str(short_id)
+            lines = geometry_input.read_text(encoding="latin-1").splitlines()
+            if len(lines) < 3 or lines[2].strip() != short_id.strip():
+                raise ValueError(
+                    f"{geometry_input.name} was compiled for another plan. Preprocess the plan again."
+                )
+            # Read again: a plan relabelled since initialization must count.
+            reader = getattr(project, "get_plan_entries", None)
+            plans = reader() if callable(reader) else getattr(project, "plan_df", None)
+            if plans is not None and {"plan_number", "Geom File", "Short Identifier"} <= set(plans.columns):
+                # The label is all .x## records; another plan with it is indistinguishable.
+                def suffix(value: Any) -> str:
+                    # "02" or "Project.g02" names the same geometry.
+                    match = re.search(r"(\d+)\s*$", str(value))
+                    return match.group(1).zfill(2) if match else ""
+
+                sharing = [
+                    suffix(row["plan_number"]) for _, row in plans.iterrows()
+                    if suffix(row["plan_number"]) != number
+                    and suffix(row["Geom File"]) == geometry
+                    and str(row["Short Identifier"]).strip() == short_id.strip()
+                ]
+                if sharing:
+                    raise ValueError(
+                        f"Plans {', '.join([number, *sharing])} share geometry {geometry} and the "
+                        f"short identifier {short_id.strip()!r}, so {geometry_input.name} cannot be "
+                        "tied to one plan. Give each plan a unique short identifier."
+                    )
+            parameters = hdf.get("Plan Data/Plan Parameters")
+            if parameters is None:
+                raise ValueError(f"{compiled.name} is missing the compiled plan parameters")
+            if cores is not None and not any(
+                name in parameters.attrs for name in ("1D Cores", "2D Cores (per mesh)")
+            ):
+                raise ValueError(f"{compiled.name} has no solver core settings for num_cores to change")
+        try:
+            problems = check_solver_ready(compiled)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f"{compiled.name} is not a readable compiled plan: {exc}") from exc
+        if problems:
+            raise ValueError(f"{compiled.name} is not ready for the unsteady solver: " + "; ".join(problems))
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=".ras-pre-", dir=destination.parent))
+        result_hdf = work_dir / f"{plan.name}.hdf"
+        staged = work_dir / compiled.name
+        log = work_dir / f"_compute_precompiled_p{number}.log"
+        details = {
+            "engine": "precompiled_windows",
+            "result_scope": "unsteady_solver",
+            "selected_executable_path": str(executable),
+            "selected_executable_sha256": solver_hash,
+            "log_path": str(log),
+            "work_dir": str(work_dir),
+        }
+
+        stage = "project_staging"
+        try:
+            shutil.copytree(root, work_dir, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+            for folder in (root, work_dir):
+                marker = launch_marker(folder)
+                if marker is not None:
+                    raise RuntimeError(f"A HEC-RAS launch started while the project was being copied ({marker.name})")
+            for path in watched:
+                if any(identity(item) != watched_identity[path.name] for item in (path, work_dir / path.name)):
+                    raise RuntimeError(f"{path.name} changed while the project was being copied")
+            # Results and messages of an earlier run would read as part of this one.
+            for stale in (
+                result_hdf.name, f"{name}.O{number}", f"{name}.r{number}", f"{name}.bco{number}",
+                f"{plan.name}.comp_msgs.txt", f"{plan.name}.computeMsgs.txt",
+                f"{plan.name}.data_errors.txt", f"{plan.name}.data_warnings.txt",
+                f"_compute_p{number}.log",
+            ):
+                (work_dir / stale).unlink(missing_ok=True)
+            if cores is not None:
+                details["compiled_cores"] = RasCmdr._set_linux_hdf_num_cores(staged, cores)
+            solver_arguments = RasCmdr._native_solver_arguments(
+                RasCmdr._linux_solver_arguments_for_release(release),
+                tmp_hdf=staged, project_name=name, plan_number=number, geom_number=geometry,
+            )
+
+            stage = "unsteady_solver"
+            with log.open("wb") as output:
+                completed = subprocess.run(
+                    [str(executable), *solver_arguments],
+                    cwd=work_dir, env=environment, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            details["returncode"] = completed.returncode
+            if completed.returncode:
+                raise RuntimeError(f"RasUnsteady exited with code {completed.returncode}")
+            success, reason = RasCmdr._validate_linux_solve(log, staged, number)
+            if not success:
+                raise RuntimeError(reason)
+            with h5py.File(staged, "r") as hdf:
+                summary = hdf.get("Results/Unsteady/Summary")
+                if summary is None or summary.attrs.get("Solution") not in (
+                    "Unsteady Finished Successfully", b"Unsteady Finished Successfully",
+                ):
+                    raise RuntimeError("The unsteady summary does not report successful completion")
+                window = RasCmdr._inspect_simulation_window(hdf)
+                if window["window_complete"] is not True:
+                    raise RuntimeError(window["detail"])
+
+            stage = "result_publication"
+            release_native_sessions(work_dir)
+            staged.replace(result_hdf)
+            work_dir.rename(destination)
+        except (
+            AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            detail = f"Missing entry {exc}" if isinstance(exc, KeyError) else str(exc)
+            logger.error("Precompiled unsteady plan %s failed at %s. %s", number, stage, detail)
+            details.update(failure_stage=stage, failure_detail=detail)
+            return ComputeResult(False, completion_verified=False, execution_details=details)
+
+        if "compiled_cores" in details:
+            details["compiled_cores"]["path"] = str(destination / result_hdf.name)
+        details.update(
+            result_hdf=str(destination / result_hdf.name),
+            log_path=str(destination / log.name),
+            work_dir=str(destination),
+        )
+        return ComputeResult(True, execution_details=details)
+
+    @staticmethod
+    def _postprocess_precompiled(
+        replay_folder: Union[str, Path],
+        run_file: Union[str, Path],
+        dest_folder: Union[str, Path],
+        plan_number: Union[str, Number],
+        ras_exe_path: Union[str, Path],
+        *,
+        generate_post_process: bool = True,
+        max_runtime: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Replay HEC-RAS 7.0.2 1D post-processing on a precompiled result copy.
+
+        Qualification helper for :meth:`compute_plan_precompiled`. It starts
+        ``RasSteady.exe`` on the ``.r##`` run file and then, unless disabled,
+        ``RasProcess.exe GeneratePostProcess``, as the HEC-RAS launcher does.
+        ``RasSteady.exe`` opens ``.p##.hdf``; it does not read ``.p##.tmp.hdf``.
+        It returns 0 when it cannot open that file.
+        The launcher writes ``.r##`` after the unsteady solve and stores the
+        computed flows in it. ``run_file`` must therefore come from a complete
+        HEC-RAS run with the same solution. This helper cannot create it and
+        does not check that the two solutions match.
+
+        Returns:
+            dict: ``result_hdf``, ``log_path``, and the arguments and return
+            code of each entry in ``steps``. The replay folder is not changed.
+
+        Raises:
+            OSError: A required file is missing.
+            ValueError: The destination exists, the release is not 7.0.2, the
+                run file names an absolute path, or the result already holds
+                post-processed profiles.
+            RuntimeError: A step failed or wrote no post-processed profiles.
+            subprocess.TimeoutExpired: A step exceeded ``max_runtime``.
+        """
+        import h5py
+
+        from ._single_plan_project import ras_release_tuple
+
+        timeout = RasCmdr._normalize_max_runtime(max_runtime)
+        ras_exe = Path(ras_exe_path)
+        if ras_release_tuple(ras_exe_path=ras_exe) != (7, 0, 2):
+            raise ValueError("Post-processing replay requires HEC-RAS 7.0.2")
+        steady, _ = RasCmdr._resolve_executable_provenance(ras_exe.parent / "x64" / "RasSteady.exe")
+        process, _ = RasCmdr._resolve_executable_provenance(ras_exe.parent / "RasProcess.exe")
+        number = RasUtils.normalize_ras_number(plan_number)
+        replay, destination = Path(replay_folder).resolve(), Path(dest_folder).resolve()
+        if destination == replay or replay in destination.parents or destination.exists():
+            raise ValueError("Use a new destination directory outside the replay folder")
+        results = sorted(replay.glob(f"*.p{number}.hdf"))
+        if len(results) != 1:
+            raise FileNotFoundError(f"Expected one plan {number} result HDF, found {len(results)}")
+        with h5py.File(results[0], "r") as hdf:
+            # RasSteady.exe can exit 0 without writing; old profiles would then pass.
+            if "Results/Post Process" in hdf:
+                raise ValueError(f"{results[0].name} already holds post-processed profiles")
+        content = Path(run_file).read_bytes()
+        if RasCmdr._ras_release_tuple(content[:80].decode("latin-1")) != (7, 0, 2):
+            raise ValueError("The run file must be written by HEC-RAS 7.0.2")
+        if re.search(rb"(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\[A-Za-z0-9]", content):
+            raise ValueError("The run file names an absolute path and cannot be replayed elsewhere")
+
+        shutil.copytree(replay, destination, ignore=RasUtils.ignore_windows_reserved)
+        result_hdf = destination / results[0].name
+        name = result_hdf.name[: -len(f".p{number}.hdf")]
+        staged_run = destination / f"{name}.r{number}"
+        staged_run.write_bytes(content)
+        log = destination / f"_postprocess_precompiled_p{number}.log"
+        steps: List[Dict[str, Any]] = []
+
+        def run_step(executable: Path, *arguments: str) -> None:
+            with log.open("ab") as output:
+                completed = subprocess.run(
+                    [str(executable), *arguments], cwd=destination, stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                )
+            steps.append({
+                "executable": executable.name, "arguments": list(arguments),
+                "returncode": completed.returncode,
+            })
+            if completed.returncode:
+                raise RuntimeError(f"{executable.name} exited with code {completed.returncode}")
+
+        run_step(steady, str(staged_run))
+        with h5py.File(result_hdf, "r") as hdf:
+            if "Results/Post Process/Steady/Output" not in hdf:
+                raise RuntimeError("RasSteady.exe wrote no post-processed profiles")
+            units = hdf.attrs["Units System"]
+        units = units.decode("latin-1") if isinstance(units, bytes) else str(units)
+        if generate_post_process:
+            run_step(process, "GeneratePostProcess", str(result_hdf), f"Units={units}")
+        return {"result_hdf": str(result_hdf), "log_path": str(log), "steps": steps}
+
+    @staticmethod
+    @log_call
     def compute_plan_linux(
         plan_number: Union[str, Number],
         ras_exe_dir: Union[str, Path],
@@ -8174,14 +9097,13 @@ class RasCmdr:
 
             try:
                 start_time = time.time()
-                # Argument convention differs by release (CLB-886):
-                #   cfile  (<6.3.1, e.g. 5.0.7, 6.1): <engine> {proj}.c{geom} b{plan}
-                #                                     (cwd-relative basenames)
-                #   tmphdf (6.3.1+):                  RasUnsteady {proj}.p{plan}.tmp.hdf x{geom}
-                if solver_arguments == "cfile":
-                    ras_args = [c_file.name, f"b{plan_num_str}"]
-                else:
-                    ras_args = [str(tmp_hdf), f"x{geom_num}"]
+                ras_args = RasCmdr._native_solver_arguments(
+                    solver_arguments,
+                    tmp_hdf=tmp_hdf,
+                    project_name=project_name,
+                    plan_number=plan_num_str,
+                    geom_number=geom_num,
+                )
                 with open(log_path, "w") as log_fh:
                     # Reassert modern result ownership immediately before
                     # every solver attempt, after log creation succeeds.
@@ -8397,6 +9319,32 @@ class RasCmdr:
         return "cfile" if padded < RasCmdr._LINUX_TMPHDF_FIRST_RELEASE else "tmphdf"
 
     @staticmethod
+    def _native_solver_arguments(
+        convention: str,
+        *,
+        tmp_hdf: Union[str, Path],
+        project_name: str,
+        plan_number: str,
+        geom_number: str,
+    ) -> List[str]:
+        """Return the arguments that follow the native unsteady solver executable.
+
+        ``cfile`` (before 6.3.1, e.g. 5.0.7, 6.1) takes the computed-geometry file
+        and the boundary token, both relative to the project folder (CLB-886).
+        ``tmphdf`` (6.3.1 and later) takes the compiled plan HDF and the geometry
+        token. Select ``convention`` with :meth:`_linux_solver_arguments_for_release`
+        or :meth:`_select_linux_solver_arguments`.
+
+        Raises:
+            ValueError: If ``convention`` is not a known convention.
+        """
+        if convention == "cfile":
+            return [f"{project_name}.c{geom_number}", f"b{plan_number}"]
+        if convention == "tmphdf":
+            return [str(tmp_hdf), f"x{geom_number}"]
+        raise ValueError(f"Unknown native solver argument convention: {convention!r}")
+
+    @staticmethod
     def _tmp_hdf_ras_release(tmp_hdf: Union[str, Path]) -> Optional[tuple]:
         """Read the release from a plan HDF root ``File Version``; ``None`` if unknown."""
         try:
@@ -8447,6 +9395,7 @@ class RasCmdr:
         if (
             isinstance(requested_cores, bool)
             or not isinstance(requested_cores, Number)
+            or (isinstance(requested_cores, float) and not math.isfinite(requested_cores))
             or int(requested_cores) != requested_cores
             or int(requested_cores) < 1
         ):
@@ -9467,13 +10416,13 @@ printf '__RAS_COMMANDER_WSL_RECOVERY__ status=%s term=%s kill=%s pid=%s start=%s
         project_name_q = shlex.quote(project_name)
         ras_exe_q = shlex.quote(ras_exe)
         ras_exe_dir_q = shlex.quote(ras_exe_dir)
-        if solver_arguments == "cfile":
-            # Pre-6.3.1: cwd-relative computed geometry and boundary tokens.
-            tmp_hdf_q = shlex.quote(f"{project_name}.c{geom_num}")
-            geom_arg_q = shlex.quote(f"b{plan_number}")
-        else:
-            tmp_hdf_q = shlex.quote(tmp_hdf_wsl)
-            geom_arg_q = shlex.quote(f"x{geom_num}")
+        tmp_hdf_q, geom_arg_q = map(shlex.quote, RasCmdr._native_solver_arguments(
+            solver_arguments,
+            tmp_hdf=tmp_hdf_wsl,
+            project_name=project_name,
+            plan_number=plan_number,
+            geom_number=geom_num,
+        ))
         log_path_q = shlex.quote(log_path_wsl)
         state_file_q = shlex.quote(state_path.name)
         lease_token_q = shlex.quote(str(wsl_plan_lease["token"]))

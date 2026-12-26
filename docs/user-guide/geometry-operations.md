@@ -430,3 +430,40 @@ RasGeometry.set_station_elevation("01", river, reach, station, sta_elev)
 GeomPreprocessor.clear_geompre_files()
 success = RasCmdr.compute_plan("01", dest_folder="./modified_run")
 ```
+
+## Inspect and remove unassigned boundary condition lines
+
+Some legacy geometry files contain drawn boundary condition (BC) lines with no
+2D flow area. `GeomBcLines.get_bc_lines()` rejects such a file.
+`inspect_bc_line_blocks()` reports these lines as `unassigned`:
+
+```python
+from ras_commander.geom import GeomBcLines
+
+lines = GeomBcLines.inspect_bc_line_blocks("delivered/Model.g01")
+print(lines[["name", "storage_area", "area_association_status"]])
+```
+
+`delete_unassigned_bc_lines()` removes selected lines from a byte-identical copy
+of the delivered geometry, kept outside the source directory. Take the active
+names from the flow files that run with this geometry, for example with
+`RasUnsteady.extract_boundary_and_tables()`:
+
+```python
+receipt = GeomBcLines.delete_unassigned_bc_lines(
+    "runs/review-01/Model.g01",
+    ["Unused drawing"],
+    source_geometry="delivered/Model.g01",
+    expected_geometry_sha256=lines.attrs["source_sha256"],
+    active_boundary_names=["Inlet", "Outlet"],
+)
+```
+
+It refuses assigned or active lines, malformed blocks, changed files and linked
+paths. All bytes outside the removed blocks are kept, a backup is written beside
+the clone, and the receipt records the hashes before and after. Run geometry
+preprocessing and review the model before using the result.
+
+A compiled HDF without the BC line group does not show that the geometry text has
+none. `HdfBndry.get_bc_lines()` then returns an empty frame in the file's CRS, with
+`attrs["boundary_condition_lines"]["status"]` set to `not_present_in_hdf`.

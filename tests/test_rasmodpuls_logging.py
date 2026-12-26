@@ -89,6 +89,7 @@ def test_extract_storage_outflow_keeps_one_info_summary(
     flow_area_name = "Mesh"
 
     with h5py.File(plan_hdf, "w") as hdf:
+        hdf.attrs["Units System"] = "US Customary"
         flow_group = hdf.create_group(
             "Results/Unsteady/Output/Output Blocks/Base Output/"
             f"Unsteady Time Series/2D Flow Areas/{flow_area_name}"

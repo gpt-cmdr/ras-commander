@@ -1548,7 +1548,7 @@ def make_social_exports(
             fig.text(
                 0.5,
                 0.088,
-                "pip install ras-commander-fast-mesh   |   cargo add ras-commander-fast-mesh   |   rascommander.info/ras/native-engine/#mesh-engine",
+                "pip install ras-commander-fast-mesh   |   cargo add ras-commander-fast-mesh   |   rascommander.info/ras/native-mesh-engine/",
                 ha="center",
                 fontsize=10.4 * fs_scale,
                 family="monospace",

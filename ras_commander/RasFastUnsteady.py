@@ -20,7 +20,7 @@ from .LoggingConfig import get_logger
 from .RasDialogWatchdog import _DialogWatchdogRequiredError
 from .RasPlan import RasPlan
 from .RasPreprocess import RasPreprocess
-from .RasPrj import RasPrj, _copied_prj_init_kwargs
+from .RasPrj import RasPrj, _copied_prj_init_kwargs, _inherit_ras_version
 from .RasUtils import RasUtils
 from ._ras_text import _replace_ras_bytes
 
@@ -405,6 +405,7 @@ def _copy_project(source, destination):
         load_results_summary=False,
         **_copied_prj_init_kwargs(destination, source.prj_file),
     )
+    _inherit_ras_version(project, source)
     return project
 
 
