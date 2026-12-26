@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "purpose": "Current stable package discovery; not a compatibility qualification record.",
-  "observed_utc": "2026-12-15T05:22:27.780868+00:00",
+  "observed_utc": "2026-12-21T17:59:45.670145+00:00",
   "packages": {
     "ras-commander": {
       "status": "released",
-      "version": "0.127.0",
+      "version": "0.128.0",
       "requires_python": ">=3.10",
       "requires_dist": [
         "Pillow>=9.0; extra == \"all\"",
@@ -79,9 +79,10 @@
         "pywin32>=227; sys_platform == \"win32\" and extra == \"compute\"",
         "pywin32>=227; sys_platform == \"win32\" and extra == \"execution\"",
         "pywin32>=227; sys_platform == \"win32\" and extra == \"full\"",
-        "ras-commander-fast-dss<0.2,>=0.1.2; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\"))) and extra == \"all\"",
-        "ras-commander-fast-dss<0.2,>=0.1.2; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\"))) and extra == \"dss\"",
-        "ras-commander-fast-dss<0.2,>=0.1.2; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\"))) and extra == \"dss-native\"",
+        "ras-commander-fast-dss<0.4,>=0.3.0; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\") or (platform_system == \"Darwin\" and platform_machine == \"x86_64\"))) and extra == \"all\"",
+        "ras-commander-fast-dss<0.4,>=0.3.0; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\") or (platform_system == \"Darwin\" and platform_machine == \"x86_64\"))) and extra == \"dss\"",
+        "ras-commander-fast-dss<0.4,>=0.3.0; (platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\") or (platform_system == \"Darwin\" and platform_machine == \"x86_64\"))) and extra == \"dss-native\"",
+        "ras-commander-fast-dss<0.4,>=0.3.0; platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Linux\" and platform_machine == \"aarch64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\") or (platform_system == \"Darwin\" and platform_machine == \"x86_64\"))",
         "ras-commander-fast-hdf<0.6,>=0.5.0; extra == \"fast\"",
         "ras-commander-fast-hdf<0.6,>=0.5.0; extra == \"fast-hdf\"",
         "ras-commander-fast-hdf<0.6,>=0.5.0; platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\"))",
@@ -132,23 +133,23 @@
       ],
       "archives": [
         {
-          "filename": "ras_commander-0.127.0-py3-none-any.whl",
+          "filename": "ras_commander-0.128.0-py3-none-any.whl",
           "package_type": "bdist_wheel",
-          "sha256": "e78327b2984c6c76aa4f592ada219eb8c8e29e030bf385bc9495ce94b10c6cad",
-          "url": "https://files.pythonhosted.org/packages/b4/64/2a69825241b164f2318418aec3af4156519503767b8266e1c0be9af6a647/ras_commander-0.127.0-py3-none-any.whl",
-          "size_bytes": 3942558,
-          "uploaded_utc": "2026-12-15T01:52:58.552789Z"
+          "sha256": "9a411072368c8f343b82671fee0ab178296aaeda9590dbc9b8b76581a3511697",
+          "url": "https://files.pythonhosted.org/packages/b3/4f/1e2e8e747ec79700b47509408f55dd43c2de465346703481ee88236753ac/ras_commander-0.128.0-py3-none-any.whl",
+          "size_bytes": 4047767,
+          "uploaded_utc": "2026-12-20T15:24:00.857591Z"
         },
         {
-          "filename": "ras_commander-0.127.0.tar.gz",
+          "filename": "ras_commander-0.128.0.tar.gz",
           "package_type": "sdist",
-          "sha256": "1d45103a54c01ad74f344b32ae66f31aab422c44d4bcd802b08c7ae9f5f6ebc8",
-          "url": "https://files.pythonhosted.org/packages/f2/2a/45999bf1bbf6cea699dd2e667270c21882fa6abea78f105ba684b0491026/ras_commander-0.127.0.tar.gz",
-          "size_bytes": 5662197,
-          "uploaded_utc": "2026-12-15T01:53:00.297715Z"
+          "sha256": "39b4f4296ec14be25ab888f6e15c4f284adc2fb2df1aa44d2b9745d9fd0814ea",
+          "url": "https://files.pythonhosted.org/packages/44/78/c2a8a34eb9e51d684531ac98b2cfe72b44cda9a601b8a0fa615de9fab312/ras_commander-0.128.0.tar.gz",
+          "size_bytes": 5846058,
+          "uploaded_utc": "2026-12-20T15:24:02.761875Z"
         }
       ],
-      "source": "https://pypi.org/pypi/ras-commander/0.127.0/json",
+      "source": "https://pypi.org/pypi/ras-commander/0.128.0/json",
       "qualification": "not_established_by_metadata_check"
     },
     "ras-commander-mcp": {
