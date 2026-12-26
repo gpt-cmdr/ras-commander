@@ -229,9 +229,11 @@ def _scan_ras_process_handles(
     handles: Dict[Tuple[int, float], Any] = {}
 
     try:
-        process_iterator = psutil_module.process_iter(
-            ["pid", "name", "create_time", "cmdline", "exe", "cwd"]
-        )
+        # Classify by name first. On Windows, cmdline and cwd are read out of
+        # each process's own memory, so prefetching them for every process on
+        # the host takes seconds to minutes. Only an exact HEC-RAS name needs
+        # them, and the loop below reads them for those processes.
+        process_iterator = psutil_module.process_iter(["pid", "name"])
         for process in process_iterator:
             pid: Optional[int] = None
             name: Optional[str] = None
@@ -270,19 +272,26 @@ def _scan_ras_process_handles(
 
             values: Dict[str, Any] = {}
             process_complete = True
+            process_errors = []
+            exited = False
             for field in ("create_time", "cmdline", "exe", "cwd"):
                 try:
                     values[field] = _read_process_value(process, field)
                 except Exception as error:
                     process_complete = False
-                    errors.append(
-                        _query_error(
-                            pid=pid,
-                            operation=f"query_{field}",
-                            error=error,
-                        )
+                    query_error = _query_error(
+                        pid=pid, operation=f"query_{field}", error=error
                     )
+                    if query_error.reason_code == "process_exited_during_query":
+                        # Gone since its name was read, so it holds no plan.
+                        # process_iter() skips such a process in the same way.
+                        exited = True
+                        break
+                    process_errors.append(query_error)
 
+            if exited:
+                continue
+            errors.extend(process_errors)
             if not process_complete:
                 continue
             try:

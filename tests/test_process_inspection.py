@@ -124,7 +124,7 @@ class FakePsutil:
     def process_iter(self, attrs):
         self.process_iter_calls += 1
         assert attrs in (
-            ["pid", "name", "create_time", "cmdline", "exe", "cwd"],
+            ["pid", "name"],
             ["pid", "name", "create_time", "cmdline"],
         )
         if self.snapshots is not None:
@@ -486,6 +486,65 @@ def test_strict_inventory_ignores_non_ras_windows_pid_zero():
     assert result.complete is True
     assert [item.pid for item in result.processes] == [10]
     assert result.query_errors == ()
+
+
+class _LazyPsutil(FakePsutil):
+    """Prefetch only the requested fields, as psutil does, and log later reads."""
+
+    def process_iter(self, attrs):
+        self.reads = []
+        for process in super().process_iter(attrs):
+            process.info = {
+                field: value for field, value in process.info.items() if field in attrs
+            }
+
+            def read(field, value, pid=process.pid, original=process._read):
+                self.reads.append((pid, field))
+                return original(field, value)
+
+            process._read = read
+            yield process
+
+
+def test_scan_reads_command_lines_of_hec_ras_processes_only():
+    """Reading them for the whole host stalled Rust result publication."""
+    solver = FakeProcess(11, "RasUnsteady.exe", ["RasUnsteady.exe", "x04", "b04"])
+    others = [FakeProcess(pid, "svchost.exe", ["svchost.exe"]) for pid in (20, 21)]
+    protected = FakeProcess(
+        22, "MsMpEng.exe", [], denied_fields=("cmdline", "cwd", "exe", "create_time")
+    )
+    fake = _LazyPsutil([solver, *others, protected])
+
+    inventory = scan_ras_processes(psutil_module=fake)
+
+    assert inventory.complete
+    (record,) = inventory.processes
+    assert record.command_line == ("RasUnsteady.exe", "x04", "b04")
+    assert (record.create_time, record.working_directory) == (1.0, r"C:\Models")
+    assert set(fake.reads) == {
+        (11, field) for field in ("create_time", "cmdline", "exe", "cwd")
+    }
+
+
+def test_process_that_exits_during_the_scan_does_not_block_it():
+    exiting = FakeProcess(11, "RasUnsteady.exe", ["RasUnsteady.exe", "x04", "b04"])
+    active = FakeProcess(12, "Ras.exe", ["Ras.exe", "Other.prj"])
+    fake = _LazyPsutil([exiting, active])
+    exiting.name = lambda: "RasUnsteady.exe"
+    processes = fake.process_iter
+
+    def process_iter(attrs):
+        for process in processes(attrs):
+            if process is exiting:
+                process.running = False
+            yield process
+
+    fake.process_iter = process_iter
+
+    inventory = scan_ras_processes(psutil_module=fake)
+
+    assert inventory.complete
+    assert [record.pid for record in inventory.processes] == [12]
 
 
 def test_strict_inventory_reports_access_denied_and_is_incomplete():

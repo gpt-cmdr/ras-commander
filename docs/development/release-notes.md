@@ -9,6 +9,23 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Rust runs return sooner after the solve on Windows.** Before publishing a result,
+  RAS Commander checks that no HEC-RAS process still uses the plan. The check read the
+  command line and working folder of every process on the computer. It now reads them
+  only for HEC-RAS processes. This also speeds up the other calls that use the check,
+  such as `RasCmdr.inspect_plan_processes()` and `cancel_plan_exact()`.
+  `execution_details` now has `post_solve_seconds`, and the seconds of each phase in
+  `publication_timings`.
+- **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts
+  `rust_solver`, `rust_threads`, `rust_allow_unqualified_features`,
+  `rust_write_reference_output` and `rust_extra_args`. Runs without them use the same
+  command line as before.
+- **Storm ensembles.** `RasCmdr.compute_ensemble_rust()` and
+  `RasFastUnsteady.solve_ensemble()` solve several preprocessed plans on one mesh with
+  `fast-unsteady solve-ensemble`, and report the status of each plan.
+  `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
+- **`encroachment_output` is a known omitted output.** A Rust run of a plan with
+  encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was

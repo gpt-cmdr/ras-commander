@@ -100,6 +100,68 @@ print(run.execution_details["omitted_outputs"]["accepted"])
 The failure message names the families to accept. A family the engine could
 not check is listed under `unchecked` and needs the same acceptance.
 
+These options go to the engine. Without them, the engine uses its own defaults:
+
+| Option | Engine setting |
+|---|---|
+| `rust_solver` | `--solver`: `mkl`, `faer`, `amg`, `gpu-amg` or `gpu-amg-vram`, if the build has it |
+| `rust_threads` | `--threads`; `num_cores` only affects native preprocessing |
+| `rust_allow_unqualified_features` | One `--allow-unqualified-feature` for each key; the results are unqualified |
+| `rust_write_reference_output` | `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`, 1 or 0 |
+| `rust_extra_args` | Any other `solve` arguments, unchanged |
+
+```python
+run = RasCmdr.compute_plan(
+    "18",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="bald-eagle-rust",
+    rust_solver="faer",
+    rust_threads=4,
+    rust_write_reference_output=True,
+    rust_accept_omitted_outputs=["dss_output"],
+)
+```
+
+#### Several storms on one mesh
+
+`RasCmdr.compute_ensemble_rust()` runs `fast-unsteady solve-ensemble`, which
+reads the mesh once and solves several plans in one process. It is experimental
+and needs an engine build later than `0.3.0-exp`. The plans must have identical
+geometry, and one call takes up to 64 of them. Preprocess each plan first:
+
+```python
+bundles = {}
+for plan in ["01", "02", "03"]:
+    prepared = RasPreprocess.preprocess_plan(plan, ras_object=project)
+    bundles[plan] = RasFastUnsteady.save_bundle(prepared, f"runs/bundles/{plan}")
+
+sweep = RasCmdr.compute_ensemble_rust(
+    bundles,
+    "runs/sweep",
+    rust_executable=cli,
+    rust_solver="faer",
+    rust_accept_omitted_outputs=["dss_output", "write_detailed"],
+    rust_extra_args=["--cpu-workers", "4"],
+)
+for plan, ok in sweep.items():
+    print(plan, ok, sweep.execution_details_by_plan[plan]["result_hdf"])
+```
+
+- Save each bundle before you preprocess the next plan. Plans of one geometry use
+  the same `.x##` file name, so the next plan replaces the file.
+- Without `--cpu-workers`, the engine solves all plans at the same time.
+- Native preprocessing turns on `Write Detailed` in the plan file, so accept
+  `write_detailed` unless you restore the file.
+- The result HDFs stay in the output folder. They are not copied to the project.
+- `sweep` is true only if every plan succeeded. A failed plan does not affect
+  the others.
+- `warmup_fork=True` shares the warm-up of SWE-ELM plans whose warm-up is
+  identical. `envelope_only=True` writes only the summary extrema.
+- `cluster_storms=True` needs an engine build with that option. It never runs
+  different plans at the same time, so here it solves them one after another.
+
 `max_runtime` bounds the Rust solve process. Native preprocessing has its own
 deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
 by default. With `dialog_watchdog=False`, native preprocessing runs with no
