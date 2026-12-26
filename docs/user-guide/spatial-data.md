@@ -771,8 +771,9 @@ geometry HDF is not. Rename it after the model, or compute the plan again.
 
 **Other projects.** Their files do not count for the unit and projection, whether they are
 loaded or in the same folder. `flood_extent()` makes one exception. If the plan HDF has no
-mesh and its geometry HDF is not found, it can take the geometry of a loaded project, from the
-plan with the same number, even if that is another project. It then checks the unit and
+mesh and its geometry HDF is not beside it, it can take the geometry of a loaded project, from
+the plan with the same number, even if that is another project and the plan names a geometry in
+another folder. It then checks the unit and
 projection of that geometry too, and the unit must be that of the plan. So a loaded project
 can decide whether such a call gives a result or an error. Whether it is the right geometry is
 not checked.

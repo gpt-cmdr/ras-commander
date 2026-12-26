@@ -37,7 +37,7 @@ alone does not identify a development checkout.
 
 - **Errors for models with unclear units or projection.** The five functions above read
   both from the model's own files. Another loaded project does not count, with one
-  exception. If a plan HDF has no mesh and its geometry HDF is not found, `flood_extent()`
+  exception. If a plan HDF has no mesh and its geometry HDF is not beside it, `flood_extent()`
   can take the geometry of a loaded project, from the plan with the same number. It then
   checks the unit and projection of that geometry too, so the loaded project can decide
   whether there is a result or an error.
