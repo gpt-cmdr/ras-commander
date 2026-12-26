@@ -3585,7 +3585,7 @@ class GeomLateral:
             has_points = len(source) > 2
 
             values = {4: len(faces[0]), 5: len(faces[1])}
-            fields = GeomBridge._parse_csv_values(params)
+            fields = [part.strip() for part in params.split(',')]
             for index, value, default in ((0, deck_distance, 50.0), (2, weir_coef, 2.6)):
                 if value is None and not has_points and not GeomBridge._parse_optional_float(fields[index]):
                     value = default

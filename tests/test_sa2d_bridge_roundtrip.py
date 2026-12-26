@@ -792,6 +792,18 @@ def test_deck_field_with_an_equals_sign_is_kept(tmp_path, geom):
     )
 
 
+def test_empty_deck_with_an_equals_sign_in_a_field_can_be_filled(tmp_path, geom):
+    """The parameter line has no keyword, so an equals sign there belongs to a field."""
+    deck = GeomLateral.get_bridge_deck(geom, NAME)
+    header = BLOCK["deck"].splitlines()[0]
+    params = "0,0,0,0, 0, 0, , , 0.98, 0, 1,2,tag=x,4"
+    empty = _write(tmp_path / "empty.g01", {**BLOCK, "deck": f"{header}\n{params}\n"})
+    GeomLateral.set_bridge_deck(empty, NAME, deck, create_backup=False)
+    text = _read(empty)
+    assert "50,0,2.6,0," in text and "1,2,tag=x,4" in text
+    pd.testing.assert_frame_equal(GeomLateral.get_bridge_deck(empty, NAME), deck)
+
+
 def test_section_tables_are_read_wherever_they_stand(tmp_path):
     """The reader finds bank stations and Manning's n by keyword, as the writer does."""
     block = {**BLOCK, "br_se_1": BLOCK["br_se_1"].replace("1,3", "1,3,x") + EXTENSION}
