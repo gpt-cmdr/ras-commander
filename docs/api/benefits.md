@@ -36,7 +36,10 @@ The output is a one-band `uint8` GeoTIFF with a categorical color table:
 `area_acres` in the statistics and polygons is computed in the CRS of the Depth
 rasters. A CRS that distorts area where they are analyzed, such as Web Mercator
 away from the equator, raises `ValueError`; see
-[Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes).
+[Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes). The check
+samples nine points and accepts up to 2% difference from ground area, so
+accepted acres can still be off by about that much, and places between the
+points are not checked.
 
 If `analysis_boundary` is supplied, classification is limited to cells whose
 centers fall inside it. Cells inside `improvement_boundary` are excluded from

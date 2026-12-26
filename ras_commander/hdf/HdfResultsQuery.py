@@ -23,7 +23,7 @@ from .HdfMesh import HdfMesh
 from .HdfPlan import HdfPlan
 from .HdfResultsMesh import HdfResultsMesh
 from .HdfResultsPlan import HdfResultsPlan
-from ._model_scale import model_metres_per_unit, perimeter_points
+from ._model_scale import _model_files, model_metres_per_unit, perimeter_points
 from .._areal_scale import feet_per_unit
 from ..Decorators import standardize_input, log_call
 from ..fast_hdf import read_attr, read_typed, reraise_required
@@ -2799,14 +2799,13 @@ class HdfResultsQuery:
         geom_hdf_path = _resolve_geometry_hdf(hdf_path, ras_object=ras_object)
         cache = _get_kdtree(geom_hdf_path, ras_object=ras_object)
         points = perimeter_points(geom_hdf_path)
-        # A loaded project can supply the geometry, whose areas are in its own unit
-        units = {
-            feet_per_unit(model_metres_per_unit(path, points))
-            for path in dict.fromkeys((hdf_path, geom_hdf_path))
-        }
-        if len(units) > 1:
-            raise ValueError(f"{geom_hdf_path} is not in the length unit of {hdf_path}")
-        feet = units.pop()
+        feet = feet_per_unit(model_metres_per_unit(hdf_path, points))
+        if geom_hdf_path != hdf_path and not any(
+            map(geom_hdf_path.samefile, _model_files(hdf_path)[0])
+        ):
+            # Not named by the plan: a loaded project can supply it, with areas in its own unit
+            if feet_per_unit(model_metres_per_unit(geom_hdf_path, points)) != feet:
+                raise ValueError(f"{geom_hdf_path} is not in the length unit of {hdf_path}")
         steady_plan = HdfResultsPlan.is_steady_plan(hdf_path)
 
         depth = _get_variable_values(

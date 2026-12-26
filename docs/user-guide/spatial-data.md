@@ -765,10 +765,17 @@ project file and correct what contradicts it.
 
 **Files.** The geometry HDF is the one that the plan HDF or its plan file names. If it is not
 where the name says, it is looked for beside the plan HDF. The two names must not lead to
-different geometries. Files of other projects do not count, whether they are loaded or in the
-same folder. A plan HDF with another name than its model, such as `Archived.p01.hdf` for a
-plan of `Model`, is refused if `Model.prj` or `Model.rasmap` is beside it and the geometry HDF
-is not. Rename it after the model, or compute the plan again.
+different geometries. A plan HDF with another name than its model, such as `Archived.p01.hdf`
+for a plan of `Model`, is refused if `Model.prj` or `Model.rasmap` is beside it and the
+geometry HDF is not. Rename it after the model, or compute the plan again.
+
+**Other projects.** Their files do not count for the unit and projection, whether they are
+loaded or in the same folder. `flood_extent()` makes one exception. If the plan HDF has no
+mesh and its geometry HDF is not found, it can take the geometry of a loaded project, from the
+plan with the same number, even if that is another project. It then checks the unit and
+projection of that geometry too, and the unit must be that of the plan. So a loaded project
+can decide whether such a call gives a result or an error. Whether it is the right geometry is
+not checked.
 
 **Projection.** The plan and geometry HDFs and the projection file named in `Model.rasmap`
 must have one projection, with one datum, origin, axis direction and unit. If none of them

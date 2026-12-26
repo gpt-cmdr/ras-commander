@@ -491,6 +491,24 @@ def test_links_to_two_geometries_are_refused(tmp_path, link, lines):
     assert infiltration_stats(plan) == pytest.approx(1, rel=1e-5)  # geometry 01 has no plan file
 
 
+@pytest.mark.parametrize("named_in", ["HDF", "plan-file"])
+def test_a_plan_speaks_for_the_geometry_that_it_names(tmp_path, named_in):
+    """Checked alone, a geometry with only the default flag does not state its unit."""
+    plan, geometry = _model(tmp_path, WASHINGTON, projection=None), tmp_path / "Model.g01.hdf"
+    with h5py.File(plan, "a") as hdf:
+        del hdf["Geometry"]
+        if named_in == "plan-file":
+            del hdf[PLAN].attrs["Geometry Filename"]
+            (tmp_path / "Model.p01").write_text("Plan Title=Model\nGeom File=g01\n")
+    with h5py.File(geometry, "a") as hdf:
+        del hdf.attrs["Units System"]
+    assert flood_extent(plan) == 1
+
+    _set(geometry, "/", "Units System", "SI Units")
+    with pytest.raises(ValueError, match="p01.hdf/@Units System 'US Customary' says US.*g01.hdf/@Units System 'SI"):
+        flood_extent(plan)
+
+
 def test_text_files_may_be_in_any_code_page(tmp_path):
     plan = _model(tmp_path, WASHINGTON, **NOTHING)
     (tmp_path / "Model.prj").write_bytes(b"\xef\xbb\xbfEnglish Units\r\nProj Title=\xc9tude\r\n")
@@ -748,3 +766,7 @@ def test_the_geometry_of_a_loaded_project_must_be_in_the_unit_of_the_plan(folder
     _model(other, WASHINGTON, projection=None, root="SI Units")
     with pytest.raises(ValueError, match="Model.g01.hdf is not in the length unit of .*Model.p01.hdf"):
         flood_extent(plan, **load(other, "SI Units"))
+
+    _model(other, WASHINGTON, projection=None, root=None)
+    with pytest.raises(ValueError, match="unit system of Model.g01.hdf cannot be established"):
+        flood_extent(plan, **load(other, ""))  # the plan does not speak for it
