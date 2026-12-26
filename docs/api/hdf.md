@@ -986,7 +986,10 @@ Native infiltration authoring and read-only inspection.
   recovery contract
 - `get_soil_raster_stats(...)`, `get_infiltration_stats(...)`, and
   `get_landcover_raster_stats(...)` - Use the same status-aware sidecar resolver
-  and empty-frame recovery contract
+  and empty-frame recovery contract. The first two raise `ValueError` if the
+  model's files do not establish its length unit, or if its projection distorts
+  area where the meshes lie; see
+  [Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes)
 
 The compatibility names `create_infiltration_group()`,
 `set_infiltration_baseoverrides()`, `set_infiltration_layer_data()`, and

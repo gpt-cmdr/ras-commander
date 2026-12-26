@@ -281,8 +281,10 @@ class RasModPuls:
         Extract Modified Puls storage-outflow table from a stepped hydrograph simulation.
 
         At each plateau timestep (end of each step):
-          - **Q** = sum of ``Face Flow`` values across downstream transect faces
-          - **S** = total water volume (sum of cell depth × cell area / 43560) in acre-feet
+          - **Q** = sum of absolute ``Face Flow`` values across downstream transect faces, in cfs
+          - **S** = total water volume (sum of cell depth × cell area) in cubic feet / 43560
+
+        Results of an SI model are converted from m³/s and m³ to cubic feet first.
 
         The plateau timestep is the LAST timestep of each step, captured just before
         the next flow increase. Plateau detection uses the ``step_duration_hours``
@@ -315,7 +317,12 @@ class RasModPuls:
         Raises:
             ValueError: If the mesh or Face Flow data cannot be found
             ValueError: If fewer than 2 plateau timesteps are detected
+            ValueError: If the model's files do not establish its length unit, or its
+                        projection distorts area by more than 2% (as Web Mercator does in
+                        the US)
         """
+        from ._areal_scale import feet_per_unit
+        from .hdf._model_scale import model_metres_per_unit, perimeter_points
         from .hdf.HdfMesh import HdfMesh
         from .hdf.HdfBase import HdfBase
 
@@ -433,12 +440,16 @@ class RasModPuls:
             # depth = WS - terrain, clipped to zero for dry cells
             depth_all = np.maximum(ws_all - cell_min_elev[np.newaxis, :], 0.0)
 
-            # Cell surface areas [n_cells] in sq ft
+            # Cell surface areas [n_cells] in square model units
             cell_area_path = f"Geometry/2D Flow Areas/{flow_area_name}/Cells Surface Area"
             if cell_area_path not in hdf:
                 raise ValueError(f"Cell surface area dataset not found: {cell_area_path}")
 
-            cell_areas = read_typed(hdf[cell_area_path], slice(None))  # sq ft, one per cell
+            cell_areas = read_typed(hdf[cell_area_path], slice(None))
+
+        cubic_feet = feet_per_unit(
+            model_metres_per_unit(hdf_path, perimeter_points(hdf_path))
+        ) ** 3
 
         # ---- Detect plateau timesteps ----------------------------------------
         plateau_indices = RasModPuls._detect_plateau_indices(
@@ -462,12 +473,12 @@ class RasModPuls:
         for idx in plateau_indices:
             # Q: total flow across transect (sum of face flows, handle sign)
             q_raw = face_flow_transect[idx, :]
-            q = float(np.sum(np.abs(q_raw)))  # cfs
+            q = float(np.sum(np.abs(q_raw))) * cubic_feet  # cfs
 
             # S: volume in acre-feet
-            depths_at_t = depth_all[idx, :]  # ft, one per cell
+            depths_at_t = depth_all[idx, :]  # model units, one per cell
             wet_mask = depths_at_t > 0
-            vol_cuft = float(np.sum(depths_at_t[wet_mask] * cell_areas[wet_mask]))
+            vol_cuft = float(np.sum(depths_at_t[wet_mask] * cell_areas[wet_mask])) * cubic_feet
             s = vol_cuft / 43560.0  # acre-feet
 
             rows.append({"outflow_cfs": q, "storage_acft": s})

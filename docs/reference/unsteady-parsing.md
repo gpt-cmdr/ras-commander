@@ -169,11 +169,12 @@ line, so this example occupies two data lines.
 Stage-discharge relationship for boundaries:
 
 ```
-Rating Curve= 10
+Rating Curve= 5
     10.0     100    11.0     500    12.0    1500    13.0    3000    14.0    5000
 ```
 
-Paired values: (stage, discharge)
+Paired values: (stage, discharge). The header count is the number of pairs, so
+`Rating Curve= 5` is followed by 10 numeric fields.
 
 ## Fixed-Width Format Details
 
@@ -347,6 +348,7 @@ if 'Flow Hydrograph' in tables:
 | `Lateral Inflow Hydrograph=` | Number of values | count |
 | `Uniform Lateral Inflow=` | Number of values | count |
 | `Precipitation Hydrograph=` | Number of incremental-depth values | count |
+| `Rating Curve=` | Number of (stage, discharge) pairs | 2 × count |
 
 Interval-based hydrograph tables use the preceding `Interval=` line for timing
 and store values only. For `Precipitation Hydrograph=`, the count is both the

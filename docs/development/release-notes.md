@@ -9,6 +9,156 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Areas, volumes and flows are converted to the unit in their name.** Five functions
+  labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
+  without converting them. The release given is the first in which the error was
+  demonstrated. It was present up to 0.128.0. Column and key names do not change.
+    - `HdfInfiltration.get_infiltration_stats()` and `get_soil_raster_stats()` (0.73.0), for
+      models in feet: areas were 10.76 times too large. Up to 0.98.2 the tables also left out
+      all land cover classes but the first.
+    - `HdfResultsQuery.flood_extent()` (0.94.0) and
+      `HdfBenefitAreas.identify_benefit_areas()` (0.99.1), for SI models: areas were 10.76
+      times too small.
+    - `RasModPuls.extract_storage_outflow()` (0.90.0), for SI models: storage and outflow
+      were 35.3 times too small.
+
+    These functions, `RasTauDem.delineate()` (0.108.1) and
+    `RasBenefits.create_benefit_area()` (0.99.1) also accepted projections whose planar area
+    is not ground area. In Web Mercator (EPSG:3857) it is 1.3 times too large at 29°N, 1.76
+    times at 41°N and 2.2 times at 47.6°N. They now raise `ValueError` if planar area is
+    more than 2% off at any of nine sampled points of the extent that they use.
+
+    For such models and rasters, run these functions again. Then redo what used their
+    results, such as infiltration and loss volumes, Modified Puls tables in HEC-HMS, flooded
+    and benefited acres, drainage areas and stream networks. Transform data in a distorting
+    projection first; giving the same coordinates another CRS does not transform them.
+    Compute the results again instead of scaling the old ones, and check the inputs for the
+    known errors below.
+
+- **Errors for models with unclear units or projection.** The five functions above read
+  both from the model's own files. Another loaded project does not count, with one
+  exception. If a plan HDF has no mesh, its geometry HDF is not beside it, and no plan file
+  beside it names a geometry, `flood_extent()` can take the geometry of a loaded project, from
+  the plan with the same number. It then
+  checks the unit and projection of that geometry too, so the loaded project can decide
+  whether there is a result or an error.
+  [Areas and volumes](../user-guide/spatial-data.md#areas-and-volumes) lists the statements
+  that they read. Other statements are not compared. The functions raise `ValueError`:
+    - if these files do not state the unit system, contradict each other or use unknown
+      words. RAS Mapper writes `SI Units` = `False` into every new geometry, so that value is
+      inconclusive. An SI model is refused if its files say nothing more than this and
+      `Units System` = `SI Units`, for example if its project file is missing.
+    - if a projection cannot be read or the only one named is in a missing file. For
+      `flood_extent()` and `extract_storage_outflow()` also if a model has a projection, but
+      not the perimeter of every 2D mesh to check it at.
+    - if a plan HDF and its plan file name two different geometry HDFs, or if a plan HDF is
+      not named after its model and that model's `.prj` or `.rasmap` file beside it would be
+      left out.
+
+    A model with known units that names no projection gives a result and a warning. Its foot
+    is taken as 0.3048 m. `flood_extent()` now needs pyproj if the model has a projection.
+
+- **Known errors in areas and volumes that remain.**
+    - The infiltration functions do not check that soil and land cover rasters are in the
+      projection of the geometry. If they are not, the table is empty or describes another
+      place. The total can look right while the shares of the classes are wrong. A missing
+      or unreadable layer file gives an empty or partial table.
+    - `get_soils_raster_stats()` and `get_landcover_raster_stats()` accept rasters in a
+      projection that distorts area.
+    - For a file of one project while another is loaded: the infiltration functions use the
+      layers of the loaded project if none are passed. `extract_storage_outflow()` takes the
+      mesh faces, and the `HdfResultsQuery` functions the geometry of a plan HDF without a
+      mesh, from the loaded plan of the same number.
+    - `HdfResultsQuery` functions use the first mesh that a Python session read at a path,
+      also after the geometry was rebuilt there.
+    - `HdfStorageArea.compute_stage_storage_curve()`, for an SI model whose geometry says
+      `SI Units` = `False`: storage can be cubic meters divided by 43,560 and labeled
+      acre-feet (0.99.1 and later), and `storage_area_acres` can be 10.76 times too small
+      (0.97.1 and later).
+    - `HdfFluvialPluvial` and the 2D cell area check of `RasCheck` accept a projection that
+      distorts area.
+    - `identify_benefit_areas()` does not check that both plans have the same units,
+      projection and vertical datum.
+    - `extract_storage_outflow()` adds up absolute face flows, and takes storage as depth
+      above the lowest point of a cell times its full area. That can overstate the volume
+      many times over.
+    - `flood_extent()` and `extract_storage_outflow()` count a cell with a missing (NaN)
+      level as dry.
+    - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
+      cells wide may not be, which shifts the stream threshold.
+
+- **Long inline hydrographs and rating curves are read in full.**
+  `RasUnsteady.get_inline_hydrograph_boundaries()` stopped after 5,010 values,
+  so it could miss a later peak, and `validate_unsteady_results()` left the
+  inflow of a longer run unchecked. It now reads the number of values in the
+  table header. It also no longer takes a number from an indented keyword line,
+  or skips a data line that starts with `.` or `+`; a text line ends the table.
+  `extract_boundary_and_tables()`, `identify_tables()` and `extract_tables()`
+  read a `Rating Curve=` count as values, but it counts (stage, flow) pairs, so
+  they returned only part of the curve. They now return both values of every
+  pair. A header count larger than the data no longer reads into the next
+  record or past the end of the file, and `extract_tables()` no longer returns
+  fields after the declared count.
+  Not changed: `extract_tables()` still reads only part of an
+  `Observed Stage and Flow Hydrograph=` table (use
+  `get_stage_flow_hydrograph()`), and `extract_boundary_and_tables()` still
+  leaves out that table and `Uniform Lateral Inflow Hydrograph=`.
+
+- **Station-based unsteady edits change the boundary you name.**
+  `RasUnsteady.update_flow_multiplier_by_station()`,
+  `update_dss_path_by_station()` and `update_boundary_dss_paths()` matched
+  `river_station` as text anywhere in the location, so `"0.4"` could edit
+  station `10.4`. An exact station, area, connection or BC line name now wins,
+  then an equal station number (`.4` and `0.40`), then the downstream station
+  of a lateral inflow if only one boundary has it. A number must be a whole
+  station: `"12727"` no longer finds `12727.63`, nor `"5.26"` the interpolated
+  `5.26*`; both count as not found. Other text can still match part of a
+  location. If it finds several boundaries, the call raises `ValueError` and
+  does not change the file. The multiplier and batch methods also raise when an
+  exact name occurs at several locations, such as one station number on two
+  rivers; pass the full `Boundary Location=` value. An empty `river_station`
+  raises, and the batch method skips it. All three methods now read the whole
+  boundary block, so a table longer than about 45 lines no longer gets a second
+  `Flow Hydrograph QMult=` line or hides its `DSS Path=`.
+- **DSS A-part edits no longer shift the other pathname parts.**
+  `update_dss_path_by_station()` and `update_boundary_dss_paths()` added a slash
+  to `/A/B/C/D/E/F/`, which moved every part one position. They now return
+  `/NEW/B/C/D/E/F/`. In `//SUBBASIN/FLOW/...`, the form HEC-HMS writes, they
+  replace the first name (the subbasin), as before. A blank or malformed
+  `DSS Path=` stays as it is.
+
+- **Smart skip now notices rewritten inflow DSS files.** `compute_plan()`, the
+  local and PsExec workers and `RasCurrency.are_plan_results_current()` compared
+  the results only with the plan, geometry and flow files. When HEC-HMS rewrote
+  the DSS file a plan reads, the plan was skipped and the old results were
+  returned as current. The check now includes each DSS file used by a boundary
+  or gate opening with `Use DSS` enabled, or by enabled gridded precipitation.
+  Some plans that were skipped before will now rerun.
+    When a DSS file is the only possible reason to rerun:
+
+    - No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
+    - An input DSS file is newer and the run can read all of them: the plan reruns.
+    - An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
+
+    Equal times count as current. A newer DSS file that HEC-RAS also writes (the
+    project's own DSS file or the plan's `DSS File`) gives a warning only.
+    `force_rerun=True` runs the plan in every case.
+
+    - "Can read" includes reading the same file as the original project. DSS
+      files outside the project folder are still not copied to `dest_folder`
+      or to workers. For PsExec, a path with a drive letter counts as
+      unreadable, because the other computer has its own drives. Network paths
+      are tested only from this computer, not with the account on the other
+      one. A plan that runs there for another reason logs a warning.
+    - A run in `dest_folder` or a worker uses the files as they were copied. If
+      an input is rewritten after it is copied, the results still count as
+      current, as before for the plan, geometry and flow files.
+    - `RasFlowOptimization.compute_plan_and_get_trials()` returns no trials when
+      the plan is refused for this reason, instead of those of the earlier run.
+    - The skip message names the files that were checked. Terrain, land cover,
+      restart files, raster precipitation, and DSS weather other than gridded
+      precipitation are still not checked.
+
 - **SA/2D bridge edits change only the edited record.**
   `GeomLateral.set_bridge_deck()`, `set_bridge_piers()`, `set_bridge_xs()`,
   `set_bridge_approach_xs()` and `set_bridge_coefficients()` rewrote every
