@@ -16,6 +16,8 @@ from pathlib import Path
 import logging
 
 import geopandas as gpd
+import h5py
+import numpy as np
 from shapely.geometry import Point, Polygon
 
 
@@ -196,7 +198,8 @@ class TestBenefitAreaLoggingAndPolygons:
 
         existing_hdf = tmp_path / "existing.p01.hdf"
         proposed_hdf = tmp_path / "proposed.p02.hdf"
-        existing_hdf.touch()
+        with h5py.File(existing_hdf, "w") as hdf:
+            hdf.attrs["Units System"] = np.bytes_("US Customary")
         proposed_hdf.touch()
 
         existing_points, proposed_points = self._sample_points()
