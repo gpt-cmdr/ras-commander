@@ -4013,6 +4013,12 @@ class RasCmdr:
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
         rust_write_reference_output: Optional[bool] = None,
         rust_extra_args: Optional[Sequence[str]] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
@@ -4199,7 +4205,7 @@ class RasCmdr:
             rust_solver: fast-unsteady ``--solver``, such as ``"mkl"``,
                 ``"faer"``, ``"amg"``, ``"gpu-amg"`` or ``"gpu-amg-vram"``. The
                 engine refuses a solver that its build or the plan does not
-                support. This and the four options below require
+                support. This and the ten options below require
                 ``engine="rust"``. Each defaults to the engine's own default.
             rust_threads: fast-unsteady ``--threads`` for the Rust solve.
                 ``num_cores`` sets only the cores of native preprocessing.
@@ -4210,11 +4216,28 @@ class RasCmdr:
                 ``FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`` to 1 or 0. With True,
                 reference line and point series that the engine writes need no
                 entry in ``rust_accept_omitted_outputs``; the run fails if it
-                does not write them. None keeps the environment's setting.
+                does not write them. None keeps the environment's setting, or
+                else the engine's default, which is 1 from version 0.6.
             rust_extra_args: Further arguments, passed to ``fast-unsteady
-                solve`` unchanged, such as ``["--physics", "auto"]``. Compact
-                results (``["--output-profile", "envelope-only"]``) need a
-                separate ``dest_folder``.
+                solve`` unchanged, such as ``["--physics", "auto"]``.
+            rust_linear_solver: fast-unsteady ``--linear-solver``, ``"auto"``
+                or ``"direct"``. This and the five options below need an engine
+                build with the flag; other builds stop with "unknown flag".
+            rust_output_profile: fast-unsteady ``--output-profile``:
+                ``"full"``, ``"envelope-only"`` (summary extrema only),
+                ``"fim-slim"`` (mapping geometry and the series for flood maps)
+                or ``"fim-slim-full-geom"``. All but ``"full"`` need a 2D-only
+                plan and a separate ``dest_folder``.
+            rust_slim_deflate_level: ``--slim-deflate-level``, 0 to 9, for the
+                compact profiles.
+            rust_shared_geometry: ``--shared-geometry``, an existing geometry
+                HDF of the same mesh that an ``"envelope-only"`` or
+                ``"fim-slim"`` result links to instead of holding a copy. The
+                link stores the absolute path, and nothing checks the mesh.
+            rust_mesh_cache: ``--mesh-cache``, a folder for prepared mesh
+                tables that later runs reuse.
+            rust_stage_dir: ``--stage-dir``, a local folder where the engine
+                writes the result before it copies it to a slower destination.
             acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
                 7.0.2 notice that the geometry preprocessor will be rerun to
                 create the internal bridge curves (default False), as in
@@ -4423,6 +4446,12 @@ class RasCmdr:
             rust_allow_unqualified_features=rust_allow_unqualified_features,
             rust_write_reference_output=rust_write_reference_output,
             rust_extra_args=rust_extra_args,
+            rust_linear_solver=rust_linear_solver,
+            rust_output_profile=rust_output_profile,
+            rust_slim_deflate_level=rust_slim_deflate_level,
+            rust_shared_geometry=rust_shared_geometry,
+            rust_mesh_cache=rust_mesh_cache,
+            rust_stage_dir=rust_stage_dir,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
@@ -4848,6 +4877,14 @@ class RasCmdr:
         envelope_only: bool = False,
         check_bundles: bool = True,
         max_runtime: Optional[float] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
+        campaign_pack: str | Path | None = None,
+        writer_threads: int | None = None,
     ) -> 'RustEnsembleResult':
         """Solve several preprocessed plans on one mesh with fast-unsteady.
 
@@ -4889,6 +4926,14 @@ class RasCmdr:
             envelope_only=envelope_only,
             check_bundles=check_bundles,
             max_runtime=max_runtime,
+            linear_solver=rust_linear_solver,
+            output_profile=rust_output_profile,
+            slim_deflate_level=rust_slim_deflate_level,
+            shared_geometry=rust_shared_geometry,
+            mesh_cache=rust_mesh_cache,
+            stage_dir=rust_stage_dir,
+            campaign_pack=campaign_pack,
+            writer_threads=writer_threads,
         )
 
     @staticmethod
@@ -4926,6 +4971,12 @@ class RasCmdr:
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
         rust_write_reference_output: Optional[bool] = None,
         rust_extra_args: Optional[Sequence[str]] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
@@ -4982,6 +5033,12 @@ class RasCmdr:
                 allow_unqualified_features=rust_allow_unqualified_features,
                 write_reference_output=rust_write_reference_output,
                 extra_args=rust_extra_args,
+                linear_solver=rust_linear_solver,
+                output_profile=rust_output_profile,
+                slim_deflate_level=rust_slim_deflate_level,
+                shared_geometry=rust_shared_geometry,
+                mesh_cache=rust_mesh_cache,
+                stage_dir=rust_stage_dir,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
@@ -4994,6 +5051,12 @@ class RasCmdr:
             "rust_allow_unqualified_features": rust_allow_unqualified_features,
             "rust_write_reference_output": rust_write_reference_output,
             "rust_extra_args": rust_extra_args,
+            "rust_linear_solver": rust_linear_solver,
+            "rust_output_profile": rust_output_profile,
+            "rust_slim_deflate_level": rust_slim_deflate_level,
+            "rust_shared_geometry": rust_shared_geometry,
+            "rust_mesh_cache": rust_mesh_cache,
+            "rust_stage_dir": rust_stage_dir,
         }
         requested = [name for name, value in rust_only.items() if value is not None]
         if requested:

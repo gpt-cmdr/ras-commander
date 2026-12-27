@@ -7,6 +7,7 @@ No HEC-RAS or fast-unsteady executable runs.
 import importlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,10 +44,45 @@ def _write_result(path, *, envelope=False):
         hdf[f"{base}/2D Flow Areas/A/Water Surface"] = [1.0, 2.0]
 
 
-class FakeCli:
-    """Answer ``capabilities``, ``solve`` and ``solve-ensemble`` like the engine."""
+#: The ensemble flags that ``--help`` of a 0.6 build names. 0.5 has none of them.
+V06 = "[--no-warmup-fork] [--no-cluster-storms] [--events ndjson]"
+V06_FLAGS = ["--no-cluster-storms", "--events", "ndjson"]
+#: Reason a 0.6 build gives for reference output in ``capabilities``.
+V06_REASON = f"no writer for this route, or {SWITCH} is 0"
 
-    def __init__(self, *, omitted=(), written=(), storms=None, raw=None):
+
+def _write_pack(path, codes):
+    with h5py.File(path, "w") as hdf:
+        hdf.attrs["Schema"] = "fast-unsteady-campaign-pack/v1"
+        hdf["Campaign/Storms/Storm Index"] = list(codes)
+        hdf["Campaign/Storms/Exit Code"] = list(codes.values())
+        hdf["Campaign/2D Flow Areas/A/Maximum Water Surface"] = [[1.0, 2.0]] * len(codes)
+
+
+class FakeCli:
+    """Answer ``capabilities``, ``solve`` and ``solve-ensemble`` like the engine.
+
+    With ``help_text=V06`` it prints the receipt of a storm only for
+    ``--events ndjson``, as 0.6 does.
+    """
+
+    def __init__(
+        self,
+        *,
+        omitted=(),
+        written=(),
+        storms=None,
+        raw=None,
+        help_text="",
+        silent=False,
+        verdict="written",
+        lost=(),
+        reason="not written",
+    ):
+        self.help_text, self.silent, self.verdict = help_text, silent, verdict
+        #: Storms whose staged file never reaches the output folder.
+        self.lost = lost
+        self.reason = reason
         #: Families ``capabilities`` lists, and those of them the solve writes.
         self.omitted, self.written = tuple(omitted), tuple(written)
         #: Exit code by storm number, 0 when absent.
@@ -67,7 +103,7 @@ class FakeCli:
         code = 4 if record["entries"] else 0
         return code, {
             "schema": "fast-unsteady-solve/v1",
-            "verdict": "written",
+            "verdict": self.verdict,
             "solution": "computed",
             "input": plan,
             "output": str(out),
@@ -79,8 +115,12 @@ class FakeCli:
         self.calls.append(argv)
         self.environments.append(dict(env))
         command, envelope = argv[1], "envelope-only" in argv
+        if command == "--help":
+            return subprocess.CompletedProcess(argv, 0, self.help_text, "")
         if command == "capabilities":
             record = _record(*self.omitted)
+            for entry in record["entries"]:
+                entry["reason"] = self.reason
             report = {
                 "schema": "fast-unsteady-capabilities/v1",
                 "verdict": "supported",
@@ -102,12 +142,23 @@ class FakeCli:
             plans = json.loads(Path(manifest).read_text(encoding="utf-8"))
         folder = Path(argv[argv.index("--out-dir") + 1])
         printed, items = [], []
+        pack = argv[argv.index("--campaign-pack") + 1] if "--campaign-pack" in argv else None
+        events = "--events" in argv
         for storm, plan in enumerate(plans):
             out = folder / f"storm-{storm}.hdf"
             code = self.storms.get(storm)
-            if code is None:
+            if code is None and pack:
+                code = 4 if self.omitted else 0
+            elif code is None:
                 code, report = self._solve(plan, out, envelope)
-                printed.append(json.dumps(report, indent=2))
+                if code and self.help_text:
+                    Path(f"{out}{fu.OMITTED_OUTPUTS_SUFFIX}").write_text(
+                        json.dumps(report["omitted_outputs"])
+                    )
+                if storm in self.lost:
+                    out.unlink()
+                if events or not (self.help_text or self.silent):
+                    printed.append(json.dumps(report, indent=None if events else 2))
             items.append(
                 {
                     "storm": storm,
@@ -122,6 +173,8 @@ class FakeCli:
                 }
             )
         ok = all(item["ok"] for item in items)
+        if pack and ok:
+            _write_pack(pack, {item["storm"]: 4 if self.omitted else 0 for item in items})
         # Storms finish in any order; the summary comes last.
         printed = [*reversed(printed)]
         printed.append(
@@ -502,6 +555,285 @@ def test_saved_bundles_survive_the_next_plan_of_the_same_geometry(tmp_path):
     incomplete.x_file_path = None
     with pytest.raises(ValueError, match="incomplete"):
         save(incomplete, tmp_path / "new")
+
+
+# --- engine 0.6 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("omitted", [(), ("dss_output",)])
+@pytest.mark.parametrize("help_text", ["", V06])
+@pytest.mark.parametrize("envelope_only", [False, True])
+def test_solved_plans_succeed_with_either_engine_generation(
+    bundles, tmp_path, monkeypatch, omitted, help_text, envelope_only
+):
+    """0.6 prints no plan receipts without ``--events ndjson``; 0.5 rejects it."""
+    cli = FakeCli(omitted=omitted, help_text=help_text)
+    _install(monkeypatch, tmp_path, cli)
+
+    sweep = fu.RasFastUnsteady.solve_ensemble(
+        bundles,
+        tmp_path / "out",
+        envelope_only=envelope_only,
+        accept_omitted_outputs=omitted,
+    )
+
+    assert sweep, sweep.execution_details_by_plan
+    flags = cli.argv("solve-ensemble")[6:]
+    assert flags[2 if envelope_only else 0 :] == (V06_FLAGS if help_text else [])
+    for details in sweep.execution_details_by_plan.values():
+        assert details["solver_report"]["schema"] == "fast-unsteady-solve/v1"
+
+
+def test_plans_without_a_receipt_are_judged_on_their_files(
+    bundles, tmp_path, monkeypatch
+):
+    cli = FakeCli(silent=True, lost=[1])
+    _install(monkeypatch, tmp_path, cli)
+    sweep = fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out")
+    assert dict(sweep.items()) == {"01": True, "02": False, "11": True}
+    assert sweep.execution_details_by_plan["01"]["solver_report"]["storm"] == 0
+
+    # Without a receipt, nothing shows that the requested DLL was used.
+    dll = tmp_path / "libmmd.dll"
+    dll.write_bytes(b"")
+    unconfirmed = fu.RasFastUnsteady.solve_ensemble(
+        bundles, tmp_path / "libm", intel_libm=dll
+    )
+    assert not any(unconfirmed.values())
+
+
+def test_warm_up_and_clustering_flags(bundles, tmp_path, monkeypatch):
+    cli = FakeCli(help_text=V06)
+    _install(monkeypatch, tmp_path, cli)
+    solve = fu.RasFastUnsteady.solve_ensemble
+    for number, (options, expected) in enumerate(
+        [
+            ({"warmup_fork": False}, ["--no-warmup-fork", *V06_FLAGS]),
+            (
+                {"warmup_fork": True, "cluster_storms": True},
+                ["--warmup-fork", "--cluster-storms", "--events", "ndjson"],
+            ),
+            # What the caller wrote out is not contradicted or repeated.
+            (
+                {"extra_args": ["--cluster-storms", "--events", "ndjson"]},
+                ["--cluster-storms", "--events", "ndjson"],
+            ),
+        ]
+    ):
+        cli.calls.clear()
+        assert solve(bundles, tmp_path / f"out{number}", **options)
+        assert cli.argv("solve-ensemble")[6:] == expected
+
+
+def test_staged_results_count_once_they_arrive(bundles, tmp_path, monkeypatch):
+    cli = FakeCli(help_text=V06, verdict="staged", lost=[2])
+    _install(monkeypatch, tmp_path, cli)
+    sweep = fu.RasFastUnsteady.solve_ensemble(
+        bundles, tmp_path / "out", stage_dir=tmp_path / "stage"
+    )
+    argv = cli.argv("solve-ensemble")
+    assert argv[argv.index("--stage-dir") + 1] == str(tmp_path / "stage")
+    assert dict(sweep.items()) == {"01": True, "02": True, "11": False}
+    lost = sweep.execution_details_by_plan["11"]
+    assert lost["result_hdf"] is None and "was not written" in lost["failure_detail"]
+
+
+@pytest.mark.parametrize("omitted", [(), ("dss_output",)])
+@pytest.mark.parametrize("check_bundles", [True, False])
+def test_campaign_pack_replaces_the_result_files(
+    bundles, tmp_path, monkeypatch, omitted, check_bundles
+):
+    cli = FakeCli(help_text=V06, omitted=omitted)
+    _install(monkeypatch, tmp_path, cli)
+    pack = tmp_path / "pack.h5"
+
+    sweep = RasCmdr.compute_ensemble_rust(
+        bundles,
+        tmp_path / "out",
+        campaign_pack=pack,
+        writer_threads=2,
+        check_bundles=check_bundles,
+        rust_slim_deflate_level=3,
+        rust_accept_omitted_outputs=omitted,
+        rust_extra_args=["--cpu-workers", "2"],
+    )
+
+    assert sweep, sweep.execution_details_by_plan
+    assert cli.argv("solve-ensemble")[6:] == [
+        "--slim-deflate-level", "3", "--cpu-workers", "2",
+        "--output-profile", "envelope-only",
+        "--campaign-pack", str(pack), "--writer-threads", "2", *V06_FLAGS,
+    ]
+    for storm, details in enumerate(sweep.execution_details_by_plan.values()):
+        assert (details["storm"], details["campaign_pack"]) == (storm, str(pack))
+        assert details["result_hdf"] is None
+        assert len(details["omitted_outputs"]["entries"]) == len(omitted)
+    with pytest.raises(FileExistsError, match="pack"):
+        fu.RasFastUnsteady.solve_ensemble(
+            bundles, tmp_path / "again", campaign_pack=pack
+        )
+
+
+def test_failed_plan_loses_the_campaign_pack(bundles, tmp_path, monkeypatch):
+    cli = FakeCli(help_text=V06, storms={1: 3})
+    _install(monkeypatch, tmp_path, cli)
+    sweep = fu.RasFastUnsteady.solve_ensemble(
+        bundles, tmp_path / "out", campaign_pack=tmp_path / "pack.h5"
+    )
+    details = sweep.execution_details_by_plan
+    assert not any(sweep.values())
+    assert details["02"]["failure_stage"] == "solve"
+    assert details["01"]["failure_stage"] == "campaign_pack"
+    assert "no campaign pack" in details["01"]["failure_detail"]
+
+
+def test_output_options_reach_compute_plan(source, tmp_path, monkeypatch):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    monkeypatch.chdir(tmp_path)
+    Path("mesh.g01.hdf").write_bytes(b"geometry")
+
+    result = _compute(
+        source,
+        tmp_path,
+        rust_linear_solver="direct",
+        rust_output_profile="fim-slim",
+        rust_slim_deflate_level=0,
+        rust_shared_geometry="mesh.g01.hdf",
+        rust_mesh_cache="cache",
+        rust_stage_dir=Path("stage"),
+        rust_extra_args=["--extra-series", "Face Velocity"],
+    )
+
+    assert result, result.failure_reason
+    solve = cli.argv("solve")
+    assert solve[solve.index("--out") + 2 :] == [
+        "--linear-solver", "direct", "--output-profile", "fim-slim",
+        "--slim-deflate-level", "0",
+        "--shared-geometry", str(tmp_path / "mesh.g01.hdf"),
+        "--mesh-cache", str(tmp_path / "cache"),
+        "--stage-dir", str(tmp_path / "stage"),
+        "--extra-series", "Face Velocity",
+    ]
+    assert len(cli.argv("capabilities")) == 5, "none of these decides admission"
+
+
+@pytest.mark.parametrize("profile", ["envelope-only", "fim-slim", "fim-slim-full-geom"])
+def test_compact_results_never_replace_the_plan_hdf(
+    source, tmp_path, monkeypatch, profile
+):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    result = RasCmdr.compute_plan(
+        PLAN, ras_object=source, engine="rust", rust_output_profile=profile
+    )
+    assert not result and "dest_folder" in result.failure_reason
+    assert cli.calls == []
+
+
+@pytest.mark.parametrize(
+    "option, error",
+    [
+        ({"rust_linear_solver": "pcg"}, ValueError),
+        ({"rust_output_profile": "slim"}, ValueError),
+        ({"rust_output_profile": 1}, TypeError),
+        ({"rust_slim_deflate_level": 3}, ValueError),
+        ({"rust_slim_deflate_level": 10, "rust_output_profile": "fim-slim"}, ValueError),
+        ({"rust_shared_geometry": __file__}, ValueError),
+        (
+            {"rust_shared_geometry": __file__, "rust_output_profile": "fim-slim-full-geom"},
+            ValueError,
+        ),
+        (
+            {"rust_shared_geometry": "none.hdf", "rust_output_profile": "fim-slim"},
+            FileNotFoundError,
+        ),
+        ({"rust_mesh_cache": " "}, ValueError),
+        ({"rust_stage_dir": 5}, TypeError),
+        (
+            {
+                "rust_output_profile": "full",
+                "rust_extra_args": ["--output-profile", "fim-slim"],
+            },
+            ValueError,
+        ),
+    ],
+)
+def test_invalid_output_options_raise_before_anything_runs(
+    source, tmp_path, monkeypatch, option, error
+):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    with pytest.raises(error):
+        _compute(source, tmp_path, **option)
+    assert cli.calls == [] and not (tmp_path / "run").exists()
+    with pytest.raises(ValueError, match=next(iter(option))):
+        RasCmdr.compute_plan("01", **option)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"writer_threads": 0},
+        {"writer_threads": 17},
+        {"writer_threads": 2, "extra_args": ["--writer-threads", "2"]},
+        {"extra_args": ["--campaign-pack", "p.h5"]},
+        {"campaign_pack": "p.h5", "output_profile": "fim-slim"},
+        {"campaign_pack": "p.h5", "extra_args": ["--output-profile", "full"]},
+        {"campaign_pack": "p.h5", "extra_args": ["--cpu-workers", "2"]},
+        {"envelope_only": True, "output_profile": "full"},
+    ],
+)
+def test_invalid_ensemble_options(bundles, tmp_path, monkeypatch, option):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    with pytest.raises(ValueError):
+        fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out", **option)
+    assert cli.calls == [] and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "reason, ambient, admitted",
+    [
+        (V06_REASON, None, True),
+        (V06_REASON, "1", True),
+        (V06_REASON, "0", False),
+        ("not written", None, False),
+    ],
+)
+def test_reference_output_written_by_default_needs_no_acceptance(
+    source, tmp_path, monkeypatch, reason, ambient, admitted
+):
+    """0.6 writes the series by default, though ``capabilities`` lists them."""
+    cli = FakeCli(
+        omitted=["reference_output"], written=["reference_output"], reason=reason
+    )
+    _install(monkeypatch, tmp_path, cli)
+    if ambient is not None:
+        monkeypatch.setenv(SWITCH, ambient)
+    result = _compute(source, tmp_path)
+    assert bool(result) is admitted
+    if not admitted:
+        assert result.execution_details["failure_stage"] == "capabilities"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("envelope_only", [False, True])
+def test_real_engine_reports_every_solved_plan(tmp_path, envelope_only):
+    """Contract test: the receipts of the real CLI, not of the stand-in."""
+    bundle = os.environ.get("RAS_FAST_UNSTEADY_ENSEMBLE_BUNDLE")
+    executable = os.environ.get("RAS_FAST_UNSTEADY_EXECUTABLE", "fast-unsteady")
+    if not bundle or not shutil.which(executable):
+        pytest.skip("Requires fast-unsteady and a 2D pre-solve bundle")
+    sweep = fu.RasFastUnsteady.solve_ensemble(
+        {"a": bundle, "b": bundle},
+        tmp_path / "out",
+        executable=executable,
+        envelope_only=envelope_only,
+        accept_omitted_outputs=fu.OMISSION_FAMILIES,
+    )
+    assert sweep.receipt["all_ok"] is True
+    assert sweep, sweep.execution_details_by_plan
 
 
 def test_ensemble_input_errors(bundles, tmp_path, monkeypatch):

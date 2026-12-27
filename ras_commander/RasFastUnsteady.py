@@ -71,6 +71,15 @@ OMISSION_FAMILIES = (
 #: Exit codes of a run that wrote results: 0, and 4 with listed omissions.
 _WRITTEN_EXIT_CODES = (0, 4)
 _OMISSIONS_EXIT_CODE = 4
+#: Receipt verdicts of a solve that produced results. ``staged`` means that,
+#: with ``--stage-dir``, the file was still on its way to the output folder
+#: when the receipt was written. The library checks the file itself.
+_SOLVED_VERDICTS = ("written", "staged")
+#: Values of the engine's ``--output-profile`` and ``--linear-solver``.
+OUTPUT_PROFILES = ("full", "envelope-only", "fim-slim", "fim-slim-full-geom")
+LINEAR_SOLVERS = ("auto", "direct")
+_CAMPAIGN_PACK_SCHEMA = "fast-unsteady-campaign-pack/v1"
+_CAMPAIGN_PACK_FLAGS = ("--campaign-pack", "--envelope-pack")
 
 
 class _CliError(RuntimeError):
@@ -135,6 +144,49 @@ def _text_tuple(value, name):
     return items
 
 
+def _choice(value, name, choices):
+    """Validate an optional text setting that has a fixed set of values."""
+    if value is not None and not isinstance(value, str):
+        raise TypeError(f"{name} must be text")
+    if value is not None and value not in choices:
+        raise ValueError(f"{name} must be one of: " + ", ".join(choices))
+    return value
+
+
+def _bounded_int(value, name, low, high):
+    """Validate an optional integer setting."""
+    if value is not None and (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not low <= value <= high
+    ):
+        raise ValueError(f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def _path_text(value, name):
+    """Return an optional path as absolute text.
+
+    The engine stores or resolves some of these paths relative to its own
+    files, so a path relative to the caller's folder would not reach them.
+    ``os.path.abspath`` keeps mapped drive letters.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (str, Path)):
+        raise TypeError(f"{name} must be a path")
+    if not str(value).strip():
+        raise ValueError(f"{name} must not be empty")
+    return os.path.abspath(value)
+
+
+def _flag_value(args, flag):
+    """The value after ``flag`` in an argument list, or ``None``."""
+    return next(
+        (value for name, value in zip(args, (*args[1:], None)) if name == flag), None
+    )
+
+
 @dataclass(frozen=True)
 class _EngineOptions:
     """Validated optional engine settings. The defaults add no argument."""
@@ -144,6 +196,8 @@ class _EngineOptions:
     features: tuple[str, ...] = ()
     write_reference_output: bool | None = None
     extra: tuple[str, ...] = ()
+    #: ``(flag, value)`` of each remaining setting that was given.
+    settings: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def build(
@@ -153,6 +207,13 @@ class _EngineOptions:
         allow_unqualified_features=None,
         write_reference_output=None,
         extra_args=None,
+        *,
+        linear_solver=None,
+        output_profile=None,
+        slim_deflate_level=None,
+        shared_geometry=None,
+        mesh_cache=None,
+        stage_dir=None,
     ):
         if solver is not None:
             if not isinstance(solver, str):
@@ -179,7 +240,24 @@ class _EngineOptions:
         if any(item.startswith("-") for item in features):
             raise ValueError("allow_unqualified_features takes feature keys, not flags")
         extra = _text_tuple(extra_args, "extra_args")
+        _choice(linear_solver, "linear_solver", LINEAR_SOLVERS)
+        _choice(output_profile, "output_profile", OUTPUT_PROFILES)
+        _bounded_int(slim_deflate_level, "slim_deflate_level", 0, 9)
+        shared_geometry = _path_text(shared_geometry, "shared_geometry")
+        settings = tuple(
+            (flag, str(value))
+            for flag, value in (
+                ("--linear-solver", linear_solver),
+                ("--output-profile", output_profile),
+                ("--slim-deflate-level", slim_deflate_level),
+                ("--shared-geometry", shared_geometry),
+                ("--mesh-cache", _path_text(mesh_cache, "mesh_cache")),
+                ("--stage-dir", _path_text(stage_dir, "stage_dir")),
+            )
+            if value is not None
+        )
         reserved = set(_MANAGED_FLAGS)
+        reserved.update(flag for flag, _value in settings)
         if solver is not None:
             reserved.update(_SOLVER_FLAGS)
         if threads is not None:
@@ -189,7 +267,24 @@ class _EngineOptions:
             raise ValueError(
                 "extra_args repeats arguments that are already set: " + ", ".join(clash)
             )
-        return cls(solver, threads, features, write_reference_output, extra)
+        options = cls(
+            solver, threads, features, write_reference_output, extra, settings
+        )
+        # The engine ignores these two, or stops, with the other profiles.
+        profile = options.output_profile
+        if slim_deflate_level is not None and profile == "full":
+            raise ValueError("slim_deflate_level needs a compact output_profile")
+        if shared_geometry is not None:
+            if profile not in ("envelope-only", "fim-slim"):
+                raise ValueError(
+                    "shared_geometry needs output_profile envelope-only or fim-slim"
+                )
+            # The engine only stores a link and does not look for the file.
+            if not Path(shared_geometry).is_file():
+                raise FileNotFoundError(
+                    f"Shared geometry HDF not found: {shared_geometry}"
+                )
+        return options
 
     def solve_args(self):
         args = [] if self.solver is None else ["--solver", self.solver]
@@ -197,6 +292,8 @@ class _EngineOptions:
             args += ["--threads", str(self.threads)]
         for key in self.features:
             args += ["--allow-unqualified-feature", key]
+        for setting in self.settings:
+            args += setting
         return [*args, *self.extra]
 
     def admission_args(self):
@@ -216,25 +313,36 @@ class _EngineOptions:
         if self.write_reference_output is not None:
             env[_WRITE_REFERENCE_OUTPUT] = "1" if self.write_reference_output else "0"
 
-    def pending(self, accepted):
+    def pending(self, accepted, record=None):
         """Omissions to let through before the solve.
 
         ``capabilities`` always lists reference output. Only the solve drops
-        it, once it has written the series, so a run that asks for the series
-        is judged on the solve's own record.
+        it, once it has written the series, so a run that will write the
+        series is judged on the solve's own record. Engines from 0.6 write
+        them unless the switch is 0, and say so in the reason they give.
         """
-        if self.write_reference_output:
-            return (*accepted, _REFERENCE_FAMILY)
-        return accepted
+        written = self.write_reference_output
+        if written is None and os.environ.get(_WRITE_REFERENCE_OUTPUT, "") in ("", "1"):
+            entries = record.get("entries") if isinstance(record, dict) else None
+            written = any(
+                isinstance(entry, dict)
+                and entry.get("family") == _REFERENCE_FAMILY
+                and f"{_WRITE_REFERENCE_OUTPUT} is 0" in str(entry.get("reason"))
+                for entry in entries or ()
+            )
+        return (*accepted, _REFERENCE_FAMILY) if written else accepted
+
+    @property
+    def output_profile(self):
+        """The profile the engine will write, given either way."""
+        if "--envelope-only" in self.extra:
+            return "envelope-only"
+        return _flag_value(self.solve_args(), "--output-profile") or "full"
 
     @property
     def envelope_only(self):
         """Whether the results HDF holds only summary extrema."""
-        return any(
-            flag == "--envelope-only"
-            or (flag == "--output-profile" and value == "envelope-only")
-            for flag, value in zip(self.extra, (*self.extra[1:], None))
-        )
+        return self.output_profile == "envelope-only"
 
     def check_arguments(self):
         """The :meth:`RasFastUnsteady.check_bundle` arguments, without defaults."""
@@ -273,12 +381,12 @@ def _cli_json(argv, env, timeout, schema, ok_codes=(0,)):
         timeout=timeout,
         check=False,
     )
-    try:
-        payload = json.loads(response.stdout)
-        if not isinstance(payload, dict):
-            payload = None
-    except ValueError:
-        payload = None
+    # One document, printed over several lines or, with --events ndjson, on one.
+    documents = _json_documents(response.stdout)
+    payload = next(
+        (item for item in reversed(documents) if item.get("schema") == schema),
+        documents[-1] if documents else None,
+    )
     if payload and payload.get("verdict") == "refused":
         raise _CliError("The Rust engine refused the plan", "refused", payload)
     if response.returncode not in ok_codes:
@@ -613,9 +721,54 @@ def _verify_envelope(path):
             )
 
 
+def _verify_campaign_pack(path):
+    """Check a campaign pack and return the exit code of each storm in it."""
+    import h5py
+
+    with h5py.File(path, "r") as hdf:
+        schema = hdf.attrs.get("Schema", b"")
+        schema = schema.decode() if isinstance(schema, bytes) else str(schema)
+        if schema != _CAMPAIGN_PACK_SCHEMA:
+            raise ValueError(f"Unsupported campaign pack schema {schema!r}")
+        storms = [int(storm) for storm in hdf["Campaign/Storms/Storm Index"][()]]
+        codes = [int(code) for code in hdf["Campaign/Storms/Exit Code"][()]]
+        areas = list(hdf["Campaign/2D Flow Areas"].values())
+        if not areas or any(
+            area["Maximum Water Surface"].shape[0] != len(storms)
+            or not area["Maximum Water Surface"].size
+            for area in areas
+        ):
+            raise ValueError("Expected one water surface row for each storm in the pack")
+    return dict(zip(storms, codes, strict=True))
+
+
+def _engine_help(cli, env):
+    """The engine's help text, which names the flags of that build.
+
+    Builds with different flags report the same version, so the version does
+    not tell them apart. Returns an empty string if the help is unavailable.
+    """
+    try:
+        # Safe: an argv list with no shell; argv[0] is the engine executable
+        # _resolve_cli resolved to an existing path.
+        response = subprocess.run(
+            [str(cli), "--help"],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Could not read the fast-unsteady help: %s", exc)
+        return ""
+    return f"{response.stdout}\n{response.stderr}"
+
+
 def _require_solved(run, libm):
     """Raise unless a solve receipt reports a computed result."""
-    if run.get("verdict") != "written" or run.get("solution") != "computed":
+    if run.get("verdict") not in _SOLVED_VERDICTS or run.get("solution") != "computed":
         raise RuntimeError("fast-unsteady did not report a computed result")
     if libm is not None and run.get("engine_report", {}).get("powf") != {
         "IntelDll": str(libm)
@@ -668,7 +821,10 @@ def _named_bundles(bundles):
 
 
 def _exit_status(item):
-    """The exit code of one storm from its ``ExitCode(...)`` text."""
+    """The exit code of one storm, from its number or ``ExitCode(...)`` text."""
+    code = item.get("exit_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
     match = re.search(r"(\d+)\)*$", str(item.get("exit", "")))
     return int(match.group(1)) if match else None
 
@@ -821,6 +977,14 @@ class RasFastUnsteady:
         check_bundles: bool = True,
         max_runtime: float | None = None,
         extra_args: Sequence[str] | None = None,
+        linear_solver: str | None = None,
+        output_profile: str | None = None,
+        slim_deflate_level: int | None = None,
+        shared_geometry: str | Path | None = None,
+        mesh_cache: str | Path | None = None,
+        stage_dir: str | Path | None = None,
+        campaign_pack: str | Path | None = None,
+        writer_threads: int | None = None,
     ) -> RustEnsembleResult:
         """Solve several preprocessed plans on one mesh in one engine process.
 
@@ -849,30 +1013,50 @@ class RasFastUnsteady:
             write_reference_output: As ``rust_write_reference_output`` in
                 ``RasCmdr.compute_plan``.
             warmup_fork: True shares one warm-up between plans whose warm-up is
-                identical (``--warmup-fork``, SWE-ELM only). False and None
-                leave it off, which is the engine's default; it has no flag to
-                turn it off.
+                identical (``--warmup-fork``, SWE-ELM only). False turns it
+                off, with ``--no-warmup-fork`` where the build has that flag.
+                None keeps the engine's default. Results do not change.
             cluster_storms: Pass ``--cluster-storms``, which only some engine
                 builds have. It never runs two different plans at the same
                 time, so for ``--bundles`` it solves them one after another.
-            envelope_only: Write compact HDFs with summary extrema only.
+                False passes ``--no-cluster-storms`` to builds that cluster by
+                default, so the plans still run at the same time.
+            envelope_only: Write compact HDFs with summary extrema only. The
+                same as ``output_profile="envelope-only"``.
             accept_omitted_outputs: Output families the plans request that the
                 engine may omit, as in ``RasCmdr.compute_plan``.
             check_bundles: Check every bundle first and solve nothing if one is
                 refused or would omit an output that is not accepted.
             max_runtime: Seconds allowed for the whole engine run.
             extra_args: Further engine arguments, passed on unchanged.
+            linear_solver: As ``rust_linear_solver`` in
+                ``RasCmdr.compute_plan``; so are the next five options.
+            output_profile: ``--output-profile``.
+            slim_deflate_level: ``--slim-deflate-level``.
+            shared_geometry: ``--shared-geometry``.
+            mesh_cache: ``--mesh-cache`` folder.
+            stage_dir: ``--stage-dir`` folder. A plan succeeds only once its
+                result has reached ``output_folder``.
+            campaign_pack: New HDF5 file that takes the extrema of every plan
+                (``--campaign-pack``) instead of one result HDF for each. The
+                engine writes it only if every plan solves. With
+                ``--cpu-workers``, also set ``writer_threads``.
+            writer_threads: ``--writer-threads``, 1 to 16.
 
         Returns:
             RustEnsembleResult: Truthy only when every plan succeeded. Maps
             each plan name to its success. ``execution_details_by_plan`` has
             its status, result HDF, timing, omitted outputs and solver report,
             and ``receipt`` has the engine's summary of the whole run. A plan
-            that failed does not affect the results of the others.
+            that failed does not affect the result HDFs of the others. With
+            ``campaign_pack``, ``result_hdf`` is None, ``campaign_pack`` names
+            the pack and the plan's row in it is its ``storm`` number.
 
         Raises:
-            FileExistsError: ``output_folder`` already holds ensemble results.
-            FileNotFoundError: The CLI or a bundle does not exist.
+            FileExistsError: ``output_folder`` already holds ensemble results,
+                or ``campaign_pack`` exists.
+            FileNotFoundError: The CLI, a bundle or ``shared_geometry`` does
+                not exist.
             TypeError, ValueError: An argument is invalid.
         """
         from .RasCmdr import RasCmdr
@@ -887,19 +1071,47 @@ class RasFastUnsteady:
                 raise TypeError(f"{name} must be a bool")
         if warmup_fork is not None and not isinstance(warmup_fork, bool):
             raise TypeError("warmup_fork must be a bool or None")
+        _bounded_int(writer_threads, "writer_threads", 1, 16)
+        pack = _path_text(campaign_pack, "campaign_pack")
         extra = list(_text_tuple(extra_args, "extra_args"))
+        given = frozenset(extra)
+        if given.intersection(_CAMPAIGN_PACK_FLAGS):
+            raise ValueError("Set campaign_pack instead of passing it in extra_args")
+        if writer_threads is not None and "--writer-threads" in given:
+            raise ValueError("extra_args repeats --writer-threads")
+        if pack and "--cpu-workers" in given and not (
+            writer_threads or "--writer-threads" in given
+        ):
+            # The engine would solve every plan and then find the pack empty.
+            raise ValueError("campaign_pack with --cpu-workers needs writer_threads")
         for flags, selected in (
             (["--warmup-fork"], warmup_fork),
             (["--cluster-storms"], cluster_storms),
-            (["--output-profile", "envelope-only"], envelope_only),
+            (
+                ["--output-profile", "envelope-only"],
+                (envelope_only or pack) and output_profile is None,
+            ),
         ):
             if selected and flags[0] not in extra:
                 extra += flags
         options = _EngineOptions.build(
-            solver, threads, allow_unqualified_features, write_reference_output, extra
+            solver,
+            threads,
+            allow_unqualified_features,
+            write_reference_output,
+            extra,
+            linear_solver=linear_solver,
+            output_profile=output_profile,
+            slim_deflate_level=slim_deflate_level,
+            shared_geometry=shared_geometry,
+            mesh_cache=mesh_cache,
+            stage_dir=stage_dir,
         )
-        if envelope_only and not options.envelope_only:
-            raise ValueError("extra_args sets another --output-profile")
+        if (envelope_only or pack) and not options.envelope_only:
+            raise ValueError(
+                "envelope_only and campaign_pack need the envelope-only profile, but "
+                f"the output profile is {options.output_profile}"
+            )
         accepted = _normalize_accepted(accept_omitted_outputs)
         timeout = RasCmdr._normalize_max_runtime(max_runtime)
         plans = _named_bundles(bundles)
@@ -909,6 +1121,8 @@ class RasFastUnsteady:
         output = Path(output_folder).resolve()
         if output.is_dir() and any(output.glob("storm-*.hdf*")):
             raise FileExistsError(f"Folder already holds ensemble results: {output}")
+        if pack and os.path.lexists(pack):
+            raise FileExistsError(f"Campaign pack already exists: {pack}")
         output.mkdir(parents=True, exist_ok=True)
 
         details = {
@@ -946,31 +1160,28 @@ class RasFastUnsteady:
                 wall_seconds=perf_counter() - start,
             )
 
+        def check(path):
+            report = RasFastUnsteady.check_bundle(
+                path,
+                executable=cli,
+                execution_sidecar=execution_sidecar,
+                **options.check_arguments(),
+            )
+            if report.get("verdict") != "supported":
+                raise _CliError("The Rust engine refused the plan", "refused", report)
+            record = _read_omitted_outputs(report)
+            return _assess_omitted_outputs(
+                record, _exit_code(report), options.pending(accepted, record)
+            )
+
+        omissions = {}
         if check_bundles:
-
-            def check(path):
-                report = RasFastUnsteady.check_bundle(
-                    path,
-                    executable=cli,
-                    execution_sidecar=execution_sidecar,
-                    **options.check_arguments(),
-                )
-                if report.get("verdict") != "supported":
-                    raise _CliError(
-                        "The Rust engine refused the plan", "refused", report
-                    )
-                _assess_omitted_outputs(
-                    _read_omitted_outputs(report),
-                    _exit_code(report),
-                    options.pending(accepted),
-                )
-
             refused = False
             with ThreadPoolExecutor(max_workers=min(4, len(plans))) as pool:
                 checks = {label: pool.submit(check, path) for label, path in plans.items()}
                 for label, future in checks.items():
                     try:
-                        future.result()
+                        omissions[label] = future.result()
                     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                         refused = True
                         fail(label, "capabilities", exc)
@@ -982,6 +1193,25 @@ class RasFastUnsteady:
                             "Nothing was solved because another bundle failed its check"
                         )
                 return finish()
+
+        # The engine prints the receipt of each plan only as an event, if the
+        # build has events. Without the flag, older builds print it anyway.
+        flags = [] if pack is None else ["--campaign-pack", pack]
+        if writer_threads is not None:
+            flags += ["--writer-threads", str(writer_threads)]
+        known = _engine_help(cli, env)
+        for name, off in (
+            ("warmup-fork", warmup_fork is False),
+            ("cluster-storms", not cluster_storms),
+        ):
+            both = (f"--{name}", f"--no-{name}")
+            if off and not given.intersection(both) and both[1] in known:
+                flags.append(both[1])
+        if pack and libm is not None and "--require-intel-libm" not in given:
+            # A pack has no receipts that could confirm the DLL afterwards.
+            flags.append("--require-intel-libm")
+        if "--events" not in given and "--events ndjson" in known:
+            flags += ["--events", "ndjson"]
 
         paths = [str(path) for path in plans.values()]
         joined = ",".join(paths)
@@ -1002,7 +1232,7 @@ class RasFastUnsteady:
                     "--x",
                     Path(execution_sidecar).suffix.lstrip(".") or str(execution_sidecar),
                 ]
-            argv += options.solve_args()
+            argv += [*options.solve_args(), *flags]
             try:
                 # Safe: an argv list with no shell; argv[0] is the engine
                 # executable _resolve_cli resolved to an existing path.
@@ -1041,6 +1271,17 @@ class RasFastUnsteady:
             if item.get("schema") == "fast-unsteady-solve/v1" and item.get("output")
         }
         message = response.stderr.strip()
+        packed, pack_problem = {}, None
+        if pack:
+            try:
+                if not Path(pack).is_file():
+                    raise FileNotFoundError(
+                        "The engine wrote no campaign pack. It writes one only if "
+                        f"every plan solves: {message[-2000:]}"
+                    )
+                packed = _verify_campaign_pack(pack)
+            except (KeyError, OSError, ValueError) as exc:
+                pack_problem = exc
         for storm, (label, path) in enumerate(plans.items()):
             item, result_hdf = storms.get(storm), output / f"storm-{storm}.hdf"
             stage = "solve"
@@ -1067,9 +1308,44 @@ class RasFastUnsteady:
                         f"The plan's solve exited {code}: {message[:2000]}",
                         "refused" if code == 3 else "failed",
                     )
-                run = reports.get(os.path.normcase(str(result_hdf)), {})
-                details[label]["solver_report"] = run
-                _require_solved(run, libm)
+                if pack:
+                    stage = "campaign_pack"
+                    if pack_problem is not None:
+                        raise pack_problem
+                    if packed.get(storm) != code:
+                        raise ValueError(f"The campaign pack has no row for storm {storm}")
+                    stage = "omitted_outputs"
+                    # Nothing beside the pack records what a plan omitted.
+                    if label not in omissions:
+                        omissions[label] = check(path)
+                    details[label].update(
+                        status="completed",
+                        campaign_pack=pack,
+                        omitted_outputs=omissions[label],
+                        solver_report=item,
+                    )
+                    continue
+                run = reports.get(os.path.normcase(str(result_hdf)))
+                if run is None:
+                    # A build that prints no receipts. The summary reports the
+                    # solve as good, and the checks below read its files.
+                    if libm is not None:
+                        raise RuntimeError(
+                            "fast-unsteady printed no receipt for this plan, so the "
+                            f"use of the Intel libm DLL is not confirmed: {libm}"
+                        )
+                    run = {}
+                    details[label]["solver_report"] = item
+                else:
+                    details[label]["solver_report"] = run
+                    _require_solved(run, libm)
+                if not result_hdf.is_file():
+                    # With --stage-dir the engine reports a result before it
+                    # has moved the file to the output folder.
+                    raise FileNotFoundError(
+                        f"The engine solved the plan but {result_hdf} was not "
+                        f"written: {message[-2000:]}"
+                    )
                 stage = "omitted_outputs"
                 details[label]["omitted_outputs"] = _assess_omitted_outputs(
                     _read_omitted_outputs(run, result_hdf), code, accepted
@@ -1077,7 +1353,13 @@ class RasFastUnsteady:
                 stage = "verification"
                 (_verify_envelope if options.envelope_only else _verify_output)(result_hdf)
                 details[label].update(status="completed", result_hdf=str(result_hdf))
-            except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            except (
+                KeyError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.TimeoutExpired,
+            ) as exc:
                 fail(label, stage, exc)
         return finish(summary)
 
@@ -1101,12 +1383,18 @@ class RasFastUnsteady:
         allow_unqualified_features=None,
         write_reference_output=None,
         extra_args=None,
+        **settings,
     ):
         from .RasCmdr import RasCmdr
 
         start = perf_counter()
         options = _EngineOptions.build(
-            solver, threads, allow_unqualified_features, write_reference_output, extra_args
+            solver,
+            threads,
+            allow_unqualified_features,
+            write_reference_output,
+            extra_args,
+            **settings,
         )
         details = {"engine_kind": "fast-unsteady", "status": "failed"}
         if options.record():
@@ -1156,10 +1444,11 @@ class RasFastUnsteady:
             in_place = _same_file(original, destination)
             if in_place:
                 destination = original
-                if options.envelope_only:
+                if options.output_profile != "full":
                     raise ValueError(
-                        "An envelope-only result has no plan data or time series "
-                        "and cannot replace the project's plan HDF; set dest_folder"
+                        f"A compact {options.output_profile} result lacks data of a "
+                        "full plan HDF and cannot replace the project's plan HDF; "
+                        "set dest_folder"
                     )
             input_paths = _source_input_paths(source, number) if in_place else []
             source_inputs = _snapshot_inputs(input_paths)
@@ -1315,10 +1604,9 @@ class RasFastUnsteady:
                     )
                 # Refuse before solving when the plan requests an output that
                 # neither the engine nor ras-commander will produce.
+                record = _read_omitted_outputs(capabilities)
                 _assess_omitted_outputs(
-                    _read_omitted_outputs(capabilities),
-                    _exit_code(capabilities),
-                    options.pending(accepted),
+                    record, _exit_code(capabilities), options.pending(accepted, record)
                 )
 
                 result_hdf = get_plan_result_artifact_paths(

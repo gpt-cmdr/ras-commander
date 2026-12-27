@@ -617,7 +617,9 @@ def test_native_chippewa_reference_point_omission(tmp_path):
     candidate = tmp_path / "chippewa.p02.hdf"
     solve = fu._cli_json(
         [executable, "solve", plan_hdf, "--x", "x01", "--out", candidate],
-        os.environ, 180, "fast-unsteady-solve/v1", ok_codes=fu._WRITTEN_EXIT_CODES,
+        # Engine 0.6 writes the series by default. 0 turns that off in every build.
+        {**os.environ, fu._WRITE_REFERENCE_OUTPUT: "0"},
+        180, "fast-unsteady-solve/v1", ok_codes=fu._WRITTEN_EXIT_CODES,
     )
     assert fu._exit_code(solve) == 4 and solve["solution"] == "computed"
     fu._verify_output(candidate)
