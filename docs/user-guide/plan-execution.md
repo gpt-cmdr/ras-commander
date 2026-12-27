@@ -111,7 +111,7 @@ These options go to the engine. Without them, the engine uses its own defaults:
 | `rust_linear_solver` | `--linear-solver`: `auto` or `direct` |
 | `rust_output_profile` | `--output-profile`: `full`, `envelope-only`, `fim-slim` or `fim-slim-full-geom` |
 | `rust_slim_deflate_level` | `--slim-deflate-level`, 0 to 9, for a compact profile |
-| `rust_shared_geometry` | `--shared-geometry`: a geometry HDF that an `envelope-only` or `fim-slim` result links to |
+| `rust_shared_geometry` | `--shared-geometry`: a geometry HDF that an `envelope-only` or `fim-slim` result links to. It must be outside `dest_folder` |
 | `rust_mesh_cache` | `--mesh-cache`: a folder for prepared mesh tables |
 | `rust_stage_dir` | `--stage-dir`: a local folder for results on their way to a slower destination |
 | `rust_extra_args` | Any other `solve` arguments, unchanged |
@@ -149,6 +149,8 @@ and needs an engine build later than `0.3.0-exp`. The plans must have identical
 geometry, and one call takes up to 64 of them. Preprocess each plan first:
 
 ```python
+from ras_commander import RasFastUnsteady, RasPreprocess
+
 bundles = {}
 for plan in ["01", "02", "03"]:
     prepared = RasPreprocess.preprocess_plan(plan, ras_object=project)
@@ -172,6 +174,8 @@ for plan, ok in sweep.items():
 - Native preprocessing turns on `Write Detailed` in the plan file, so accept
   `write_detailed` unless you restore the file.
 - The result HDFs stay in the output folder. They are not copied to the project.
+- Give each ensemble its own output folder. A second run that uses the same folder or
+  campaign pack at the same time stops with `FileExistsError` before it solves anything.
 - `sweep` is true only if every plan succeeded. A failed plan does not affect
   the others.
 - `warmup_fork=True` shares the warm-up of SWE-ELM plans whose warm-up is
@@ -183,7 +187,8 @@ for plan, ok in sweep.items():
 - `envelope_only=True` writes only the summary extrema. `campaign_pack="peaks.h5"`
   writes the extrema of all plans to that one file instead. Its rows follow the order
   of `bundles`. The engine writes the file only if every plan solves. With
-  `--cpu-workers`, also set `writer_threads`.
+  `--cpu-workers`, also set `writer_threads`. The file never holds reference line or
+  point series, so a plan that requests them needs `reference_output` accepted.
 - With `rust_stage_dir`, a plan counts as successful only once its result is in the
   output folder.
 

@@ -4234,6 +4234,7 @@ class RasCmdr:
                 HDF of the same mesh that an ``"envelope-only"`` or
                 ``"fim-slim"`` result links to instead of holding a copy. The
                 link stores the absolute path, and nothing checks the mesh.
+                It must be outside ``dest_folder``, which the run clears.
             rust_mesh_cache: ``--mesh-cache``, a folder for prepared mesh
                 tables that later runs reuse.
             rust_stage_dir: ``--stage-dir``, a local folder where the engine
@@ -4860,6 +4861,7 @@ class RasCmdr:
         }
 
     @staticmethod
+    @log_call
     def compute_ensemble_rust(
         bundles: Union[Mapping[str, Union[str, Path]], Sequence[Union[str, Path]]],
         output_folder: Union[str, Path],
@@ -4903,7 +4905,10 @@ class RasCmdr:
                 bundles[plan] = RasFastUnsteady.save_bundle(
                     prepared, f"runs/bundles/{plan}"
                 )
-            sweep = RasCmdr.compute_ensemble_rust(bundles, "runs/sweep")
+            # Native preprocessing turns on Write Detailed in the plan file.
+            sweep = RasCmdr.compute_ensemble_rust(
+                bundles, "runs/sweep", rust_accept_omitted_outputs=["write_detailed"]
+            )
             for plan, ok in sweep.items():
                 print(plan, ok, sweep.execution_details_by_plan[plan]["result_hdf"])
             ```

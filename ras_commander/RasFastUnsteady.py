@@ -592,6 +592,62 @@ def _source_plan(plan_number, project):
 _PROMOTION_LOCK_SUFFIX = ".ras-commander-promotion.lock"
 
 
+#: Names under which an ensemble locks its output folder and its campaign pack.
+_ENSEMBLE_LOCK_NAME = "fast-unsteady-ensemble"
+_PACK_LOCK_SUFFIX = ".campaign-pack"
+_SHARED_LOCK_ENDINGS = (
+    f".{_ENSEMBLE_LOCK_NAME}{_PROMOTION_LOCK_SUFFIX}",
+    f"{_PACK_LOCK_SUFFIX}{_PROMOTION_LOCK_SUFFIX}",
+)
+
+
+@contextmanager
+def _ensemble_outputs_claimed(output, pack):
+    """Own the output folder and the pack path of one ensemble run.
+
+    The locks are the ones single-plan runs use, so neither kind of run
+    clears or writes a folder the other one holds. Ensembles write different
+    packs to one folder at the same time, so they ignore each other's locks
+    on other names.
+    """
+    from .RasCmdr import RasCmdr
+
+    claims = [(output, _ENSEMBLE_LOCK_NAME)]
+    if pack is not None:
+        claims.append((Path(pack).parent, Path(pack).name + _PACK_LOCK_SUFFIX))
+    leases = []
+    try:
+        for folder, name in claims:
+            folder.mkdir(parents=True, exist_ok=True)
+            lease, evidence = RasCmdr._acquire_destination_promotion_lock(
+                project_folder=folder, project_name=name
+            )
+            if lease is None and evidence["reason_code"] == "lock_exists":
+                raise FileExistsError(
+                    "Another ensemble run is writing to the same output. If none is "
+                    f"active, delete its lock file: {evidence['lock_path']}"
+                )
+            if lease is None:
+                raise OSError(evidence["reason"])
+            leases.append(lease)
+        for folder, _name in claims:
+            foreign = sorted(
+                child.name
+                for child in folder.iterdir()
+                if child.name.endswith(_PROMOTION_LOCK_SUFFIX)
+                and not child.name.endswith(_SHARED_LOCK_ENDINGS)
+            )
+            if foreign:
+                raise FileExistsError(
+                    f"Another run is using the folder {folder}: " + ", ".join(foreign)
+                )
+        yield
+    finally:
+        for lease in reversed(leases):
+            if not RasCmdr._release_destination_promotion_lock(lease):
+                logger.warning("Did not remove the ensemble lock %s", lease["path"])
+
+
 def _ignore_for_copy(directory, names):
     """Skip reserved names and other runs' promotion locks when copying."""
     ignored = set(RasUtils.ignore_windows_reserved(directory, names))
@@ -1054,7 +1110,7 @@ class RasFastUnsteady:
 
         Raises:
             FileExistsError: ``output_folder`` already holds ensemble results,
-                or ``campaign_pack`` exists.
+                ``campaign_pack`` exists, or another run is writing to either.
             FileNotFoundError: The CLI, a bundle or ``shared_geometry`` does
                 not exist.
             TypeError, ValueError: An argument is invalid.
@@ -1119,249 +1175,255 @@ class RasFastUnsteady:
         env, libm = _environment(intel_libm)
         options.apply_environment(env)
         output = Path(output_folder).resolve()
-        if output.is_dir() and any(output.glob("storm-*.hdf*")):
-            raise FileExistsError(f"Folder already holds ensemble results: {output}")
-        if pack and os.path.lexists(pack):
-            raise FileExistsError(f"Campaign pack already exists: {pack}")
-        output.mkdir(parents=True, exist_ok=True)
 
-        details = {
-            label: {
-                "engine_kind": "fast-unsteady",
-                "status": "not_run",
-                "storm": storm,
-                "bundle": str(path),
-                "result_hdf": None,
-                "selected_executable_path": str(cli),
-                "intel_libm": str(libm) if libm else None,
-                **({"engine_options": options.record()} if options.record() else {}),
+        def refuse_existing():
+            if output.is_dir() and any(output.glob("storm-*.hdf*")):
+                raise FileExistsError(f"Folder already holds ensemble results: {output}")
+            if pack and os.path.lexists(pack):
+                raise FileExistsError(f"Campaign pack already exists: {pack}")
+
+        refuse_existing()
+
+        with _ensemble_outputs_claimed(output, pack):
+            # Another run may have finished between the first check and the lock.
+            refuse_existing()
+            details = {
+                label: {
+                    "engine_kind": "fast-unsteady",
+                    "status": "not_run",
+                    "storm": storm,
+                    "bundle": str(path),
+                    "result_hdf": None,
+                    "selected_executable_path": str(cli),
+                    "intel_libm": str(libm) if libm else None,
+                    **({"engine_options": options.record()} if options.record() else {}),
+                }
+                for storm, (label, path) in enumerate(plans.items())
             }
-            for storm, (label, path) in enumerate(plans.items())
-        }
 
-        def fail(label, stage, exc):
-            details[label].update(
-                status=exc.state if isinstance(exc, _CliError) else "failed",
-                failure_stage=stage,
-                failure_detail=str(exc),
-            )
-            if isinstance(exc, _CliError) and exc.payload is not None:
-                details[label]["cli_diagnostic"] = exc.payload
-            logger.error("fast-unsteady ensemble plan %s, %s: %s", label, stage, exc)
-
-        def finish(receipt=None):
-            return RustEnsembleResult(
-                execution_results={
-                    label: item["status"] == "completed"
-                    for label, item in details.items()
-                },
-                execution_details_by_plan=details,
-                receipt=receipt or {},
-                wall_seconds=perf_counter() - start,
-            )
-
-        def check(path):
-            report = RasFastUnsteady.check_bundle(
-                path,
-                executable=cli,
-                execution_sidecar=execution_sidecar,
-                **options.check_arguments(),
-            )
-            if report.get("verdict") != "supported":
-                raise _CliError("The Rust engine refused the plan", "refused", report)
-            record = _read_omitted_outputs(report)
-            return _assess_omitted_outputs(
-                record, _exit_code(report), options.pending(accepted, record)
-            )
-
-        omissions = {}
-        if check_bundles:
-            refused = False
-            with ThreadPoolExecutor(max_workers=min(4, len(plans))) as pool:
-                checks = {label: pool.submit(check, path) for label, path in plans.items()}
-                for label, future in checks.items():
-                    try:
-                        omissions[label] = future.result()
-                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                        refused = True
-                        fail(label, "capabilities", exc)
-            if refused:
-                for item in details.values():
-                    if item["status"] == "not_run":
-                        item["failure_stage"] = "capabilities"
-                        item["failure_detail"] = (
-                            "Nothing was solved because another bundle failed its check"
-                        )
-                return finish()
-
-        # The engine prints the receipt of each plan only as an event, if the
-        # build has events. Without the flag, older builds print it anyway.
-        flags = [] if pack is None else ["--campaign-pack", pack]
-        if writer_threads is not None:
-            flags += ["--writer-threads", str(writer_threads)]
-        known = _engine_help(cli, env)
-        for name, off in (
-            ("warmup-fork", warmup_fork is False),
-            ("cluster-storms", not cluster_storms),
-        ):
-            both = (f"--{name}", f"--no-{name}")
-            if off and not given.intersection(both) and both[1] in known:
-                flags.append(both[1])
-        if pack and libm is not None and "--require-intel-libm" not in given:
-            # A pack has no receipts that could confirm the DLL afterwards.
-            flags.append("--require-intel-libm")
-        if "--events" not in given and "--events ndjson" in known:
-            flags += ["--events", "ndjson"]
-
-        paths = [str(path) for path in plans.values()]
-        joined = ",".join(paths)
-        with TemporaryDirectory(prefix=".fu-") as scratch:
-            # The engine splits --bundles at commas and trims each path.
-            if (
-                any("," in path or path != path.strip() for path in paths)
-                or len(joined) > _MAX_BUNDLES_ARGUMENT
-            ):
-                manifest = Path(scratch) / "manifest.json"
-                manifest.write_text(json.dumps(paths), encoding="utf-8")
-                selection = ["--manifest", str(manifest)]
-            else:
-                selection = ["--bundles", joined]
-            argv = [str(cli), "solve-ensemble", *selection, "--out-dir", str(output)]
-            if execution_sidecar is not None:
-                argv += [
-                    "--x",
-                    Path(execution_sidecar).suffix.lstrip(".") or str(execution_sidecar),
-                ]
-            argv += [*options.solve_args(), *flags]
-            try:
-                # Safe: an argv list with no shell; argv[0] is the engine
-                # executable _resolve_cli resolved to an existing path.
-                response = subprocess.run(
-                    argv,
-                    env=env,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                for label in plans:
-                    fail(label, "solve", exc)
-                return finish()
-
-        documents = _json_documents(response.stdout)
-        summary = next(
-            (
-                item["solve_ensemble"]
-                for item in reversed(documents)
-                if isinstance(item.get("solve_ensemble"), dict)
-            ),
-            {},
-        )
-        storms = summary.get("per_storm")
-        storms = (
-            {item.get("storm"): item for item in storms if isinstance(item, dict)}
-            if isinstance(storms, list)
-            else {}
-        )
-        reports = {
-            os.path.normcase(str(item["output"])): item
-            for item in documents
-            if item.get("schema") == "fast-unsteady-solve/v1" and item.get("output")
-        }
-        message = response.stderr.strip()
-        packed, pack_problem = {}, None
-        if pack:
-            try:
-                if not Path(pack).is_file():
-                    raise FileNotFoundError(
-                        "The engine wrote no campaign pack. It writes one only if "
-                        f"every plan solves: {message[-2000:]}"
-                    )
-                packed = _verify_campaign_pack(pack)
-            except (KeyError, OSError, ValueError) as exc:
-                pack_problem = exc
-        for storm, (label, path) in enumerate(plans.items()):
-            item, result_hdf = storms.get(storm), output / f"storm-{storm}.hdf"
-            stage = "solve"
-            try:
-                if item is None:
-                    raise _CliError(
-                        f"solve-ensemble exited {response.returncode} without a "
-                        f"receipt for this plan: {message[:2000]}",
-                        "refused" if summary.get("verdict") == "refused" else "failed",
-                        summary or None,
-                    )
-                code = _exit_status(item)
+            def fail(label, stage, exc):
                 details[label].update(
-                    exit_code=code,
-                    solve_seconds=item.get("wall_seconds"),
-                    gpu_device=item.get("gpu_device"),
+                    status=exc.state if isinstance(exc, _CliError) else "failed",
+                    failure_stage=stage,
+                    failure_detail=str(exc),
                 )
-                if item.get("plan") != str(path):
-                    raise RuntimeError(
-                        f"The receipt names another plan: {item.get('plan')}"
-                    )
-                if item.get("ok") is not True or code not in _WRITTEN_EXIT_CODES:
-                    raise _CliError(
-                        f"The plan's solve exited {code}: {message[:2000]}",
-                        "refused" if code == 3 else "failed",
-                    )
-                if pack:
-                    stage = "campaign_pack"
-                    if pack_problem is not None:
-                        raise pack_problem
-                    if packed.get(storm) != code:
-                        raise ValueError(f"The campaign pack has no row for storm {storm}")
-                    stage = "omitted_outputs"
-                    # Nothing beside the pack records what a plan omitted.
-                    if label not in omissions:
-                        omissions[label] = check(path)
-                    details[label].update(
-                        status="completed",
-                        campaign_pack=pack,
-                        omitted_outputs=omissions[label],
-                        solver_report=item,
-                    )
-                    continue
-                run = reports.get(os.path.normcase(str(result_hdf)))
-                if run is None:
-                    # A build that prints no receipts. The summary reports the
-                    # solve as good, and the checks below read its files.
-                    if libm is not None:
-                        raise RuntimeError(
-                            "fast-unsteady printed no receipt for this plan, so the "
-                            f"use of the Intel libm DLL is not confirmed: {libm}"
-                        )
-                    run = {}
-                    details[label]["solver_report"] = item
+                if isinstance(exc, _CliError) and exc.payload is not None:
+                    details[label]["cli_diagnostic"] = exc.payload
+                logger.error("fast-unsteady ensemble plan %s, %s: %s", label, stage, exc)
+
+            def finish(receipt=None):
+                return RustEnsembleResult(
+                    execution_results={
+                        label: item["status"] == "completed"
+                        for label, item in details.items()
+                    },
+                    execution_details_by_plan=details,
+                    receipt=receipt or {},
+                    wall_seconds=perf_counter() - start,
+                )
+
+            def check(path):
+                report = RasFastUnsteady.check_bundle(
+                    path,
+                    executable=cli,
+                    execution_sidecar=execution_sidecar,
+                    **options.check_arguments(),
+                )
+                if report.get("verdict") != "supported":
+                    raise _CliError("The Rust engine refused the plan", "refused", report)
+                record = _read_omitted_outputs(report)
+                # A pack holds extrema only, so it never has the reference series.
+                admitted = accepted if pack else options.pending(accepted, record)
+                return _assess_omitted_outputs(record, _exit_code(report), admitted)
+
+            omissions = {}
+            if check_bundles:
+                refused = False
+                with ThreadPoolExecutor(max_workers=min(4, len(plans))) as pool:
+                    checks = {label: pool.submit(check, path) for label, path in plans.items()}
+                    for label, future in checks.items():
+                        try:
+                            omissions[label] = future.result()
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            refused = True
+                            fail(label, "capabilities", exc)
+                if refused:
+                    for item in details.values():
+                        if item["status"] == "not_run":
+                            item["failure_stage"] = "capabilities"
+                            item["failure_detail"] = (
+                                "Nothing was solved because another bundle failed its check"
+                            )
+                    return finish()
+
+            # The engine prints the receipt of each plan only as an event, if the
+            # build has events. Without the flag, older builds print it anyway.
+            flags = [] if pack is None else ["--campaign-pack", pack]
+            if writer_threads is not None:
+                flags += ["--writer-threads", str(writer_threads)]
+            known = _engine_help(cli, env)
+            for name, off in (
+                ("warmup-fork", warmup_fork is False),
+                ("cluster-storms", not cluster_storms),
+            ):
+                both = (f"--{name}", f"--no-{name}")
+                if off and not given.intersection(both) and both[1] in known:
+                    flags.append(both[1])
+            if pack and libm is not None and "--require-intel-libm" not in given:
+                # A pack has no receipts that could confirm the DLL afterwards.
+                flags.append("--require-intel-libm")
+            if "--events" not in given and "--events ndjson" in known:
+                flags += ["--events", "ndjson"]
+
+            paths = [str(path) for path in plans.values()]
+            joined = ",".join(paths)
+            with TemporaryDirectory(prefix=".fu-") as scratch:
+                # The engine splits --bundles at commas and trims each path.
+                if (
+                    any("," in path or path != path.strip() for path in paths)
+                    or len(joined) > _MAX_BUNDLES_ARGUMENT
+                ):
+                    manifest = Path(scratch) / "manifest.json"
+                    manifest.write_text(json.dumps(paths), encoding="utf-8")
+                    selection = ["--manifest", str(manifest)]
                 else:
-                    details[label]["solver_report"] = run
-                    _require_solved(run, libm)
-                if not result_hdf.is_file():
-                    # With --stage-dir the engine reports a result before it
-                    # has moved the file to the output folder.
-                    raise FileNotFoundError(
-                        f"The engine solved the plan but {result_hdf} was not "
-                        f"written: {message[-2000:]}"
+                    selection = ["--bundles", joined]
+                argv = [str(cli), "solve-ensemble", *selection, "--out-dir", str(output)]
+                if execution_sidecar is not None:
+                    argv += [
+                        "--x",
+                        Path(execution_sidecar).suffix.lstrip(".") or str(execution_sidecar),
+                    ]
+                argv += [*options.solve_args(), *flags]
+                try:
+                    # Safe: an argv list with no shell; argv[0] is the engine
+                    # executable _resolve_cli resolved to an existing path.
+                    response = subprocess.run(
+                        argv,
+                        env=env,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout,
+                        check=False,
                     )
-                stage = "omitted_outputs"
-                details[label]["omitted_outputs"] = _assess_omitted_outputs(
-                    _read_omitted_outputs(run, result_hdf), code, accepted
-                )
-                stage = "verification"
-                (_verify_envelope if options.envelope_only else _verify_output)(result_hdf)
-                details[label].update(status="completed", result_hdf=str(result_hdf))
-            except (
-                KeyError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                subprocess.TimeoutExpired,
-            ) as exc:
-                fail(label, stage, exc)
-        return finish(summary)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    for label in plans:
+                        fail(label, "solve", exc)
+                    return finish()
+
+            documents = _json_documents(response.stdout)
+            summary = next(
+                (
+                    item["solve_ensemble"]
+                    for item in reversed(documents)
+                    if isinstance(item.get("solve_ensemble"), dict)
+                ),
+                {},
+            )
+            storms = summary.get("per_storm")
+            storms = (
+                {item.get("storm"): item for item in storms if isinstance(item, dict)}
+                if isinstance(storms, list)
+                else {}
+            )
+            reports = {
+                os.path.normcase(str(item["output"])): item
+                for item in documents
+                if item.get("schema") == "fast-unsteady-solve/v1" and item.get("output")
+            }
+            message = response.stderr.strip()
+            packed, pack_problem = {}, None
+            if pack:
+                try:
+                    if not Path(pack).is_file():
+                        raise FileNotFoundError(
+                            "The engine wrote no campaign pack. It writes one only if "
+                            f"every plan solves: {message[-2000:]}"
+                        )
+                    packed = _verify_campaign_pack(pack)
+                except (KeyError, OSError, ValueError) as exc:
+                    pack_problem = exc
+            for storm, (label, path) in enumerate(plans.items()):
+                item, result_hdf = storms.get(storm), output / f"storm-{storm}.hdf"
+                stage = "solve"
+                try:
+                    if item is None:
+                        raise _CliError(
+                            f"solve-ensemble exited {response.returncode} without a "
+                            f"receipt for this plan: {message[:2000]}",
+                            "refused" if summary.get("verdict") == "refused" else "failed",
+                            summary or None,
+                        )
+                    code = _exit_status(item)
+                    details[label].update(
+                        exit_code=code,
+                        solve_seconds=item.get("wall_seconds"),
+                        gpu_device=item.get("gpu_device"),
+                    )
+                    if item.get("plan") != str(path):
+                        raise RuntimeError(
+                            f"The receipt names another plan: {item.get('plan')}"
+                        )
+                    if item.get("ok") is not True or code not in _WRITTEN_EXIT_CODES:
+                        raise _CliError(
+                            f"The plan's solve exited {code}: {message[:2000]}",
+                            "refused" if code == 3 else "failed",
+                        )
+                    if pack:
+                        stage = "campaign_pack"
+                        if pack_problem is not None:
+                            raise pack_problem
+                        if packed.get(storm) != code:
+                            raise ValueError(f"The campaign pack has no row for storm {storm}")
+                        stage = "omitted_outputs"
+                        # Nothing beside the pack records what a plan omitted.
+                        if label not in omissions:
+                            omissions[label] = check(path)
+                        details[label].update(
+                            status="completed",
+                            campaign_pack=pack,
+                            omitted_outputs=omissions[label],
+                            solver_report=item,
+                        )
+                        continue
+                    run = reports.get(os.path.normcase(str(result_hdf)))
+                    if run is None:
+                        # A build that prints no receipts. The summary reports the
+                        # solve as good, and the checks below read its files.
+                        if libm is not None:
+                            raise RuntimeError(
+                                "fast-unsteady printed no receipt for this plan, so the "
+                                f"use of the Intel libm DLL is not confirmed: {libm}"
+                            )
+                        run = {}
+                        details[label]["solver_report"] = item
+                    else:
+                        details[label]["solver_report"] = run
+                        _require_solved(run, libm)
+                    if not result_hdf.is_file():
+                        # With --stage-dir the engine reports a result before it
+                        # has moved the file to the output folder.
+                        raise FileNotFoundError(
+                            f"The engine solved the plan but {result_hdf} was not "
+                            f"written: {message[-2000:]}"
+                        )
+                    stage = "omitted_outputs"
+                    details[label]["omitted_outputs"] = _assess_omitted_outputs(
+                        _read_omitted_outputs(run, result_hdf), code, accepted
+                    )
+                    stage = "verification"
+                    (_verify_envelope if options.envelope_only else _verify_output)(result_hdf)
+                    details[label].update(status="completed", result_hdf=str(result_hdf))
+                except (
+                    KeyError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    subprocess.TimeoutExpired,
+                ) as exc:
+                    fail(label, stage, exc)
+            return finish(summary)
 
     @staticmethod
     def _compute(
@@ -1456,6 +1518,14 @@ class RasFastUnsteady:
                 if _contains(original, destination) or _contains(destination, original):
                     raise ValueError(
                         "The compute destination must be separate from the source project"
+                    )
+                # The run clears the destination, and the result only links to
+                # this file.
+                shared = _flag_value(options.solve_args(), "--shared-geometry")
+                if shared is not None and _contains(destination, Path(shared)):
+                    raise ValueError(
+                        "The shared geometry HDF must be outside the compute "
+                        f"destination, which the run clears: {shared}"
                     )
                 destination.mkdir(parents=True, exist_ok=True)
                 # Own the destination before clearing it, so a concurrent run

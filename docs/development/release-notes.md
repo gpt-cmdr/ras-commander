@@ -27,6 +27,8 @@ alone does not identify a development checkout.
   `RasFastUnsteady.solve_ensemble()` solve several preprocessed plans on one mesh with
   `fast-unsteady solve-ensemble`, and report the status of each plan.
   `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
+  Each ensemble locks its output folder and campaign pack, so a second run started at
+  the same time cannot overwrite them.
 - **Support for fast-unsteady 0.6.** `compute_plan(engine="rust")` and
   `compute_ensemble_rust()` accept `rust_linear_solver`, `rust_output_profile`,
   `rust_slim_deflate_level`, `rust_shared_geometry`, `rust_mesh_cache` and
@@ -40,6 +42,8 @@ alone does not identify a development checkout.
       `warmup_fork=False` turns off warm-up sharing.
     - A plan with reference lines or points was refused unless you accepted their
       omission, although 0.6 writes them by default.
+    - A run refuses a `rust_shared_geometry` file inside its `dest_folder`. With
+      `overwrite_dest=True` it would have deleted the file its result links to.
     - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
       it starts. It would have replaced the project's plan HDF with a compact one.
 - **`encroachment_output` is a known omitted output.** A Rust run of a plan with

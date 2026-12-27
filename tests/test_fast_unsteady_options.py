@@ -9,6 +9,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -858,3 +860,208 @@ def test_ensemble_input_errors(bundles, tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         solve(bundles, old)
     assert cli.calls == []
+
+
+@pytest.mark.parametrize("how", ["option", "dotted", "extra_args"])
+@pytest.mark.parametrize("overwrite_dest", [True, False])
+def test_shared_geometry_inside_the_destination_is_never_deleted(
+    source, tmp_path, monkeypatch, how, overwrite_dest
+):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    mesh = tmp_path / "run" / "shared" / "mesh.g01.hdf"
+    mesh.parent.mkdir(parents=True)
+    mesh.write_bytes(b"geometry")
+    earlier = tmp_path / "run" / "earlier.hdf"
+    earlier.write_bytes(b"links to the mesh")
+    options = {"rust_shared_geometry": mesh}
+    if how == "dotted":
+        options = {"rust_shared_geometry": f"{tmp_path}/src/../run/shared/mesh.g01.hdf"}
+    elif how == "extra_args":
+        options = {"rust_extra_args": ["--shared-geometry", str(mesh)]}
+
+    result = _compute(
+        source,
+        tmp_path,
+        overwrite_dest=overwrite_dest,
+        rust_output_profile="fim-slim",
+        **options,
+    )
+
+    assert not result and "outside the compute destination" in result.failure_reason
+    assert mesh.read_bytes() == b"geometry"
+    assert earlier.read_bytes() == b"links to the mesh"
+    assert cli.calls == []
+
+
+def test_shared_geometry_outside_the_destination_survives_overwrite(
+    source, tmp_path, monkeypatch
+):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    # A sibling whose name starts like the destination is not inside it.
+    mesh = tmp_path / "run-shared" / "mesh.g01.hdf"
+    mesh.parent.mkdir()
+    mesh.write_bytes(b"geometry")
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "old.txt").write_text("old")
+
+    result = _compute(
+        source,
+        tmp_path,
+        overwrite_dest=True,
+        rust_output_profile="fim-slim",
+        rust_shared_geometry=mesh,
+    )
+
+    assert result, result.failure_reason
+    assert mesh.read_bytes() == b"geometry"
+    assert not (tmp_path / "run" / "old.txt").exists()
+
+
+def _locks(folder):
+    return [path.name for path in folder.rglob(f"*{fu._PROMOTION_LOCK_SUFFIX}")]
+
+
+class PausingCli(FakeCli):
+    """Hold the first ``solve-ensemble`` until ``resume`` is set."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.solving, self.resume = threading.Event(), threading.Event()
+
+    def run(self, argv, *, env, **kwargs):
+        if argv[1] == "solve-ensemble" and not self.solving.is_set():
+            self.solving.set()
+            assert self.resume.wait(30)
+        return super().run(argv, env=env, **kwargs)
+
+
+@pytest.mark.parametrize("shared", ["folder", "pack"])
+def test_second_ensemble_cannot_use_the_outputs_of_a_running_one(
+    bundles, tmp_path, monkeypatch, shared
+):
+    cli = PausingCli(help_text=V06)
+    _install(monkeypatch, tmp_path, cli)
+    solve = fu.RasFastUnsteady.solve_ensemble
+    first, second = tmp_path / "out", tmp_path / "out"
+    options = {}
+    if shared == "pack":
+        second = tmp_path / "other"
+        options = {"campaign_pack": tmp_path / "packs" / "peaks.h5"}
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(solve, bundles, first, **options)
+        try:
+            assert cli.solving.wait(30)
+            with pytest.raises(FileExistsError, match="Another ensemble run"):
+                solve(bundles, second, **options)
+        finally:
+            cli.resume.set()
+        assert running.result(30)
+
+    assert sum(argv[1] == "solve-ensemble" for argv in cli.calls) == 1
+    assert _locks(tmp_path) == []
+
+
+def test_ensembles_started_together_never_share_a_folder(bundles, tmp_path, monkeypatch):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    start = threading.Barrier(4)
+
+    def solve():
+        start.wait(30)
+        try:
+            return fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out")
+        except FileExistsError as exc:
+            return exc
+
+    with ThreadPoolExecutor(4) as pool:
+        results = [run.result(60) for run in [pool.submit(solve) for _ in range(4)]]
+
+    solved = [item for item in results if isinstance(item, RustEnsembleResult)]
+    assert len(solved) == 1 and solved[0]
+    assert sum(argv[1] == "solve-ensemble" for argv in cli.calls) == 1
+    assert _locks(tmp_path) == []
+
+
+def test_ensembles_can_write_different_packs_to_one_folder(
+    bundles, tmp_path, monkeypatch
+):
+    cli = PausingCli(help_text=V06)
+    _install(monkeypatch, tmp_path, cli)
+    solve = fu.RasFastUnsteady.solve_ensemble
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(
+            solve, bundles, tmp_path / "a", campaign_pack=tmp_path / "packs" / "a.h5"
+        )
+        try:
+            assert cli.solving.wait(30)
+            assert solve(
+                bundles, tmp_path / "b", campaign_pack=tmp_path / "packs" / "b.h5"
+            )
+        finally:
+            cli.resume.set()
+        assert running.result(30)
+
+
+def test_single_plan_run_cannot_clear_the_folder_of_a_running_ensemble(
+    source, bundles, tmp_path, monkeypatch
+):
+    cli = PausingCli()
+    _install(monkeypatch, tmp_path, cli)
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(
+            fu.RasFastUnsteady.solve_ensemble, bundles, tmp_path / "run"
+        )
+        try:
+            assert cli.solving.wait(30)
+            result = _compute(source, tmp_path, overwrite_dest=True)
+        finally:
+            cli.resume.set()
+        assert running.result(30)
+    assert not result and "in use by another run" in result.failure_reason
+    assert len(list((tmp_path / "run").glob("storm-*.hdf"))) == len(bundles)
+
+
+def test_ensemble_stays_out_of_a_folder_a_single_plan_run_owns(
+    bundles, tmp_path, monkeypatch
+):
+    cli = FakeCli()
+    _install(monkeypatch, tmp_path, cli)
+    lock = tmp_path / "out" / f".Project{fu._PROMOTION_LOCK_SUFFIX}"
+    lock.parent.mkdir()
+    lock.write_text("owner")
+    with pytest.raises(FileExistsError, match="Another run is using"):
+        fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out")
+    assert cli.calls == [] and _locks(tmp_path) == [lock.name]
+
+
+def test_ensemble_releases_its_locks_after_a_failure(bundles, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, FakeCli(omitted=["dss_output"]))
+    assert not fu.RasFastUnsteady.solve_ensemble(
+        bundles, tmp_path / "out", campaign_pack=tmp_path / "pack.h5"
+    )
+    assert _locks(tmp_path) == []
+    _install(monkeypatch, tmp_path, FakeCli())
+    assert fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out")
+
+
+@pytest.mark.parametrize("check_bundles", [True, False])
+def test_campaign_pack_needs_reference_output_accepted(
+    bundles, tmp_path, monkeypatch, check_bundles
+):
+    """0.6 writes the series to a result HDF by default, but never to a pack."""
+    cli = FakeCli(help_text=V06, omitted=["reference_output"], reason=V06_REASON)
+    _install(monkeypatch, tmp_path, cli)
+    solve = fu.RasFastUnsteady.solve_ensemble
+    options = {"check_bundles": check_bundles}
+    refused = solve(bundles, tmp_path / "a", campaign_pack=tmp_path / "a.h5", **options)
+    assert not any(refused.values())
+    assert solve(
+        bundles,
+        tmp_path / "b",
+        campaign_pack=tmp_path / "b.h5",
+        accept_omitted_outputs=["reference_output"],
+        **options,
+    )
