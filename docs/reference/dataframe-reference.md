@@ -454,7 +454,8 @@ health, and runtime columns are always present, `None`/`0` when unavailable):
 | `hdf_path` | str | path to the `.p##.hdf` result file |
 | `hdf_exists` | bool | whether the HDF result file exists |
 | `hdf_file_modified` | datetime / None | HDF modification timestamp |
-| `ras_version` | str / None | HEC-RAS version (`Program Version`) |
+| `ras_version` | str / None | `Program Version` in the plan file. It can differ from the version that ran the plan |
+| `hdf_file_version` | str / None | HEC-RAS version that wrote the result HDF, such as `HEC-RAS 7.0 April 2026` |
 | `completed` | bool | completion flag parsed from compute metadata |
 | `has_errors` | bool | summary error flag |
 | `has_warnings` | bool | summary warning flag |

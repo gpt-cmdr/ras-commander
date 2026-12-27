@@ -173,3 +173,18 @@ def test_strict_d_part_option_restores_exact_matching(hourly_dss):
     )
     stored = RasDss.get_catalog(hourly_dss)["pathname"].astype(str).tolist()
     assert RasDss.check_pathname(hourly_dss, stored[0], strict_d_part=True).is_valid
+
+
+def test_case_stored_by_hec_dss_is_not_a_warning(tmp_path):
+    pytest.importorskip("ras_commander_fast_dss")
+    pathname = "/BASIN/SUBBASIN-1/FLOW/01JAN2020/1HOUR/RUN 1/"
+    dss_file = tmp_path / "flow.dss"
+    index = pd.date_range("2020-01-01", "2020-01-02", freq="h")
+    RasDss.write_timeseries(dss_file, pathname, index, list(range(len(index))), units="CFS")
+    # HEC-DSS stores 01Jan2020 and 1Hour, whatever case was written
+    assert pathname not in RasDss.get_catalog(dss_file)["pathname"].tolist()
+
+    result = RasDss.check_pathname_exists(dss_file, pathname)
+
+    assert result.passed
+    assert result.severity.name == "INFO"
