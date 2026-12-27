@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from _plan_hdf_doubles import write_minimal_plan_hdf
+from _process_doubles import install_processes
 
 from ras_commander.ComputeResults import ComputeResult
 from ras_commander.ExecutionArtifacts import (
@@ -534,6 +535,12 @@ def test_cancel_plan_terminates_only_exact_project_process_tree(
             self.terminated = False
             self.killed = False
 
+        def as_dict(self, attrs):
+            return dict(self.info)
+
+        def name(self):
+            return self.info["name"]
+
         def children(self, recursive=False):
             return list(self._children)
 
@@ -570,10 +577,10 @@ def test_cancel_plan_terminates_only_exact_project_process_tree(
         ["Ras.exe", "-c", r"C:\Other\Other.prj", r"C:\Other\Other.p01"],
     )
 
-    monkeypatch.setattr(
+    install_processes(
+        monkeypatch,
         psutil,
-        "process_iter",
-        lambda _attrs: [
+        lambda: [
             process
             for process in (launcher, solver, plotter, unrelated)
             if process.running
@@ -641,6 +648,12 @@ def test_cancel_plan_matches_mapped_drive_command_paths(monkeypatch, tmp_path):
         killed = False
         running = True
 
+        def as_dict(self, attrs):
+            return dict(self.info)
+
+        def name(self):
+            return self.info["name"]
+
         def create_time(self):
             if not self.running:
                 raise psutil.NoSuchProcess(self.pid)
@@ -673,7 +686,7 @@ def test_cancel_plan_matches_mapped_drive_command_paths(monkeypatch, tmp_path):
         os.path, "samefile",
         lambda left, right: alias_identity(left) == alias_identity(right),
     )
-    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: [process] if process.running else [])
+    install_processes(monkeypatch, psutil, lambda: [process] if process.running else [])
     monkeypatch.setattr(
         psutil,
         "wait_procs",
@@ -731,6 +744,12 @@ def test_cancel_plan_matches_project_only_current_plan_launcher(
             self.terminated = False
             self.killed = False
 
+        def as_dict(self, attrs):
+            return dict(self.info)
+
+        def name(self):
+            return self.info["name"]
+
         def create_time(self):
             if not self.running:
                 raise psutil.NoSuchProcess(self.pid)
@@ -760,10 +779,10 @@ def test_cancel_plan_matches_project_only_current_plan_launcher(
         ["Ras.exe", str(project_path), "-a"],
     )
 
-    monkeypatch.setattr(
+    install_processes(
+        monkeypatch,
         psutil,
-        "process_iter",
-        lambda _attrs: [process for process in (project_only, wrong_flag) if process.running],
+        lambda: [process for process in (project_only, wrong_flag) if process.running],
     )
     monkeypatch.setattr(
         psutil,
@@ -3027,7 +3046,7 @@ def test_process_query_failure_returns_unknown(monkeypatch, tmp_path):
 
     monkeypatch.setattr(
         psutil,
-        "process_iter",
+        "pids",
         fail_process_query,
     )
 
