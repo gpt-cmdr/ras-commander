@@ -984,15 +984,9 @@ class GeomBridge:
                         _, end_idx = GeomBridge._read_fixed_width_values(lines, idx + 1, count * 2)
                     except ValueError:
                         end_idx = idx + 1
-            elif "#Mann=" in lines[idx]:
-                values = GeomBridge._parse_csv_values(lines[idx])
-                count = GeomBridge._parse_optional_int(values[0]) if values else 0
-                if count:
-                    try:
-                        _, end_idx = GeomBridge._read_fixed_width_values(lines, idx + 1, count * 3)
-                    except ValueError:
-                        end_idx = idx + 1
-            elif "#XS Ineff=" in lines[idx]:
+            elif "#Mann=" in lines[idx] or "#XS Ineff=" in lines[idx]:
+                # Manning's n rows hold (station, n) pairs, or triplets in files
+                # from older versions, so read up to the next keyword.
                 end_idx = idx + 1
                 while end_idx < bridge_end_idx and '=' not in lines[end_idx]:
                     end_idx += 1

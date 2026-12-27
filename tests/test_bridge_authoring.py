@@ -227,3 +227,13 @@ def test_bridge_authoring_recreates_removed_no_pier_bridge_block(tmp_path):
     assert recreated_row['NumPiers'] == 0
     with pytest.raises(ValueError, match="No piers found"):
         GeomBridge.get_piers(geom_file, river, reach, rs)
+
+
+@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("count", [1, 4, 5, 7])
+def test_approach_block_range_covers_every_roughness_row(width, count):
+    """Pairs, and the triplets older versions wrote, are removed completely."""
+    rows = GeomBridge._format_fixed_width_values([1.0] * (count * width), precision=3)
+    block = [f"BR U #Mann= {count} , 0 , 0\n", *rows, "BR U Banks=0,10\n"]
+    ranges = GeomBridge._find_approach_block_ranges(block, 0, len(block))
+    assert ranges == [(0, len(rows) + 1), (len(rows) + 1, len(rows) + 2)]
