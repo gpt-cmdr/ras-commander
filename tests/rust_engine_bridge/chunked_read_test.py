@@ -411,8 +411,17 @@ def test_patched_contiguous_extent_never_aborts(native, tmp_path):
         with h5py.File(path, "r") as f:
             f["v"]
     with native.HdfSession(path) as session:
-        with pytest.raises(native.UnsupportedError, match="read budget"):
+        with pytest.raises((native.UnsupportedError, native.CorruptDataError)) as refusal:
             session.read_numeric("/v")
         with pytest.raises(native.CorruptDataError):
             session.read_numeric("/v", [(0, 2 ** 28, 1)])
-        np.testing.assert_array_equal(session.read_numeric("/v", [(0, 4, 1)]), np.arange(4.0))
+        if refusal.type is native.CorruptDataError:
+            # 0.5.3 and later refuse the dataset itself, as HDF5 does.
+            assert "past the end" in str(refusal.value)
+            with pytest.raises(native.CorruptDataError, match="past the end"):
+                session.read_numeric("/v", [(0, 4, 1)])
+        else:
+            assert "read budget" in str(refusal.value)
+            np.testing.assert_array_equal(
+                session.read_numeric("/v", [(0, 4, 1)]), np.arange(4.0)
+            )
