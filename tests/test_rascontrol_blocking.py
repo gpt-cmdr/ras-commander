@@ -2136,6 +2136,8 @@ def test_find_controller_process_returns_atomic_exact_identity(
             "exe": str(executable),
         },
     )
+    for process in (exact, basename_collision):
+        process.as_dict = lambda attrs, info=process.info: dict(info)
     monkeypatch.setattr(rascontrol_module.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         rascontrol_module.psutil,

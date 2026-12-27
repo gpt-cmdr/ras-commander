@@ -27,6 +27,9 @@ class Process:
             "cwd": cwd,
         }
 
+    def as_dict(self, attrs):
+        return dict(self.info)
+
     def name(self):
         return self.info["name"]
 

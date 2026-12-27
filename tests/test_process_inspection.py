@@ -21,6 +21,7 @@ from ras_commander import (
     RasProcessRecord,
 )
 from ras_commander._process_inspection import (
+    iter_named_process_details,
     match_plan_processes,
     normalize_windows_path_token,
     scan_ras_processes,
@@ -72,6 +73,12 @@ class FakeProcess:
         }.items():
             if field not in self.denied_fields:
                 self.info[field] = value
+        self._values = dict(self.info)
+
+    def as_dict(self, attrs):
+        if not self.running:
+            raise FakeNoSuchProcess(self.pid)
+        return {field: self._values.get(field) for field in attrs}
 
     def _read(self, field, value):
         if field in self.denied_fields:
@@ -123,10 +130,7 @@ class FakePsutil:
 
     def process_iter(self, attrs):
         self.process_iter_calls += 1
-        assert attrs in (
-            ["pid", "name", "create_time", "cmdline", "exe", "cwd"],
-            ["pid", "name", "create_time", "cmdline"],
-        )
+        assert attrs in (["pid", "name"], ["pid", "name", "create_time", "cmdline"])
         if self.snapshots is not None:
             index = min(self.scan_index, len(self.snapshots) - 1)
             self.scan_index += 1
@@ -517,6 +521,65 @@ def test_strict_inventory_rejects_malformed_required_identity_metadata():
     assert result.processes == ()
     assert result.query_errors[0].operation == "normalize_process_metadata"
     assert result.query_errors[0].reason_code == "process_query_failed"
+
+
+def _unreadable(attrs):
+    raise AssertionError(f"read {attrs} of a process that is not HEC-RAS")
+
+
+def test_inventory_reads_details_only_for_ras_processes():
+    ras = FakeProcess(10, "Ras.exe", ["Ras.exe"])
+    other = FakeProcess(11, "MsMpEng.exe", ["MsMpEng.exe"])
+    other.as_dict = _unreadable
+
+    result = scan_ras_processes(psutil_module=FakePsutil([ras, other]))
+
+    assert result.complete is True
+    assert [item.pid for item in result.processes] == [10]
+
+
+def test_inventory_skips_a_ras_process_that_exits_during_the_scan():
+    exited = FakeProcess(10, "Ras.exe", ["Ras.exe"])
+    exited.running = False
+    alive = FakeProcess(11, "Ras.exe", ["Ras.exe"])
+
+    result = scan_ras_processes(
+        psutil_module=FakePsutil(snapshots=[[exited, alive]])
+    )
+
+    assert result.complete is True
+    assert [item.pid for item in result.processes] == [11]
+
+
+def test_inventory_reports_unreadable_ras_details():
+    denied = FakeProcess(10, "Ras.exe", ["Ras.exe"], denied_fields={"create_time"})
+
+    result = scan_ras_processes(psutil_module=FakePsutil([denied]))
+
+    assert result.complete is False
+    assert result.processes == ()
+    assert result.query_errors[0].operation == "query_create_time"
+    assert result.query_errors[0].reason_code == "access_denied"
+
+
+def test_named_iteration_reads_details_only_for_matches():
+    match = FakeProcess(10, "RAS.EXE", ["Ras.exe"], create_time=5.0)
+    exited = FakeProcess(11, "Ras.exe", ["Ras.exe"])
+    exited.running = False
+    other = FakeProcess(12, "notepad.exe", ["notepad.exe"])
+    other.as_dict = _unreadable
+    nameless = FakeProcess(13, None, [])
+    nameless.as_dict = _unreadable
+
+    found = list(
+        iter_named_process_details(
+            ["ras.exe"],
+            ["pid", "create_time"],
+            psutil_module=FakePsutil(snapshots=[[match, exited, other, nameless]]),
+        )
+    )
+
+    assert found == [{"pid": 10, "create_time": 5.0}]
 
 
 def test_strict_inventory_records_tracked_session_identity():

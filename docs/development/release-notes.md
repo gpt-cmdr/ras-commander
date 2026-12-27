@@ -9,6 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Runs no longer wait on unrelated Windows processes.** Before and after each run, RAS
+  Commander looks for HEC-RAS processes. It read the start time, command line and working
+  folder of every process on the computer, which could take from 20 seconds to several
+  minutes. It now reads names first and those details only for HEC-RAS processes, and for a
+  process whose name Windows withholds. The processes found and the errors reported do not
+  change.
+
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was

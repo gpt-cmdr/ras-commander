@@ -534,6 +534,9 @@ def test_cancel_plan_terminates_only_exact_project_process_tree(
             self.terminated = False
             self.killed = False
 
+        def as_dict(self, attrs):
+            return dict(self.info)
+
         def children(self, recursive=False):
             return list(self._children)
 
@@ -641,6 +644,9 @@ def test_cancel_plan_matches_mapped_drive_command_paths(monkeypatch, tmp_path):
         killed = False
         running = True
 
+        def as_dict(self, attrs):
+            return dict(self.info)
+
         def create_time(self):
             if not self.running:
                 raise psutil.NoSuchProcess(self.pid)
@@ -730,6 +736,9 @@ def test_cancel_plan_matches_project_only_current_plan_launcher(
             }
             self.terminated = False
             self.killed = False
+
+        def as_dict(self, attrs):
+            return dict(self.info)
 
         def create_time(self):
             if not self.running:

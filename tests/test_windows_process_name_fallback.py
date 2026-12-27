@@ -27,6 +27,9 @@ class Process:
             "exe": r"C:\HEC\Ras.exe", "cwd": r"C:\Models",
         }
 
+    def as_dict(self, attrs):
+        return dict(self.info)
+
     def name(self):
         value = self.info["name"]
         if isinstance(value, Exception):
@@ -35,6 +38,8 @@ class Process:
 
 
 class Psutil:
+    NoSuchProcess = NoSuchProcess
+
     def __init__(self, process, fresh_times=(123.5, 123.5)):
         self.process = process
         self.fresh_times = iter(fresh_times)
@@ -107,6 +112,15 @@ def test_reuse_or_unavailable_fresh_identity_fails_closed(snapshot, fresh_times,
 def test_unavailable_original_identity_is_not_skipped(snapshot, created):
     result = inspection.scan_ras_processes(psutil_module=Psutil(Process(created=created)))
     assert not result.complete and not result.processes
+    assert not snapshot
+
+
+def test_nameless_process_that_exits_during_the_scan_is_skipped(snapshot):
+    process = Process()
+    process.as_dict = lambda attrs: (_ for _ in ()).throw(NoSuchProcess("exited"))
+    psutil = Psutil(process, fresh_times=())
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert result.complete and not result.processes
     assert not snapshot
 
 
