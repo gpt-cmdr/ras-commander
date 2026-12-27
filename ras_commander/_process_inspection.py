@@ -234,18 +234,22 @@ def _process_details(
         return None
 
 
-def _iter_process_names(psutil_module: Any) -> Iterator[Any]:
-    """Iterate over processes with a current PID and name in ``info``.
+def _iter_processes(psutil_module: Any) -> Iterator[Tuple[Any, Dict[str, Any]]]:
+    """Yield a new process object, and its PID and name, for each process.
 
-    psutil 6 and later keep process objects between calls without checking
-    that the PID still belongs to the same process, and a kept object returns
-    the name it read first. Drop them, so that a reused PID cannot hide a
-    HEC-RAS process. Earlier versions check the PID themselves.
+    ``psutil.process_iter`` is not used because psutil 6 and later share its
+    process objects between callers and threads without checking that a PID
+    still belongs to the same process. A shared object returns the name it
+    read first, so a reused PID could hide a HEC-RAS process.
     """
-    cache_clear = getattr(psutil_module.process_iter, "cache_clear", None)
-    if cache_clear is not None:
-        cache_clear()
-    return iter(psutil_module.process_iter(["pid", "name"]))
+    for pid in sorted(psutil_module.pids()):
+        try:
+            process = psutil_module.Process(pid)
+        except psutil_module.NoSuchProcess:
+            continue
+        info = _process_details(process, ("pid", "name"), psutil_module)
+        if info is not None:
+            yield process, info
 
 
 def iter_named_process_details(
@@ -253,8 +257,8 @@ def iter_named_process_details(
 ) -> Iterator[Dict[str, Any]]:
     """Yield *attrs* of each process that has one of these exact names."""
     wanted = {name.lower() for name in names}
-    for process in _iter_process_names(psutil_module):
-        name = process.info["name"]
+    for process, info in _iter_processes(psutil_module):
+        name = info["name"]
         if name and name.lower() in wanted:
             details = _process_details(process, attrs, psutil_module)
             if details is not None:
@@ -278,13 +282,13 @@ def _scan_ras_process_handles(
     handles: Dict[Tuple[int, float], Any] = {}
 
     try:
-        for process in _iter_process_names(psutil_module):
+        for process, info in _iter_processes(psutil_module):
             pid: Optional[int] = None
             name: Optional[str] = None
             recovered_create_time: Optional[float] = None
             try:
-                pid = int(_read_process_value(process, "pid"))
-                raw_name = _read_process_value(process, "name")
+                pid = int(_read_process_value(process, "pid", info))
+                raw_name = _read_process_value(process, "name", info)
                 if not isinstance(raw_name, str):
                     raise ValueError("process name is missing or malformed")
                 name = raw_name.strip()
@@ -319,15 +323,22 @@ def _scan_ras_process_handles(
                 )
                 continue
 
-            fields = ("create_time", "cmdline", "exe", "cwd")
-            details = _process_details(process, fields, psutil_module)
-            if details is None:
-                continue
+            # Read create_time before the other values and again after them, so
+            # that a PID reused in between cannot mix two processes.
             values: Dict[str, Any] = {}
             process_complete = True
-            for field in fields:
+            exited = False
+            for fields in (("create_time",), ("cmdline", "exe", "cwd")):
+                details = _process_details(process, fields, psutil_module)
+                if details is None:
+                    exited = True
+                    break
+                values.update(details)
+            if exited:
+                continue
+            for field, value in list(values.items()):
                 try:
-                    values[field] = _read_process_value(process, field, details)
+                    values[field] = _read_process_value(process, field, {field: value})
                 except Exception as error:
                     process_complete = False
                     errors.append(
@@ -344,14 +355,22 @@ def _scan_ras_process_handles(
                 create_time = float(values["create_time"])
                 if not math.isfinite(create_time) or create_time <= 0:
                     raise ValueError("process create_time must be finite and positive")
-                # psutil caches create_time, so a fresh object must confirm that
-                # these details belong to the process whose name was recovered.
-                if recovered_create_time is not None and not (
-                    create_time
-                    == recovered_create_time
-                    == float(psutil_module.Process(pid).create_time())
+                try:
+                    current = psutil_module.Process(pid)
+                    # The name was read before create_time, so read it again.
+                    # A recovered name is already tied to its create_time.
+                    current_name = (
+                        name if recovered_create_time is not None else current.name()
+                    )
+                    current_create_time = float(current.create_time())
+                except psutil_module.NoSuchProcess:
+                    continue
+                if (
+                    current_create_time != create_time
+                    or current_name.strip().casefold() != name.casefold()
+                    or recovered_create_time not in (None, create_time)
                 ):
-                    raise ValueError("recovered process identity changed during metadata query")
+                    raise ValueError("process identity changed during metadata query")
                 raw_cmdline = values["cmdline"]
                 if not isinstance(raw_cmdline, (list, tuple)) or not raw_cmdline:
                     raise ValueError("process command line is missing or malformed")

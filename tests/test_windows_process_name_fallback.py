@@ -42,13 +42,17 @@ class Psutil:
 
     def __init__(self, process, fresh_times=(123.5, 123.5)):
         self.process = process
+        self.listed = False
         self.fresh_times = iter(fresh_times)
         self.fresh_calls = []
 
-    def process_iter(self, attrs):
-        return iter([self.process])
+    def pids(self):
+        return [self.process.pid]
 
     def Process(self, pid):
+        if not self.listed:  # the scan's own object; later ones are checks
+            self.listed = True
+            return self.process
         self.fresh_calls.append(pid)
         value = next(self.fresh_times)
         if isinstance(value, Exception):
@@ -87,7 +91,16 @@ def test_os_recovered_ras_name_remains_in_inventory(snapshot, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("last", [124.5, NoSuchProcess("exited"), AccessDenied("denied")])
+def test_recovered_ras_process_that_exits_after_its_details_are_read_is_skipped(
+    snapshot, monkeypatch
+):
+    monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, NoSuchProcess("exited")))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert result.complete and not result.processes
+
+
+@pytest.mark.parametrize("last", [124.5, AccessDenied("denied")])
 def test_recovered_ras_name_needs_the_same_process_after_reading_details(
     snapshot, monkeypatch, last
 ):
@@ -102,9 +115,11 @@ def test_recovered_ras_name_does_not_bypass_required_metadata(snapshot, monkeypa
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
     process = Process()
     process.info["cmdline"] = []
-    result = inspection.scan_ras_processes(psutil_module=Psutil(process))
+    psutil = Psutil(process, fresh_times=(123.5, 123.5, 123.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert not result.complete and not result.processes
     assert result.query_errors[0].operation == "normalize_process_metadata"
+    assert "command line" in result.query_errors[0].detail
 
 
 @pytest.mark.parametrize("fresh_times, expected_snapshots", [
@@ -191,7 +206,8 @@ def test_recovered_identity_must_match_final_ras_metadata(snapshot, monkeypatch)
         return "Ras.exe"
 
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", recover)
-    result = inspection.scan_ras_processes(psutil_module=Psutil(process))
+    psutil = Psutil(process, fresh_times=(123.5, 123.5, 124.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert not result.complete and not result.processes
     assert "identity changed" in result.query_errors[0].detail
 
