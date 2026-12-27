@@ -725,8 +725,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 20
-  executed_cells: 20
+  code_cells: 19
+  executed_cells: 19
 - id: 203_htab_parameter_optimization
   filename: 203_htab_parameter_optimization.ipynb
   title: HTAB Parameter Optimization for Model Stability
