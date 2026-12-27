@@ -9,6 +9,14 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Channel capacity results show where the two banks disagree.**
+  `HdfChannelCapacity.determine_capacity()` measures capacity against the higher bank
+  station, because one bank station can be artificially low at a confluence. Where the lower
+  bank is real, that overstates capacity. If left and right bank elevations are present, the
+  result has two new columns. `last_contained_storm_lower_bank` gives the result at the lower
+  bank, and `bank_capacity_differs` marks sections where the two differ. Review the marked
+  sections. Capacity levels do not change.
+
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,

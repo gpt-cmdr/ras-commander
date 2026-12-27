@@ -19,6 +19,11 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
   standard library, h5py and numpy)
 - Plotting and analysis: `HdfPlot`, `HdfResultsPlot`, `HdfBenefitAreas`, `HdfChannelCapacity`, `HdfFluvialPluvial`
 
+- `HdfChannelCapacity` measures capacity against the higher bank station by
+  design, because one bank station can be artificially low at a confluence.
+  `determine_capacity()` repeats the sweep at the lower bank and flags sections
+  whose largest contained storm differs in `bank_capacity_differs`, with
+  `last_contained_storm_lower_bank`. The flag never changes `capacity_level`.
 - `HdfFluvialPluvial.generate_fluvial_pluvial_polygons()` converts native polygon
   areas using both projected horizontal CRS axis factors before applying acre
   thresholds. Missing/geographic CRS skips filtering with a warning; unresolved

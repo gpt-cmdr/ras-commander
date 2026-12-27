@@ -11,6 +11,12 @@ This analysis uses an AEP (annual-exceedance-probability) storm-sweep
 methodology, testing storms from smallest to largest and recording the largest
 storm each cross section can contain without overtopping.
 
+Capacity is measured against the higher of the two bank station elevations. At
+confluences one bank station can sit on artificially low ground, such as the
+tributary opening, and the lower elevation would then understate capacity. The
+higher bank can overstate capacity where the lower bank is real, so cross
+sections where the two banks contain different storms are flagged for review.
+
 Capacity Levels:
     1: Contains 50% AEP (2-year) or less
     2: Contains 20% AEP (5-year)
@@ -366,6 +372,41 @@ class HdfChannelCapacity:
             "Expected unsteady summary, unsteady time series, or steady profiles."
         )
 
+    @staticmethod
+    def _sweep_storms(
+        wse_df: pd.DataFrame,
+        bank_elev: np.ndarray,
+        storms: Sequence[str]
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+        """
+        Test storms smallest to largest, stopping at the first overtopping.
+
+        Returns capacity level, last contained storm ('None' if the smallest
+        storm overtops) and a per-storm overtop mask, all in row order.
+        """
+        n_xs = len(wse_df)
+        capacity_level = np.ones(n_xs, dtype=int)
+        last_contained_storm = np.full(n_xs, 'None', dtype=object)
+        still_testing = np.ones(n_xs, dtype=bool)
+        overtop_by_storm = {}
+
+        for storm in storms:
+            wse_values = wse_df[storm].values
+            valid = ~np.isnan(wse_values)
+            contained = still_testing & valid & (wse_values <= bank_elev)
+            overtops = still_testing & valid & (wse_values > bank_elev)
+            overtop_by_storm[storm] = overtops
+
+            if np.any(contained):
+                capacity_level[contained] = STORM_TO_LEVEL.get(storm, capacity_level[contained])
+                last_contained_storm[contained] = storm
+
+            # Stop testing after first overtopping. This preserves the
+            # production behavior when bad/nonmonotonic WSE data are present.
+            still_testing[overtops] = False
+
+        return capacity_level, last_contained_storm, overtop_by_storm
+
     # -----------------------------------------------------------------
     # Public methods
     # -----------------------------------------------------------------
@@ -381,7 +422,12 @@ class HdfChannelCapacity:
 
         Uses np.interp() on station-elevation arrays at the Left Bank and
         Right Bank station positions from HdfXsec.get_cross_sections().
-        The controlling (higher) bank elevation is also computed.
+
+        The controlling elevation is the higher of the two banks. At
+        confluences one bank station can be artificially low, and using it
+        would understate capacity. Where the lower bank is real, water can
+        leave the channel below the controlling elevation;
+        determine_capacity() flags sections where this choice matters.
 
         Args:
             geom_hdf: Path to geometry HDF file, geometry number (e.g., "01"),
@@ -449,6 +495,9 @@ class HdfChannelCapacity:
 
             left_elev = float(np.interp(left_bank_sta, stations, elevations))
             right_elev = float(np.interp(right_bank_sta, stations, elevations))
+            # Higher bank by design: at confluences one bank station can be
+            # artificially low. determine_capacity() flags the sections where
+            # the lower bank would give a different result.
             controlling = max(left_elev, right_elev)
             thalweg = float(np.nanmin(elevations))
 
@@ -743,6 +792,12 @@ class HdfChannelCapacity:
         The sweep stops at the first overtopping event for each cross section,
         which is the conservative interpretation of channel capacity.
 
+        When left_bank_elev and right_bank_elev are present, the same sweep is
+        repeated against the lower bank. Sections where the largest contained
+        storm differs are flagged in bank_capacity_differs. The flag asks for a
+        check of the lower bank: it may be artificially low, as at a
+        confluence, or a real low point. It does not change capacity_level.
+
         Args:
             bank_elevations: DataFrame from extract_bank_elevations() with columns:
                             River, Reach, RS, controlling_bank_elev, Len Channel
@@ -755,7 +810,9 @@ class HdfChannelCapacity:
             DataFrame with columns:
                 River, Reach, RS, controlling_bank_elev, Len Channel,
                 capacity_level, capacity_category, last_contained_storm,
-                plus one boolean overtop column per storm
+                plus one boolean overtop column per storm.
+                With left and right bank elevations present, also:
+                last_contained_storm_lower_bank, bank_capacity_differs
         """
         # Merge bank elevations with WSE data
         merged = bank_elevations.merge(max_wse, on=['River', 'Reach', 'RS'], how='inner')
@@ -780,37 +837,13 @@ class HdfChannelCapacity:
                 )
                 raise ValueError(message)
 
-        n_xs = len(merged)
-        n_storms = len(storm_order)
-
-        bank_elev = merged['controlling_bank_elev'].values
-
-        # Vectorized capacity determination. Start at Level 1, then promote
-        # cross sections as they contain progressively larger events.
-        capacity_level = np.ones(n_xs, dtype=int)
-        last_contained_storm = np.full(n_xs, 'None', dtype=object)
-        still_testing = np.ones(n_xs, dtype=bool)
-
-        for storm in storm_order:
-            if storm not in merged.columns:
-                logger.warning(f"Storm column '{storm}' not found in WSE data, skipping")
-                continue
-
-            wse_values = merged[storm].values
-            valid = ~np.isnan(wse_values)
-            contained = still_testing & valid & (wse_values <= bank_elev)
-            overtops = still_testing & valid & (wse_values > bank_elev)
-
-            # Create boolean overtop column
+        capacity_level, last_contained_storm, overtop_by_storm = (
+            HdfChannelCapacity._sweep_storms(
+                merged, merged['controlling_bank_elev'].values, storm_order
+            )
+        )
+        for storm, overtops in overtop_by_storm.items():
             merged[f'overtop_{storm}'] = overtops
-
-            if np.any(contained):
-                capacity_level[contained] = STORM_TO_LEVEL.get(storm, capacity_level[contained])
-                last_contained_storm[contained] = storm
-
-            # Stop testing after first overtopping. This preserves the
-            # production behavior when bad/nonmonotonic WSE data are present.
-            still_testing[overtops] = False
 
         # Map levels to categories
         capacity_category = np.array([LEVEL_TO_CATEGORY.get(lv, 'Unknown') for lv in capacity_level])
@@ -818,6 +851,24 @@ class HdfChannelCapacity:
         merged['capacity_level'] = capacity_level
         merged['capacity_category'] = capacity_category
         merged['last_contained_storm'] = last_contained_storm
+
+        # Compare storms, not levels: "contains nothing" and "contains the
+        # 2-year" are both Level 1, so a level comparison would hide that case.
+        if {'left_bank_elev', 'right_bank_elev'}.issubset(merged.columns):
+            lower_bank = np.minimum(
+                merged['left_bank_elev'].values, merged['right_bank_elev'].values
+            )
+            _, lower_bank_storm, _ = HdfChannelCapacity._sweep_storms(
+                merged, lower_bank, storm_order
+            )
+            merged['last_contained_storm_lower_bank'] = lower_bank_storm
+            merged['bank_capacity_differs'] = lower_bank_storm != last_contained_storm
+            n_differs = int(merged['bank_capacity_differs'].sum())
+            if n_differs:
+                logger.info(
+                    f"  {n_differs} of {len(merged)} XS contain a different storm at "
+                    f"the lower bank; review bank_capacity_differs"
+                )
 
         # Log summary
         for level in sorted(LEVEL_TO_CATEGORY.keys()):
