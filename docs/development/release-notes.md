@@ -9,6 +9,11 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Opening HEC-RAS from the GUI tools opens the project again.** When the project path had no
+  space, HEC-RAS started without a project, because it accepts the path only in quotes. RAS
+  Mapper then had no geometry, and the layer workflows stopped with "Could not find RASMapper
+  tree node". The path is now always in quotes.
+
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,

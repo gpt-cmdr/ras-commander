@@ -299,11 +299,10 @@ class HecRasElements:
         ras_exe = ras_obj.ras_exe_path
         try:
             argv = [str(ras_exe), str(ras_obj.prj_file)]
-            # Legacy VB6 HEC-RAS consumes the raw Windows command line. Passing
-            # an argv sequence can open an empty application shell while
-            # silently dropping the project argument, so preserve its native
-            # quoted command-line behavior on Windows.
-            command = subprocess.list2cmdline(argv) if sys.platform == "win32" else argv
+            # HEC-RAS reads the raw command line and accepts the project only in
+            # quotes. Without them it opens with no project. list2cmdline adds
+            # quotes only when the path has a space, so add them here.
+            command = " ".join(f'"{arg}"' for arg in argv) if sys.platform == "win32" else argv
             hecras_process = subprocess.Popen(command)
 
             logger.info("HEC-RAS opened")
