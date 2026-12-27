@@ -145,7 +145,10 @@ def _windows_process_snapshot_name(pid: int) -> str:
 
 
 def _recover_empty_process_name(
-    process: Any, pid: int, info: Mapping[str, Any], psutil_module: Any
+    process: Any,
+    pid: int,
+    psutil_module: Any,
+    info: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, float]:
     """Bind a recovered OS name to the original and two fresh PID identities."""
     if not _WINDOWS_PROCESS_NAMES or pid <= 0:
@@ -278,7 +281,7 @@ def _scan_ras_process_handles(
                     if identity is None:
                         continue
                     name, recovered_create_time = _recover_empty_process_name(
-                        process, pid, identity, psutil_module
+                        process, pid, psutil_module, identity
                     )
             except Exception as error:
                 errors.append(
