@@ -1408,7 +1408,7 @@ class GeomCulvert:
             # one, so that changing Span or Rise alone does not conflict.
             merged_shape = GeomCulvert._shape_code(merged_record.get('Shape'))
             if merged_shape == GeomCulvert.SEMI_CIRCLE_SHAPE:
-                if 'Rise' not in update:
+                if GeomCulvert._is_missing(update.get('Rise')):
                     merged_record['Rise'] = None
                 elif 'Span' not in update:
                     merged_record['Span'] = 2.0 * float(update['Rise'])

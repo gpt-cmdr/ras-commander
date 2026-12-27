@@ -672,18 +672,14 @@ class GeomLateral:
                     if data["HasCulvert"] and culverts.empty:
                         reason = "CONNECTION_SPATIAL_EXTENT_UNVERIFIED"
                     for barrel in culverts.to_dict("records"):
-                        values = [
-                            barrel.get(k)
-                            for k in (
-                                "us_x",
-                                "us_y",
-                                "ds_x",
-                                "ds_y",
-                                "Span",
-                                "Rise",
-                                "Length",
-                            )
-                        ]
+                        fields = ["us_x", "us_y", "ds_x", "ds_y", "Span", "Length"]
+                        # These shapes store one dimension, so Rise may be blank.
+                        if barrel.get("Shape") not in (
+                            GeomCulvert.CIRCULAR_SHAPE,
+                            GeomCulvert.SEMI_CIRCLE_SHAPE,
+                        ):
+                            fields.append("Rise")
+                        values = [barrel.get(k) for k in fields]
                         if any(
                             v is None or not math.isfinite(v) for v in values
                         ) or any(v <= 0 for v in values[4:]):

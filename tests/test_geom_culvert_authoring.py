@@ -790,3 +790,13 @@ def test_semi_circle_has_one_dimension(tmp_path):
 
     with pytest.raises(ValueError, match="half of Span"):
         GeomCulvert.set_culverts(*where, _record_for_shape(6, Span=6.0, Rise=6.0))
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), ""])
+def test_semi_circle_update_without_a_rise_value_keeps_the_span(tmp_path, missing):
+    geom_file = _write_geometry(tmp_path)
+    where = (geom_file, "Test River", "Reach 1", "100")
+    GeomCulvert.set_culverts(*where, _record_for_shape(6, Span=6.0))
+    GeomCulvert.set_culvert(*where, culvert_index=0, Rise=missing)
+    row = GeomCulvert.get_culverts(*where).loc[0]
+    assert (row["Span"], row["Rise"]) == (6, 3)
