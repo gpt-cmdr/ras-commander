@@ -2725,8 +2725,8 @@ class RasDss:
 
         Returns:
             ValidationResult: Result with data availability check outcome. Data
-            that starts late or ends early gives WARNING severity with
-            ``passed=True``.
+                that starts late or ends early gives WARNING severity with
+                ``passed=True``.
 
         Raises:
             ValueError: If date text is not in the form shown above.
