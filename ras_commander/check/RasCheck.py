@@ -189,12 +189,24 @@ class RasCheck:
         results.struct_summary = struct_results.struct_summary
 
         if floodway_profile and floodway_profile in profiles:
-            base_profile = profiles[0] if profiles[0] != floodway_profile else profiles[1]
-            fw_results = CheckFloodways.check_floodways(
-                plan_hdf, geom_hdf, base_profile, floodway_profile, surcharge, thresholds
+            from ..hdf.HdfResultsPlan import HdfResultsPlan
+            try:
+                steady_results = HdfResultsPlan.get_steady_results(plan_hdf)
+            except Exception as e:
+                logger.debug("Could not read discharges for floodway base profile: %s", e)
+                steady_results = None
+            base_profile = _utils.select_floodway_base_profile(
+                profiles, floodway_profile, steady_results
             )
-            results.messages.extend(fw_results.messages)
-            results.floodway_summary = fw_results.floodway_summary
+            if base_profile is None:
+                logger.warning("Floodway checks skipped: no base flood profile was given")
+            else:
+                logger.info("Floodway '%s' compared with base flood '%s'", floodway_profile, base_profile)
+                fw_results = CheckFloodways.check_floodways(
+                    plan_hdf, geom_hdf, base_profile, floodway_profile, surcharge, thresholds
+                )
+                results.messages.extend(fw_results.messages)
+                results.floodway_summary = fw_results.floodway_summary
 
         if len(profiles) >= 2:
             # Exclude floodway from profiles check

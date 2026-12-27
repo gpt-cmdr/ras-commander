@@ -932,7 +932,7 @@ class CheckNt:
 
         for (river, reach), group in xs_gdf.groupby(['River', 'Reach']):
             # Sort by station (RS) - descending for upstream to downstream
-            group_sorted = group.sort_values('RS', ascending=False)
+            group_sorted = _utils.sort_by_station(group, 'RS')
 
             # Compare adjacent cross sections
             prev_row = None

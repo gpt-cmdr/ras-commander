@@ -516,7 +516,7 @@ class CheckFloodways:
                         (encr_data['river'] == s_river) &
                         (encr_data['reach'] == s_reach)
                     ].copy()
-                    reach_data['station_num'] = pd.to_numeric(reach_data['station'], errors='coerce')
+                    reach_data['station_num'] = reach_data['station'].map(_utils.station_number)
                     reach_data = reach_data.sort_values('station_num', ascending=False)
 
                     try:
@@ -637,7 +637,7 @@ class CheckFloodways:
         # Group by River and Reach
         for (river, reach), group in fw_results.groupby(['river', 'reach']):
             # Sort by station (descending = upstream to downstream)
-            group_sorted = group.sort_values('node_id', ascending=False)
+            group_sorted = _utils.sort_by_station(group, 'node_id')
 
             prev_row = None
             prev_flow = None
@@ -1257,7 +1257,7 @@ class CheckFloodways:
             # Find downstream boundary (lowest station in each reach)
             for (river, reach), group in base_data.groupby(['river', 'reach']):
                 # Get downstream station (minimum station value)
-                group_sorted = group.sort_values('node_id', ascending=True)
+                group_sorted = _utils.sort_by_station(group, 'node_id', ascending=True)
                 if group_sorted.empty:
                     continue
 

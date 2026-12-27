@@ -1627,12 +1627,16 @@ class CheckStructures:
                                     messages.append(msg)
 
                 # BR_PF_03: Check if highest frequency profile differs from others
+                from ..hdf.HdfResultsPlan import HdfResultsPlan
+                severity_order = _utils.order_profiles_by_severity(
+                    profiles, HdfResultsPlan.get_steady_results(plan_hdf)
+                )
                 for bridge_key, profile_types in bridge_flow_types.items():
                     if len(profile_types) < 2:
                         continue
 
-                    # Find the highest frequency profile (typically first in list)
-                    sorted_profiles = [p for p in profiles if p in profile_types]
+                    # Put the highest frequency (least severe) profile first
+                    sorted_profiles = [p for p in severity_order[::-1] if p in profile_types]
                     if len(sorted_profiles) < 2:
                         continue
 
