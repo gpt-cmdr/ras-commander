@@ -46,6 +46,18 @@ class GaugeMatcher:
     """
 
     @staticmethod
+    def _meters_per_crs_unit(crs: str) -> float:
+        """Return the length in meters of one horizontal unit of a projected CRS."""
+        from pyproj import CRS
+
+        parsed = CRS.from_user_input(crs)
+        if not parsed.is_projected:
+            raise GaugeMatchingError(
+                f"Gauge distances need a projected coordinate system, got: {parsed.name}"
+            )
+        return float(parsed.axis_info[0].unit_conversion_factor)
+
+    @staticmethod
     @log_call
     def transform_gauge_coords(
         lon: float,
@@ -102,6 +114,9 @@ class GaugeMatcher:
                 always_xy=True  # Use (lon, lat) order instead of (lat, lon)
             )
 
+            # USGS services can return coordinates as text
+            lon, lat = float(lon), float(lat)
+
             # Transform coordinates
             x, y = transformer.transform(lon, lat)
 
@@ -138,7 +153,7 @@ class GaugeMatcher:
         hdf_path : str or Path
             Path to HEC-RAS geometry HDF file (.g##.hdf)
         max_distance_m : float, default 1000.0
-            Maximum search distance in meters (or project CRS units).
+            Maximum search distance in meters, whatever the project units.
             Matches beyond this distance are rejected.
 
         Returns
@@ -148,7 +163,8 @@ class GaugeMatcher:
             - 'river' (str): River name
             - 'reach' (str): Reach name
             - 'station' (str): River station
-            - 'distance_m' (float): Distance from gauge to cross section (meters or feet)
+            - 'distance_m' (float): Distance in meters from gauge to the
+                                     cross section cut line centroid
             - 'match_quality' (str): 'excellent' (<100m), 'good' (<500m),
                                      'fair' (<1000m), 'poor' (>1000m)
             - 'gauge_lon' (float): Original gauge longitude
@@ -176,6 +192,8 @@ class GaugeMatcher:
         """
         try:
             hdf_path = Path(hdf_path)
+            # USGS services can return coordinates as text
+            gauge_lon, gauge_lat = float(gauge_lon), float(gauge_lat)
 
             # Get project CRS from HDF file
             crs = HdfBase.get_projection(hdf_path)
@@ -204,10 +222,11 @@ class GaugeMatcher:
             xs_gdf['centroid_y'] = xs_gdf.centroid.y
 
             # Calculate distance from gauge to each cross section centroid
+            # and convert from project units (often US survey feet) to meters
             xs_gdf['distance'] = np.sqrt(
                 (xs_gdf['centroid_x'] - gauge_x)**2 +
                 (xs_gdf['centroid_y'] - gauge_y)**2
-            )
+            ) * GaugeMatcher._meters_per_crs_unit(crs)
 
             # Find nearest cross section
             nearest_idx = xs_gdf['distance'].idxmin()
@@ -310,6 +329,8 @@ class GaugeMatcher:
         """
         try:
             hdf_path = Path(hdf_path)
+            # USGS services can return coordinates as text
+            gauge_lon, gauge_lat = float(gauge_lon), float(gauge_lat)
 
             # Get project CRS from HDF file
             crs = HdfBase.get_projection(hdf_path)
@@ -765,7 +786,7 @@ class GaugeMatcher:
         hdf_path : str or Path
             Path to HEC-RAS geometry HDF file (.g##.hdf)
         max_distance_m : float, default 1000.0
-            Maximum search distance for cross section matching (meters or feet)
+            Maximum search distance for cross section matching, in meters
 
         Returns
         -------
@@ -775,7 +796,7 @@ class GaugeMatcher:
             - 'matched_river' (str): River name (if matched to XS)
             - 'matched_reach' (str): Reach name (if matched to XS)
             - 'matched_station' (str): River station (if matched to XS)
-            - 'match_distance_m' (float): Distance to nearest XS
+            - 'match_distance_m' (float): Distance to nearest XS in meters
             - 'match_quality' (str): Match quality classification
             - 'in_2d_area' (bool): True if within a 2D flow area
             - '2d_area_name' (str): 2D area name (if applicable)

@@ -48,6 +48,7 @@ import pandas as pd
 try:
     import geopandas as gpd
     from shapely.geometry import Point
+    from shapely.ops import unary_union
     GEOPANDAS_AVAILABLE = True
 except ImportError:
     GEOPANDAS_AVAILABLE = False
@@ -62,6 +63,7 @@ except ImportError:
 from ..RasPrj import RasPrj, ras
 from ..LoggingConfig import get_logger
 from ..Decorators import log_call
+from ..hdf.HdfProject import HdfProject
 
 # Import existing USGS functions
 from .spatial import UsgsGaugeSpatial
@@ -247,6 +249,7 @@ class UsgsGaugeCatalog:
 
         gauge_count = len(gauges_df)
         logger.debug(f"Found {gauge_count} gauges in project extent")
+        gauges_df = _add_distance_to_project(gauges_df, geom_hdf_path, project_crs)
 
         # Initialize counters
         gauges_processed = 0
@@ -556,7 +559,9 @@ class UsgsGaugeCatalog:
         pd.DataFrame
             Gauge catalog with columns: site_id, station_name, latitude, longitude,
             drainage_area_sqmi, state, county, active, data_start, data_end,
-            parameters_available, distance_to_project_km, upstream_downstream, folder_path
+            parameters_available, distance_to_project_km, upstream_downstream, folder_path.
+            distance_to_project_km is the distance to the model footprint: 0 inside it,
+            NaN if not calculated. upstream_downstream is 'unknown'; it is not determined.
 
         Raises
         ------
@@ -1035,6 +1040,46 @@ def _detect_gaps(data_df: pd.DataFrame, gap_threshold_hours: int = 24) -> List[D
     return gaps[:10]  # Limit to first 10 gaps
 
 
+def _add_distance_to_project(
+    gauges_df: pd.DataFrame,
+    geom_hdf_path: Union[str, Path],
+    project_crs: Optional[str] = None
+) -> pd.DataFrame:
+    """
+    Add ``distance_km``, the distance from each gauge to the model footprint.
+
+    The footprint is the outline of the 1D reaches, 2D flow areas and storage
+    areas. The distance is 0 for a gauge inside it, and NaN if it cannot be
+    calculated.
+    """
+    if 'distance_km' in gauges_df.columns:
+        return gauges_df
+
+    gauges_df = gauges_df.copy()
+    gauges_df['distance_km'] = float('nan')
+    try:
+        extent, _ = HdfProject.get_project_extent(geom_hdf_path, buffer_percent=0.0)
+        if project_crs:
+            extent = extent.set_crs(project_crs, allow_override=True)
+        if extent.empty or extent.crs is None:
+            raise ValueError("the model footprint or its coordinate system is not available")
+        points = gpd.GeoSeries(
+            gpd.points_from_xy(
+                pd.to_numeric(gauges_df['dec_long_va']),
+                pd.to_numeric(gauges_df['dec_lat_va']),
+            ),
+            index=gauges_df.index,
+            crs="EPSG:4326",
+        )
+        # UTM coordinates are in meters, whatever the project units
+        utm = extent.estimate_utm_crs()
+        footprint = unary_union(extent.to_crs(utm).geometry.tolist())
+        gauges_df['distance_km'] = points.to_crs(utm).distance(footprint) / 1000.0
+    except Exception as e:
+        logger.warning("Gauge distances to the project were not calculated: %s", e)
+    return gauges_df
+
+
 def _create_catalog_record(
     gauge: pd.Series,
     metadata: Dict,
@@ -1065,7 +1110,7 @@ def _create_catalog_record(
         'data_start': data_start,
         'data_end': data_end,
         'parameters_available': params_str,
-        'distance_to_project_km': gauge.get('distance_km', 0.0),
+        'distance_to_project_km': gauge.get('distance_km'),
         'upstream_downstream': gauge.get('position', 'unknown'),
         'folder_path': folder_name
     }
@@ -1146,7 +1191,12 @@ Generated: {now}
         name = gauge['station_name']
         drainage = gauge['drainage_area_sqmi']
         position = gauge.get('upstream_downstream', 'unknown')
-        distance = gauge.get('distance_to_project_km', 0.0)
+        distance = gauge.get('distance_to_project_km')
+        location = "distance to model not available" if pd.isna(distance) else (
+            "inside the model footprint" if distance == 0 else f"{distance:.1f} km from the model footprint"
+        )
+        if position != 'unknown':
+            location = f"{position}, {location}"
         params = gauge.get('parameters_available', '')
         data_start = gauge.get('data_start', 'N/A')
         data_end = gauge.get('data_end', 'N/A')
@@ -1163,7 +1213,7 @@ Generated: {now}
             years = 0
 
         readme_content += f"""### USGS-{site_id}: {name}
-- **Location:** {position.title()} ({distance:.1f} km from project)
+- **Location:** {location[0].upper() + location[1:]}
 - **Drainage:** {drainage} sq mi
 - **Active:** Yes
 - **Data:** {data_start} to {data_end} ({years} years)

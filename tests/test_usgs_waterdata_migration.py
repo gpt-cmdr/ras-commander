@@ -82,6 +82,14 @@ def test_unexpected_provider_contract_is_rejected(field, value):
         adapter._normalize(frame, "01646500", "00060", "00011")
 
 
+def test_missing_value_marker_is_not_a_discharge():
+    frame = observations()
+    frame["value"] = [3., -999999., 2.]
+    result = adapter._normalize(frame, "01646500", "00060", "00011")["01646500_00060"]
+    assert np.isnan(result.iloc[0])
+    assert result.iloc[1:].tolist() == [2., 3.]
+
+
 def test_conflicting_series_not_silently_selected():
     frame = observations()
     conflict = frame.iloc[[0]].copy()

@@ -9,6 +9,19 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **USGS gauge distances are in meters.** `GaugeMatcher.match_gauge_to_cross_section()` and
+  `auto_match_gauges()` compared distances in project units with limits in meters. In a model
+  in feet, `distance_m` was in feet, and the search limit and quality grades were about 3.3
+  times too strict. Such models can now match more gauges and report better grades. Reduce
+  `max_distance_m` to keep the earlier limit. Both methods also accept coordinates that USGS
+  returns as text, which stopped them before.
+- **The gauge catalog gives the distance to the model.** `distance_to_project_km` was 0.0 for
+  every gauge, because nothing calculated it. It is now the distance to the model footprint:
+  0 inside it, and empty if it cannot be calculated. `upstream_downstream` is still `unknown`,
+  and the catalog README no longer shows it.
+- **The USGS marker for a missing value, -999999, is read as missing.** It could have been
+  taken for a discharge or stage.
+
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,
