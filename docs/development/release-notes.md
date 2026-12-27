@@ -11,9 +11,9 @@ alone does not identify a development checkout.
 
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
-  folder of every process on the computer. On one workstation the first scan took 1 to 21
-  seconds, depending on what else was running, and now takes at most 0.3 seconds. It reads names
-  first, and those details only for HEC-RAS processes. For a process whose name Windows
+  folder of every process on the computer. On one workstation with psutil 7.2.2,
+  the first scan took 1 to 21 seconds, depending on what else was running, and now takes at
+  most 0.3 seconds. It reads names first, and those details only for HEC-RAS processes. For a process whose name Windows
   withholds, it reads the start time as well. A process whose name shows that it is
   unrelated no longer makes the scan incomplete when its details cannot be read. The scan
   also no longer mixes up two processes when Windows gives one's process ID to the other.

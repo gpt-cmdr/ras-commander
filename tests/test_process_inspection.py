@@ -682,6 +682,35 @@ def test_inventory_reads_one_process_when_another_ras_process_takes_the_pid():
     ]
 
 
+def test_inventory_settles_create_time_before_it_reads_other_details():
+    """A denied first read is retried, and the PID can change hands before that."""
+    first = FakeProcess(10, "Ras.exe", ["Ras.exe", "Old.prj"], create_time=1.0)
+    later = FakeProcess(10, "Ras.exe", ["Ras.exe", "New.prj"], create_time=2.0)
+    fake = FakePsutil([first])
+    read_first = first.as_dict
+
+    def as_dict(attrs):
+        values = read_first(attrs)
+        if "create_time" in values:
+            values["create_time"] = None  # psutil's value for a denied read
+        return values
+
+    def create_time():
+        fake.listed = [later]
+        first.as_dict = later.as_dict
+        return 2.0
+
+    first.as_dict = as_dict
+    first.create_time = create_time
+
+    result = scan_ras_processes(psutil_module=fake)
+
+    assert result.complete is True
+    assert [(item.create_time, item.command_line) for item in result.processes] == [
+        (2.0, ("Ras.exe", "New.prj"))
+    ]
+
+
 def test_inventory_skips_a_ras_process_that_exits_after_its_details_are_read():
     launcher = FakeProcess(10, "Ras.exe", ["Ras.exe"])
     fake = FakePsutil([launcher])

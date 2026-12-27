@@ -323,8 +323,8 @@ def _scan_ras_process_handles(
                 )
                 continue
 
-            # Read create_time before the other values and again after them, so
-            # that a PID reused in between cannot mix two processes.
+            # Settle create_time before reading the other values, and read it again
+            # after them, so that a PID reused in between cannot mix two processes.
             values: Dict[str, Any] = {}
             process_complete = True
             exited = False
@@ -333,21 +333,22 @@ def _scan_ras_process_handles(
                 if details is None:
                     exited = True
                     break
-                values.update(details)
+                for field in fields:
+                    try:
+                        values[field] = _read_process_value(process, field, details)
+                    except Exception as error:
+                        process_complete = False
+                        errors.append(
+                            _query_error(
+                                pid=pid,
+                                operation=f"query_{field}",
+                                error=error,
+                            )
+                        )
+                if not process_complete:
+                    break
             if exited:
                 continue
-            for field, value in list(values.items()):
-                try:
-                    values[field] = _read_process_value(process, field, {field: value})
-                except Exception as error:
-                    process_complete = False
-                    errors.append(
-                        _query_error(
-                            pid=pid,
-                            operation=f"query_{field}",
-                            error=error,
-                        )
-                    )
 
             if not process_complete:
                 continue
