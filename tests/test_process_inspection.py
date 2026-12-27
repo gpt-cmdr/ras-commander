@@ -568,6 +568,8 @@ def test_named_iteration_reads_details_only_for_matches():
     exited.running = False
     other = FakeProcess(12, "notepad.exe", ["notepad.exe"])
     other.as_dict = _unreadable
+    lookalike = FakeProcess(14, "Ra\u017f.exe", ["Ra\u017f.exe"])
+    lookalike.as_dict = _unreadable
     nameless = FakeProcess(13, None, [])
     nameless.as_dict = _unreadable
 
@@ -575,11 +577,53 @@ def test_named_iteration_reads_details_only_for_matches():
         iter_named_process_details(
             ["ras.exe"],
             ["pid", "create_time"],
-            psutil_module=FakePsutil(snapshots=[[match, exited, other, nameless]]),
+            psutil_module=FakePsutil(snapshots=[[match, exited, other, lookalike, nameless]]),
         )
     )
 
     assert found == [{"pid": 10, "create_time": 5.0}]
+
+
+def test_inventory_finds_ras_process_that_reuses_a_known_pid():
+    running = {10: FakeProcess(10, "notepad.exe", ["notepad.exe"])}
+
+    class CachingIterator:
+        """Keep process objects between calls, as psutil 6 and later do."""
+
+        def __init__(self):
+            self.cache = {}
+
+        def __call__(self, attrs):
+            assert attrs == ["pid", "name"]
+            for pid, process in running.items():
+                self.cache.setdefault(pid, process)
+            return iter(list(self.cache.values()))
+
+        def cache_clear(self):
+            self.cache.clear()
+
+    fake_psutil = FakePsutil()
+    fake_psutil.process_iter = CachingIterator()
+    assert scan_ras_processes(psutil_module=fake_psutil).processes == ()
+
+    running[10] = FakeProcess(10, "Ras.exe", ["Ras.exe"], create_time=2.0)
+    result = scan_ras_processes(psutil_module=fake_psutil)
+
+    assert [(item.pid, item.create_time) for item in result.processes] == [(10, 2.0)]
+
+
+def test_inventory_does_not_reuse_real_psutil_process_objects():
+    psutil = importlib.import_module("psutil")
+    if not hasattr(psutil.process_iter, "cache_clear"):
+        pytest.skip("this psutil checks kept processes itself")
+
+    def own_process():
+        return next(p for p in psutil.process_iter(["pid"]) if p.pid == os.getpid())
+
+    before = own_process()
+    assert own_process() is before
+    scan_ras_processes(psutil_module=psutil)
+    assert own_process() is not before
 
 
 def test_strict_inventory_records_tracked_session_identity():

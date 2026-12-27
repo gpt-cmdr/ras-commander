@@ -234,14 +234,28 @@ def _process_details(
         return None
 
 
+def _iter_process_names(psutil_module: Any) -> Iterator[Any]:
+    """Iterate over processes with a current PID and name in ``info``.
+
+    psutil 6 and later keep process objects between calls without checking
+    that the PID still belongs to the same process, and a kept object returns
+    the name it read first. Drop them, so that a reused PID cannot hide a
+    HEC-RAS process. Earlier versions check the PID themselves.
+    """
+    cache_clear = getattr(psutil_module.process_iter, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    return iter(psutil_module.process_iter(["pid", "name"]))
+
+
 def iter_named_process_details(
     names: Iterable[str], attrs: Sequence[str], *, psutil_module: Any
 ) -> Iterator[Dict[str, Any]]:
     """Yield *attrs* of each process that has one of these exact names."""
-    wanted = {name.casefold() for name in names}
-    for process in psutil_module.process_iter(["pid", "name"]):
+    wanted = {name.lower() for name in names}
+    for process in _iter_process_names(psutil_module):
         name = process.info["name"]
-        if name and name.casefold() in wanted:
+        if name and name.lower() in wanted:
             details = _process_details(process, attrs, psutil_module)
             if details is not None:
                 yield details
@@ -264,7 +278,7 @@ def _scan_ras_process_handles(
     handles: Dict[Tuple[int, float], Any] = {}
 
     try:
-        for process in psutil_module.process_iter(["pid", "name"]):
+        for process in _iter_process_names(psutil_module):
             pid: Optional[int] = None
             name: Optional[str] = None
             recovered_create_time: Optional[float] = None
@@ -330,9 +344,12 @@ def _scan_ras_process_handles(
                 create_time = float(values["create_time"])
                 if not math.isfinite(create_time) or create_time <= 0:
                     raise ValueError("process create_time must be finite and positive")
-                if (
-                    recovered_create_time is not None
-                    and create_time != recovered_create_time
+                # psutil caches create_time, so a fresh object must confirm that
+                # these details belong to the process whose name was recovered.
+                if recovered_create_time is not None and not (
+                    create_time
+                    == recovered_create_time
+                    == float(psutil_module.Process(pid).create_time())
                 ):
                     raise ValueError("recovered process identity changed during metadata query")
                 raw_cmdline = values["cmdline"]
@@ -345,7 +362,7 @@ def _scan_ras_process_handles(
                     raise ValueError("process command line contains a non-text path token")
                 exe = None if values["exe"] is None else str(values["exe"])
                 cwd = None if values["cwd"] is None else str(values["cwd"])
-            except (TypeError, ValueError) as error:
+            except Exception as error:
                 errors.append(
                     _query_error(
                         pid=pid,

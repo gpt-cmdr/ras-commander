@@ -119,7 +119,7 @@ def test_complete_hdf_cannot_override_incomplete_or_uncertain_ras_inventory(
 def test_canonical_inventory_preserves_exact_tmp_hdf_solver_match(monkeypatch, tmp_path, name):
     target = tmp_path / "Model.p01.tmp.hdf"
     process = Process(name=name, command=["RasUnsteady.exe", str(target)], cwd=str(tmp_path))
-    install_inventory(monkeypatch, process, recovered_name="RasUnsteady.exe")
+    install_inventory(monkeypatch, process, recovered_name="RasUnsteady.exe", fresh_times=(123.5,) * 3)
 
     assert RasCmdr._rasunsteady_process_running_for_tmp_hdf(target) is True
 

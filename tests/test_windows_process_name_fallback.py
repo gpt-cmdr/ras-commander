@@ -79,11 +79,23 @@ def test_os_name_classifies_non_ras_with_stable_identity_without_pid_allowlist(s
 
 def test_os_recovered_ras_name_remains_in_inventory(snapshot, monkeypatch):
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
-    result = inspection.scan_ras_processes(psutil_module=Psutil(Process()))
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, 123.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert result.complete
     assert [(item.pid, item.name, item.create_time) for item in result.processes] == [
         (43210, "Ras.exe", 123.5)
     ]
+
+
+@pytest.mark.parametrize("last", [124.5, NoSuchProcess("exited"), AccessDenied("denied")])
+def test_recovered_ras_name_needs_the_same_process_after_reading_details(
+    snapshot, monkeypatch, last
+):
+    monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, last))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert not result.complete and not result.processes
+    assert result.query_errors[0].operation == "normalize_process_metadata"
 
 
 def test_recovered_ras_name_does_not_bypass_required_metadata(snapshot, monkeypatch):
