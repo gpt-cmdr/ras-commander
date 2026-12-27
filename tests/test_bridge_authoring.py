@@ -148,6 +148,21 @@ def test_bridge_authoring_round_trips_piers_abutments_coefficients_approach_and_
     written_text = geom_file.read_text(encoding='utf-8', errors='replace')
     assert "BR U #Mann= 2 , 0 , 0" in written_text
     assert "BR D #Mann= 2 , 0 , 0" in written_text
+    # HEC-RAS reads (station, n) pairs, with no third column.
+    written_lines = written_text.splitlines()
+    mann_line = written_lines[written_lines.index("BR U #Mann= 2 , 0 , 0") + 1]
+    assert [float(value) for value in mann_line.split()] == [0, 0.05, 10, 0.035]
+
+    # Files written by older versions hold (station, n, 0) triplets.
+    old_format = tmp_path / "old_format.g01"
+    old_format.write_text(
+        written_text.replace(mann_line, "   0.000   0.050   0.000  10.000   0.035   0.000"),
+        encoding='utf-8',
+    )
+    old_mann = GeomBridge.get_approach_sections(old_format, river, reach, rs)
+    old_mann = old_mann[old_mann['DataType'].eq('mannings_n')]
+    assert old_mann['Station'].tolist() == [0, 10, 0, 10]
+    assert old_mann['N_Value'].tolist() == [0.05, 0.035, 0.05, 0.035]
 
     result = GeomBridge.set_htab(
         geom_file,
