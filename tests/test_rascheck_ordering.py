@@ -88,6 +88,16 @@ def test_floodway_base_matches_floodway_discharge():
     assert _utils.select_floodway_base_profile(["Floodway"], "Floodway", frame) is None
 
 
+def test_floodway_base_is_matched_section_by_section():
+    # Every median is 300, but only 100yr has the floodway discharge at each section
+    flows = {"10yr": [100, 300, 300], "100yr": [200, 300, 400], "Floodway": [200, 300, 400]}
+    frame = pd.DataFrame([
+        dict(river="R", reach="A", node_id=str(i), profile=name, flow=flow)
+        for name, values in flows.items() for i, flow in enumerate(values)
+    ])
+    assert _utils.select_floodway_base_profile(list(flows), "Floodway", frame) == "100yr"
+
+
 def test_run_all_passes_the_matching_base_profile(steady, monkeypatch, tmp_path):
     import ras_commander.check.check_nt as nt
     import ras_commander.check.check_structures as structures

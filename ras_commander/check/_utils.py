@@ -190,6 +190,19 @@ def _profile_flows(steady_results: Optional[pd.DataFrame], profiles: List[str]) 
     return flows.groupby('profile')['flow'].median().dropna().to_dict()
 
 
+def _flow_differences(steady_results: Optional[pd.DataFrame], target: str) -> Dict[str, float]:
+    """Mean relative discharge difference of each profile from ``target``, section by section."""
+    keys = ['river', 'reach', 'node_id']
+    if steady_results is None or not {'profile', 'flow', *keys} <= set(steady_results.columns):
+        return {}
+    flows = steady_results.pivot_table(index=keys, columns='profile', values='flow')
+    if target not in flows:
+        return {}
+    base = flows[target].where(flows[target] != 0)
+    differences = flows.drop(columns=target).sub(base, axis=0).abs().div(base.abs(), axis=0)
+    return differences.mean().dropna().to_dict()
+
+
 def order_profiles_by_severity(
     profiles: List[str],
     steady_results: Optional[pd.DataFrame] = None
@@ -222,21 +235,20 @@ def select_floodway_base_profile(
     Select the profile a floodway run is compared with.
 
     A floodway run carries the base flood discharge, so the base profile is the
-    one whose median discharge is closest to the floodway profile's. Returns
-    the first other profile if discharges are unavailable, or None if there is
-    no other profile.
+    one whose discharges are closest to the floodway profile's at the same
+    cross sections. Returns the first other profile if discharges are
+    unavailable, or None if there is no other profile.
     """
     candidates = [p for p in profiles if p != floodway_profile]
     if not candidates:
         return None
-    flows = _profile_flows(steady_results, list(profiles))
-    known = [p for p in candidates if p in flows]
-    if floodway_profile not in flows or not known:
+    differences = _flow_differences(steady_results, floodway_profile)
+    known = [p for p in candidates if p in differences]
+    if not known:
         logger.warning("Could not match the floodway discharge; using the first profile as the base flood")
         return candidates[0]
-    target = flows[floodway_profile]
-    base = min(known, key=lambda p: abs(flows[p] - target))
-    if abs(flows[base] - target) > 0.01 * abs(target):
+    base = min(known, key=differences.get)
+    if differences[base] > 0.01:
         logger.warning("No profile matches the floodway discharge; using the closest, '%s'", base)
     return base
 

@@ -1628,9 +1628,14 @@ class CheckStructures:
 
                 # BR_PF_03: Check if highest frequency profile differs from others
                 from ..hdf.HdfResultsPlan import HdfResultsPlan
-                severity_order = _utils.order_profiles_by_severity(
-                    profiles, HdfResultsPlan.get_steady_results(plan_hdf)
-                )
+                try:
+                    steady_results = HdfResultsPlan.get_steady_results(plan_hdf)
+                except Exception as e:
+                    # Profile names alone can give the order
+                    reraise_required(e)
+                    logger.debug("Could not read discharges for profile order: %s", e)
+                    steady_results = None
+                severity_order = _utils.order_profiles_by_severity(profiles, steady_results)
                 for bridge_key, profile_types in bridge_flow_types.items():
                     if len(profile_types) < 2:
                         continue
