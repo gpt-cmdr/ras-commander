@@ -9,6 +9,7 @@ from ras_commander import RasExamples
 from ras_commander.hdf import HdfXsec
 from ras_commander.usgs import catalog
 from ras_commander.usgs.gauge_matching import GaugeMatcher, GaugeMatchingError
+from ras_commander.usgs.spatial import UsgsGaugeSpatial
 
 
 def test_gauge_coordinates_can_be_text():
@@ -76,3 +77,27 @@ def test_catalog_distance_is_missing_when_not_calculated(tmp_path):
     gauges = pd.DataFrame({"dec_long_va": [-85.4], "dec_lat_va": [40.2]})
     result = catalog._add_distance_to_project(gauges, tmp_path / "missing.g01.hdf")
     assert result["distance_km"].isna().all()
+
+
+def test_found_gauges_have_the_documented_coordinates(tmp_path, monkeypatch):
+    """The current USGS service returns coordinates only as point geometry."""
+    folder = RasExamples.extract_project("Muncie", output_path=tmp_path)
+    hdf = folder / "Muncie.g01.hdf"
+    centre = HdfXsec.get_cross_sections(hdf).geometry.iloc[[10]].centroid.to_crs(4326).iloc[0]
+    response = gpd.GeoDataFrame(
+        {
+            "monitoring_location_id": ["USGS-03347000"],
+            "monitoring_location_number": ["03347000"],
+            "monitoring_location_name": ["White River at Muncie, IN"],
+            "site_type_code": ["ST"],
+        },
+        geometry=[centre],
+        crs=4326,
+    )
+    monkeypatch.setattr(UsgsGaugeSpatial, "_query_modern_sites", lambda *args: response)
+
+    gauges = UsgsGaugeSpatial.find_gauges_in_project(hdf)
+
+    assert gauges["dec_long_va"].iloc[0] == pytest.approx(centre.x)
+    assert gauges["dec_lat_va"].iloc[0] == pytest.approx(centre.y)
+    assert catalog._add_distance_to_project(gauges, hdf)["distance_km"].iloc[0] == 0

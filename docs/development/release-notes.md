@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **The gauge catalog no longer reports a failed USGS request as "no data".** A timeout was
+  recorded like a gauge without data, and the summary showed 0 failures. Failed requests are
+  now listed in `failed_downloads` in the summaries of `generate_gauge_catalog()` and
+  `update_gauge_catalog()`, and `check_data_availability()` returns the text in `error`.
+- **Gauges that started after the first day of the period are found.** The availability check
+  looked only at the first day, so such gauges were left without data. It now also looks at
+  the last day.
+- **Found gauges have latitude and longitude again.** `UsgsGaugeSpatial.find_gauges_in_project()`
+  documents `dec_lat_va` and `dec_long_va`, but the current USGS service returns only a point
+  geometry. The two columns are now filled from it. Without them, gauge matching stopped and
+  catalog distances were empty.
+
 - **USGS gauge distances are in meters.** `GaugeMatcher.match_gauge_to_cross_section()` and
   `auto_match_gauges()` compared distances in project units with limits in meters. In a model
   in feet, `distance_m` was in feet, and the search limit and quality grades were about 3.3

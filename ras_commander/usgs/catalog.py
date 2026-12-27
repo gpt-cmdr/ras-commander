@@ -142,8 +142,10 @@ class UsgsGaugeCatalog:
         -------
         dict
             Summary with gauge count, data ranges, storage location
-            Keys: gauge_count, gauges_processed, gauges_failed, output_folder,
-                  data_size_mb, processing_time_sec
+            Keys: gauge_count, gauges_processed, gauges_failed, failed_downloads,
+                  output_folder, data_size_mb, processing_time_sec
+            failed_downloads lists each request that ended in an error, such as
+            "01547200 flow". Data may exist for these.
 
         Raises
         ------
@@ -254,6 +256,7 @@ class UsgsGaugeCatalog:
         # Initialize counters
         gauges_processed = 0
         gauges_failed = 0
+        failed_downloads = []
         catalog_records = []
         geojson_features = []
 
@@ -373,6 +376,9 @@ class UsgsGaugeCatalog:
                             parameter=param
                         )
 
+                        if availability.get('error'):
+                            raise RuntimeError(availability['error'])
+
                         if not availability['available']:
                             logger.debug(f"Gauge {site_id}: {param} data not available")
                             data_availability[param] = {
@@ -428,7 +434,7 @@ class UsgsGaugeCatalog:
                                     'completeness': completeness
                                 }
                             else:
-                                logger.warning(f"Gauge {site_id}: {param} data retrieval failed")
+                                logger.warning(f"Gauge {site_id}: no {param} data in the period")
                                 data_availability[param] = {
                                     'available': False,
                                     'start_date': None,
@@ -450,13 +456,15 @@ class UsgsGaugeCatalog:
 
                     except Exception as e:
                         logger.warning(f"Gauge {site_id}: Error processing {param}: {e}")
+                        failed_downloads.append(f"{site_id} {param}")
                         data_availability[param] = {
                             'available': False,
                             'start_date': None,
                             'end_date': None,
                             'record_count': 0,
                             'gaps': [],
-                            'completeness': 0.0
+                            'completeness': 0.0,
+                            'error': str(e)
                         }
 
                 # Save data availability
@@ -522,6 +530,7 @@ class UsgsGaugeCatalog:
             'gauge_count': gauge_count,
             'gauges_processed': gauges_processed,
             'gauges_failed': gauges_failed,
+            'failed_downloads': failed_downloads,
             'output_folder': str(output_folder),
             'data_size_mb': data_size_mb,
             'processing_time_sec': processing_time
@@ -531,6 +540,8 @@ class UsgsGaugeCatalog:
             f"USGS gauge catalog complete: {gauges_processed}/{gauge_count} gauges processed, "
             f"{gauges_failed} failed, {data_size_mb:.2f} MB, {processing_time:.1f} seconds"
         )
+        if failed_downloads:
+            logger.warning("USGS requests that failed: %s", ", ".join(failed_downloads))
         logger.debug(f"USGS gauge catalog output folder: {output_folder}")
 
         # Restore original API key state
@@ -769,7 +780,7 @@ class UsgsGaugeCatalog:
         -------
         dict
             Summary with update statistics
-            Keys: gauges_updated, gauges_failed, processing_time_sec
+            Keys: gauges_updated, gauges_failed, failed_downloads, processing_time_sec
 
         Raises
         ------
@@ -817,6 +828,7 @@ class UsgsGaugeCatalog:
         logger.info(f"Updating gauge catalog: {len(catalog_df)} gauges")
 
         gauges_updated = 0
+        failed_downloads = []
         gauges_failed = 0
 
         # Initialize rate limiter
@@ -916,6 +928,7 @@ class UsgsGaugeCatalog:
 
                     except Exception as e:
                         logger.warning(f"Gauge {site_id}: Failed to update {param}: {e}")
+                        failed_downloads.append(f"{site_id} {param}")
 
                 # Save updated availability
                 with open(availability_file, 'w') as f:
@@ -932,6 +945,7 @@ class UsgsGaugeCatalog:
         summary = {
             'gauges_updated': gauges_updated,
             'gauges_failed': gauges_failed,
+            'failed_downloads': failed_downloads,
             'processing_time_sec': processing_time
         }
 

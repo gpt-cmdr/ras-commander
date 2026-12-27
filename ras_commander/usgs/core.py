@@ -558,6 +558,8 @@ class RasUsgsCore:
                 - end_date: End of available data (may differ from request)
                 - record_count: Approximate number of records (if available)
                 - message: Human-readable status message
+                - error: Text of the error if the request failed, otherwise None.
+                  After an error, available is False but data may exist.
 
         Raises
         ------
@@ -581,7 +583,8 @@ class RasUsgsCore:
 
         Notes
         -----
-        - This method performs a lightweight query to check availability
+        - This method requests only the first and the last day of the period.
+          A record that lies entirely between them is not found.
         - Use this before calling retrieve_flow_data() or retrieve_stage_data()
         - Does not guarantee data quality, only presence
         """
@@ -604,14 +607,17 @@ class RasUsgsCore:
             end_datetime = end_datetime.strftime("%Y-%m-%d")
 
         try:
-            # Try to get a small sample of data to verify availability
-            # Get just first day to minimize data transfer
-            test_df, metadata = reader.get_iv(
-                sites=site_id,
-                parameterCd=param_code,
-                start=start_datetime,
-                end=start_datetime  # Just check first day
-            )
+            # Request single days to minimize data transfer: the first day, then
+            # the last day for a gauge that started later or has a gap.
+            for day in dict.fromkeys((start_datetime, end_datetime)):
+                test_df, metadata = reader.get_iv(
+                    sites=site_id,
+                    parameterCd=param_code,
+                    start=day,
+                    end=day
+                )
+                if not test_df.empty:
+                    break
 
             result = {
                 'available': not test_df.empty,
@@ -621,13 +627,16 @@ class RasUsgsCore:
                 'start_date': start_datetime,
                 'end_date': end_datetime,
                 'record_count': None,  # Can't determine without full download
+                'error': None,
             }
 
             if result['available']:
                 result['message'] = f"{parameter.capitalize()} data available for site {site_id}"
                 logger.debug(result['message'])
             else:
-                result['message'] = f"No {parameter} data available for site {site_id} in specified period"
+                result['message'] = (
+                    f"No {parameter} data for site {site_id} on the first or last day of the period"
+                )
                 logger.warning(result['message'])
 
             return result
@@ -642,5 +651,6 @@ class RasUsgsCore:
                 'start_date': start_datetime,
                 'end_date': end_datetime,
                 'record_count': None,
-                'message': f"Error checking availability: {str(e)}"
+                'message': f"Error checking availability: {str(e)}",
+                'error': str(e)
             }

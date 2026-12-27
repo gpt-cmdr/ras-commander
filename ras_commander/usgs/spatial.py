@@ -386,9 +386,11 @@ class UsgsGaugeSpatial:
                 'drainageArea': 'drain_area_va',
                 'contributing_drainage_area': 'contrib_drain_area_va',
                 'contributingDrainageArea': 'contrib_drain_area_va',
-                # Coordinates (already handled above, but add for completeness)
+                # Coordinates ('_lat' and '_lon' come from the geometry column)
                 'latitude': 'dec_lat_va',
                 'longitude': 'dec_long_va',
+                '_lat': 'dec_lat_va',
+                '_lon': 'dec_long_va',
             }
             
             # Apply column mapping
