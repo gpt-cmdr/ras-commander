@@ -7,15 +7,19 @@
   "gauge_metadata": {
     "site_id": "05577500",
     "station_name": "SPRING CREEK AT SPRINGFIELD, IL",
-    "latitude": 39.81541667,
-    "longitude": -89.6994167,
+    "latitude": 39.8154166666667,
+    "longitude": -89.6994166666667,
     "drainage_area_sqmi": 107.0,
     "gage_datum_ft": 523.99,
-    "state": 17,
-    "county": "",
-    "huc_cd": 7130008,
+    "gage_datum_code": "NAVD88",
+    "state": "17",
+    "county": "Sangamon County",
+    "huc_cd": "071300080203",
     "site_type": "ST",
-    "available_parameters": []
+    "available_parameters": [
+      "00060",
+      "00065"
+    ]
   },
   "datasets": {
     "continuous_flow": {
@@ -30,8 +34,8 @@
         "datetime",
         "value"
       ],
-      "start_datetime": "2024-01-01T06:00:00+00:00",
-      "end_datetime": "2025-01-01T05:45:00+00:00",
+      "start_datetime": "2024-01-01T00:00:00+00:00",
+      "end_datetime": "2024-12-31T23:45:00+00:00",
       "error": null
     },
     "daily_flow": {
@@ -1873,12 +1877,10 @@
     }
   },
   "drainage_area_review": {
-    "provided_area_count": 4,
+    "provided_area_count": 2,
     "areas_sqmi": {
       "gauge_area_sqmi": 107.0,
-      "official_basin_area_sqmi": 125.8,
-      "taudem_area_sqmi": 124.9,
-      "model_area_sqmi": 126.4
+      "official_basin_area_sqmi": 103.44530894998472
     },
     "reference_key": "gauge_area_sqmi",
     "reference_label": "Gauge",
@@ -1893,23 +1895,9 @@
       },
       "official_basin_area_sqmi": {
         "label": "Official Basin",
-        "area_sqmi": 125.8,
-        "difference_from_reference_sqmi": 18.799999999999997,
-        "difference_from_reference_percent": 17.570093457943923,
-        "is_reference": false
-      },
-      "taudem_area_sqmi": {
-        "label": "TauDEM",
-        "area_sqmi": 124.9,
-        "difference_from_reference_sqmi": 17.900000000000006,
-        "difference_from_reference_percent": 16.72897196261683,
-        "is_reference": false
-      },
-      "model_area_sqmi": {
-        "label": "Model",
-        "area_sqmi": 126.4,
-        "difference_from_reference_sqmi": 19.400000000000006,
-        "difference_from_reference_percent": 18.130841121495333,
+        "area_sqmi": 103.44530894998472,
+        "difference_from_reference_sqmi": -3.554691050015279,
+        "difference_from_reference_percent": -3.3221411682385784,
         "is_reference": false
       }
     },
@@ -1920,62 +1908,12 @@
         "left_area_sqmi": 107.0,
         "right_key": "official_basin_area_sqmi",
         "right_label": "Official Basin",
-        "right_area_sqmi": 125.8,
-        "difference_sqmi": 18.799999999999997,
-        "difference_percent": 17.570093457943923
-      },
-      {
-        "left_key": "gauge_area_sqmi",
-        "left_label": "Gauge",
-        "left_area_sqmi": 107.0,
-        "right_key": "taudem_area_sqmi",
-        "right_label": "TauDEM",
-        "right_area_sqmi": 124.9,
-        "difference_sqmi": 17.900000000000006,
-        "difference_percent": 16.72897196261683
-      },
-      {
-        "left_key": "gauge_area_sqmi",
-        "left_label": "Gauge",
-        "left_area_sqmi": 107.0,
-        "right_key": "model_area_sqmi",
-        "right_label": "Model",
-        "right_area_sqmi": 126.4,
-        "difference_sqmi": 19.400000000000006,
-        "difference_percent": 18.130841121495333
-      },
-      {
-        "left_key": "official_basin_area_sqmi",
-        "left_label": "Official Basin",
-        "left_area_sqmi": 125.8,
-        "right_key": "taudem_area_sqmi",
-        "right_label": "TauDEM",
-        "right_area_sqmi": 124.9,
-        "difference_sqmi": -0.8999999999999915,
-        "difference_percent": -0.7154213036565911
-      },
-      {
-        "left_key": "official_basin_area_sqmi",
-        "left_label": "Official Basin",
-        "left_area_sqmi": 125.8,
-        "right_key": "model_area_sqmi",
-        "right_label": "Model",
-        "right_area_sqmi": 126.4,
-        "difference_sqmi": 0.6000000000000085,
-        "difference_percent": 0.476947535771072
-      },
-      {
-        "left_key": "taudem_area_sqmi",
-        "left_label": "TauDEM",
-        "left_area_sqmi": 124.9,
-        "right_key": "model_area_sqmi",
-        "right_label": "Model",
-        "right_area_sqmi": 126.4,
-        "difference_sqmi": 1.5,
-        "difference_percent": 1.200960768614892
+        "right_area_sqmi": 103.44530894998472,
+        "difference_sqmi": -3.554691050015279,
+        "difference_percent": -3.3221411682385784
       }
     ],
-    "max_abs_percent_difference": 18.130841121495333,
-    "agreement_status": "review"
+    "max_abs_percent_difference": 3.3221411682385784,
+    "agreement_status": "close"
   }
 }

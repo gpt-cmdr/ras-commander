@@ -159,6 +159,7 @@ notebooks:
   est_runtime: null
   data_project: Balde Eagle Creek
   functions_used:
+  - HdfResultsXsec.get_xsec_timeseries
   - RasCmdr.compute_plan
   - RasExamples.extract_project
   - RasPlan.get_plan_path
@@ -186,7 +187,7 @@ notebooks:
   learning_paths: []
   excluded: false
   code_cells: 22
-  executed_cells: 21
+  executed_cells: 22
 - id: 110_single_plan_execution
   filename: 110_single_plan_execution.ipynb
   title: Single Plan Execution
