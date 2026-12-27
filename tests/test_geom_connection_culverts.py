@@ -184,3 +184,27 @@ class TestWriterSafety:
         assert len(df) == 2
         assert not df["us_station"].isna().any()
         assert abs(df.iloc[0]["us_station"] - 12345.67) < 0.01
+
+
+class TestDimensionOrder:
+    def test_box_rise_is_written_before_span(self, tmp_path):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        GeomLateral.set_connection_culverts(geom, "Test", [_NEW])  # 8 wide, 6 high
+        assert "Connection Culv=2,6.0,8.0,60.0," in geom.read_text()
+        row = GeomLateral.get_connection_culverts(geom, "Test").iloc[0]
+        assert (row["Span"], row["Rise"]) == (8, 6)
+
+    @pytest.mark.parametrize("shape, chart, expected", [
+        (1, 1, "Connection Culv=1,8.0,,"), (6, 41, "Connection Culv=6,4.0,,")])
+    def test_single_dimension_shapes(self, tmp_path, shape, chart, expected):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        culvert = dict(_NEW, Shape=shape, Chart=chart, Rise=float("nan"))
+        GeomLateral.set_connection_culverts(geom, "Test", [culvert])
+        assert expected in geom.read_text()
+        assert GeomLateral.get_connection_culverts(geom, "Test").iloc[0]["Span"] == 8
+
+    def test_box_without_rise_is_rejected(self, tmp_path):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        with pytest.raises(ValueError, match="missing Rise"):
+            GeomLateral.set_connection_culverts(
+                geom, "Test", [dict(_NEW, Rise=None)])

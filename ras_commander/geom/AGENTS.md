@@ -178,7 +178,7 @@ Reconstruct and validate culvert placement from geometry; complements `GeomCulve
   `us_xy`/`ds_xy`); stations default to the connection-line projection of the barrel
   midpoint. Format verified against production LA LWI 2D models and the authored output
   confirmed to compute in HEC-RAS.
-- Record layout: per group `Connection Culv=Shape,Span,Rise,Length,n,Ke,Kex,Chart,Scale,
+- Record layout: per group `Connection Culv=Shape,Rise,Span,Length,n,Ke,Kex,Chart,Scale,
   USinv,DSinv,NumBarrels,Name, 0 ,` then an 8-char fixed-width station line (one US/DS pair
   per barrel), then per barrel `Conn Culvert Barrel=<id>,<name>,2` + a 16-char fixed-width
   `US_x US_y DS_x DS_y` line, then `Conn Culv Bottom n=`. The 3 `Conn HTab` lines appear
