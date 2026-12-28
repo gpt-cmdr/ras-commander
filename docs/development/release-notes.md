@@ -21,6 +21,45 @@ alone does not identify a development checkout.
   restores the original file. See
   [HEC-RAS 7.0.2 single-plan execution](../user-guide/plan-execution.md#hec-ras-702-single-plan-execution).
 
+- **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
+  Commander looks for HEC-RAS processes. It read the start time, command line and working
+  folder of every process on the computer. On one workstation with psutil 7.2.2,
+  the first scan took 1 to 21 seconds, depending on what else was running, and now takes at
+  most 0.3 seconds. It reads names first, and those details only for HEC-RAS processes. For a process whose name Windows
+  withholds, it reads the start time as well. A process whose name shows that it is
+  unrelated no longer makes the scan incomplete when its details cannot be read. The scan
+  also no longer mixes up two processes when Windows gives one's process ID to the other.
+- **Rust runs report where the time after the solve goes.** `execution_details` now has
+  `post_solve_seconds`, and the seconds of each phase in `publication_timings`.
+- **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts
+  `rust_solver`, `rust_threads`, `rust_allow_unqualified_features`,
+  `rust_write_reference_output` and `rust_extra_args`. Runs without them use the same
+  command line as before.
+- **Storm ensembles.** `RasCmdr.compute_ensemble_rust()` and
+  `RasFastUnsteady.solve_ensemble()` solve several preprocessed plans on one mesh with
+  `fast-unsteady solve-ensemble`, and report the status of each plan.
+  `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
+  Each ensemble locks its output folder and campaign pack, so a second run started at
+  the same time cannot overwrite them.
+- **Support for fast-unsteady 0.6.** `compute_plan(engine="rust")` and
+  `compute_ensemble_rust()` accept `rust_linear_solver`, `rust_output_profile`,
+  `rust_slim_deflate_level`, `rust_shared_geometry`, `rust_mesh_cache` and
+  `rust_stage_dir`. Ensembles also accept `campaign_pack` and `writer_threads`. A run
+  without them sends the engine the same `solve` command as before.
+    - `compute_ensemble_rust()` reported every plan of a successful 0.6 run as failed,
+      because 0.6 prints the receipt of each plan only on request. RAS Commander now
+      requests it if the build can print it. Older builds still work.
+    - Engine 0.6 clusters storms by default, which runs the plans of an ensemble one
+      after another. `cluster_storms=False`, the default, now turns that off, and
+      `warmup_fork=False` turns off warm-up sharing.
+    - A plan with reference lines or points was refused unless you accepted their
+      omission, although 0.6 writes them by default.
+    - A run refuses a `rust_shared_geometry` file inside its `dest_folder`. With
+      `overwrite_dest=True` it would have deleted the file its result links to.
+    - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
+      it starts. It would have replaced the project's plan HDF with a compact one.
+- **`encroachment_output` is a known omitted output.** A Rust run of a plan with
+  encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was
@@ -99,6 +138,23 @@ alone does not identify a development checkout.
     - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
       cells wide may not be, which shifts the stream threshold.
 
+- **Flow Roughness Factors can be read, screened, and written.** `RasPlan` handles
+  1D curves in the plan file and `GeomLandCover` handles 2D calibration-region
+  curves in the geometry file, each through `get_flow_roughness_factors()`,
+  `set_flow_roughness_factors()`, `remove_flow_roughness_factors()` and
+  `screen_flow_roughness_table()`. Setters check the values as rounded to the
+  8-character fields that HEC-RAS stores, and warn about segments where steady
+  uniform flow has more than one discharge for a stage.
+  `HdfResultsPlan.get_calibration_region_timeseries()` reads calibration-region
+  output from a computed 2D plan. Notebook 239 shows the text-file methods.
+
+- **Portable execution receipts report reference-line repairs and the failure reason.**
+  When `RasCmdr.compute_plan()` failed inside a Docker or Slurm executor, the receipt
+  dropped its reason and guidance. `receipt.error` now holds that reason. For unsteady
+  plans, `compute_diagnostics["reference_lines"]` holds the repair record and a warning,
+  given before the solve, when HEC-RAS 7.x under Wine cannot repair 2D reference lines.
+  See [2D reference lines under Wine](../user-guide/slurm-portable-execution.md#2d-reference-lines-under-wine).
+
 - **Long inline hydrographs and rating curves are read in full.**
   `RasUnsteady.get_inline_hydrograph_boundaries()` stopped after 5,010 values,
   so it could miss a later peak, and `validate_unsteady_results()` left the
@@ -171,6 +227,67 @@ alone does not identify a development checkout.
       restart files, raster precipitation, and DSS weather other than gridded
       precipitation are still not checked.
 
+- **Runs that share a destination folder no longer delete each other's files.** With
+  `overwrite_dest=True`, `RasCmdr.compute_plan()`, `compute_parallel()` and
+  `compute_test_mode()` cleared the folder without checking for a run of another project
+  in it. Each run now leases its destination from before the clear until it ends, and a
+  second run stops before it deletes anything. `Ras8Cmdr`,
+  `RasPermutation.generate_plans()`, `GeomProjection.reproject_model_geometry()` and
+  `RasSubdomain.apply_breakouts()` do the same. Two `compute_parallel()` runs of one
+  project no longer clear each other's worker folders.
+    - A native run now also refuses to clear a folder that holds a
+      `.ras-commander-promotion.lock` file, as the Rust engine already did. If a crashed run
+      left the file, delete it.
+    - Copied projects no longer include promotion lock files.
+
+    See [Destination folder lease](../user-guide/plan-execution.md#destination-folder-lease).
+
+- **SA/2D bridge edits change only the edited record.**
+  `GeomLateral.set_bridge_deck()`, `set_bridge_piers()`, `set_bridge_xs()`,
+  `set_bridge_approach_xs()` and `set_bridge_coefficients()` rewrote every
+  `Conn BR:` record from a partial model. That cleared the pier skew, the deck
+  low and high chord limits and the last deck and pier fields, and deleted
+  record types the library does not read. In files with a `BR Skew` record the
+  approach sections were not read, so an edit cleared them. Each method now
+  replaces its own record, updates `Connection Last Edited Time` and leaves the
+  text of every other line as it was. As with the other geometry writers, the
+  file is saved with CRLF line endings, so a file with LF endings changes on
+  every line.
+    - A blank low chord reads as `NaN` and is written back as a blank field.
+      Before, it shifted the values after it.
+    - Pier width and elevation lists longer than 10 points are read in full.
+    - `set_bridge_deck()` keeps the existing distance and weir coefficient when
+      `deck_distance` or `weir_coef` is omitted. Before, it reset them to 50.0
+      and 2.6. A new deck still gets those defaults.
+    - Station, elevation, width and Manning's n values are written with as many
+      decimals as fit the 8-character field, not rounded to 2 (3 for Manning's
+      n). Numbers in comma-separated fields keep every decimal, and numeric
+      text is written as supplied.
+    - `set_bridge_piers()` edits each existing pier at most once. It finds the
+      pier by `PierIndex`, then by its two stations, then by position if the
+      number of piers is unchanged. Any other pier is new and copies nothing
+      from an existing pier. A missing value (`NaN` or `None`) in a table or a
+      dict means the existing value stays; pass `[]` to clear a width or
+      elevation list and `""` to blank the skew.
+    - A bridge record whose point counts are not whole numbers or do not match
+      its data, or a deck record without its line of values, now raises
+      `ValueError` when it is read or edited. Before, the extra points were
+      dropped.
+    - These cases also raise `ValueError` before anything is written:
+        - a deck, section or coefficient record that occurs twice;
+        - a deck row whose `Location` is not `upstream` or `downstream`;
+        - a header value that is not a finite number, a new pier without both
+          stations, or an empty pier record (an empty list still removes all
+          piers);
+        - pier width and elevation lists of different lengths, or Manning's n
+          points that are not pairs;
+        - a repeated or invalid `PierIndex`, or piers at the same stations
+          without one;
+        - adding, removing or reordering piers when other lines stand between
+          them;
+        - a connection name that matches more than one connection, or a
+          connection with more than one bridge.
+
 - **Rust geometry write-back into HEC-RAS 6.6 geometry.**
   `GeomPreprocessor.compute_rust_experimental(..., sort="legacy")` now writes
   the engine's 2D tables into a HEC-RAS 6.6 `.g##.hdf`. Before, it failed with
@@ -229,6 +346,17 @@ alone does not identify a development checkout.
       seam can differ from RAS Mapper's export by tens of feet.
     - The receipt's `unqualified_options` lists the options used that the
       engine's record marks as not qualified and the unproven forms built.
+- **Qualified with ras-commander-fast-hdf 0.5.3.** The requirement stays
+  `>=0.5.0,<0.6` (bridge API 12), so new installs get 0.5.3. 0.5.3 moves to
+  hdf5-reader 0.13.1, which refuses at open a dataset whose contiguous storage
+  runs past the end of the file. Reading such a dataset directly through the
+  extension's `HdfSession` now raises `CorruptDataError` for every selection;
+  with 0.5.2 a whole read was refused as `resource_limit` and a short prefix
+  could be read. ras-commander's readers return the same result with either
+  engine, because h5py cannot open such a dataset (`fast_hdf.read_datasets`
+  raises h5py's `KeyError` in `auto` and `native` with 0.5.2 and 0.5.3).
+  `test_patched_contiguous_extent_never_aborts` expects the new refusal on
+  0.5.3 and the old behaviour on earlier engines.
 
 ### 0.128.0 — 2026-12-20
 

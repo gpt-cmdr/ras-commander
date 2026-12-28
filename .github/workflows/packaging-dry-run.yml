@@ -8,16 +8,16 @@ name: Packaging dry run
 # differences. Plan's INPUT_TAG is '' here, because this workflow has no dispatch inputs. The build
 # and validate matrices are the literal pull-request targets here, so a CI cost guard can verify
 # every job statically; publish-pypi.yml keeps the event-dependent expression.
-# They are separate files so that this pull-request workflow has no GitHub-hosted job
-# and the runner of every pull-request job is statically verifiable; publish-pypi.yml (release
-# and manual dispatch only) keeps the separate self-hosted publish job and the `pypi` environment.
+# They are separate files so that this pull-request workflow has no publish job and the runner
+# of every pull-request job is statically verifiable; publish-pypi.yml (release and manual
+# dispatch only) keeps the separate publish job and the `pypi` environment.
 #
 # Targets: `head` (the pull request against its declared version) and `latest-tag` (the newest
 # existing vMAJOR.MINOR.PATCH tag, built and validated exactly as a manual dispatch would). The
 # release gate comes from the pull request itself, because the pull request may be the change
 # to the gate.
 #
-# Runners: CLB's self-hosted Linux runners (clb-ci-linux), with no GitHub-hosted fallback; pull
+# Runners: standard GitHub-hosted Linux runners (see the runner policy in AGENTS.md); pull
 # requests from forks skip plan (shown as skipped), and build and validate need plan.
 
 on:
@@ -46,7 +46,7 @@ jobs:
     name: Resolve the release tag
     # build, validate and publish all need this job, so a skipped fork pull request skips them too.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       latest_tag: ${{ steps.resolve.outputs.latest_tag }}
@@ -77,7 +77,7 @@ jobs:
   build:
     name: Build distributions (${{ matrix.target }})
     needs: plan
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +124,7 @@ jobs:
   validate:
     name: Validate distributions (${{ matrix.target }})
     needs: [plan, build]
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
