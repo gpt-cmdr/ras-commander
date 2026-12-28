@@ -1974,6 +1974,36 @@ notebooks:
   excluded: false
   code_cells: 10
   executed_cells: 10
+- id: 239_flow_roughness_factors
+  filename: 239_flow_roughness_factors.ipynb
+  title: Read, screen, and edit Flow Roughness Factors
+  series: 200
+  series_name: Geometry & Calibration
+  summary: Read, screen, and replace 1D Flow Roughness Factor curves in HEC's Applications Guide Example
+    24, then add and remove a 2D calibration-region curve in Muncie. Edits text files only; HEC-RAS is
+    not run.
+  tags:
+  - 1d
+  - 2d
+  - mannings-n
+  - calibration
+  difficulty: intermediate
+  est_runtime: < 1 min
+  data_project: Example 24 - Mannings-n-Calibration
+  functions_used:
+  - GeomLandCover.get_flow_roughness_factors
+  - GeomLandCover.get_region_mannings_n
+  - GeomLandCover.remove_flow_roughness_factors
+  - GeomLandCover.set_flow_roughness_factors
+  - RasExamples.extract_project
+  - RasPlan.get_flow_roughness_factors
+  - RasPlan.screen_flow_roughness_table
+  - RasPlan.set_flow_roughness_factors
+  hec_refs: []
+  learning_paths: []
+  excluded: false
+  code_cells: 9
+  executed_cells: 9
 - id: 300_unsteady_flow_operations
   filename: 300_unsteady_flow_operations.ipynb
   title: Unsteady Flow Operations

@@ -22,6 +22,7 @@ from .._ras_text import (
     _write_ras_text,
     _write_ras_xml,
 )
+from .._destination_lease import DestinationLease
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from ..fast_hdf import read_typed, release_native_sessions, reraise_required
@@ -220,7 +221,38 @@ class GeomProjection:
             Dictionary with copied project path, projection update details,
             per-geometry transformation results, terrain requirements, and
             compiled geometry rebuild notes.
+
+        Raises:
+            FileExistsError: ``dest_folder`` exists and ``overwrite`` is False.
+            RuntimeError: Another RAS Commander run uses ``dest_folder``.
+                Nothing is deleted.
         """
+        with DestinationLease("GeomProjection.reproject_model_geometry") as lease:
+            return GeomProjection._reproject_model_geometry(
+                project_path,
+                source_crs,
+                destination_crs,
+                dest_folder,
+                geometry_files,
+                projection_filename,
+                allow_datum_shift,
+                overwrite,
+                lease,
+            )
+
+    @staticmethod
+    def _reproject_model_geometry(
+        project_path: PathLike,
+        source_crs: Any,
+        destination_crs: Any,
+        dest_folder: Optional[PathLike],
+        geometry_files: Optional[Sequence[PathLike]],
+        projection_filename: Optional[str],
+        allow_datum_shift: bool,
+        overwrite: bool,
+        lease: DestinationLease,
+    ) -> Dict[str, Any]:
+        """``reproject_model_geometry`` under a lease that the caller releases."""
         src_project = GeomProjection._resolve_project_folder(project_path)
         if not src_project.exists():
             raise FileNotFoundError(f"Project folder not found: {src_project}")
@@ -239,6 +271,7 @@ class GeomProjection:
             else src_project.with_name(f"{src_project.name}_reprojected")
         )
         GeomProjection._validate_destination_project(src_project, dest_project)
+        lease.acquire(dest_project, clearing=overwrite)
         if dest_project.exists():
             if not overwrite:
                 raise FileExistsError(

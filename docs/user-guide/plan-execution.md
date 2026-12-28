@@ -426,6 +426,30 @@ success = RasCmdr.compute_plan(
 success = RasCmdr.compute_plan("01", clear_geompre=True)
 ```
 
+### Destination folder lease
+
+A run that is given a destination leases that folder from before it is cleared
+until the run ends. This applies to `compute_plan()` with either engine,
+`compute_parallel()`, `compute_test_mode()`, and `Ras8Cmdr`. A second run that
+needs the folder stops before it deletes anything, whatever its project name:
+
+- `compute_plan()` returns a failed result. For the native engine,
+  `execution_details["failure_stage"]` is `"destination_lease"`, and
+  `failure_detail` names the run that holds the folder.
+- The other methods raise `RuntimeError` with the same message.
+
+Runs in different folders are independent. A run that clears a folder also stops
+when another run uses a folder inside or above it. `compute_parallel()` without
+`dest_folder` leases the project folder, because its worker folders are named
+after that folder.
+
+The lease is a lock on `.<folder name>.ras-commander-dest.lock`, beside the
+destination. The operating system releases it when the process exits, so a file
+that remains after a crash does not block later runs. The lease coordinates RAS
+Commander runs only. It does not cover the HEC-RAS GUI, plans that run in place,
+or an engine process that is still running after its Python process has ended.
+File systems without byte-range locks log a warning and run without a lease.
+
 ### Bounded Execution and Launch Evidence
 
 `max_runtime` is an additive execution-safety option for direct
