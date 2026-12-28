@@ -9,7 +9,11 @@ exist and input files haven't changed.
 Currency Logic:
 - The actual configured execution engine selects HDF or legacy .O results
 - Coexisting result families are never considered current; rerunning normalizes them
-- Input files checked: plan file (.p##), geometry file (.g##), flow file (.u##/.f##)
+- Input files checked: plan file (.p##), geometry file (.g##), flow file (.u##/.f##),
+  and the DSS files an unsteady flow file reads (boundaries and gates with Use DSS
+  enabled, and enabled gridded precipitation)
+- Not checked: terrain, land cover, restart files, raster precipitation, and DSS
+  weather other than gridded precipitation (such as wind or evapotranspiration)
 
 All methods are static and designed to be used without instantiation.
 """
@@ -28,6 +32,19 @@ from .ExecutionArtifacts import (
 )
 
 logger = get_logger(__name__)
+
+
+class DssInputUnavailableError(RuntimeError):
+    """A changed DSS file calls for a rerun that could not read every DSS input."""
+
+    def __init__(self, plan_number: str, reason: str, newer: list, unavailable: list):
+        super().__init__(
+            f"Plan {plan_number} was not run and its results are out of date. DSS input "
+            f"{', '.join(newer)} is newer than the results, but the run could not read "
+            f"{', '.join(unavailable)}, or would read a different file. The project was not changed. "
+            "Make that DSS file available, or use force_rerun=True to run anyway."
+        )
+        self.reason = reason
 
 
 class RasCurrency:
@@ -121,6 +138,9 @@ class RasCurrency:
     def get_plan_input_files(plan_number: Union[str, Number, Path], ras_object) -> Dict[str, Optional[Path]]:
         """
         Get paths to plan, geometry, and flow files for a plan.
+
+        DSS files read by an unsteady flow file are not listed here.
+        ``are_plan_results_current()`` finds and checks them separately.
 
         Args:
             plan_number: Plan number (e.g., "01", 1)
@@ -305,9 +325,28 @@ class RasCurrency:
         Results are CURRENT if ALL conditions are met:
         1. The version-aware evidence resolver selects an existing result
         2. A selected HDF contains 'Complete Process' (if check_complete=True)
-        3. Result mtime > Plan file (.p##) mtime
-        4. Result mtime > Geometry file (.g##) mtime
-        5. Result mtime > Flow file (.u##/.f##) mtime
+        3. Plan file (.p##) mtime is not newer than the result
+        4. Geometry file (.g##) mtime is not newer than the result
+        5. Flow file (.u##/.f##) mtime is not newer than the result
+        6. No DSS file the unsteady flow file reads is newer than the result.
+           This covers boundaries and gates with Use DSS enabled, and enabled
+           gridded precipitation.
+
+        Equal times count as current.
+
+        When a DSS file is the only possible reason to rerun:
+
+        - No input DSS file is newer, but one cannot be read: the results are kept, with a warning.
+        - An input DSS file is newer and the run can read all of them: the plan reruns.
+        - An input DSS file is newer but the run cannot read all of them: the plan fails and nothing changes.
+
+        Here, a plan that would fail is reported as not current. ``force_rerun=True``
+        runs it anyway. A newer DSS file that HEC-RAS also writes (the project's own
+        DSS file or the plan's ``DSS File``) gives a warning only, because any plan
+        that shares the file updates it.
+
+        Terrain, land cover and other linked files are not checked, nor is DSS
+        weather other than gridded precipitation.
 
         Args:
             plan_number: Plan number (e.g., "01", 1)
@@ -350,13 +389,16 @@ class RasCurrency:
                 "selected by its Program Version declaration",
             )
 
-        return RasCurrency._evaluate_result_currency(
-            plan_number,
-            ras_object,
-            result_file=resolution.selected_path,
-            result_format=resolution.selected_format,
-            check_complete=check_complete,
-        )
+        try:
+            return RasCurrency._evaluate_result_currency(
+                plan_number,
+                ras_object,
+                result_file=resolution.selected_path,
+                result_format=resolution.selected_format,
+                check_complete=check_complete,
+            )
+        except DssInputUnavailableError as e:
+            return False, e.reason
 
     @staticmethod
     def _are_plan_results_current_for_execution(
@@ -365,12 +407,20 @@ class RasCurrency:
         *,
         output_format: ResultFormat,
         check_complete: bool = True,
+        warn: bool = True,
+        **run_location,
     ) -> Tuple[bool, str]:
         """Check currency against the explicitly selected execution engine.
 
         Unlike public evidence inspection, an execution skip must never retain
         two result families. Mixed artifacts therefore force a rerun so the
         compute path can normalize the project.
+
+        ``run_location`` says where the plan would run (see ``_get_dss_inputs``).
+
+        Raises:
+            DssInputUnavailableError: A DSS file is the only reason to rerun, and
+                the run cannot read every DSS file the plan uses.
         """
         plan_num = RasCurrency._normalize_plan_number(plan_number)
         paths = get_plan_result_artifact_paths(plan_number, ras_object=ras_object)
@@ -387,19 +437,77 @@ class RasCurrency:
                 f"Plan {plan_num} has no {output_format} results for the "
                 "selected HEC-RAS execution version",
             )
-        current, reason = RasCurrency._evaluate_result_currency(
-            plan_number,
-            ras_object,
-            result_file=result_file,
-            result_format=output_format,
-            check_complete=check_complete,
-        )
-        if current and output_format == "hdf":
+        unavailable = None
+        try:
+            current, reason = RasCurrency._evaluate_result_currency(
+                plan_number,
+                ras_object,
+                result_file=result_file,
+                result_format=output_format,
+                check_complete=check_complete,
+                warn=warn,
+                **run_location,
+            )
+        except DssInputUnavailableError as e:
+            current, reason, unavailable = False, e.reason, e
+        if (current or unavailable) and output_format == "hdf":
             from .RasFastUnsteady import _published_by_rust
 
             if _published_by_rust(result_file):
                 return False, f"Plan {plan_num} has fast-unsteady results; running native HEC-RAS"
+        if unavailable:
+            raise unavailable
         return current, reason
+
+    @staticmethod
+    def _get_dss_inputs(
+        input_files: dict[str, Path | None],
+        ras_object,
+        *,
+        source_folder: Path | None = None,
+        run_folder: Path | None = None,
+        remote_host: bool = False,
+    ) -> list:
+        """List the DSS files a plan reads (``_preprocess_inputs._DssInput``).
+
+        ``source_folder`` is the original project folder when ``ras_object`` is a copy
+        that would run. ``run_folder`` is the copy when ``ras_object`` is the original.
+        ``remote_host`` means that the copy runs on another computer.
+        """
+        from ._preprocess_inputs import _UNSTEADY, _dss_inputs, _DssInput
+
+        plan_path, flow_path = input_files.get("plan"), input_files.get("flow")
+        if not plan_path or not flow_path or not _UNSTEADY.fullmatch(flow_path.suffix):
+            return []
+        project_folder = Path(ras_object.project_folder)
+        if source_folder is not None:
+            project_folder, run_folder = Path(source_folder), project_folder
+        try:
+            return _dss_inputs(
+                project_folder / f"{ras_object.project_name}.prj",
+                plan_path, flow_path, run_folder, remote_host,
+            )
+        except (OSError, ValueError) as e:
+            logger.debug(f"Cannot read DSS references for {flow_path}: {e}")
+            name = f"references in {flow_path.name}"
+            return [_DssInput(name, name, None, False, False, True)]
+
+    @staticmethod
+    def _warn_unreachable_staged_dss(
+        plan_number, ras_object, run_folder: Path, remote_host: bool = False,
+    ) -> None:
+        """Warn before a plan runs in a copy that would not read the original's DSS files."""
+        for dss in RasCurrency._get_dss_inputs(
+            RasCurrency.get_plan_input_files(plan_number, ras_object), ras_object,
+            run_folder=Path(run_folder), remote_host=remote_host,
+        ):
+            if not dss.same_in_run:
+                logger.warning(
+                    f"Plan {RasCurrency._normalize_plan_number(plan_number)} is about to run in "
+                    f"a copy of the project, where DSS reference {dss.reference} does not lead to "
+                    "the file the original project uses. HEC-RAS may fail or read a different file. "
+                    "Run the plan in the original folder, or keep the DSS file in the project folder."
+                )
 
     @staticmethod
     def _evaluate_result_currency(
@@ -409,6 +517,8 @@ class RasCurrency:
         result_file: Path,
         result_format: ResultFormat,
         check_complete: bool,
+        warn: bool = True,
+        **run_location,
     ) -> Tuple[bool, str]:
         """Compare one already-selected result artifact with plan inputs."""
         plan_num = RasCurrency._normalize_plan_number(plan_number)
@@ -435,6 +545,7 @@ class RasCurrency:
         missing_files = []
         unreadable_files = []
         stale_files = []
+        checked_files = []
 
         for file_type, file_path in input_files.items():
             if file_path is None:
@@ -457,6 +568,8 @@ class RasCurrency:
             elif input_mtime > result_mtime:
                 stale_files.append(file_path.name)
                 logger.debug(f"{file_path.name} is newer than results: input={input_mtime}, result={result_mtime}")
+            else:
+                checked_files.append(file_path.name)
 
         if missing_files:
             return (False, f"Plan {plan_num} stale: missing input files: {', '.join(missing_files)}")
@@ -464,14 +577,46 @@ class RasCurrency:
         if unreadable_files:
             return (False, f"Plan {plan_num} stale: unreadable input mtimes: {', '.join(unreadable_files)}")
 
-        if stale_files:
-            return (False, f"Plan {plan_num} stale: {', '.join(stale_files)} modified after results")
+        dss_inputs = RasCurrency._get_dss_inputs(input_files, ras_object, **run_location)
+        newer = [dss for dss in dss_inputs if dss.mtime is not None and dss.mtime > result_mtime]
+        newer_dss = [dss.name for dss in newer if not dss.is_output]
+        if stale_files or newer_dss:
+            reason = (
+                f"Plan {plan_num} stale: {', '.join(stale_files + newer_dss)} "
+                "modified after results"
+            )
+            unavailable = [
+                dss.reference for dss in dss_inputs if not (dss.readable and dss.same_in_run)
+            ]
+            if unavailable and not stale_files:
+                raise DssInputUnavailableError(plan_num, reason, newer_dss, unavailable)
+            return (False, reason)
 
-        return (
-            True,
-            f"Plan {plan_num} {result_format} results are current "
-            "(newer than all inputs)",
+        unverified_files = []
+        for dss in dss_inputs:
+            if not dss.readable:
+                cause = "it was not found or cannot be opened from this computer"
+            elif dss in newer:
+                cause = "it is newer than the results but HEC-RAS also writes output to it"
+            else:
+                checked_files.append(dss.name)
+                continue
+            unverified_files.append(dss.name)
+            if warn:
+                logger.warning(
+                    f"Plan {plan_num} cannot check DSS input {dss.name} for changes: {cause}. "
+                    "The results are treated as current. If the inflow changed, rerun the "
+                    "plan with force_rerun=True."
+                )
+
+        reason = (
+            f"Plan {plan_num} {result_format} results are current (not older than "
+            f"{', '.join(checked_files) or 'any located input file'}; "
+            "terrain, land cover and other linked files are not checked)"
         )
+        if unverified_files:
+            reason += f"; DSS input not verified: {', '.join(unverified_files)}"
+        return (True, reason)
 
     @staticmethod
     @log_call

@@ -14,11 +14,10 @@ name: Native DSS engine
 #   (downloaded by ras-commander from HEC's public Nexus and Maven Central before
 #   the tests, cached between runs), so the Java-path comparisons run too.
 #
-# Every job runs on CLB's self-hosted Slurm runners (clb-ci-linux,
-# clb-ci-windows). There is no GitHub-hosted fallback: pull requests from forks
-# skip the job (shown as skipped), and a maintainer runs the checks from a branch
-# in this repository instead. The GitHub-hosted macOS default leg is the separate,
-# dispatch-only native-dss-macos.yml (off by default; maintainer approval per run).
+# Every job runs on a standard GitHub-hosted runner (see the runner policy in
+# AGENTS.md). Pull requests from forks skip the job (shown as skipped), and a
+# maintainer runs the checks from a branch in this repository instead. The macOS
+# default leg is the separate, dispatch-only native-dss-macos.yml (off by default; maintainer approval per run).
 
 on:
   pull_request:
@@ -37,7 +36,7 @@ jobs:
   change-plan:
     name: CI change plan
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       heavy: ${{ steps.plan.outputs.heavy }}
@@ -59,7 +58,7 @@ jobs:
     name: native-dss (${{ matrix.os }}, ${{ matrix.backend }})
     if: ${{ !cancelled() && (needs.change-plan.result != 'success' || needs.change-plan.outputs.heavy != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     timeout-minutes: 45
-    runs-on: ${{ fromJSON(matrix.self_hosted) }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,19 +71,19 @@ jobs:
         include:
           - os: linux
             backend: default
-            self_hosted: '["self-hosted","Linux","X64","clb-ci-linux"]'
+            runner: ubuntu-latest
           - os: windows
             backend: default
-            self_hosted: '["self-hosted","Windows","X64","clb-ci-windows"]'
+            runner: windows-latest
           - os: linux
             backend: native
-            self_hosted: '["self-hosted","Linux","X64","clb-ci-linux"]'
+            runner: ubuntu-latest
           - os: windows
             backend: native
-            self_hosted: '["self-hosted","Windows","X64","clb-ci-windows"]'
+            runner: windows-latest
           - os: windows
             backend: shadow
-            self_hosted: '["self-hosted","Windows","X64","clb-ci-windows"]'
+            runner: windows-latest
     env:
       CI: '1'
       PYTHONUTF8: '1'
