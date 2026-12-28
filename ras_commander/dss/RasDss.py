@@ -2639,14 +2639,15 @@ class RasDss:
                 details={"total_paths": len(catalog_paths)}
             )
 
-        # Try case-insensitive match (DSS is case-sensitive but provide hint)
+        # HEC-DSS ignores case when it looks up a pathname, and version 7 stores
+        # some parts in its own case (01JAN2020 as 01Jan2020, 1HOUR as 1Hour).
         pathname_upper = pathname.upper()
         if pathname_upper in [p.upper() for p in catalog_paths]:
             return ValidationResult(
                 check_name="pathname_existence",
-                severity=ValidationSeverity.WARNING,
+                severity=ValidationSeverity.INFO,
                 passed=True,
-                message="Pathname exists but case differs (DSS is case-sensitive)",
+                message="Pathname exists in DSS file (stored with different upper and lower case)",
                 details={"total_paths": len(catalog_paths)}
             )
 
@@ -2692,12 +2693,23 @@ class RasDss:
         )
 
     @staticmethod
+    def _parse_expected_date(value: Any) -> Any:
+        """Return an expected date as a datetime; text is ``01JAN2020 2400`` style."""
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.endswith(" 2400"):
+            # HEC end of day is midnight of the next day
+            return datetime.strptime(text[:-5].strip(), '%d%b%Y') + timedelta(days=1)
+        return datetime.strptime(text, '%d%b%Y %H%M')
+
+    @staticmethod
     @log_call
     def check_data_availability(
         dss_file: Union[str, Path],
         pathname: str,
-        expected_start: Optional[str] = None,
-        expected_end: Optional[str] = None
+        expected_start: Optional[Union[str, datetime]] = None,
+        expected_end: Optional[Union[str, datetime]] = None
     ):
         """
         Check if time series data is available for the expected date range.
@@ -2705,11 +2717,20 @@ class RasDss:
         Args:
             dss_file: Path to DSS file (str or Path)
             pathname: DSS pathname
-            expected_start: Expected start date (optional, datetime or string)
-            expected_end: Expected end date (optional, datetime or string)
+            expected_start: Expected start date (optional), a datetime or text
+                such as ``"01JAN2020 0000"``. Checked with or without
+                ``expected_end``.
+            expected_end: Expected end date (optional), a datetime or text such
+                as ``"31DEC2020 2400"``. Checked with or without
+                ``expected_start``.
 
         Returns:
-            ValidationResult: Result with data availability check outcome
+            ValidationResult: Result with data availability check outcome. Data
+                that starts late or ends early gives WARNING severity with
+                ``passed=True``.
+
+        Raises:
+            ValueError: If date text is not in the form shown above.
 
         Example:
             >>> from datetime import datetime
@@ -2735,12 +2756,8 @@ class RasDss:
                 return {'passed': False, 'message': f'Error reading data: {e}'}
 
         # Convert expected dates to datetime if strings
-        if expected_start is not None and isinstance(expected_start, str):
-            from datetime import datetime
-            expected_start = datetime.strptime(expected_start, '%d%b%Y %H%M')
-        if expected_end is not None and isinstance(expected_end, str):
-            from datetime import datetime
-            expected_end = datetime.strptime(expected_end, '%d%b%Y %H%M')
+        expected_start = RasDss._parse_expected_date(expected_start)
+        expected_end = RasDss._parse_expected_date(expected_end)
 
         # Read time series
         try:
@@ -2776,25 +2793,22 @@ class RasDss:
             "interval": df.attrs.get('interval', 'unknown')
         }
 
-        # Check date range coverage if expected dates provided
-        if expected_start and expected_end:
-            if actual_start > expected_start:
-                return ValidationResult(
-                    check_name="date_coverage",
-                    severity=ValidationSeverity.WARNING,
-                    passed=True,
-                    message=f"Data starts later than expected: {actual_start} > {expected_start}",
-                    details={**details, "expected_start": expected_start.strftime('%Y-%m-%d %H:%M:%S')}
-                )
-
-            if actual_end < expected_end:
-                return ValidationResult(
-                    check_name="date_coverage",
-                    severity=ValidationSeverity.WARNING,
-                    passed=True,
-                    message=f"Data ends earlier than expected: {actual_end} < {expected_end}",
-                    details={**details, "expected_end": expected_end.strftime('%Y-%m-%d %H:%M:%S')}
-                )
+        # Check each expected date that was provided
+        gaps = []
+        if expected_start is not None and actual_start > expected_start:
+            gaps.append(f"Data starts later than expected: {actual_start} > {expected_start}")
+            details["expected_start"] = expected_start.strftime('%Y-%m-%d %H:%M:%S')
+        if expected_end is not None and actual_end < expected_end:
+            gaps.append(f"Data ends earlier than expected: {actual_end} < {expected_end}")
+            details["expected_end"] = expected_end.strftime('%Y-%m-%d %H:%M:%S')
+        if gaps:
+            return ValidationResult(
+                check_name="date_coverage",
+                severity=ValidationSeverity.WARNING,
+                passed=True,
+                message="; ".join(gaps),
+                details=details
+            )
 
         # All checks passed
         return ValidationResult(
