@@ -17,10 +17,8 @@ concurrency:
 
 jobs:
   propose-update:
-    # CLB self-hosted Linux runner for every trigger, including the weekly schedule; no
-    # GitHub-hosted fallback. The runner image has curl and jq but not the gh CLI, so the
-    # pull request is found, edited or created through the REST API.
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    # The pull request is found, edited or created through the REST API with curl and jq.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

@@ -391,10 +391,16 @@ def test_engine_budget_matches_the_bridge_constant(native, tmp_path):
     assert f"exceeds the {fast_hdf._NATIVE_CALL_BUDGET} byte read budget" in str(info.value)
 
 
+def _engine_version(native):
+    return tuple(int(part) for part in native.__version__.split(".")[:3])
+
+
 def test_patched_contiguous_extent_never_aborts(native, tmp_path):
     # The original P1 shape: a contiguous dataset whose dataspace (and layout
     # size) declare 16 GiB in a 1 MB file. HDF5 itself refuses to open it, so
-    # it never reaches fast_hdf; the engine refuses it without allocating.
+    # it never reaches fast_hdf. What this test protects: every native read of
+    # it returns a typed engine error without allocating the declared size and
+    # without aborting the process.
     count = 123457
     path = tmp_path / "patched.h5"
     with h5py.File(path, "w", libver="earliest") as f:
@@ -410,6 +416,19 @@ def test_patched_contiguous_extent_never_aborts(native, tmp_path):
     with pytest.raises((OSError, KeyError)):
         with h5py.File(path, "r") as f:
             f["v"]
+    if _engine_version(native) >= (0, 5, 3):
+        # fast-hdf 0.5.3 (hdf5-reader 0.13.1) checks contiguous storage against
+        # the file length when it resolves the dataset, so every read, a
+        # 4-value prefix included, is a typed corrupt-data refusal. Before
+        # 0.5.3 the full read was a resource_limit refusal and the prefix was
+        # readable. In auto mode results do not change: as asserted above,
+        # h5py cannot open the dataset either.
+        with native.HdfSession(path) as session:
+            for selection in (None, [(0, 2 ** 28, 1)], [(0, 4, 1)]):
+                args = ("/v",) if selection is None else ("/v", selection)
+                with pytest.raises(native.CorruptDataError, match="past the end of the"):
+                    session.read_numeric(*args)
+        return
     with native.HdfSession(path) as session:
         with pytest.raises((native.UnsupportedError, native.CorruptDataError)) as refusal:
             session.read_numeric("/v")
