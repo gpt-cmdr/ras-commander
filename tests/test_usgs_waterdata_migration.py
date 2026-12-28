@@ -234,6 +234,8 @@ def test_missing_dependency_has_actionable_upgrade_message(monkeypatch):
     import sys
     from types import ModuleType
     monkeypatch.setitem(sys.modules, 'dataretrieval', ModuleType('dataretrieval'))
+    # An earlier test may have imported the real submodule.
+    monkeypatch.delitem(sys.modules, 'dataretrieval.waterdata', raising=False)
     with pytest.raises(ImportError, match='dataretrieval>=1.4'):
         adapter._backend()
 
