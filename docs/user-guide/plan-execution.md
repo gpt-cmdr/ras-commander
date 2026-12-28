@@ -107,6 +107,7 @@ These options go to the engine. Without them, the engine uses its own defaults:
 | `rust_solver` | `--solver`: `mkl`, `faer`, `amg`, `gpu-amg` or `gpu-amg-vram`, if the build has it |
 | `rust_threads` | `--threads`; `num_cores` only affects native preprocessing |
 | `rust_allow_unqualified_features` | One `--allow-unqualified-feature` for each key; the results are unqualified |
+| `rust_qualified_only` | `--qualified-only`: refuse every unqualified feature without such a key |
 | `rust_write_reference_output` | `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`, 1 or 0 |
 | `rust_linear_solver` | `--linear-solver`: `auto` or `direct` |
 | `rust_output_profile` | `--output-profile`: `full`, `envelope-only`, `fim-slim` or `fim-slim-full-geom` |
@@ -126,6 +127,19 @@ Commander nor the engine checks that the file has the same mesh.
     Early 0.6 builds write wrong water surfaces for SI plans with `fim-slim` and
     `fim-slim-full-geom`, without a message. Use `full` for SI models unless the
     release notes of your engine build say that this is fixed.
+
+Engine 0.6.0 refuses a plan with a feature that is not qualified against HEC-RAS.
+Later builds run it if nobody has compared the feature, or if it matched in the few runs
+compared. RAS Commander logs a warning for each of these features and lists them in
+`execution_details`:
+
+- `run_with_warning`: features that ran without a key, each with its `key` and what is
+  `known` of it.
+- `unqualified_features_used`: every unqualified feature of the run.
+
+Both lists are empty for a qualified run. `rust_qualified_only=True` refuses such plans with
+any build, both in the check before the solve and in the solve.
+`RasFastUnsteady.check_bundle()` returns the same two lists and takes `qualified_only`.
 
 ```python
 run = RasCmdr.compute_plan(

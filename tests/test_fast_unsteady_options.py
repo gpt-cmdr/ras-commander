@@ -48,6 +48,8 @@ def _write_result(path, *, envelope=False):
 
 #: The ensemble flags that ``--help`` of a 0.6 build names. 0.5 has none of them.
 V06 = "[--no-warmup-fork] [--no-cluster-storms] [--events ndjson]"
+#: ``--help`` of a build after 0.6.0 (0.6.1), which also runs plans with a warning.
+V061 = f"{V06} [--qualified-only]"
 V06_FLAGS = ["--no-cluster-storms", "--events", "ndjson"]
 #: Reason a 0.6 build gives for reference output in ``capabilities``.
 V06_REASON = f"no writer for this route, or {SWITCH} is 0"
@@ -80,7 +82,12 @@ class FakeCli:
         verdict="written",
         lost=(),
         reason="not written",
+        uncompared=(),
+        used=(),
     ):
+        #: Features of the plan that nobody has compared with HEC-RAS, and
+        #: unqualified ones that a key admits.
+        self.uncompared, self.used = tuple(uncompared), tuple(used)
         self.help_text, self.silent, self.verdict = help_text, silent, verdict
         #: Storms whose staged file never reaches the output folder.
         self.lost = lost
@@ -98,6 +105,26 @@ class FakeCli:
 
     def environment(self, command):
         return self.environments[self.calls.index(self.argv(command))]
+
+    def _qualify(self, argv, report):
+        """Judge the plan's uncompared features as the build does.
+
+        Returns the refusal, or ``None`` with the build's lists in ``report``.
+        Like the engine, it leaves out lists without entries.
+        """
+        if "--qualified-only" in argv and "--qualified-only" not in self.help_text:
+            return subprocess.CompletedProcess(argv, 2, "", "unknown flag --qualified-only")
+        warns = "--qualified-only" in self.help_text
+        if self.uncompared and (not warns or "--qualified-only" in argv):
+            refusal = {"schema": report["schema"], "verdict": "refused"}
+            return subprocess.CompletedProcess(argv, 3, json.dumps(refusal), "")
+        if self.uncompared:
+            report["run_with_warning"] = [
+                {"key": key, "known": f"{key} was never compared"} for key in self.uncompared
+            ]
+        if self.uncompared or self.used:
+            report["unqualified_features_used"] = [*self.used, *self.uncompared]
+        return None
 
     def _solve(self, plan, out, envelope):
         record = _record(*(f for f in self.omitted if f not in self.written))
@@ -129,10 +156,16 @@ class FakeCli:
                 "omitted_outputs": record,
             }
             code = 4 if record["entries"] else 0
+            if refusal := self._qualify(argv, report):
+                return refusal
             return subprocess.CompletedProcess(argv, code, json.dumps(report), "")
         if command == "solve":
             out = Path(argv[argv.index("--out") + 1])
-            code, report = self._solve(argv[2], out, envelope)
+            report = {"schema": "fast-unsteady-solve/v1"}
+            if refusal := self._qualify(argv, report):
+                return refusal
+            code, solved = self._solve(argv[2], out, envelope)
+            report |= solved
             return subprocess.CompletedProcess(argv, code, json.dumps(report), "")
         assert command == "solve-ensemble"
         if self.raw is not None:
@@ -146,6 +179,11 @@ class FakeCli:
         printed, items = [], []
         pack = argv[argv.index("--campaign-pack") + 1] if "--campaign-pack" in argv else None
         events = "--events" in argv
+        marks = {"schema": "fast-unsteady-solve/v1"}
+        if refusal := self._qualify(argv, marks):
+            return refusal
+        # As in the engine, the summary has no ``run_with_warning``.
+        used = marks.get("unqualified_features_used", [])
         for storm, plan in enumerate(plans):
             out = folder / f"storm-{storm}.hdf"
             code = self.storms.get(storm)
@@ -153,6 +191,7 @@ class FakeCli:
                 code = 4 if self.omitted else 0
             elif code is None:
                 code, report = self._solve(plan, out, envelope)
+                report |= marks
                 if code and self.help_text:
                     Path(f"{out}{fu.OMITTED_OUTPUTS_SUFFIX}").write_text(
                         json.dumps(report["omitted_outputs"])
@@ -172,6 +211,7 @@ class FakeCli:
                     else f"ExitCode({code})",
                     "wall_seconds": 1.5,
                     "gpu_device": None,
+                    "unqualified_features_used": used if code in (0, 4) else None,
                 }
             )
         ok = all(item["ok"] for item in items)
@@ -338,6 +378,11 @@ def test_unwritten_reference_output_still_fails(source, tmp_path, monkeypatch):
         ({"rust_extra_args": ["--out", "x.hdf"]}, ValueError),
         ({"rust_solver": "faer", "rust_extra_args": ["--backend", "mkl"]}, ValueError),
         ({"rust_threads": 2, "rust_extra_args": ["--threads", "4"]}, ValueError),
+        ({"rust_qualified_only": 1}, TypeError),
+        (
+            {"rust_qualified_only": False, "rust_extra_args": ["--qualified-only"]},
+            ValueError,
+        ),
     ],
 )
 def test_invalid_options_raise_before_anything_runs(
@@ -359,6 +404,7 @@ def test_invalid_options_raise_before_anything_runs(
         {"rust_allow_unqualified_features": ["plan.breach"]},
         {"rust_write_reference_output": False},
         {"rust_extra_args": ["--physics", "auto"]},
+        {"rust_qualified_only": True},
     ],
 )
 def test_options_require_the_rust_engine(option):
@@ -1076,3 +1122,149 @@ def test_campaign_pack_needs_reference_output_accepted(
         accept_omitted_outputs=["reference_output"],
         **options,
     )
+
+
+QUALIFIED_ONLY = "--qualified-only"
+STRICT = [{"rust_qualified_only": True}, {"rust_extra_args": [QUALIFIED_ONLY]}]
+
+
+@pytest.mark.parametrize("help_text", [V06, V061])
+@pytest.mark.parametrize("strict", STRICT)
+def test_strict_check_and_solve_agree(source, tmp_path, monkeypatch, help_text, strict):
+    """0.6.0 rejects the flag and is strict without it; 0.6.1 needs it on both commands."""
+    cli = FakeCli(help_text=help_text)
+    _install(monkeypatch, tmp_path, cli)
+
+    result = _compute(source, tmp_path, **strict)
+
+    assert result, result.failure_reason
+    for command in ("capabilities", "solve"):
+        assert cli.argv(command).count(QUALIFIED_ONLY) == (help_text == V061), command
+    options = result.execution_details["engine_options"]
+    assert options["qualified_only"] is True
+    assert (QUALIFIED_ONLY in options.get("arguments", [])) == (help_text == V061)
+
+
+@pytest.mark.parametrize("help_text", [V06, V061])
+@pytest.mark.parametrize("strict", STRICT)
+def test_strict_run_refuses_an_uncompared_feature_before_solving(
+    source, tmp_path, monkeypatch, help_text, strict
+):
+    cli = FakeCli(help_text=help_text, uncompared=["event.wind"])
+    _install(monkeypatch, tmp_path, cli)
+
+    result = _compute(source, tmp_path, **strict)
+
+    assert not result
+    details = result.execution_details
+    assert (details["status"], details["failure_stage"]) == ("refused", "capabilities")
+    assert not any(argv[1] == "solve" for argv in cli.calls)
+
+
+def test_unreadable_help_never_drops_the_strict_request(source, tmp_path, monkeypatch):
+    cli = FakeCli(help_text="")
+    _install(monkeypatch, tmp_path, cli)
+    result = _compute(source, tmp_path, rust_qualified_only=True)
+    assert not result, "a build that may run with a warning must not do so unnoticed"
+    assert QUALIFIED_ONLY in cli.argv("capabilities")
+
+
+def test_run_with_warning_is_reported_and_logged(source, tmp_path, monkeypatch, caplog):
+    cli = FakeCli(help_text=V061, uncompared=["event.wind"], used=["plan.breach"])
+    _install(monkeypatch, tmp_path, cli)
+    monkeypatch.setattr(fu.logger, "propagate", True)
+
+    with caplog.at_level("WARNING", logger=fu.logger.name):
+        result = _compute(source, tmp_path)
+
+    assert result, result.failure_reason
+    warned = [{"key": "event.wind", "known": "event.wind was never compared"}]
+    for report in (result.execution_details, result.execution_details["capabilities"]):
+        assert report["run_with_warning"] == warned
+        assert report["unqualified_features_used"] == ["plan.breach", "event.wind"]
+    logged = [r.getMessage() for r in caplog.records if "event.wind" in r.getMessage()]
+    assert len(logged) == 1 and "never compared" in logged[0]
+
+
+@pytest.mark.parametrize("help_text", ["", V06, V061])
+def test_qualified_run_has_empty_lists(source, tmp_path, monkeypatch, help_text):
+    """No build prints an empty list; the result has both lists all the same."""
+    cli = FakeCli(help_text=help_text)
+    _install(monkeypatch, tmp_path, cli)
+    details = _compute(source, tmp_path).execution_details
+    for report in (details, details["capabilities"]):
+        assert report["run_with_warning"] == report["unqualified_features_used"] == []
+
+
+def test_check_bundle_refuses_like_the_solve(tmp_path, monkeypatch):
+    cli = FakeCli(help_text=V061, uncompared=["event.wind"])
+    _install(monkeypatch, tmp_path, cli)
+    check = fu.RasFastUnsteady.check_bundle
+    assert check("x.p01.tmp.hdf")["run_with_warning"][0]["key"] == "event.wind"
+    refused = check("x.p01.tmp.hdf", qualified_only=True)
+    assert refused["verdict"] == "refused" and refused["run_with_warning"] == []
+
+
+@pytest.mark.parametrize("pack", [False, True])
+@pytest.mark.parametrize("check_bundles", [True, False])
+def test_ensemble_reports_run_with_warning_for_each_plan(
+    bundles, tmp_path, monkeypatch, pack, check_bundles
+):
+    cli = FakeCli(help_text=V061, uncompared=["event.wind"])
+    _install(monkeypatch, tmp_path, cli)
+    sweep = RasCmdr.compute_ensemble_rust(
+        bundles,
+        tmp_path / "out",
+        check_bundles=check_bundles,
+        campaign_pack=tmp_path / "pack.h5" if pack else None,
+    )
+    assert sweep, sweep.execution_details_by_plan
+    for details in sweep.execution_details_by_plan.values():
+        assert [item["key"] for item in details["run_with_warning"]] == ["event.wind"]
+        assert details["unqualified_features_used"] == ["event.wind"]
+
+
+@pytest.mark.parametrize("help_text", [V06, V061])
+@pytest.mark.parametrize("uncompared", [(), ("event.wind",)])
+def test_strict_ensemble(bundles, tmp_path, monkeypatch, help_text, uncompared):
+    cli = FakeCli(help_text=help_text, uncompared=uncompared)
+    _install(monkeypatch, tmp_path, cli)
+    sweep = RasCmdr.compute_ensemble_rust(
+        bundles, tmp_path / "out", rust_qualified_only=True
+    )
+    solved = [argv for argv in cli.calls if argv[1] == "solve-ensemble"]
+    checks = [argv for argv in cli.calls if argv[1] == "capabilities"]
+    assert bool(sweep) is not bool(uncompared)
+    assert len(checks) == 3 and len(solved) == (not uncompared)
+    for argv in (*checks, *solved):
+        assert (QUALIFIED_ONLY in argv) == (help_text == V061)
+    for details in sweep.execution_details_by_plan.values():
+        assert details["status"] == ("refused" if uncompared else "completed")
+        assert details["engine_options"]["qualified_only"] is True
+
+
+@pytest.mark.integration
+def test_real_engine_strict_check_matches_its_solve(tmp_path):
+    """Contract test: any real build, 0.6.0 included, judges a plan alike in both commands."""
+    bundle = os.environ.get("RAS_FAST_UNSTEADY_ENSEMBLE_BUNDLE")
+    executable = os.environ.get("RAS_FAST_UNSTEADY_EXECUTABLE", "fast-unsteady")
+    if not bundle or not shutil.which(executable):
+        pytest.skip("Requires fast-unsteady and a 2D pre-solve bundle")
+    for strict in (None, True):
+        report = fu.RasFastUnsteady.check_bundle(
+            bundle, executable=executable, qualified_only=strict
+        )
+        sweep = fu.RasFastUnsteady.solve_ensemble(
+            {"a": bundle},
+            tmp_path / f"out-{strict}",
+            executable=executable,
+            check_bundles=False,
+            qualified_only=strict,
+            accept_omitted_outputs=fu.OMISSION_FAMILIES,
+        )
+        assert bool(sweep) is (report["verdict"] == "supported"), strict
+        details = sweep.execution_details_by_plan["a"]
+        if strict:
+            assert details["run_with_warning"] == []
+        elif sweep:
+            assert details["run_with_warning"] == report["run_with_warning"]
