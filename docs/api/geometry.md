@@ -1303,11 +1303,15 @@ with the other `GeomPreprocessor` methods above.
       show_source: false
       members:
         - get_base_mannings_n
+        - get_flow_roughness_factors
         - get_region_mannings_n
         - override_2d_mannings_n
+        - remove_flow_roughness_factors
         - remove_mannings_region
         - replace_base_mannings_n
+        - screen_flow_roughness_table
         - set_base_mannings_n
+        - set_flow_roughness_factors
         - set_mannings_region_polygons
         - set_region_mannings_n
 

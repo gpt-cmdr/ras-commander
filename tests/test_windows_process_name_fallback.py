@@ -27,6 +27,9 @@ class Process:
             "exe": r"C:\HEC\Ras.exe", "cwd": r"C:\Models",
         }
 
+    def as_dict(self, attrs):
+        return dict(self.info)
+
     def name(self):
         value = self.info["name"]
         if isinstance(value, Exception):
@@ -35,15 +38,21 @@ class Process:
 
 
 class Psutil:
+    NoSuchProcess = NoSuchProcess
+
     def __init__(self, process, fresh_times=(123.5, 123.5)):
         self.process = process
+        self.listed = False
         self.fresh_times = iter(fresh_times)
         self.fresh_calls = []
 
-    def process_iter(self, attrs):
-        return iter([self.process])
+    def pids(self):
+        return [self.process.pid]
 
     def Process(self, pid):
+        if not self.listed:  # the scan's own object; later ones are checks
+            self.listed = True
+            return self.process
         self.fresh_calls.append(pid)
         value = next(self.fresh_times)
         if isinstance(value, Exception):
@@ -74,20 +83,43 @@ def test_os_name_classifies_non_ras_with_stable_identity_without_pid_allowlist(s
 
 def test_os_recovered_ras_name_remains_in_inventory(snapshot, monkeypatch):
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
-    result = inspection.scan_ras_processes(psutil_module=Psutil(Process()))
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, 123.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert result.complete
     assert [(item.pid, item.name, item.create_time) for item in result.processes] == [
         (43210, "Ras.exe", 123.5)
     ]
 
 
+def test_recovered_ras_process_that_exits_after_its_details_are_read_is_skipped(
+    snapshot, monkeypatch
+):
+    monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, NoSuchProcess("exited")))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert result.complete and not result.processes
+
+
+@pytest.mark.parametrize("last", [124.5, AccessDenied("denied")])
+def test_recovered_ras_name_needs_the_same_process_after_reading_details(
+    snapshot, monkeypatch, last
+):
+    monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
+    psutil = Psutil(Process(), fresh_times=(123.5, 123.5, last))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert not result.complete and not result.processes
+    assert result.query_errors[0].operation == "normalize_process_metadata"
+
+
 def test_recovered_ras_name_does_not_bypass_required_metadata(snapshot, monkeypatch):
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", lambda pid: "Ras.exe")
     process = Process()
     process.info["cmdline"] = []
-    result = inspection.scan_ras_processes(psutil_module=Psutil(process))
+    psutil = Psutil(process, fresh_times=(123.5, 123.5, 123.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert not result.complete and not result.processes
     assert result.query_errors[0].operation == "normalize_process_metadata"
+    assert "command line" in result.query_errors[0].detail
 
 
 @pytest.mark.parametrize("fresh_times, expected_snapshots", [
@@ -107,6 +139,15 @@ def test_reuse_or_unavailable_fresh_identity_fails_closed(snapshot, fresh_times,
 def test_unavailable_original_identity_is_not_skipped(snapshot, created):
     result = inspection.scan_ras_processes(psutil_module=Psutil(Process(created=created)))
     assert not result.complete and not result.processes
+    assert not snapshot
+
+
+def test_nameless_process_that_exits_during_the_scan_is_skipped(snapshot):
+    process = Process()
+    process.as_dict = lambda attrs: (_ for _ in ()).throw(NoSuchProcess("exited"))
+    psutil = Psutil(process, fresh_times=())
+    result = inspection.scan_ras_processes(psutil_module=psutil)
+    assert result.complete and not result.processes
     assert not snapshot
 
 
@@ -165,7 +206,8 @@ def test_recovered_identity_must_match_final_ras_metadata(snapshot, monkeypatch)
         return "Ras.exe"
 
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", recover)
-    result = inspection.scan_ras_processes(psutil_module=Psutil(process))
+    psutil = Psutil(process, fresh_times=(123.5, 123.5, 124.5))
+    result = inspection.scan_ras_processes(psutil_module=psutil)
     assert not result.complete and not result.processes
     assert "identity changed" in result.query_errors[0].detail
 

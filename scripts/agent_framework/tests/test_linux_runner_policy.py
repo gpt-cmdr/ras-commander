@@ -1,4 +1,4 @@
-"""Linux release jobs must remain local and preserve protected PyPI publishing."""
+"""Linux jobs must use free standard runners and preserve protected PyPI publishing."""
 
 import re
 import unittest
@@ -8,28 +8,39 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class LinuxRunnerPolicyTests(unittest.TestCase):
-    def test_no_hosted_linux_routes(self):
+    def test_policy_allows_hosted_runners_only_for_public_repositories(self):
+        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        policy = text.split("## GitHub Actions runner policy", 1)[1].split("\n## ", 1)[0]
+        policy = " ".join(policy.split())
+        for required in (
+            "The change applies to public repositories only.",
+            "In a private repository, every Linux and Windows job stays on CLB self-hosted runners.",
+            "Never use larger GitHub-hosted runners.",
+            "Keep hosted macOS qualification manual and approval-gated.",
+        ):
+            self.assertIn(required, policy)
+
+    def test_only_free_standard_hosted_routes(self):
+        standard = ("ubuntu-latest", "ubuntu-24.04", "windows-latest")
+        macos = {"fast-hdf-macos.yml", "native-dss-macos.yml"}
         for workflow in (ROOT / ".github/workflows").glob("*.yml"):
             text = workflow.read_text(encoding="utf-8")
-            self.assertNotRegex(text, r"(?i)ubuntu-(latest|[0-9])", workflow.name)
-            for route in re.findall(r"(?m)^    runs-on: (.+)$", text):
+            allowed = ("macos-15", "macos-15-intel") if workflow.name in macos else standard
+            routes = re.findall(r"(?m)^    runs-on: (.+)$", text)
+            self.assertTrue(routes, workflow.name)
+            for route in routes:
                 self.assertTrue(
-                    "self-hosted" in route
-                    or route == "${{ fromJSON(matrix.self_hosted) }}"
-                    or (workflow.name == "fast-hdf-macos.yml" and route == "macos-15")
-                    or (workflow.name == "native-dss-macos.yml" and route == "${{ matrix.runner }}"),
+                    route in allowed or route == "${{ matrix.runner }}" or "self-hosted" in route,
                     (workflow.name, route),
                 )
-            for runner in re.findall(r"(?m)^\s+- runner: (.+)$", text):
-                self.assertIn(runner, ("macos-15", "macos-15-intel"), workflow.name)
-            for mapping in re.findall(r"(?m)^\s+self_hosted: '([^']+)'$", text):
-                self.assertIn("self-hosted", mapping, workflow.name)
+            for runner in re.findall(r"(?m)^\s+(?:- )?runner: (.+)$", text):
+                self.assertIn(runner, allowed, workflow.name)
 
     def test_publish_uses_environment_token_and_approval_without_docker(self):
         text = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
         publish = text.split("\n  publish:\n", 1)[1]
         for required in (
-            'runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]',
+            "runs-on: ubuntu-latest",
             "needs: validate",
             "name: pypi",
             "vars.PUBLISH_PYPI == 'true'",

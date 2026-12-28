@@ -55,6 +55,13 @@ REQUESTS = {
         "Connections",
         "1",
     ),
+    "encroachment_output": (
+        "unsteady_encroachment_results",
+        "plan_hdf",
+        "p04.tmp.hdf",
+        "Plan Data/Encroachments",
+        "present",
+    ),
     "restart_write": (
         "restart_file_at_time",
         "boundary_sidecar",
@@ -77,6 +84,19 @@ REQUESTS = {
         "HDF Additional Output Variables",
         "Cell Velocity",
     ),
+}
+#: Every ``FAMILY_*`` constant of the engine's ``omitted_outputs.rs``, on its main
+#: branch and on the open branches that add one (``--dss-by-host``), 2026-12-26.
+ENGINE_FAMILIES = {
+    "restart_write",
+    "dss_output",
+    "dss_calibrated_roughness",
+    "write_detailed",
+    "computation_level_output",
+    "hdf_additional_output",
+    "connection_output",
+    "encroachment_output",
+    "reference_output",
 }
 PLAN_TEXT_FAMILIES = ("write_detailed", "computation_level_output")
 
@@ -276,6 +296,11 @@ def _run(ras, tmp_path, accept=None, dest="run"):
 
 def _published(ras, tmp_path):
     return (tmp_path / "run" / f"{ras.project_name}.p{PLAN}.hdf").is_file()
+
+
+def test_every_engine_omission_family_is_known_and_covered():
+    assert set(fu.OMISSION_FAMILIES) == ENGINE_FAMILIES == set(REQUESTS)
+    assert len(fu.OMISSION_FAMILIES) == len(ENGINE_FAMILIES)
 
 
 def test_exit_0_without_record_is_success(source, tmp_path, monkeypatch):
@@ -592,7 +617,9 @@ def test_native_chippewa_reference_point_omission(tmp_path):
     candidate = tmp_path / "chippewa.p02.hdf"
     solve = fu._cli_json(
         [executable, "solve", plan_hdf, "--x", "x01", "--out", candidate],
-        os.environ, 180, "fast-unsteady-solve/v1", ok_codes=fu._WRITTEN_EXIT_CODES,
+        # Engine 0.6 writes the series by default. 0 turns that off in every build.
+        {**os.environ, fu._WRITE_REFERENCE_OUTPUT: "0"},
+        180, "fast-unsteady-solve/v1", ok_codes=fu._WRITTEN_EXIT_CODES,
     )
     assert fu._exit_code(solve) == 4 and solve["solution"] == "computed"
     fu._verify_output(candidate)

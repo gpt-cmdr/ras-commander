@@ -21,6 +21,7 @@ from ras_commander import (
     RasProcessRecord,
 )
 from ras_commander._process_inspection import (
+    iter_named_process_details,
     match_plan_processes,
     normalize_windows_path_token,
     scan_ras_processes,
@@ -72,6 +73,12 @@ class FakeProcess:
         }.items():
             if field not in self.denied_fields:
                 self.info[field] = value
+        self._values = dict(self.info)
+
+    def as_dict(self, attrs):
+        if not self.running:
+            raise FakeNoSuchProcess(self.pid)
+        return {field: self._values.get(field) for field in attrs}
 
     def _read(self, field, value):
         if field in self.denied_fields:
@@ -119,19 +126,30 @@ class FakePsutil:
         self.processes = list(processes)
         self.snapshots = None if snapshots is None else list(snapshots)
         self.scan_index = 0
-        self.process_iter_calls = 0
+        self.scan_calls = 0
+        self.listed = []
 
-    def process_iter(self, attrs):
-        self.process_iter_calls += 1
-        assert attrs in (
-            ["pid", "name", "create_time", "cmdline", "exe", "cwd"],
-            ["pid", "name", "create_time", "cmdline"],
-        )
+    def _next_scan(self):
+        self.scan_calls += 1
         if self.snapshots is not None:
             index = min(self.scan_index, len(self.snapshots) - 1)
             self.scan_index += 1
-            return iter(self.snapshots[index])
-        return iter(process for process in self.processes if process.running)
+            return list(self.snapshots[index])
+        return [process for process in self.processes if process.running]
+
+    def process_iter(self, attrs):
+        assert attrs == ["pid", "name", "create_time", "cmdline"]
+        return iter(self._next_scan())
+
+    def pids(self):
+        self.listed = self._next_scan()
+        return [process.pid for process in self.listed]
+
+    def Process(self, pid):
+        for process in self.listed:
+            if process.pid == pid:
+                return process
+        raise FakeNoSuchProcess(pid)
 
     @staticmethod
     def wait_procs(processes, timeout):
@@ -254,6 +272,8 @@ def _patch_psutil(monkeypatch, fake_psutil):
     monkeypatch.setattr(cmdr_module, "_WINDOWS_PROCESS_CONTROL", True)
     real_psutil = importlib.import_module("psutil")
     monkeypatch.setattr(real_psutil, "process_iter", fake_psutil.process_iter)
+    monkeypatch.setattr(real_psutil, "pids", fake_psutil.pids)
+    monkeypatch.setattr(real_psutil, "Process", fake_psutil.Process)
     monkeypatch.setattr(real_psutil, "wait_procs", fake_psutil.wait_procs)
     monkeypatch.setattr(real_psutil, "AccessDenied", FakeAccessDenied)
     monkeypatch.setattr(real_psutil, "NoSuchProcess", FakeNoSuchProcess)
@@ -517,6 +537,197 @@ def test_strict_inventory_rejects_malformed_required_identity_metadata():
     assert result.processes == ()
     assert result.query_errors[0].operation == "normalize_process_metadata"
     assert result.query_errors[0].reason_code == "process_query_failed"
+
+
+def _allow_only_name(process):
+    read = process.as_dict
+
+    def as_dict(attrs):
+        assert set(attrs) <= {"pid", "name"}, "read details of an unrelated process"
+        return read(attrs)
+
+    process.as_dict = as_dict
+
+
+def test_inventory_reads_details_only_for_ras_processes():
+    ras = FakeProcess(10, "Ras.exe", ["Ras.exe"])
+    other = FakeProcess(11, "MsMpEng.exe", ["MsMpEng.exe"])
+    _allow_only_name(other)
+
+    result = scan_ras_processes(psutil_module=FakePsutil([ras, other]))
+
+    assert result.complete is True
+    assert [item.pid for item in result.processes] == [10]
+
+
+def test_inventory_skips_a_ras_process_that_exits_during_the_scan():
+    exited = FakeProcess(10, "Ras.exe", ["Ras.exe"])
+    exited.running = False
+    alive = FakeProcess(11, "Ras.exe", ["Ras.exe"])
+
+    result = scan_ras_processes(
+        psutil_module=FakePsutil(snapshots=[[exited, alive]])
+    )
+
+    assert result.complete is True
+    assert [item.pid for item in result.processes] == [11]
+
+
+def test_inventory_reports_unreadable_ras_details():
+    denied = FakeProcess(10, "Ras.exe", ["Ras.exe"], denied_fields={"create_time"})
+
+    result = scan_ras_processes(psutil_module=FakePsutil([denied]))
+
+    assert result.complete is False
+    assert result.processes == ()
+    assert result.query_errors[0].operation == "query_create_time"
+    assert result.query_errors[0].reason_code == "access_denied"
+
+
+def test_named_iteration_reads_details_only_for_matches():
+    match = FakeProcess(10, "RAS.EXE", ["Ras.exe"], create_time=5.0)
+    exited = FakeProcess(11, "Ras.exe", ["Ras.exe"])
+    exited.running = False
+    other = FakeProcess(12, "notepad.exe", ["notepad.exe"])
+    _allow_only_name(other)
+    lookalike = FakeProcess(14, "Ra\u017f.exe", ["Ra\u017f.exe"])
+    _allow_only_name(lookalike)
+    nameless = FakeProcess(13, None, [])
+    _allow_only_name(nameless)
+
+    found = list(
+        iter_named_process_details(
+            ["ras.exe"],
+            ["pid", "create_time"],
+            psutil_module=FakePsutil(snapshots=[[match, exited, other, lookalike, nameless]]),
+        )
+    )
+
+    assert found == [{"pid": 10, "create_time": 5.0}]
+
+
+def test_inventory_does_not_use_the_shared_psutil_process_cache(monkeypatch):
+    """Another thread can put a stale process object back at any time."""
+    psutil = importlib.import_module("psutil")
+    monkeypatch.setattr(
+        psutil, "process_iter", lambda *_args: pytest.fail("used the shared cache")
+    )
+
+    result = scan_ras_processes(psutil_module=psutil)
+
+    assert "enumerate_processes" not in {e.operation for e in result.query_errors}
+
+
+def test_inventory_finds_ras_process_that_reuses_a_known_pid():
+    fake = FakePsutil([FakeProcess(10, "notepad.exe", ["notepad.exe"])])
+    assert scan_ras_processes(psutil_module=fake).processes == ()
+
+    fake.processes = [FakeProcess(10, "Ras.exe", ["Ras.exe"], create_time=2.0)]
+    result = scan_ras_processes(psutil_module=fake)
+
+    assert [(item.pid, item.create_time) for item in result.processes] == [(10, 2.0)]
+
+
+class ReusedPidPsutil(FakePsutil):
+    """The PID's first process exits, and *later* takes the PID.
+
+    The first object reads *later*'s values from the field *switch* onwards,
+    as a psutil object that has not cached them would.
+    """
+
+    def __init__(self, first, later, *, switch):
+        super().__init__([first])
+        self.later = later
+        self.reused = False
+        read_first, read_later = first.as_dict, later.as_dict
+
+        def as_dict(attrs):
+            self.reused = self.reused or switch in attrs
+            return (read_later if self.reused else read_first)(attrs)
+
+        first.as_dict = as_dict
+
+    def Process(self, pid):
+        return self.later if self.reused else super().Process(pid)
+
+
+@pytest.mark.parametrize("switch", ["create_time", "cmdline"])
+def test_inventory_does_not_mix_two_processes_that_share_a_pid(switch):
+    result = scan_ras_processes(
+        psutil_module=ReusedPidPsutil(
+            FakeProcess(10, "Ras.exe", ["Ras.exe", "Fox.prj"], create_time=1.0),
+            FakeProcess(10, "notepad.exe", ["notepad.exe"], create_time=2.0),
+            switch=switch,
+        )
+    )
+
+    assert result.processes == ()
+    assert result.complete is False
+    assert result.query_errors[0].operation == "normalize_process_metadata"
+    assert "identity changed" in result.query_errors[0].detail
+
+
+def test_inventory_reads_one_process_when_another_ras_process_takes_the_pid():
+    result = scan_ras_processes(
+        psutil_module=ReusedPidPsutil(
+            FakeProcess(10, "Ras.exe", ["Ras.exe", "Old.prj"], create_time=1.0),
+            FakeProcess(10, "Ras.exe", ["Ras.exe", "New.prj"], create_time=2.0),
+            switch="create_time",
+        )
+    )
+
+    assert result.complete is True
+    assert [(item.create_time, item.command_line) for item in result.processes] == [
+        (2.0, ("Ras.exe", "New.prj"))
+    ]
+
+
+def test_inventory_settles_create_time_before_it_reads_other_details():
+    """A denied first read is retried, and the PID can change hands before that."""
+    first = FakeProcess(10, "Ras.exe", ["Ras.exe", "Old.prj"], create_time=1.0)
+    later = FakeProcess(10, "Ras.exe", ["Ras.exe", "New.prj"], create_time=2.0)
+    fake = FakePsutil([first])
+    read_first = first.as_dict
+
+    def as_dict(attrs):
+        values = read_first(attrs)
+        if "create_time" in values:
+            values["create_time"] = None  # psutil's value for a denied read
+        return values
+
+    def create_time():
+        fake.listed = [later]
+        first.as_dict = later.as_dict
+        return 2.0
+
+    first.as_dict = as_dict
+    first.create_time = create_time
+
+    result = scan_ras_processes(psutil_module=fake)
+
+    assert result.complete is True
+    assert [(item.create_time, item.command_line) for item in result.processes] == [
+        (2.0, ("Ras.exe", "New.prj"))
+    ]
+
+
+def test_inventory_skips_a_ras_process_that_exits_after_its_details_are_read():
+    launcher = FakeProcess(10, "Ras.exe", ["Ras.exe"])
+    fake = FakePsutil([launcher])
+    read = launcher.as_dict
+
+    def as_dict(attrs):
+        values = read(attrs)
+        if "cmdline" in attrs:
+            fake.listed = []
+        return values
+
+    launcher.as_dict = as_dict
+
+    result = scan_ras_processes(psutil_module=fake)
+
+    assert result.complete is True
+    assert result.processes == ()
 
 
 def test_strict_inventory_records_tracked_session_identity():
@@ -1760,4 +1971,4 @@ def test_cancel_exact_rejects_invalid_timeout_without_process_scan(
             timeout_seconds=timeout_seconds,
         )
 
-    assert fake.process_iter_calls == 0
+    assert fake.scan_calls == 0
