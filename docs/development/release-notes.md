@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Bridge section roughness is written in the layout that HEC-RAS reads.**
+  `GeomBridge.set_approach_sections()` wrote Manning's n as (station, n, 0) triplets, as in
+  cross-section records. HEC-RAS reads (station, n) pairs in a bridge's own sections, so it
+  assigned roughness to the wrong stations. Copying the adjacent cross sections of the
+  Singler Bridge example into the bridge raised the upstream water surface by 236.6 ft. With
+  pairs, the result matches the unmodified model to within 0.01 ft. The layout was
+  established with controlled HEC-RAS 7.0 runs. `get_approach_sections()` still reads files
+  written by an earlier version, and warns. Write the sections again to repair such files,
+  and rerun the affected plans.
 - **SA/2D connection culverts no longer exchange span and rise.**
   `GeomLateral.set_connection_culverts()` wrote span first, but HEC-RAS stores rise first.
   A box requested 8 ft wide and 6 ft high was built 6 ft wide and 8 ft high.
