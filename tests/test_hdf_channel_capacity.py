@@ -258,3 +258,41 @@ def test_compare_conditions_segment_classification() -> None:
 
     assert comparison["level_change"].tolist() == [1, 0, -3]
     assert comparison["classification"].tolist() == ["Improved", "No Change", "Degraded"]
+
+
+def test_determine_capacity_flags_sections_where_banks_differ() -> None:
+    # 400: banks differ but contain the same storm -> not flagged.
+    # 300: lower bank contains nothing, higher contains the 2-yr. Both are
+    #      Level 1, so a level comparison would miss it -> flagged.
+    # 200: lower bank is on the right and contains a smaller storm -> flagged.
+    # 100: level banks -> not flagged.
+    keys = {"River": ["R"] * 4, "Reach": ["A"] * 4, "RS": ["400", "300", "200", "100"]}
+    left = [10.0, 7.0, 10.0, 10.0]
+    right = [9.8, 8.5, 8.5, 10.0]
+    bank_df = pd.DataFrame({
+        **keys,
+        "left_bank_elev": left,
+        "right_bank_elev": right,
+        "controlling_bank_elev": [max(pair) for pair in zip(left, right)],
+        "Len Channel": [100.0] * 4,
+    })
+    wse_df = pd.DataFrame({
+        **keys, "50P": [8.0] * 4, "20P": [9.0] * 4, "10P": [11.0] * 4,
+    })
+    storms = ["50P", "20P", "10P"]
+
+    result = HdfChannelCapacity.determine_capacity(bank_df, wse_df, storm_order=storms)
+
+    assert result["last_contained_storm"].tolist() == ["20P", "50P", "20P", "20P"]
+    assert result["last_contained_storm_lower_bank"].tolist() == ["20P", "None", "50P", "20P"]
+    assert result["bank_capacity_differs"].tolist() == [False, True, True, False]
+
+    # The flag is advisory: capacity matches a run without the bank columns,
+    # and that run has no flag because the banks cannot be compared.
+    unflagged = HdfChannelCapacity.determine_capacity(
+        bank_df.drop(columns=["left_bank_elev", "right_bank_elev"]),
+        wse_df,
+        storm_order=storms,
+    )
+    assert result["capacity_level"].tolist() == unflagged["capacity_level"].tolist() == [2, 1, 2, 2]
+    assert "bank_capacity_differs" not in unflagged.columns

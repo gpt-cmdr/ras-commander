@@ -647,6 +647,14 @@ def test_blank_or_malformed_dss_path_is_left_alone(tmp_path, edit, dss_path):
     assert path.read_bytes() == before
 
 
+def test_blank_old_a_part_does_not_match_a_filled_a_part(tmp_path):
+    path = write(tmp_path, flow_block(location_1d("5000"), dss_path="/BASIN/B/C/D/E/F/"))
+    before = path.read_bytes()
+
+    assert RasUnsteady.update_dss_path_by_station(path, "5000", "NEW", old_a_part="") == 0
+    assert path.read_bytes() == before
+
+
 def test_old_a_part_filter_is_kept(tmp_path):
     path = write(tmp_path, flow_block(location_1d("5000"), dss_path="/BASIN/B/C/D/E/F/"))
     before = path.read_bytes()
@@ -799,15 +807,20 @@ def test_hec_example_paths(tmp_path, edit, old, new):
 
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize(
-    "old, new, first_name",
+    "old, new, official_parts, first_name",
     [
-        (PATH_1D, "//NEW/FLOW/01JAN2024/15MIN/RUN:R1/", "SUB_1"),
+        (PATH_1D, "//NEW/FLOW/01JAN2024/15MIN/RUN:R1/",
+         ["", "SUB_1", "FLOW", "01JAN2024", "15MIN", "RUN:R1"], "SUB_1"),
         ("/HR/605101_TROUT/FLOW/01JAN1988/1DAY/FORECAST/",
-         "/NEW/605101_TROUT/FLOW/01JAN1988/1DAY/FORECAST/", "HR"),
+         "/NEW/605101_TROUT/FLOW/01JAN1988/1DAY/FORECAST/",
+         ["HR", "605101_TROUT", "FLOW", "01JAN1988", "1DAY", "FORECAST"], "HR"),
     ],
 )
-def test_old_a_part_from_boundaries_df_matches(tmp_path, batch, old, new, first_name):
-    """Example notebook 312 passes boundaries_df's dss_part_a as old_a_part."""
+@pytest.mark.parametrize("old_from", ["dss_part_a", "first_name"])
+def test_old_a_part_from_boundaries_df_matches(
+    tmp_path, batch, old, new, official_parts, first_name, old_from
+):
+    """boundaries_df holds the official parts; its A-part or the first name is accepted."""
     path = write(tmp_path, flow_block(location_1d("5000"), dss_path=old))
     before = path.read_bytes()
     block = path.read_text().split("Boundary Location=", 1)[1]
@@ -820,10 +833,11 @@ def test_old_a_part_from_boundaries_df_matches(tmp_path, batch, old, new, first_
             )
         return RasUnsteady.update_dss_path_by_station(path, "5000", "NEW", old_a_part)
 
-    assert row["dss_part_a"] == first_name
+    assert [row[f"dss_part_{part}"] for part in "abcdef"] == official_parts
     assert edit("OTHER") == 0
+    assert edit("FLOW") == 0
     assert path.read_bytes() == before
-    assert edit(row["dss_part_a"]) == 1
+    assert edit(row["dss_part_a"] if old_from == "dss_part_a" else first_name) == 1
     assert changed_lines(before, path.read_bytes()) == [(9, f"DSS Path={old}", f"DSS Path={new}")]
 
 
