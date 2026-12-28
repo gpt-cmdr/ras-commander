@@ -65,6 +65,7 @@ from ..ExecutionArtifacts import (
     finalize_plan_execution_artifacts,
 )
 from ..RasUtils import RasUtils
+from .._single_plan_project import settle_copied_project
 from .Utils import clear_staged_plan_execution_artifacts
 from ..fast_hdf import release_native_sessions
 
@@ -589,6 +590,9 @@ def execute_docker_plan(
             elif item.is_dir():
                 shutil.copytree(item, local_input_staging / item.name, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
 
+        if getattr(ras_obj, "prj_file", None):
+            settle_copied_project(ras_obj.prj_file, local_input_staging)
+
         clear_staged_plan_execution_artifacts(
             local_input_staging,
             plan_number,
@@ -953,6 +957,9 @@ def execute_docker_plan_linux(
                     dirs_exist_ok=True,
                     ignore=RasUtils.ignore_windows_reserved,
                 )
+
+        if getattr(ras_obj, "prj_file", None):
+            settle_copied_project(ras_obj.prj_file, local_input_staging)
 
         clear_staged_plan_execution_artifacts(
             local_input_staging,

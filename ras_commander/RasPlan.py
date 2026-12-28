@@ -100,6 +100,7 @@ from .LoggingConfig import get_logger
 from .fast_hdf import release_native_sessions
 from .Decorators import log_call
 from ._ras_text import _replace_ras_bytes, _split_ras_records, _write_ras_text
+from ._single_plan_project import ensure_project_available
 
 logger = get_logger(__name__)
 
@@ -1486,6 +1487,8 @@ class RasPlan:
                 f"Plan title must be 32 characters or less. "
                 f"Got {len(new_title)} characters: '{new_title}'"
             )
+
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
 
         # Update plan entries without reinitializing the entire project
         ras_obj.plan_df = ras_obj.get_prj_entries('Plan')
@@ -5775,6 +5778,8 @@ class RasPlan:
                 f"Got {len(new_title)} characters: '{new_title}'"
             )
 
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
+
         # Refresh the relevant DataFrame
         setattr(ras_obj, df_attr, ras_obj.get_prj_entries(component_type))
         df = getattr(ras_obj, df_attr)
@@ -5878,6 +5883,8 @@ class RasPlan:
         ras_obj.check_initialized()
         component_number = RasUtils.normalize_ras_number(component_number)
 
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
+
         # Refresh and verify existence
         if component_type in ('Flow', 'Unsteady', 'Geom'):
             if component_type == 'Geom':
@@ -5974,6 +5981,8 @@ class RasPlan:
         ras_obj.check_initialized()
         old_number = RasUtils.normalize_ras_number(old_number)
         new_number = RasUtils.normalize_ras_number(new_number)
+
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
 
         # Refresh and verify
         if component_type == 'Geom':
@@ -6125,6 +6134,8 @@ class RasPlan:
         ras_obj.check_initialized()
         plan_number = RasUtils.normalize_ras_number(plan_number)
 
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
+
         # Verify plan exists
         ras_obj.plan_df = ras_obj.get_plan_entries()
         if plan_number not in ras_obj.plan_df['plan_number'].values:
@@ -6201,6 +6212,8 @@ class RasPlan:
         ras_obj.check_initialized()
         old_number = RasUtils.normalize_ras_number(old_number)
         new_number = RasUtils.normalize_ras_number(new_number)
+
+        ensure_project_available(ras_obj.prj_file)  # before any file changes
 
         # Verify old exists, new doesn't
         ras_obj.plan_df = ras_obj.get_plan_entries()
