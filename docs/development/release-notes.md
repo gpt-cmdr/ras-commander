@@ -21,6 +21,69 @@ alone does not identify a development checkout.
   restores the original file. See
   [HEC-RAS 7.0.2 single-plan execution](../user-guide/plan-execution.md#hec-ras-702-single-plan-execution).
 
+- **`results_df` shows which HEC-RAS version ran a plan.** `ras_version` comes from the plan
+  file, which can name an older version. The new column `hdf_file_version` gives the version
+  that wrote the result HDF, such as `HEC-RAS 7.0 April 2026`.
+- **Map layer checks no longer pass without checking.** `RasMap.check_land_cover_layer()`
+  passed for any name, and said that the check was not implemented.
+  `check_terrain_layer()` only looked for the name. Both now fail if the layer is not in the
+  `.rasmap` file or if its data file is missing. They do not check the contents of the file,
+  and their message says so.
+- **Raster resolution is reported in the units of the raster.** `check_raster_metadata()`
+  called every cell size meters, so a 200 ft raster was reported as 200 meters. The size is
+  now converted before it is compared with `max_resolution`. A raster in degrees or without
+  a coordinate system is not compared, and gives a warning.
+- **DSS pathname checks no longer warn about letter case.** HEC-DSS ignores case in
+  pathnames, and version 7 files hold `01JAN2020/1HOUR` as `01Jan2020/1Hour`.
+  `RasDss.check_pathname_exists()` reported this as a warning for most valid pathnames.
+- **Channel capacity results show where the two banks disagree.**
+  `HdfChannelCapacity.determine_capacity()` measures capacity against the higher bank
+  station, because one bank station can be artificially low at a confluence. Where the lower
+  bank is real, that overstates capacity. If left and right bank elevations are present, the
+  result has two new columns. `last_contained_storm_lower_bank` gives the result at the lower
+  bank, and `bank_capacity_differs` marks sections where the two differ. Review the marked
+  sections. Capacity levels do not change.
+- **Opening HEC-RAS from the GUI tools opens the project again.** When the project path had no
+  space, HEC-RAS started without a project, because it accepts the path only in quotes. RAS
+  Mapper then had no geometry, and the layer workflows stopped with "Could not find RASMapper
+  tree node". The path is now always in quotes.
+- **RasCheck compares neighbouring cross sections, and profiles in order of severity.** The
+  cross-section, Manning's n and floodway checks sorted river stations as text. Where
+  stations differ in length, such as `99452.75` and `138154.4`, a check of two neighbouring
+  sections compared distant ones. Stations are now sorted as numbers. Checks of the starting
+  floodway surcharge could use the wrong downstream section for the same reason.
+    - Profile checks assumed that the most severe profile was listed first. They now order
+      profiles by the return period or exceedance percentage in the names, or by median
+      discharge if a name gives neither.
+    - The floodway was compared with the first profile listed. It is now compared with the
+      profile whose discharge is closest to its own.
+
+    Message counts from earlier versions are not comparable. Run RasCheck again on models
+    that were checked before.
+- **Bridge section roughness is written in the layout that HEC-RAS reads.**
+  `GeomBridge.set_approach_sections()` wrote Manning's n as (station, n, 0) triplets, as in
+  cross-section records. HEC-RAS reads (station, n) pairs in a bridge's own sections, so it
+  assigned roughness to the wrong stations. Copying the adjacent cross sections of the
+  Singler Bridge example into the bridge raised the upstream water surface by 236.6 ft. With
+  pairs, the result matches the unmodified model to within 0.01 ft. The layout was
+  established with controlled HEC-RAS 7.0 runs. `get_approach_sections()` still reads files
+  written by an earlier version, and warns. Write the sections again to repair such files,
+  and rerun the affected plans.
+- **SA/2D connection culverts no longer exchange span and rise.**
+  `GeomLateral.set_connection_culverts()` wrote span first, but HEC-RAS stores rise first.
+  A box requested 8 ft wide and 6 ft high was built 6 ft wide and 8 ft high.
+  `get_connection_culverts()` exchanged the reported values in the same way. All shapes
+  except circular were affected. Check connection culverts written with an earlier version,
+  write them again with the intended `Span` and `Rise`, and rerun the affected plans. Remove
+  any workaround that exchanged the values. `Rise` is now optional for circular and
+  semi-circular connection culverts.
+
+- **Semi-circular culverts are built at the requested width.** HEC-RAS stores the rise of a
+  semi-circle and doubles it to get the span. `GeomCulvert` and `GeomLateral` wrote the span
+  there, so a culvert requested with a span of 6 ft was built 12 ft wide. Reading one
+  reported half the real span. `Span` is now the full width and `Rise` is half of it. A
+  `Rise` that is not half of `Span` raises `ValueError`. Both corrections were confirmed
+  with HEC-RAS 7.0 geometry HDF files for all nine shapes.
 - **DSS date checks work with one date.** `RasDss.check_data_availability()` and
   `check_pathname()` compared the record with the expected dates only if both the start and
   the end were given. With one date, a record that was too short gave no warning. Each date is
