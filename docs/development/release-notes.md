@@ -134,6 +134,16 @@ alone does not identify a development checkout.
     - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
       cells wide may not be, which shifts the stream threshold.
 
+- **Flow Roughness Factors can be read, screened, and written.** `RasPlan` handles
+  1D curves in the plan file and `GeomLandCover` handles 2D calibration-region
+  curves in the geometry file, each through `get_flow_roughness_factors()`,
+  `set_flow_roughness_factors()`, `remove_flow_roughness_factors()` and
+  `screen_flow_roughness_table()`. Setters check the values as rounded to the
+  8-character fields that HEC-RAS stores, and warn about segments where steady
+  uniform flow has more than one discharge for a stage.
+  `HdfResultsPlan.get_calibration_region_timeseries()` reads calibration-region
+  output from a computed 2D plan. Notebook 239 shows the text-file methods.
+
 - **Portable execution receipts report reference-line repairs and the failure reason.**
   When `RasCmdr.compute_plan()` failed inside a Docker or Slurm executor, the receipt
   dropped its reason and guidance. `receipt.error` now holds that reason. For unsteady
