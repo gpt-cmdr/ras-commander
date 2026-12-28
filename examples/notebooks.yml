@@ -2195,6 +2195,7 @@ notebooks:
   - RasExamples.extract_project
   - RasHydroCompare.classify_match
   - RasHydroCompare.compare_hydrographs
+  - RasUnsteady.get_dss_boundaries
   - RasUnsteady.get_inline_hydrograph_boundaries
   - ras.boundaries_df
   - ras.plan_df
@@ -4132,7 +4133,13 @@ notebooks:
   est_runtime: null
   data_project: null
   functions_used:
+  - HdfResultsXsec.get_xsec_timeseries
+  - RasCmdr.compute_plan
   - RasExamples.extract_project
+  - RasPlan.update_simulation_date
+  - RasUnsteady.get_gate_openings
+  - RasUnsteady.set_gate_openings
+  - RasUnsteady.set_initial_conditions
   - ras.boundaries_df
   - ras.geom_df
   - ras.plan_df
@@ -4141,8 +4148,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 15
-  executed_cells: 15
+  code_cells: 14
+  executed_cells: 14
 - id: 914_historical_event_validation
   filename: 914_historical_event_validation.ipynb
   title: Historical AORC Event Diagnostic Comparison with USGS Stage

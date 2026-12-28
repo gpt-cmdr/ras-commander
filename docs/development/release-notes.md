@@ -9,6 +9,30 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **The gauge catalog no longer reports a failed USGS request as "no data".** A timeout was
+  recorded like a gauge without data, and the summary showed 0 failures. Failed requests are
+  now listed in `failed_downloads` in the summaries of `generate_gauge_catalog()` and
+  `update_gauge_catalog()`, and `check_data_availability()` returns the text in `error`.
+- **Gauges that started after the first day of the period are found.** The availability check
+  looked only at the first day, so such gauges were left without data. It now also looks at
+  the last day.
+- **Found gauges have latitude and longitude again.** `UsgsGaugeSpatial.find_gauges_in_project()`
+  documents `dec_lat_va` and `dec_long_va`, but the current USGS service returns only a point
+  geometry. The two columns are now filled from it. Without them, gauge matching stopped and
+  catalog distances were empty.
+
+- **USGS gauge distances are in meters.** `GaugeMatcher.match_gauge_to_cross_section()` and
+  `auto_match_gauges()` compared distances in project units with limits in meters. In a model
+  in feet, `distance_m` was in feet, and the search limit and quality grades were about 3.3
+  times too strict. Such models can now match more gauges and report better grades. Reduce
+  `max_distance_m` to keep the earlier limit. Both methods also accept coordinates that USGS
+  returns as text, which stopped them before.
+- **The gauge catalog gives the distance to the model.** `distance_to_project_km` was 0.0 for
+  every gauge, because nothing calculated it. It is now the distance to the model footprint:
+  0 inside it, and empty if it cannot be calculated. `upstream_downstream` is still `unknown`,
+  and the catalog README no longer shows it.
+- **The USGS marker for a missing value, -999999, is read as missing.** It could have been
+  taken for a discharge or stage.
 - **Subhourly inline rainfall in HEC-RAS 7.0, 7.0.1 and 7.0.2.** At some subhourly
   interval ends, these versions apply the next interval's rate one computation step early.
   The native total then differs from the written total. The written rainfall is correct and
