@@ -6,10 +6,9 @@ import pytest
 from ras_commander import RasExamples, RasMap
 from ras_commander.RasMapValidation import RasMapValidation
 
-rasterio = pytest.importorskip("rasterio")
-
 
 def _raster(path, crs, cell):
+    rasterio = pytest.importorskip("rasterio")
     from rasterio.transform import from_origin
 
     with rasterio.open(
@@ -85,3 +84,16 @@ def test_land_cover_layer_with_a_file_passes(tmp_path):
         encoding="utf-8",
     )
     assert RasMapValidation.check_land_cover_layer(rasmap, "LandCover").passed
+
+
+def test_terrain_without_type_and_with_an_environment_variable_passes(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAS_TEST_TERRAIN", str(tmp_path))
+    (tmp_path / "Terrain.hdf").write_bytes(b"")
+    rasmap = tmp_path / "project" / "Model.rasmap"
+    rasmap.parent.mkdir()
+    rasmap.write_text(
+        '<RASMapper><Terrains><Layer Name="Ground" '
+        'Filename="%RAS_TEST_TERRAIN%\\Terrain.hdf" /></Terrains></RASMapper>',
+        encoding="utf-8",
+    )
+    assert RasMapValidation.check_terrain_layer(rasmap, "Ground").passed

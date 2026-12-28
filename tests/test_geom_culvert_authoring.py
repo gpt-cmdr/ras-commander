@@ -278,6 +278,8 @@ def test_set_culverts_round_trips_all_taxonomy_shapes(tmp_path):
         assert culverts.loc[index, "Length"] == pytest.approx(records[index]["Length"])
         if "Rise" in records[index]:
             assert culverts.loc[index, "Rise"] == pytest.approx(records[index]["Rise"])
+        elif shape_code == GeomCulvert.SEMI_CIRCLE_SHAPE:
+            assert culverts.loc[index, "Rise"] == pytest.approx(records[index]["Span"] / 2)
         else:
             assert pd.isna(culverts.loc[index, "Rise"])
 
@@ -742,3 +744,59 @@ def test_box_culvert_dimensions_match_native_record_order(tmp_path, barrels):
     records = geom_file.read_text().splitlines()
     prefix = "Culvert=" if barrels == 1 else "Multiple Barrel Culv="
     assert any(line.startswith(prefix + "2,4,7,") for line in records)
+
+
+def _culvert_line(geom_file):
+    return next(
+        line for line in geom_file.read_text().splitlines()
+        if line.startswith(("Culvert=", "Multiple Barrel Culv="))
+    )
+
+
+# Expected fields come from HEC-RAS 7.0: records with these two leading
+# dimensions were written to a geometry HDF whose Rise and Span columns matched.
+@pytest.mark.parametrize("shape_code, span, rise, expected", [
+    (1, 3.0, None, "1,3,,"),
+    (2, 5.0, 3.0, "2,3,5,"),
+    (3, 5.0, 3.0, "3,3,5,"),
+    (4, 5.0, 3.0, "4,3,5,"),
+    (5, 5.0, 3.0, "5,3,5,"),
+    (6, 6.0, None, "6,3,,"),
+    (7, 20.0, 8.0, "7,8,20,"),
+    (8, 20.0, 9.0, "8,9,20,"),
+    (9, 28.0, 6.0, "9,6,28,"),
+])
+def test_writer_puts_rise_before_span(tmp_path, shape_code, span, rise, expected):
+    geom_file = _write_geometry(tmp_path)
+    record = _record_for_shape(shape_code, Span=span, Rise=rise)
+    GeomCulvert.set_culverts(geom_file, "Test River", "Reach 1", "100", record)
+    assert _culvert_line(geom_file).split("=", 1)[1].startswith(expected)
+    assert GeomCulvert.get_culverts(
+        geom_file, "Test River", "Reach 1", "100").loc[0, "Span"] == span
+
+
+def test_semi_circle_has_one_dimension(tmp_path):
+    geom_file = _write_geometry(tmp_path)
+    where = (geom_file, "Test River", "Reach 1", "100")
+    GeomCulvert.set_culverts(*where, _record_for_shape(6, Span=6.0))
+
+    GeomCulvert.set_culvert(*where, culvert_index=0, Span=8.0)
+    row = GeomCulvert.get_culverts(*where).loc[0]
+    assert (row["Span"], row["Rise"]) == (8, 4)
+
+    GeomCulvert.set_culvert(*where, culvert_index=0, Rise=5.0)
+    row = GeomCulvert.get_culverts(*where).loc[0]
+    assert (row["Span"], row["Rise"]) == (10, 5)
+
+    with pytest.raises(ValueError, match="half of Span"):
+        GeomCulvert.set_culverts(*where, _record_for_shape(6, Span=6.0, Rise=6.0))
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), ""])
+def test_semi_circle_update_without_a_rise_value_keeps_the_span(tmp_path, missing):
+    geom_file = _write_geometry(tmp_path)
+    where = (geom_file, "Test River", "Reach 1", "100")
+    GeomCulvert.set_culverts(*where, _record_for_shape(6, Span=6.0))
+    GeomCulvert.set_culvert(*where, culvert_index=0, Rise=missing)
+    row = GeomCulvert.get_culverts(*where).loc[0]
+    assert (row["Span"], row["Rise"]) == (6, 3)

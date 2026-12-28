@@ -38,10 +38,6 @@ _CULVERT_TAXONOMY_SHAPES = {
     int(shape["code"]): shape
     for shape in _CULVERT_TAXONOMY["shapes"]
 }
-_DIAMETER_SHAPES = frozenset(
-    code for code, shape in _CULVERT_TAXONOMY_SHAPES.items()
-    if shape["dimension_model"]["gui_mode"] == "diameter"
-)
 
 
 def _caller_stacklevel() -> int:
@@ -134,6 +130,10 @@ class GeomCulvert:
     MIN_IDENTICAL_BARRELS_PER_GROUP = int(
         GLOBAL_CONSTRAINTS["identical_barrels_per_group"]["minimum"]
     )
+
+    # Shapes that HEC-RAS stores with a single dimension.
+    CIRCULAR_SHAPE = 1
+    SEMI_CIRCLE_SHAPE = 6
 
     CULVERT_RECORD_PREFIXES = ("Culvert=", "Multiple Barrel Culv=")
     CULVERT_DETAIL_PREFIXES = (
@@ -486,6 +486,49 @@ class GeomCulvert:
         GeomCulvert._validate_taxonomy_chart_scale(normalized, shape_spec, index)
 
     @staticmethod
+    def _dimensions_from_record(
+        shape: Optional[int],
+        first: Optional[float],
+        second: Optional[float],
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Return (span, rise) from the two dimension fields of a culvert record.
+
+        HEC-RAS stores rise first and span second. A circular record stores the
+        diameter first and normally leaves the second field blank. A semi-circle
+        stores only its rise; HEC-RAS uses a span of twice that value and ignores
+        the second field.
+        """
+        if shape == GeomCulvert.CIRCULAR_SHAPE:
+            return first, second
+        if shape == GeomCulvert.SEMI_CIRCLE_SHAPE:
+            return (None if first is None else 2.0 * first), first
+        return second, first
+
+    @staticmethod
+    def _dimensions_to_record(
+        shape: int,
+        span: Optional[float],
+        rise: Optional[float],
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Return the two dimension fields of a culvert record, in file order.
+
+        Inverse of :meth:`_dimensions_from_record`.
+        """
+        if shape == GeomCulvert.CIRCULAR_SHAPE:
+            return span, rise
+        if shape == GeomCulvert.SEMI_CIRCLE_SHAPE:
+            if GeomCulvert._is_missing(span):
+                return rise, None
+            if not GeomCulvert._is_missing(rise) and abs(rise - span / 2.0) > 0.005 * span:
+                raise ValueError(
+                    f"Semi-Circle culvert has Span {span} and Rise {rise}. "
+                    "HEC-RAS stores one dimension for this shape, so Rise must be "
+                    "half of Span. Omit Rise to have it calculated."
+                )
+            return span / 2.0, None
+        return rise, span
+
+    @staticmethod
     def _format_value(value: Any) -> str:
         """Format a scalar for HEC-RAS comma-separated culvert records."""
         if GeomCulvert._is_missing(value):
@@ -785,13 +828,11 @@ class GeomCulvert:
         shape = GeomCulvert._parse_int(parts[0]) if len(parts) > 0 else None
         data['Shape'] = shape
         data['ShapeName'] = GeomCulvert.CULVERT_SHAPES.get(shape, f'Unknown ({shape})' if shape is not None else None)
-        first_dimension = GeomCulvert._parse_float(parts[1]) if len(parts) > 1 else None
-        second_dimension = GeomCulvert._parse_float(parts[2]) if len(parts) > 2 else None
-        if shape in _DIAMETER_SHAPES:
-            # The public Span field carries the diameter for these shapes.
-            data['Span'], data['Rise'] = first_dimension, second_dimension
-        else:
-            data['Rise'], data['Span'] = first_dimension, second_dimension
+        data['Span'], data['Rise'] = GeomCulvert._dimensions_from_record(
+            shape,
+            GeomCulvert._parse_float(parts[1]) if len(parts) > 1 else None,
+            GeomCulvert._parse_float(parts[2]) if len(parts) > 2 else None,
+        )
         data['Length'] = GeomCulvert._parse_float(parts[3]) if len(parts) > 3 else None
         data['ManningsN'] = GeomCulvert._parse_float(parts[4]) if len(parts) > 4 else None
         data['EntranceLoss'] = GeomCulvert._parse_float(parts[5]) if len(parts) > 5 else None
@@ -937,9 +978,8 @@ class GeomCulvert:
     def _format_culvert_record(record: Dict[str, Any]) -> List[str]:
         """Format a normalized culvert record into HEC-RAS geometry lines."""
         is_multiple = record['RecordType'] == 'Multiple Barrel Culv'
-        dimensions = (record['Span'], record['Rise'])
-        if record['Shape'] not in _DIAMETER_SHAPES:
-            dimensions = (record['Rise'], record['Span'])
+        dimensions = GeomCulvert._dimensions_to_record(
+            record['Shape'], record['Span'], record['Rise'])
 
         if is_multiple:
             fields = [
@@ -1040,7 +1080,7 @@ class GeomCulvert:
             - Shape: Shape code (1=Circular, 2=Box, etc.)
             - ShapeName: Human-readable shape name
             - Span: Inside width, or diameter for circular and semi-circular shapes (feet or meters)
-            - Rise: Inside height (feet or meters) for shapes defined by a span and rise
+            - Rise: Inside height (feet or meters); half of Span for semi-circular shapes
             - Length: Culvert length
             - ManningsN: Manning's roughness coefficient
             - EntranceLoss: Entrance loss coefficient (Ke)
@@ -1364,6 +1404,14 @@ class GeomCulvert:
             for deprecated in GeomCulvert.DEPRECATED_FIELD_NAMES:
                 merged_record.pop(deprecated, None)
             merged_record.update(update)
+            # A semi-circle stores one dimension. Drop the old value of the other
+            # one, so that changing Span or Rise alone does not conflict.
+            merged_shape = GeomCulvert._shape_code(merged_record.get('Shape'))
+            if merged_shape == GeomCulvert.SEMI_CIRCLE_SHAPE:
+                if GeomCulvert._is_missing(update.get('Rise')):
+                    merged_record['Rise'] = None
+                elif 'Span' not in update:
+                    merged_record['Span'] = 2.0 * float(update['Rise'])
             records[target_index] = merged_record
             action = 'updated'
 

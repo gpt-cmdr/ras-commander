@@ -461,6 +461,7 @@ class RasMapValidation:
     ) -> 'ValidationResult':
         """Check that a layer is in the .rasmap file and that its data file exists."""
         import xml.etree.ElementTree as ET
+        from ras_commander._land_classification_helper import resolve_rasmap_relative_path
         from ras_commander.RasValidation import ValidationResult, ValidationSeverity
 
         def failed(message, **details):
@@ -478,12 +479,16 @@ class RasMapValidation:
             layer.get("Name"): layer.get("Filename")
             for layer in root.iter("Layer") if layer.get("Type") in layer_types
         }
+        if label == "Terrain":
+            # Terrain registrations need no Type attribute
+            layers.update((layer.get("Name"), layer.get("Filename"))
+                          for layer in root.findall(".//Terrains/Layer"))
         if layer_name not in layers:
             return failed(f"{label} layer '{layer_name}' not found in rasmap", available=list(layers))
         filename = layers[layer_name]
         if not filename:
             return failed(f"{label} layer '{layer_name}' names no file in rasmap")
-        layer_file = rasmap_path.parent / filename.replace("\\", "/")
+        layer_file = resolve_rasmap_relative_path(rasmap_path.parent, filename)
         if not layer_file.is_file():
             return failed(f"{label} layer '{layer_name}' refers to a missing file: {filename}",
                           file=str(layer_file))
