@@ -676,6 +676,17 @@ def test_campaign_pack_replaces_the_result_files(
         )
 
 
+@pytest.mark.parametrize("name", ["storm-0.hdf", "Storm-12.HDF", "storm-0.hdf.tmp"])
+def test_campaign_pack_cannot_use_a_result_name(bundles, tmp_path, monkeypatch, name):
+    cli = FakeCli(help_text=V06)
+    _install(monkeypatch, tmp_path, cli)
+    # Another ensemble could be writing this file to its own output folder.
+    pack = tmp_path / "other" / name
+    with pytest.raises(ValueError, match="result name"):
+        fu.RasFastUnsteady.solve_ensemble(bundles, tmp_path / "out", campaign_pack=pack)
+    assert not pack.parent.exists() and not (tmp_path / "out").exists()
+
+
 def test_failed_plan_loses_the_campaign_pack(bundles, tmp_path, monkeypatch):
     cli = FakeCli(help_text=V06, storms={1: 3})
     _install(monkeypatch, tmp_path, cli)

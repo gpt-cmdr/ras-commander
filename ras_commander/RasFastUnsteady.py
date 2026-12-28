@@ -1095,7 +1095,8 @@ class RasFastUnsteady:
                 result has reached ``output_folder``.
             campaign_pack: New HDF5 file that takes the extrema of every plan
                 (``--campaign-pack``) instead of one result HDF for each. The
-                engine writes it only if every plan solves. With
+                engine writes it only if every plan solves. The name cannot be
+                ``storm-<k>.hdf``, which is kept for results. With
                 ``--cpu-workers``, also set ``writer_threads``.
             writer_threads: ``--writer-threads``, 1 to 16.
 
@@ -1129,6 +1130,10 @@ class RasFastUnsteady:
             raise TypeError("warmup_fork must be a bool or None")
         _bounded_int(writer_threads, "writer_threads", 1, 16)
         pack = _path_text(campaign_pack, "campaign_pack")
+        if pack and re.fullmatch(r"storm-\d+\.hdf.*", Path(pack).name, re.IGNORECASE):
+            # Ensembles ignore each other's locks on other names, so a pack with
+            # this name could be the result file of another run.
+            raise ValueError("campaign_pack cannot use a result name, storm-<k>.hdf")
         extra = list(_text_tuple(extra_args, "extra_args"))
         given = frozenset(extra)
         if given.intersection(_CAMPAIGN_PACK_FLAGS):
