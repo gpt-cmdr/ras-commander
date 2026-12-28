@@ -184,6 +184,16 @@ def test_in_place_run_refuses_to_publish_after_an_input_changed(
     assert after == before
 
 
+def test_in_place_publication_reports_the_time_of_each_phase(source, monkeypatch):
+    _fake_pipeline(monkeypatch)
+    details = _run(source).execution_details
+    timings = details["publication_timings"]
+    assert set(timings) == {
+        "process_gate", "input_check", "transaction", "results_refresh"
+    }
+    assert 0 <= sum(timings.values()) <= details["post_solve_seconds"]
+
+
 def test_in_place_publication_refreshes_plan_df(source, monkeypatch):
     _fake_pipeline(monkeypatch)
 
