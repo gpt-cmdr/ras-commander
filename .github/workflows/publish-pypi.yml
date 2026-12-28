@@ -29,7 +29,7 @@ name: Publish PyPI Release
 # (Use workflow from: the vX.Y.Z tag), or the `v*` tag deployment policy rejects `publish`.
 #
 # Pull requests that touch packaging run plan, build and validate as a dry run in a separate
-# workflow, packaging-dry-run.yml, which never publishes. That file has no hosted job, and this
+# workflow, packaging-dry-run.yml, which never publishes. That file has no publish job, and this
 # one has no pull_request trigger, so the runner of every pull-request job is statically
 # verifiable. The plan, build and validate jobs below are MIRRORED in packaging-dry-run.yml,
 # including their pull-request branches: change both files together. The only difference is
@@ -39,9 +39,8 @@ name: Publish PyPI Release
 # would). On a pull request the gate comes from the pull request itself, because the pull
 # request may be the change to the gate.
 #
-# Runners: every job runs on CLB self-hosted Linux (clb-ci-linux), including publish.
-# No GitHub-hosted Linux runners or fallbacks are permitted. Publishing uses
-# Twine directly, so the runner does not need Docker.
+# Runners: every job, including publish, runs on a standard GitHub-hosted Linux runner (see the
+# runner policy in AGENTS.md). Publishing uses Twine directly, without a Docker action.
 # https://pypi.org/help/#apitoken
 # https://docs.pypi.org/attestations/producing-attestations/
 
@@ -71,7 +70,7 @@ jobs:
     name: Resolve the release tag
     # build, validate and publish all need this job, so a skipped fork pull request skips them too.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       latest_tag: ${{ steps.resolve.outputs.latest_tag }}
@@ -102,7 +101,7 @@ jobs:
   build:
     name: Build distributions (${{ matrix.target }})
     needs: plan
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +148,7 @@ jobs:
   validate:
     name: Validate distributions (${{ matrix.target }})
     needs: [plan, build]
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -247,8 +246,8 @@ jobs:
     name: Publish to PyPI
     needs: validate
     if: ${{ vars.PUBLISH_PYPI == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'release') }}
-    # Required reviewers approve deployment before this local runner is requested.
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    # Required reviewers approve deployment before this runner is requested.
+    runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/project/ras-commander/

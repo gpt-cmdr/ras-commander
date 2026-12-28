@@ -87,6 +87,7 @@ from .RasCmdr import RasCmdr
 from .ComputeResults import (
     ComputeResult,
     ComputeParallelResult,
+    RustEnsembleResult,
 )
 from .RasMap import RasMap
 
@@ -488,7 +489,7 @@ __all__ = [
     'BoundaryStageOwnershipError', 'BoundarySelectorError',
     'BoundaryStaleEvidenceError', 'BoundaryFormatError',
     'BoundaryPublicationError', 'BoundaryPostPublicationError',
-    'ComputeResult', 'ComputeParallelResult', 'RasControlResult',
+    'ComputeResult', 'ComputeParallelResult', 'RustEnsembleResult', 'RasControlResult',
     'RasProcessRecord', 'RasProcessQueryError', 'RasProcessInventory',
     'PlanProcessInventory', 'PlanCancellationResult',
     'EvidenceState', 'EvidenceChannel', 'ObservationName',
