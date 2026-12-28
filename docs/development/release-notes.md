@@ -9,6 +9,10 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A repeated EnDMC download keeps its checksum record.**
+  `LouisianaEndmc.download_resource()` skips files already present, but replaced their
+  receipt entries and erased the earlier checksum result. It now keeps that result while the
+  size and ETag of the object are unchanged.
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,
