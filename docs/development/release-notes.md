@@ -17,7 +17,37 @@ alone does not identify a development checkout.
   withholds, it reads the start time as well. A process whose name shows that it is
   unrelated no longer makes the scan incomplete when its details cannot be read. The scan
   also no longer mixes up two processes when Windows gives one's process ID to the other.
-
+- **Rust runs report where the time after the solve goes.** `execution_details` now has
+  `post_solve_seconds`, and the seconds of each phase in `publication_timings`.
+- **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts
+  `rust_solver`, `rust_threads`, `rust_allow_unqualified_features`,
+  `rust_write_reference_output` and `rust_extra_args`. Runs without them use the same
+  command line as before.
+- **Storm ensembles.** `RasCmdr.compute_ensemble_rust()` and
+  `RasFastUnsteady.solve_ensemble()` solve several preprocessed plans on one mesh with
+  `fast-unsteady solve-ensemble`, and report the status of each plan.
+  `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
+  Each ensemble locks its output folder and campaign pack, so a second run started at
+  the same time cannot overwrite them.
+- **Support for fast-unsteady 0.6.** `compute_plan(engine="rust")` and
+  `compute_ensemble_rust()` accept `rust_linear_solver`, `rust_output_profile`,
+  `rust_slim_deflate_level`, `rust_shared_geometry`, `rust_mesh_cache` and
+  `rust_stage_dir`. Ensembles also accept `campaign_pack` and `writer_threads`. A run
+  without them sends the engine the same `solve` command as before.
+    - `compute_ensemble_rust()` reported every plan of a successful 0.6 run as failed,
+      because 0.6 prints the receipt of each plan only on request. RAS Commander now
+      requests it if the build can print it. Older builds still work.
+    - Engine 0.6 clusters storms by default, which runs the plans of an ensemble one
+      after another. `cluster_storms=False`, the default, now turns that off, and
+      `warmup_fork=False` turns off warm-up sharing.
+    - A plan with reference lines or points was refused unless you accepted their
+      omission, although 0.6 writes them by default.
+    - A run refuses a `rust_shared_geometry` file inside its `dest_folder`. With
+      `overwrite_dest=True` it would have deleted the file its result links to.
+    - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
+      it starts. It would have replaced the project's plan HDF with a compact one.
+- **`encroachment_output` is a known omitted output.** A Rust run of a plan with
+  encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was
