@@ -108,6 +108,8 @@ from .RasUtils import RasUtils
 from ._single_plan_project import (
     SinglePlanProjectError,
     SinglePlanProjectTransaction,
+    copy_project_folder,
+    ensure_project_available,
     single_plan_project_required,
 )
 
@@ -5264,7 +5266,10 @@ class RasCmdr:
                             raise ValueError(error_msg)
 
                     dest_folder.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(ras_obj.project_folder, dest_folder, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+                    copy_project_folder(
+                        ras_obj.project_folder, dest_folder, ras_obj.prj_file,
+                        dirs_exist_ok=True,
+                    )
                     logger.info("Copied project folder to destination: %s", dest_folder.name)
                     logger.debug(f"Copied project folder to destination path: {dest_folder}")
 
@@ -5382,6 +5387,19 @@ class RasCmdr:
                     )
                 else:
                     logger.debug(f"Plan {plan_number} needs execution: {reason}")
+
+            # Another launch may have reduced the project file to its own plan.
+            # Refuse here, before this run changes any file.
+            try:
+                ensure_project_available(compute_prj_path)
+            except SinglePlanProjectError as in_use_error:
+                _execution_details.update(
+                    failure_stage="single_plan_project_guard",
+                    failure_type=type(in_use_error).__name__,
+                    failure_detail=str(in_use_error),
+                )
+                logger.error("Plan %s not run: %s", plan_number, in_use_error)
+                raise
 
             if dest_folder is not None:
                 from .RasCurrency import RasCurrency
@@ -7181,7 +7199,10 @@ class RasCmdr:
                         logger.error(error_msg)
                         raise ValueError(error_msg)
                 dest_folder_path.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(project_folder, dest_folder_path, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(
+                    project_folder, dest_folder_path, ras_obj.prj_file,
+                    dirs_exist_ok=True,
+                )
                 logger.info("Copied project folder to destination: %s", dest_folder_path.name)
                 logger.debug(f"Copied project folder to destination path: {dest_folder_path}")
                 project_folder = dest_folder_path
@@ -7280,7 +7301,7 @@ class RasCmdr:
                     if not RasUtils.remove_with_retry(worker_folder, ras_object=None):
                         raise PermissionError(f"Unable to remove existing worker folder: {worker_folder}")
                     logger.debug(f"Removed existing worker folder: {worker_folder}")
-                shutil.copytree(project_folder, worker_folder, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(project_folder, worker_folder, ras_obj.prj_file)
                 logger.debug(f"Created worker folder {worker_id}: {worker_folder}")
 
                 try:
@@ -8147,7 +8168,7 @@ class RasCmdr:
                     raise ValueError(error_msg)
 
             try:
-                shutil.copytree(project_folder, compute_folder, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(project_folder, compute_folder, ras_obj.prj_file)
                 logger.info("Copied project folder to compute folder: %s", compute_folder.name)
                 logger.debug(f"Copied project folder to compute folder path: {compute_folder}")
             except Exception as e:
