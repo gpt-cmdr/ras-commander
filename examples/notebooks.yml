@@ -1905,6 +1905,7 @@ notebooks:
   - HdfResultsMesh.get_boundary_conditions_timeseries
   - HdfResultsMesh.get_mesh_summary_values
   - RasCmdr.compute_plan
+  - RasCurrency.check_plan_hdf_complete
   - RasEbfeModels.organize_salt_draw
   - RasPlan.add_hdf_output_variable
   - RasSubdomain.apply_breakouts

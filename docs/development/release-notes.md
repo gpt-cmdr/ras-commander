@@ -9,6 +9,10 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A repeated EnDMC download keeps its checksum record.**
+  `LouisianaEndmc.download_resource()` skips files already present, but replaced their
+  receipt entries and erased the earlier checksum result. It now keeps that result while the
+  size and ETag of the object are unchanged.
 - **`dss_part_a` to `dss_part_f` in `boundaries_df` are now the official DSS parts.** A
   blank part A was skipped, so for HEC-HMS paths such as `//SUBBASIN/FLOW/...` every value
   was one column to the left: the subbasin was in `dss_part_a`. It is now in `dss_part_b`,
