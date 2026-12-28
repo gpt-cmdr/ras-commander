@@ -2,22 +2,32 @@
 
 This file is the canonical shared instruction contract for repository-local coding agents.
 
-## GitHub Actions runner policy (user directive, 2026-11-16)
+## GitHub Actions runner policy (user directive, 2026-12-27)
 
-- Every Linux job runs on CLB self-hosted runners, including releases and publishing.
-  GitHub-hosted Linux runners are never used. There is no exception path.
-- Use CLB self-hosted runners for Windows checks as well. Never add hosted fallbacks
-  for forks, missing labels, unavailable capacity, or failures.
-- Local CLB self-hosted CI may run automatically on pushes and pull requests.
-- Only occasional macOS qualification CI may use GitHub-hosted runners, after the
-  user explicitly approves the specific run and scope. Describe the workflow,
-  runner type, expected runtime/cost, and job count before approval. Approval for
-  one run does not authorize retries, reruns, or subsequent runs.
-- Keep hosted macOS qualification manual and approval-gated. Do not add automatic
-  hosted execution on push, pull_request, schedules, or workflow chaining.
+This directive replaces the one of 2026-11-16, which allowed no GitHub-hosted Linux
+or Windows runners. The change applies to public repositories only.
+
+- In a public repository, standard CI, release and publishing jobs run on standard
+  GitHub-hosted runners (`ubuntu-latest`, `windows-latest`), which are free there.
+  This repository is public. Pin a version, such as `ubuntu-24.04`, for a job that
+  builds a shipped Linux binary.
+- In a private repository, every Linux and Windows job stays on CLB self-hosted
+  runners. Hosted minutes are billed there. Never add hosted fallbacks.
+- A job that needs CLB network storage, a GPU or an installed HEC-RAS stays on CLB
+  self-hosted runners in every repository. No workflow here has such a job. To add
+  one, list it in `SELF_HOSTED_JOBS` in `tests/test_ci_runner_routing.py`.
+- Never use larger GitHub-hosted runners. They are billed in public repositories too.
+- If this repository becomes private, move its jobs back to CLB self-hosted runners
+  first.
+- Pull requests from forks do not run these jobs. A maintainer runs the checks from
+  a branch in this repository.
+- Keep hosted macOS qualification manual and approval-gated. The user must explicitly
+  approve the specific run and scope. Describe the workflow, runner type, expected
+  runtime/cost, and job count before approval. Approval for one run does not authorize
+  retries, reruns, or subsequent runs. Do not add automatic hosted macOS execution on
+  push, pull_request, schedules, or workflow chaining.
 - A request to implement, test, commit, open a pull request, or release does not
   approve hosted macOS execution. Stop before an unapproved hosted macOS action.
-  User approval cannot authorize GitHub-hosted Linux jobs under this policy.
 
 ## Harness Loading
 

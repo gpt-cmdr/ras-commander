@@ -7,7 +7,7 @@ name: Native DSS engine (macOS, manual)
 # set to true (off by default), and only after the maintainer approves that specific
 # run. A dispatch with the default input skips the jobs. An approved run fails if
 # PyPI has no macOS wheel of the required release; it never builds the Rust source
-# distribution. Linux and Windows run in native-dss.yml on CLB's self-hosted runners.
+# distribution. Linux and Windows run in native-dss.yml.
 #
 # The job steps mirror native-dss.yml's default leg: keep the two files in sync.
 # They are separate files because the CI-runner policy check proves runners per
