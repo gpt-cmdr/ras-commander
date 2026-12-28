@@ -92,6 +92,7 @@ jobs:
           tests/test_store_map_native_cpu_limit.py
           tests/test_precipitation_boundary_authoring.py
           tests/test_precip_native_contract.py
+          tests/test_precip_subhourly_timing.py
           tests/test_rasunsteady_precipitation_contract.py
           tests/test_floodway_public_station_reader.py
           tests/test_floodway_native_contracts.py

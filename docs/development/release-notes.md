@@ -46,6 +46,26 @@ alone does not identify a development checkout.
   and the catalog README no longer shows it.
 - **The USGS marker for a missing value, -999999, is read as missing.** It could have been
   taken for a discharge or stage.
+- **Subhourly inline rainfall in HEC-RAS 7.0, 7.0.1 and 7.0.2.** At some subhourly
+  interval ends, these versions apply the next interval's rate one computation step early.
+  The native total then differs from the written total. The written rainfall is correct and
+  stays unchanged. `RasUnsteady.set_precipitation_hyetograph()` now warns when the
+  project's version and the table match the conditions shown in native runs. The new
+  `HdfResultsMesh.compare_precipitation_depths()` compares written and applied depths after
+  a run. See
+  [Subhourly rainfall](../user-guide/atlas14-precipitation.md#subhourly-rainfall-in-hec-ras-70-701-and-702)
+  and [issue 398](https://github.com/gpt-cmdr/ras-commander/issues/398).
+
+- **`RasPreprocess.preprocess_plan()` ends a launch that is alive but idle.** A HEC-RAS
+  7.0.2 launch in session 0 sat without CPU use, file changes or a window for more than an
+  hour, and the call kept waiting. It now fails with
+  `signal_source="native_process_stalled"` when its processes show no activity of any kind
+  for the new `stall_window` (default 1800 seconds; `None` turns the check off), and stops
+  only the processes it started. The error starts with `NATIVE_PROCESS_STALLED` and gives
+  the PIDs, session, CPU growth, last project write and thread states. This is not a time
+  limit: any activity, or a signal that cannot be read, restarts the window. See
+  [Stalled preprocessing](../user-guide/plan-execution.md#stalled-preprocessing).
+
 - **A second process no longer reports a valid plan as missing while HEC-RAS
   7.0.2 runs** ([#1064](https://github.com/gpt-cmdr/ras-commander/issues/1064)).
   During a launch on 7.0.2 or later, the `.prj` lists only the plan being run.

@@ -408,6 +408,9 @@ removed before v1.2.0:
   string `mesh_name`). The default GeoDataFrame is the **convenient** output; see
   [Geometry: convenient or fast](../native-hdf-engine.md#geometry-convenient-or-fast) and
   [Typed tables without geometry](../user-guide/hdf-data-extraction.md#typed-tables-without-geometry)
+- `compare_precipitation_depths(hdf_path, mesh_name=None, *, tolerance=0.001)` - Compare
+  inline 2D-area rainfall with the cumulative depth that HEC-RAS applied to every physical
+  cell. See [subhourly rainfall in HEC-RAS 7.0.x](../user-guide/atlas14-precipitation.md#subhourly-rainfall-in-hec-ras-70-701-and-702)
 - `get_mesh_max_depth(hdf_path)` - Maximum depth from stored HEC-RAS `Depth`
   when present, otherwise derived in memory from `Water Surface - Cells Minimum
   Elevation`
@@ -1669,6 +1672,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
       heading_level: 3
       show_source: false
       members:
+        - compare_precipitation_depths
         - export_depth_rasters_at_times
         - export_max_depth_raster
         - get_boundary_conditions_timeseries
