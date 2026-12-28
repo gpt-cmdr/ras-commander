@@ -2597,7 +2597,8 @@ class RasFim:
             max_working_mib: Horizontal array admission budget, not RSS.
             postprocess_reference: Write thresholded native depth/WSE LZW
                 products and time this postprocessing separately. Raw native
-                products are preserved. Defaults to True.
+                products are preserved. Off by default; the native-to-Rust
+                ratio is then withheld.
             native_performance: Optional native StoreMap execution policy.
                 Default preserves aggregate StoreAllMaps. Independent helpers
                 require a sole registered terrain; their requested policy is
