@@ -317,6 +317,21 @@ def _complete_preprocessing_evidence(
     return bool(evidence["passed"])
 
 
+def _reference_line_preflight(plan_path: Path, ras_executable: str) -> dict[str, Any]:
+    """Report 2D reference lines and warn when this runtime cannot repair them."""
+    from ..geom._reference_line_connectivity import (
+        geometry_text_has_2d_reference_lines,
+        reference_line_runtime_warning,
+    )
+
+    geom_text = plan_path.with_suffix(f".g{_geometry_number(plan_path)}")
+    present = geometry_text_has_2d_reference_lines(geom_text)
+    warning = reference_line_runtime_warning(ras_executable) if present else None
+    if warning:
+        logger.warning("%s", warning)
+    return {"two_d_lines_present": present, "warning": warning, "recovery": None}
+
+
 def _relative(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
@@ -1137,6 +1152,11 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     HEC-RAS raised during the run, when there are any.
     ``compute_diagnostics["ras_commander_version"]`` records the ras-commander
     version that ran the request.
+    ``compute_diagnostics["reference_lines"]`` (unsteady plans) says whether the
+    geometry text has 2D reference lines, gives a ``warning`` when the Wine
+    runtime cannot repair their face connectivity, and holds the ``recovery``
+    record from ``RasCmdr.compute_plan`` when a repair was needed. The warning
+    does not stop the run.
 
     When the request carries a ``stored_maps`` block, maps are generated only
     after the steady results pass hydraulic validation, by
@@ -1206,6 +1226,7 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
         "passed": False,
     }
     fresh_result_evidence = {"passed": False, "reason": "not-started"}
+    reference_line_evidence = None
 
     try:
         ras_object = RasPrj()
@@ -1248,6 +1269,10 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
                 f"plan {request.plan_number} is unsteady"
             )
 
+        if flow_type == "unsteady":
+            reference_line_evidence = _reference_line_preflight(
+                plan_path, request.ras_executable
+            )
         preprocessing_evidence, required_preprocess_outputs = _prepare_preprocessing(
             request.preprocess_policy, runtime_project, plan_path
         )
@@ -1278,6 +1303,10 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
             verify=True,
             max_runtime=float(request.timeout_seconds),
         )
+        if reference_line_evidence is not None:
+            reference_line_evidence["recovery"] = result.execution_details.get(
+                "reference_line_connectivity"
+            )
         preprocess_ok = _complete_preprocessing_evidence(
             preprocessing_evidence, required_preprocess_outputs, run_started_ns
         )
@@ -1330,7 +1359,7 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
             hydraulic_validated = bool(result_validation["passed"])
         compute_success = solver_verified and hydraulic_validated
         if not solver_verified:
-            error = getattr(result, "error", None) or diagnostics.get(
+            error = result.failure_reason or diagnostics.get(
                 "first_error_line"
             ) or "HEC-RAS compute did not pass HDF and compute-message validation"
         elif not hydraulic_validated:
@@ -1389,6 +1418,8 @@ def execute_request(request_path: Union[str, Path]) -> RasExecutionReceipt:
     diagnostics["preprocessing"] = preprocessing_evidence
     diagnostics["fresh_result"] = fresh_result_evidence
     diagnostics["plan"] = plan_evidence
+    if reference_line_evidence is not None:
+        diagnostics["reference_lines"] = reference_line_evidence
     diagnostics["ras_commander_version"] = _ras_commander_version()
     runtime_identity = os.environ.get(
         "RAS_COMMANDER_RUNTIME_CONTAINER_IDENTITY", request.container_identity
