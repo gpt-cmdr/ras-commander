@@ -43,6 +43,12 @@ from .Decorators import log_call
 from .LoggingConfig import get_logger
 from .RasBco import BcoMonitor
 from .RasDialogWatchdog import _blocking_form_reason, _start_launch_dialog_watchdog
+from ._native_stall import (
+    DEFAULT_STALL_WINDOW,
+    STALL_ERROR,
+    STALL_SIGNAL,
+    start_stall_check,
+)
 from ._time_budget import (
     as_limit,
     deadline_after,
@@ -212,6 +218,7 @@ class RasPreprocess:
         acknowledge_bridge_reprocess: bool = False,
         require_pre_solve: bool = False,
         pre_solve_stop: Literal["poll", "solver_create"] = "poll",
+        stall_window: Optional[float] = DEFAULT_STALL_WINDOW,
     ) -> PreprocessResult:
         """
         Preprocess a plan on Windows for Linux execution.
@@ -290,10 +297,11 @@ class RasPreprocess:
             ras_object (RasPrj, optional): Optional RasPrj instance. If None, uses global ras.
             max_wait: Optional maximum seconds to wait for preprocessing.
                 ``None`` (default) sets no time limit: the call waits until
-                HEC-RAS signals readiness, exits, or reports a blocking
-                error, because large models can legitimately preprocess
-                for hours. A positive number keeps the previous bounded
-                behavior; zero and negative values are rejected.
+                HEC-RAS signals readiness, exits, reports a blocking
+                error, or stalls (see ``stall_window``), because large
+                models can legitimately preprocess for hours. A positive
+                number keeps the previous bounded behavior; zero and
+                negative values are rejected.
             require_pre_solve: Require a readiness signal and fresh temporary
                 HDF, boundary, and geometry preprocessing files from this
                 launch. If HEC-RAS finishes first, return failure without
@@ -340,6 +348,17 @@ class RasPreprocess:
                 a failed result before launching HEC-RAS.
             require_dialog_watchdog: Raise ``RuntimeError`` before launching HEC-RAS
                 if the dialog watchdog cannot run (default False).
+            stall_window: Seconds without any activity after which a live
+                HEC-RAS launch counts as stalled (default 1800, 30 minutes).
+                This is not a time limit: a working run never reaches it.
+                For the whole window the processes of this launch must stay
+                the same, use at most 0.1% of one CPU core (0.05 s for short
+                windows), transfer at most 1 MiB and show no window, and no
+                file below the project folder may change. Activity, or a
+                signal that cannot be read, restarts the window. On a stall
+                the call stops only its own processes and fails with
+                ``signal_source="native_process_stalled"``. ``None`` turns
+                the check off. It is inactive under Wine.
 
         Returns:
             PreprocessResult: Result with success flag, file paths, and timing.
@@ -352,8 +371,9 @@ class RasPreprocess:
                 ``error`` starts with ``PROCESS_ENUMERATION_UNAVAILABLE``.
 
         Raises:
-            ValueError: Invalid options or ``pre_solve_stop="solver_create"``
-                outside Windows.
+            ValueError: Invalid options, including a ``stall_window`` that is
+                not positive, or ``pre_solve_stop="solver_create"`` outside
+                Windows.
 
         Note:
             Operational errors are captured in PreprocessResult.error.
@@ -385,6 +405,7 @@ class RasPreprocess:
                 "the bridge-reprocess notice is answered by the preprocessing "
                 "dialog watchdog"
             )
+        stall_window = validate_time_limit(stall_window, "stall_window")
         from ._landcover_association_guard import capture_for_plan, check_for_plan
 
         # Preprocessing can rebuild the geometry HDF; record its land-cover
@@ -407,6 +428,7 @@ class RasPreprocess:
                     precipitation_repair_timeout=precipitation_repair_timeout,
                     require_pre_solve=require_pre_solve,
                     pre_solve_stop=pre_solve_stop,
+                    stall_window=stall_window,
                     lifecycle=lifecycle,
                     cleanup=cleanup,
                     dialog_watchdog=dialog_watchdog,
@@ -481,6 +503,7 @@ class RasPreprocess:
         precipitation_repair_timeout: Optional[int] = None,
         require_pre_solve: bool = False,
         pre_solve_stop: Literal["poll", "solver_create"] = "poll",
+        stall_window: Optional[float] = DEFAULT_STALL_WINDOW,
         lifecycle: SinglePlanLaunchLifecycle,
         cleanup: ExitStack,
         dialog_watchdog: bool,
@@ -828,6 +851,35 @@ class RasPreprocess:
         logger.info("Starting HEC-RAS preprocessing for plan %s", plan_num)
         logger.debug("Command: %s", compute_command_line if stop_at_creation else cmd)
 
+        # Exact launch-owned processes seen by earlier successful
+        # inventories, so cleanup can still stop them if the process list
+        # later becomes unreadable.
+        known_owned: Dict[Tuple[int, float], object] = {}
+
+        def remember_owned(inventory) -> List[object]:
+            exact = [
+                (candidate, info) for candidate, info in inventory
+                if RasPreprocess._is_exact_preprocess_root(
+                    info, prj_file, plan_file, tmp_hdf, start_time,
+                )
+            ]
+            for candidate, info in exact:
+                known_owned[(int(info["pid"]), float(info["create_time"]))] = candidate
+            return [candidate for candidate, _info in exact]
+
+        def exact_roots() -> Optional[List[object]]:
+            inventory = RasPreprocess._preprocess_process_inventory()
+            return None if inventory is None else remember_owned(inventory)
+
+        def stall_check(process, executable=ras_exe):
+            return start_stall_check(
+                stall_window,
+                root_pid=process.pid,
+                started_at=start_time,
+                project_folder=project_folder,
+                executable=executable,
+                exact_roots=exact_roots,
+            )
 
         def launch_dialog_probe(process, *, direct_ras_launch=False):
             if watchdog is not None:
@@ -872,7 +924,9 @@ class RasPreprocess:
                 # Ras.exe itself is the launched process, so it is visible.
                 if launch_gate is not None:
                     launch_gate.release()
-                return launch_dialog_probe(process, direct_ras_launch=True)
+                dialog_condition = launch_dialog_probe(process, direct_ras_launch=True)
+                stalled = stall_check(process)
+                return lambda: dialog_condition() or stalled()
 
             def capture(deadline, cancelled=None):
                 nonlocal captured_states
@@ -941,20 +995,6 @@ class RasPreprocess:
                     elapsed_seconds=time.time() - start_time,
                 )
 
-            # Exact launch-owned processes seen by earlier successful
-            # inventories, so cleanup can still stop them if the process list
-            # later becomes unreadable.
-            known_owned: Dict[Tuple[int, float], object] = {}
-
-            def remember_owned(inventory) -> None:
-                for candidate, info in inventory:
-                    if RasPreprocess._is_exact_preprocess_root(
-                        info, prj_file, plan_file, tmp_hdf, start_time,
-                    ):
-                        known_owned[
-                            (int(info["pid"]), float(info["create_time"]))
-                        ] = candidate
-
             def stop_exact_residue():
                 return RasPreprocess._terminate_exact_preprocess_residue(
                     project_file=prj_file,
@@ -1002,6 +1042,7 @@ class RasPreprocess:
 
             lifecycle.prove_quiescent = _owned_launch_quiescent
             dialog_condition = launch_dialog_probe(process)
+            stalled = stall_check(process)
 
             gridded_stability_state: Dict[str, object] = {}
 
@@ -1011,7 +1052,7 @@ class RasPreprocess:
                     RasPreprocess._enumeration_failure_reason(
                         gridded_stability_state
                     )
-                )
+                ) or stalled()
 
             solver_started = lambda: RasPreprocess._unsteady_compute_started(
                 process.pid,
@@ -1101,14 +1142,18 @@ class RasPreprocess:
                 signal_source = "bco"
 
             if blocked_reason and blocked_reason.startswith(
-                RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE
+                (RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE, STALL_ERROR)
             ):
                 shutdown_confirmed, error = stop_exact_launch(blocked_reason)
                 return make_result(
                     success=False,
                     plan_number=plan_num,
                     geometry_number=geometry_number,
-                    signal_source=RasPreprocess._PROCESS_ENUMERATION_SIGNAL,
+                    signal_source=(
+                        STALL_SIGNAL
+                        if blocked_reason.startswith(STALL_ERROR)
+                        else RasPreprocess._PROCESS_ENUMERATION_SIGNAL
+                    ),
                     error=error,
                     shutdown_confirmed=shutdown_confirmed,
                     elapsed_seconds=time.time() - start_time,
@@ -1171,6 +1216,7 @@ class RasPreprocess:
                             RasPreprocess._enumeration_failure_reason(
                                 gridded_stability_state
                             )
+                            or stalled()
                         ),
                     )
                 )
@@ -1191,6 +1237,8 @@ class RasPreprocess:
                             if handoff_failure.startswith(
                                 RasPreprocess._PROCESS_ENUMERATION_UNAVAILABLE
                             )
+                            else STALL_SIGNAL
+                            if handoff_failure.startswith(STALL_ERROR)
                             else "launch_exited_without_handoff"
                         ),
                         error=error,
@@ -1453,6 +1501,7 @@ class RasPreprocess:
                     precipitation_mode=precipitation_mode,
                     max_attempts=int(precipitation_repair_attempts),
                     watchdog=watchdog,
+                    stall_check=stall_check,
                     timeout_seconds=(
                         max_wait
                         if precipitation_repair_timeout is None
@@ -1614,6 +1663,7 @@ class RasPreprocess:
         max_attempts: int,
         timeout_seconds: Optional[float],
         watchdog=None,
+        stall_check: Optional[Callable[..., Callable[[], Optional[str]]]] = None,
     ) -> Tuple[bool, List[Dict[str, Any]], List[str], Optional[str]]:
         """Re-run ``RasProcess.exe CompletePreProcess`` until Event Conditions validate.
 
@@ -1654,6 +1704,7 @@ class RasPreprocess:
                 working_dir=Path(project_folder),
                 timeout_seconds=timeout_seconds,
                 watchdog=watchdog,
+                stall_check=stall_check,
             )
             stop_reason = run["error"]
             _stopped, surviving = RasPreprocess._terminate_exact_preprocess_residue(
@@ -1708,6 +1759,7 @@ class RasPreprocess:
         working_dir: Path,
         timeout_seconds: Optional[float],
         watchdog=None,
+        stall_check: Optional[Callable[..., Callable[[], Optional[str]]]] = None,
     ) -> Dict[str, Any]:
         """Run one owned ``RasProcess.exe CompletePreProcess`` to completion.
 
@@ -1743,13 +1795,18 @@ class RasPreprocess:
             if watchdog is not None:
                 watchdog.add_pid(process.pid)
 
-            # None (no time limit) waits for the process exit or a blocking dialog.
+            stalled = (
+                stall_check(process, rasprocess) if stall_check else lambda: None
+            )
+            # None (no time limit) waits for the exit, a blocking dialog or a stall.
             deadline = deadline_after(
                 time.monotonic(),
                 None if timeout_seconds is None else max(float(timeout_seconds), 1.0),
             )
             while process.poll() is None:
-                blocked = RasPreprocess._detect_first_run_tcu_dialog(process.pid)
+                blocked = (
+                    RasPreprocess._detect_first_run_tcu_dialog(process.pid) or stalled()
+                )
                 if blocked and process.poll() is None:
                     RasPreprocess._terminate_process_tree(process)
                     result["error"] = blocked
