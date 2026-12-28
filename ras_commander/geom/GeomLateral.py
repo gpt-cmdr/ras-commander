@@ -60,6 +60,7 @@ from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from .GeomBridge import GeomBridge
 from .GeomCrossSection import GeomCrossSection
+from .GeomCulvert import GeomCulvert
 from .GeomNetwork import GeomNetwork
 from .GeomParser import GeomParser
 from .GeomStorage import GeomStorage
@@ -671,18 +672,14 @@ class GeomLateral:
                     if data["HasCulvert"] and culverts.empty:
                         reason = "CONNECTION_SPATIAL_EXTENT_UNVERIFIED"
                     for barrel in culverts.to_dict("records"):
-                        values = [
-                            barrel.get(k)
-                            for k in (
-                                "us_x",
-                                "us_y",
-                                "ds_x",
-                                "ds_y",
-                                "Span",
-                                "Rise",
-                                "Length",
-                            )
-                        ]
+                        fields = ["us_x", "us_y", "ds_x", "ds_y", "Span", "Length"]
+                        # These shapes store one dimension, so Rise may be blank.
+                        if barrel.get("Shape") not in (
+                            GeomCulvert.CIRCULAR_SHAPE,
+                            GeomCulvert.SEMI_CIRCLE_SHAPE,
+                        ):
+                            fields.append("Rise")
+                        values = [barrel.get(k) for k in fields]
                         if any(
                             v is None or not math.isfinite(v) for v in values
                         ) or any(v <= 0 for v in values[4:]):
@@ -1914,8 +1911,10 @@ class GeomLateral:
     # SA/2D connection culverts (Connection Culv=)
     # ------------------------------------------------------------------
     # Field order of a ``Connection Culv=`` record (mirrors the GUI):
-    #   Shape, Span, Rise, Length, ManningsN, EntranceLoss, ExitLoss, Chart,
+    #   Shape, Rise, Span, Length, ManningsN, EntranceLoss, ExitLoss, Chart,
     #   Scale, UpstreamInvert, DownstreamInvert, NumBarrels, Name, <flag>, <blank>
+    # A circular record holds the diameter, then a blank; a semi-circle holds its
+    # rise. See GeomCulvert._dimensions_from_record.
     # Followed by a fixed-width station line (one US/DS pair per barrel), then one
     # ``Conn Culvert Barrel=<id>,<name>,2`` + a fixed-width ``US_x US_y DS_x DS_y``
     # coordinate line per barrel, then ``Conn Culv Bottom n=`` and HTab lines.
@@ -2003,7 +2002,8 @@ class GeomLateral:
                 except (IndexError, ValueError):
                     return default
             shape = int(fnum(0)) if fnum(0) == fnum(0) else None
-            span, rise, length = fnum(1), fnum(2), fnum(3)
+            span, rise = GeomCulvert._dimensions_from_record(shape, fnum(1), fnum(2))
+            length = fnum(3)
             mann, ke, kex = fnum(4), fnum(5), fnum(6)
             chart, scale = int(fnum(7, 0)), int(fnum(8, 0))
             us_inv, ds_inv = fnum(9), fnum(10)
@@ -2092,6 +2092,10 @@ class GeomLateral:
                   ],
                 }
 
+                ``Span`` is the width and ``Rise`` the height. For a circular
+                culvert give the diameter as ``Span``; ``Rise`` is optional for
+                circular and semi-circular shapes.
+
                 If a barrel omits ``us_station``/``ds_station`` they default to the
                 arc-length projection of the barrel midpoint onto the connection line.
 
@@ -2132,7 +2136,16 @@ class GeomLateral:
                 raise ValueError(f"Culvert group {ci} ('{cv.get('Name','')}') has no barrels")
             shape = int(cv["Shape"])
             span = float(cv["Span"])
-            rise = float(cv["Rise"])
+            # Circular and semi-circular culverts have one dimension in the file,
+            # so Rise may be absent or NaN (as get_connection_culverts returns it).
+            rise = cv.get("Rise")
+            rise = None if rise is None or math.isnan(float(rise)) else float(rise)
+            if rise is None and shape not in (
+                    GeomCulvert.CIRCULAR_SHAPE, GeomCulvert.SEMI_CIRCLE_SHAPE):
+                raise ValueError(
+                    f"Culvert group {ci} ('{cv.get('Name', '')}') is missing Rise")
+            first_dim, second_dim = GeomCulvert._dimensions_to_record(shape, span, rise)
+            second_text = "" if second_dim is None else second_dim
             length = float(cv["Length"])
             mann = float(cv["ManningsN"])
             ke = float(cv.get("EntranceLoss", 0.5))
@@ -2147,7 +2160,7 @@ class GeomLateral:
 
             # record line (flag field is 0; trailing comma + empty field per HEC-RAS)
             new_lines.append(
-                f"Connection Culv={shape},{span},{rise},{length},{mann},{ke},{kex},"
+                f"Connection Culv={shape},{first_dim},{second_text},{length},{mann},{ke},{kex},"
                 f"{chart},{scale},{us_inv},{ds_inv}, {nbar} ,{name}, 0 ,\n")
 
             # station line (8-char fixed width, one US/DS pair per barrel)
