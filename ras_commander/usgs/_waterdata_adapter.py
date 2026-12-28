@@ -62,7 +62,8 @@ def _normalize(frame, site, code, statistic):
         raise ValueError("Water Data approval_status must explicitly be Approved or Provisional")
     result = pd.DataFrame({
         "datetime": pd.to_datetime(frame["time"], utc=True, errors="raise"),
-        column: pd.to_numeric(frame["value"], errors="raise"),
+        # -999999 is the USGS marker for a missing value, such as during ice cover.
+        column: pd.to_numeric(frame["value"], errors="raise").mask(lambda value: value == -999999),
         column + "_cd": frame["approval_status"].map({"Approved": "A", "Provisional": "P"}),
     })
     if result["datetime"].isna().any():

@@ -84,7 +84,7 @@
           "diameter_mode": {
             "name": "Span",
             "gui_label": "Diameter",
-            "validation": "positive diameter"
+            "validation": "positive diameter; Semi-Circle stores its rise here, half the span"
           }
         },
         {
@@ -202,7 +202,7 @@
           "diameter_mode": {
             "name": "Span",
             "gui_label": "Diameter",
-            "validation": "positive diameter"
+            "validation": "positive diameter; Semi-Circle stores its rise here, half the span"
           }
         },
         {

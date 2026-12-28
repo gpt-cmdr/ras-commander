@@ -58,9 +58,17 @@ not only against the shape, because scale IDs are reused across charts.
 Plain-text geometry stores culverts with two record families:
 
 ```text
-Culvert={shape},{span},{rise},{length},{mannings_n},{entrance_loss},{exit_loss},{chart_id},{scale_id},{upstream_invert},{upstream_station},{downstream_invert},{downstream_station},{name},{culvert_code},{auxiliary_integer}
-Multiple Barrel Culv={shape},{span},{rise},{length},{mannings_n},{entrance_loss},{exit_loss},{chart_id},{scale_id},{upstream_invert},{downstream_invert},{num_barrels},{name},{culvert_code},{auxiliary_integer}
+Culvert={shape},{rise},{span},{length},{mannings_n},{entrance_loss},{exit_loss},{chart_id},{scale_id},{upstream_invert},{upstream_station},{downstream_invert},{downstream_station},{name},{culvert_code},{auxiliary_integer}
+Multiple Barrel Culv={shape},{rise},{span},{length},{mannings_n},{entrance_loss},{exit_loss},{chart_id},{scale_id},{upstream_invert},{downstream_invert},{num_barrels},{name},{culvert_code},{auxiliary_integer}
 ```
+
+HEC-RAS stores rise before span. Two shapes store one dimension in the first
+field: a circular culvert stores its diameter, and a semi-circle stores its rise,
+which HEC-RAS doubles to get the span. `GeomCulvert` and the `GeomLateral`
+connection-culvert methods convert these to `Span` and `Rise`. SA/2D connections
+use the same two fields in `Connection Culv=` records. The order was confirmed for
+all nine shapes with HEC-RAS 7.0, from the `Rise` and `Span` columns of the
+geometry HDF.
 
 `Multiple Barrel Culv=` is followed by fixed-width upstream/downstream station
 pairs. `GeomCulvert` names fields 7 and 8 `ChartID` and `ScaleID`, and the

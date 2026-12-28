@@ -45,16 +45,16 @@ class CheckProfiles:
 
         Args:
             plan_hdf: Path to plan HDF file
-            profiles: List of profile names to compare (ordered by frequency,
-                      from lowest/most severe to highest/least severe)
+            profiles: List of profile names to compare, in any order
             thresholds: Custom ValidationThresholds (uses defaults if None)
 
         Returns:
             CheckResults with profiles check messages and summary DataFrame
 
         Notes:
-            - Profile ordering assumes profiles[0] is the most severe (e.g., 100yr)
-              and profiles[-1] is the least severe (e.g., 10yr)
+            - Profiles are ordered from most to least severe before comparison,
+              using the return period or exceedance percentage in their names, or
+              median discharge when a name states neither
             - Lower frequency (more severe) events should have:
               - Higher WSE
               - Higher discharge
@@ -99,6 +99,9 @@ class CheckProfiles:
             results.messages = messages
             results.profiles_summary = pd.DataFrame()
             return results
+
+        # Compare from most severe to least severe, whatever order was given
+        profiles = _utils.order_profiles_by_severity(profiles, steady_results)
 
         # Filter to only requested profiles
         steady_results = steady_results[steady_results['profile'].isin(profiles)]
