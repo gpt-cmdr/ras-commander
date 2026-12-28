@@ -250,7 +250,7 @@ END DECK/ROADWAY DATA
 ```
 Type RM Length L Ch R = 2 ,{rs},{lob_len},{ch_len},{rob_len}
 Bridge Culvert-{flags}
-Culvert={shape},{span},{rise},{length},{mannings_n},{entrance_loss},{exit_loss},{inlet_type},{outlet_type},{upstream_invert},{upstream_station},{downstream_invert},{downstream_station},{name},{culvert_code},{chart_number}
+Culvert={shape},{rise},{span},{length},{mannings_n},{entrance_loss},{exit_loss},{inlet_type},{outlet_type},{upstream_invert},{upstream_station},{downstream_invert},{downstream_station},{name},{culvert_code},{chart_number}
 Culvert Bottom n={bottom_n}
 Culvert Bottom Depth={bottom_depth}
 ```
@@ -258,10 +258,13 @@ Culvert Bottom Depth={bottom_depth}
 Multi-barrel culverts use a related header with station pairs on fixed-width continuation lines:
 
 ```
-Multiple Barrel Culv={shape},{span},{rise},{length},{mannings_n},{entrance_loss},{exit_loss},{inlet_type},{outlet_type},{upstream_invert},{downstream_invert},{num_barrels},{name},{culvert_code},{chart_number}
+Multiple Barrel Culv={shape},{rise},{span},{length},{mannings_n},{entrance_loss},{exit_loss},{inlet_type},{outlet_type},{upstream_invert},{downstream_invert},{num_barrels},{name},{culvert_code},{chart_number}
 {upstream_station_1}{downstream_station_1}{upstream_station_2}{downstream_station_2}...
 Culvert Bottom n={bottom_n}
 ```
+
+Circular culverts store the diameter in the first dimension field. Semi-circles store
+their rise there, and HEC-RAS uses a span of twice that value.
 
 **Shape Codes:**
 
