@@ -40,6 +40,7 @@ from ..RasUtils import RasUtils
 from .._single_plan_project import (
     SinglePlanProjectError,
     _write_file_atomically,
+    copy_project_folder,
     filter_project_declaration,
     single_plan_project_required,
 )
@@ -511,7 +512,10 @@ def execute_psexec_plan(
             plan_number,
             worker_temp_folder,
         )
-        shutil.copytree(project_folder, worker_project_path, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+        copy_project_folder(
+            project_folder, worker_project_path,
+            getattr(ras_obj, "prj_file", None), dirs_exist_ok=True,
+        )
 
         clear_worker_plan_hdf_artifacts(worker_project_path, plan_number, ras_obj)
         RasCurrency._warn_unreachable_staged_dss(

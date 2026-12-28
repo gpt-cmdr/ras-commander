@@ -46,6 +46,18 @@ alone does not identify a development checkout.
   and the catalog README no longer shows it.
 - **The USGS marker for a missing value, -999999, is read as missing.** It could have been
   taken for a discharge or stage.
+- **A second process no longer reports a valid plan as missing while HEC-RAS
+  7.0.2 runs** ([#1064](https://github.com/gpt-cmdr/ras-commander/issues/1064)).
+  During a launch on 7.0.2 or later, the `.prj` lists only the plan being run.
+  Another process then stopped with `Plan file not found`, and
+  `RasPlan.clone_plan()` could choose the number of a hidden plan.
+  `init_ras_project()` now lists every plan. A launch or a `.prj` edit in the
+  same folder stops before it changes a file, and the error names the running
+  plan. Copies made with `dest_folder=` or `compute_parallel()` during a run get
+  the full plan list. After a crashed run, the next launch or `.prj` edit
+  restores the original file. See
+  [HEC-RAS 7.0.2 single-plan execution](../user-guide/plan-execution.md#hec-ras-702-single-plan-execution).
+
 - **`results_df` shows which HEC-RAS version ran a plan.** `ras_version` comes from the plan
   file, which can name an older version. The new column `hdf_file_version` gives the version
   that wrote the result HDF, such as `HEC-RAS 7.0 April 2026`.
