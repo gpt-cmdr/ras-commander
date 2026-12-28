@@ -9,6 +9,21 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **SA/2D connection culverts no longer exchange span and rise.**
+  `GeomLateral.set_connection_culverts()` wrote span first, but HEC-RAS stores rise first.
+  A box requested 8 ft wide and 6 ft high was built 6 ft wide and 8 ft high.
+  `get_connection_culverts()` exchanged the reported values in the same way. All shapes
+  except circular were affected. Check connection culverts written with an earlier version,
+  write them again with the intended `Span` and `Rise`, and rerun the affected plans. Remove
+  any workaround that exchanged the values. `Rise` is now optional for circular and
+  semi-circular connection culverts.
+
+- **Semi-circular culverts are built at the requested width.** HEC-RAS stores the rise of a
+  semi-circle and doubles it to get the span. `GeomCulvert` and `GeomLateral` wrote the span
+  there, so a culvert requested with a span of 6 ft was built 12 ft wide. Reading one
+  reported half the real span. `Span` is now the full width and `Rise` is half of it. A
+  `Rise` that is not half of `Span` raises `ValueError`. Both corrections were confirmed
+  with HEC-RAS 7.0 geometry HDF files for all nine shapes.
 - **DSS date checks work with one date.** `RasDss.check_data_availability()` and
   `check_pathname()` compared the record with the expected dates only if both the start and
   the end were given. With one date, a record that was too short gave no warning. Each date is
