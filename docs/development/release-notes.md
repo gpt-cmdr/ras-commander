@@ -272,6 +272,17 @@ alone does not identify a development checkout.
       seam can differ from RAS Mapper's export by tens of feet.
     - The receipt's `unqualified_options` lists the options used that the
       engine's record marks as not qualified and the unproven forms built.
+- **Qualified with ras-commander-fast-hdf 0.5.3.** The requirement stays
+  `>=0.5.0,<0.6` (bridge API 12), so new installs get 0.5.3. 0.5.3 moves to
+  hdf5-reader 0.13.1, which refuses at open a dataset whose contiguous storage
+  runs past the end of the file. Reading such a dataset directly through the
+  extension's `HdfSession` now raises `CorruptDataError` for every selection;
+  with 0.5.2 a whole read was refused as `resource_limit` and a short prefix
+  could be read. ras-commander's readers return the same result with either
+  engine, because h5py cannot open such a dataset (`fast_hdf.read_datasets`
+  raises h5py's `KeyError` in `auto` and `native` with 0.5.2 and 0.5.3).
+  `test_patched_contiguous_extent_never_aborts` expects the new refusal on
+  0.5.3 and the old behaviour on earlier engines.
 
 ### 0.128.0 — 2026-12-20
 
