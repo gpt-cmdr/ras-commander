@@ -1116,7 +1116,7 @@ class CheckXs:
             # Group by River and Reach
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
                 # Sort by station (descending = upstream to downstream)
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_froude = None
@@ -1198,7 +1198,7 @@ class CheckXs:
             # Group by River and Reach
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
                 # Sort by station (descending = upstream to downstream)
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_flow = None
@@ -1261,7 +1261,7 @@ class CheckXs:
             profile_results = steady_results[steady_results['profile'] == profile]
 
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_area = None
@@ -1328,7 +1328,7 @@ class CheckXs:
             profile_results = steady_results[steady_results['profile'] == profile]
 
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_wsel = None
@@ -1411,7 +1411,7 @@ class CheckXs:
             profile_results = steady_results[steady_results['profile'] == profile]
 
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_egl = None
@@ -1473,7 +1473,7 @@ class CheckXs:
             profile_results = steady_results[steady_results['profile'] == profile]
 
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_tw = None
@@ -1538,7 +1538,7 @@ class CheckXs:
             profile_results = steady_results[steady_results['profile'] == profile]
 
             for (river, reach), group in profile_results.groupby(['river', 'reach']):
-                group_sorted = group.sort_values('node_id', ascending=False)
+                group_sorted = _utils.sort_by_station(group, 'node_id')
 
                 prev_row = None
                 prev_egl = None

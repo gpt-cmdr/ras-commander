@@ -334,7 +334,7 @@ columns appear only when the source line is present):
 | `Use DSS` | str | `"True"` / `"False"` string (note: string, not bool) |
 | `DSS File` | str | raw DSS file reference |
 | `DSS Path` | str | raw DSS pathname |
-| `dss_part_a` … `dss_part_f` | str | parsed DSS pathname components A–F |
+| `dss_part_a` … `dss_part_f` | str | official parts A–F of `DSS Path`; a blank part is an empty string. HEC-HMS leaves part A blank, so the subbasin is in `dss_part_b` |
 | `Friction Slope` | str | raw friction-slope field for `Normal Depth` BCs |
 | `friction_slope_value` | float / None | parsed friction-slope value |
 | `critical_fallback_flag` | int / None | parsed critical-boundary fallback flag |
@@ -454,7 +454,8 @@ health, and runtime columns are always present, `None`/`0` when unavailable):
 | `hdf_path` | str | path to the `.p##.hdf` result file |
 | `hdf_exists` | bool | whether the HDF result file exists |
 | `hdf_file_modified` | datetime / None | HDF modification timestamp |
-| `ras_version` | str / None | HEC-RAS version (`Program Version`) |
+| `ras_version` | str / None | `Program Version` in the plan file. It can differ from the version that ran the plan |
+| `hdf_file_version` | str / None | HEC-RAS version that wrote the result HDF, such as `HEC-RAS 7.0 April 2026` |
 | `completed` | bool | completion flag parsed from compute metadata |
 | `has_errors` | bool | summary error flag |
 | `has_warnings` | bool | summary warning flag |

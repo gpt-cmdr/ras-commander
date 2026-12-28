@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Union, List
 from datetime import datetime
 import logging
+import h5py
 import pandas as pd
 
 from ..LoggingConfig import log_call, get_logger
@@ -173,7 +174,8 @@ class ResultsSummary:
         Returns:
             dict: Flattened summary with prefixed keys:
                 - plan_number, plan_title, flow_type (from plan_meta)
-                - hdf_path, hdf_exists, hdf_file_modified, ras_version (file info)
+                - hdf_path, hdf_exists, hdf_file_modified, ras_version (from the
+                  plan file), hdf_file_version (HEC-RAS version that wrote the HDF)
                 - completed, has_errors, has_warnings, error_count,
                   warning_count, first_error_line (from compute messages)
                 - runtime_* (runtime data) - always present, None if unavailable
@@ -204,6 +206,7 @@ class ResultsSummary:
             'hdf_exists': False,
             'hdf_file_modified': None,
             'ras_version': plan_meta.get('Program Version'),
+            'hdf_file_version': None,
         }
 
         # Initialize completion/health fields with defaults
@@ -237,6 +240,19 @@ class ResultsSummary:
 
         result['hdf_exists'] = True
         result['hdf_file_modified'] = datetime.fromtimestamp(hdf_path.stat().st_mtime)
+
+        # The plan file keeps the version that saved it, not the one that ran it
+        try:
+            with h5py.File(hdf_path, 'r') as hdf:
+                file_version = hdf.attrs.get('File Version')
+            if isinstance(file_version, bytes):
+                file_version = file_version.decode('utf-8', errors='replace')
+            result['hdf_file_version'] = str(file_version).strip() if file_version else None
+        except Exception as e:
+            from ..fast_hdf import reraise_required
+
+            reraise_required(e)
+            logger.debug(f"Error reading HDF file version: {e}")
 
         # Extract compute messages and parse
         try:
@@ -435,7 +451,7 @@ class ResultsSummary:
 
         Notes:
             Static columns (always present with None if no data):
-                - Identity: plan_number through ras_version
+                - Identity: plan_number through hdf_file_version
                 - Completion/health: completed through first_error_line
                 - Runtime: runtime_* columns
 
@@ -454,6 +470,7 @@ class ResultsSummary:
             'hdf_exists',
             'hdf_file_modified',
             'ras_version',
+            'hdf_file_version',
             # Completion/health (always present)
             'completed',
             'has_errors',
