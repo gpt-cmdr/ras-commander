@@ -121,8 +121,8 @@ data_result = RasDss.check_pathname_exists(dss_file, pathname)
 if not data_result.passed:
     print(f"Data missing: {data_result.message}")
 
-# Check time window coverage. Data that starts late or ends early is a
-# warning with passed=True, so check the severity too.
+# Check time window coverage. Give a start, an end or both. Data that starts
+# late or ends early is a warning with passed=True, so check the severity too.
 time_result = RasDss.check_data_availability(
     dss_file,
     pathname,

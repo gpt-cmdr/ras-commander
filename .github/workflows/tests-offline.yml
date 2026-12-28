@@ -1,6 +1,6 @@
 name: Offline tests
 
-# Reviewer-reproducible offline test tier on CLB's self-hosted Windows runner.
+# Reviewer-reproducible offline test tier on a GitHub-hosted Windows runner.
 # Some offline tests exercise Windows paths and qualification behavior.
 # Maintainers can run checks for fork contributions from a branch in this repo.
 #
@@ -42,7 +42,7 @@ jobs:
   offline:
     name: Offline tests (Windows, Python 3.12)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    runs-on: windows-latest
     timeout-minutes: 90
     env:
       CI: '1'
