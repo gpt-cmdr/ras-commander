@@ -536,6 +536,38 @@ def test_checksum_verify_crc32_without_awscrt(monkeypatch, tmp_path, fake_bucket
     assert receipt["files"]["Model/Example.prj"]["checksum"].startswith("crc32:")
 
 
+def test_rerun_keeps_earlier_checksum_only_for_the_same_object(monkeypatch, tmp_path, fake_bucket):
+    _block_awscrt(monkeypatch)
+    dest = tmp_path / "v"
+    name = "Model/Example.prj"
+
+    def publish(content):
+        bucket = fake_bucket(
+            {name: content},
+            checksums={name: ("CRC32", _b64(zlib.crc32(content).to_bytes(4, "big")))},
+        )
+        # S3 changes the ETag with the content.
+        bucket.etags = {key: hashlib.md5(content).hexdigest() for key in bucket.etags}
+
+    def run(**options):
+        df = LouisianaEndmc.download_resource(FAKE_ID, dest, kind="model_application", **options)
+        return df, json.loads(Path(df.attrs["receipt_path"]).read_text())["files"][name]
+
+    publish(b"Proj Title=One\n")
+    _, first = run(verify="checksum")
+    again, second = run()
+    assert again.loc[0, "status"] == "present"
+    assert again.loc[0, "verified"] is None
+    assert second["status"] == "present"
+    assert (second["verified"], second["checksum"]) == (first["verified"], first["checksum"])
+
+    # Same size, other content: the earlier checksum does not describe it.
+    publish(b"Proj Title=Two\n")
+    _, changed = run()
+    assert changed["status"] == "present"
+    assert "verified" not in changed and "checksum" not in changed
+
+
 def test_checksum_mismatch_fails_file(tmp_path, fake_bucket):
     fake_bucket(
         {"a.txt": b"actual bytes"},

@@ -128,6 +128,14 @@ def test_bald_eagle_real_dss_inventory_is_exact_and_read_only(
         actual_parts = tuple(row[f"dss_part_{part}"] for part in "abcdef")
         assert actual_parts == expected_parts
 
+    # boundaries_df uses the same official letters.
+    frame = ras_object.boundaries_df
+    frame = frame[(frame["unsteady_number"] == "07") & (frame["Use DSS"] == "True")]
+    part_columns = [f"dss_part_{part}" for part in "abcdef"]
+    assert sorted(map(tuple, frame[part_columns].to_numpy())) == sorted(
+        BALD_EAGLE_DSS_PARTS.values()
+    )
+
     upstream = result.loc[result["boundary_index"] == 0].iloc[0]
     assert upstream["river"] == "Bald Eagle Cr."
     assert upstream["reach"] == "Lock Haven"

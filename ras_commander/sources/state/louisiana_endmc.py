@@ -1550,6 +1550,15 @@ def _write_receipt(
             for k in ("key", "component", "size", "etag", "last_modified", "status", "verified", "error", "checksum")
             if result.get(k) is not None
         }
+        # A file already present was not read again. Keep the earlier verification
+        # of the same object instead of erasing it.
+        earlier = files.get(result["relative_path"], {})
+        if entry.get("status") == "present" and all(
+            earlier.get(k) is not None and earlier.get(k) == entry.get(k) for k in ("key", "size", "etag")
+        ):
+            for k in ("verified", "checksum"):
+                if earlier.get(k) is not None:
+                    entry.setdefault(k, earlier[k])
         files[result["relative_path"]] = entry
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {

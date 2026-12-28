@@ -2256,21 +2256,9 @@ class RasPrj:
         # Parse DSS Path components if available
         if 'DSS Path' in bc_info and bc_info['DSS Path']:
             dss_path = bc_info['DSS Path']
-            # DSS Format: //A/B/C/D/E/F/
-            clean_path = dss_path.strip('/')
-            parts = clean_path.split('/')
-            if len(parts) >= 1:
-                bc_info['dss_part_a'] = parts[0]  # HMS subbasin/location
-            if len(parts) >= 2:
-                bc_info['dss_part_b'] = parts[1]  # Parameter (FLOW, STAGE)
-            if len(parts) >= 3:
-                bc_info['dss_part_c'] = parts[2]  # Date
-            if len(parts) >= 4:
-                bc_info['dss_part_d'] = parts[3]  # Interval
-            if len(parts) >= 5:
-                bc_info['dss_part_e'] = parts[4]  # Run identifier
-            if len(parts) >= 6:
-                bc_info['dss_part_f'] = parts[5]  # Additional part
+            # Official parts of /A/B/C/D/E/F/. HEC-HMS leaves A blank (//B/C/D/E/F/).
+            from .RasUnsteady import RasUnsteady
+            bc_info.update(RasUnsteady._parse_dss_path(dss_path))
 
         # Handle hydrograph values
         bc_info['hydrograph_num_values'] = 0
