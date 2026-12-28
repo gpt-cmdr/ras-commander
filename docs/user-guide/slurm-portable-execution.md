@@ -242,6 +242,27 @@ and the native message, in model units, and sets `engineering_review_required`.
 Each raise counts as a warning. It does not fail the run, so compare the authored
 weir with the terrain before accepting the results.
 
+### 2D reference lines under Wine
+
+HEC-RAS 7.0.2 under Wine can leave
+[reference-line face connectivity](2d-profile-and-reference-workflows.md#hec-ras-701-and-702-reference-line-face-connectivity)
+incomplete. The executor uses the same repair and single relaunch as
+`RasCmdr.compute_plan`. For an unsteady plan, the receipt reports it in
+`compute_diagnostics["reference_lines"]`:
+
+- `two_d_lines_present`: the geometry text assigns a reference line to a 2D area.
+- `warning`: before the solve, why this Wine runtime cannot make the repair, or
+  `null`. HEC-RAS 7.x releases other than 7.0.2 have no Wine repair. For 7.0.2 the
+  image needs Python.NET and the RasMapper GDAL bridge. The run continues.
+- `recovery`: the repair and relaunch record, or `null` when none was attempted.
+
+The checks run inside the image, so its ras-commander build decides what is
+repaired and reported, not the host's. The repair is in release 0.127.0 and in the
+[cataloged 7.0.2 images](container-images.md#published-images), whose package
+version reads 0.126.0. An image without this receipt section gives no warning. Use
+the `rebuild` or `force-rebuild` policy, because `reuse` rejects a geometry HDF
+whose content changed.
+
 ## Troubleshooting
 
 | Symptom | Check and next action |

@@ -197,6 +197,23 @@ alone does not identify a development checkout.
     - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
       cells wide may not be, which shifts the stream threshold.
 
+- **Flow Roughness Factors can be read, screened, and written.** `RasPlan` handles
+  1D curves in the plan file and `GeomLandCover` handles 2D calibration-region
+  curves in the geometry file, each through `get_flow_roughness_factors()`,
+  `set_flow_roughness_factors()`, `remove_flow_roughness_factors()` and
+  `screen_flow_roughness_table()`. Setters check the values as rounded to the
+  8-character fields that HEC-RAS stores, and warn about segments where steady
+  uniform flow has more than one discharge for a stage.
+  `HdfResultsPlan.get_calibration_region_timeseries()` reads calibration-region
+  output from a computed 2D plan. Notebook 239 shows the text-file methods.
+
+- **Portable execution receipts report reference-line repairs and the failure reason.**
+  When `RasCmdr.compute_plan()` failed inside a Docker or Slurm executor, the receipt
+  dropped its reason and guidance. `receipt.error` now holds that reason. For unsteady
+  plans, `compute_diagnostics["reference_lines"]` holds the repair record and a warning,
+  given before the solve, when HEC-RAS 7.x under Wine cannot repair 2D reference lines.
+  See [2D reference lines under Wine](../user-guide/slurm-portable-execution.md#2d-reference-lines-under-wine).
+
 - **Long inline hydrographs and rating curves are read in full.**
   `RasUnsteady.get_inline_hydrograph_boundaries()` stopped after 5,010 values,
   so it could miss a later peak, and `validate_unsteady_results()` left the
@@ -268,6 +285,21 @@ alone does not identify a development checkout.
     - The skip message names the files that were checked. Terrain, land cover,
       restart files, raster precipitation, and DSS weather other than gridded
       precipitation are still not checked.
+
+- **Runs that share a destination folder no longer delete each other's files.** With
+  `overwrite_dest=True`, `RasCmdr.compute_plan()`, `compute_parallel()` and
+  `compute_test_mode()` cleared the folder without checking for a run of another project
+  in it. Each run now leases its destination from before the clear until it ends, and a
+  second run stops before it deletes anything. `Ras8Cmdr`,
+  `RasPermutation.generate_plans()`, `GeomProjection.reproject_model_geometry()` and
+  `RasSubdomain.apply_breakouts()` do the same. Two `compute_parallel()` runs of one
+  project no longer clear each other's worker folders.
+    - A native run now also refuses to clear a folder that holds a
+      `.ras-commander-promotion.lock` file, as the Rust engine already did. If a crashed run
+      left the file, delete it.
+    - Copied projects no longer include promotion lock files.
+
+    See [Destination folder lease](../user-guide/plan-execution.md#destination-folder-lease).
 
 - **SA/2D bridge edits change only the edited record.**
   `GeomLateral.set_bridge_deck()`, `set_bridge_piers()`, `set_bridge_xs()`,
