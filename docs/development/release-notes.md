@@ -9,6 +9,21 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`results_df` shows which HEC-RAS version ran a plan.** `ras_version` comes from the plan
+  file, which can name an older version. The new column `hdf_file_version` gives the version
+  that wrote the result HDF, such as `HEC-RAS 7.0 April 2026`.
+- **Map layer checks no longer pass without checking.** `RasMap.check_land_cover_layer()`
+  passed for any name, and said that the check was not implemented.
+  `check_terrain_layer()` only looked for the name. Both now fail if the layer is not in the
+  `.rasmap` file or if its data file is missing. They do not check the contents of the file,
+  and their message says so.
+- **Raster resolution is reported in the units of the raster.** `check_raster_metadata()`
+  called every cell size meters, so a 200 ft raster was reported as 200 meters. The size is
+  now converted before it is compared with `max_resolution`. A raster in degrees or without
+  a coordinate system is not compared, and gives a warning.
+- **DSS pathname checks no longer warn about letter case.** HEC-DSS ignores case in
+  pathnames, and version 7 files hold `01JAN2020/1HOUR` as `01Jan2020/1Hour`.
+  `RasDss.check_pathname_exists()` reported this as a warning for most valid pathnames.
 - **Channel capacity results show where the two banks disagree.**
   `HdfChannelCapacity.determine_capacity()` measures capacity against the higher bank
   station, because one bank station can be artificially low at a confluence. Where the lower

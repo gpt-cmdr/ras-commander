@@ -2639,14 +2639,15 @@ class RasDss:
                 details={"total_paths": len(catalog_paths)}
             )
 
-        # Try case-insensitive match (DSS is case-sensitive but provide hint)
+        # HEC-DSS ignores case when it looks up a pathname, and version 7 stores
+        # some parts in its own case (01JAN2020 as 01Jan2020, 1HOUR as 1Hour).
         pathname_upper = pathname.upper()
         if pathname_upper in [p.upper() for p in catalog_paths]:
             return ValidationResult(
                 check_name="pathname_existence",
-                severity=ValidationSeverity.WARNING,
+                severity=ValidationSeverity.INFO,
                 passed=True,
-                message="Pathname exists but case differs (DSS is case-sensitive)",
+                message="Pathname exists in DSS file (stored with different upper and lower case)",
                 details={"total_paths": len(catalog_paths)}
             )
 
