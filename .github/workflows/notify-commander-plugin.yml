@@ -16,9 +16,8 @@ concurrency:
 
 jobs:
   notify:
-    # CLB self-hosted Linux runner, no GitHub-hosted fallback. The runner image has
-    # curl and jq but not the gh CLI, so the dispatch is a plain REST call.
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    # The dispatch is a plain REST call with curl and jq.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Notify the plugin repository of library changes
