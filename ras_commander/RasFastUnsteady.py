@@ -27,6 +27,7 @@ from .RasPlan import RasPlan
 from .RasPreprocess import RasPreprocess
 from .RasPrj import RasPrj, _copied_prj_init_kwargs, _inherit_ras_version
 from .RasUtils import RasUtils
+from ._destination_lease import PROMOTION_LOCK_SUFFIX as _PROMOTION_LOCK_SUFFIX, DestinationLease
 from ._ras_text import _replace_ras_bytes
 
 logger = get_logger(__name__)
@@ -587,9 +588,6 @@ def _source_plan(plan_number, project):
     ):
         raise ValueError("The requested plan file belongs to a different project")
     return number, row["flow_file_prefix"]
-
-
-_PROMOTION_LOCK_SUFFIX = ".ras-commander-promotion.lock"
 
 
 #: Names under which an ensemble locks its output folder and its campaign pack.
@@ -1462,7 +1460,10 @@ class RasFastUnsteady:
         if options.record():
             details["engine_options"] = options.record()
         stage = "configuration"
-        # Destination promotion lease. A separate destination is owned from
+        # A separate destination is leased, whatever the project names, from
+        # before it is cleared until this method returns.
+        destination_lease = DestinationLease("RasCmdr.compute_plan(engine='rust')")
+        # Destination promotion lock. A separate destination is owned from
         # before it is cleared until publication; in place, only publication.
         lease = None
         try:
@@ -1527,6 +1528,11 @@ class RasFastUnsteady:
                         "The shared geometry HDF must be outside the compute "
                         f"destination, which the run clears: {shared}"
                     )
+                # The promotion locks in the folder are checked below, once this
+                # run holds its own.
+                destination_lease.acquire(
+                    destination, clearing=overwrite_dest, check_promotion_locks=False
+                )
                 destination.mkdir(parents=True, exist_ok=True)
                 # Own the destination before clearing it, so a concurrent run
                 # that holds it is never deleted.
@@ -1825,7 +1831,10 @@ class RasFastUnsteady:
                 execution_details=details,
             )
         finally:
-            if lease is not None:
-                details["publication_lock_released"] = (
-                    RasCmdr._release_destination_promotion_lock(lease)
-                )
+            try:
+                if lease is not None:
+                    details["publication_lock_released"] = (
+                        RasCmdr._release_destination_promotion_lock(lease)
+                    )
+            finally:
+                destination_lease.release()

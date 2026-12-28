@@ -1645,6 +1645,7 @@ prerequisites and return contracts take precedence over abbreviated summaries.
       heading_level: 3
       show_source: false
       members:
+        - get_calibration_region_timeseries
         - get_compute_messages
         - get_compute_messages_hdf_only
         - get_reference_summary

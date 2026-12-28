@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .._destination_lease import DestinationLease
 from ..LoggingConfig import get_logger
 from ..fast_hdf import release_native_sessions
 
@@ -628,6 +629,15 @@ def _remove_area_bc_lines(geom_file, mesh_name: str) -> List[str]:
 def apply_breakouts(breakout_plan: SubdomainBreakoutPlan, dest_folder, *, overwrite_dest: bool = False,
                     hecras_version: Optional[str] = None, time_step: str = "parent_minimum",
                     timeout: int = 1800) -> SubdomainBreakoutSet:
+    # Held from before dest_folder is cleared until the children are authored.
+    with DestinationLease("RasSubdomain.apply_breakouts") as lease:
+        return _apply_breakouts(breakout_plan, dest_folder, overwrite_dest, hecras_version, time_step,
+                                timeout, lease)
+
+
+def _apply_breakouts(breakout_plan: SubdomainBreakoutPlan, dest_folder, overwrite_dest: bool,
+                     hecras_version: Optional[str], time_step: str, timeout: int,
+                     lease: DestinationLease) -> SubdomainBreakoutSet:
     import pandas as pd
 
     from ..RasBreakout2D import Breakout2DSpec, RasBreakout2D
@@ -643,6 +653,7 @@ def apply_breakouts(breakout_plan: SubdomainBreakoutPlan, dest_folder, *, overwr
         raise ValueError("breakout plan has blocking checks: "
                          + "; ".join(f"{r.subdomain_id}:{r.check}" for r in failed.itertuples()))
     dest = Path(dest_folder).absolute()
+    lease.acquire(dest, clearing=overwrite_dest)
     if dest.exists():
         if not overwrite_dest:
             raise FileExistsError(f"dest_folder exists: {dest} (pass overwrite_dest=True)")

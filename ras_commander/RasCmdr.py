@@ -88,6 +88,11 @@ from .LoggingConfig import get_logger
 from ._optional_deps import require_module
 from .RasBco import BcoMonitor
 from .RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
+from ._destination_lease import (
+    DestinationInUseError,
+    DestinationLease,
+    DestinationLeaseUnavailableError,
+)
 from ._time_budget import validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import (
@@ -4332,6 +4337,10 @@ class RasCmdr:
                 * >8 cores: May have diminishing returns due to overhead
             - This function updates the RAS object's dataframes (plan_df, geom_df, etc.) after execution.
             - When skip_existing=True with dest_folder, the check happens AFTER copying to destination.
+            - A run with dest_folder leases that folder from before it is cleared until the run
+                ends. If another RAS Commander run uses the folder, for any project, nothing is
+                deleted and the result is a failure with
+                ``failure_stage="destination_lease"``. Runs in other folders are independent.
             - Verification is version-aware: modern plans inspect HDF completion;
                 legacy plans require a fresh ``.O##`` and inspect available stored
                 messages for errors.
@@ -4455,19 +4464,23 @@ class RasCmdr:
             rust_stage_dir=rust_stage_dir,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
-        result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
-        if (
-            result.success
-            or engine != "native"
-            or str(preprocess_engine).strip().lower() != "native"
-        ):
-            return result
-        return RasCmdr._retry_after_reference_line_completion(
-            result,
-            ras_object=ras_object,
-            dest_folder=dest_folder,
-            attempt_kwargs=attempt_kwargs,
-        )
+        # The attempt leases a separate destination before clearing it. The
+        # lease also covers the relaunch, which runs in that folder.
+        with DestinationLease("RasCmdr.compute_plan") as destination_lease:
+            attempt_kwargs["destination_lease"] = destination_lease
+            result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
+            if (
+                result.success
+                or engine != "native"
+                or str(preprocess_engine).strip().lower() != "native"
+            ):
+                return result
+            return RasCmdr._retry_after_reference_line_completion(
+                result,
+                ras_object=ras_object,
+                dest_folder=dest_folder,
+                attempt_kwargs=attempt_kwargs,
+            )
 
     @staticmethod
     def _retry_after_reference_line_completion(
@@ -4983,8 +4996,13 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         acknowledge_bridge_reprocess: bool = False,
+        destination_lease: DestinationLease,
     ) -> 'ComputeResult':
-        """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
+        """Run one plan execution attempt. ``compute_plan`` documents the arguments.
+
+        ``destination_lease`` receives the lease on ``dest_folder``; the caller
+        releases it.
+        """
         if type(disable_omp_affinity) is not bool:
             raise TypeError("disable_omp_affinity must be a bool")
         if not isinstance(acknowledge_bridge_reprocess, bool):
@@ -5214,6 +5232,15 @@ class RasCmdr:
                     compute_ras = ras_obj
                     compute_prj_path = ras_obj.prj_file
                 else:
+                    try:
+                        destination_lease.acquire(dest_folder, clearing=overwrite_dest)
+                    except Exception as lease_error:
+                        _execution_details.update(
+                            failure_stage="destination_lease",
+                            failure_type=type(lease_error).__name__,
+                            failure_detail=str(lease_error),
+                        )
+                        raise
                     if not force_rerun and not skip_existing and not force_geompre:
                         # Refuse a run that cannot read its DSS files before the
                         # destination is touched. The copy is checked again below.
@@ -7022,6 +7049,9 @@ class RasCmdr:
 
         Raises:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
+            RuntimeError: If another RAS Commander run uses the destination folder or, without
+                dest_folder, the project folder that the worker folders are named after.
+                Nothing is deleted.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
             RuntimeError: If the project object is not initialized.
@@ -7114,6 +7144,7 @@ class RasCmdr:
         execution_results: Dict[str, bool] = {}
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
+        destination_lease = DestinationLease("RasCmdr.compute_parallel")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         # False until the first worker task is submitted for execution.
         # Errors before that point are caller/setup errors with no per-plan
@@ -7138,6 +7169,7 @@ class RasCmdr:
                     )
                     logger.error(error_msg)
                     raise ValueError(error_msg)
+                destination_lease.acquire(dest_folder_path, clearing=overwrite_dest)
                 if dest_folder_path.exists():
                     if overwrite_dest:
                         if not RasUtils.remove_with_retry(dest_folder_path, ras_object=None):
@@ -7230,6 +7262,12 @@ class RasCmdr:
                     results_df=_results_df,
                     execution_details_by_plan=execution_details_by_plan,
                 )
+
+            if dest_folder is None:
+                # Existing worker folders are cleared below. Their names come
+                # from this folder, so its lease covers them; a destination is
+                # already leased.
+                destination_lease.acquire(project_folder, clearing=False)
 
             max_workers = min(max_workers, num_plans)
             logger.info(f"Adjusted max_workers to {max_workers} based on the number of plans to compute: {num_plans}")
@@ -7889,15 +7927,18 @@ class RasCmdr:
                 execution_details_by_plan=execution_details_by_plan,
             )
         finally:
-            if promotion_lock_lease is not None:
-                if not RasCmdr._release_destination_promotion_lock(
-                    promotion_lock_lease
-                ):
-                    logger.warning(
-                        "Preserved destination promotion lock after ownership "
-                        "verification failed: %s",
-                        promotion_lock_lease.get("path"),
-                    )
+            try:
+                if promotion_lock_lease is not None:
+                    if not RasCmdr._release_destination_promotion_lock(
+                        promotion_lock_lease
+                    ):
+                        logger.warning(
+                            "Preserved destination promotion lock after ownership "
+                            "verification failed: %s",
+                            promotion_lock_lease.get("path"),
+                        )
+            finally:
+                destination_lease.release()
 
     @staticmethod
     @log_call
@@ -7978,6 +8019,7 @@ class RasCmdr:
 
         Raises:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
+            RuntimeError: If another RAS Commander run uses the test folder. Nothing is deleted.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
 
@@ -8062,6 +8104,7 @@ class RasCmdr:
             if acknowledge_bridge_reprocess else {}
         )
         _require_process_supervision("RasCmdr.compute_test_mode()")
+        destination_lease = DestinationLease("RasCmdr.compute_test_mode")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         try:
             ras_obj = ras_object or ras
@@ -8088,6 +8131,7 @@ class RasCmdr:
                 logger.error(error_msg)
                 raise ValueError(error_msg)
 
+            destination_lease.acquire(compute_folder, clearing=overwrite_dest)
             if compute_folder.exists():
                 if overwrite_dest:
                     release_native_sessions(compute_folder)
@@ -8549,19 +8593,26 @@ class RasCmdr:
                 execution_details_by_plan=execution_details_by_plan,
             )
 
+        except (DestinationInUseError, DestinationLeaseUnavailableError) as e:
+            # An empty result would look like "no plan failed".
+            logger.error(f"compute_test_mode failed before execution: {str(e)}")
+            raise
         except Exception as e:
             logger.critical(f"Error in compute_test_mode: {str(e)}")
             return ComputeParallelResult()
         finally:
-            if promotion_lock_lease is not None:
-                if not RasCmdr._release_destination_promotion_lock(
-                    promotion_lock_lease
-                ):
-                    logger.warning(
-                        "Preserved destination promotion lock after ownership "
-                        "verification failed: %s",
-                        promotion_lock_lease.get("path"),
-                    )
+            try:
+                if promotion_lock_lease is not None:
+                    if not RasCmdr._release_destination_promotion_lock(
+                        promotion_lock_lease
+                    ):
+                        logger.warning(
+                            "Preserved destination promotion lock after ownership "
+                            "verification failed: %s",
+                            promotion_lock_lease.get("path"),
+                        )
+            finally:
+                destination_lease.release()
 
     @staticmethod
     @log_call

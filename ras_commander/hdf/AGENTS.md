@@ -125,6 +125,8 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
 ## Common Entry Points
 
 - Plan metadata and compute messages: `HdfResultsPlan`
+- 2D calibration-region output: `HdfResultsPlan.get_calibration_region_timeseries()`. It returns an
+  empty DataFrame when the output is absent and raises `ValueError` when it is present but unreadable.
 - Compiled geometry equivalence: `HdfBase.compare_geometry_hdfs()` compares two whole
   `.g##.hdf` files and stops at the first difference. Every ignored attribute, tolerated
   dataset and unread external link is reported; keep it that way so equality is never
