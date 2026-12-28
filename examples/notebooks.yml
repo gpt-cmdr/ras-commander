@@ -418,7 +418,6 @@ notebooks:
   - RasMonteCarlo.risk_at_points
   - RasMonteCarlo.run_ensemble
   - RasMonteCarlo.status_histogram
-  - RasPermutation.discover_batch_folders
   - RasPlan.get_geom_path
   - ras.plan_df
   hec_refs: []
@@ -2100,7 +2099,7 @@ notebooks:
   learning_paths: []
   excluded: false
   code_cells: 16
-  executed_cells: 15
+  executed_cells: 16
 - id: 312_boundary_df_qmult_dss_paths
   filename: 312_boundary_df_qmult_dss_paths.ipynb
   title: 'Boundary DataFrame Enhancement: QMult, QMin, and DSS Path Parsing'
@@ -2587,7 +2586,7 @@ notebooks:
   evidence_scope: Dataset presence and extraction establish readable stored results, not freshness or
     hydraulic acceptance.
   code_cells: 73
-  executed_cells: 69
+  executed_cells: 72
 - id: 401_steady_flow_analysis
   filename: 401_steady_flow_analysis.ipynb
   title: Steady Flow Analysis
@@ -4813,11 +4812,12 @@ notebooks:
   - RasEbfeModels.organize_model
   - RasUtils.find_valid_ras_folders
   - ras.plan_df
+  - ras.project_crs
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 11
-  executed_cells: 11
+  code_cells: 12
+  executed_cells: 12
 - id: 956_hydrofabric_conflation_visual_qa
   filename: 956_hydrofabric_conflation_visual_qa.ipynb
   title: NextGen Hydrofabric Conflation Visual QA — Texas eBFE Shiloh Branch
