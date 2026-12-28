@@ -1529,7 +1529,8 @@ class RasFastUnsteady:
                     subprocess.TimeoutExpired,
                 ) as exc:
                     fail(label, stage, exc)
-                _log_run_with_warning(details[label], f"plan {label}")
+                finally:
+                    _log_run_with_warning(details[label], f"plan {label}")
             return finish(summary)
 
     @staticmethod
@@ -1565,7 +1566,11 @@ class RasFastUnsteady:
             extra_args,
             **settings,
         )
-        details = {"engine_kind": "fast-unsteady", "status": "failed"}
+        details = {
+            "engine_kind": "fast-unsteady",
+            "status": "failed",
+            **_qualification(),
+        }
         if options.record():
             details["engine_options"] = options.record()
         stage = "configuration"

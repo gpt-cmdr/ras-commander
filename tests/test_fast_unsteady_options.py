@@ -1196,6 +1196,17 @@ def test_qualified_run_has_empty_lists(source, tmp_path, monkeypatch, help_text)
         assert report["run_with_warning"] == report["unqualified_features_used"] == []
 
 
+def test_run_that_fails_before_the_check_has_both_lists(source, tmp_path, monkeypatch):
+    def missing(_executable):
+        raise FileNotFoundError("no engine")
+
+    monkeypatch.setattr(fu, "_resolve_cli", missing)
+    result = _compute(source, tmp_path)
+    assert not result and "no engine" in result.execution_details["failure_detail"]
+    assert result.execution_details["run_with_warning"] == []
+    assert result.execution_details["unqualified_features_used"] == []
+
+
 def test_check_bundle_refuses_like_the_solve(tmp_path, monkeypatch):
     cli = FakeCli(help_text=V061, uncompared=["event.wind"])
     _install(monkeypatch, tmp_path, cli)
@@ -1208,17 +1219,21 @@ def test_check_bundle_refuses_like_the_solve(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pack", [False, True])
 @pytest.mark.parametrize("check_bundles", [True, False])
 def test_ensemble_reports_run_with_warning_for_each_plan(
-    bundles, tmp_path, monkeypatch, pack, check_bundles
+    bundles, tmp_path, monkeypatch, caplog, pack, check_bundles
 ):
     cli = FakeCli(help_text=V061, uncompared=["event.wind"])
     _install(monkeypatch, tmp_path, cli)
-    sweep = RasCmdr.compute_ensemble_rust(
-        bundles,
-        tmp_path / "out",
-        check_bundles=check_bundles,
-        campaign_pack=tmp_path / "pack.h5" if pack else None,
-    )
+    monkeypatch.setattr(fu.logger, "propagate", True)
+    with caplog.at_level("WARNING", logger=fu.logger.name):
+        sweep = RasCmdr.compute_ensemble_rust(
+            bundles,
+            tmp_path / "out",
+            check_bundles=check_bundles,
+            campaign_pack=tmp_path / "pack.h5" if pack else None,
+        )
     assert sweep, sweep.execution_details_by_plan
+    logged = [r.getMessage() for r in caplog.records if "event.wind" in r.getMessage()]
+    assert len(logged) == len(bundles), "each plan warns once"
     for details in sweep.execution_details_by_plan.values():
         assert [item["key"] for item in details["run_with_warning"]] == ["event.wind"]
         assert details["unqualified_features_used"] == ["event.wind"]
