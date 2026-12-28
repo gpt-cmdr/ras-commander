@@ -15,6 +15,9 @@ Example:
 Requires geopandas, shapely 2 and pyproj (``pip install ras-commander[full]``).
 """
 
+import sys
+from types import ModuleType
+
 _EXPORTS = {
     "RasSubdomain": ".RasSubdomain",
     "SplitLineCriteria": ".RasSubdomain",
@@ -36,3 +39,20 @@ def __getattr__(name):
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+class _LazySubdomainModule(ModuleType):
+    """Keep ``RasSubdomain`` the class when its module is imported first.
+
+    Importing ``ras_commander.subdomain.RasSubdomain`` makes Python set this
+    package's ``RasSubdomain`` to that module, which would hide the class.
+    """
+
+    def __getattribute__(self, name):
+        namespace = ModuleType.__getattribute__(self, "__dict__")
+        if name in namespace.get("_EXPORTS", {}) and isinstance(namespace.get(name), ModuleType):
+            return namespace["__getattr__"](name)
+        return ModuleType.__getattribute__(self, name)
+
+
+sys.modules[__name__].__class__ = _LazySubdomainModule
