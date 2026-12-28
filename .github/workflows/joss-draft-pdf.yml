@@ -21,9 +21,9 @@ concurrency:
 
 jobs:
   paper:
-    # CLB's self-hosted runners only accept same-repository contributions.
+    # Same-repository contributions only, as in the other workflows.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     name: Paper draft
     timeout-minutes: 20
     env:
