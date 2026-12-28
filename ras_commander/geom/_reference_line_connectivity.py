@@ -128,6 +128,47 @@ def uses_guarded_wine_completion(executable) -> bool:
     )
 
 
+def reference_line_runtime_warning(executable) -> Optional[str]:
+    """Say why this Wine runtime cannot repair 2D reference lines, or None.
+
+    Only HEC-RAS 7.x under Wine is judged. HEC-RAS 7.0.2 has a guarded repair,
+    which runs RAS Mapper through Python.NET and the RasMapper GDAL bridge.
+    """
+    import importlib.util
+    import os
+    import sys
+
+    from .._gdal_runtime import python_gdal_bridge_is_usable
+    from .._native_helper import _is_wine_helper_runtime
+
+    if os.name != "nt" or executable is None or not _is_wine_helper_runtime():
+        return None
+    version = Path(executable).parent.name
+    if not version.startswith("7."):
+        return None
+    if not uses_guarded_wine_completion(executable):
+        return (
+            "The plan geometry has 2D reference lines. RAS Commander can repair "
+            "incomplete reference-line face connectivity under Wine for HEC-RAS "
+            f"7.0.2 only, not {version}. If the run fails for that reason, use a "
+            "HEC-RAS 7.0.2 executor or native Windows."
+        )
+    missing = []
+    # A loaded clr module has no __spec__, so find_spec would raise.
+    if "clr" not in sys.modules and importlib.util.find_spec("clr") is None:
+        missing.append("Python.NET")
+    if not python_gdal_bridge_is_usable():
+        missing.append("the RasMapper GDAL bridge")
+    if not missing:
+        return None
+    return (
+        "The plan geometry has 2D reference lines, and HEC-RAS 7.0.2 under Wine "
+        "can leave their face connectivity incomplete. This runtime cannot "
+        f"repair it because it lacks {' and '.join(missing)}. "
+        "Use an executor image built with the current recipe or native Windows."
+    )
+
+
 def reference_line_bundle_errors(hdf, expected_lines: Sequence[dict] = ()) -> list[str]:
     """Check 2D reference lines in a quiescent HEC-RAS 7.0.2 HDF."""
     import numpy as np

@@ -398,6 +398,7 @@ nav:
       - "236 - Build a Texas FEMA eBFE Breakout from Adjacent Main-Stem Models": notebooks/236_multi_model_1d_breakout_planning.md
       - "237 - Hydraulic subdomains: split a rain-on-grid parent at normal-depth locations": notebooks/237_hydraulic_subdomain_breakout.md
       - "238 - Build and run BLE-style 2D meshes with TauDEM-fast": notebooks/238_taudem_fast_ble_mesh.md
+      - "239 - Read, screen, and edit Flow Roughness Factors": notebooks/239_flow_roughness_factors.md
     - "300s - Unsteady Flow & DSS":
       - "300 - Unsteady Flow Operations": notebooks/300_unsteady_flow_operations.md
       - "301 - Flow Hydrograph Optimization": notebooks/301_flow_hydrograph_optimization.md

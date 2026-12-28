@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from .._destination_lease import DestinationLease
 from ..Decorators import log_call
 from ..LoggingConfig import get_logger
 from .Ras8Cli import Ras8Cli, Ras8CliError, Ras8CliResult
@@ -188,7 +189,19 @@ class Ras8Cmdr:
 
         Raises:
             FileExistsError: ``dest_folder`` is not empty and ``overwrite_dest`` is False.
+            RuntimeError: Another RAS Commander run uses ``dest_folder``. Nothing is deleted.
         """
+        with DestinationLease("Ras8Cmdr.prepare_destination") as lease:
+            return Ras8Cmdr._prepare_destination(ras_object, dest_folder, overwrite_dest, lease)
+
+    @staticmethod
+    def _prepare_destination(
+        ras_object: Ras8Prj,
+        dest_folder: Optional[PathLike],
+        overwrite_dest: bool,
+        lease: DestinationLease,
+    ) -> Ras8Prj:
+        """``prepare_destination`` under a lease that the caller releases."""
         source = Ras8Cmdr._require(ras_object)
         if dest_folder is None:
             return source
@@ -201,6 +214,7 @@ class Ras8Cmdr:
             raise ValueError(f"dest_folder must not be inside the source project: {dest}")
         if dest.resolve() in source.project_folder.resolve().parents:
             raise ValueError(f"dest_folder must not contain the source project: {dest}")
+        lease.acquire(dest, clearing=overwrite_dest)
         if dest.exists() and any(dest.iterdir()):
             if not overwrite_dest:
                 raise FileExistsError(f"Destination folder is not empty: {dest}. Use overwrite_dest=True to replace it.")
@@ -286,11 +300,26 @@ class Ras8Cmdr:
         Returns:
             :class:`Ras8ComputeResult`. It is falsy when the run failed,
             including when Ras8 exits 0 without writing a result file.
+
+        Raises:
+            RuntimeError: Another RAS Commander run uses ``dest_folder``. Nothing is deleted.
         """
+        # Held from before the destination is cleared until its result is checked.
+        with DestinationLease("Ras8Cmdr.compute_plan") as lease:
+            return Ras8Cmdr._compute_plan(
+                lease, plan, dest_folder, ras_object, overwrite_dest, result_name, prepare,
+                num_cores, processor, equation, time_stepping, timeout,
+            )
+
+    @staticmethod
+    def _compute_plan(
+        lease: DestinationLease, plan, dest_folder, ras_object, overwrite_dest, result_name, prepare,
+        num_cores, processor, equation, time_stepping, timeout,
+    ) -> Ras8ComputeResult:
         start = time.perf_counter()
         if result_name is not None:
             _check_result_name(result_name)
-        project = Ras8Cmdr.prepare_destination(ras_object, dest_folder, overwrite_dest)
+        project = Ras8Cmdr._prepare_destination(ras_object, dest_folder, overwrite_dest, lease)
         row = Ras8Cmdr._plan_row(project, plan)
         name = row["plan_name"]
         plan_file = row["plan_file"]
@@ -384,9 +413,22 @@ class Ras8Cmdr:
             plan's ``result_file`` is the newest result file created or
             rewritten during this run (None when Ras8 wrote none); ``failed_steps`` are reported on the project
             result's command, because Ras8 does not attribute them to plans.
+
+        Raises:
+            RuntimeError: Another RAS Commander run uses ``dest_folder``. Nothing is deleted.
         """
+        # Held from before the destination is cleared until its results are checked.
+        with DestinationLease("Ras8Cmdr.compute_project") as lease:
+            return Ras8Cmdr._compute_project(
+                lease, dest_folder, ras_object, overwrite_dest, max_cores, gpu_slots, timeout,
+            )
+
+    @staticmethod
+    def _compute_project(
+        lease: DestinationLease, dest_folder, ras_object, overwrite_dest, max_cores, gpu_slots, timeout,
+    ) -> Ras8ProjectComputeResult:
         start = time.perf_counter()
-        project = Ras8Cmdr.prepare_destination(ras_object, dest_folder, overwrite_dest)
+        project = Ras8Cmdr._prepare_destination(ras_object, dest_folder, overwrite_dest, lease)
         # A result written since the project was loaded must count as existing.
         project.refresh()
         before = {path: path.stat().st_mtime_ns for paths in project.plan_df["result_files"] for path in paths}
