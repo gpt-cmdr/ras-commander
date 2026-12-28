@@ -546,7 +546,9 @@ detailed `.bco` signal or an owned `RasUnsteady.exe` descendant after
 `.tmp.hdf`, `.b##`, and `.x##` are all non-empty. The returned
 `PreprocessResult.signal_source` records which path was used. First-run
 legal-assent dialogs are reported as blockers and are never accepted
-automatically.
+automatically. A launch that is alive but idle for the whole `stall_window`
+(default 1800 seconds) fails with `signal_source="native_process_stalled"`; see
+[stalled preprocessing](../user-guide/plan-execution.md#stalled-preprocessing).
 
 Gridded precipitation has a stricter readiness gate. The unsteady-flow HDF
 contains the authored source payload under

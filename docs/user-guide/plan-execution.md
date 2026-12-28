@@ -1258,6 +1258,34 @@ if details["failure_type"] == "RasBlockingDialogError":
 `active`, and the `reason` when it was not. Without `pywin32` the plan is still
 launched with a warning, and an error form then blocks it until `max_runtime`.
 
+### Stalled preprocessing
+
+HEC-RAS can also stop working without a window that a watchdog could find.
+`RasPreprocess.preprocess_plan()` has no default time limit, but it ends such a
+launch when, for the whole `stall_window` (default 1800 seconds):
+
+- the same processes of this launch are alive, a HEC-RAS engine among them;
+- together they use at most 0.1% of one CPU core and transfer at most 1 MiB;
+- no file in the project folder or its subfolders is created, changed or removed;
+- none of them shows a window.
+
+Any activity restarts the window, so a run that takes hours is not affected. A
+signal that cannot be read also restarts it. The call then stops only the
+processes it started and returns a failed result:
+
+```python
+result = RasPreprocess.preprocess_plan("03")
+if result.signal_source == "native_process_stalled":
+    print(result.error)
+```
+
+The error gives each process with its PID, Windows session, CPU growth and
+thread states, and the last write in the project folder. Pass a larger
+`stall_window` if the project waits longer than this on slow storage, or `None`
+to turn the check off. The check does not end a launch that shows a window, for
+example in an interactive session; close that window or set `max_wait`. It is
+inactive under Wine and does not cover `compute_plan()`.
+
 Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
 that the geometry preprocessor will be rerun to create the internal bridge
 curves. Pass `acknowledge_bridge_reprocess=True` to `compute_plan()`,
