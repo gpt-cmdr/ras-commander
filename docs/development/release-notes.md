@@ -9,6 +9,15 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`dss_part_a` to `dss_part_f` in `boundaries_df` are now the official DSS parts.** A
+  blank part A was skipped, so for HEC-HMS paths such as `//SUBBASIN/FLOW/...` every value
+  was one column to the left: the subbasin was in `dss_part_a`. It is now in `dss_part_b`,
+  as in `RasUnsteady.get_dss_boundaries()`, and `dss_part_a` is an empty string. **Scripts
+  that read the subbasin from `dss_part_a` must read `dss_part_b`.** Paths with a filled
+  part A do not change.
+    - `update_dss_path_by_station()` and `update_boundary_dss_paths()` still replace the
+      first name in the path. Their `old_a_part` now also accepts the blank `dss_part_a` of
+      an HEC-HMS path, so passing that column still works.
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,
