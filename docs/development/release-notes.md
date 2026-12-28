@@ -134,6 +134,13 @@ alone does not identify a development checkout.
     - `delineate(cell_size=...)` treats resampled cells as square. Those of a DEM only a few
       cells wide may not be, which shifts the stream threshold.
 
+- **Portable execution receipts report reference-line repairs and the failure reason.**
+  When `RasCmdr.compute_plan()` failed inside a Docker or Slurm executor, the receipt
+  dropped its reason and guidance. `receipt.error` now holds that reason. For unsteady
+  plans, `compute_diagnostics["reference_lines"]` holds the repair record and a warning,
+  given before the solve, when HEC-RAS 7.x under Wine cannot repair 2D reference lines.
+  See [2D reference lines under Wine](../user-guide/slurm-portable-execution.md#2d-reference-lines-under-wine).
+
 - **Long inline hydrographs and rating curves are read in full.**
   `RasUnsteady.get_inline_hydrograph_boundaries()` stopped after 5,010 values,
   so it could miss a later peak, and `validate_unsteady_results()` left the
