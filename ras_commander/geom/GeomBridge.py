@@ -984,15 +984,9 @@ class GeomBridge:
                         _, end_idx = GeomBridge._read_fixed_width_values(lines, idx + 1, count * 2)
                     except ValueError:
                         end_idx = idx + 1
-            elif "#Mann=" in lines[idx]:
-                values = GeomBridge._parse_csv_values(lines[idx])
-                count = GeomBridge._parse_optional_int(values[0]) if values else 0
-                if count:
-                    try:
-                        _, end_idx = GeomBridge._read_fixed_width_values(lines, idx + 1, count * 3)
-                    except ValueError:
-                        end_idx = idx + 1
-            elif "#XS Ineff=" in lines[idx]:
+            elif "#Mann=" in lines[idx] or "#XS Ineff=" in lines[idx]:
+                # Manning's n rows hold (station, n) pairs, or triplets in files
+                # from older versions, so read up to the next keyword.
                 end_idx = idx + 1
                 while end_idx < bridge_end_idx and '=' not in lines[end_idx]:
                     end_idx += 1
@@ -1563,6 +1557,34 @@ class GeomBridge:
             raise IOError(f"Failed to read bridge abutment: {str(e)}")
 
     @staticmethod
+    def _read_approach_mannings(lines: List[str], header_idx: int) -> List[Tuple[float, float]]:
+        """Read the (station, n) pairs below a ``BR U/D #Mann=`` line.
+
+        Versions before this fix wrote (station, n, 0) triplets, which HEC-RAS
+        misreads. Those files are still read correctly here, with a warning.
+        """
+        header = lines[header_idx].split('=', 1)[1].split(',')
+        count = int(header[0]) if header[0].strip() else 0
+        if count <= 0:
+            return []
+        values = []
+        for line in lines[header_idx + 1:]:
+            if '=' in line or len(values) >= count * 3:
+                break
+            values.extend(GeomParser.parse_fixed_width(line, GeomBridge.FIXED_WIDTH_COLUMN))
+        if len(values) < count * 2:
+            raise ValueError(f"Expected {count * 2} Manning's n values, found {len(values)}")
+        if len(values) == count * 3 and all(value == 0 for value in values[2::3]):
+            logger.warning(
+                "Bridge section Manning's n values are stored as (station, n, 0) "
+                "triplets, which HEC-RAS misreads. Write them again with "
+                "set_approach_sections() to repair the file."
+            )
+            return list(zip(values[0::3], values[1::3]))
+        values = values[:count * 2]
+        return list(zip(values[0::2], values[1::2]))
+
+    @staticmethod
     @log_call
     def get_approach_sections(geom_file: Union[str, Path],
                              river: str,
@@ -1656,41 +1678,29 @@ class GeomBridge:
 
                 # Upstream Manning's n
                 elif line.startswith("BR U #Mann="):
-                    value_str = GeomParser.extract_keyword_value(line, "BR U #Mann")
-                    count_values = [v.strip() for v in value_str.split(',')]
-                    count = int(count_values[0]) if count_values and count_values[0] else 0
-
-                    values, _ = GeomBridge._read_fixed_width_values(lines, j + 1, count * 3)
-                    for idx in range(0, len(values), 3):
-                        if idx + 1 < len(values):
-                            approach_data.append({
-                                'Location': 'upstream',
-                                'DataType': 'mannings_n',
-                                'Station': values[idx],
-                                'Elevation': None,
-                                'N_Value': values[idx + 1],
-                                'LeftBank': None,
-                                'RightBank': None
-                            })
+                    for station, n_value in GeomBridge._read_approach_mannings(lines, j):
+                        approach_data.append({
+                            'Location': 'upstream',
+                            'DataType': 'mannings_n',
+                            'Station': station,
+                            'Elevation': None,
+                            'N_Value': n_value,
+                            'LeftBank': None,
+                            'RightBank': None
+                        })
 
                 # Downstream Manning's n
                 elif line.startswith("BR D #Mann="):
-                    value_str = GeomParser.extract_keyword_value(line, "BR D #Mann")
-                    count_values = [v.strip() for v in value_str.split(',')]
-                    count = int(count_values[0]) if count_values and count_values[0] else 0
-
-                    values, _ = GeomBridge._read_fixed_width_values(lines, j + 1, count * 3)
-                    for idx in range(0, len(values), 3):
-                        if idx + 1 < len(values):
-                            approach_data.append({
-                                'Location': 'downstream',
-                                'DataType': 'mannings_n',
-                                'Station': values[idx],
-                                'Elevation': None,
-                                'N_Value': values[idx + 1],
-                                'LeftBank': None,
-                                'RightBank': None
-                            })
+                    for station, n_value in GeomBridge._read_approach_mannings(lines, j):
+                        approach_data.append({
+                            'Location': 'downstream',
+                            'DataType': 'mannings_n',
+                            'Station': station,
+                            'Elevation': None,
+                            'N_Value': n_value,
+                            'LeftBank': None,
+                            'RightBank': None
+                        })
 
                 # Upstream banks
                 elif line.startswith("BR U Banks="):
@@ -3576,7 +3586,9 @@ class GeomBridge:
 
                     values = []
                     for _, row in mann_df.iterrows():
-                        values.extend([row['Station'], row[n_col], 0])
+                        # HEC-RAS reads (station, n) pairs here, not the
+                        # (station, n, 0) triplets used by cross sections.
+                        values.extend([row['Station'], row[n_col]])
                     block_lines.append(f"{prefix} #Mann= {len(mann_df)} , 0 , 0\n")
                     block_lines.extend(GeomBridge._format_fixed_width_values(values, precision=3))
 

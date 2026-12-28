@@ -725,8 +725,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 20
-  executed_cells: 20
+  code_cells: 19
+  executed_cells: 19
 - id: 203_htab_parameter_optimization
   filename: 203_htab_parameter_optimization.ipynb
   title: HTAB Parameter Optimization for Model Stability
@@ -3016,8 +3016,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 14
-  executed_cells: 14
+  code_cells: 15
+  executed_cells: 15
 - id: 500_remote_execution_psexec
   filename: 500_remote_execution_psexec.ipynb
   title: Remote Execution with ras-commander
@@ -3038,14 +3038,13 @@ notebooks:
   - RasCmdr.compute_parallel
   - RasExamples.extract_project
   - ras.plan_df
-  - ras.project_folder
   - ras.project_name
   - ras.results_df
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 17
-  executed_cells: 17
+  code_cells: 16
+  executed_cells: 16
 - id: 510_linux_execution
   filename: 510_linux_execution.ipynb
   title: Linux Execution of HEC-RAS with ras-commander
@@ -3290,6 +3289,7 @@ notebooks:
   est_runtime: null
   data_project: null
   functions_used:
+  - HdfProject.get_project_extent
   - RasExamples.extract_project
   - RasMap.check_land_cover_layer
   - RasMap.check_layer
@@ -3311,7 +3311,7 @@ notebooks:
   learning_paths: []
   excluded: false
   code_cells: 25
-  executed_cells: 24
+  executed_cells: 25
 - id: 612_benefit_area_analysis
   filename: 612_benefit_area_analysis.ipynb
   title: Benefit-area mapping for storm-system alternatives
@@ -4962,6 +4962,8 @@ notebooks:
   est_runtime: null
   data_project: null
   functions_used:
+  - HdfResultsMesh.get_mesh_max_depth
+  - HdfResultsPlan.get_volume_accounting
   - RasCmdr.compute_plan
   - RasExamples.extract_project
   - ras.geom_df

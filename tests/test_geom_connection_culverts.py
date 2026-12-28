@@ -7,7 +7,9 @@ HEC-RAS acceptance is exercised by examples/227_2d_connection_culvert_authoring.
 """
 from pathlib import Path
 
+import pandas as pd
 import pytest
+from shapely.geometry import box
 
 from ras_commander.geom import GeomLateral
 
@@ -184,3 +186,45 @@ class TestWriterSafety:
         assert len(df) == 2
         assert not df["us_station"].isna().any()
         assert abs(df.iloc[0]["us_station"] - 12345.67) < 0.01
+
+
+class TestDimensionOrder:
+    def test_box_rise_is_written_before_span(self, tmp_path):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        GeomLateral.set_connection_culverts(geom, "Test", [_NEW])  # 8 wide, 6 high
+        assert "Connection Culv=2,6.0,8.0,60.0," in geom.read_text()
+        row = GeomLateral.get_connection_culverts(geom, "Test").iloc[0]
+        assert (row["Span"], row["Rise"]) == (8, 6)
+
+    @pytest.mark.parametrize("shape, chart, expected", [
+        (1, 1, "Connection Culv=1,8.0,,"), (6, 41, "Connection Culv=6,4.0,,")])
+    def test_single_dimension_shapes(self, tmp_path, shape, chart, expected):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        culvert = dict(_NEW, Shape=shape, Chart=chart, Rise=float("nan"))
+        GeomLateral.set_connection_culverts(geom, "Test", [culvert])
+        assert expected in geom.read_text()
+        assert GeomLateral.get_connection_culverts(geom, "Test").iloc[0]["Span"] == 8
+
+    @pytest.mark.parametrize("shape, chart", [(1, 1), (6, 41), (2, 8)])
+    def test_classification_does_not_need_rise_for_one_dimension_shapes(
+            self, tmp_path, shape, chart):
+        geom = _write(tmp_path, "Geom Title=T\nStorage Area=A,0,0\nBC Line Name=outlet\n")
+        GeomLateral.set_connection(
+            geom, "Test", [(0, 0), (100, 0)], "A", "A", weir_width=2, weir_coef=3,
+            crest_profile=pd.DataFrame({"Station": [0.0, 100.0], "Elevation": [600.0, 600.0]}))
+        rise = 6.0 if shape == 2 else float("nan")
+        culvert = dict(_NEW, Shape=shape, Chart=chart, Rise=rise, barrels=[{
+            "name": "B1", "us_xy": (50.0, 30.0), "ds_xy": (50.0, -30.0),
+            "us_station": 50.0, "ds_station": 50.0}])
+        GeomLateral.set_connection_culverts(geom, "Test", [culvert])
+        # The classifier refuses table-size records for every shape; leave them out here
+        geom.write_text("".join(
+            line for line in geom.read_text().splitlines(True) if not line.startswith("Conn HTab")))
+        row = GeomLateral.classify_connections(geom, box(-100, -100, 200, 100)).iloc[0]
+        assert (row.action, row.reason) == ("keep", "CONNECTION_FULLY_CONTAINED")
+
+    def test_box_without_rise_is_rejected(self, tmp_path):
+        geom = _write(tmp_path, _EXISTING_CULV_BLOCK)
+        with pytest.raises(ValueError, match="missing Rise"):
+            GeomLateral.set_connection_culverts(
+                geom, "Test", [dict(_NEW, Rise=None)])
