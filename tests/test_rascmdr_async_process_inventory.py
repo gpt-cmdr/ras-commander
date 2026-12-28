@@ -27,6 +27,9 @@ class Process:
             "cwd": cwd,
         }
 
+    def as_dict(self, attrs):
+        return dict(self.info)
+
     def name(self):
         return self.info["name"]
 
@@ -62,22 +65,30 @@ def install_inventory(monkeypatch, process, *, recovered_name="Secure System", f
         name="nt", path=os.path, fspath=os.fspath, PathLike=os.PathLike
     ))
     monkeypatch.setattr(inspection, "_WINDOWS_PROCESS_NAMES", True)
-    monkeypatch.setattr(psutil, "process_iter", lambda attrs: iter([process]))
     fresh = iter(fresh_times)
     identities = []
+    unopened = []  # the scan opens each listed process once; later calls are checks
+
+    def pids():
+        unopened[:] = [process.pid]
+        return [process.pid]
 
     def fresh_process(pid):
+        if pid in unopened:
+            unopened.remove(pid)
+            return process
         identities.append(pid)
         value = next(fresh)
         if isinstance(value, Exception):
             raise value
-        return SimpleNamespace(pid=pid, create_time=lambda: value)
+        return SimpleNamespace(pid=pid, name=process.name, create_time=lambda: value)
 
     def snapshot(pid):
         if isinstance(recovered_name, Exception):
             raise recovered_name
         return recovered_name
 
+    monkeypatch.setattr(psutil, "pids", pids)
     monkeypatch.setattr(psutil, "Process", fresh_process)
     monkeypatch.setattr(inspection, "_windows_process_snapshot_name", snapshot)
     return identities
@@ -97,8 +108,8 @@ def test_complete_hdf_with_recovered_non_ras_name_finishes_async_wait(monkeypatc
         ("", OSError("snapshot denied"), (123.5,)),
         ("", "Secure System", (123.5, 124.5)),
         ("", "Secure System", (psutil.AccessDenied(pid=54321),)),
-        ("", "RasUnsteady.exe", (123.5, 123.5)),
-        ("RasUnsteady.exe", "unused", ()),
+        ("", "RasUnsteady.exe", (123.5, 123.5, 123.5)),
+        ("RasUnsteady.exe", "unused", (123.5,)),
     ],
 )
 def test_complete_hdf_cannot_override_incomplete_or_uncertain_ras_inventory(
@@ -116,7 +127,7 @@ def test_complete_hdf_cannot_override_incomplete_or_uncertain_ras_inventory(
 def test_canonical_inventory_preserves_exact_tmp_hdf_solver_match(monkeypatch, tmp_path, name):
     target = tmp_path / "Model.p01.tmp.hdf"
     process = Process(name=name, command=["RasUnsteady.exe", str(target)], cwd=str(tmp_path))
-    install_inventory(monkeypatch, process, recovered_name="RasUnsteady.exe")
+    install_inventory(monkeypatch, process, recovered_name="RasUnsteady.exe", fresh_times=(123.5,) * 3)
 
     assert RasCmdr._rasunsteady_process_running_for_tmp_hdf(target) is True
 
@@ -154,6 +165,6 @@ def test_text_pathlike_solver_argument_keeps_exact_match(monkeypatch, tmp_path):
 
 def test_non_windows_async_state_does_not_query_windows_inventory(monkeypatch, tmp_path):
     monkeypatch.setattr(cmdr, "os", SimpleNamespace(name="posix"))
-    monkeypatch.setattr(psutil, "process_iter", lambda attrs: pytest.fail("Windows inventory queried"))
+    monkeypatch.setattr(psutil, "pids", lambda: pytest.fail("Windows inventory queried"))
 
     assert RasCmdr._rasunsteady_process_running_for_tmp_hdf(tmp_path / "Model.p01.tmp.hdf") is False

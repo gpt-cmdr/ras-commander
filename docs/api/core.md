@@ -238,6 +238,7 @@ treated as requiring manual review.
         - cancel_plan_exact
         - compute_parallel
         - compute_plan
+        - compute_ensemble_rust
         - compute_plan_linux
         - compute_plan_precompiled
         - compute_test_mode
