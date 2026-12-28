@@ -467,7 +467,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | Notebook | Source | Runtime |
 | --- | --- | --- |
 | [800 - Quality Assurance with RasCheck](../notebooks/800_quality_assurance_rascheck.md)<br>This notebook demonstrates how to use the RasCheck module for validating HEC-RAS steady flow models using **multiple example projects** to show different validation scenarios. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/800_quality_assurance_rascheck.ipynb) | 17 s |
-| [801 - Advanced Structure Validation with RasCheck](../notebooks/801_advanced_structure_validation.md)<br>This notebook demonstrates the **advanced structure validation features** added to RasCheck in December 2025: | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/801_advanced_structure_validation.ipynb) | 5 s |
+| [801 - Advanced Structure Validation with RasCheck](../notebooks/801_advanced_structure_validation.md)<br>This notebook demonstrates the **advanced structure validation features** added to RasCheck in December 2025: | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/801_advanced_structure_validation.ipynb) | 6 s |
 
 ## 900s - AORC & Gridded Precipitation
 

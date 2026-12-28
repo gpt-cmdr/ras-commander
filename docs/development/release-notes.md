@@ -9,6 +9,19 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **RasCheck compares neighbouring cross sections, and profiles in order of severity.** The
+  cross-section, Manning's n and floodway checks sorted river stations as text. Where
+  stations differ in length, such as `99452.75` and `138154.4`, a check of two neighbouring
+  sections compared distant ones. Stations are now sorted as numbers. Checks of the starting
+  floodway surcharge could use the wrong downstream section for the same reason.
+    - Profile checks assumed that the most severe profile was listed first. They now order
+      profiles by the return period or exceedance percentage in the names, or by median
+      discharge if a name gives neither.
+    - The floodway was compared with the first profile listed. It is now compared with the
+      profile whose discharge is closest to its own.
+
+    Message counts from earlier versions are not comparable. Run RasCheck again on models
+    that were checked before.
 - **Bridge section roughness is written in the layout that HEC-RAS reads.**
   `GeomBridge.set_approach_sections()` wrote Manning's n as (station, n, 0) triplets, as in
   cross-section records. HEC-RAS reads (station, n) pairs in a bridge's own sections, so it
