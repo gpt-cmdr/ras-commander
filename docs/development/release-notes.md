@@ -16,6 +16,54 @@ alone does not identify a development checkout.
   result has two new columns. `last_contained_storm_lower_bank` gives the result at the lower
   bank, and `bank_capacity_differs` marks sections where the two differ. Review the marked
   sections. Capacity levels do not change.
+- **Opening HEC-RAS from the GUI tools opens the project again.** When the project path had no
+  space, HEC-RAS started without a project, because it accepts the path only in quotes. RAS
+  Mapper then had no geometry, and the layer workflows stopped with "Could not find RASMapper
+  tree node". The path is now always in quotes.
+- **RasCheck compares neighbouring cross sections, and profiles in order of severity.** The
+  cross-section, Manning's n and floodway checks sorted river stations as text. Where
+  stations differ in length, such as `99452.75` and `138154.4`, a check of two neighbouring
+  sections compared distant ones. Stations are now sorted as numbers. Checks of the starting
+  floodway surcharge could use the wrong downstream section for the same reason.
+    - Profile checks assumed that the most severe profile was listed first. They now order
+      profiles by the return period or exceedance percentage in the names, or by median
+      discharge if a name gives neither.
+    - The floodway was compared with the first profile listed. It is now compared with the
+      profile whose discharge is closest to its own.
+
+    Message counts from earlier versions are not comparable. Run RasCheck again on models
+    that were checked before.
+- **Bridge section roughness is written in the layout that HEC-RAS reads.**
+  `GeomBridge.set_approach_sections()` wrote Manning's n as (station, n, 0) triplets, as in
+  cross-section records. HEC-RAS reads (station, n) pairs in a bridge's own sections, so it
+  assigned roughness to the wrong stations. Copying the adjacent cross sections of the
+  Singler Bridge example into the bridge raised the upstream water surface by 236.6 ft. With
+  pairs, the result matches the unmodified model to within 0.01 ft. The layout was
+  established with controlled HEC-RAS 7.0 runs. `get_approach_sections()` still reads files
+  written by an earlier version, and warns. Write the sections again to repair such files,
+  and rerun the affected plans.
+- **SA/2D connection culverts no longer exchange span and rise.**
+  `GeomLateral.set_connection_culverts()` wrote span first, but HEC-RAS stores rise first.
+  A box requested 8 ft wide and 6 ft high was built 6 ft wide and 8 ft high.
+  `get_connection_culverts()` exchanged the reported values in the same way. All shapes
+  except circular were affected. Check connection culverts written with an earlier version,
+  write them again with the intended `Span` and `Rise`, and rerun the affected plans. Remove
+  any workaround that exchanged the values. `Rise` is now optional for circular and
+  semi-circular connection culverts.
+
+- **Semi-circular culverts are built at the requested width.** HEC-RAS stores the rise of a
+  semi-circle and doubles it to get the span. `GeomCulvert` and `GeomLateral` wrote the span
+  there, so a culvert requested with a span of 6 ft was built 12 ft wide. Reading one
+  reported half the real span. `Span` is now the full width and `Rise` is half of it. A
+  `Rise` that is not half of `Span` raises `ValueError`. Both corrections were confirmed
+  with HEC-RAS 7.0 geometry HDF files for all nine shapes.
+- **DSS date checks work with one date.** `RasDss.check_data_availability()` and
+  `check_pathname()` compared the record with the expected dates only if both the start and
+  the end were given. With one date, a record that was too short gave no warning. Each date is
+  now checked by itself, and a record that is short at both ends reports both. `2400` is
+  accepted as the end of the day; it raised `ValueError` before. The result is still a warning
+  with `passed=True`, so `is_valid` and `is_pathname_available()` do not change. Check
+  `has_warnings` as well.
 
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
@@ -25,7 +73,37 @@ alone does not identify a development checkout.
   withholds, it reads the start time as well. A process whose name shows that it is
   unrelated no longer makes the scan incomplete when its details cannot be read. The scan
   also no longer mixes up two processes when Windows gives one's process ID to the other.
-
+- **Rust runs report where the time after the solve goes.** `execution_details` now has
+  `post_solve_seconds`, and the seconds of each phase in `publication_timings`.
+- **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts
+  `rust_solver`, `rust_threads`, `rust_allow_unqualified_features`,
+  `rust_write_reference_output` and `rust_extra_args`. Runs without them use the same
+  command line as before.
+- **Storm ensembles.** `RasCmdr.compute_ensemble_rust()` and
+  `RasFastUnsteady.solve_ensemble()` solve several preprocessed plans on one mesh with
+  `fast-unsteady solve-ensemble`, and report the status of each plan.
+  `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
+  Each ensemble locks its output folder and campaign pack, so a second run started at
+  the same time cannot overwrite them.
+- **Support for fast-unsteady 0.6.** `compute_plan(engine="rust")` and
+  `compute_ensemble_rust()` accept `rust_linear_solver`, `rust_output_profile`,
+  `rust_slim_deflate_level`, `rust_shared_geometry`, `rust_mesh_cache` and
+  `rust_stage_dir`. Ensembles also accept `campaign_pack` and `writer_threads`. A run
+  without them sends the engine the same `solve` command as before.
+    - `compute_ensemble_rust()` reported every plan of a successful 0.6 run as failed,
+      because 0.6 prints the receipt of each plan only on request. RAS Commander now
+      requests it if the build can print it. Older builds still work.
+    - Engine 0.6 clusters storms by default, which runs the plans of an ensemble one
+      after another. `cluster_storms=False`, the default, now turns that off, and
+      `warmup_fork=False` turns off warm-up sharing.
+    - A plan with reference lines or points was refused unless you accepted their
+      omission, although 0.6 writes them by default.
+    - A run refuses a `rust_shared_geometry` file inside its `dest_folder`. With
+      `overwrite_dest=True` it would have deleted the file its result links to.
+    - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
+      it starts. It would have replaced the project's plan HDF with a compact one.
+- **`encroachment_output` is a known omitted output.** A Rust run of a plan with
+  encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions
   labeled numbers in model units as square meters, square feet, acres, acre-feet or cfs
   without converting them. The release given is the first in which the error was
@@ -280,6 +358,17 @@ alone does not identify a development checkout.
       seam can differ from RAS Mapper's export by tens of feet.
     - The receipt's `unqualified_options` lists the options used that the
       engine's record marks as not qualified and the unproven forms built.
+- **Qualified with ras-commander-fast-hdf 0.5.3.** The requirement stays
+  `>=0.5.0,<0.6` (bridge API 12), so new installs get 0.5.3. 0.5.3 moves to
+  hdf5-reader 0.13.1, which refuses at open a dataset whose contiguous storage
+  runs past the end of the file. Reading such a dataset directly through the
+  extension's `HdfSession` now raises `CorruptDataError` for every selection;
+  with 0.5.2 a whole read was refused as `resource_limit` and a short prefix
+  could be read. ras-commander's readers return the same result with either
+  engine, because h5py cannot open such a dataset (`fast_hdf.read_datasets`
+  raises h5py's `KeyError` in `auto` and `native` with 0.5.2 and 0.5.3).
+  `test_patched_contiguous_extent_never_aborts` expects the new refusal on
+  0.5.3 and the old behaviour on earlier engines.
 
 ### 0.128.0 — 2026-12-20
 
