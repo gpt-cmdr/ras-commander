@@ -168,7 +168,8 @@ alone does not identify a development checkout.
   `fast-unsteady solve-ensemble`, and report the status of each plan.
   `RasFastUnsteady.save_bundle()` keeps the bundle of each plan apart.
   Each ensemble locks its output folder and campaign pack, so a second run started at
-  the same time cannot overwrite them.
+  the same time cannot overwrite them. A campaign pack cannot be named `storm-<k>.hdf`,
+  the name of a result file, because another run could be writing that file.
 - **Support for fast-unsteady 0.6.** `compute_plan(engine="rust")` and
   `compute_ensemble_rust()` accept `rust_linear_solver`, `rust_output_profile`,
   `rust_slim_deflate_level`, `rust_shared_geometry`, `rust_mesh_cache` and
