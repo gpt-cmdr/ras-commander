@@ -304,11 +304,15 @@ class RasMapValidation:
 
         Args:
             layer_file: Path to raster file
-            max_resolution: Maximum acceptable resolution in meters (warn if coarser)
+            max_resolution: Maximum acceptable resolution in meters (warn if coarser).
+                The raster's cell size is converted from the units of its coordinate
+                system. It is not compared if that system is geographic or missing.
             check_nodata: If True, check nodata percentage
 
         Returns:
-            List[ValidationResult]: Raster metadata validation results
+            List[ValidationResult]: Raster metadata validation results. The
+                resolution details give ``resolution`` and ``units`` as stored in
+                the raster, and ``resolution_m`` in meters (None if not known).
         """
         from ras_commander.RasValidation import ValidationResult, ValidationSeverity
 
@@ -322,16 +326,32 @@ class RasMapValidation:
             with rasterio.open(layer_file) as src:
                 resolution = max(abs(src.res[0]), abs(src.res[1]))
 
-                if max_resolution and resolution > max_resolution:
+                units, meters_per_unit = "unknown units", None
+                if src.crs and src.crs.is_projected:
+                    units, meters_per_unit = src.crs.linear_units_factor
+                elif src.crs:
+                    units = "degrees"
+                resolution_m = None if meters_per_unit is None else resolution * meters_per_unit
+                size = f"{resolution:.6g} {units}"
+                if resolution_m is not None and meters_per_unit != 1:
+                    size += f" ({resolution_m:.2f} m)"
+                details = {"resolution": resolution, "units": units, "resolution_m": resolution_m}
+
+                if max_resolution and resolution_m is None:
                     results.append(ValidationResult(
                         check_name="resolution_check", severity=ValidationSeverity.WARNING, passed=True,
-                        message=f"Raster resolution is coarse: {resolution:.2f} meters (limit: {max_resolution} m)",
-                        details={"resolution": resolution, "max_resolution": max_resolution}))
+                        message=f"Raster resolution is {size}; not compared with the limit of {max_resolution} m",
+                        details={**details, "max_resolution": max_resolution}))
+                elif max_resolution and resolution_m > max_resolution:
+                    results.append(ValidationResult(
+                        check_name="resolution_check", severity=ValidationSeverity.WARNING, passed=True,
+                        message=f"Raster resolution is coarse: {size} (limit: {max_resolution} m)",
+                        details={**details, "max_resolution": max_resolution}))
                 else:
                     results.append(ValidationResult(
                         check_name="resolution_check", severity=ValidationSeverity.INFO, passed=True,
-                        message=f"Raster resolution acceptable: {resolution:.2f} meters",
-                        details={"resolution": resolution}))
+                        message=f"Raster resolution acceptable: {size}",
+                        details=details))
 
                 if check_nodata:
                     try:
@@ -433,13 +453,63 @@ class RasMapValidation:
                                     passed=True, message=f"Could not check spatial coverage: {e}")
 
     @staticmethod
+    def _check_layer_file(
+        rasmap_path: Path,
+        layer_name: str,
+        label: str,
+        layer_types: tuple
+    ) -> 'ValidationResult':
+        """Check that a layer is in the .rasmap file and that its data file exists."""
+        import xml.etree.ElementTree as ET
+        from ras_commander._land_classification_helper import resolve_rasmap_relative_path
+        from ras_commander.RasValidation import ValidationResult, ValidationSeverity
+
+        def failed(message, **details):
+            return ValidationResult(
+                check_name=f"{label.lower().replace(' ', '_')}_layer_exists",
+                severity=ValidationSeverity.ERROR, passed=False, message=message,
+                details={"layer_name": layer_name, **details})
+
+        try:
+            root = ET.parse(rasmap_path).getroot()
+        except (OSError, ET.ParseError) as e:
+            return failed(f"Failed to read rasmap file: {e}")
+
+        layers = {
+            layer.get("Name"): layer.get("Filename")
+            for layer in root.iter("Layer") if layer.get("Type") in layer_types
+        }
+        if label == "Terrain":
+            # Terrain registrations need no Type attribute
+            layers.update((layer.get("Name"), layer.get("Filename"))
+                          for layer in root.findall(".//Terrains/Layer"))
+        if layer_name not in layers:
+            return failed(f"{label} layer '{layer_name}' not found in rasmap", available=list(layers))
+        filename = layers[layer_name]
+        if not filename:
+            return failed(f"{label} layer '{layer_name}' names no file in rasmap")
+        layer_file = resolve_rasmap_relative_path(rasmap_path.parent, filename)
+        if not layer_file.is_file():
+            return failed(f"{label} layer '{layer_name}' refers to a missing file: {filename}",
+                          file=str(layer_file))
+
+        return ValidationResult(
+            check_name=f"{label.lower().replace(' ', '_')}_layer_validation",
+            severity=ValidationSeverity.INFO, passed=True,
+            message=f"{label} layer '{layer_name}' is in rasmap and its file exists. "
+                    "The contents of the file were not checked",
+            details={"layer_name": layer_name, "file": str(layer_file)})
+
+    @staticmethod
     @log_call
     def check_terrain_layer(
         rasmap_path: Union[str, Path],
         layer_name: str
     ) -> 'ValidationResult':
         """
-        Check terrain layer configuration in rasmap file.
+        Check that a terrain layer is in the rasmap file and that its file exists.
+
+        The elevations, extent and coordinate system are not checked.
 
         Args:
             rasmap_path: Path to .rasmap file
@@ -448,26 +518,8 @@ class RasMapValidation:
         Returns:
             ValidationResult: Terrain validation result
         """
-        from ras_commander.RasValidation import ValidationResult, ValidationSeverity
-        from .RasMap import RasMap
-
-        rasmap_path = Path(rasmap_path)
-        try:
-            terrain_names = RasMap.get_terrain_names(rasmap_path)
-            if layer_name not in terrain_names:
-                return ValidationResult(
-                    check_name="terrain_layer_exists", severity=ValidationSeverity.ERROR, passed=False,
-                    message=f"Terrain layer '{layer_name}' not found in rasmap",
-                    details={"layer_name": layer_name, "available": terrain_names})
-        except Exception as e:
-            return ValidationResult(
-                check_name="terrain_layer_exists", severity=ValidationSeverity.ERROR, passed=False,
-                message=f"Failed to read rasmap file: {e}")
-
-        return ValidationResult(
-            check_name="terrain_layer_validation", severity=ValidationSeverity.INFO, passed=True,
-            message=f"Terrain layer '{layer_name}' found in rasmap",
-            details={"layer_name": layer_name})
+        return RasMapValidation._check_layer_file(
+            Path(rasmap_path), layer_name, "Terrain", ("TerrainLayer",))
 
     @staticmethod
     @log_call
@@ -476,7 +528,9 @@ class RasMapValidation:
         layer_name: str
     ) -> 'ValidationResult':
         """
-        Check land cover layer configuration in rasmap file.
+        Check that a land cover layer is in the rasmap file and that its file exists.
+
+        The classes and Manning's n values are not checked.
 
         Args:
             rasmap_path: Path to .rasmap file
@@ -485,12 +539,8 @@ class RasMapValidation:
         Returns:
             ValidationResult: Land cover validation result
         """
-        from ras_commander.RasValidation import ValidationResult, ValidationSeverity
-
-        return ValidationResult(
-            check_name="land_cover_validation", severity=ValidationSeverity.INFO, passed=True,
-            message=f"Land cover validation for '{layer_name}' not yet implemented",
-            details={"layer_name": layer_name})
+        return RasMapValidation._check_layer_file(
+            Path(rasmap_path), layer_name, "Land Cover", ("LandCoverLayer", "LandCover"))
 
     @staticmethod
     @log_call
