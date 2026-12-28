@@ -1,12 +1,18 @@
-"""CI must use explicit local runners, without executing untrusted fork code."""
+"""CI must use free or explicit CLB runners, without executing untrusted fork code.
 
-import json
+The policy is in AGENTS.md, "GitHub Actions runner policy".
+"""
+
 import re
 from pathlib import Path
 
 import pytest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+# Standard GitHub-hosted runners, free for this public repository. Larger runners are billed.
+HOSTED = {"ubuntu-latest", "ubuntu-24.04", "windows-latest"}
+# (workflow file, job) of jobs that need CLB network storage, a GPU or an installed HEC-RAS.
+SELF_HOSTED_JOBS = set()
 TRUSTED = (
     "github.event_name != 'pull_request' || "
     "github.event.pull_request.head.repo.full_name == github.repository"
@@ -25,7 +31,7 @@ def _jobs(text):
 @pytest.mark.parametrize(
     "workflow", sorted(WORKFLOWS.glob("*.yml")), ids=lambda p: p.name
 )
-def test_jobs_use_local_runners_or_existing_protected_manual_routes(workflow):
+def test_jobs_use_standard_hosted_runners_or_existing_protected_manual_routes(workflow):
     text = workflow.read_text(encoding="utf-8")
     for name, job in _jobs(text):
         match = re.search(r"(?m)^    runs-on: (.+)$", job)
@@ -55,30 +61,22 @@ def test_jobs_use_local_runners_or_existing_protected_manual_routes(workflow):
                 text,
             )
             continue
-        if route.startswith("["):
+        if (workflow.name, name) in SELF_HOSTED_JOBS:
             labels = [value.strip(" \"'") for value in route.strip("[]").split(",")]
             assert "self-hosted" in labels, (workflow.name, name, route)
             assert any(label.startswith("clb-ci-") for label in labels)
+        elif route == "${{ matrix.runner }}":
+            runners = re.findall(r"(?m)^\s+(?:- )?runner: (.+)$", job)
+            assert runners and set(runners) <= HOSTED, (workflow.name, name, runners)
+            assert len(runners) == len(re.findall(r"(?m)^\s+- os: ", job))
         else:
-            assert route in {
-                "${{ fromJSON(matrix.self_hosted) }}",
-                (
-                    "${{ fromJSON(matrix.os == 'macos-15' && "
-                    '\'["self-hosted", "macOS", "ARM64", "clb-ci-macos"]\' '
-                    "|| matrix.self_hosted) }}"
-                ),
-            }, (workflow.name, name, route)
-            mappings = re.findall(r"(?m)^\s+self_hosted: '([^']+)'$", job)
-            assert mappings
-            for mapping in mappings:
-                assert "self-hosted" in json.loads(mapping)
-            assert "clb-ci-linux" in job and "clb-ci-windows" in job
+            assert route in HOSTED, (workflow.name, name, route)
 
 
 @pytest.mark.parametrize(
     "workflow", sorted(WORKFLOWS.glob("*.yml")), ids=lambda p: p.name
 )
-def test_pull_request_jobs_do_not_execute_fork_code_locally(workflow):
+def test_pull_request_jobs_do_not_execute_fork_code(workflow):
     text = workflow.read_text(encoding="utf-8")
     if not re.search(r"(?m)^  pull_request:", text):
         return

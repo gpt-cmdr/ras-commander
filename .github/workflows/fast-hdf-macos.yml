@@ -4,7 +4,7 @@ name: Native HDF extension (macOS arm64, manual)
 # so this workflow has no automatic trigger: it runs only from a manual dispatch
 # with include_macos set to true (off by default), and only after the maintainer
 # approves that specific run. A dispatch with the default input skips the job.
-# Linux and Windows run in fast-hdf.yml on CLB's self-hosted runners.
+# Linux and Windows run in fast-hdf.yml.
 #
 # The job steps are mirrored from fast-hdf.yml (job `native`): keep the two files
 # in sync. They are separate files because the CI-runner policy check proves
