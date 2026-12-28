@@ -31,6 +31,14 @@ alone does not identify a development checkout.
   restores the original file. See
   [HEC-RAS 7.0.2 single-plan execution](../user-guide/plan-execution.md#hec-ras-702-single-plan-execution).
 
+- **DSS date checks work with one date.** `RasDss.check_data_availability()` and
+  `check_pathname()` compared the record with the expected dates only if both the start and
+  the end were given. With one date, a record that was too short gave no warning. Each date is
+  now checked by itself, and a record that is short at both ends reports both. `2400` is
+  accepted as the end of the day; it raised `ValueError` before. The result is still a warning
+  with `passed=True`, so `is_valid` and `is_pathname_available()` do not change. Check
+  `has_warnings` as well.
+
 - **Runs no longer wait on unrelated Windows processes.** Several times per run, RAS
   Commander looks for HEC-RAS processes. It read the start time, command line and working
   folder of every process on the computer. On one workstation with psutil 7.2.2,
