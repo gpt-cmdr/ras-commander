@@ -7,6 +7,7 @@ preserving backward compatibility with existing code that uses bool, Dict, or Tu
 Classes:
     ComputeResult: Result of compute_plan() - backward compatible with bool
     ComputeParallelResult: Result of compute_parallel/test_mode - backward compatible with Dict[str, bool]
+    RustEnsembleResult: Result of compute_ensemble_rust - ComputeParallelResult plus the engine receipt
     RasControlResult: Result of RasControl.run_plan() - backward compatible with Tuple[bool, List[str]]
     FlowPathPolicyResult: Evidence for safe 1D overbank flow-path handling
     TerrainExportResult: Native RAS Mapper terrain export - backward compatible with bool
@@ -734,6 +735,43 @@ class ComputeParallelResult:
         n_success = sum(1 for v in self.execution_results.values() if v)
         n_total = len(self.execution_results)
         return f"ComputeParallelResult({n_success}/{n_total} succeeded, results_df={len(self.results_df)} rows)"
+
+
+@dataclass
+class RustEnsembleResult(ComputeParallelResult):
+    """
+    Result of RasCmdr.compute_ensemble_rust() and RasFastUnsteady.solve_ensemble().
+
+    Maps each plan name to its success, like ``ComputeParallelResult``. Unlike
+    that class, it is truthy only when every plan succeeded. ``results_df`` is
+    empty, because the result HDFs are not published to a project.
+
+    Attributes:
+        receipt: The engine's ``solve_ensemble`` summary, or an empty
+            dictionary when the engine did not produce one.
+        wall_seconds: Wall time of the call, bundle checks included.
+    """
+    receipt: Dict[str, Any] = field(default_factory=dict)
+    wall_seconds: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        """Detach and validate the receipt as well as the per-plan evidence."""
+        super().__post_init__()
+        self.receipt = _strict_json_object_copy(
+            self.receipt, field_name="RustEnsembleResult.receipt"
+        )
+
+    @property
+    def success(self) -> bool:
+        """Whether at least one plan ran and every plan succeeded."""
+        return bool(self.execution_results) and all(self.execution_results.values())
+
+    def __bool__(self) -> bool:
+        return self.success
+
+    def __repr__(self) -> str:
+        n_success = sum(1 for v in self.execution_results.values() if v)
+        return f"RustEnsembleResult({n_success}/{len(self)} succeeded)"
 
 
 @dataclass

@@ -55,7 +55,7 @@ from itertools import cycle
 from numbers import Number
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 import pandas as pd
 
@@ -66,6 +66,7 @@ from .ComputeResults import (
     PlanProcessInventory,
     RasProcessQueryError,
     RasProcessRecord,
+    RustEnsembleResult,
 )
 from .Decorators import log_call
 from .fast_hdf import release_native_sessions
@@ -87,6 +88,11 @@ from .LoggingConfig import get_logger
 from ._optional_deps import require_module
 from .RasBco import BcoMonitor
 from .RasDialogWatchdog import _DialogWatchdogRequiredError, _start_launch_dialog_watchdog
+from ._destination_lease import (
+    DestinationInUseError,
+    DestinationLease,
+    DestinationLeaseUnavailableError,
+)
 from ._time_budget import validate_time_limit
 from .RasPlan import RasPlan
 from .RasPrj import (
@@ -102,6 +108,8 @@ from .RasUtils import RasUtils
 from ._single_plan_project import (
     SinglePlanProjectError,
     SinglePlanProjectTransaction,
+    copy_project_folder,
+    ensure_project_available,
     single_plan_project_required,
 )
 
@@ -4007,6 +4015,17 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_solver: Optional[str] = None,
+        rust_threads: Optional[int] = None,
+        rust_allow_unqualified_features: Optional[Sequence[str]] = None,
+        rust_write_reference_output: Optional[bool] = None,
+        rust_extra_args: Optional[Sequence[str]] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
@@ -4034,12 +4053,20 @@ class RasCmdr:
                 RasProcess.exe before running the plan. During the plan run, HEC-RAS
                 recomputes all internal-boundary rating curves. The original plan
                 flags are restored after the run.
-                Implies force_rerun: the currency check compares only .p##/.g##/.u## mtimes against
-                the results HDF, so it cannot detect changes to land-cover sidecars. Skipping
-                would silently drop the reprocessing request. The RasProcess.exe request is
-                best effort; if unavailable, the plan still runs after .c## clearing.
+                Implies force_rerun: the currency check compares only .p##/.g##/.u## and inflow
+                DSS mtimes against the results HDF, so it cannot detect changes to land-cover
+                sidecars. Skipping would silently drop the reprocessing request. The
+                RasProcess.exe request is best effort; if unavailable, the plan still runs
+                after .c## clearing.
             force_rerun (bool, optional): Force execution even if results are current. Defaults to False.
                 When False (default), checks file modification times and skips if results are current.
+                When a DSS file is the only possible reason to rerun:
+
+                - No input DSS file is newer, but one is missing or cannot be opened: the results are kept, with a warning.
+                - An input DSS file is newer and the run can read all of them: the plan reruns.
+                - An input DSS file is newer but the run cannot read all of them: the plan fails and the project is not changed.
+
+                See ``RasCurrency.are_plan_results_current()`` for the files that are checked.
                 When True, always executes regardless of result currency.
             num_cores (int, optional): Number of cores to use for the plan execution.
                 If None, the current setting in the plan file is not changed.
@@ -4182,6 +4209,43 @@ class RasCmdr:
                 publication (stage ``omitted_outputs``). Accepted omissions
                 are logged and returned in
                 ``execution_details["omitted_outputs"]``. Default: none.
+            rust_solver: fast-unsteady ``--solver``, such as ``"mkl"``,
+                ``"faer"``, ``"amg"``, ``"gpu-amg"`` or ``"gpu-amg-vram"``. The
+                engine refuses a solver that its build or the plan does not
+                support. This and the ten options below require
+                ``engine="rust"``. Each defaults to the engine's own default.
+            rust_threads: fast-unsteady ``--threads`` for the Rust solve.
+                ``num_cores`` sets only the cores of native preprocessing.
+            rust_allow_unqualified_features: Feature keys, each passed as
+                ``--allow-unqualified-feature``. The results of such a run are
+                unqualified.
+            rust_write_reference_output: Set the engine's
+                ``FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`` to 1 or 0. With True,
+                reference line and point series that the engine writes need no
+                entry in ``rust_accept_omitted_outputs``; the run fails if it
+                does not write them. None keeps the environment's setting, or
+                else the engine's default, which is 1 from version 0.6.
+            rust_extra_args: Further arguments, passed to ``fast-unsteady
+                solve`` unchanged, such as ``["--physics", "auto"]``.
+            rust_linear_solver: fast-unsteady ``--linear-solver``, ``"auto"``
+                or ``"direct"``. This and the five options below need an engine
+                build with the flag; other builds stop with "unknown flag".
+            rust_output_profile: fast-unsteady ``--output-profile``:
+                ``"full"``, ``"envelope-only"`` (summary extrema only),
+                ``"fim-slim"`` (mapping geometry and the series for flood maps)
+                or ``"fim-slim-full-geom"``. All but ``"full"`` need a 2D-only
+                plan and a separate ``dest_folder``.
+            rust_slim_deflate_level: ``--slim-deflate-level``, 0 to 9, for the
+                compact profiles.
+            rust_shared_geometry: ``--shared-geometry``, an existing geometry
+                HDF of the same mesh that an ``"envelope-only"`` or
+                ``"fim-slim"`` result links to instead of holding a copy. The
+                link stores the absolute path, and nothing checks the mesh.
+                It must be outside ``dest_folder``, which the run clears.
+            rust_mesh_cache: ``--mesh-cache``, a folder for prepared mesh
+                tables that later runs reuse.
+            rust_stage_dir: ``--stage-dir``, a local folder where the engine
+                writes the result before it copies it to a slower destination.
             acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
                 7.0.2 notice that the geometry preprocessor will be rerun to
                 create the internal bridge curves (default False), as in
@@ -4275,6 +4339,10 @@ class RasCmdr:
                 * >8 cores: May have diminishing returns due to overhead
             - This function updates the RAS object's dataframes (plan_df, geom_df, etc.) after execution.
             - When skip_existing=True with dest_folder, the check happens AFTER copying to destination.
+            - A run with dest_folder leases that folder from before it is cleared until the run
+                ends. If another RAS Commander run uses the folder, for any project, nothing is
+                deleted and the result is a failure with
+                ``failure_stage="destination_lease"``. Runs in other folders are independent.
             - Verification is version-aware: modern plans inspect HDF completion;
                 legacy plans require a fresh ``.O##`` and inspect available stored
                 messages for errors.
@@ -4385,21 +4453,36 @@ class RasCmdr:
             rust_executable=rust_executable,
             intel_libm=intel_libm,
             rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+            rust_solver=rust_solver,
+            rust_threads=rust_threads,
+            rust_allow_unqualified_features=rust_allow_unqualified_features,
+            rust_write_reference_output=rust_write_reference_output,
+            rust_extra_args=rust_extra_args,
+            rust_linear_solver=rust_linear_solver,
+            rust_output_profile=rust_output_profile,
+            rust_slim_deflate_level=rust_slim_deflate_level,
+            rust_shared_geometry=rust_shared_geometry,
+            rust_mesh_cache=rust_mesh_cache,
+            rust_stage_dir=rust_stage_dir,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
-        result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
-        if (
-            result.success
-            or engine != "native"
-            or str(preprocess_engine).strip().lower() != "native"
-        ):
-            return result
-        return RasCmdr._retry_after_reference_line_completion(
-            result,
-            ras_object=ras_object,
-            dest_folder=dest_folder,
-            attempt_kwargs=attempt_kwargs,
-        )
+        # The attempt leases a separate destination before clearing it. The
+        # lease also covers the relaunch, which runs in that folder.
+        with DestinationLease("RasCmdr.compute_plan") as destination_lease:
+            attempt_kwargs["destination_lease"] = destination_lease
+            result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
+            if (
+                result.success
+                or engine != "native"
+                or str(preprocess_engine).strip().lower() != "native"
+            ):
+                return result
+            return RasCmdr._retry_after_reference_line_completion(
+                result,
+                ras_object=ras_object,
+                dest_folder=dest_folder,
+                attempt_kwargs=attempt_kwargs,
+            )
 
     @staticmethod
     def _retry_after_reference_line_completion(
@@ -4793,6 +4876,87 @@ class RasCmdr:
         }
 
     @staticmethod
+    @log_call
+    def compute_ensemble_rust(
+        bundles: Union[Mapping[str, Union[str, Path]], Sequence[Union[str, Path]]],
+        output_folder: Union[str, Path],
+        *,
+        rust_executable: Optional[Union[str, Path]] = None,
+        intel_libm: Optional[Union[str, Path]] = None,
+        rust_solver: Optional[str] = None,
+        rust_threads: Optional[int] = None,
+        rust_allow_unqualified_features: Optional[Sequence[str]] = None,
+        rust_write_reference_output: Optional[bool] = None,
+        rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_extra_args: Optional[Sequence[str]] = None,
+        warmup_fork: Optional[bool] = None,
+        cluster_storms: bool = False,
+        envelope_only: bool = False,
+        check_bundles: bool = True,
+        max_runtime: Optional[float] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
+        campaign_pack: str | Path | None = None,
+        writer_threads: int | None = None,
+    ) -> 'RustEnsembleResult':
+        """Solve several preprocessed plans on one mesh with fast-unsteady.
+
+        EXPERIMENTAL. Calls ``RasFastUnsteady.solve_ensemble``, which documents
+        the arguments and the result; the ``rust_`` options have the meaning
+        they have in :meth:`compute_plan`. ``bundles`` are pre-solve plan HDFs,
+        by plan name or in order. Save each one with
+        ``RasFastUnsteady.save_bundle`` before preprocessing the next plan:
+        plans of one geometry share a sidecar file name.
+
+        Example:
+            ```python
+            bundles = {}
+            for plan in ["01", "02", "03"]:
+                prepared = RasPreprocess.preprocess_plan(plan, ras_object=project)
+                bundles[plan] = RasFastUnsteady.save_bundle(
+                    prepared, f"runs/bundles/{plan}"
+                )
+            # Native preprocessing turns on Write Detailed in the plan file.
+            sweep = RasCmdr.compute_ensemble_rust(
+                bundles, "runs/sweep", rust_accept_omitted_outputs=["write_detailed"]
+            )
+            for plan, ok in sweep.items():
+                print(plan, ok, sweep.execution_details_by_plan[plan]["result_hdf"])
+            ```
+        """
+        from .RasFastUnsteady import RasFastUnsteady
+
+        return RasFastUnsteady.solve_ensemble(
+            bundles,
+            output_folder,
+            executable=rust_executable,
+            intel_libm=intel_libm,
+            solver=rust_solver,
+            threads=rust_threads,
+            allow_unqualified_features=rust_allow_unqualified_features,
+            write_reference_output=rust_write_reference_output,
+            accept_omitted_outputs=rust_accept_omitted_outputs,
+            extra_args=rust_extra_args,
+            warmup_fork=warmup_fork,
+            cluster_storms=cluster_storms,
+            envelope_only=envelope_only,
+            check_bundles=check_bundles,
+            max_runtime=max_runtime,
+            linear_solver=rust_linear_solver,
+            output_profile=rust_output_profile,
+            slim_deflate_level=rust_slim_deflate_level,
+            shared_geometry=rust_shared_geometry,
+            mesh_cache=rust_mesh_cache,
+            stage_dir=rust_stage_dir,
+            campaign_pack=campaign_pack,
+            writer_threads=writer_threads,
+        )
+
+    @staticmethod
     def _compute_plan_attempt(
         plan_number: Union[str, Number, Path],
         dest_folder=None,
@@ -4822,9 +4986,25 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_solver: Optional[str] = None,
+        rust_threads: Optional[int] = None,
+        rust_allow_unqualified_features: Optional[Sequence[str]] = None,
+        rust_write_reference_output: Optional[bool] = None,
+        rust_extra_args: Optional[Sequence[str]] = None,
+        rust_linear_solver: str | None = None,
+        rust_output_profile: str | None = None,
+        rust_slim_deflate_level: int | None = None,
+        rust_shared_geometry: str | Path | None = None,
+        rust_mesh_cache: str | Path | None = None,
+        rust_stage_dir: str | Path | None = None,
         acknowledge_bridge_reprocess: bool = False,
+        destination_lease: DestinationLease,
     ) -> 'ComputeResult':
-        """Run one plan execution attempt. ``compute_plan`` documents the arguments."""
+        """Run one plan execution attempt. ``compute_plan`` documents the arguments.
+
+        ``destination_lease`` receives the lease on ``dest_folder``; the caller
+        releases it.
+        """
         if type(disable_omp_affinity) is not bool:
             raise TypeError("disable_omp_affinity must be a bool")
         if not isinstance(acknowledge_bridge_reprocess, bool):
@@ -4873,17 +5053,40 @@ class RasCmdr:
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
                 require_dialog_watchdog=require_dialog_watchdog,
                 accept_omitted_outputs=rust_accept_omitted_outputs,
+                solver=rust_solver,
+                threads=rust_threads,
+                allow_unqualified_features=rust_allow_unqualified_features,
+                write_reference_output=rust_write_reference_output,
+                extra_args=rust_extra_args,
+                linear_solver=rust_linear_solver,
+                output_profile=rust_output_profile,
+                slim_deflate_level=rust_slim_deflate_level,
+                shared_geometry=rust_shared_geometry,
+                mesh_cache=rust_mesh_cache,
+                stage_dir=rust_stage_dir,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
-        if (
-            rust_executable is not None
-            or intel_libm is not None
-            or rust_accept_omitted_outputs is not None
-        ):
+        rust_only = {
+            "rust_executable": rust_executable,
+            "intel_libm": intel_libm,
+            "rust_accept_omitted_outputs": rust_accept_omitted_outputs,
+            "rust_solver": rust_solver,
+            "rust_threads": rust_threads,
+            "rust_allow_unqualified_features": rust_allow_unqualified_features,
+            "rust_write_reference_output": rust_write_reference_output,
+            "rust_extra_args": rust_extra_args,
+            "rust_linear_solver": rust_linear_solver,
+            "rust_output_profile": rust_output_profile,
+            "rust_slim_deflate_level": rust_slim_deflate_level,
+            "rust_shared_geometry": rust_shared_geometry,
+            "rust_mesh_cache": rust_mesh_cache,
+            "rust_stage_dir": rust_stage_dir,
+        }
+        requested = [name for name, value in rust_only.items() if value is not None]
+        if requested:
             raise ValueError(
-                'rust_executable, intel_libm and rust_accept_omitted_outputs '
-                'require engine="rust"'
+                'These options require engine="rust": ' + ", ".join(requested)
             )
         _require_process_supervision("RasCmdr.compute_plan()")
         _success = False
@@ -5031,6 +5234,26 @@ class RasCmdr:
                     compute_ras = ras_obj
                     compute_prj_path = ras_obj.prj_file
                 else:
+                    try:
+                        destination_lease.acquire(dest_folder, clearing=overwrite_dest)
+                    except Exception as lease_error:
+                        _execution_details.update(
+                            failure_stage="destination_lease",
+                            failure_type=type(lease_error).__name__,
+                            failure_detail=str(lease_error),
+                        )
+                        raise
+                    if not force_rerun and not skip_existing and not force_geompre:
+                        # Refuse a run that cannot read its DSS files before the
+                        # destination is touched. The copy is checked again below.
+                        from .RasCurrency import RasCurrency
+                        RasCurrency._are_plan_results_current_for_execution(
+                            plan_number,
+                            ras_obj,
+                            output_format=infer_execution_result_format(ras_obj),
+                            run_folder=dest_folder,
+                            warn=False,
+                        )
                     if dest_folder.exists():
                         if overwrite_dest:
                             if not RasUtils.remove_with_retry(dest_folder, ras_object=ras_obj):
@@ -5043,7 +5266,10 @@ class RasCmdr:
                             raise ValueError(error_msg)
 
                     dest_folder.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(ras_obj.project_folder, dest_folder, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+                    copy_project_folder(
+                        ras_obj.project_folder, dest_folder, ras_obj.prj_file,
+                        dirs_exist_ok=True,
+                    )
                     logger.info("Copied project folder to destination: %s", dest_folder.name)
                     logger.debug(f"Copied project folder to destination path: {dest_folder}")
 
@@ -5134,8 +5360,8 @@ class RasCmdr:
 
             # Smart skip: check file modification times (unless force_rerun or skip_existing)
             # Note: Smart skip is bypassed when skip_existing=True since that provides explicit skip logic
-            # force_geompre also bypasses the skip: currency only
-            # compares .p##/.g##/.u## mtimes against the results HDF, so it cannot
+            # force_geompre also bypasses the skip: currency only compares
+            # .p##/.g##/.u## and inflow DSS mtimes against the results HDF, so it cannot
             # see sidecar-only changes. Skipping would silently drop the native
             # reprocessing request and return success.
             if not force_rerun and not skip_existing and not force_geompre:
@@ -5145,6 +5371,9 @@ class RasCmdr:
                         plan_number,
                         compute_ras,
                         output_format=_execution_result_format,
+                        source_folder=(
+                            Path(ras_obj.project_folder) if dest_folder is not None else None
+                        ),
                     )
                 )
                 if is_current:
@@ -5158,6 +5387,23 @@ class RasCmdr:
                     )
                 else:
                     logger.debug(f"Plan {plan_number} needs execution: {reason}")
+
+            # Another launch may have reduced the project file to its own plan.
+            # Refuse here, before this run changes any file.
+            try:
+                ensure_project_available(compute_prj_path)
+            except SinglePlanProjectError as in_use_error:
+                _execution_details.update(
+                    failure_stage="single_plan_project_guard",
+                    failure_type=type(in_use_error).__name__,
+                    failure_detail=str(in_use_error),
+                )
+                logger.error("Plan %s not run: %s", plan_number, in_use_error)
+                raise
+
+            if dest_folder is not None:
+                from .RasCurrency import RasCurrency
+                RasCurrency._warn_unreachable_staged_dss(plan_number, ras_obj, dest_folder)
 
             # A plan that requests legacy energy-bridge conversion makes
             # HEC-RAS 7 show a modal notice that nobody can answer in a
@@ -6192,6 +6438,15 @@ class RasCmdr:
             failure_type = (
                 "TimeoutError" if runtime_timed_out else type(e).__name__
             )
+            from .RasCurrency import DssInputUnavailableError
+            if isinstance(e, DssInputUnavailableError):
+                _execution_details.update(
+                    {
+                        "failure_stage": "dss_input_check",
+                        "failure_type": failure_type,
+                        "failure_detail": str(e),
+                    }
+                )
             if _did_execute and not _launch_observed:
                 _execution_details.update(
                     {
@@ -6812,6 +7067,9 @@ class RasCmdr:
 
         Raises:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
+            RuntimeError: If another RAS Commander run uses the destination folder or, without
+                dest_folder, the project folder that the worker folders are named after.
+                Nothing is deleted.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
             RuntimeError: If the project object is not initialized.
@@ -6904,6 +7162,7 @@ class RasCmdr:
         execution_results: Dict[str, bool] = {}
         execution_details_by_plan: Dict[str, Dict[str, Any]] = {}
         filtered_plan_numbers: List[str] = []
+        destination_lease = DestinationLease("RasCmdr.compute_parallel")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         # False until the first worker task is submitted for execution.
         # Errors before that point are caller/setup errors with no per-plan
@@ -6928,6 +7187,7 @@ class RasCmdr:
                     )
                     logger.error(error_msg)
                     raise ValueError(error_msg)
+                destination_lease.acquire(dest_folder_path, clearing=overwrite_dest)
                 if dest_folder_path.exists():
                     if overwrite_dest:
                         if not RasUtils.remove_with_retry(dest_folder_path, ras_object=None):
@@ -6939,7 +7199,10 @@ class RasCmdr:
                         logger.error(error_msg)
                         raise ValueError(error_msg)
                 dest_folder_path.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(project_folder, dest_folder_path, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(
+                    project_folder, dest_folder_path, ras_obj.prj_file,
+                    dirs_exist_ok=True,
+                )
                 logger.info("Copied project folder to destination: %s", dest_folder_path.name)
                 logger.debug(f"Copied project folder to destination path: {dest_folder_path}")
                 project_folder = dest_folder_path
@@ -7021,6 +7284,12 @@ class RasCmdr:
                     execution_details_by_plan=execution_details_by_plan,
                 )
 
+            if dest_folder is None:
+                # Existing worker folders are cleared below. Their names come
+                # from this folder, so its lease covers them; a destination is
+                # already leased.
+                destination_lease.acquire(project_folder, clearing=False)
+
             max_workers = min(max_workers, num_plans)
             logger.info(f"Adjusted max_workers to {max_workers} based on the number of plans to compute: {num_plans}")
 
@@ -7032,7 +7301,7 @@ class RasCmdr:
                     if not RasUtils.remove_with_retry(worker_folder, ras_object=None):
                         raise PermissionError(f"Unable to remove existing worker folder: {worker_folder}")
                     logger.debug(f"Removed existing worker folder: {worker_folder}")
-                shutil.copytree(project_folder, worker_folder, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(project_folder, worker_folder, ras_obj.prj_file)
                 logger.debug(f"Created worker folder {worker_id}: {worker_folder}")
 
                 try:
@@ -7063,6 +7332,7 @@ class RasCmdr:
             # result families and stale messages inside the disposable worker
             # folders so a zero-exit/no-output run cannot promote source data
             # as a fresh worker result. Preserve .tmp.hdf preprocessing input.
+            from .RasCurrency import RasCurrency
             for worker_id, plan_num in plan_assignments:
                 worker_ras = worker_ras_objects[worker_id]
                 if worker_ras is None:
@@ -7072,6 +7342,9 @@ class RasCmdr:
                     result_format="both",
                     include_message_sidecars=True,
                     ras_object=worker_ras,
+                )
+                RasCurrency._warn_unreachable_staged_dss(
+                    plan_num, ras_obj, worker_ras.project_folder
                 )
 
             def run_worker(worker_id):
@@ -7675,15 +7948,18 @@ class RasCmdr:
                 execution_details_by_plan=execution_details_by_plan,
             )
         finally:
-            if promotion_lock_lease is not None:
-                if not RasCmdr._release_destination_promotion_lock(
-                    promotion_lock_lease
-                ):
-                    logger.warning(
-                        "Preserved destination promotion lock after ownership "
-                        "verification failed: %s",
-                        promotion_lock_lease.get("path"),
-                    )
+            try:
+                if promotion_lock_lease is not None:
+                    if not RasCmdr._release_destination_promotion_lock(
+                        promotion_lock_lease
+                    ):
+                        logger.warning(
+                            "Preserved destination promotion lock after ownership "
+                            "verification failed: %s",
+                            promotion_lock_lease.get("path"),
+                        )
+            finally:
+                destination_lease.release()
 
     @staticmethod
     @log_call
@@ -7764,6 +8040,7 @@ class RasCmdr:
 
         Raises:
             ValueError: If the destination folder already exists, is not empty, and overwrite_dest is False.
+            RuntimeError: If another RAS Commander run uses the test folder. Nothing is deleted.
             FileNotFoundError: If project files cannot be found.
             PermissionError: If there are issues accessing or writing to folders.
 
@@ -7848,6 +8125,7 @@ class RasCmdr:
             if acknowledge_bridge_reprocess else {}
         )
         _require_process_supervision("RasCmdr.compute_test_mode()")
+        destination_lease = DestinationLease("RasCmdr.compute_test_mode")
         promotion_lock_lease: Optional[Dict[str, Any]] = None
         try:
             ras_obj = ras_object or ras
@@ -7874,6 +8152,7 @@ class RasCmdr:
                 logger.error(error_msg)
                 raise ValueError(error_msg)
 
+            destination_lease.acquire(compute_folder, clearing=overwrite_dest)
             if compute_folder.exists():
                 if overwrite_dest:
                     release_native_sessions(compute_folder)
@@ -7889,7 +8168,7 @@ class RasCmdr:
                     raise ValueError(error_msg)
 
             try:
-                shutil.copytree(project_folder, compute_folder, ignore=RasUtils.ignore_windows_reserved)
+                copy_project_folder(project_folder, compute_folder, ras_obj.prj_file)
                 logger.info("Copied project folder to compute folder: %s", compute_folder.name)
                 logger.debug(f"Copied project folder to compute folder path: {compute_folder}")
             except Exception as e:
@@ -7976,6 +8255,10 @@ class RasCmdr:
                         result_format="both",
                         include_message_sidecars=True,
                         ras_object=compute_ras,
+                    )
+                    from .RasCurrency import RasCurrency
+                    RasCurrency._warn_unreachable_staged_dss(
+                        current_plan_number, ras_obj, compute_folder
                     )
                 start_time = time.time()
                 try:
@@ -8331,19 +8614,26 @@ class RasCmdr:
                 execution_details_by_plan=execution_details_by_plan,
             )
 
+        except (DestinationInUseError, DestinationLeaseUnavailableError) as e:
+            # An empty result would look like "no plan failed".
+            logger.error(f"compute_test_mode failed before execution: {str(e)}")
+            raise
         except Exception as e:
             logger.critical(f"Error in compute_test_mode: {str(e)}")
             return ComputeParallelResult()
         finally:
-            if promotion_lock_lease is not None:
-                if not RasCmdr._release_destination_promotion_lock(
-                    promotion_lock_lease
-                ):
-                    logger.warning(
-                        "Preserved destination promotion lock after ownership "
-                        "verification failed: %s",
-                        promotion_lock_lease.get("path"),
-                    )
+            try:
+                if promotion_lock_lease is not None:
+                    if not RasCmdr._release_destination_promotion_lock(
+                        promotion_lock_lease
+                    ):
+                        logger.warning(
+                            "Preserved destination promotion lock after ownership "
+                            "verification failed: %s",
+                            promotion_lock_lease.get("path"),
+                        )
+            finally:
+                destination_lease.release()
 
     @staticmethod
     @log_call

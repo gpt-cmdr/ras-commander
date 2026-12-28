@@ -67,6 +67,7 @@ from ._single_plan_project import (
     SinglePlanLaunchLifecycle,
     SinglePlanProjectError,
     SinglePlanProjectTransaction,
+    ensure_project_available,
     release_label,
     single_plan_project_required,
 )
@@ -619,6 +620,17 @@ class RasPreprocess:
                 success=False, plan_number=plan_num,
                 geometry_number=geometry_number,
                 error=f"Project file not found: {prj_file}",
+                elapsed_seconds=time.time() - start_time,
+            )
+
+        # Another launch may have reduced the project file to its own plan.
+        try:
+            ensure_project_available(prj_file)
+        except SinglePlanProjectError as e:
+            return make_result(
+                success=False, plan_number=plan_num,
+                geometry_number=geometry_number,
+                error=f"Could not launch HEC-RAS preprocessing: {e}",
                 elapsed_seconds=time.time() - start_time,
             )
 

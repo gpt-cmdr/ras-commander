@@ -33,13 +33,14 @@ from ..ExecutionArtifacts import (
     get_plan_result_artifact_paths,
     infer_execution_result_format,
 )
-from ..RasCurrency import RasCurrency
+from ..RasCurrency import DssInputUnavailableError, RasCurrency
 from ..RasPlan import RasPlan
 from ..RasPrj import _matching_copied_prj_file
 from ..RasUtils import RasUtils
 from .._single_plan_project import (
     SinglePlanProjectError,
     _write_file_atomically,
+    copy_project_folder,
     filter_project_declaration,
     single_plan_project_required,
 )
@@ -457,14 +458,23 @@ def execute_psexec_plan(
         )
         return False
 
+    worker_temp_folder = Path(worker.share_path) / f"{project_name}_{plan_number}_SW{sub_worker_id}_{uuid.uuid4().hex[:8]}"
+    worker_project_path = worker_temp_folder / project_name
+
     # Step 0a: force_geompre implies execution because the currency check cannot
     # see changes to cached geometry-HDF tables or their land-cover sidecars.
     if not force_rerun and not force_geompre:
-        is_current, reason = RasCurrency._are_plan_results_current_for_execution(
-            plan_number,
-            ras_obj,
-            output_format=output_format,
-        )
+        try:
+            is_current, reason = RasCurrency._are_plan_results_current_for_execution(
+                plan_number,
+                ras_obj,
+                output_format=output_format,
+                run_folder=worker_project_path,
+                remote_host=True,
+            )
+        except DssInputUnavailableError as e:
+            logger.error(str(e))
+            return False
         if is_current:
             logger.debug(
                 "Skipping remote execution of plan %s: %s",
@@ -490,7 +500,6 @@ def execute_psexec_plan(
             return False
 
     # Step 1: Create temporary worker folder
-    worker_temp_folder = Path(worker.share_path) / f"{project_name}_{plan_number}_SW{sub_worker_id}_{uuid.uuid4().hex[:8]}"
     worker_temp_folder.mkdir(parents=True, exist_ok=True)
     logger.debug(f"Created worker folder: {worker_temp_folder}")
     psexec_launch_attempted = False
@@ -503,10 +512,15 @@ def execute_psexec_plan(
             plan_number,
             worker_temp_folder,
         )
-        shutil.copytree(project_folder, worker_temp_folder / project_name, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+        copy_project_folder(
+            project_folder, worker_project_path,
+            getattr(ras_obj, "prj_file", None), dirs_exist_ok=True,
+        )
 
-        worker_project_path = worker_temp_folder / project_name
         clear_worker_plan_hdf_artifacts(worker_project_path, plan_number, ras_obj)
+        RasCurrency._warn_unreachable_staged_dss(
+            plan_number, ras_obj, worker_project_path, remote_host=True,
+        )
         worker_artifacts = get_plan_result_artifact_paths(
             plan_number,
             ras_object=ras_obj,

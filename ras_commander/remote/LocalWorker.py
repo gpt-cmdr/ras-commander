@@ -26,6 +26,7 @@ from ..ExecutionArtifacts import (
 from ..LoggingConfig import get_logger
 from ..RasCurrency import RasCurrency
 from ..RasUtils import RasUtils
+from .._single_plan_project import copy_project_folder
 from ..fast_hdf import release_native_sessions
 
 logger = get_logger(__name__)
@@ -196,7 +197,10 @@ def execute_local_plan(
         # Step 2: Copy project to worker folder
         logger.debug(f"Copying project for plan {plan_number} to local worker folder: {worker_temp_folder}")
         worker_project_path = worker_temp_folder / project_name
-        shutil.copytree(project_folder, worker_project_path, dirs_exist_ok=True, ignore=RasUtils.ignore_windows_reserved)
+        copy_project_folder(
+            project_folder, worker_project_path,
+            getattr(ras_obj, "prj_file", None), dirs_exist_ok=True,
+        )
         staged_results_cleared = force_rerun or force_geompre
         if staged_results_cleared:
             clear_worker_plan_hdf_artifacts(worker_project_path, plan_number, ras_obj)
@@ -236,11 +240,13 @@ def execute_local_plan(
             _inherit_ras_version(temp_ras, ras_obj)
         output_format = infer_execution_result_format(temp_ras)
 
+        is_current = False
         if not staged_results_cleared:
-            is_current, _ = RasCurrency._are_plan_results_current_for_execution(
+            is_current, reason = RasCurrency._are_plan_results_current_for_execution(
                 plan_number,
                 temp_ras,
                 output_format=output_format,
+                source_folder=project_folder,
             )
             if not is_current:
                 clear_worker_plan_hdf_artifacts(
@@ -249,15 +255,20 @@ def execute_local_plan(
                     ras_obj,
                 )
 
-        logger.debug(f"Executing plan {plan_number} with RasCmdr.compute_plan()")
-        success = RasCmdr.compute_plan(
-            plan_number=plan_number,
-            ras_object=temp_ras,
-            clear_geompre=clear_geompre,
-            force_geompre=force_geompre,
-            force_rerun=force_rerun,
-            num_cores=num_cores
-        )
+        if is_current:
+            logger.debug(f"Skipping plan {plan_number}: {reason}")
+            success = True
+        else:
+            RasCurrency._warn_unreachable_staged_dss(plan_number, ras_obj, worker_project_path)
+            logger.debug(f"Executing plan {plan_number} with RasCmdr.compute_plan()")
+            success = RasCmdr.compute_plan(
+                plan_number=plan_number,
+                ras_object=temp_ras,
+                clear_geompre=clear_geompre,
+                force_geompre=force_geompre,
+                force_rerun=force_rerun,
+                num_cores=num_cores
+            )
 
         if not success:
             logger.error(

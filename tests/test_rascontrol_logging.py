@@ -6,6 +6,8 @@ import h5py
 import pandas as pd
 import pytest
 
+from _process_doubles import install_processes
+
 
 rascontrol_module = importlib.import_module("ras_commander.RasControl")
 RasControl = rascontrol_module.RasControl
@@ -54,7 +56,7 @@ def test_com_open_close_logs_project_open_at_debug(
             client=SimpleNamespace(Dispatch=lambda com_string: fake_com)
         ),
     )
-    monkeypatch.setattr(rascontrol_module.psutil, "process_iter", lambda attrs: [])
+    install_processes(monkeypatch, rascontrol_module.psutil, [])
     monkeypatch.setattr(
         rascontrol_module,
         "_find_our_ras_process",

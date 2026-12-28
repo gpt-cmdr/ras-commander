@@ -152,13 +152,13 @@ The deprecated `clear_geompre_hdf()` name cannot mutate silently.
 
 **Smart-skip caveat:** native recomputation only helps if `compute_plan()` gets far enough
 to request it. The smart skip is evaluated **before** the `clear_geompre` branch, and
-`are_plan_results_current()` compares only `.p##`/`.g##`/`.u##` mtimes against the results HDF. A
-sidecar/`LCMann` perturbation leaves all three untouched, so results still look "current",
+`are_plan_results_current()` compares only `.p##`/`.g##`/`.u##` and inflow DSS mtimes against the
+results HDF. A sidecar/`LCMann` perturbation leaves all of them untouched, so results still look "current",
 `compute_plan(clear_geompre=True)` returns success **without clearing and without running**, and the
 sample silently reuses the previous per-cell n. Pinned by
 `tests/test_rascmdr_compute_plan_control_flow.py::test_compute_plan_clear_geompre_is_skipped_when_results_are_current`.
 
-The skip only fires when the results genuinely look newer than `.p##`/`.g##`/`.u##`.
+The skip only fires when no `.p##`/`.g##`/`.u##` or inflow DSS file is newer than the results.
 Anything that refreshes one of those mtimes defeats it:
 
 | Ensemble shape | Skip fires? | What to use |
