@@ -19,9 +19,11 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
 
+from ._destination_lease import DestinationLease
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from ._ras_text import _write_ras_text
+from ._single_plan_project import copy_project_folder
 from .fast_hdf import release_native_sessions
 
 
@@ -527,7 +529,34 @@ class RasPermutation:
     ) -> dict:
         """
         Generate plan permutations from a template plan.
+
+        Existing batch folders are replaced. If another RAS Commander run uses
+        one of them, ``RuntimeError`` is raised before any is deleted.
         """
+        with DestinationLease("RasPermutation.generate_plans") as lease:
+            return RasPermutation._generate_plans(
+                template_plan,
+                parameters_df,
+                apply_fn,
+                suffix,
+                max_plans_per_batch,
+                clone_geom,
+                ras_object,
+                lease,
+            )
+
+    @staticmethod
+    def _generate_plans(
+        template_plan: str,
+        parameters_df: pd.DataFrame,
+        apply_fn: Callable[[Path, pd.Series, Any], None],
+        suffix: str,
+        max_plans_per_batch: int,
+        clone_geom: bool,
+        ras_object: Any,
+        lease: DestinationLease,
+    ) -> dict:
+        """``generate_plans`` under a lease that the caller releases."""
         from .RasPlan import RasPlan
         from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project, ras
         from .RasUtils import RasUtils
@@ -591,10 +620,15 @@ class RasPermutation:
         batch_folders: List[Path] = []
         master_rows: List[Dict[str, Any]] = []
 
+        planned_folders = [
+            source_project.parent / f"{source_project.name}_{suffix}_{index:03d}"
+            for index in range(1, len(batches) + 1)
+        ]
+        for batch_folder in planned_folders:
+            lease.acquire(batch_folder, clearing=True)
+
         for batch_index, batch_df in enumerate(batches, start=1):
-            batch_folder = source_project.parent / (
-                f"{source_project.name}_{suffix}_{batch_index:03d}"
-            )
+            batch_folder = planned_folders[batch_index - 1]
 
             if batch_folder.exists():
                 if batch_folder.resolve() == source_project.resolve():
@@ -604,10 +638,10 @@ class RasPermutation:
                 release_native_sessions(batch_folder)
                 shutil.rmtree(batch_folder)
 
-            shutil.copytree(
+            copy_project_folder(
                 source_project,
                 batch_folder,
-                ignore=RasUtils.ignore_windows_reserved,
+                getattr(source_ras, "prj_file", None),
             )
 
             batch_ras = RasPrj()

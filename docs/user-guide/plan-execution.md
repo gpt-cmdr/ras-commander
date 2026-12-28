@@ -100,6 +100,98 @@ print(run.execution_details["omitted_outputs"]["accepted"])
 The failure message names the families to accept. A family the engine could
 not check is listed under `unchecked` and needs the same acceptance.
 
+These options go to the engine. Without them, the engine uses its own defaults:
+
+| Option | Engine setting |
+|---|---|
+| `rust_solver` | `--solver`: `mkl`, `faer`, `amg`, `gpu-amg` or `gpu-amg-vram`, if the build has it |
+| `rust_threads` | `--threads`; `num_cores` only affects native preprocessing |
+| `rust_allow_unqualified_features` | One `--allow-unqualified-feature` for each key; the results are unqualified |
+| `rust_write_reference_output` | `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`, 1 or 0 |
+| `rust_linear_solver` | `--linear-solver`: `auto` or `direct` |
+| `rust_output_profile` | `--output-profile`: `full`, `envelope-only`, `fim-slim` or `fim-slim-full-geom` |
+| `rust_slim_deflate_level` | `--slim-deflate-level`, 0 to 9, for a compact profile |
+| `rust_shared_geometry` | `--shared-geometry`: a geometry HDF that an `envelope-only` or `fim-slim` result links to. It must be outside `dest_folder` |
+| `rust_mesh_cache` | `--mesh-cache`: a folder for prepared mesh tables |
+| `rust_stage_dir` | `--stage-dir`: a local folder for results on their way to a slower destination |
+| `rust_extra_args` | Any other `solve` arguments, unchanged |
+
+The options from `rust_linear_solver` to `rust_stage_dir` need a 0.6 engine build.
+An older build stops with "unknown flag". The compact profiles need a 2D-only plan and
+a `dest_folder`, because their results lack data that the project's own plan HDF must
+hold. `rust_shared_geometry` stores an absolute path in the result. Neither RAS
+Commander nor the engine checks that the file has the same mesh.
+
+!!! warning "Compact results of SI models"
+    Early 0.6 builds write wrong water surfaces for SI plans with `fim-slim` and
+    `fim-slim-full-geom`, without a message. Use `full` for SI models unless the
+    release notes of your engine build say that this is fixed.
+
+```python
+run = RasCmdr.compute_plan(
+    "18",
+    ras_object=project,
+    engine="rust",
+    rust_executable=cli,
+    dest_folder="bald-eagle-rust",
+    rust_solver="faer",
+    rust_threads=4,
+    rust_write_reference_output=True,
+    rust_accept_omitted_outputs=["dss_output"],
+)
+```
+
+#### Several storms on one mesh
+
+`RasCmdr.compute_ensemble_rust()` runs `fast-unsteady solve-ensemble`, which
+reads the mesh once and solves several plans in one process. It is experimental
+and needs an engine build later than `0.3.0-exp`. The plans must have identical
+geometry, and one call takes up to 64 of them. Preprocess each plan first:
+
+```python
+from ras_commander import RasFastUnsteady, RasPreprocess
+
+bundles = {}
+for plan in ["01", "02", "03"]:
+    prepared = RasPreprocess.preprocess_plan(plan, ras_object=project)
+    bundles[plan] = RasFastUnsteady.save_bundle(prepared, f"runs/bundles/{plan}")
+
+sweep = RasCmdr.compute_ensemble_rust(
+    bundles,
+    "runs/sweep",
+    rust_executable=cli,
+    rust_solver="faer",
+    rust_accept_omitted_outputs=["dss_output", "write_detailed"],
+    rust_extra_args=["--cpu-workers", "4"],
+)
+for plan, ok in sweep.items():
+    print(plan, ok, sweep.execution_details_by_plan[plan]["result_hdf"])
+```
+
+- Save each bundle before you preprocess the next plan. Plans of one geometry use
+  the same `.x##` file name, so the next plan replaces the file.
+- Without `--cpu-workers`, the engine solves all plans at the same time.
+- Native preprocessing turns on `Write Detailed` in the plan file, so accept
+  `write_detailed` unless you restore the file.
+- The result HDFs stay in the output folder. They are not copied to the project.
+- Give each ensemble its own output folder. A second run that uses the same folder or
+  campaign pack at the same time stops with `FileExistsError` before it solves anything.
+- `sweep` is true only if every plan succeeded. A failed plan does not affect
+  the others.
+- `warmup_fork=True` shares the warm-up of SWE-ELM plans whose warm-up is
+  identical, and `False` turns that off. By default the engine decides.
+- `cluster_storms=True` needs an engine build with that option. It never runs
+  different plans at the same time, so here it solves them one after another.
+  Engine 0.6 clusters by default. RAS Commander turns that off unless you set
+  `cluster_storms=True`.
+- `envelope_only=True` writes only the summary extrema. `campaign_pack="peaks.h5"`
+  writes the extrema of all plans to that one file instead. Its rows follow the order
+  of `bundles`. The engine writes the file only if every plan solves. With
+  `--cpu-workers`, also set `writer_threads`. The file never holds reference line or
+  point series, so a plan that requests them needs `reference_output` accepted.
+- With `rust_stage_dir`, a plan counts as successful only once its result is in the
+  output folder.
+
 `max_runtime` bounds the Rust solve process. Native preprocessing has its own
 deadline. A Rust run acknowledges the HEC-RAS bridge-curve regeneration notice
 by default. With `dialog_watchdog=False`, native preprocessing runs with no
@@ -230,6 +322,25 @@ API result and retains recovery files with an actionable diagnostic. If owned
 processes may still be running, the single-plan declaration stays in place;
 restore the original from backup only after those processes have stopped.
 
+While one plan is exposed, other processes that use RAS Commander behave as
+follows:
+
+- `init_ras_project()` and the project DataFrames list every plan. They read
+  the retained original, also after a run that crashed.
+- `compute_plan()`, `preprocess_plan()` and `run_geometry_preprocessor()` on
+  the same folder stop before they change a file. The error names the plan and
+  process that use the project. Wait for that run, then call again.
+- Calls that edit the `.prj`, such as `RasPlan.clone_plan()` and
+  `set_current_plan()`, raise `SinglePlanProjectError`, a `RuntimeError`.
+- Copies made by `dest_folder=`, `compute_parallel()`, `compute_test_mode()`,
+  `RasPermutation` and the remote workers get the full `.prj`.
+
+To compute plans of one project at the same time, give each run its own copy
+with `dest_folder=`, or use `compute_parallel()`. Two runs in one project
+folder are not supported. If a run crashes, the next launch or `.prj` edit
+restores the original file once the crashed process and its HEC-RAS processes
+have ended.
+
 Use a project copy or `dest_folder=` and keep the project closed in the GUI
 during execution. The active-launch check sees command-line project references;
 it cannot detect every interactive GUI session. The version gate uses the
@@ -333,6 +444,30 @@ success = RasCmdr.compute_plan(
 # Force geometry preprocessing
 success = RasCmdr.compute_plan("01", clear_geompre=True)
 ```
+
+### Destination folder lease
+
+A run that is given a destination leases that folder from before it is cleared
+until the run ends. This applies to `compute_plan()` with either engine,
+`compute_parallel()`, `compute_test_mode()`, and `Ras8Cmdr`. A second run that
+needs the folder stops before it deletes anything, whatever its project name:
+
+- `compute_plan()` returns a failed result. For the native engine,
+  `execution_details["failure_stage"]` is `"destination_lease"`, and
+  `failure_detail` names the run that holds the folder.
+- The other methods raise `RuntimeError` with the same message.
+
+Runs in different folders are independent. A run that clears a folder also stops
+when another run uses a folder inside or above it. `compute_parallel()` without
+`dest_folder` leases the project folder, because its worker folders are named
+after that folder.
+
+The lease is a lock on `.<folder name>.ras-commander-dest.lock`, beside the
+destination. The operating system releases it when the process exits, so a file
+that remains after a crash does not block later runs. The lease coordinates RAS
+Commander runs only. It does not cover the HEC-RAS GUI, plans that run in place,
+or an engine process that is still running after its Python process has ended.
+File systems without byte-range locks log a warning and run without a lease.
 
 ### Bounded Execution and Launch Evidence
 
@@ -1122,6 +1257,34 @@ if details["failure_type"] == "RasBlockingDialogError":
 `details["dialog_watchdog"]` records whether the watchdog was `requested` and
 `active`, and the `reason` when it was not. Without `pywin32` the plan is still
 launched with a warning, and an error form then blocks it until `max_runtime`.
+
+### Stalled preprocessing
+
+HEC-RAS can also stop working without a window that a watchdog could find.
+`RasPreprocess.preprocess_plan()` has no default time limit, but it ends such a
+launch when, for the whole `stall_window` (default 1800 seconds):
+
+- the same processes of this launch are alive, a HEC-RAS engine among them;
+- together they use at most 0.1% of one CPU core and transfer at most 1 MiB;
+- no file in the project folder or its subfolders is created, changed or removed;
+- none of them shows a window.
+
+Any activity restarts the window, so a run that takes hours is not affected. A
+signal that cannot be read also restarts it. The call then stops only the
+processes it started and returns a failed result:
+
+```python
+result = RasPreprocess.preprocess_plan("03")
+if result.signal_source == "native_process_stalled":
+    print(result.error)
+```
+
+The error gives each process with its PID, Windows session, CPU growth and
+thread states, and the last write in the project folder. Pass a larger
+`stall_window` if the project waits longer than this on slow storage, or `None`
+to turn the check off. The check does not end a launch that shows a window, for
+example in an interactive session; close that window or set `max_wait`. It is
+inactive under Wine and does not cover `compute_plan()`.
 
 Plans that set `UNET Convert EG Bridges= 1` make HEC-RAS 7.0.2 show a notice
 that the geometry preprocessor will be rerun to create the internal bridge

@@ -238,6 +238,7 @@ treated as requiring manual review.
         - cancel_plan_exact
         - compute_parallel
         - compute_plan
+        - compute_ensemble_rust
         - compute_plan_linux
         - compute_plan_precompiled
         - compute_test_mode
@@ -545,7 +546,9 @@ detailed `.bco` signal or an owned `RasUnsteady.exe` descendant after
 `.tmp.hdf`, `.b##`, and `.x##` are all non-empty. The returned
 `PreprocessResult.signal_source` records which path was used. First-run
 legal-assent dialogs are reported as blockers and are never accepted
-automatically.
+automatically. A launch that is alive but idle for the whole `stall_window`
+(default 1800 seconds) fails with `signal_source="native_process_stalled"`; see
+[stalled preprocessing](../user-guide/plan-execution.md#stalled-preprocessing).
 
 Gridded precipitation has a stricter readiness gate. The unsteady-flow HDF
 contains the authored source payload under
@@ -728,6 +731,7 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
         - get_1d_unsteady_options
         - get_2d_flow_options
         - get_flow_path
+        - get_flow_roughness_factors
         - get_geom_path
         - get_hdf_output_options
         - get_hdf_output_variables
@@ -749,13 +753,16 @@ The `get_comp_msgs()` method attempts to read computation messages from multiple
         - read_flow_description
         - read_geom_description
         - read_plan_description
+        - remove_flow_roughness_factors
         - remove_hdf_output_variable
         - renumber_geom
         - renumber_plan
         - renumber_steady
         - renumber_unsteady
+        - screen_flow_roughness_table
         - set_2d_equation_set
         - set_2d_flow_options
+        - set_flow_roughness_factors
         - set_geom
         - set_geom_preprocessor
         - set_hdf_output_options

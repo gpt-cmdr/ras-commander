@@ -79,6 +79,7 @@ from numbers import Number
 from .LoggingConfig import get_logger
 from .Decorators import log_call
 from ._ras_text import _write_ras_text
+from ._single_plan_project import ensure_project_available
 
 
 logger = get_logger(__name__)
@@ -237,12 +238,14 @@ class RasUtils:
     ) -> set[str]:
         """
         Ignore function for shutil.copytree that skips Windows reserved device names
-        and RAS Commander geometry lock files.
+        and RAS Commander lock files.
 
         Windows lists virtual device names (NUL, CON, PRN, etc.) in directory
         listings even though they are not real files. shutil.copytree fails
-        when it tries to copy them. This function filters them out. Geometry
-        lock files (``<project>.ras-commander-g##.lock``) describe the source
+        when it tries to copy them. This function filters them out. Geometry,
+        destination lease and promotion lock files
+        (``<project>.ras-commander-g##.lock``, ``.<folder>.ras-commander-dest.lock``,
+        ``.<project>.ras-commander-promotion.lock``) describe the source
         folder, so a copied project starts without them.
 
         Parameters:
@@ -250,13 +253,16 @@ class RasUtils:
             contents: List of names in the directory (provided by copytree)
 
         Returns:
-            set: Names to ignore (reserved device names and geometry lock files)
+            set: Names to ignore (reserved device names and lock files)
         """
+        from ._destination_lease import DESTINATION_LEASE_SUFFIX, PROMOTION_LOCK_SUFFIX
         from ._geometry_exclusion import is_geometry_lock_file
 
         ignored = set()
         for name in contents:
-            if is_geometry_lock_file(name):
+            if is_geometry_lock_file(name) or name.endswith(
+                (DESTINATION_LEASE_SUFFIX, PROMOTION_LOCK_SUFFIX)
+            ):
                 ignored.add(name)
                 continue
             stem = Path(name).stem.upper()
@@ -1266,6 +1272,7 @@ class RasUtils:
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
         
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()
@@ -1304,6 +1311,7 @@ class RasUtils:
         prefix = file_type[0].lower()
         target = f"{file_type} File={prefix}{number}"
 
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()
@@ -1346,6 +1354,7 @@ class RasUtils:
         old_line = f"{file_type} File={prefix}{old_number}"
         new_line_content = f"{file_type} File={prefix}{new_number}"
 
+        ensure_project_available(prj_file)
         try:
             with open(prj_file, 'r', encoding='utf-8', errors='replace') as f:
                 lines = f.readlines()

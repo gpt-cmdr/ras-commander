@@ -532,13 +532,19 @@ def _find_our_ras_process(
 
     candidates = {}  # {(pid, create_time): confidence_score}
 
+    from ._process_inspection import (
+        _command_has_exact_path,
+        iter_named_process_details,
+    )
+
     try:
         after = {
-            p.pid: p.info
-            for p in psutil.process_iter(
-                ['pid', 'name', 'cmdline', 'create_time', 'cwd', 'exe']
+            info['pid']: info
+            for info in iter_named_process_details(
+                ['ras.exe'],
+                ['pid', 'name', 'cmdline', 'create_time', 'cwd', 'exe'],
+                psutil_module=psutil,
             )
-            if p.info['name'] and p.info['name'].lower() == 'ras.exe'
         }
     except Exception as e:
         logger.warning(f"Error scanning for ras.exe processes: {e}")
@@ -560,8 +566,6 @@ def _find_our_ras_process(
         )
         if before_info is None or before_create_time != info.get('create_time'):
             new_identities.add((pid, create_time))
-
-    from ._process_inspection import _command_has_exact_path
 
     unique_new_identity = (
         next(iter(new_identities)) if len(new_identities) == 1 else None
@@ -1770,10 +1774,15 @@ class RasControl:
         # Take snapshot of ras.exe processes before COM launch
         before_snapshot = {}
         try:
+            from ._process_inspection import iter_named_process_details
+
             before_snapshot = {
-                p.pid: p.info
-                for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time'])
-                if p.info['name'] and p.info['name'].lower() == 'ras.exe'
+                info['pid']: info
+                for info in iter_named_process_details(
+                    ['ras.exe'],
+                    ['pid', 'name', 'cmdline', 'create_time'],
+                    psutil_module=psutil,
+                )
             }
         except Exception as e:
             logger.debug(f"Could not snapshot processes: {e}")

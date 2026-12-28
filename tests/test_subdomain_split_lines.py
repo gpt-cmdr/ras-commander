@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -193,3 +195,15 @@ def test_subdomain_import_is_lazy():
     ])
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("package", ["ras_commander", "ras_commander.subdomain"])
+def test_ras_subdomain_stays_the_class_after_its_module_is_imported(package):
+    """A fresh interpreter is needed because import order decides the outcome."""
+    code = (
+        "import ras_commander.subdomain.RasSubdomain\n"
+        f"from {package} import RasSubdomain\n"
+        "assert isinstance(RasSubdomain, type), RasSubdomain\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _process_doubles import install_processes
+
 
 rascontrol_module = importlib.import_module("ras_commander.RasControl")
 rasbco_module = importlib.import_module("ras_commander.RasBco")
@@ -1703,7 +1705,7 @@ def _patch_com_session(monkeypatch, tmp_path, fake_com, dispatched):
             )
         ),
     )
-    monkeypatch.setattr(rascontrol_module.psutil, "process_iter", lambda attrs: [])
+    install_processes(monkeypatch, rascontrol_module.psutil, [])
     monkeypatch.setattr(
         rascontrol_module,
         "_find_our_ras_process",
@@ -2136,17 +2138,23 @@ def test_find_controller_process_returns_atomic_exact_identity(
             "exe": str(executable),
         },
     )
+    for process in (exact, basename_collision):
+        process.as_dict = lambda attrs, info=process.info: dict(info)
     monkeypatch.setattr(rascontrol_module.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(
-        rascontrol_module.psutil,
-        "process_iter",
-        lambda _attrs: [basename_collision, exact],
+    install_processes(
+        monkeypatch, rascontrol_module.psutil, [basename_collision, exact]
     )
-    monkeypatch.setattr(
-        rascontrol_module.psutil,
-        "Process",
-        lambda pid: ExactProcess() if pid == 10 else pytest.fail("wrong PID"),
-    )
+    scanned_process = rascontrol_module.psutil.Process
+    opened = []
+
+    def open_process(pid):
+        opened.append(pid)
+        # The scan opens each process once; only the match is opened again.
+        if opened.count(pid) == 1:
+            return scanned_process(pid)
+        return ExactProcess() if pid == 10 else pytest.fail("wrong PID")
+
+    monkeypatch.setattr(rascontrol_module.psutil, "Process", open_process)
 
     (
         pid,
@@ -2371,7 +2379,7 @@ def test_com_session_preserves_failed_identity_proof_as_absent(
             client=SimpleNamespace(Dispatch=lambda _progid: fake_com)
         ),
     )
-    monkeypatch.setattr(rascontrol_module.psutil, "process_iter", lambda _attrs: [])
+    install_processes(monkeypatch, rascontrol_module.psutil, [])
     monkeypatch.setattr(
         rascontrol_module,
         "_find_our_ras_process",

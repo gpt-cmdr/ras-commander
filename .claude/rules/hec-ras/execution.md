@@ -400,7 +400,8 @@ RasCmdr.compute_plan("01", dest_folder="/output", overwrite_dest=True)
 
 **Safety**:
 - `False`: Prevents accidental data loss
-- `True`: Useful for automated re-runs
+- `True`: Useful for automated re-runs. A folder that another RAS Commander run
+  uses is refused before anything is deleted (`ras_commander/_destination_lease.py`)
 
 ### stream_callback
 
