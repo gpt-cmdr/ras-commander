@@ -854,6 +854,8 @@ class PreprocessResult:
             ``solver_create_debug_event``, ``no_solver_child``, ``solver_create_debug_error``,
             ``process_enumeration_unavailable`` (the process list stayed
             unreadable; ``error`` starts with ``PROCESS_ENUMERATION_UNAVAILABLE``),
+            ``native_process_stalled`` (HEC-RAS was alive but idle for the whole
+            ``stall_window``; ``error`` starts with ``NATIVE_PROCESS_STALLED``),
             or a blocking-condition identifier.
         full_result_copied: Whether a naturally completed ``p##.hdf`` supplied
             the temporary HDF fallback.
