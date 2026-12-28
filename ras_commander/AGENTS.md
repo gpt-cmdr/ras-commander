@@ -141,6 +141,10 @@ This file is the canonical local instruction file for the `ras_commander/` packa
   Never widen form dismissal to auto-discovered `Ras.exe` processes. In a
   non-interactive session `_form_is_shown()` uses the form's own `WS_VISIBLE`
   style, because `IsWindowVisible` is False for every window there.
+- Waits on native HEC-RAS have no default time limit. `preprocess_plan()` ends an
+  idle launch through `_native_stall.py`, which needs every signal (owned processes,
+  CPU, I/O, project files, windows) to agree for the whole `stall_window`. Treat an
+  unreadable signal as unknown and keep waiting; never turn this into a wall-clock limit.
 
 ## Testing Rules
 
