@@ -9,6 +9,16 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Subhourly inline rainfall in HEC-RAS 7.0, 7.0.1 and 7.0.2.** At some subhourly
+  interval ends, these versions apply the next interval's rate one computation step early.
+  The native total then differs from the written total. The written rainfall is correct and
+  stays unchanged. `RasUnsteady.set_precipitation_hyetograph()` now warns when the
+  project's version and the table match the conditions shown in native runs. The new
+  `HdfResultsMesh.compare_precipitation_depths()` compares written and applied depths after
+  a run. See
+  [Subhourly rainfall](../user-guide/atlas14-precipitation.md#subhourly-rainfall-in-hec-ras-70-701-and-702)
+  and [issue 398](https://github.com/gpt-cmdr/ras-commander/issues/398).
+
 - **`RasPreprocess.preprocess_plan()` ends a launch that is alive but idle.** A HEC-RAS
   7.0.2 launch in session 0 sat without CPU use, file changes or a window for more than an
   hour, and the call kept waiting. It now fails with
