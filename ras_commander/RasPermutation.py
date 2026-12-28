@@ -23,6 +23,7 @@ from ._destination_lease import DestinationLease
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from ._ras_text import _write_ras_text
+from ._single_plan_project import copy_project_folder
 from .fast_hdf import release_native_sessions
 
 
@@ -637,10 +638,10 @@ class RasPermutation:
                 release_native_sessions(batch_folder)
                 shutil.rmtree(batch_folder)
 
-            shutil.copytree(
+            copy_project_folder(
                 source_project,
                 batch_folder,
-                ignore=RasUtils.ignore_windows_reserved,
+                getattr(source_ras, "prj_file", None),
             )
 
             batch_ras = RasPrj()

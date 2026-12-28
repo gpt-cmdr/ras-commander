@@ -322,6 +322,25 @@ API result and retains recovery files with an actionable diagnostic. If owned
 processes may still be running, the single-plan declaration stays in place;
 restore the original from backup only after those processes have stopped.
 
+While one plan is exposed, other processes that use RAS Commander behave as
+follows:
+
+- `init_ras_project()` and the project DataFrames list every plan. They read
+  the retained original, also after a run that crashed.
+- `compute_plan()`, `preprocess_plan()` and `run_geometry_preprocessor()` on
+  the same folder stop before they change a file. The error names the plan and
+  process that use the project. Wait for that run, then call again.
+- Calls that edit the `.prj`, such as `RasPlan.clone_plan()` and
+  `set_current_plan()`, raise `SinglePlanProjectError`, a `RuntimeError`.
+- Copies made by `dest_folder=`, `compute_parallel()`, `compute_test_mode()`,
+  `RasPermutation` and the remote workers get the full `.prj`.
+
+To compute plans of one project at the same time, give each run its own copy
+with `dest_folder=`, or use `compute_parallel()`. Two runs in one project
+folder are not supported. If a run crashes, the next launch or `.prj` edit
+restores the original file once the crashed process and its HEC-RAS processes
+have ended.
+
 Use a project copy or `dest_folder=` and keep the project closed in the GUI
 during execution. The active-launch check sees command-line project references;
 it cannot detect every interactive GUI session. The version gate uses the
