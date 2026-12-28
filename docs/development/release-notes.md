@@ -9,6 +9,10 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Opening HEC-RAS from the GUI tools opens the project again.** When the project path had no
+  space, HEC-RAS started without a project, because it accepts the path only in quotes. RAS
+  Mapper then had no geometry, and the layer workflows stopped with "Could not find RASMapper
+  tree node". The path is now always in quotes.
 - **RasCheck compares neighbouring cross sections, and profiles in order of severity.** The
   cross-section, Manning's n and floodway checks sorted river stations as text. Where
   stations differ in length, such as `99452.75` and `138154.4`, a check of two neighbouring
