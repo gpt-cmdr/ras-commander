@@ -12445,7 +12445,7 @@ class RasUnsteady:
         That is the A-part, or the B-part when only A is empty: ``//B/C/D/E/F/``
         becomes ``//NEW/C/D/E/F/``. The other parts stay in position. Returns
         None if A and B are both empty, for a blank or malformed pathname, or
-        for another ``old_a_part``.
+        for another ``old_a_part``. A blank ``old_a_part`` matches a blank A-part.
         """
         dss_path = line[len('DSS Path='):].strip()
         parts = list(RasUnsteady._parse_dss_path(dss_path).values())
@@ -12454,7 +12454,9 @@ class RasUnsteady:
         if lead not in ('/', '//') or not (tail == '/' or (tail == '' and parts[5])):
             return None
         first = 0 if parts[0] else 1
-        if not parts[first] or (old_a_part is not None and parts[first] != old_a_part):
+        if not parts[first]:
+            return None
+        if old_a_part is not None and old_a_part not in (parts[0], parts[first]):
             return None
         parts[first] = new_a_part
         if dss_path.startswith('//'):  # empty A, or the legacy //A/B/C/D/E/F/
@@ -12503,8 +12505,11 @@ class RasUnsteady:
         new_a_part : str
             New A-part value (e.g., "A120A")
         old_a_part : str, optional
-            Only replace if current A-part (first name) matches this value. If
-            None, replaces regardless of current value.
+            Only replace if the first name, or the official A-part, matches this
+            value. The ``dss_part_a`` of ``boundaries_df`` can be passed; it is
+            blank for HEC-HMS paths and then matches any path with a blank
+            A-part. To check the subbasin name, pass ``dss_part_b`` for those
+            paths. If None, replaces regardless of current value.
         ras_object : optional
             Custom RAS object to use instead of the global one
 
@@ -12564,7 +12569,7 @@ class RasUnsteady:
             _write_ras_text(unsteady_path, "".join(lines), encoding="utf-8")
             logger.info(f"Updated {update_count} DSS paths in {unsteady_path.name}")
         else:
-            if old_a_part:
+            if old_a_part is not None:
                 logger.warning(f"No DSS paths found for station '{river_station}' with A-part '{old_a_part}'")
             else:
                 logger.warning(f"No DSS paths found for station '{river_station}'")
@@ -12723,7 +12728,8 @@ class RasUnsteady:
               skipped with a warning
             - new_a_part: str (optional) - new DSS A-part value; replaces the
               first name, as in update_dss_path_by_station()
-            - old_a_part: str (optional) - only replace if current A-part matches
+            - old_a_part: str (optional) - only replace if it matches, as in
+              update_dss_path_by_station()
             - new_multiplier: float (optional) - new QMult value
         ras_object : optional
             Custom RAS object to use instead of the global one

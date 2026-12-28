@@ -334,7 +334,7 @@ columns appear only when the source line is present):
 | `Use DSS` | str | `"True"` / `"False"` string (note: string, not bool) |
 | `DSS File` | str | raw DSS file reference |
 | `DSS Path` | str | raw DSS pathname |
-| `dss_part_a` … `dss_part_f` | str | parsed DSS pathname components A–F |
+| `dss_part_a` … `dss_part_f` | str | official parts A–F of `DSS Path`; a blank part is an empty string. HEC-HMS leaves part A blank, so the subbasin is in `dss_part_b` |
 | `Friction Slope` | str | raw friction-slope field for `Normal Depth` BCs |
 | `friction_slope_value` | float / None | parsed friction-slope value |
 | `critical_fallback_flag` | int / None | parsed critical-boundary fallback flag |
