@@ -3045,8 +3045,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 14
-  executed_cells: 14
+  code_cells: 15
+  executed_cells: 15
 - id: 500_remote_execution_psexec
   filename: 500_remote_execution_psexec.ipynb
   title: Remote Execution with ras-commander
