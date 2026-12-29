@@ -1,4 +1,4 @@
-"""The solver tag that a Rust run writes to the plan description, and ``--no-dss``.
+"""The solver tag of a Rust run in the plan description, and the project DSS file.
 
 The CLI and native preprocessing are replaced by stand-ins. No HEC-RAS or
 fast-unsteady executable runs.
@@ -22,6 +22,8 @@ from ras_commander.RasPreprocess import RasPreprocess
 fu = importlib.import_module("ras_commander.RasFastUnsteady")
 
 PLAN = "04"
+#: What the stand-in engine writes to a DSS file.
+RECORDS = b"|records of this run"
 #: The tag of ``_receipt()``, in the format of the engine's Compute Messages.
 QUALIFIED = (
     "[ras-commander-fast-unsteady 0.7.0 | solver=mkl | target=host | "
@@ -61,8 +63,10 @@ def _resident_receipt():
 class FakeCli:
     """Solve like the engine, with ``receipt`` as the variable part of its report."""
 
-    def __init__(self, receipt, *, omits_dss=False):
+    def __init__(self, receipt, *, omits_dss=False, dss=None, during_solve=None):
         self.receipt, self.omits_dss, self.calls = receipt, omits_dss, []
+        #: DSS file the engine writes, as the ``.b##`` spells it.
+        self.dss, self.during_solve = dss, during_solve
 
     def argv(self, command):
         return next(argv for argv in self.calls if argv[1] == command)
@@ -88,6 +92,13 @@ class FakeCli:
             with h5py.File(argv[argv.index("--out") + 1], "w") as hdf:
                 hdf.create_group(fu._UNSTEADY).attrs[fu._PRODUCER] = "test"
                 hdf[f"{fu._BASE_SERIES}/2D Flow Areas/A/Water Surface"] = [1.0, 2.0]
+            if self.dss and "--no-dss" not in argv:
+                # Like the engine: add to a file that is there, or make one.
+                path = Path(argv[argv.index("--out") + 1]).parent / self.dss
+                old = path.read_bytes() if path.exists() else b""
+                path.write_bytes(old + RECORDS)
+            if self.during_solve:
+                self.during_solve()
             report.update(
                 self.receipt,
                 schema="fast-unsteady-solve/v1",
@@ -99,7 +110,13 @@ class FakeCli:
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def sidecar():
+    """What the ``.b##`` says about the DSS file."""
+    return {"write": "T", "dss": "Out.dss"}
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, sidecar):
     folder = RasExamples.extract_project(
         "JunctionHydraulics", output_path=tmp_path / "src"
     )
@@ -109,6 +126,8 @@ def project(tmp_path, monkeypatch):
         paths = [Path(f"{stem}.{end}") for end in ("tmp.hdf", "b04", "x04")]
         for path in paths:
             path.write_bytes(b"bundle")
+        name = sidecar["dss"].format(folder=ras_object.project_folder)
+        paths[1].write_text(f"  Write DSS File  =  {sidecar['write']}\n{name}\n")
         return SimpleNamespace(
             elapsed_seconds=0.1,
             signal_source="test",
@@ -306,7 +325,7 @@ def test_failed_write_restores_the_plan(project, run, caplog, monkeypatch, raise
     assert result.success, result.execution_details
     assert result.execution_details["plan_description_tag"] is None
     assert plan.read_bytes() == before
-    assert any("Could not write the solver tag" in m for m in _warnings(caplog))
+    assert any("Could not update the solver tag" in m for m in _warnings(caplog))
 
 
 def test_unclosed_description_block_is_left_alone(project, caplog):
@@ -406,3 +425,129 @@ def test_no_dss_is_checked(project, run):
         run(_receipt(), rust_no_dss="yes")
     with pytest.raises(ValueError, match="rust_no_dss"):
         RasCmdr.compute_plan(PLAN, ras_object=project, rust_no_dss=True)
+
+
+def _dss(project):
+    return Path(project.project_folder) / "Out.dss"
+
+
+def _no_leftovers(folder):
+    return not [p for p in Path(folder).iterdir() if p.name.endswith((".tmp", ".before"))]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_new_dss_file_lands_beside_the_results(project, run, tmp_path, in_place):
+    options = {} if in_place else {"dest_folder": tmp_path / "run"}
+    result = run(FakeCli(_receipt(), dss="Out.dss"), **options)
+    assert result.success, result.execution_details
+    folder = Path(project.project_folder) if in_place else tmp_path / "run"
+    assert (folder / "Out.dss").read_bytes() == RECORDS
+    assert (folder / f"{project.project_name}.p{PLAN}.hdf").is_file()
+    assert Path(result.execution_details["project_dss_file"]) == folder / "Out.dss"
+    assert _dss(project).exists() is in_place
+    assert _no_leftovers(folder)
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_other_records_of_the_dss_file_are_kept(project, run, tmp_path, in_place):
+    _dss(project).write_bytes(b"inflow of the model")
+    options = {} if in_place else {"dest_folder": tmp_path / "run"}
+    result = run(FakeCli(_receipt(), dss="Out.dss"), **options)
+    assert result.success, result.execution_details
+    folder = Path(project.project_folder) if in_place else tmp_path / "run"
+    assert (folder / "Out.dss").read_bytes() == b"inflow of the model" + RECORDS
+    if not in_place:
+        assert _dss(project).read_bytes() == b"inflow of the model"
+    assert _no_leftovers(folder)
+
+
+def test_bundle_that_names_the_dss_file_by_its_full_path(project, run, sidecar):
+    """Native preprocessing of an in-place run works in a scratch copy."""
+    sidecar["dss"] = str(Path("{folder}") / "Out.dss")
+    _dss(project).write_bytes(b"inflow")
+    named = []
+
+    class Engine(FakeCli):
+        def run(self, argv, **kwargs):
+            if argv[1] == "solve":
+                self.dss = fu._dss_file_name(next(Path(argv[2]).parent.glob("*.b04")))
+                named.append(Path(self.dss))
+            return super().run(argv, **kwargs)
+
+    result = run(Engine(_receipt()))
+    assert result.success, result.execution_details
+    assert named[0].is_absolute() and named[0].parent != _dss(project).parent
+    assert _dss(project).read_bytes() == b"inflow" + RECORDS
+
+
+@pytest.mark.parametrize("case", ["no writer", "no_dss", "not requested"])
+def test_dss_file_is_untouched_when_none_is_written(project, run, sidecar, case):
+    _dss(project).write_bytes(b"inflow")
+    before = _dss(project).stat().st_mtime_ns
+    if case == "not requested":
+        sidecar["write"] = "F"
+    cli = FakeCli(_receipt(), dss="Out.dss" if case == "no_dss" else None)
+    result = run(cli, rust_no_dss=case == "no_dss")
+    assert result.success, result.execution_details
+    assert result.execution_details.get("project_dss_file") is None
+    assert _dss(project).read_bytes() == b"inflow"
+    assert _dss(project).stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("accept", [None, ["dss_output"]])
+def test_dss_file_changed_during_the_solve_is_not_replaced(project, run, caplog, accept):
+    _dss(project).write_bytes(b"inflow")
+    cli = FakeCli(
+        _receipt(),
+        dss="Out.dss",
+        during_solve=lambda: _dss(project).write_bytes(b"edited meanwhile"),
+    )
+    with caplog.at_level(logging.WARNING):
+        result = run(cli, rust_accept_omitted_outputs=accept)
+    assert _dss(project).read_bytes() == b"edited meanwhile"
+    hdf = Path(project.project_folder) / f"{project.project_name}.p{PLAN}.hdf"
+    assert result.success is hdf.exists() is bool(accept)
+    if accept:
+        assert any("changed during the Rust run" in m for m in _warnings(caplog))
+    else:
+        assert "changed during the Rust run" in result.execution_details["failure_detail"]
+
+
+@pytest.mark.parametrize("before", [None, b"inflow"])
+def test_dss_file_is_restored_if_the_results_cannot_be_published(
+    project, run, monkeypatch, before
+):
+    if before:
+        _dss(project).write_bytes(before)
+    seen = []
+
+    def refuse(*_args, **_kwargs):
+        seen.append(_dss(project).read_bytes())
+        return False, {"failure_detail": "disk full"}
+
+    monkeypatch.setattr(
+        RasCmdr, "_publish_plan_artifacts_transaction", staticmethod(refuse)
+    )
+    result = run(FakeCli(_receipt(), dss="Out.dss"))
+    assert not result.success
+    assert seen == [(before or b"") + RECORDS]
+    assert _dss(project).exists() is bool(before)
+    if before:
+        assert _dss(project).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("  Write DSS File        =        T\r\nMuncie.dss\r\nNext\r\n", "Muncie.dss"),
+        ("Write DSS File=T\n C:\\a b\\x.DSS \n", "C:\\a b\\x.DSS"),
+        ("Write DSS File=F\nMuncie.dss\n", None),
+        ("Write DSS File=T\nHydrograph Interval=1HOUR\n", None),
+        ("Write DSS File=T", None),
+        ("bundle", None),
+    ],
+)
+def test_dss_file_name(tmp_path, text, name):
+    path = tmp_path / "Model.b04"
+    path.write_bytes(text.encode())
+    assert fu._dss_file_name(path) == name

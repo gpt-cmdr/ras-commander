@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from uuid import uuid4
 
 from .ComputeResults import ComputeResult, PreprocessResult, RustEnsembleResult
 from .Decorators import log_call
@@ -23,7 +24,7 @@ from .ExecutionArtifacts import (
 )
 from .LoggingConfig import get_logger
 from .RasDialogWatchdog import _DialogWatchdogRequiredError
-from .RasPlan import RasPlan
+from .RasPlan import RasPlan, _read_plan_text
 from .RasPreprocess import RasPreprocess
 from .RasPrj import RasPrj, _copied_prj_init_kwargs, _inherit_ras_version
 from .RasUtils import RasUtils
@@ -623,10 +624,13 @@ def _solver_tag(run):
 
 
 def _tagged_description(description, tag):
-    """``description`` with ``tag`` in place of an earlier tag, or as a new last line."""
+    """``description`` with ``tag`` in place of an earlier tag, or as a new last line.
+
+    Without a ``tag``, an earlier one is removed.
+    """
     if not description.strip():
-        return tag
-    lines, placed = [], False
+        return tag or description
+    lines, placed = [], tag is None
     for line in description.split("\n"):
         match = _TAG_AT_LINE_START.match(line)
         if match:
@@ -641,28 +645,22 @@ def _tagged_description(description, tag):
     return "\n".join(lines if placed else [*lines, tag])
 
 
-def _tag_plan_description(number, project, folder, run):
-    """Write the solver tag of ``run`` to the description of the plan in ``folder``.
+def _set_plan_tag(plan, number, project, tag):
+    """Write ``tag`` to the description of the file ``plan``, or remove it if ``None``.
 
-    Returns the tag, or ``None`` if it was not written. The results are already
-    published, so a problem here is only logged.
+    Returns whether the description is as asked. A problem is only logged,
+    because the results of the run already exist.
     """
     try:
-        plan = RasPlan.get_plan_path(number, ras_object=project)
-        if plan is None or not plan.is_file() or not _same_file(plan.parent, folder):
-            logger.warning(
-                "Plan %s has no plan file beside its results; the solver tag was not "
-                "written to its description",
-                number,
-            )
-            return None
+        original, times = plan.read_bytes(), plan.stat()
+        if tag is None and f"[{_TAG_NAME} ".encode() not in original:
+            return True
         if not os.access(plan, os.W_OK):
             logger.warning(
-                "%s is read-only; the solver tag was not written to its description",
+                "%s is read-only; the solver tag in its description was not updated",
                 plan.name,
             )
-            return None
-        original, times = plan.read_bytes(), plan.stat()
+            return False
         markers = [
             line.strip().upper().rstrip(b":")
             for line in original.splitlines()
@@ -671,15 +669,14 @@ def _tag_plan_description(number, project, folder, run):
         if markers not in ([], [b"BEGIN DESCRIPTION", b"END DESCRIPTION"]):
             # Without both markers, other plan records would read as description.
             logger.warning(
-                "%s has a malformed description block; the solver tag was not written",
+                "%s has a malformed description block; its solver tag was not updated",
                 plan.name,
             )
-            return None
-        tag = _solver_tag(run)
+            return False
         description = RasPlan.read_plan_description(plan, ras_object=project)
         tagged = _tagged_description(description, tag)
         if tagged == description:
-            return tag
+            return True
         written = False
         try:
             written = RasPlan.update_plan_description(number, tagged, ras_object=project)
@@ -690,13 +687,138 @@ def _tag_plan_description(number, project, folder, run):
             # make RasCurrency report them as out of date.
             os.utime(plan, ns=(times.st_atime_ns, times.st_mtime_ns))
         if written:
-            return tag
-        logger.warning("Could not write the solver tag to the description of %s", plan.name)
+            return True
+        logger.warning("Could not update the solver tag in the description of %s", plan.name)
     except Exception as exc:
         logger.warning(
-            "Could not write the solver tag to the description of plan %s: %s", number, exc
+            "Could not update the solver tag in the description of plan %s: %s", number, exc
         )
+    return False
+
+
+def _tag_plan_description(number, project, folder, run):
+    """Write the solver tag of ``run`` to the description of the plan in ``folder``.
+
+    Returns the tag, or ``None`` if it was not written.
+    """
+    try:
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        found = plan is not None and plan.is_file() and _same_file(plan.parent, folder)
+        tag = _solver_tag(run)
+    except Exception as exc:
+        logger.warning("Could not write the solver tag of plan %s: %s", number, exc)
+        return None
+    if not found:
+        logger.warning(
+            "Plan %s has no plan file beside its results; the solver tag was not "
+            "written to its description",
+            number,
+        )
+        return None
+    return tag if _set_plan_tag(plan, number, project, tag) else None
+
+
+def _dss_file_name(b_file):
+    """The project DSS file that a ``.b##`` asks for, or ``None``.
+
+    HEC-RAS writes the name on the line after ``Write DSS File = T``.
+    """
+    lines = iter(_read_plan_text(b_file)[0].splitlines())
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "Write DSS File" and value.strip().upper() == "T":
+            name = next(lines, "").strip()
+            return name if name.lower().endswith(".dss") else None
     return None
+
+
+def _copy_over(source, target):
+    """Copy a file to ``target`` so that readers see the old or the new file."""
+    staged = target.with_name(f".{target.name}.{uuid4().hex[:16]}.tmp")
+    try:
+        shutil.copyfile(source, staged)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+@dataclass
+class _ProjectDss:
+    """The project DSS file of a run whose results are staged in a scratch folder.
+
+    The engine writes the file beside ``--out``. If one is there already, it
+    replaces only the plan's own records. The project's file can hold input and
+    the results of other plans, so the engine must start from a copy of it.
+    """
+
+    #: Where the engine writes the file, and where it belongs.
+    staged: Path
+    target: Path
+    #: Content of ``target`` before the solve, ``None`` if there was no file.
+    before: str | None
+    backup: Path | None = None
+    published: bool = False
+
+    @staticmethod
+    def _sha256(path):
+        from .RasCmdr import RasCmdr
+
+        return RasCmdr._artifact_sha256(path) if path.is_file() else None
+
+    @classmethod
+    def prepare(cls, b_file, scratch, project_folder, destination):
+        """Stage the DSS file the bundle asks for; ``None`` if none is staged.
+
+        A name that leads out of the scratch folder is left alone: the engine
+        then writes the file in its final place.
+        """
+        name = _dss_file_name(b_file)
+        if name is None:
+            return None
+        staged = Path(os.path.normpath(Path(scratch) / name))
+        # The bundle can name its own folder, which is a scratch copy of the
+        # project in an in-place run and the destination otherwise.
+        folder = next(
+            (Path(f) for f in (project_folder, scratch) if staged.is_relative_to(f)), None
+        )
+        if folder is None or folder == destination:
+            return None
+        target = destination / staged.relative_to(folder)
+        if target.is_symlink():
+            target = target.resolve()
+        staged.unlink(missing_ok=True)
+        if target.is_file():
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, staged)
+        return cls(staged, target, cls._sha256(staged))
+
+    def publish(self):
+        """Put the file the engine wrote in place; ``None`` if it wrote none."""
+        if self._sha256(self.staged) in (None, self.before):
+            return None
+        if self._sha256(self.target) != self.before:
+            raise RuntimeError(
+                f"{self.target.name} changed during the Rust run; the new file would "
+                "lose those changes and was not published"
+            )
+        if self.before is not None:
+            self.backup = self.staged.with_name(self.staged.name + ".before")
+            shutil.copy2(self.target, self.backup)
+        _copy_over(self.staged, self.target)
+        self.published = True
+        return str(self.target)
+
+    def restore(self):
+        """Undo :meth:`publish` after the results HDF could not be published."""
+        if not self.published:
+            return
+        try:
+            if self.backup is None:
+                self.target.unlink(missing_ok=True)
+            else:
+                _copy_over(self.backup, self.target)
+        except OSError as exc:
+            logger.error("Could not restore %s: %s", self.target, exc)
 
 
 def _source_plan(plan_number, project):
@@ -1823,6 +1945,14 @@ class RasFastUnsteady:
                 ).hdf
                 candidate = stage_root / result_hdf.name
                 stage = "solve"
+                dss = None
+                if not options.no_dss:
+                    dss = _ProjectDss.prepare(
+                        bundle.b_file_path,
+                        stage_root,
+                        project.project_folder,
+                        destination,
+                    )
                 solve_start = perf_counter()
                 try:
                     run = _cli_json(
@@ -1887,22 +2017,36 @@ class RasFastUnsteady:
                                 "Source inputs changed during the Rust run; the "
                                 "result was not published: " + ", ".join(changed)
                             )
-                    with _timed(timings, "transaction"):
-                        published, evidence = (
-                            RasCmdr._publish_plan_artifacts_transaction(
-                                number,
-                                source_primary=candidate,
-                                source_sidecars=[],
-                                geometry_source=None,
-                                output_format="hdf",
-                                ras_object=project,
-                                destination_folder=destination,
-                                project_name=project.project_name,
+                    if dss is not None:
+                        # Before the HDF, so that no new results stand beside
+                        # a DSS file with the old ones.
+                        try:
+                            details["project_dss_file"] = dss.publish()
+                        except (OSError, RuntimeError) as exc:
+                            if "dss_output" not in accepted:
+                                raise
+                            logger.warning("Published no project DSS file: %s", exc)
+                    try:
+                        with _timed(timings, "transaction"):
+                            published, evidence = (
+                                RasCmdr._publish_plan_artifacts_transaction(
+                                    number,
+                                    source_primary=candidate,
+                                    source_sidecars=[],
+                                    geometry_source=None,
+                                    output_format="hdf",
+                                    ras_object=project,
+                                    destination_folder=destination,
+                                    project_name=project.project_name,
+                                )
                             )
-                        )
-                    details["publication"] = evidence
-                    if not published:
-                        raise RuntimeError(evidence["failure_detail"])
+                        details["publication"] = evidence
+                        if not published:
+                            raise RuntimeError(evidence["failure_detail"])
+                    except BaseException:
+                        if dss is not None:
+                            dss.restore()
+                        raise
                     details["plan_description_tag"] = _tag_plan_description(
                         number, source if in_place else project, destination, run
                     )

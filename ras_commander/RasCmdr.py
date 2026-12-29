@@ -4201,8 +4201,8 @@ class RasCmdr:
                 Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
             rust_accept_omitted_outputs: Output families (``"dss_output"``) or
                 ``"family/output"`` names that an ``engine="rust"`` run may
-                omit. fast-unsteady writes only the results HDF; a plan that
-                requests another output (DSS file, restart file, detailed
+                omit. fast-unsteady writes the results HDF and, in builds after
+                0.6.0, the project DSS file; a plan that requests another output (DSS file, restart file, detailed
                 output, additional HDF variables) exits 4 and lists it in its
                 omitted-outputs record. Each listed output, and each family
                 the engine could not check, must be named here, or the run
@@ -6893,6 +6893,16 @@ class RasCmdr:
                                 "failure_detail": _restore_outcome.detail,
                             }
                         )
+
+            if _success and _did_execute:
+                # These results are native, so a tag of an earlier Rust run is wrong.
+                from .RasFastUnsteady import _set_plan_tag
+                _set_plan_tag(
+                    Path(compute_plan_path),
+                    RasUtils.normalize_ras_number(plan_number),
+                    compute_ras,
+                    None,
+                )
 
             # Update the RAS object's dataframes ONLY if executing in original folder
             # When dest_folder is used, the original project is unchanged

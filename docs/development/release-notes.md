@@ -173,8 +173,11 @@ alone does not identify a development checkout.
 - **Rust runs name their solver in the plan description.** After a successful
   `RasCmdr.compute_plan(engine="rust")` run, the description of the plan file beside the
   results has one line with the engine version, solver, target, physics and accuracy tier.
-  A new run replaces the line. See
+  A new run replaces the line, and a successful native `compute_plan()` run removes it. See
   [Plan execution](../user-guide/plan-execution.md#solver-tag-in-the-plan-description).
+- **Rust runs keep the project DSS file.** Engine builds after 0.6.0 write it, but
+  `compute_plan(engine="rust")` left it in a temporary folder, which it then deleted. The file
+  is now published with the results HDF, and its other records are kept.
 - **`rust_no_dss=True` passes `--no-dss` to the Rust engine.** Builds after 0.6.0 then do not
   write the project DSS file. Runs without the option use the same command line as before.
 - **Plan descriptions keep their special characters and indentation.**

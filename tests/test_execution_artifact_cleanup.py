@@ -298,6 +298,80 @@ def test_modern_compute_removes_legacy_before_and_after_run(
     assert sidecar.read_text(encoding="ascii") == "new message\n"
 
 
+RUST_TAG = (
+    b"[ras-commander-fast-unsteady 0.7.0 | solver=mkl | target=host | "
+    b"physics=hecras-702 | tier=L1]\r\n"
+)
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_native_run_removes_the_tag_of_an_earlier_rust_run(
+    tmp_path: Path,
+    monkeypatch,
+    finishes,
+) -> None:
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    ras_obj = _write_project(tmp_path / "native", "6.60")
+    plan = ras_obj.project_folder / "Model.p01"
+    head = (
+        b"Plan Title=Base\r\nProgram Version=6.60\r\nBEGIN DESCRIPTION:\r\n"
+        b"Skew 30\xb0, by JK\r\n\r\n  - indented\r\n"
+    )
+    tail = b"Last line\r\nEND DESCRIPTION:\r\nComputation Interval=1MIN\r\n"
+    plan.write_bytes(head + RUST_TAG + tail)
+    os.utime(plan, ns=(10**18, 10**18))
+    _patch_compute_scaffolding(monkeypatch, ras_obj)
+
+    def fake_run(*_args, **_kwargs):
+        if finishes:
+            write_minimal_plan_hdf(ras_obj.project_folder / "Model.p01.hdf")
+        return SimpleNamespace(returncode=0 if finishes else 1)
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "run", fake_run)
+    result = RasCmdr.compute_plan(
+        "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+    )
+
+    assert result.success is finishes
+    # A failed run leaves the description as it was.
+    assert plan.read_bytes() == head + (b"" if finishes else RUST_TAG) + tail
+    assert plan.stat().st_mtime_ns == 10**18
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_native_run_succeeds_when_no_tag_is_removed(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    read_only,
+) -> None:
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    ras_obj = _write_project(tmp_path / "native", "6.60")
+    plan = ras_obj.project_folder / "Model.p01"
+    # Without a tag, not even the line endings of the plan file change.
+    line = RUST_TAG.strip() if read_only else b"about ras-commander-fast-unsteady"
+    text = b"Plan Title=Base\nBEGIN DESCRIPTION:\n" + line + b"\nEND DESCRIPTION:\n"
+    plan.write_bytes(text)
+    _patch_compute_scaffolding(monkeypatch, ras_obj)
+
+    def fake_run(*_args, **_kwargs):
+        write_minimal_plan_hdf(ras_obj.project_folder / "Model.p01.hdf")
+        if read_only:
+            plan.chmod(0o444)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "run", fake_run)
+    try:
+        result = RasCmdr.compute_plan(
+            "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+        )
+    finally:
+        plan.chmod(0o666)
+    assert result.success is True
+    assert plan.read_bytes() == text
+    assert ("tag in its description was not updated" in caplog.text) is read_only
+
+
 def test_modern_cleanup_runs_after_prelaunch_plan_preparation(
     tmp_path: Path,
     monkeypatch,

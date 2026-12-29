@@ -158,9 +158,21 @@ time of the plan file does not change, so the results stay current.
 
 `execution_details["plan_description_tag"]` has the line. It is `None`, with a warning in
 the log, if the plan file is missing or read-only. The run still succeeds. Without a
-`dest_folder`, the line goes into the project's own plan file. A later HEC-RAS run of that
-plan does not remove it. Ensembles write no tag, because their results have no plan file
-beside them.
+`dest_folder`, the line goes into the project's own plan file. A later successful HEC-RAS
+run with `RasCmdr.compute_plan()` removes it. `compute_parallel()`, `compute_test_mode()`
+and runs from the HEC-RAS window do not. Ensembles write no tag, because their results have
+no plan file beside them.
+
+#### Project DSS file
+
+Engine builds after 0.6.0 write the project DSS file of a plan with `Write DSS File` on. RAS
+Commander puts it beside the results HDF and returns its path in
+`execution_details["project_dss_file"]`. The engine replaces only the records of the plan it
+solved. Other records in the file, such as input hydrographs, stay.
+
+If the file changes while the plan is being solved, the run fails and publishes nothing. With
+`rust_accept_omitted_outputs=["dss_output"]` it publishes the HDF, leaves the DSS file as it is
+and logs a warning. `rust_no_dss=True` leaves the DSS file alone.
 
 #### Several storms on one mesh
 
