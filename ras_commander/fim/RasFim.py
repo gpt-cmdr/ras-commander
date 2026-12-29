@@ -423,7 +423,8 @@ class RasFim:
         ``"sloping"``; ``"horizontal"`` selects cell-constant mapping. Sloping
         jobs also accept ``render_mode``, ``reduce_shallow_to_horizontal``,
         ``use_depth_weighted_faces``, ``postprocessing_hdf``,
-        ``corner_elevation_source`` and ``invalid_cells``. Unknown fields raise.
+        ``corner_elevation_source``, ``invalid_cells`` and
+        ``allow_mixed_2d_only``. Unknown fields raise.
 
         Cache controls follow :meth:`prepare_sloping_model` and are shared
         within each actor's prepared model. ``final_format`` (with
@@ -538,6 +539,7 @@ class RasFim:
         window_cache_mib: int = 64, hydraulic_cache_mib: int = 64,
         validation_cache_mib: int = 8,
         terrain_crs_fnv1a64: Optional[str] = None,
+        allow_mixed_2d_only: bool = False,
     ) -> "FimPreparedSlopingModel":
         """Prepare fixed 2D sloping inputs for repeated reach/AOI requests.
 
@@ -596,6 +598,12 @@ class RasFim:
 
         ``terrain_crs_fnv1a64`` is also fixed at preparation and validated as in
         :meth:`map_sloping_profiles`.
+
+        ``allow_mixed_2d_only=True`` admits a mixed 1D/2D model and maps its 2D
+        flow areas only, as in :meth:`validate_2d_model`. Water carried by the
+        1D network is not mapped, so a dry pixel there is not evidence of dry
+        ground; choose AOIs that the 2D areas carry. ``info["model_scope"]``
+        and each manifest's ``model_scope`` and ``mapping_scope`` record it.
         """
         _require_dependencies(triangulation=False)
         from ._sloping_context import FimPreparedSlopingModel
@@ -613,6 +621,7 @@ class RasFim:
             window_cache_mib=window_cache_mib, hydraulic_cache_mib=hydraulic_cache_mib,
             validation_cache_mib=validation_cache_mib,
             terrain_crs_fnv1a64=terrain_crs_fnv1a64,
+            allow_mixed_2d_only=allow_mixed_2d_only,
         )
 
     @staticmethod
@@ -2760,7 +2769,10 @@ class RasFim:
 
     @staticmethod
     @log_call
-    def validate_2d_model(hdf_path: PathLike, *, geom_path: Optional[PathLike] = None) -> Dict[str, Any]:
+    def validate_2d_model(
+        hdf_path: PathLike, *, geom_path: Optional[PathLike] = None,
+        allow_mixed_2d_only: bool = False,
+    ) -> Dict[str, Any]:
         """Require compiled 2D cells and reject any 1D river/reach or cross section.
 
         Inspect the whole model, even when mapping a selected 2D mesh. Pipes,
@@ -2769,10 +2781,19 @@ class RasFim:
         Source geometry is checked when supplied or resolved from the HDF.
         Returns a scope dictionary; raises FimUnsupportedError for 1D/mixed
         geometry. Unreadable or missing inputs raise instead of passing.
+
+        ``allow_mixed_2d_only=True`` is an explicit opt-in that admits a mixed
+        1D/2D model for its 2D flow areas only. The result then has
+        ``dimension="mixed_1d_2d"``, ``mixed_model_mode="two_d_only"`` and
+        ``allow_mixed_2d_only=True``, with the 1D counts. 1D-only, storage-only
+        and malformed geometry still raise, and a 2D-only model gives the same
+        result as without the option.
         """
         from . import _scope
 
-        return _scope.inspect_model(hdf_path, geom_path)
+        return _scope.inspect_model(
+            hdf_path, geom_path, allow_mixed_2d_only=allow_mixed_2d_only
+        )
 
     @staticmethod
     @log_call

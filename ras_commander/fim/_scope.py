@@ -195,14 +195,30 @@ def inspect_model_scope(hdf_path, geom_path=None):
                          storage, methods, rivers, len(reaches), text_nodes, path, geometry)
 
 
-def inspect_model(hdf_path, geom_path=None):
-    """Keep the existing strict 2D-only mapping gate and legacy dict fields."""
+#: ``mixed_model_mode`` recorded when a mixed model was admitted for its 2D areas only.
+MIXED_TWO_D_ONLY = "two_d_only"
+
+
+def inspect_model(hdf_path, geom_path=None, *, allow_mixed_2d_only=False):
+    """Keep the existing strict 2D-only mapping gate and legacy dict fields.
+
+    ``allow_mixed_2d_only=True`` admits one more case: a mixed 1D/2D model, for
+    its 2D flow areas only. The result then keeps the true ``mixed_1d_2d``
+    dimension and records the opt-in. Every other result and refusal is the same.
+    """
+    if not isinstance(allow_mixed_2d_only, bool):
+        raise TypeError("allow_mixed_2d_only must be boolean")
     try:
         scope = inspect_model_scope(hdf_path, geom_path)
     except FimUnsupportedError as exc:
         raise FimUnsupportedError(f"FIM mapping is 2D-only: {exc}") from exc
     if not scope.mesh_names:
         raise FimUnsupportedError("FIM mapping is 2D-only: no compiled 2D mesh cells")
+    if scope.dimension == "mixed_1d_2d" and allow_mixed_2d_only:
+        result = scope.to_dict()
+        result["mixed_model_mode"] = MIXED_TWO_D_ONLY
+        result["allow_mixed_2d_only"] = True
+        return result
     if scope.dimension != "2d":
         raise FimUnsupportedError(
             "FIM mapping is 2D-only; models containing 1D river centerlines/reaches "

@@ -36,10 +36,14 @@ def write_binary_mesh_inputs(
     postprocessing_hdf=None,
     corner_elevation_source="auto",
     max_staged_bytes=None,
+    allow_mixed_2d_only=False,
 ):
     """Stage typed HDF arrays without constructing per-cell Python objects."""
     from .RasFim import RasFim
-    RasFim.validate_2d_model(hdf_path)
+    if allow_mixed_2d_only:
+        RasFim.validate_2d_model(hdf_path, allow_mixed_2d_only=True)
+    else:
+        RasFim.validate_2d_model(hdf_path)
     return _write_binary_mesh_payloads(
         hdf_path, output_folder, threads=threads, include_max=include_max,
         include_vertex_elevations=include_vertex_elevations,

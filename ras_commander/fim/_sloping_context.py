@@ -46,6 +46,7 @@ class FimPreparedSlopingModel:
         hydraulic_cache_mib=64,
         validation_cache_mib=8,
         terrain_crs_fnv1a64=None,
+        allow_mixed_2d_only=False,
         _crs_relabel=None,
     ):
         from .RasFim import RasFim, _file_identity, _positive_int
@@ -77,6 +78,10 @@ class FimPreparedSlopingModel:
         if not isinstance(native_session, bool):
             raise TypeError("native_session must be boolean")
         self._reuse_native = native_session
+        if not isinstance(allow_mixed_2d_only, bool):
+            raise TypeError("allow_mixed_2d_only must be boolean")
+        # Passed only when set, so the default admission call is unchanged.
+        self._admission = {"allow_mixed_2d_only": True} if allow_mixed_2d_only else {}
         self._options = _sloping._validate_options(
             render_mode, reduce_shallow_to_horizontal, use_depth_weighted_faces
         )
@@ -123,13 +128,19 @@ class FimPreparedSlopingModel:
             key: _file_identity(path) for key, path in self._watched.items()
         }
         try:
-            self._model_scope = RasFim.validate_2d_model(self._hdf)
+            self._model_scope = RasFim.validate_2d_model(self._hdf, **self._admission)
             geometry = self._model_scope.get("geometry_path")
             if geometry:
                 self._watched["geometry"] = Path(geometry).resolve(strict=True)
                 self._identities["geometry"] = _file_identity(self._watched["geometry"])
                 # Bracket the text-based 1D guard as well as the compiled HDF.
-                self._model_scope = RasFim.validate_2d_model(self._hdf)
+                self._model_scope = RasFim.validate_2d_model(self._hdf, **self._admission)
+            mixed_2d_only = self._model_scope.get("mixed_model_mode") is not None
+            if mixed_2d_only:
+                logger.warning(
+                    "Mixed 1D/2D model: mapping its 2D flow areas only; "
+                    "water carried by the 1D network is not mapped"
+                )
             self._method = _engine.engine_method(self._engine).get("sloping", {})
             if window_cache_mib != 64 and not self._method.get("multi_window_cache"):
                 raise FimEngineError(
@@ -209,6 +220,7 @@ class FimPreparedSlopingModel:
                 postprocessing_hdf=postprocessing_hdf,
                 corner_elevation_source=corner_elevation_source,
                 max_staged_bytes=prepared_budget - geometry_bytes,
+                **self._admission,
             )
             mesh_bytes = sum(p.stat().st_size for p in root.iterdir())
             profile_source = None
@@ -280,6 +292,8 @@ class FimPreparedSlopingModel:
             )
             if profile_source is not None:
                 self._info["profile_source"] = profile_source
+            if mixed_2d_only:
+                self._info["model_scope"] = deepcopy(self._model_scope)
             self._check_sources()
             if (
                 postprocessing_hdf is not None
@@ -326,7 +340,7 @@ class FimPreparedSlopingModel:
             from .RasFim import RasFim
 
             try:
-                scope = RasFim.validate_2d_model(self._hdf)
+                scope = RasFim.validate_2d_model(self._hdf, **self._admission)
             except BaseException:
                 self.close()
                 raise

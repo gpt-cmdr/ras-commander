@@ -32,6 +32,7 @@ _JOB_FIELDS = {
     "postprocessing_hdf",
     "corner_elevation_source",
     "invalid_cells",
+    "allow_mixed_2d_only",
 }
 
 
@@ -118,6 +119,7 @@ def _normalise_jobs(jobs):
                 "postprocessing_hdf",
                 "corner_elevation_source",
                 "invalid_cells",
+                "allow_mixed_2d_only",
             )
         ):
             raise ValueError("Horizontal catalog jobs do not accept sloping options")
@@ -138,9 +140,15 @@ def _normalise_jobs(jobs):
             if raw.get("postprocessing_hdf") is not None
             else None
         )
-        if hdf not in scopes:
-            scopes[hdf] = RasFim.validate_2d_model(hdf)
-        scope = scopes[hdf]
+        allow_mixed = raw.get("allow_mixed_2d_only", False)
+        if not isinstance(allow_mixed, bool):
+            raise TypeError("allow_mixed_2d_only must be boolean")
+        # Recorded only when set: default options, keys and requests are unchanged.
+        admission = {"allow_mixed_2d_only": True} if allow_mixed else {}
+        options.update(admission)
+        if (hdf, allow_mixed) not in scopes:
+            scopes[hdf, allow_mixed] = RasFim.validate_2d_model(hdf, **admission)
+        scope = scopes[hdf, allow_mixed]
         if terrain not in terrain_crs:
             with rasterio.open(terrain) as ds:
                 terrain_crs[terrain] = ds.crs

@@ -763,6 +763,11 @@ def map_profiles(
             "physical 2D cells and storage-area level pools"
             if storage is not None
             else "physical 2D cells only; standalone storage-area surfaces excluded"
+        )
+        + (
+            "; mixed 1D/2D model, 1D river and cross-section surfaces excluded"
+            if model_scope.get("mixed_model_mode")
+            else ""
         ),
         output_grid_reference=(
             str(template_raster) if template_raster is not None else "terrain window"
