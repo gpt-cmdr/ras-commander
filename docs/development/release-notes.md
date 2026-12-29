@@ -182,7 +182,7 @@ alone does not identify a development checkout.
   write the project DSS file. Runs without the option use the same command line as before.
 - **Plan descriptions keep their special characters and indentation.**
   `RasPlan.update_plan_description()` replaced characters such as `°` anywhere in a plan
-  file that was not UTF-8 with a placeholder. It now keeps the encoding of the file.
+  file that was not UTF-8 with a placeholder. It now keeps them.
   `RasPlan.read_plan_description()` reads such characters, and no longer removes spaces at
   the start and end of each line.
 - **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts

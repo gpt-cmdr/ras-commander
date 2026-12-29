@@ -83,7 +83,10 @@ LINEAR_SOLVERS = ("auto", "direct")
 _CAMPAIGN_PACK_SCHEMA = "fast-unsteady-campaign-pack/v1"
 #: Opens the one-line solver tag, in a plan description as in the engine's messages.
 _TAG_NAME = "ras-commander-fast-unsteady"
-_TAG_AT_LINE_START = re.compile(rf"([ \t]*)\[{_TAG_NAME} [^\]]*\]")
+_TAG_AT_LINE_START = re.compile(
+    rf"([ \t]*)\[{_TAG_NAME} "
+    r"[^|\]]+\| solver=[^|\]]+\| target=[^|\]]+\| physics=[^|\]]+\| tier=[^|\]]+\]"
+)
 _UNQUALIFIED_TIER = "unqualified"
 _CAMPAIGN_PACK_FLAGS = ("--campaign-pack", "--envelope-pack")
 
@@ -662,12 +665,12 @@ def _set_plan_tag(plan, number, project, tag):
             )
             return False
         markers = [
-            line.strip().upper().rstrip(b":")
+            line.strip().upper().removesuffix(b":")
             for line in original.splitlines()
             if line.strip().upper().startswith((b"BEGIN DESCRIPTION", b"END DESCRIPTION"))
         ]
         if markers not in ([], [b"BEGIN DESCRIPTION", b"END DESCRIPTION"]):
-            # Without both markers, other plan records would read as description.
+            # RasPlan would read or replace the wrong lines of such a file.
             logger.warning(
                 "%s has a malformed description block; its solver tag was not updated",
                 plan.name,
@@ -677,15 +680,20 @@ def _set_plan_tag(plan, number, project, tag):
         tagged = _tagged_description(description, tag)
         if tagged == description:
             return True
+        # The tag is not an input. A plan file newer than its results would make
+        # RasCurrency report them as out of date. A file whose times this user
+        # may not set raises here, before it is changed.
+        keep_times = {"ns": (times.st_atime_ns, times.st_mtime_ns)}
+        os.utime(plan, **keep_times)
         written = False
         try:
-            written = RasPlan.update_plan_description(number, tagged, ras_object=project)
+            written = RasPlan.update_plan_description(
+                number, tagged, ras_object=project, keep_trailing_space=True
+            )
         finally:
             if not written and plan.read_bytes() != original:
                 _replace_ras_bytes(plan, original)
-            # The tag is not an input. A plan file newer than its results would
-            # make RasCurrency report them as out of date.
-            os.utime(plan, ns=(times.st_atime_ns, times.st_mtime_ns))
+            os.utime(plan, **keep_times)
         if written:
             return True
         logger.warning("Could not update the solver tag in the description of %s", plan.name)
@@ -1940,11 +1948,7 @@ class RasFastUnsteady:
                     record, _exit_code(capabilities), options.pending(accepted, record)
                 )
 
-                result_hdf = get_plan_result_artifact_paths(
-                    number, ras_object=project
-                ).hdf
-                candidate = stage_root / result_hdf.name
-                stage = "solve"
+                stage = "project_dss"
                 dss = None
                 if not options.no_dss:
                     dss = _ProjectDss.prepare(
@@ -1953,6 +1957,11 @@ class RasFastUnsteady:
                         project.project_folder,
                         destination,
                     )
+                result_hdf = get_plan_result_artifact_paths(
+                    number, ras_object=project
+                ).hdf
+                candidate = stage_root / result_hdf.name
+                stage = "solve"
                 solve_start = perf_counter()
                 try:
                     run = _cli_json(

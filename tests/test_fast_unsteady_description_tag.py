@@ -328,10 +328,18 @@ def test_failed_write_restores_the_plan(project, run, caplog, monkeypatch, raise
     assert any("Could not update the solver tag" in m for m in _warnings(caplog))
 
 
-def test_unclosed_description_block_is_left_alone(project, caplog):
+@pytest.mark.parametrize(
+    ("marker", "broken"),
+    [
+        (b"END DESCRIPTION:\r\n", b""),
+        (b"BEGIN DESCRIPTION:", b"BEGIN DESCRIPTION::"),
+        (b"END DESCRIPTION:", b"END DESCRIPTION::"),
+    ],
+)
+def test_malformed_description_block_is_left_alone(project, caplog, marker, broken):
     plan = _plan(project)
     _describe(project, "Notes")
-    data = plan.read_bytes().replace(b"END DESCRIPTION:\r\n", b"")
+    data = plan.read_bytes().replace(marker, broken)
     plan.write_bytes(data)
     with caplog.at_level(logging.WARNING):
         tag = fu._tag_plan_description(PLAN, project, project.project_folder, _receipt())
@@ -386,6 +394,10 @@ def test_tag_text(receipt, tag):
         # Text about the engine is not a tag.
         ("ras-commander-fast-unsteady ran", "ras-commander-fast-unsteady ran\nNEW"),
         ("[ras-commander-fast-map 1]", "[ras-commander-fast-map 1]\nNEW"),
+        (
+            "[ras-commander-fast-unsteady results: see memo]",
+            "[ras-commander-fast-unsteady results: see memo]\nNEW",
+        ),
     ],
 )
 def test_placement(description, expected):
@@ -551,3 +563,36 @@ def test_dss_file_name(tmp_path, text, name):
     path = tmp_path / "Model.b04"
     path.write_bytes(text.encode())
     assert fu._dss_file_name(path) == name
+
+
+def test_space_after_the_tag_is_kept(project, run):
+    plan = _plan(project)
+    _describe(project, f"{RESIDENT}\nNOTES")
+    before = plan.read_bytes().replace(b"NOTES\r\n", b"Notes  \r\n\r\n \r\n")
+    plan.write_bytes(before)
+    assert run(_receipt()).success
+    assert plan.read_bytes() == before.replace(RESIDENT.encode(), QUALIFIED.encode())
+
+
+def test_plan_whose_times_cannot_be_set_is_not_changed(project, caplog, monkeypatch):
+    plan = _plan(project)
+    before = plan.read_bytes()
+
+    def refuse(*_args, **_kwargs):
+        raise PermissionError("not the owner")
+
+    monkeypatch.setattr(fu.os, "utime", refuse)
+    with caplog.at_level(logging.WARNING):
+        tag = fu._tag_plan_description(PLAN, project, project.project_folder, _receipt())
+    assert tag is None
+    assert plan.read_bytes() == before
+    assert any("not the owner" in message for message in _warnings(caplog))
+
+
+def test_description_outside_the_code_page_is_kept(project):
+    plan = _plan(project)
+    _describe(project, "NOTES")
+    plan.write_bytes(plan.read_bytes().replace(b"NOTES", b"Skew 30\xb0"))
+    text = "Skew 30\N{DEGREE SIGN}, \N{GREEK SMALL LETTER ALPHA} = 1"
+    _describe(project, text)
+    assert RasPlan.read_plan_description(PLAN, project) == text

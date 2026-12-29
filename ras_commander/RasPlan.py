@@ -2368,7 +2368,13 @@ class RasPlan:
 
     @staticmethod
     @log_call
-    def update_plan_description(plan_number: Union[str, Number], description: str, ras_object=None):
+    def update_plan_description(
+        plan_number: Union[str, Number],
+        description: str,
+        ras_object=None,
+        *,
+        keep_trailing_space: bool = False,
+    ):
         """
         Update or insert plan description in the correct location within a plan file.
 
@@ -2385,6 +2391,9 @@ class RasPlan:
             BEGIN DESCRIPTION/END DESCRIPTION blocks.
         ras_object : RasPrj, optional
             RAS project object. If None, uses global 'ras' object.
+        keep_trailing_space : bool, optional
+            Keep spaces and blank lines at the end of ``description``, which
+            are removed by default. For text from ``read_plan_description``.
         
         Returns:
         --------
@@ -2487,7 +2496,9 @@ class RasPlan:
             
             # Prepare the new description block
             # Ensure description doesn't have trailing newline for proper formatting
-            description_clean = description.rstrip()
+            description_clean = (
+                description if keep_trailing_space else description.rstrip()
+            )
 
             description_block = [
                 'BEGIN DESCRIPTION:\n',
@@ -2513,10 +2524,14 @@ class RasPlan:
                 # No existing description, insert new one
                 new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
             
-            # Write the modified content back to the file
-            _write_ras_text(
-                plan_path, "".join(new_lines), encoding=encoding, errors="replace"
-            )
+            # Write the modified content back to the file. Text that its code page
+            # does not have needs UTF-8, or it would turn into question marks.
+            content = "".join(new_lines)
+            try:
+                content.encode(encoding)
+            except UnicodeEncodeError:
+                encoding = "utf-8"
+            _write_ras_text(plan_path, content, encoding=encoding)
             
             # Validate the result (optional debug check)
             if __debug__:  # Only in debug mode
