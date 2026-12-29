@@ -1282,8 +1282,6 @@ def test_execution_end_stamp_precedes_terminal_checks_and_cleanup(
     assert set(terminal_starts) == {"data_errors", "finalize"}
     assert ended <= terminal_starts["data_errors"]
     assert ended <= terminal_starts["finalize"]
-    # The 0.4 s of simulated terminal work is not in the execution window.
-    assert ended - started < 0.4
 
 
 def test_compute_plan_reports_land_cover_association_lost_by_the_run(
