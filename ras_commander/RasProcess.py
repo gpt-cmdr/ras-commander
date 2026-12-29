@@ -112,7 +112,7 @@ from ._ras_text import _normalize_ras_newlines, _write_ras_text, _write_ras_xml
 from ._rasprocess_messages import native_failure_message, native_warning_messages
 from .RasPrj import ras
 from .RasMap import RasMap
-from .RasBenefits import BenefitAreaConfig, RasBenefits
+from ._execution_types import BenefitAreaConfig
 from .RasUtils import RasUtils
 from .LoggingConfig import get_logger
 from .Decorators import log_call
@@ -3462,6 +3462,8 @@ Step 5: Configure (optional — auto-detection usually works)
     ) -> None:
         """Validate and exclusively select a registered RAS Mapper terrain."""
 
+        from .RasBenefits import RasBenefits
+
         layers = RasMap.list_terrain_layers(rasmap_path, ras_object=ras_object)
         matches = (
             layers[layers["name"].fillna("").str.casefold() == terrain_name.casefold()]
@@ -3533,6 +3535,8 @@ Step 5: Configure (optional — auto-detection usually works)
     ) -> str:
         """Resolve a single registered terrain for BenefitArea mapping."""
 
+        from .RasBenefits import RasBenefits
+
         terrain_path = RasBenefits.validate_terrain_tif(terrain_tif).resolve()
         rasmap_path = RasMap.get_rasmap_path(ras_object)
         if rasmap_path is None:
@@ -3601,6 +3605,8 @@ Step 5: Configure (optional — auto-detection usually works)
         terrain_name: str,
     ) -> Path:
         """Verify StoreAllMaps will use one selected terrain for both plans."""
+
+        from .RasBenefits import RasBenefits
 
         rasmap_path = RasMap.get_rasmap_path(ras_object)
         if rasmap_path is None:
@@ -3723,6 +3729,8 @@ Step 5: Configure (optional — auto-detection usually works)
         _log_summary: bool = True,
     ) -> Dict[str, List[Path]]:
         """Generate paired Depth maps and derive one BenefitArea product."""
+
+        from .RasBenefits import RasBenefits
 
         if not isinstance(config, BenefitAreaConfig):
             raise TypeError("config must be a BenefitAreaConfig")
