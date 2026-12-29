@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
+  face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
+  `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now
+  returned when the two face lines close. Large meshes keep the native reader: only the
+  two-face cells are built in Python. One-face ghost cells and unclosed two-face cells are
+  still left out.
 - **`GeomBridge.set_hydraulic_methods()` refuses `highest_energy` without an enabled
   method.** HEC-RAS 7.0 and 7.0.2 stop such a plan with "must select at least one low flow
   method". The call now raises `ValueError` before the file is changed.
@@ -213,6 +219,14 @@ alone does not identify a development checkout.
       `overwrite_dest=True` it would have deleted the file its result links to.
     - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
       it starts. It would have replaced the project's plan HDF with a compact one.
+- **Rust runs report unqualified features.** Builds after fast-unsteady 0.6.0 run a plan with
+  features that nobody has compared with HEC-RAS, and warn only on stderr, which RAS
+  Commander did not pass on. It now logs each warning. `execution_details` and the report of
+  `RasFastUnsteady.check_bundle()` have `run_with_warning` and `unqualified_features_used`.
+- **`rust_qualified_only=True` refuses such plans.** The check before the solve did not see
+  `--qualified-only` in `rust_extra_args`, so it admitted plans that the solve then refused.
+  Both now get the flag. Version 0.6.0 does not have it and refuses these plans anyway, so
+  RAS Commander leaves it out there.
 - **`encroachment_output` is a known omitted output.** A Rust run of a plan with
   encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions

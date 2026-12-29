@@ -1118,7 +1118,11 @@ class HdfMesh:
                                 "missing_face_ids": (),
                             })
                             continue
-                        if length < 3:
+                        face_geoms = [mesh_faces_dict[face_id] for face_id in face_ids]
+                        polygons = list(polygonize(face_geoms)) if length > 1 else []
+                        # One face is a ghost cell. Two faces are a physical cell when
+                        # a bent perimeter face closes on the interior face.
+                        if length < 3 and not polygons:
                             diagnostics.append({
                                 "mesh_name": mesh_name,
                                 "cell_id": cell_id,
@@ -1130,10 +1134,6 @@ class HdfMesh:
                                 "missing_face_ids": (),
                             })
                             continue
-                        face_geoms = [mesh_faces_dict[face_id] for face_id in face_ids]
-
-                        # Create polygon
-                        polygons = list(polygonize(face_geoms))
                         if not polygons:
                             diagnostics.append({
                                 "mesh_name": mesh_name,

@@ -67,6 +67,10 @@ CASES = {
     "open_ring_no_polygon": [[0, 1, 2, 3], [4, 5, 6]],
     "ambiguous_two_rings": [[0, 1, 2, 3], [7, 8, 9, 10, 11, 12]],
     "two_face_lens": [[0, 1, 2, 3], [13, 14]],
+    # physical cells around the lens keep native rings; the last cell is a one-face ghost
+    "two_face_lens_inside": [[7, 8, 9], [13, 14], [0, 1, 2, 3], [15]],
+    "two_face_unclosed": [[0, 1, 2, 3], [4, 5], [15]],
+    "two_face_same_line": [[0, 1, 2, 3], [0, 0], [15]],
     "missing_face_reference": [[0, 1, 2, 3], [0, 1, 99]],
     "combined": [[0, 1, 2, 3], [4, 5, 6], [7, 8, 9, 10, 11, 12], [15], []],
 }
@@ -162,7 +166,10 @@ EXPECTED_SERVER = {
     "zero_faces": "native",
     "open_ring_no_polygon": "either",  # native refuses the open chain (TopologyError)
     "ambiguous_two_rings": "reference",
-    "two_face_lens": "either",  # native leaves it unassembled: boundary_only, as the reference
+    "two_face_lens": "native",  # the lens is added to the native rings, never a full fallback
+    "two_face_lens_inside": "native",
+    "two_face_unclosed": "native",
+    "two_face_same_line": "native",
     "missing_face_reference": "reference",
     "combined": "reference",
 }
@@ -178,6 +185,39 @@ def test_auto_diagnostics_equal_reference(tmp_path, caplog, monkeypatch, case):
         assert served == ["reference"], records
     elif EXPECTED_SERVER[case] == "native":
         assert served == ["native"], records
+
+
+@pytest.mark.parametrize("engine", ["auto", "native", "h5py"])
+def test_two_face_perimeter_cell_is_a_polygon_and_one_face_ghost_is_not(tmp_path, engine):
+    """HEC-RAS stores a cell cut off by a bent perimeter face with two faces."""
+    path = _write(tmp_path / "lens.g01.hdf", CASES["two_face_lens_inside"])
+    cells = HdfMesh.get_mesh_cell_polygons(path, engine=engine, strict=True, diagnostics=True)
+    assert cells["cell_id"].tolist() == [0, 1, 2]
+    assert cells.geometry.area.tolist() == [0.5, 0.5, 1.0]
+    assert cells.geometry.is_valid.all()
+    assert [(r["cell_id"], r["reason_code"]) for r in cells.attrs["cell_polygon_diagnostics"]] == [
+        (3, "insufficient_faces")]
+
+
+@pytest.mark.parametrize("case", ["two_face_unclosed", "two_face_same_line"])
+@pytest.mark.parametrize("engine", ["auto", "native", "h5py"])
+def test_two_faces_that_do_not_close_get_no_polygon(tmp_path, engine, case):
+    path = _write(tmp_path / f"{case}.g01.hdf", CASES[case])
+    cells = HdfMesh.get_mesh_cell_polygons(path, engine=engine, diagnostics=True)
+    assert cells["cell_id"].tolist() == [0]
+    assert [(r["cell_id"], r["status"], r["reason_code"])
+            for r in cells.attrs["cell_polygon_diagnostics"]] == [
+        (1, "boundary_only", "insufficient_faces"), (2, "boundary_only", "insufficient_faces")]
+
+
+def test_packed_meshes_with_a_two_face_cell_match_the_reference(tmp_path):
+    path = _write(tmp_path / "packed.g01.hdf", CASES["two_face_lens_inside"])
+    native = fast_hdf.packed_meshes(path, backend="native")[MESH]
+    reference = fast_hdf.packed_meshes(path, backend="h5py")[MESH]
+    assert native["cell_ids"].tolist() == [0, 1, 2]
+    for key in ("coordinates", "offsets", "cell_ids"):
+        assert native[key].dtype == reference[key].dtype
+        np.testing.assert_array_equal(native[key], reference[key])
 
 
 def test_ambiguous_case_really_is_ambiguous_in_the_reference(tmp_path, monkeypatch):
