@@ -650,6 +650,12 @@ class GeomBridge:
             raise ValueError(
                 f"selected low_flow_method '{low_flow_method}' cannot be disabled"
             )
+        if (require_selected_enabled and
+                low_flow_method == 'highest_energy' and
+                not any(enabled.values())):
+            raise ValueError(
+                "low_flow_method 'highest_energy' requires at least one enabled method"
+            )
         if low_flow_method == 'wspro' and wspro_idx is None:
             raise ValueError("low_flow_method 'wspro' requires an existing WSPro= record")
         if high_flow_method is not None and high_flow_method not in GeomBridge.HIGH_FLOW_METHODS:
@@ -2245,8 +2251,13 @@ class GeomBridge:
         ``energy``, ``yarnell``, ``wspro``, and ``momentum``, written to
         ``BR Coef=`` field 11 as 0, 1, 2, 3, and 6 respectively. HEC-RAS
         7.0.2 computes momentum only for code 6; ``highest_energy`` (0) keeps
-        the highest energy answer among the computed methods. Accepted ``high_flow_method`` values are
-        ``energy`` and ``pressure_weir``. Momentum and Yarnell selections
+        the highest energy answer among the computed methods, so at least one
+        method must be enabled; HEC-RAS otherwise stops with a data error.
+        An enabled method that is not selected can still affect the result: in
+        the Bridge Hydraulics example, enabling WSPRO changed the water
+        surface computed with Yarnell by up to 0.11 ft (HEC-RAS 7.0 and
+        7.0.2). Accepted ``high_flow_method`` values are ``energy`` and
+        ``pressure_weir``. Momentum and Yarnell selections
         require an existing or supplied coefficient. Existing comma-field
         spacing is preserved for updated ``BR Coef=`` and deck/weir fields,
         and a ``.bak`` backup is created by default before writing.
@@ -2483,7 +2494,8 @@ class GeomBridge:
             method_to_validate = normalized_low or current['low_flow_method']
             require_selected_enabled = (
                 normalized_low is not None or
-                (method_to_validate is not None and explicit_enabled.get(method_to_validate) is False)
+                (method_to_validate is not None and explicit_enabled.get(method_to_validate) is False) or
+                (method_to_validate == 'highest_energy' and False in explicit_enabled.values())
             )
             if validate:
                 GeomBridge._validate_hydraulic_method_selection(
