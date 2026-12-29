@@ -808,6 +808,38 @@ class RasMonteCarlo:
         }
 
     @staticmethod
+    def _own_unsteady_file(
+        plan_path: Path,
+        unsteady_path: Path,
+        ras_object: Any = None,
+    ) -> Path:
+        """Return an unsteady file that only this plan uses, cloning a shared one."""
+        from .RasPlan import RasPlan
+        from .RasPrj import ras
+
+        shared = any(
+            other.name.lower() != plan_path.name.lower()
+            and re.fullmatch(r"\.p\d{2}", other.suffix, re.IGNORECASE)
+            and (RasMonteCarlo._read_plan_key(other, "Flow File") or "").lower()
+            == unsteady_path.suffix[1:].lower()
+            for other in plan_path.parent.glob(f"{plan_path.stem}.p*")
+        )
+        if not shared:
+            return unsteady_path
+
+        project = ras_object or ras
+        project.check_initialized()
+        if Path(project.project_folder).resolve() != plan_path.parent.resolve():
+            raise ValueError(
+                f"{unsteady_path.name} is used by more than one plan. Pass the "
+                f"ras_object of the project that holds {plan_path.name}, so that "
+                "the plan can get its own copy."
+            )
+        number = RasPlan.clone_unsteady(unsteady_path.suffix[2:], ras_object=project)
+        RasPlan.set_unsteady(plan_path.suffix[2:], number, ras_object=project)
+        return unsteady_path.with_suffix(f".u{number}")
+
+    @staticmethod
     def _resolve_geometry_hdf_from_results(
         hdf_path: Path,
         ras_object: Any = None,
@@ -2517,6 +2549,10 @@ class RasMonteCarlo:
         field matching (river, reach, 2D area, BC line name) and
         must match exactly one boundary unless ``allow_multiple_matches=True``.
 
+        If another plan in the project uses the same unsteady flow file, the
+        plan first gets its own copy. The multiplier of one sample therefore
+        cannot replace that of another, or change the template plan.
+
         Args:
             bc_name: one boundary identifier (str) or several (list of str).
             allow_multiple_matches: permit a single name to scale multiple
@@ -2563,6 +2599,10 @@ class RasMonteCarlo:
                 target_names,
                 ras_object=ras_object,
                 allow_multiple_matches=allow_multiple_matches,
+            )
+
+            unsteady_path = RasMonteCarlo._own_unsteady_file(
+                Path(plan_path), unsteady_path, ras_object=ras_object
             )
 
             for location_string in location_strings:

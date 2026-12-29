@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Monte Carlo flow multipliers now stay with their sample.** Every sample of
+  `RasMonteCarlo.run_ensemble()` used the unsteady flow file of the template plan, and
+  `make_flow_multiplier_apply_fn()` wrote each multiplier into that one file. All samples
+  in a batch folder therefore ran with the multiplier of the last sample, while the master
+  log listed the intended values. Each sample now gets its own flow file. **Rerun earlier
+  ensembles that varied a flow multiplier.**
 - **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
   face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
   `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now
