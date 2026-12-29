@@ -184,6 +184,10 @@ alone does not identify a development checkout.
 - **Rust runs keep the project DSS file.** Engine builds after 0.6.0 write it, but
   `compute_plan(engine="rust")` left it in a temporary folder, which it then deleted. The file
   is now published with the results HDF, and its other records are kept.
+- **`rust_follow_ras_exactly=True` accepts unconverged 2D steps as HEC-RAS does.**
+  By default, fast-unsteady 0.7.0 retries them with smaller time steps. Single plans and
+  ensembles pass `--follow-ras-exactly` only when the engine advertises it. Version 0.6.0
+  already accepts these steps without the flag.
 - **`rust_no_dss=True` passes `--no-dss` to the Rust engine.** Builds after 0.6.0 then do not
   write the project DSS file. Runs without the option use the same command line as before.
 - **Plan descriptions keep their special characters and indentation.**

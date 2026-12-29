@@ -50,6 +50,8 @@ def _write_result(path, *, envelope=False):
 V06 = "[--no-warmup-fork] [--no-cluster-storms] [--events ndjson]"
 #: ``--help`` of a build after 0.6.0 (0.6.1), which also runs plans with a warning.
 V061 = f"{V06} [--qualified-only]"
+FOLLOW = "--follow-ras-exactly"
+V07 = f"{V061} [{FOLLOW}]"
 V06_FLAGS = ["--no-cluster-storms", "--events", "ndjson"]
 #: Reason a 0.6 build gives for reference output in ``capabilities``.
 V06_REASON = f"no writer for this route, or {SWITCH} is 0"
@@ -379,6 +381,7 @@ def test_unwritten_reference_output_still_fails(source, tmp_path, monkeypatch):
         ({"rust_solver": "faer", "rust_extra_args": ["--backend", "mkl"]}, ValueError),
         ({"rust_threads": 2, "rust_extra_args": ["--threads", "4"]}, ValueError),
         ({"rust_qualified_only": 1}, TypeError),
+        ({"rust_follow_ras_exactly": 1}, TypeError),
         (
             {"rust_qualified_only": False, "rust_extra_args": ["--qualified-only"]},
             ValueError,
@@ -405,6 +408,7 @@ def test_invalid_options_raise_before_anything_runs(
         {"rust_write_reference_output": False},
         {"rust_extra_args": ["--physics", "auto"]},
         {"rust_qualified_only": True},
+        {"rust_follow_ras_exactly": True},
     ],
 )
 def test_options_require_the_rust_engine(option):
@@ -1122,6 +1126,51 @@ def test_campaign_pack_needs_reference_output_accepted(
         accept_omitted_outputs=["reference_output"],
         **options,
     )
+
+
+@pytest.mark.parametrize(
+    "help_text, options, expected",
+    [
+        (V07, {}, False),
+        (V07, {"rust_follow_ras_exactly": False}, False),
+        (V07, {"rust_follow_ras_exactly": True}, True),
+        (V07, {"rust_follow_ras_exactly": True, "rust_extra_args": [FOLLOW]}, True),
+        (V06, {"rust_follow_ras_exactly": True}, False),
+        (V06, {"rust_extra_args": [FOLLOW]}, False),
+        ("", {"rust_follow_ras_exactly": True}, False),
+    ],
+)
+def test_follow_ras_exactly_on_supported_solves_only(
+    source, tmp_path, monkeypatch, help_text, options, expected
+):
+    cli = FakeCli(help_text=help_text)
+    _install(monkeypatch, tmp_path, cli)
+    result = _compute(source, tmp_path, **options)
+
+    assert result, result.failure_reason
+    assert FOLLOW not in cli.argv("capabilities")
+    assert cli.argv("solve").count(FOLLOW) == expected
+    record = result.execution_details.get("engine_options", {})
+    assert (FOLLOW in record.get("arguments", [])) == expected
+    if any(options.values()):
+        assert record["follow_ras_exactly"] is True
+    else:
+        assert not any(argv[1] == "--help" for argv in cli.calls)
+
+
+@pytest.mark.parametrize("help_text", [V06, V07])
+def test_follow_ras_exactly_ensemble(bundles, tmp_path, monkeypatch, help_text):
+    cli = FakeCli(help_text=help_text)
+    _install(monkeypatch, tmp_path, cli)
+    result = RasCmdr.compute_ensemble_rust(
+        bundles, tmp_path / "out", rust_follow_ras_exactly=True, rust_qualified_only=True
+    )
+
+    assert result, result.execution_details_by_plan
+    assert all(FOLLOW not in argv for argv in cli.calls if argv[1] == "capabilities")
+    solve = cli.argv("solve-ensemble")
+    assert solve.count(FOLLOW) == (help_text == V07)
+    assert solve.count("--qualified-only") == (help_text == V07)
 
 
 QUALIFIED_ONLY = "--qualified-only"

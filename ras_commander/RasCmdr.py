@@ -4028,6 +4028,7 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
@@ -4253,6 +4254,10 @@ class RasCmdr:
                 tables that later runs reuse.
             rust_stage_dir: ``--stage-dir``, a local folder where the engine
                 writes the result before it copies it to a slower destination.
+            rust_follow_ras_exactly: True asks fast-unsteady to accept unconverged
+                2D steps as HEC-RAS does. By default 0.7.0 retries them with
+                smaller steps. Only builds advertising the switch receive it.
+                Version 0.6.0 already accepts these steps without a switch.
             rust_qualified_only: True refuses a plan that uses a feature not
                 qualified against HEC-RAS, unless
                 ``rust_allow_unqualified_features`` names it
@@ -4482,6 +4487,7 @@ class RasCmdr:
             rust_mesh_cache=rust_mesh_cache,
             rust_stage_dir=rust_stage_dir,
             rust_qualified_only=rust_qualified_only,
+            rust_follow_ras_exactly=rust_follow_ras_exactly,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         # The attempt leases a separate destination before clearing it. The
@@ -4919,6 +4925,7 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
     ) -> 'RustEnsembleResult':
@@ -4972,6 +4979,7 @@ class RasCmdr:
             mesh_cache=rust_mesh_cache,
             stage_dir=rust_stage_dir,
             qualified_only=rust_qualified_only,
+            follow_ras_exactly=rust_follow_ras_exactly,
             campaign_pack=campaign_pack,
             writer_threads=writer_threads,
         )
@@ -5019,6 +5027,7 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         acknowledge_bridge_reprocess: bool = False,
         destination_lease: DestinationLease,
     ) -> 'ComputeResult':
@@ -5088,6 +5097,7 @@ class RasCmdr:
                 mesh_cache=rust_mesh_cache,
                 stage_dir=rust_stage_dir,
                 qualified_only=rust_qualified_only,
+                follow_ras_exactly=rust_follow_ras_exactly,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
@@ -5108,6 +5118,7 @@ class RasCmdr:
             "rust_mesh_cache": rust_mesh_cache,
             "rust_stage_dir": rust_stage_dir,
             "rust_qualified_only": rust_qualified_only,
+            "rust_follow_ras_exactly": rust_follow_ras_exactly or None,
         }
         requested = [name for name, value in rust_only.items() if value is not None]
         if requested:

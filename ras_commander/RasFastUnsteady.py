@@ -134,6 +134,7 @@ _SOLVER_FLAGS = ("--solver", "--backend", "--fv-backend")
 #: Refuses every feature not qualified against HEC-RAS that no key admits.
 #: Builds without the flag always do that.
 _QUALIFIED_ONLY_FLAG = "--qualified-only"
+_FOLLOW_RAS_EXACTLY_FLAG = "--follow-ras-exactly"
 #: Flags that decide whether a plan is admitted, with their number of values.
 #: ``capabilities`` must see them too, or it refuses a plan ``solve`` accepts.
 #: It rejects some other solve flags, so only these are passed on to it.
@@ -217,6 +218,9 @@ class _EngineOptions:
     qualified_only: bool = False
     #: False once the build is known to have no ``--qualified-only``.
     qualified_only_flag: bool = True
+    follow_ras_exactly: bool = False
+    #: Only solve commands on builds advertising the flag may receive it.
+    follow_ras_exactly_flag: bool = False
 
     @classmethod
     def build(
@@ -235,6 +239,7 @@ class _EngineOptions:
         mesh_cache=None,
         stage_dir=None,
         qualified_only=None,
+        follow_ras_exactly=False,
     ):
         if qualified_only is not None and not isinstance(qualified_only, bool):
             raise TypeError("qualified_only must be a bool or None")
@@ -252,6 +257,8 @@ class _EngineOptions:
             write_reference_output, bool
         ):
             raise TypeError("write_reference_output must be a bool or None")
+        if not isinstance(follow_ras_exactly, bool):
+            raise TypeError("follow_ras_exactly must be a bool")
         if not isinstance(no_dss, bool):
             raise TypeError("no_dss must be a bool")
         features = tuple(
@@ -265,6 +272,9 @@ class _EngineOptions:
         if any(item.startswith("-") for item in features):
             raise ValueError("allow_unqualified_features takes feature keys, not flags")
         extra = _text_tuple(extra_args, "extra_args")
+        if _FOLLOW_RAS_EXACTLY_FLAG in extra:
+            follow_ras_exactly = True
+            extra = tuple(item for item in extra if item != _FOLLOW_RAS_EXACTLY_FLAG)
         if _QUALIFIED_ONLY_FLAG in extra:
             if qualified_only is False:
                 raise ValueError(
@@ -309,7 +319,8 @@ class _EngineOptions:
             write_reference_output,
             extra,
             settings,
-            bool(qualified_only),
+            qualified_only=bool(qualified_only),
+            follow_ras_exactly=follow_ras_exactly,
         )
         # The engine ignores these two, or stops, with the other profiles.
         profile = options.output_profile
@@ -335,23 +346,33 @@ class _EngineOptions:
             args += ["--allow-unqualified-feature", key]
         if self.qualified_only and self.qualified_only_flag:
             args.append(_QUALIFIED_ONLY_FLAG)
+        if self.follow_ras_exactly_flag:
+            args.append(_FOLLOW_RAS_EXACTLY_FLAG)
         for setting in self.settings:
             args += setting
         return [*args, *self.extra]
 
     def for_engine(self, cli, env, known=None):
-        """These options with ``--qualified-only`` only if the build has it.
+        """Select flags for this build. Version 0.6.0 does both by default.
 
-        Version 0.6.0 stops at the flag, and refuses unqualified features
-        without it. If the help cannot be read, the flag stays: a build that
-        has it must not run unqualified features unnoticed.
+        With unreadable help, keep a strict request so unqualified features
+        cannot run unnoticed. Only send the step switch on positive evidence.
         """
-        if not self.qualified_only:
+        if not (self.qualified_only or self.follow_ras_exactly):
             return self
         known = _engine_help(cli, env) if known is None else known
-        if not known.strip() or _QUALIFIED_ONLY_FLAG in known:
-            return self
-        return replace(self, qualified_only_flag=False)
+        follow = self.follow_ras_exactly and _FOLLOW_RAS_EXACTLY_FLAG in known
+        if self.follow_ras_exactly and not follow:
+            logger.info(
+                "fast-unsteady help does not list %s. Using the engine's default "
+                "step handling (0.6.0 already follows HEC-RAS).",
+                _FOLLOW_RAS_EXACTLY_FLAG,
+            )
+        return replace(
+            self,
+            qualified_only_flag=not known.strip() or _QUALIFIED_ONLY_FLAG in known,
+            follow_ras_exactly_flag=follow,
+        )
 
     def admission_args(self):
         """The part of :meth:`solve_args` that ``capabilities`` must also see."""
@@ -425,6 +446,8 @@ class _EngineOptions:
             record["write_reference_output"] = self.write_reference_output
         if self.qualified_only:
             record["qualified_only"] = True
+        if self.follow_ras_exactly:
+            record["follow_ras_exactly"] = True
         return record
 
 
@@ -1383,6 +1406,7 @@ class RasFastUnsteady:
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
         qualified_only: bool | None = None,
+        follow_ras_exactly: bool = False,
     ) -> RustEnsembleResult:
         """Solve several preprocessed plans on one mesh in one engine process.
 
@@ -1441,6 +1465,7 @@ class RasFastUnsteady:
                 ``storm-<k>.hdf``, which is kept for results. With
                 ``--cpu-workers``, also set ``writer_threads``.
             writer_threads: ``--writer-threads``, 1 to 16.
+            follow_ras_exactly: As ``rust_follow_ras_exactly`` in ``RasCmdr.compute_plan``.
             qualified_only: As ``rust_qualified_only`` in
                 ``RasCmdr.compute_plan``.
 
@@ -1513,6 +1538,7 @@ class RasFastUnsteady:
             mesh_cache=mesh_cache,
             stage_dir=stage_dir,
             qualified_only=qualified_only,
+            follow_ras_exactly=follow_ras_exactly,
         )
         if (envelope_only or pack) and not options.envelope_only:
             raise ValueError(

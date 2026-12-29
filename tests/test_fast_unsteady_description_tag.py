@@ -73,6 +73,9 @@ class FakeCli:
 
     def run(self, argv, **_kwargs):
         self.calls.append(argv)
+        if argv[1] == "--help":
+            flags = "[--qualified-only] [--no-dss] [--follow-ras-exactly]"
+            return subprocess.CompletedProcess(argv, 0, flags, "")
         entries = (
             [{"family": "dss_output", "output": "x", "requests": [], "reason": "no"}]
             if self.omits_dss
@@ -222,6 +225,32 @@ def test_experimental_run_says_so(project, run):
     _describe(project, "Notes")
     assert run(_resident_receipt()).success
     assert RasPlan.read_plan_description(PLAN, project) == f"Notes\n{RESIDENT}"
+
+
+@pytest.mark.parametrize("follow", [False, True])
+def test_redone_steps_tag_uses_reported_tier_even_with_strict_options(project, run, follow):
+    # The receipt is authoritative even if the requested settings suggest otherwise.
+    receipt = _receipt(tier="unqualified")
+    receipt["engine_report"]["accuracy_tier_cap"] = {"feature": "steps.redone"}
+    cli = FakeCli(receipt, omits_dss=True)
+    mtime = _plan(project).stat().st_mtime_ns
+
+    result = run(
+        cli, rust_qualified_only=True, rust_no_dss=True, rust_follow_ras_exactly=follow
+    )
+
+    assert result.success, result.execution_details
+    for command in ("capabilities", "solve"):
+        argv = cli.argv(command)
+        assert argv.count("--qualified-only") == 1
+        assert argv.count("--no-dss") == 1
+        assert argv.count("--follow-ras-exactly") == (follow and command == "solve")
+    assert result.execution_details["unqualified_features_used"] == []
+    assert result.execution_details["run_with_warning"] == []
+    tag = QUALIFIED.replace("tier=L1", "tier=unqualified (EXPERIMENTAL)")
+    assert result.execution_details["plan_description_tag"] == tag
+    assert tag in RasPlan.read_plan_description(PLAN, project).splitlines()
+    assert _plan(project).stat().st_mtime_ns == mtime
 
 
 def test_rerun_replaces_the_tag_in_place(project, run):

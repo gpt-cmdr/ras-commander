@@ -107,6 +107,7 @@ These options go to the engine. Without them, the engine uses its own defaults:
 | `rust_solver` | `--solver`: `mkl`, `faer`, `amg`, `gpu-amg` or `gpu-amg-vram`, if the build has it |
 | `rust_threads` | `--threads`; `num_cores` only affects native preprocessing |
 | `rust_allow_unqualified_features` | One `--allow-unqualified-feature` for each key; the results are unqualified |
+| `rust_follow_ras_exactly` | `True` asks the solver to accept unconverged 2D steps as HEC-RAS does. Defaults to `False` |
 | `rust_qualified_only` | `--qualified-only`: refuse every unqualified feature without such a key |
 | `rust_write_reference_output` | `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT`, 1 or 0 |
 | `rust_linear_solver` | `--linear-solver`: `auto` or `direct` |
@@ -128,6 +129,14 @@ Commander nor the engine checks that the file has the same mesh.
     Early 0.6 builds write wrong water surfaces for SI plans with `fim-slim` and
     `fim-slim-full-geom`, without a message. Use `full` for SI models unless the
     release notes of your engine build say that this is fixed.
+
+By default, fast-unsteady 0.7.0 retries unconverged 2D steps with smaller time steps.
+To compare with HEC-RAS runs that accepted those steps, set `rust_follow_ras_exactly=True`
+on `compute_plan()` or `compute_ensemble_rust()` (`follow_ras_exactly=True` on
+`RasFastUnsteady.solve_ensemble()`). Only `solve` and `solve-ensemble` receive
+`--follow-ras-exactly`, and only when the engine lists it in `--help`. Otherwise the
+wrapper logs the omission and leaves the engine default in place. Version 0.6.0 already
+accepts unconverged steps.
 
 Engine 0.6.0 refuses a plan with a feature that is not qualified against HEC-RAS.
 Later builds run it if nobody has compared the feature, or if it matched in the few runs
@@ -166,9 +175,10 @@ plan file beside the results, so that HEC-RAS shows which solver produced them:
 ```
 
 `(EXPERIMENTAL)` follows the tier if the run is unqualified, uses an unqualified feature or
-applies a correction. A value that the engine build does not report is `unknown`. The next
-run replaces the line, and the rest of the description stays as it is. The modification
-time of the plan file does not change, so the results stay current.
+applies a correction. A run that repeats steps can report `tier=unqualified` for
+`steps.redone` even when both feature lists are empty. A value that the engine build
+does not report is `unknown`. The next run replaces the line and keeps the rest of the
+description. The plan file keeps its modification time, so the results stay current.
 
 `execution_details["plan_description_tag"]` has the line. It is `None`, with a warning in
 the log, if the plan file is missing or read-only. The run still succeeds. Without a
