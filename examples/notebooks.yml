@@ -4801,9 +4801,8 @@ notebooks:
   title: 'Using eBFE Models: Tickfaw Results-Ready Validation'
   series: 950
   series_name: eBFE Delivery Validation
-  summary: This notebook validates the organized Tickfaw eBFE delivery as a full 2D example with source-provided
-    result HDFs. It confirms local organization, reviews the saved ras-commander geometry-preprocessor
-    evidence, and checks that plan resul...
+  summary: Organize FEMA's Tickfaw 2D rain-on-grid delivery and check its seven computed plans for completion,
+    volume error and water levels that rise with storm size.
   tags:
   - ebfe
   - results
@@ -4811,6 +4810,9 @@ notebooks:
   est_runtime: null
   data_project: null
   functions_used:
+  - HdfResultsMesh.get_mesh_max_ws
+  - HdfResultsPlan.get_compute_messages
+  - HdfResultsPlan.get_unsteady_summary
   - RasEbfeModels.organize_model
   - RasUtils.find_valid_ras_folders
   - ras.plan_df
@@ -4818,8 +4820,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 12
-  executed_cells: 12
+  code_cells: 11
+  executed_cells: 11
 - id: 956_hydrofabric_conflation_visual_qa
   filename: 956_hydrofabric_conflation_visual_qa.ipynb
   title: NextGen Hydrofabric Conflation Visual QA — Texas eBFE Shiloh Branch
