@@ -204,6 +204,14 @@ alone does not identify a development checkout.
       `overwrite_dest=True` it would have deleted the file its result links to.
     - Without a `dest_folder`, a `fim-slim` or `fim-slim-full-geom` run now fails before
       it starts. It would have replaced the project's plan HDF with a compact one.
+- **Rust runs report unqualified features.** Builds after fast-unsteady 0.6.0 run a plan with
+  features that nobody has compared with HEC-RAS, and warn only on stderr, which RAS
+  Commander did not pass on. It now logs each warning. `execution_details` and the report of
+  `RasFastUnsteady.check_bundle()` have `run_with_warning` and `unqualified_features_used`.
+- **`rust_qualified_only=True` refuses such plans.** The check before the solve did not see
+  `--qualified-only` in `rust_extra_args`, so it admitted plans that the solve then refused.
+  Both now get the flag. Version 0.6.0 does not have it and refuses these plans anyway, so
+  RAS Commander leaves it out there.
 - **`encroachment_output` is a known omitted output.** A Rust run of a plan with
   encroachments failed with "unknown omission kind", even if the output was accepted.
 - **Areas, volumes and flows are converted to the unit in their name.** Five functions

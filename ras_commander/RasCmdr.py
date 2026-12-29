@@ -4026,6 +4026,7 @@ class RasCmdr:
         rust_shared_geometry: str | Path | None = None,
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
+        rust_qualified_only: bool | None = None,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
@@ -4212,7 +4213,7 @@ class RasCmdr:
             rust_solver: fast-unsteady ``--solver``, such as ``"mkl"``,
                 ``"faer"``, ``"amg"``, ``"gpu-amg"`` or ``"gpu-amg-vram"``. The
                 engine refuses a solver that its build or the plan does not
-                support. This and the ten options below require
+                support. This and the eleven options below require
                 ``engine="rust"``. Each defaults to the engine's own default.
             rust_threads: fast-unsteady ``--threads`` for the Rust solve.
                 ``num_cores`` sets only the cores of native preprocessing.
@@ -4246,6 +4247,15 @@ class RasCmdr:
                 tables that later runs reuse.
             rust_stage_dir: ``--stage-dir``, a local folder where the engine
                 writes the result before it copies it to a slower destination.
+            rust_qualified_only: True refuses a plan that uses a feature not
+                qualified against HEC-RAS, unless
+                ``rust_allow_unqualified_features`` names it
+                (``--qualified-only``). Without it, builds after 0.6.0 run a
+                plan with features that nobody has compared, and
+                ``execution_details["run_with_warning"]`` lists them. Version
+                0.6.0 has no such flag and always refuses them. Every
+                unqualified feature of a run is in
+                ``execution_details["unqualified_features_used"]``.
             acknowledge_bridge_reprocess: Explicitly acknowledge the HEC-RAS
                 7.0.2 notice that the geometry preprocessor will be rerun to
                 create the internal bridge curves (default False), as in
@@ -4464,6 +4474,7 @@ class RasCmdr:
             rust_shared_geometry=rust_shared_geometry,
             rust_mesh_cache=rust_mesh_cache,
             rust_stage_dir=rust_stage_dir,
+            rust_qualified_only=rust_qualified_only,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         # The attempt leases a separate destination before clearing it. The
@@ -4900,6 +4911,7 @@ class RasCmdr:
         rust_shared_geometry: str | Path | None = None,
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
+        rust_qualified_only: bool | None = None,
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
     ) -> 'RustEnsembleResult':
@@ -4952,6 +4964,7 @@ class RasCmdr:
             shared_geometry=rust_shared_geometry,
             mesh_cache=rust_mesh_cache,
             stage_dir=rust_stage_dir,
+            qualified_only=rust_qualified_only,
             campaign_pack=campaign_pack,
             writer_threads=writer_threads,
         )
@@ -4997,6 +5010,7 @@ class RasCmdr:
         rust_shared_geometry: str | Path | None = None,
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
+        rust_qualified_only: bool | None = None,
         acknowledge_bridge_reprocess: bool = False,
         destination_lease: DestinationLease,
     ) -> 'ComputeResult':
@@ -5064,6 +5078,7 @@ class RasCmdr:
                 shared_geometry=rust_shared_geometry,
                 mesh_cache=rust_mesh_cache,
                 stage_dir=rust_stage_dir,
+                qualified_only=rust_qualified_only,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
@@ -5082,6 +5097,7 @@ class RasCmdr:
             "rust_shared_geometry": rust_shared_geometry,
             "rust_mesh_cache": rust_mesh_cache,
             "rust_stage_dir": rust_stage_dir,
+            "rust_qualified_only": rust_qualified_only,
         }
         requested = [name for name, value in rust_only.items() if value is not None]
         if requested:

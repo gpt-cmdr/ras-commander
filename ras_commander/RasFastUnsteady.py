@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -122,6 +122,9 @@ _MANAGED_FLAGS = frozenset(
     {"--x", "--out", "--placeholder", "--out-dir", "--bundles", "--manifest"}
 )
 _SOLVER_FLAGS = ("--solver", "--backend", "--fv-backend")
+#: Refuses every feature not qualified against HEC-RAS that no key admits.
+#: Builds without the flag always do that.
+_QUALIFIED_ONLY_FLAG = "--qualified-only"
 #: Flags that decide whether a plan is admitted, with their number of values.
 #: ``capabilities`` must see them too, or it refuses a plan ``solve`` accepts.
 #: It rejects some other solve flags, so only these are passed on to it.
@@ -129,6 +132,7 @@ _ADMISSION_FLAGS = {
     **dict.fromkeys(_SOLVER_FLAGS, 1),
     "--allow-unqualified-feature": 1,
     "--allow-unqualified-ruleset": 0,
+    _QUALIFIED_ONLY_FLAG: 0,
     "--physics": 1,
 }
 
@@ -199,6 +203,9 @@ class _EngineOptions:
     extra: tuple[str, ...] = ()
     #: ``(flag, value)`` of each remaining setting that was given.
     settings: tuple[tuple[str, str], ...] = ()
+    qualified_only: bool = False
+    #: False once the build is known to have no ``--qualified-only``.
+    qualified_only_flag: bool = True
 
     @classmethod
     def build(
@@ -215,7 +222,10 @@ class _EngineOptions:
         shared_geometry=None,
         mesh_cache=None,
         stage_dir=None,
+        qualified_only=None,
     ):
+        if qualified_only is not None and not isinstance(qualified_only, bool):
+            raise TypeError("qualified_only must be a bool or None")
         if solver is not None:
             if not isinstance(solver, str):
                 raise TypeError("solver must be text")
@@ -241,6 +251,14 @@ class _EngineOptions:
         if any(item.startswith("-") for item in features):
             raise ValueError("allow_unqualified_features takes feature keys, not flags")
         extra = _text_tuple(extra_args, "extra_args")
+        if _QUALIFIED_ONLY_FLAG in extra:
+            if qualified_only is False:
+                raise ValueError(
+                    f"extra_args has {_QUALIFIED_ONLY_FLAG} but qualified_only is False"
+                )
+            # One request, given either way.
+            qualified_only = True
+            extra = tuple(item for item in extra if item != _QUALIFIED_ONLY_FLAG)
         _choice(linear_solver, "linear_solver", LINEAR_SOLVERS)
         _choice(output_profile, "output_profile", OUTPUT_PROFILES)
         _bounded_int(slim_deflate_level, "slim_deflate_level", 0, 9)
@@ -269,7 +287,13 @@ class _EngineOptions:
                 "extra_args repeats arguments that are already set: " + ", ".join(clash)
             )
         options = cls(
-            solver, threads, features, write_reference_output, extra, settings
+            solver,
+            threads,
+            features,
+            write_reference_output,
+            extra,
+            settings,
+            bool(qualified_only),
         )
         # The engine ignores these two, or stops, with the other profiles.
         profile = options.output_profile
@@ -293,9 +317,25 @@ class _EngineOptions:
             args += ["--threads", str(self.threads)]
         for key in self.features:
             args += ["--allow-unqualified-feature", key]
+        if self.qualified_only and self.qualified_only_flag:
+            args.append(_QUALIFIED_ONLY_FLAG)
         for setting in self.settings:
             args += setting
         return [*args, *self.extra]
+
+    def for_engine(self, cli, env, known=None):
+        """These options with ``--qualified-only`` only if the build has it.
+
+        Version 0.6.0 stops at the flag, and refuses unqualified features
+        without it. If the help cannot be read, the flag stays: a build that
+        has it must not run unqualified features unnoticed.
+        """
+        if not self.qualified_only:
+            return self
+        known = _engine_help(cli, env) if known is None else known
+        if not known.strip() or _QUALIFIED_ONLY_FLAG in known:
+            return self
+        return replace(self, qualified_only_flag=False)
 
     def admission_args(self):
         """The part of :meth:`solve_args` that ``capabilities`` must also see."""
@@ -351,6 +391,7 @@ class _EngineOptions:
             "solver": self.solver,
             "allow_unqualified_features": self.features,
             "extra_args": self.extra,
+            "qualified_only": self.qualified_only,
         }
         return {name: value for name, value in arguments.items() if value}
 
@@ -361,6 +402,8 @@ class _EngineOptions:
             record["arguments"] = self.solve_args()
         if self.write_reference_output is not None:
             record["write_reference_output"] = self.write_reference_output
+        if self.qualified_only:
+            record["qualified_only"] = True
         return record
 
 
@@ -422,6 +465,37 @@ def _exit_code(report):
         return report.exit_code
     code = report.get("exit_code")
     return code if isinstance(code, int) else 0
+
+
+def _qualification(*reports):
+    """What engine reports of one run say about unqualified features.
+
+    ``run_with_warning`` lists the features the engine ran without a key,
+    each with what is known of it. ``unqualified_features_used`` lists every
+    unqualified feature. Engine 0.6.0 has no ``run_with_warning``, and solve
+    receipts leave out empty lists; both read as empty here.
+    """
+    warned, used = {}, []
+    for report in reports:
+        for item in (report or {}).get("run_with_warning") or ():
+            if isinstance(item, dict) and item.get("key"):
+                warned.setdefault(str(item["key"]), dict(item))
+        used += (report or {}).get("unqualified_features_used") or ()
+    return {
+        "run_with_warning": list(warned.values()),
+        "unqualified_features_used": list(dict.fromkeys(map(str, used))),
+    }
+
+
+def _log_run_with_warning(qualification, name):
+    """Pass on the engine's warnings, which only its captured stderr shows."""
+    for item in qualification["run_with_warning"]:
+        logger.warning(
+            "fast-unsteady runs %s with %s, which is not qualified against HEC-RAS: %s",
+            name,
+            item["key"],
+            item.get("known") or "no comparison is known",
+        )
 
 
 def _normalize_accepted(accept_omitted_outputs):
@@ -929,6 +1003,7 @@ class RasFastUnsteady:
         solver: str | None = None,
         allow_unqualified_features: Sequence[str] | None = None,
         extra_args: Sequence[str] | None = None,
+        qualified_only: bool | None = None,
     ) -> dict:
         """Return the CLI capabilities report for a preprocessed plan HDF.
 
@@ -943,32 +1018,45 @@ class RasFastUnsteady:
         ``solver``, ``allow_unqualified_features`` and ``extra_args`` are the
         settings of the solve that will follow. Those that decide whether the
         plan is admitted are passed on; the others are ignored here.
+
+        Builds after 0.6.0 also admit a plan with features that nobody has
+        compared with HEC-RAS. The report lists these under
+        ``run_with_warning`` (``key`` and ``known``), and every unqualified
+        feature under ``unqualified_features_used``. Both lists are always
+        there, and empty for a build that does not report them.
+        ``qualified_only=True`` refuses such a plan (``--qualified-only``);
+        0.6.0 always does.
         """
         options = _EngineOptions.build(
             solver=solver,
             allow_unqualified_features=allow_unqualified_features,
             extra_args=extra_args,
+            qualified_only=qualified_only,
         )
-        argv = [_resolve_cli(executable), "capabilities", Path(plan_hdf).resolve()]
+        cli = _resolve_cli(executable)
+        options = options.for_engine(cli, os.environ)
+        argv = [cli, "capabilities", Path(plan_hdf).resolve()]
         if execution_sidecar is not None:
             argv.extend(
                 ("--x", Path(execution_sidecar).suffix.lstrip(".") or execution_sidecar)
             )
         argv.extend(options.admission_args())
         try:
-            return _cli_json(
+            report = _cli_json(
                 argv,
                 os.environ,
                 timeout,
                 "fast-unsteady-capabilities/v1",
                 ok_codes=_WRITTEN_EXIT_CODES,
             )
+            report.update(_qualification(report))
+            return report
         except _CliError as exc:
             if (
                 exc.state == "refused"
                 and exc.payload.get("schema") == "fast-unsteady-capabilities/v1"
             ):
-                return exc.payload
+                return {**exc.payload, **_qualification(exc.payload)}
             raise
 
     @staticmethod
@@ -1039,6 +1127,7 @@ class RasFastUnsteady:
         stage_dir: str | Path | None = None,
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
+        qualified_only: bool | None = None,
     ) -> RustEnsembleResult:
         """Solve several preprocessed plans on one mesh in one engine process.
 
@@ -1097,11 +1186,14 @@ class RasFastUnsteady:
                 ``storm-<k>.hdf``, which is kept for results. With
                 ``--cpu-workers``, also set ``writer_threads``.
             writer_threads: ``--writer-threads``, 1 to 16.
+            qualified_only: As ``rust_qualified_only`` in
+                ``RasCmdr.compute_plan``.
 
         Returns:
             RustEnsembleResult: Truthy only when every plan succeeded. Maps
             each plan name to its success. ``execution_details_by_plan`` has
-            its status, result HDF, timing, omitted outputs and solver report,
+            its status, result HDF, timing, omitted outputs, solver report,
+            ``run_with_warning`` and ``unqualified_features_used``,
             and ``receipt`` has the engine's summary of the whole run. A plan
             that failed does not affect the result HDFs of the others. With
             ``campaign_pack``, ``result_hdf`` is None, ``campaign_pack`` names
@@ -1165,6 +1257,7 @@ class RasFastUnsteady:
             shared_geometry=shared_geometry,
             mesh_cache=mesh_cache,
             stage_dir=stage_dir,
+            qualified_only=qualified_only,
         )
         if (envelope_only or pack) and not options.envelope_only:
             raise ValueError(
@@ -1199,6 +1292,7 @@ class RasFastUnsteady:
                     "result_hdf": None,
                     "selected_executable_path": str(cli),
                     "intel_libm": str(libm) if libm else None,
+                    **_qualification(),
                     **({"engine_options": options.record()} if options.record() else {}),
                 }
                 for storm, (label, path) in enumerate(plans.items())
@@ -1225,13 +1319,14 @@ class RasFastUnsteady:
                     wall_seconds=perf_counter() - start,
                 )
 
-            def check(path):
+            def check(label, path):
                 report = RasFastUnsteady.check_bundle(
                     path,
                     executable=cli,
                     execution_sidecar=execution_sidecar,
                     **options.check_arguments(),
                 )
+                details[label].update(_qualification(details[label], report))
                 if report.get("verdict") != "supported":
                     raise _CliError("The Rust engine refused the plan", "refused", report)
                 record = _read_omitted_outputs(report)
@@ -1243,7 +1338,10 @@ class RasFastUnsteady:
             if check_bundles:
                 refused = False
                 with ThreadPoolExecutor(max_workers=min(4, len(plans))) as pool:
-                    checks = {label: pool.submit(check, path) for label, path in plans.items()}
+                    checks = {
+                        label: pool.submit(check, label, path)
+                        for label, path in plans.items()
+                    }
                     for label, future in checks.items():
                         try:
                             omissions[label] = future.result()
@@ -1265,6 +1363,10 @@ class RasFastUnsteady:
             if writer_threads is not None:
                 flags += ["--writer-threads", str(writer_threads)]
             known = _engine_help(cli, env)
+            options = options.for_engine(cli, env, known)
+            if options.record():
+                for item in details.values():
+                    item["engine_options"] = options.record()
             for name, off in (
                 ("warmup-fork", warmup_fork is False),
                 ("cluster-storms", not cluster_storms),
@@ -1364,6 +1466,8 @@ class RasFastUnsteady:
                         solve_seconds=item.get("wall_seconds"),
                         gpu_device=item.get("gpu_device"),
                     )
+                    run = reports.get(os.path.normcase(str(result_hdf)))
+                    details[label].update(_qualification(details[label], item, run))
                     if item.get("plan") != str(path):
                         raise RuntimeError(
                             f"The receipt names another plan: {item.get('plan')}"
@@ -1382,7 +1486,7 @@ class RasFastUnsteady:
                         stage = "omitted_outputs"
                         # Nothing beside the pack records what a plan omitted.
                         if label not in omissions:
-                            omissions[label] = check(path)
+                            omissions[label] = check(label, path)
                         details[label].update(
                             status="completed",
                             campaign_pack=pack,
@@ -1390,7 +1494,6 @@ class RasFastUnsteady:
                             solver_report=item,
                         )
                         continue
-                    run = reports.get(os.path.normcase(str(result_hdf)))
                     if run is None:
                         # A build that prints no receipts. The summary reports the
                         # solve as good, and the checks below read its files.
@@ -1426,6 +1529,8 @@ class RasFastUnsteady:
                     subprocess.TimeoutExpired,
                 ) as exc:
                     fail(label, stage, exc)
+                finally:
+                    _log_run_with_warning(details[label], f"plan {label}")
             return finish(summary)
 
     @staticmethod
@@ -1461,7 +1566,11 @@ class RasFastUnsteady:
             extra_args,
             **settings,
         )
-        details = {"engine_kind": "fast-unsteady", "status": "failed"}
+        details = {
+            "engine_kind": "fast-unsteady",
+            "status": "failed",
+            **_qualification(),
+        }
         if options.record():
             details["engine_options"] = options.record()
         stage = "configuration"
@@ -1679,6 +1788,7 @@ class RasFastUnsteady:
                     **options.check_arguments(),
                 )
                 details["capabilities"] = dict(capabilities)
+                details.update(_qualification(capabilities))
                 if capabilities.get("verdict") != "supported":
                     raise _CliError(
                         "The Rust engine refused the plan", "refused", capabilities
@@ -1695,6 +1805,10 @@ class RasFastUnsteady:
                 ).hdf
                 candidate = stage_root / result_hdf.name
                 stage = "solve"
+                solve_options = options.for_engine(cli, env)
+                if solve_options.record():
+                    details["engine_options"] = solve_options.record()
+                _log_run_with_warning(details, f"plan {number}")
                 solve_start = perf_counter()
                 try:
                     run = _cli_json(
@@ -1706,7 +1820,7 @@ class RasFastUnsteady:
                             Path(bundle.x_file_path).suffix.lstrip("."),
                             "--out",
                             candidate,
-                            *options.solve_args(),
+                            *solve_options.solve_args(),
                         ],
                         env,
                         max_runtime,
@@ -1717,6 +1831,7 @@ class RasFastUnsteady:
                     solve_end = perf_counter()
                     details["solve_seconds"] = solve_end - solve_start
                 details["solver_report"] = dict(run)
+                details.update(_qualification(details, run))
                 _require_solved(run, libm)
 
                 # The solve's record is authoritative: exit 0 with listed
