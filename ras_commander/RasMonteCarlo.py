@@ -38,6 +38,7 @@ Scope and limitations
 
 from __future__ import annotations
 
+import glob
 import re
 import warnings
 from pathlib import Path
@@ -831,7 +832,7 @@ class RasMonteCarlo:
             and re.fullmatch(r"\.p\d{2}", other.suffix, re.IGNORECASE)
             and (RasMonteCarlo._read_plan_key(other, "Flow File") or "").lower()
             == unsteady_path.suffix[1:].lower()
-            for other in plan_path.parent.glob(f"{plan_path.stem}.p*")
+            for other in plan_path.parent.glob(f"{glob.escape(plan_path.stem)}.p*")
         )
         if not shared:
             return unsteady_path

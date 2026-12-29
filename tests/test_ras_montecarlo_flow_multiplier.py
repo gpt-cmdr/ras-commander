@@ -29,7 +29,11 @@ def project(tmp_path):
 
 
 def flow_file(folder, plan):
-    text = next(Path(folder).glob(f"*.p{plan}")).read_text(errors="replace")
+    return flow_file_of(next(Path(folder).glob(f"*.p{plan}")))
+
+
+def flow_file_of(path):
+    text = path.read_text(errors="replace")
     return re.search(r"^Flow File=(\w+)", text, re.MULTILINE).group(1)
 
 
@@ -78,16 +82,16 @@ def snapshot(folder):
     return {p.name: p.read_bytes() for p in Path(folder).iterdir() if p.is_file()}
 
 
-def second_project(project, folder):
-    """The same project under another name, ``Other.prj``, in ``folder``."""
+def second_project(project, folder, new_name="Other"):
+    """The same project under another name in ``folder``."""
     source, name = Path(project.project_folder), project.project_name
     folder.mkdir(exist_ok=True)
     for path in source.glob(f"{name}.*"):
         if re.fullmatch(r"\.(prj|[pgu]\d\d)", path.suffix):
-            (folder / f"Other{path.suffix}").write_bytes(path.read_bytes())
+            (folder / f"{new_name}{path.suffix}").write_bytes(path.read_bytes())
     other = RasPrj()
     init_ras_project(
-        folder / "Other.prj", "6.6", ras_object=other, load_results_summary=False
+        folder / f"{new_name}.prj", "6.6", ras_object=other, load_results_summary=False
     )
     return other
 
@@ -108,6 +112,24 @@ def test_the_project_of_another_plan_is_refused(project, tmp_path, same_folder):
         RasMonteCarlo._own_unsteady_file(path, unsteady, other)
 
     assert (snapshot(folder), snapshot(other.project_folder)) == before
+
+
+def test_a_shared_file_is_found_when_the_project_name_has_brackets(project, tmp_path):
+    named = second_project(project, tmp_path / "brackets", "Model [1]")
+    folder = Path(named.project_folder)
+    template = flow_file_of(folder / "Model [1].p01")
+    before = (folder / f"Model [1].{template}").read_bytes()
+    plan = RasPlan.clone_plan("01", ras_object=named)
+    path = Path(RasPlan.get_plan_path(plan, named))
+
+    RasMonteCarlo.make_flow_multiplier_apply_fn(BOUNDARY)(
+        path, pd.Series({"flow_qmult": 0.9}), named
+    )
+
+    own = flow_file_of(path)
+    assert own != template
+    assert "Flow Hydrograph QMult= 0.9" in (folder / f"Model [1].{own}").read_text()
+    assert (folder / f"Model [1].{template}").read_bytes() == before
 
 
 def with_unsteady_count(project, count):
