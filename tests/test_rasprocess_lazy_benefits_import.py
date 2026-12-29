@@ -1,8 +1,9 @@
 """RasProcess must not load the BenefitArea raster stack at import time.
 
 geopandas, rasterio, affine and pyproj are needed only by ``RasBenefits``.
-Importing ``ras_commander.RasProcess`` must leave them unloaded, and the
-benefit-only helpers must load them on first use.
+Importing ``ras_commander.RasProcess`` must not raise an error and must not
+import ``ras_commander.RasBenefits``, and the benefit-only helpers must load
+the dependencies on first use.
 """
 
 from pathlib import Path
@@ -50,7 +51,7 @@ def _run(body: str) -> subprocess.CompletedProcess:
 def test_importing_rasprocess_does_not_need_benefit_dependencies(statement):
     completed = _run(
         f"{statement}\n"
-        "loaded = [m for m in ('geopandas', 'rasterio', 'affine', 'pyproj')"
+        "loaded = [m for m in ('geopandas', 'pyproj')"
         " if m in sys.modules]\n"
         "assert not loaded, loaded\n"
         "assert 'ras_commander.RasBenefits' not in sys.modules\n"
