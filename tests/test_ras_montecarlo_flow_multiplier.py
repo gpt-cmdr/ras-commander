@@ -74,13 +74,94 @@ def test_a_plan_with_its_own_flow_file_is_edited_in_place(project):
     assert multiplier(project.project_folder, own) == 1.1
 
 
-def test_a_shared_file_needs_the_project_of_the_plan(project, tmp_path):
-    folder = RasExamples.extract_project("Muncie", output_path=tmp_path, suffix="other")
-    other = RasPrj()
-    init_ras_project(folder, "6.6", ras_object=other, load_results_summary=False)
-    path = Path(RasPlan.get_plan_path("01", project))
-    before = path.read_bytes()
+def snapshot(folder):
+    return {p.name: p.read_bytes() for p in Path(folder).iterdir() if p.is_file()}
 
+
+def second_project(project, folder):
+    """The same project under another name, ``Other.prj``, in ``folder``."""
+    source, name = Path(project.project_folder), project.project_name
+    folder.mkdir(exist_ok=True)
+    for path in source.glob(f"{name}.*"):
+        if re.fullmatch(r"\.(prj|[pgu]\d\d)", path.suffix):
+            (folder / f"Other{path.suffix}").write_bytes(path.read_bytes())
+    other = RasPrj()
+    init_ras_project(
+        folder / "Other.prj", "6.6", ras_object=other, load_results_summary=False
+    )
+    return other
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_the_project_of_another_plan_is_refused(project, tmp_path, same_folder):
+    folder = Path(project.project_folder)
+    other = second_project(project, folder if same_folder else tmp_path / "other")
+    path = Path(RasPlan.get_plan_path("01", project))
+    before = snapshot(folder), snapshot(other.project_folder)
+
+    apply_fn = RasMonteCarlo.make_flow_multiplier_apply_fn(BOUNDARY)
+    with pytest.raises(ValueError, match="does not belong to the project"):
+        apply_fn(path, pd.Series({"flow_qmult": 0.9}), other)
+    # With the right flow file, a shared one still needs the project of the plan.
+    unsteady = path.with_suffix(f".{flow_file(folder, '01')}")
     with pytest.raises(ValueError, match="used by more than one plan"):
-        RasMonteCarlo._own_unsteady_file(path, path.with_suffix(".u01"), other)
-    assert path.read_bytes() == before
+        RasMonteCarlo._own_unsteady_file(path, unsteady, other)
+
+    assert (snapshot(folder), snapshot(other.project_folder)) == before
+
+
+def with_unsteady_count(project, count):
+    """Register copies of u01 until the project has ``count`` unsteady files."""
+    prj, folder = Path(project.prj_file), Path(project.project_folder)
+    text = prj.read_text(errors="replace")
+    used = set(re.findall(r"^Unsteady File=u(\d\d)", text, re.MULTILINE))
+    free = [f"{n:02d}" for n in range(1, 100) if f"{n:02d}" not in used]
+    source = folder / f"{project.project_name}.u01"
+    lines = ""
+    for number in free[: count - len(used)]:
+        source.with_suffix(f".u{number}").write_bytes(source.read_bytes())
+        lines += f"Unsteady File=u{number}\n"
+    prj.write_text(text.rstrip("\n") + "\n" + lines)
+    init_ras_project(folder, "6.6", ras_object=project, load_results_summary=False)
+    assert len(project.unsteady_df) == count
+
+
+def test_batches_fit_the_free_unsteady_numbers(project):
+    with_unsteady_count(project, 97)
+    samples = pd.DataFrame({"sample_id": [1, 2, 3], "flow_qmult": [0.8, 1.0, 1.2]})
+    apply_fn = RasMonteCarlo.make_composite_apply_fn(
+        RasMonteCarlo.make_flow_multiplier_apply_fn(BOUNDARY)
+    )
+
+    result = RasPermutation.generate_plans(
+        "01", samples, apply_fn, suffix="mc", ras_object=project
+    )
+
+    log = pd.read_csv(result["master_log"], dtype={"plan_number": str})
+    assert list(log["batch_index"]) == [1, 1, 2]
+    parent = Path(project.project_folder).parent
+    assert [
+        multiplier(parent / row.batch_folder, flow_file(parent / row.batch_folder, row.plan_number))
+        for row in log.itertuples()
+    ] == [0.8, 1.0, 1.2]
+
+
+def test_no_free_unsteady_number_is_refused_before_files_change(project):
+    with_unsteady_count(project, 99)
+    folder = Path(project.project_folder)
+    before = snapshot(folder)
+    apply_fn = RasMonteCarlo.make_flow_multiplier_apply_fn(BOUNDARY)
+
+    with pytest.raises(ValueError, match="99 unsteady flow files"):
+        RasPermutation.generate_plans(
+            "01", pd.DataFrame({"flow_qmult": [0.8]}), apply_fn, ras_object=project
+        )
+    with pytest.raises(ValueError, match="already has 99"):
+        apply_fn(
+            Path(RasPlan.get_plan_path("01", project)),
+            pd.Series({"flow_qmult": 0.8}),
+            project,
+        )
+
+    assert snapshot(folder) == before
+    assert not list(folder.parent.glob("*_perms_*"))
