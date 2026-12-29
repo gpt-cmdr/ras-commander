@@ -115,6 +115,7 @@ These options go to the engine. Without them, the engine uses its own defaults:
 | `rust_mesh_cache` | `--mesh-cache`: a folder for prepared mesh tables |
 | `rust_stage_dir` | `--stage-dir`: a local folder for results on their way to a slower destination |
 | `rust_extra_args` | Any other `solve` arguments, unchanged |
+| `rust_no_dss` | `--no-dss` when `True`: do not write the project DSS file. This also accepts the `dss_output` omission. Needs a build after 0.6.0 |
 
 The options from `rust_linear_solver` to `rust_stage_dir` need a 0.6 engine build.
 An older build stops with "unknown flag". The compact profiles need a 2D-only plan and
@@ -140,6 +141,26 @@ run = RasCmdr.compute_plan(
     rust_accept_omitted_outputs=["dss_output"],
 )
 ```
+
+#### Solver tag in the plan description
+
+After a successful Rust run, RAS Commander writes one line to the description of the
+plan file beside the results, so that HEC-RAS shows which solver produced them:
+
+```text
+[ras-commander-fast-unsteady 0.6.0 | solver=mkl | target=host | physics=hecras-702 | tier=L1]
+```
+
+`(EXPERIMENTAL)` follows the tier if the run is unqualified, uses an unqualified feature or
+applies a correction. A value that the engine build does not report is `unknown`. The next
+run replaces the line, and the rest of the description stays as it is. The modification
+time of the plan file does not change, so the results stay current.
+
+`execution_details["plan_description_tag"]` has the line. It is `None`, with a warning in
+the log, if the plan file is missing or read-only. The run still succeeds. Without a
+`dest_folder`, the line goes into the project's own plan file. A later HEC-RAS run of that
+plan does not remove it. Ensembles write no tag, because their results have no plan file
+beside them.
 
 #### Several storms on one mesh
 

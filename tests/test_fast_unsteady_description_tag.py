@@ -1,0 +1,408 @@
+"""The solver tag that a Rust run writes to the plan description, and ``--no-dss``.
+
+The CLI and native preprocessing are replaced by stand-ins. No HEC-RAS or
+fast-unsteady executable runs.
+"""
+
+import importlib
+import json
+import logging
+import stat
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
+import pytest
+
+from ras_commander import RasCmdr, RasExamples, RasPlan, init_ras_project
+from ras_commander.RasCurrency import RasCurrency
+from ras_commander.RasPreprocess import RasPreprocess
+
+fu = importlib.import_module("ras_commander.RasFastUnsteady")
+
+PLAN = "04"
+#: The tag of ``_receipt()``, in the format of the engine's Compute Messages.
+QUALIFIED = (
+    "[ras-commander-fast-unsteady 0.7.0 | solver=mkl | target=host | "
+    "physics=hecras-702 | tier=L1]"
+)
+RESIDENT = (
+    "[ras-commander-fast-unsteady 0.7.0 | solver=gpu-amg-vram | "
+    "target=cuda-resident | physics=hecras-702 | tier=unqualified (EXPERIMENTAL)]"
+)
+
+
+def _receipt(*, solver="mkl", target="host", tier="L1", **more):
+    return {
+        "producer": "ras-commander-fast-unsteady 0.7.0",
+        "engine_report": {"solver": solver, "accuracy_tier": tier},
+        "provenance": {
+            "physics": "hecras-702",
+            "linear_solver": solver,
+            "execution_target": target,
+        },
+        "corrections": [],
+        **more,
+    }
+
+
+def _resident_receipt():
+    key = "solver.gpu_dw_vram"
+    return _receipt(
+        solver="gpu-amg-vram",
+        target="cuda-resident",
+        tier="unqualified",
+        corrections=[f"unqualified feature used: {key}"],
+        unqualified_features_used=[key],
+    )
+
+
+class FakeCli:
+    """Solve like the engine, with ``receipt`` as the variable part of its report."""
+
+    def __init__(self, receipt, *, omits_dss=False):
+        self.receipt, self.omits_dss, self.calls = receipt, omits_dss, []
+
+    def argv(self, command):
+        return next(argv for argv in self.calls if argv[1] == command)
+
+    def run(self, argv, **_kwargs):
+        self.calls.append(argv)
+        entries = (
+            [{"family": "dss_output", "output": "x", "requests": [], "reason": "no"}]
+            if self.omits_dss
+            else []
+        )
+        report = {
+            "omitted_outputs": {
+                "schema": fu.OMITTED_OUTPUTS_SCHEMA,
+                "entries": entries,
+                "unchecked": [],
+            }
+        }
+        if argv[1] == "capabilities":
+            report.update(schema="fast-unsteady-capabilities/v1", verdict="supported")
+        else:
+            assert argv[1] == "solve"
+            with h5py.File(argv[argv.index("--out") + 1], "w") as hdf:
+                hdf.create_group(fu._UNSTEADY).attrs[fu._PRODUCER] = "test"
+                hdf[f"{fu._BASE_SERIES}/2D Flow Areas/A/Water Surface"] = [1.0, 2.0]
+            report.update(
+                self.receipt,
+                schema="fast-unsteady-solve/v1",
+                verdict="written",
+                solution="computed",
+            )
+        code = 4 if entries else 0
+        return subprocess.CompletedProcess(argv, code, json.dumps(report), "")
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    folder = RasExamples.extract_project(
+        "JunctionHydraulics", output_path=tmp_path / "src"
+    )
+
+    def preprocess(number, *, ras_object, **_kwargs):
+        stem = Path(ras_object.project_folder) / f"{ras_object.project_name}.p{number}"
+        paths = [Path(f"{stem}.{end}") for end in ("tmp.hdf", "b04", "x04")]
+        for path in paths:
+            path.write_bytes(b"bundle")
+        return SimpleNamespace(
+            elapsed_seconds=0.1,
+            signal_source="test",
+            full_result_copied=False,
+            tmp_hdf_path=paths[0],
+            b_file_path=paths[1],
+            x_file_path=paths[2],
+            error=None,
+        )
+
+    monkeypatch.setattr(RasPreprocess, "preprocess_plan", staticmethod(preprocess))
+    monkeypatch.setattr(
+        RasCmdr,
+        "inspect_plan_processes",
+        staticmethod(
+            lambda *a, **k: SimpleNamespace(complete=True, matched=[], to_dict=dict)
+        ),
+    )
+    return init_ras_project(folder, "7.0", ras_object="new")
+
+
+@pytest.fixture
+def run(project, tmp_path, monkeypatch):
+    """Run the plan with a receipt, in place unless a destination is given."""
+    executable = tmp_path / "fast-unsteady.exe"
+    executable.write_bytes(b"not run")
+    monkeypatch.setattr(fu, "_resolve_cli", lambda _executable: executable)
+    monkeypatch.delenv(fu._LIBM, raising=False)
+
+    def compute(receipt, **options):
+        cli = receipt if isinstance(receipt, FakeCli) else FakeCli(receipt)
+        monkeypatch.setattr(
+            fu,
+            "subprocess",
+            SimpleNamespace(run=cli.run, TimeoutExpired=subprocess.TimeoutExpired),
+        )
+        return RasCmdr.compute_plan(PLAN, ras_object=project, engine="rust", **options)
+
+    return compute
+
+
+def _plan(project, folder=None):
+    folder = Path(folder or project.project_folder)
+    return folder / f"{project.project_name}.p{PLAN}"
+
+
+def _outside_description(data):
+    """The bytes of a plan file without its description block."""
+    begin, end = b"BEGIN DESCRIPTION:\r\n", b"END DESCRIPTION:\r\n"
+    if begin not in data:
+        return data
+    head, tail = data.split(begin)
+    return head + tail.split(end)[1]
+
+
+def _describe(project, text):
+    assert RasPlan.update_plan_description(PLAN, text, ras_object=project)
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_qualified_run_appends_the_tag_and_keeps_the_description(project, run):
+    text = "100-yr event, existing conditions\n\n  - n = 0.035 (channel)\nReviewed by QA"
+    _describe(project, text)
+    before = _plan(project).read_bytes()
+
+    result = run(_receipt())
+
+    assert result.success, result.execution_details
+    assert result.execution_details["plan_description_tag"] == QUALIFIED
+    assert RasPlan.read_plan_description(PLAN, project) == f"{text}\n{QUALIFIED}"
+    after = _plan(project).read_bytes()
+    assert after == before.replace(
+        b"Reviewed by QA\r\n", b"Reviewed by QA\r\n" + QUALIFIED.encode() + b"\r\n"
+    )
+    row = project.plan_df.set_index("plan_number").loc[PLAN]
+    assert QUALIFIED in row["description"]
+
+
+def test_plan_without_a_description_gets_one(project, run):
+    plan = _plan(project)
+    plan.write_bytes(_outside_description(plan.read_bytes()))
+    before = plan.read_bytes()
+    assert run(_receipt()).success
+    assert RasPlan.read_plan_description(PLAN, project) == QUALIFIED
+    assert _outside_description(plan.read_bytes()) == before
+
+
+def test_experimental_run_says_so(project, run):
+    _describe(project, "Notes")
+    assert run(_resident_receipt()).success
+    assert RasPlan.read_plan_description(PLAN, project) == f"Notes\n{RESIDENT}"
+
+
+def test_rerun_replaces_the_tag_in_place(project, run):
+    _describe(project, "First line")
+    assert run(_receipt()).success
+    # The engineer writes on below the tag.
+    _describe(project, f"{RasPlan.read_plan_description(PLAN, project)}\nLast line")
+
+    for receipt, tag in ((_resident_receipt(), RESIDENT), (_receipt(), QUALIFIED)):
+        for _ in range(2):
+            assert run(receipt).success
+            assert RasPlan.read_plan_description(PLAN, project) == (
+                f"First line\n{tag}\nLast line"
+            )
+
+
+def test_destination_run_tags_only_the_copied_plan(project, run, tmp_path):
+    _describe(project, "Notes")
+    before = _plan(project).read_bytes()
+    result = run(_receipt(), dest_folder=tmp_path / "run")
+    assert result.success, result.execution_details
+    assert _plan(project).read_bytes() == before
+    copied = _plan(project, tmp_path / "run")
+    assert RasPlan.read_plan_description(copied, project) == f"Notes\n{QUALIFIED}"
+
+
+def test_failed_run_writes_no_tag(project, run):
+    before = _plan(project).read_bytes()
+    result = run(FakeCli(_receipt(), omits_dss=True))
+    assert not result.success
+    assert "plan_description_tag" not in result.execution_details
+    assert _plan(project).read_bytes() == before
+
+
+def test_tagged_plan_is_not_newer_than_its_results(project, run):
+    plan = _plan(project)
+    before = plan.stat().st_mtime_ns
+    assert run(_receipt()).success
+    assert QUALIFIED.encode() in plan.read_bytes()
+    assert plan.stat().st_mtime_ns == before
+    files = RasCurrency.get_plan_input_files(PLAN, project)
+    result = RasCurrency.get_plan_hdf_path(PLAN, project)
+    assert files["plan"].stat().st_mtime_ns <= result.stat().st_mtime_ns
+
+
+def test_code_page_characters_survive_everywhere_in_the_plan(project, run):
+    plan = _plan(project)
+    _describe(project, "NOTES")
+    title = next(x for x in plan.read_bytes().split(b"\r\n") if x.startswith(b"Plan Title="))
+    data = plan.read_bytes().replace(b"NOTES", b"Skew 30\xb0 \x96 \x93as built\x94")
+    data = data.replace(title, title + b" 5\xb0")
+    plan.write_bytes(data)
+
+    assert RasPlan.read_plan_description(PLAN, project) == (
+        "Skew 30\N{DEGREE SIGN} \N{EN DASH} "
+        "\N{LEFT DOUBLE QUOTATION MARK}as built\N{RIGHT DOUBLE QUOTATION MARK}"
+    )
+    assert run(_receipt()).success
+    end = b"END DESCRIPTION:"
+    assert plan.read_bytes() == data.replace(end, QUALIFIED.encode() + b"\r\n" + end)
+
+
+def test_read_only_plan_is_a_warning(project, run, caplog):
+    plan = _plan(project)
+    before = plan.read_bytes()
+    plan.chmod(stat.S_IREAD)
+    try:
+        with caplog.at_level(logging.WARNING):
+            result = run(_receipt())
+        assert result.success, result.execution_details
+        assert result.execution_details["plan_description_tag"] is None
+        assert plan.read_bytes() == before
+        assert any("read-only" in message for message in _warnings(caplog))
+        assert not [r for r in caplog.records if r.levelno > logging.WARNING]
+    finally:
+        plan.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_missing_plan_is_a_warning(project, tmp_path, caplog):
+    _plan(project).unlink()
+    with caplog.at_level(logging.WARNING):
+        tag = fu._tag_plan_description(PLAN, project, project.project_folder, _receipt())
+    assert tag is None
+    assert any("no plan file beside" in message for message in _warnings(caplog))
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_write_restores_the_plan(project, run, caplog, monkeypatch, raises):
+    plan = _plan(project)
+    before = plan.read_bytes()
+
+    def broken(*_args, **_kwargs):
+        plan.write_bytes(b"half")
+        if raises:
+            raise RuntimeError("disk full")
+        return False
+
+    monkeypatch.setattr(RasPlan, "update_plan_description", staticmethod(broken))
+    with caplog.at_level(logging.WARNING):
+        result = run(_receipt())
+    assert result.success, result.execution_details
+    assert result.execution_details["plan_description_tag"] is None
+    assert plan.read_bytes() == before
+    assert any("Could not write the solver tag" in m for m in _warnings(caplog))
+
+
+def test_unclosed_description_block_is_left_alone(project, caplog):
+    plan = _plan(project)
+    _describe(project, "Notes")
+    data = plan.read_bytes().replace(b"END DESCRIPTION:\r\n", b"")
+    plan.write_bytes(data)
+    with caplog.at_level(logging.WARNING):
+        tag = fu._tag_plan_description(PLAN, project, project.project_folder, _receipt())
+    assert tag is None
+    assert plan.read_bytes() == data
+    assert any("malformed" in message for message in _warnings(caplog))
+
+
+@pytest.mark.parametrize(
+    ("receipt", "tag"),
+    [
+        (_receipt(), QUALIFIED),
+        (_receipt(tier="L2"), QUALIFIED.replace("L1", "L2")),
+        (
+            _receipt(tier="unqualified"),
+            QUALIFIED.replace("L1", "unqualified (EXPERIMENTAL)"),
+        ),
+        (
+            _receipt(corrections=["a correction"]),
+            QUALIFIED.replace("L1", "unqualified (EXPERIMENTAL)"),
+        ),
+        (
+            _receipt(truncated_hours=2.0),
+            QUALIFIED.replace("L1", "unqualified (EXPERIMENTAL)"),
+        ),
+        (
+            _receipt(unqualified_features_used=["event.wind"]),
+            QUALIFIED.replace("L1", "L1 (EXPERIMENTAL)"),
+        ),
+        (_receipt(solver="a]\nb | c"), QUALIFIED.replace("mkl", "a b c")),
+        (
+            {},
+            "[ras-commander-fast-unsteady unknown | solver=unknown | target=unknown | "
+            "physics=unknown | tier=unqualified (EXPERIMENTAL)]",
+        ),
+    ],
+)
+def test_tag_text(receipt, tag):
+    assert fu._solver_tag(receipt) == tag
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("", "NEW"),
+        (" \n", "NEW"),
+        ("a\n\n", "a\n\n\nNEW"),
+        (f"a\n{QUALIFIED}\nb", "a\nNEW\nb"),
+        (f"a\n  {RESIDENT} my note\nb", "a\n  NEW my note\nb"),
+        (f"{QUALIFIED}\na\n{RESIDENT}\nb", "NEW\na\nb"),
+        (f"{QUALIFIED}\n{RESIDENT} my note", "NEW\nmy note"),
+        # Text about the engine is not a tag.
+        ("ras-commander-fast-unsteady ran", "ras-commander-fast-unsteady ran\nNEW"),
+        ("[ras-commander-fast-map 1]", "[ras-commander-fast-map 1]\nNEW"),
+    ],
+)
+def test_placement(description, expected):
+    assert fu._tagged_description(description, "NEW") == expected
+
+
+def test_no_dss_is_passed_only_on_request(run, tmp_path):
+    default = FakeCli(_receipt())
+    assert run(default, dest_folder=tmp_path / "default").success
+    assert not any("--no-dss" in argv for argv in default.calls)
+
+    explicit = FakeCli(_receipt())
+    assert run(explicit, dest_folder=tmp_path / "off", rust_no_dss=False).success
+    assert not any("--no-dss" in argv for argv in explicit.calls)
+
+
+def test_no_dss_reaches_both_commands_and_accepts_the_omission(run, tmp_path):
+    cli = FakeCli(_receipt(), omits_dss=True)
+    result = run(cli, dest_folder=tmp_path / "run", rust_no_dss=True)
+    assert result.success, result.execution_details
+    for command in ("capabilities", "solve"):
+        assert cli.argv(command).count("--no-dss") == 1
+    omitted = result.execution_details["omitted_outputs"]
+    assert omitted["accepted"] == ["dss_output/x"]
+
+
+def test_no_dss_given_twice_is_passed_once(run, tmp_path):
+    cli = FakeCli(_receipt())
+    assert run(
+        cli, dest_folder=tmp_path / "run", rust_no_dss=True, rust_extra_args=["--no-dss"]
+    ).success
+    assert cli.argv("solve").count("--no-dss") == 1
+
+
+def test_no_dss_is_checked(project, run):
+    with pytest.raises(TypeError, match="no_dss must be a bool"):
+        run(_receipt(), rust_no_dss="yes")
+    with pytest.raises(ValueError, match="rust_no_dss"):
+        RasCmdr.compute_plan(PLAN, ras_object=project, rust_no_dss=True)

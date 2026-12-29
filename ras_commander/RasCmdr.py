@@ -4015,6 +4015,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_no_dss: bool = False,
         rust_solver: Optional[str] = None,
         rust_threads: Optional[int] = None,
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
@@ -4209,6 +4210,11 @@ class RasCmdr:
                 publication (stage ``omitted_outputs``). Accepted omissions
                 are logged and returned in
                 ``execution_details["omitted_outputs"]``. Default: none.
+            rust_no_dss: True passes ``--no-dss``, so that an ``engine="rust"``
+                run does not write the project DSS file, and accepts the
+                ``"dss_output"`` omission. The flag needs a build after 0.6.0;
+                0.6.0 never writes that file and stops with "unknown flag".
+                Default: False, which adds no argument.
             rust_solver: fast-unsteady ``--solver``, such as ``"mkl"``,
                 ``"faer"``, ``"amg"``, ``"gpu-amg"`` or ``"gpu-amg-vram"``. The
                 engine refuses a solver that its build or the plan does not
@@ -4453,6 +4459,7 @@ class RasCmdr:
             rust_executable=rust_executable,
             intel_libm=intel_libm,
             rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+            rust_no_dss=rust_no_dss,
             rust_solver=rust_solver,
             rust_threads=rust_threads,
             rust_allow_unqualified_features=rust_allow_unqualified_features,
@@ -4986,6 +4993,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_no_dss: bool = False,
         rust_solver: Optional[str] = None,
         rust_threads: Optional[int] = None,
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
@@ -5053,6 +5061,7 @@ class RasCmdr:
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
                 require_dialog_watchdog=require_dialog_watchdog,
                 accept_omitted_outputs=rust_accept_omitted_outputs,
+                no_dss=rust_no_dss,
                 solver=rust_solver,
                 threads=rust_threads,
                 allow_unqualified_features=rust_allow_unqualified_features,
@@ -5071,6 +5080,7 @@ class RasCmdr:
             "rust_executable": rust_executable,
             "intel_libm": intel_libm,
             "rust_accept_omitted_outputs": rust_accept_omitted_outputs,
+            "rust_no_dss": rust_no_dss or None,
             "rust_solver": rust_solver,
             "rust_threads": rust_threads,
             "rust_allow_unqualified_features": rust_allow_unqualified_features,

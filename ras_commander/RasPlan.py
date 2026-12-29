@@ -104,6 +104,21 @@ from ._single_plan_project import ensure_project_available
 
 logger = get_logger(__name__)
 
+def _read_plan_text(path):
+    """Return the text of a plan file and its encoding, without losing a character.
+
+    HEC-RAS writes plan text in the Windows code page. Decoding that as UTF-8
+    with replacement characters would destroy a degree sign or a dash.
+    """
+    data = Path(path).read_bytes()
+    for encoding in ("utf-8", "cp1252"):
+        try:
+            return data.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1"), "latin-1"  # decodes any byte
+
+
 def _iter_plan_key_lines(lines):
     """
     Yield ``(index, key, raw_value)`` for ``Key=Value`` lines of a plan file.
@@ -2322,11 +2337,11 @@ class RasPlan:
                 raise ValueError(f"Plan file not found for plan number: {plan_number_or_path!r}")
 
         try:
-            with open(plan_file_path, 'r', encoding='utf-8', errors='replace') as file:
-                lines = file.readlines()
+            text, _ = _read_plan_text(plan_file_path)
         except IOError as e:
             logger.error(f"Error reading plan file {plan_file_path}: {e}")
             raise
+        lines = _split_ras_records(text, keepends=False)
 
         description_lines = []
         in_description = False
@@ -2339,7 +2354,7 @@ class RasPlan:
             elif stripped_upper in ('END DESCRIPTION:', 'END DESCRIPTION'):
                 break
             elif in_description:
-                description_lines.append(line.strip())
+                description_lines.append(line)
 
         if not description_found:
             logger.debug("No description found in plan file: %s", plan_file_path.name)
@@ -2396,8 +2411,8 @@ class RasPlan:
             plan_path = RasPlan.get_plan_path(plan_number, ras_object=ras_obj)
             
             # Read the plan file
-            with open(plan_path, 'r', encoding='utf-8', errors='replace') as f:
-                lines = f.readlines()
+            text, encoding = _read_plan_text(plan_path)
+            lines = _split_ras_records(text)
             
             # Find existing description block if it exists
             desc_start_idx = None
@@ -2500,7 +2515,7 @@ class RasPlan:
             
             # Write the modified content back to the file
             _write_ras_text(
-                plan_path, "".join(new_lines), encoding="utf-8", errors="replace"
+                plan_path, "".join(new_lines), encoding=encoding, errors="replace"
             )
             
             # Validate the result (optional debug check)

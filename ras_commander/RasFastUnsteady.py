@@ -80,6 +80,10 @@ _SOLVED_VERDICTS = ("written", "staged")
 OUTPUT_PROFILES = ("full", "envelope-only", "fim-slim", "fim-slim-full-geom")
 LINEAR_SOLVERS = ("auto", "direct")
 _CAMPAIGN_PACK_SCHEMA = "fast-unsteady-campaign-pack/v1"
+#: Opens the one-line solver tag, in a plan description as in the engine's messages.
+_TAG_NAME = "ras-commander-fast-unsteady"
+_TAG_AT_LINE_START = re.compile(rf"([ \t]*)\[{_TAG_NAME} [^\]]*\]")
+_UNQUALIFIED_TIER = "unqualified"
 _CAMPAIGN_PACK_FLAGS = ("--campaign-pack", "--envelope-pack")
 
 
@@ -117,6 +121,7 @@ def _environment(intel_libm):
     return env, libm
 
 
+_NO_DSS_FLAG = "--no-dss"
 #: Flags the library sets itself on every engine command.
 _MANAGED_FLAGS = frozenset(
     {"--x", "--out", "--placeholder", "--out-dir", "--bundles", "--manifest"}
@@ -127,6 +132,8 @@ _SOLVER_FLAGS = ("--solver", "--backend", "--fv-backend")
 #: It rejects some other solve flags, so only these are passed on to it.
 _ADMISSION_FLAGS = {
     **dict.fromkeys(_SOLVER_FLAGS, 1),
+    # Not about admission, but it changes the omitted outputs that are reported.
+    _NO_DSS_FLAG: 0,
     "--allow-unqualified-feature": 1,
     "--allow-unqualified-ruleset": 0,
     "--physics": 1,
@@ -209,6 +216,7 @@ class _EngineOptions:
         write_reference_output=None,
         extra_args=None,
         *,
+        no_dss=False,
         linear_solver=None,
         output_profile=None,
         slim_deflate_level=None,
@@ -230,6 +238,8 @@ class _EngineOptions:
             write_reference_output, bool
         ):
             raise TypeError("write_reference_output must be a bool or None")
+        if not isinstance(no_dss, bool):
+            raise TypeError("no_dss must be a bool")
         features = tuple(
             dict.fromkeys(
                 item.strip()
@@ -245,6 +255,8 @@ class _EngineOptions:
         _choice(output_profile, "output_profile", OUTPUT_PROFILES)
         _bounded_int(slim_deflate_level, "slim_deflate_level", 0, 9)
         shared_geometry = _path_text(shared_geometry, "shared_geometry")
+        if no_dss and _NO_DSS_FLAG not in extra:
+            extra = (*extra, _NO_DSS_FLAG)
         settings = tuple(
             (flag, str(value))
             for flag, value in (
@@ -332,6 +344,11 @@ class _EngineOptions:
                 for entry in entries or ()
             )
         return (*accepted, _REFERENCE_FAMILY) if written else accepted
+
+    @property
+    def no_dss(self):
+        """Whether the engine is told not to write the project DSS file."""
+        return _NO_DSS_FLAG in self.extra
 
     @property
     def output_profile(self):
@@ -572,6 +589,114 @@ def _assess_omitted_outputs(record, exit_code, accepted):
         ),
         "parity_scope": record.get("parity_scope"),
     }
+
+
+def _solver_tag(run):
+    """The one-line solver tag of a solve receipt.
+
+    It has the fields and the ``(EXPERIMENTAL)`` rule of the line that opens the
+    engine's ``Compute Messages``. What a build does not report reads
+    ``unknown``, and a run without a reported tier is unqualified.
+    """
+
+    def section(name):
+        value = run.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def text(value):
+        # One line without the characters that delimit the tag.
+        return re.sub(r"[\[\]|\s]+", " ", str(value or "")).strip() or "unknown"
+
+    report, provenance = section("engine_report"), section("provenance")
+    changed = run.get("corrections") or run.get("truncated_hours") is not None
+    tier = _UNQUALIFIED_TIER if changed else report.get("accuracy_tier")
+    tier = tier or _UNQUALIFIED_TIER
+    experimental = tier == _UNQUALIFIED_TIER or run.get("unqualified_features_used")
+    version = str(run.get("producer") or "").removeprefix(_TAG_NAME)
+    return (
+        f"[{_TAG_NAME} {text(version)}"
+        f" | solver={text(report.get('solver') or provenance.get('linear_solver'))}"
+        f" | target={text(provenance.get('execution_target'))}"
+        f" | physics={text(provenance.get('physics'))}"
+        f" | tier={text(tier)}{' (EXPERIMENTAL)' if experimental else ''}]"
+    )
+
+
+def _tagged_description(description, tag):
+    """``description`` with ``tag`` in place of an earlier tag, or as a new last line."""
+    if not description.strip():
+        return tag
+    lines, placed = [], False
+    for line in description.split("\n"):
+        match = _TAG_AT_LINE_START.match(line)
+        if match:
+            rest = line[match.end() :]
+            if not placed:
+                line, placed = f"{match[1]}{tag}{rest}", True
+            elif rest.strip():
+                line = rest.lstrip()
+            else:
+                continue
+        lines.append(line)
+    return "\n".join(lines if placed else [*lines, tag])
+
+
+def _tag_plan_description(number, project, folder, run):
+    """Write the solver tag of ``run`` to the description of the plan in ``folder``.
+
+    Returns the tag, or ``None`` if it was not written. The results are already
+    published, so a problem here is only logged.
+    """
+    try:
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        if plan is None or not plan.is_file() or not _same_file(plan.parent, folder):
+            logger.warning(
+                "Plan %s has no plan file beside its results; the solver tag was not "
+                "written to its description",
+                number,
+            )
+            return None
+        if not os.access(plan, os.W_OK):
+            logger.warning(
+                "%s is read-only; the solver tag was not written to its description",
+                plan.name,
+            )
+            return None
+        original, times = plan.read_bytes(), plan.stat()
+        markers = [
+            line.strip().upper().rstrip(b":")
+            for line in original.splitlines()
+            if line.strip().upper().startswith((b"BEGIN DESCRIPTION", b"END DESCRIPTION"))
+        ]
+        if markers not in ([], [b"BEGIN DESCRIPTION", b"END DESCRIPTION"]):
+            # Without both markers, other plan records would read as description.
+            logger.warning(
+                "%s has a malformed description block; the solver tag was not written",
+                plan.name,
+            )
+            return None
+        tag = _solver_tag(run)
+        description = RasPlan.read_plan_description(plan, ras_object=project)
+        tagged = _tagged_description(description, tag)
+        if tagged == description:
+            return tag
+        written = False
+        try:
+            written = RasPlan.update_plan_description(number, tagged, ras_object=project)
+        finally:
+            if not written and plan.read_bytes() != original:
+                _replace_ras_bytes(plan, original)
+            # The tag is not an input. A plan file newer than its results would
+            # make RasCurrency report them as out of date.
+            os.utime(plan, ns=(times.st_atime_ns, times.st_mtime_ns))
+        if written:
+            return tag
+        logger.warning("Could not write the solver tag to the description of %s", plan.name)
+    except Exception as exc:
+        logger.warning(
+            "Could not write the solver tag to the description of plan %s: %s", number, exc
+        )
+    return None
 
 
 def _source_plan(plan_number, project):
@@ -1473,6 +1598,9 @@ class RasFastUnsteady:
         lease = None
         try:
             accepted = _normalize_accepted(accept_omitted_outputs)
+            if options.no_dss:
+                # The caller asked for a run without the DSS file.
+                accepted = tuple(sorted({*accepted, "dss_output"}))
             number, flow_prefix = _source_plan(plan_number, source)
             if flow_prefix != "u":
                 raise _CliError(
@@ -1775,6 +1903,9 @@ class RasFastUnsteady:
                     details["publication"] = evidence
                     if not published:
                         raise RuntimeError(evidence["failure_detail"])
+                    details["plan_description_tag"] = _tag_plan_description(
+                        number, source if in_place else project, destination, run
+                    )
                 finally:
                     details["publication_lock_released"] = (
                         RasCmdr._release_destination_promotion_lock(lease)
