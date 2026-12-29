@@ -95,7 +95,15 @@ transport does not establish parity for every model or option combination.
 Commander provides explicit, qualification-gated 1D preparation through
 `prepare_one_d_model()` and mixed-model preparation through
 `prepare_coupled_model()`. Both require explicit unqualified execution opt-in.
-The 2D entry points continue to refuse 1D/mixed inputs.
+The 2D entry points refuse 1D/mixed inputs by default.
+
+To map only the 2D flow areas of a mixed model, pass `allow_mixed_2d_only=True`
+to `prepare_sloping_model()`, or set it in a `map_catalog()` job. Water carried
+by the 1D network is not mapped, so a dry pixel there is not evidence of dry
+ground. Choose areas of interest that the 2D areas carry. The model scope in
+`info` and in each manifest then has `mixed_model_mode: two_d_only`. 1D-only
+models, a different terrain CRS and missing 2D results still stop with an error.
+This option is not qualified against RAS Mapper maps of mixed models.
 
 Use `RasFim.inspect_model_scope(hdf_path)` to inspect dimensional metadata before
 choosing a mapping route. The immutable result distinguishes 1D, 2D, mixed

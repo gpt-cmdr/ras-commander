@@ -130,6 +130,10 @@ Parent `ras_commander/AGENTS.md` and root `AGENTS.md` still apply.
   mesh selection or engine execution. Coupled pipe hydraulic tables alone are permitted.
   Preserve source-HDF provenance on extracted cell tables; standalone polygon tables cannot
   establish the dimensional scope of an unseen source model.
+  The one exception is `allow_mixed_2d_only=True` on `validate_2d_model`,
+  `prepare_sloping_model` and sloping `map_catalog` jobs. It is off by default, admits only
+  the `mixed_1d_2d` dimension, maps 2D cells only, and must stay recorded as
+  `mixed_model_mode="two_d_only"` in the model scope. Never infer it from the model.
   Explicit qualification-gated 1D and coupled APIs perform their own dimensional
   admission; they do not route mixed inputs through the 2D-only entry points.
 - Step05 preparation is global. Wet samples, triangulation, query axes, and the wet mask use every wet

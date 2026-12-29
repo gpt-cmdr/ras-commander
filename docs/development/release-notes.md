@@ -15,6 +15,11 @@ alone does not identify a development checkout.
 - **Two notebooks check more of what HEC-RAS computed.** Notebook 208 adds the
   highest-energy selection, and notebook 209 compares the culvert sizes in the geometry HDF
   with the requested sizes.
+- **The 2D areas of a mixed 1D/2D model can be mapped with an explicit opt-in.** Pass
+  `allow_mixed_2d_only=True` to `RasFim.prepare_sloping_model()` or
+  `RasFim.validate_2d_model()`, or set it in a sloping `RasFim.map_catalog()` job. Water
+  carried by the 1D network is not mapped. The model scope records
+  `mixed_model_mode: two_d_only`. Without the option, mixed models are refused as before.
 - **A repeated EnDMC download keeps its checksum record.**
   `LouisianaEndmc.download_resource()` skips files already present, but replaced their
   receipt entries and erased the earlier checksum result. It now keeps that result while the
