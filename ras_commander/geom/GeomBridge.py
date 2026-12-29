@@ -2494,7 +2494,8 @@ class GeomBridge:
             method_to_validate = normalized_low or current['low_flow_method']
             require_selected_enabled = (
                 normalized_low is not None or
-                (method_to_validate is not None and explicit_enabled.get(method_to_validate) is False)
+                (method_to_validate is not None and explicit_enabled.get(method_to_validate) is False) or
+                (method_to_validate == 'highest_energy' and False in explicit_enabled.values())
             )
             if validate:
                 GeomBridge._validate_hydraulic_method_selection(
