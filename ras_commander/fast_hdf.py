@@ -1023,28 +1023,14 @@ _MESH_ARRAYS = (
 )
 
 
-def _reference_missing_cell(args, start, length, invalid):
-    """The Python reference's record kind for a cell native did not assemble.
-
-    ``"boundary_only"``, ``"zero_faces"`` or ``"no_polygon"`` when the
-    reference provably produces that record (and no polygon) for the cell;
-    ``None`` when it would not (it would report another reason or return a
-    polygon), so the native diagnostics cannot be returned in auto mode.
-    """
+def _cell_face_lines(args, start, length):
+    """The cell's face lines as ``get_mesh_cell_faces`` builds them, or ``None`` if a row is out of range."""
     from shapely.geometry import LineString
-    from shapely.ops import polygonize
     points, face_points, perimeter_info, perimeter_values, _, values = args
-    if start < 0 or length < 0 or start + length > len(values):
-        return None
-    if length == 0:
-        return None if invalid else "zero_faces"
-    face_ids = [int(face) for face in values[start:start + length, 0]]
-    if any(not 0 <= face < len(face_points) for face in face_ids):
-        return None
-    if length < 3:
-        return None if invalid else "boundary_only"
     lines = []
-    for face in face_ids:
+    for face in map(int, values[start:start + length, 0]):
+        if not 0 <= face < len(face_points):
+            return None
         a, b = map(int, face_points[face, :2])
         offset, count = map(int, perimeter_info[face, :2])
         if not (0 <= a < len(points) and 0 <= b < len(points)) or (
@@ -1055,7 +1041,69 @@ def _reference_missing_cell(args, start, length, invalid):
             coords.extend(perimeter_values[offset:offset + count])
         coords.append(points[b])
         lines.append(LineString(coords))
-    return "no_polygon" if not list(polygonize(lines)) else None
+    return lines
+
+
+def _add_two_face_cells(args, coordinates, offsets, cell_ids):
+    """Add the two-face cells whose face lines close to the native packed rings.
+
+    A cell on the mesh perimeter can have one interior face and one bent
+    perimeter face. The native assembler skips it, as it skips one-face ghost
+    cells. Only these cells are built here, with the reference's
+    ``shapely.ops.polygonize``, and placed in cell order; every native ring is
+    kept as returned. Meshes without two-face cells return their inputs.
+    """
+    from shapely.ops import polygonize
+    info, values = args[4], args[5]
+    cell_ids = np.asarray(cell_ids)
+    candidates = np.setdiff1d(np.flatnonzero(info[:, 1] == 2), cell_ids)
+    rings, added = [], []
+    for cell_id in candidates:
+        start = int(info[cell_id, 0])
+        if start < 0 or start + 2 > len(values):
+            continue
+        lines = _cell_face_lines(args, start, 2)
+        polygons = list(polygonize(lines)) if lines else []
+        if len(polygons) == 1:
+            rings.append(np.asarray(polygons[0].exterior.coords, dtype=np.float64)[:, :2])
+            added.append(cell_id)
+    if not added:
+        return coordinates, offsets, cell_ids
+    offsets = np.asarray(offsets, dtype=np.int64)
+    counts = np.array([len(ring) for ring in rings], dtype=np.int64)
+    at = np.searchsorted(cell_ids, added)
+    lengths = np.insert(np.diff(offsets), at, counts)
+    return (np.insert(np.asarray(coordinates), np.repeat(offsets[at], counts),
+                      np.concatenate(rings), axis=0),
+            np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64),
+            np.insert(cell_ids, at, added))
+
+
+def _reference_missing_cell(args, start, length, invalid):
+    """The Python reference's record kind for a cell native did not assemble.
+
+    ``"boundary_only"``, ``"zero_faces"`` or ``"no_polygon"`` when the
+    reference provably produces that record (and no polygon) for the cell;
+    ``None`` when it would not (it would report another reason or return a
+    polygon), so the native diagnostics cannot be returned in auto mode.
+    """
+    from shapely.ops import polygonize
+    face_points, values = args[1], args[5]
+    if start < 0 or length < 0 or start + length > len(values):
+        return None
+    if length == 0:
+        return None if invalid else "zero_faces"
+    face_ids = [int(face) for face in values[start:start + length, 0]]
+    if any(not 0 <= face < len(face_points) for face in face_ids):
+        return None
+    if length == 1:
+        return None if invalid else "boundary_only"
+    lines = _cell_face_lines(args, start, length)
+    if lines is None or list(polygonize(lines)):
+        return None
+    if length == 2:
+        return None if invalid else "boundary_only"
+    return "no_polygon"
 
 
 def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, strict=True,
@@ -1088,6 +1136,8 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
             *args, threads=threads, strict=strict, return_diagnostics=True)
     else:
         coordinates, offsets, cell_ids = module.assemble_cells(*args, threads=threads)
+    native_ids = np.asarray(cell_ids, dtype=np.int64)
+    coordinates, offsets, cell_ids = _add_two_face_cells(args, coordinates, offsets, cell_ids)
     result = {"coordinates": coordinates, "offsets": offsets, "cell_ids": cell_ids}
     if diagnostics:
         records = []
@@ -1097,9 +1147,11 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
         # ``reference_diagnostics`` (auto mode) proves every record equal to the
         # Python reference's, or marks the result not provable so that auto
         # mode uses the Python polygonizer (see _native_mesh_polygons):
-        # - an assembled cell with fewer than three faces is never a polygon in
-        #   the reference: not provable;
-        # - a missing one- or two-face cell is the reference's boundary_only /
+        # - a cell with fewer than three faces that the native assembler itself
+        #   returns has no proven reference ring: not provable (a closed two-face
+        #   cell comes from _add_two_face_cells, which polygonizes as the
+        #   reference does);
+        # - a missing one-face or unclosed two-face cell is the reference's boundary_only /
         #   insufficient_faces record, and a missing zero-face cell its omitted /
         #   zero_faces record, when the face span and face IDs are in range (so
         #   the reference finds no invalid_face_span/missing_face_reference);
@@ -1113,7 +1165,7 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
         provable = True
         if reference_diagnostics:
             lengths = np.asarray(args[4][:, 1], dtype=np.int64)
-            provable = not bool((lengths[np.asarray(cell_ids, dtype=np.int64)] < 3).any())
+            provable = not bool((lengths[native_ids] < 3).any())
         for cell_id in np.flatnonzero(missing):
             start, length = map(int, args[4][cell_id, :2])
             reference_omitted = False
@@ -1143,7 +1195,7 @@ def _assemble(hdf, mesh_name, module, backend, threads, *, diagnostics=False, st
 
 
 # Reference diagnostic statuses that the native assembler rejects (strict ring
-# policy) or cannot read. Cells with fewer than three faces
+# policy) or cannot read. One-face cells and two-face cells that do not close
 # (``insufficient_faces``) or none (``zero_faces``, status ``omitted``) are
 # omitted by both paths without an error.
 _PACKED_REFERENCE_REJECTS = frozenset({"omitted", "ambiguous", "not_present", "read_error"})
@@ -1209,7 +1261,8 @@ def packed_meshes(hdf_path, *, mesh_names=None, backend="auto", threads=None):
     (int64, C+1) and original ``cell_ids`` (int64, C). Ring ``i`` is
     ``coordinates[offsets[i]:offsets[i + 1]]``: closed, clockwise, starting
     at the first listed face of the cell, every face perimeter vertex kept.
-    Cells with fewer than three faces are omitted; unsupported topology
+    One-face (ghost) cells and two-face cells whose faces do not close are
+    omitted; unsupported topology
     raises :class:`FastHdfError`. No ring or cell is invented.
 
     ``backend``: ``"native"`` requires the Rust extension. ``"h5py"`` packs the
