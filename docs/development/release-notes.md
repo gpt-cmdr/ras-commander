@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
+  face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
+  `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now
+  returned when the two face lines close. Large meshes keep the native reader: only the
+  two-face cells are built in Python. One-face ghost cells and unclosed two-face cells are
+  still left out.
 - **`GeomBridge.set_hydraulic_methods()` refuses `highest_energy` without an enabled
   method.** HEC-RAS 7.0 and 7.0.2 stop such a plan with "must select at least one low flow
   method". The call now raises `ValueError` before the file is changed.

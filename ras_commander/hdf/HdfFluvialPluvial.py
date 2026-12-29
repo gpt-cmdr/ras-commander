@@ -118,7 +118,7 @@ def _reference_omitted_cells(hdf_path, analysis, invalid):
     The reference analyses the cells ``HdfMesh.get_mesh_cell_polygons``
     returns. Its polygonizer (``HdfMesh._reference_mesh_cell_polygons``)
     omits a cell whose face span is out of range, that references a face
-    absent from ``get_mesh_cell_faces``, that has fewer than three faces, or
+    absent from ``get_mesh_cell_faces``, that has fewer than two faces, or
     whose face lines ``shapely.ops.polygonize`` turns into no polygon (for
     example a self-intersecting ring); it keeps any other cell, even an
     invalid or multi-polygon one. That rule is applied here, to the same face
@@ -153,7 +153,7 @@ def _reference_omitted_cells(hdf_path, analysis, invalid):
                     omitted.add((mesh_index, cell))
                     continue
                 face_ids = values[start:start + length]
-                if any(face_id not in lines.index for face_id in face_ids) or length < 3:
+                if any(face_id not in lines.index for face_id in face_ids) or length < 2:
                     omitted.add((mesh_index, cell))
                     continue
                 if not list(polygonize([lines.loc[face_id] for face_id in face_ids])):
@@ -200,8 +200,9 @@ def _native_snapshot(hdf_path, retain_faces, *, reference_omissions=False, refer
     # The reference takes adjacency from stored Faces Cell Indexes restricted to
     # the cells HdfMesh.get_mesh_cell_polygons returns. The native graph uses
     # the same faces over the physical cells, so require that both cell sets
-    # can coincide: a physical cell needs >= 3 faces to be polygonized, and a
-    # non-physical (ghost) cell with >= 3 faces could be. Without the dataset,
+    # can coincide: the native graph needs >= 3 faces per physical cell (the
+    # reference also polygonizes a closed two-face cell), and a non-physical
+    # (ghost) cell with >= 2 faces could be polygonized. Without the dataset,
     # Python uses its ring-segment fallback, which native does not reproduce.
     with h5py.File(hdf_path, "r") as hdf_file:
         for mesh_name, count in counts or ():
@@ -215,7 +216,7 @@ def _native_snapshot(hdf_path, retain_faces, *, reference_omissions=False, refer
             if info is not None and info.ndim == 2 and info.shape[1] >= 2:
                 lengths = np.asarray(info[:, 1], dtype=np.int64)
                 count = int(count)
-                if (lengths[:count] < 3).any() or (lengths[count:] >= 3).any():
+                if (lengths[:count] < 3).any() or (lengths[count:] >= 2).any():
                     raise FluvialNativeUnsupportedError(
                         f"mesh {mesh_name!r}: the physical cells differ from the polygonizable "
                         f"cells the Python reference analyses")
