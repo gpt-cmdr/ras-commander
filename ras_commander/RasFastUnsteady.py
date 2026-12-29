@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
 
@@ -792,6 +792,9 @@ def _set_plan_tag(plan, number, project, tag):
                 _replace_ras_bytes(plan, original)
             os.utime(plan, **keep_times)
         if written:
+            if tag is None:
+                # Native attempts refreshed plan_df before final recovery checks.
+                project.plan_df = project.get_plan_entries()
             return True
         logger.warning("Could not update the solver tag in the description of %s", plan.name)
     except Exception as exc:
@@ -840,8 +843,16 @@ def _dss_file_name(b_file):
 def _copy_over(source, target):
     """Copy a file to ``target`` so that readers see the old or the new file."""
     staged = target.with_name(f".{target.name}.{uuid4().hex[:16]}.tmp")
+    existing = target.is_file()
+    if existing and os.name == "nt" and not os.access(target, os.W_OK):
+        # Windows also blocks cleanup of a read-only replacement file.
+        raise PermissionError(f"Cannot replace read-only DSS file {target}")
+    # Keep the temporary copy private until the target's mode is in place.
+    staged.touch(mode=0o600 if existing else 0o666, exist_ok=False)
     try:
         shutil.copyfile(source, staged)
+        if existing:
+            shutil.copymode(target, staged)
         staged.replace(target)
     finally:
         staged.unlink(missing_ok=True)
@@ -906,12 +917,32 @@ class _ProjectDss:
                 f"{self.target.name} changed during the Rust run; the new file would "
                 "lose those changes and was not published"
             )
-        if self.before is not None:
-            self.backup = self.staged.with_name(self.staged.name + ".before")
-            shutil.copy2(self.target, self.backup)
-        _copy_over(self.staged, self.target)
+        try:
+            if self.before is not None:
+                # Reserve a unique recovery file outside the solve's scratch folder.
+                # A failed restore may leave no space to save another copy.
+                with self.target.open("rb") as original, NamedTemporaryFile(
+                    dir=self.target.parent, prefix=f"{self.target.name}.recovery-",
+                    suffix=".bak", delete=False,
+                ) as backup:
+                    self.backup = Path(backup.name)
+                    shutil.copyfileobj(original, backup)
+            _copy_over(self.staged, self.target)
+        except BaseException:
+            self.discard_backup()
+            raise
         self.published = True
         return str(self.target)
+
+    def discard_backup(self):
+        """Remove a recovery copy only once the project no longer needs it."""
+        if self.backup is not None:
+            try:
+                self.backup.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove DSS backup %s: %s", self.backup, exc)
+            else:
+                self.backup = None
 
     def restore(self):
         """Undo :meth:`publish` after the results HDF could not be published."""
@@ -924,6 +955,10 @@ class _ProjectDss:
                 _copy_over(self.backup, self.target)
         except OSError as exc:
             logger.error("Could not restore %s: %s", self.target, exc)
+            if self.backup is not None:
+                logger.error("Original DSS retained for recovery at %s", self.backup)
+        else:
+            self.discard_backup()
 
 
 def _source_plan(plan_number, project):
@@ -2197,6 +2232,8 @@ class RasFastUnsteady:
                         if dss is not None:
                             dss.restore()
                         raise
+                    if dss is not None:
+                        dss.discard_backup()
                     details["plan_description_tag"] = _tag_plan_description(
                         number, source if in_place else project, destination, run
                     )

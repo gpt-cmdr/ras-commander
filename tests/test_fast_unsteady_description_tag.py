@@ -7,6 +7,7 @@ fast-unsteady executable runs.
 import importlib
 import json
 import logging
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -473,7 +474,9 @@ def _dss(project):
 
 
 def _no_leftovers(folder):
-    return not [p for p in Path(folder).iterdir() if p.name.endswith((".tmp", ".before"))]
+    return not any(
+        p.name.endswith(".tmp") or ".recovery-" in p.name for p in Path(folder).iterdir()
+    )
 
 
 @pytest.mark.parametrize("in_place", [True, False])
@@ -575,6 +578,71 @@ def test_dss_file_is_restored_if_the_results_cannot_be_published(
     assert _dss(project).exists() is bool(before)
     if before:
         assert _dss(project).read_bytes() == before
+    assert _no_leftovers(project.project_folder)
+
+
+def test_failed_dss_restore_keeps_original_after_scratch_cleanup(
+    project, run, monkeypatch, caplog
+):
+    target = _dss(project)
+    target.write_bytes(b"original")
+    older = target.with_name("Out.dss.recovery-older.bak")
+    older.write_bytes(b"older")
+
+    def refuse(*_args, **_kwargs):
+        def fail_restore(*args):
+            raise OSError("restore failed")
+
+        monkeypatch.setattr(fu, "_copy_over", fail_restore)
+        return False, {"failure_detail": "HDF publication failed"}
+
+    monkeypatch.setattr(RasCmdr, "_publish_plan_artifacts_transaction", staticmethod(refuse))
+    with caplog.at_level(logging.ERROR):
+        result = run(FakeCli(_receipt(), dss="Out.dss"))
+
+    assert not result.success
+    assert target.read_bytes() == b"original" + RECORDS
+    assert older.read_bytes() == b"older"
+    (backup,) = set(target.parent.glob("Out.dss.recovery-*.bak")) - {older}
+    assert backup.read_bytes() == b"original"
+    assert str(backup) in caplog.text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only file semantics")
+def test_read_only_dss_replacement_leaves_no_temporary_copy(tmp_path):
+    target, source = tmp_path / "Out.dss", tmp_path / "new.dss"
+    target.write_bytes(b"original")
+    source.write_bytes(RECORDS)
+    target.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError):
+            fu._copy_over(source, target)
+        assert target.read_bytes() == b"original"
+        assert _no_leftovers(tmp_path)
+    finally:
+        target.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_dss_replacement_preserves_target_mode(tmp_path, monkeypatch):
+    target, source = tmp_path / "Out.dss", tmp_path / "new.dss"
+    target.write_bytes(b"original")
+    target.chmod(0o600)
+    expected = stat.S_IMODE(target.stat().st_mode)
+    source.write_bytes(RECORDS)
+    # Windows exposes only the read-only bit. Check the mode copy there too.
+    copied = []
+    copymode = fu.shutil.copymode
+
+    def copy_mode(old, new):
+        copied.append(old)
+        copymode(old, new)
+
+    monkeypatch.setattr(fu.shutil, "copymode", copy_mode)
+    fu._copy_over(source, target)
+    assert copied == [target]
+    assert stat.S_IMODE(target.stat().st_mode) == expected
+    assert target.read_bytes() == RECORDS
+    assert _no_leftovers(tmp_path)
 
 
 @pytest.mark.parametrize(

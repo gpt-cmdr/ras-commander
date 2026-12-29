@@ -4494,19 +4494,28 @@ class RasCmdr:
         # lease also covers the relaunch, which runs in that folder.
         with DestinationLease("RasCmdr.compute_plan") as destination_lease:
             attempt_kwargs["destination_lease"] = destination_lease
+            native_plans = []
+            attempt_kwargs["native_plans"] = native_plans
             result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
             if (
-                result.success
-                or engine != "native"
-                or str(preprocess_engine).strip().lower() != "native"
+                not result.success
+                and engine == "native"
+                and str(preprocess_engine).strip().lower() == "native"
             ):
-                return result
-            return RasCmdr._retry_after_reference_line_completion(
-                result,
-                ras_object=ras_object,
-                dest_folder=dest_folder,
-                attempt_kwargs=attempt_kwargs,
-            )
+                result = RasCmdr._retry_after_reference_line_completion(
+                    result,
+                    ras_object=ras_object,
+                    dest_folder=dest_folder,
+                    attempt_kwargs=attempt_kwargs,
+                )
+            # A successful relaunch can still fail geometry readback. Only
+            # the final result supersedes an earlier Rust run.
+            if result.success and native_plans:
+                from .RasFastUnsteady import _set_plan_tag
+
+                plan, number, project = native_plans[-1]
+                _set_plan_tag(plan, number, project, None)
+            return result
 
     @staticmethod
     def _retry_after_reference_line_completion(
@@ -5030,6 +5039,7 @@ class RasCmdr:
         rust_follow_ras_exactly: bool = False,
         acknowledge_bridge_reprocess: bool = False,
         destination_lease: DestinationLease,
+        native_plans: list[tuple[Path, str, RasPrj]],
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments.
 
@@ -6922,13 +6932,9 @@ class RasCmdr:
                         )
 
             if _success and _did_execute:
-                # These results are native, so a tag of an earlier Rust run is wrong.
-                from .RasFastUnsteady import _set_plan_tag
-                _set_plan_tag(
-                    Path(compute_plan_path),
-                    RasUtils.normalize_ras_number(plan_number),
-                    compute_ras,
-                    None,
+                # Keep the actual project (possibly a copy) for final tag cleanup.
+                native_plans.append(
+                    (Path(compute_plan_path), RasUtils.normalize_ras_number(plan_number), compute_ras)
                 )
 
             # Update the RAS object's dataframes ONLY if executing in original folder
