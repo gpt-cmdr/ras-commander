@@ -708,6 +708,22 @@ def test_stored_highest_energy_keeps_an_enabled_method(tmp_path):
     assert geom_file.read_bytes() == before
 
 
+def test_stored_highest_energy_allows_disabling_an_unused_method(tmp_path):
+    geom_file = _fixture_with_br_coef(
+        tmp_path, "BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,0,"
+    )
+
+    result = GeomBridge.set_hydraulic_methods(
+        geom_file, "Beaver Creek", "Kentwood", "5.4",
+        use_momentum=False,
+        create_backup=False,
+    )
+
+    assert result["after"]["low_flow_method"] == "highest_energy"
+    assert result["after"]["enabled_low_flow_methods"]["energy"] is True
+    assert result["after"]["enabled_low_flow_methods"]["momentum"] is False
+
+
 @pytest.mark.parametrize("code", [4, 5, 9])
 def test_unknown_low_flow_code_is_preserved_not_coerced(tmp_path, code):
     line = f"BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,{code},"
