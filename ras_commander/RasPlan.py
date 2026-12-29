@@ -104,6 +104,21 @@ from ._single_plan_project import ensure_project_available
 
 logger = get_logger(__name__)
 
+def _read_plan_text(path):
+    """Return the text of a plan file and its encoding, without losing a character.
+
+    HEC-RAS writes plan text in the Windows code page. Decoding that as UTF-8
+    with replacement characters would destroy a degree sign or a dash.
+    """
+    data = Path(path).read_bytes()
+    for encoding in ("utf-8", "cp1252"):
+        try:
+            return data.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1"), "latin-1"  # decodes any byte
+
+
 def _iter_plan_key_lines(lines):
     """
     Yield ``(index, key, raw_value)`` for ``Key=Value`` lines of a plan file.
@@ -2322,11 +2337,11 @@ class RasPlan:
                 raise ValueError(f"Plan file not found for plan number: {plan_number_or_path!r}")
 
         try:
-            with open(plan_file_path, 'r', encoding='utf-8', errors='replace') as file:
-                lines = file.readlines()
+            text, _ = _read_plan_text(plan_file_path)
         except IOError as e:
             logger.error(f"Error reading plan file {plan_file_path}: {e}")
             raise
+        lines = _split_ras_records(text, keepends=False)
 
         description_lines = []
         in_description = False
@@ -2339,7 +2354,7 @@ class RasPlan:
             elif stripped_upper in ('END DESCRIPTION:', 'END DESCRIPTION'):
                 break
             elif in_description:
-                description_lines.append(line.strip())
+                description_lines.append(line)
 
         if not description_found:
             logger.debug("No description found in plan file: %s", plan_file_path.name)
@@ -2353,7 +2368,13 @@ class RasPlan:
 
     @staticmethod
     @log_call
-    def update_plan_description(plan_number: Union[str, Number], description: str, ras_object=None):
+    def update_plan_description(
+        plan_number: Union[str, Number],
+        description: str,
+        ras_object=None,
+        *,
+        keep_trailing_space: bool = False,
+    ):
         """
         Update or insert plan description in the correct location within a plan file.
 
@@ -2370,6 +2391,9 @@ class RasPlan:
             BEGIN DESCRIPTION/END DESCRIPTION blocks.
         ras_object : RasPrj, optional
             RAS project object. If None, uses global 'ras' object.
+        keep_trailing_space : bool, optional
+            Keep spaces and blank lines at the end of ``description``, which
+            are removed by default. For text from ``read_plan_description``.
         
         Returns:
         --------
@@ -2396,8 +2420,8 @@ class RasPlan:
             plan_path = RasPlan.get_plan_path(plan_number, ras_object=ras_obj)
             
             # Read the plan file
-            with open(plan_path, 'r', encoding='utf-8', errors='replace') as f:
-                lines = f.readlines()
+            text, encoding = _read_plan_text(plan_path)
+            lines = _split_ras_records(text)
             
             # Find existing description block if it exists
             desc_start_idx = None
@@ -2472,7 +2496,9 @@ class RasPlan:
             
             # Prepare the new description block
             # Ensure description doesn't have trailing newline for proper formatting
-            description_clean = description.rstrip()
+            description_clean = (
+                description if keep_trailing_space else description.rstrip()
+            )
 
             description_block = [
                 'BEGIN DESCRIPTION:\n',
@@ -2498,10 +2524,14 @@ class RasPlan:
                 # No existing description, insert new one
                 new_lines = lines[:insertion_idx] + description_block + lines[insertion_idx:]
             
-            # Write the modified content back to the file
-            _write_ras_text(
-                plan_path, "".join(new_lines), encoding="utf-8", errors="replace"
-            )
+            # Write the modified content back to the file. Text that its code page
+            # does not have needs UTF-8, or it would turn into question marks.
+            content = "".join(new_lines)
+            try:
+                content.encode(encoding)
+            except UnicodeEncodeError:
+                encoding = "utf-8"
+            _write_ras_text(plan_path, content, encoding=encoding)
             
             # Validate the result (optional debug check)
             if __debug__:  # Only in debug mode

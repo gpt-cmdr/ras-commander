@@ -12,8 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
+from uuid import uuid4
 
 from .ComputeResults import ComputeResult, PreprocessResult, RustEnsembleResult
 from .Decorators import log_call
@@ -23,7 +24,7 @@ from .ExecutionArtifacts import (
 )
 from .LoggingConfig import get_logger
 from .RasDialogWatchdog import _DialogWatchdogRequiredError
-from .RasPlan import RasPlan
+from .RasPlan import RasPlan, _read_plan_text
 from .RasPreprocess import RasPreprocess
 from .RasPrj import RasPrj, _copied_prj_init_kwargs, _inherit_ras_version
 from .RasUtils import RasUtils
@@ -80,6 +81,13 @@ _SOLVED_VERDICTS = ("written", "staged")
 OUTPUT_PROFILES = ("full", "envelope-only", "fim-slim", "fim-slim-full-geom")
 LINEAR_SOLVERS = ("auto", "direct")
 _CAMPAIGN_PACK_SCHEMA = "fast-unsteady-campaign-pack/v1"
+#: Opens the one-line solver tag, in a plan description as in the engine's messages.
+_TAG_NAME = "ras-commander-fast-unsteady"
+_TAG_AT_LINE_START = re.compile(
+    rf"([ \t]*)\[{_TAG_NAME} "
+    r"[^|\]]+\| solver=[^|\]]+\| target=[^|\]]+\| physics=[^|\]]+\| tier=[^|\]]+\]"
+)
+_UNQUALIFIED_TIER = "unqualified"
 _CAMPAIGN_PACK_FLAGS = ("--campaign-pack", "--envelope-pack")
 
 
@@ -117,6 +125,7 @@ def _environment(intel_libm):
     return env, libm
 
 
+_NO_DSS_FLAG = "--no-dss"
 #: Flags the library sets itself on every engine command.
 _MANAGED_FLAGS = frozenset(
     {"--x", "--out", "--placeholder", "--out-dir", "--bundles", "--manifest"}
@@ -125,11 +134,14 @@ _SOLVER_FLAGS = ("--solver", "--backend", "--fv-backend")
 #: Refuses every feature not qualified against HEC-RAS that no key admits.
 #: Builds without the flag always do that.
 _QUALIFIED_ONLY_FLAG = "--qualified-only"
+_FOLLOW_RAS_EXACTLY_FLAG = "--follow-ras-exactly"
 #: Flags that decide whether a plan is admitted, with their number of values.
 #: ``capabilities`` must see them too, or it refuses a plan ``solve`` accepts.
 #: It rejects some other solve flags, so only these are passed on to it.
 _ADMISSION_FLAGS = {
     **dict.fromkeys(_SOLVER_FLAGS, 1),
+    # Not about admission, but it changes the omitted outputs that are reported.
+    _NO_DSS_FLAG: 0,
     "--allow-unqualified-feature": 1,
     "--allow-unqualified-ruleset": 0,
     _QUALIFIED_ONLY_FLAG: 0,
@@ -206,6 +218,9 @@ class _EngineOptions:
     qualified_only: bool = False
     #: False once the build is known to have no ``--qualified-only``.
     qualified_only_flag: bool = True
+    follow_ras_exactly: bool = False
+    #: Only solve commands on builds advertising the flag may receive it.
+    follow_ras_exactly_flag: bool = False
 
     @classmethod
     def build(
@@ -216,6 +231,7 @@ class _EngineOptions:
         write_reference_output=None,
         extra_args=None,
         *,
+        no_dss=False,
         linear_solver=None,
         output_profile=None,
         slim_deflate_level=None,
@@ -223,6 +239,7 @@ class _EngineOptions:
         mesh_cache=None,
         stage_dir=None,
         qualified_only=None,
+        follow_ras_exactly=False,
     ):
         if qualified_only is not None and not isinstance(qualified_only, bool):
             raise TypeError("qualified_only must be a bool or None")
@@ -240,6 +257,10 @@ class _EngineOptions:
             write_reference_output, bool
         ):
             raise TypeError("write_reference_output must be a bool or None")
+        if not isinstance(follow_ras_exactly, bool):
+            raise TypeError("follow_ras_exactly must be a bool")
+        if not isinstance(no_dss, bool):
+            raise TypeError("no_dss must be a bool")
         features = tuple(
             dict.fromkeys(
                 item.strip()
@@ -251,6 +272,9 @@ class _EngineOptions:
         if any(item.startswith("-") for item in features):
             raise ValueError("allow_unqualified_features takes feature keys, not flags")
         extra = _text_tuple(extra_args, "extra_args")
+        if _FOLLOW_RAS_EXACTLY_FLAG in extra:
+            follow_ras_exactly = True
+            extra = tuple(item for item in extra if item != _FOLLOW_RAS_EXACTLY_FLAG)
         if _QUALIFIED_ONLY_FLAG in extra:
             if qualified_only is False:
                 raise ValueError(
@@ -263,6 +287,8 @@ class _EngineOptions:
         _choice(output_profile, "output_profile", OUTPUT_PROFILES)
         _bounded_int(slim_deflate_level, "slim_deflate_level", 0, 9)
         shared_geometry = _path_text(shared_geometry, "shared_geometry")
+        if no_dss and _NO_DSS_FLAG not in extra:
+            extra = (*extra, _NO_DSS_FLAG)
         settings = tuple(
             (flag, str(value))
             for flag, value in (
@@ -293,7 +319,8 @@ class _EngineOptions:
             write_reference_output,
             extra,
             settings,
-            bool(qualified_only),
+            qualified_only=bool(qualified_only),
+            follow_ras_exactly=follow_ras_exactly,
         )
         # The engine ignores these two, or stops, with the other profiles.
         profile = options.output_profile
@@ -319,23 +346,33 @@ class _EngineOptions:
             args += ["--allow-unqualified-feature", key]
         if self.qualified_only and self.qualified_only_flag:
             args.append(_QUALIFIED_ONLY_FLAG)
+        if self.follow_ras_exactly_flag:
+            args.append(_FOLLOW_RAS_EXACTLY_FLAG)
         for setting in self.settings:
             args += setting
         return [*args, *self.extra]
 
     def for_engine(self, cli, env, known=None):
-        """These options with ``--qualified-only`` only if the build has it.
+        """Select flags for this build. Version 0.6.0 does both by default.
 
-        Version 0.6.0 stops at the flag, and refuses unqualified features
-        without it. If the help cannot be read, the flag stays: a build that
-        has it must not run unqualified features unnoticed.
+        With unreadable help, keep a strict request so unqualified features
+        cannot run unnoticed. Only send the step switch on positive evidence.
         """
-        if not self.qualified_only:
+        if not (self.qualified_only or self.follow_ras_exactly):
             return self
         known = _engine_help(cli, env) if known is None else known
-        if not known.strip() or _QUALIFIED_ONLY_FLAG in known:
-            return self
-        return replace(self, qualified_only_flag=False)
+        follow = self.follow_ras_exactly and _FOLLOW_RAS_EXACTLY_FLAG in known
+        if self.follow_ras_exactly and not follow:
+            logger.info(
+                "fast-unsteady help does not list %s. Using the engine's default "
+                "step handling (0.6.0 already follows HEC-RAS).",
+                _FOLLOW_RAS_EXACTLY_FLAG,
+            )
+        return replace(
+            self,
+            qualified_only_flag=not known.strip() or _QUALIFIED_ONLY_FLAG in known,
+            follow_ras_exactly_flag=follow,
+        )
 
     def admission_args(self):
         """The part of :meth:`solve_args` that ``capabilities`` must also see."""
@@ -374,6 +411,11 @@ class _EngineOptions:
         return (*accepted, _REFERENCE_FAMILY) if written else accepted
 
     @property
+    def no_dss(self):
+        """Whether the engine is told not to write the project DSS file."""
+        return _NO_DSS_FLAG in self.extra
+
+    @property
     def output_profile(self):
         """The profile the engine will write, given either way."""
         if "--envelope-only" in self.extra:
@@ -404,6 +446,8 @@ class _EngineOptions:
             record["write_reference_output"] = self.write_reference_output
         if self.qualified_only:
             record["qualified_only"] = True
+        if self.follow_ras_exactly:
+            record["follow_ras_exactly"] = True
         return record
 
 
@@ -646,6 +690,275 @@ def _assess_omitted_outputs(record, exit_code, accepted):
         ),
         "parity_scope": record.get("parity_scope"),
     }
+
+
+def _solver_tag(run):
+    """The one-line solver tag of a solve receipt.
+
+    It has the fields and the ``(EXPERIMENTAL)`` rule of the line that opens the
+    engine's ``Compute Messages``. What a build does not report reads
+    ``unknown``, and a run without a reported tier is unqualified.
+    """
+
+    def section(name):
+        value = run.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def text(value):
+        # One line without the characters that delimit the tag.
+        return re.sub(r"[\[\]|\s]+", " ", str(value or "")).strip() or "unknown"
+
+    report, provenance = section("engine_report"), section("provenance")
+    changed = run.get("corrections") or run.get("truncated_hours") is not None
+    tier = _UNQUALIFIED_TIER if changed else report.get("accuracy_tier")
+    tier = tier or _UNQUALIFIED_TIER
+    experimental = tier == _UNQUALIFIED_TIER or run.get("unqualified_features_used")
+    version = str(run.get("producer") or "").removeprefix(_TAG_NAME)
+    return (
+        f"[{_TAG_NAME} {text(version)}"
+        f" | solver={text(report.get('solver') or provenance.get('linear_solver'))}"
+        f" | target={text(provenance.get('execution_target'))}"
+        f" | physics={text(provenance.get('physics'))}"
+        f" | tier={text(tier)}{' (EXPERIMENTAL)' if experimental else ''}]"
+    )
+
+
+def _tagged_description(description, tag):
+    """``description`` with ``tag`` in place of an earlier tag, or as a new last line.
+
+    Without a ``tag``, an earlier one is removed.
+    """
+    if not description.strip():
+        return tag or description
+    lines, placed = [], tag is None
+    for line in description.split("\n"):
+        match = _TAG_AT_LINE_START.match(line)
+        if match:
+            rest = line[match.end() :]
+            if not placed:
+                line, placed = f"{match[1]}{tag}{rest}", True
+            elif rest.strip():
+                line = rest.lstrip()
+            else:
+                continue
+        lines.append(line)
+    return "\n".join(lines if placed else [*lines, tag])
+
+
+def _set_plan_tag(plan, number, project, tag):
+    """Write ``tag`` to the description of the file ``plan``, or remove it if ``None``.
+
+    Returns whether the description is as asked. A problem is only logged,
+    because the results of the run already exist.
+    """
+    try:
+        original, times = plan.read_bytes(), plan.stat()
+        if tag is None and f"[{_TAG_NAME} ".encode() not in original:
+            return True
+        if not os.access(plan, os.W_OK):
+            logger.warning(
+                "%s is read-only; the solver tag in its description was not updated",
+                plan.name,
+            )
+            return False
+        markers = [
+            line.strip().upper().removesuffix(b":")
+            for line in original.splitlines()
+            if line.strip().upper().startswith((b"BEGIN DESCRIPTION", b"END DESCRIPTION"))
+        ]
+        if markers not in ([], [b"BEGIN DESCRIPTION", b"END DESCRIPTION"]):
+            # RasPlan would read or replace the wrong lines of such a file.
+            logger.warning(
+                "%s has a malformed description block; its solver tag was not updated",
+                plan.name,
+            )
+            return False
+        description = RasPlan.read_plan_description(plan, ras_object=project)
+        tagged = _tagged_description(description, tag)
+        if tagged == description:
+            return True
+        # The tag is not an input. A plan file newer than its results would make
+        # RasCurrency report them as out of date. A file whose times this user
+        # may not set raises here, before it is changed.
+        keep_times = {"ns": (times.st_atime_ns, times.st_mtime_ns)}
+        os.utime(plan, **keep_times)
+        written = False
+        try:
+            written = RasPlan.update_plan_description(
+                number, tagged, ras_object=project, keep_trailing_space=True
+            )
+        finally:
+            if not written and plan.read_bytes() != original:
+                _replace_ras_bytes(plan, original)
+            os.utime(plan, **keep_times)
+        if written:
+            if tag is None:
+                # Native attempts refreshed plan_df before final recovery checks.
+                project.plan_df = project.get_plan_entries()
+            return True
+        logger.warning("Could not update the solver tag in the description of %s", plan.name)
+    except Exception as exc:
+        logger.warning(
+            "Could not update the solver tag in the description of plan %s: %s", number, exc
+        )
+    return False
+
+
+def _tag_plan_description(number, project, folder, run):
+    """Write the solver tag of ``run`` to the description of the plan in ``folder``.
+
+    Returns the tag, or ``None`` if it was not written.
+    """
+    try:
+        plan = RasPlan.get_plan_path(number, ras_object=project)
+        found = plan is not None and plan.is_file() and _same_file(plan.parent, folder)
+        tag = _solver_tag(run)
+    except Exception as exc:
+        logger.warning("Could not write the solver tag of plan %s: %s", number, exc)
+        return None
+    if not found:
+        logger.warning(
+            "Plan %s has no plan file beside its results; the solver tag was not "
+            "written to its description",
+            number,
+        )
+        return None
+    return tag if _set_plan_tag(plan, number, project, tag) else None
+
+
+def _dss_file_name(b_file):
+    """The project DSS file that a ``.b##`` asks for, or ``None``.
+
+    HEC-RAS writes the name on the line after ``Write DSS File = T``.
+    """
+    lines = iter(_read_plan_text(b_file)[0].splitlines())
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "Write DSS File" and value.strip().upper() == "T":
+            name = next(lines, "").strip()
+            return name if name.lower().endswith(".dss") else None
+    return None
+
+
+def _copy_over(source, target):
+    """Copy a file to ``target`` so that readers see the old or the new file."""
+    staged = target.with_name(f".{target.name}.{uuid4().hex[:16]}.tmp")
+    existing = target.is_file()
+    if existing and os.name == "nt" and not os.access(target, os.W_OK):
+        # Windows also blocks cleanup of a read-only replacement file.
+        raise PermissionError(f"Cannot replace read-only DSS file {target}")
+    # Keep the temporary copy private until the target's mode is in place.
+    staged.touch(mode=0o600 if existing else 0o666, exist_ok=False)
+    try:
+        shutil.copyfile(source, staged)
+        if existing:
+            shutil.copymode(target, staged)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+@dataclass
+class _ProjectDss:
+    """The project DSS file of a run whose results are staged in a scratch folder.
+
+    The engine writes the file beside ``--out``. If one is there already, it
+    replaces only the plan's own records. The project's file can hold input and
+    the results of other plans, so the engine must start from a copy of it.
+    """
+
+    #: Where the engine writes the file, and where it belongs.
+    staged: Path
+    target: Path
+    #: Content of ``target`` before the solve, ``None`` if there was no file.
+    before: str | None
+    backup: Path | None = None
+    published: bool = False
+
+    @staticmethod
+    def _sha256(path):
+        from .RasCmdr import RasCmdr
+
+        return RasCmdr._artifact_sha256(path) if path.is_file() else None
+
+    @classmethod
+    def prepare(cls, b_file, scratch, project_folder, destination):
+        """Stage the DSS file the bundle asks for; ``None`` if none is staged.
+
+        A name that leads out of the scratch folder is left alone: the engine
+        then writes the file in its final place.
+        """
+        name = _dss_file_name(b_file)
+        if name is None:
+            return None
+        staged = Path(os.path.normpath(Path(scratch) / name))
+        # The bundle can name its own folder, which is a scratch copy of the
+        # project in an in-place run and the destination otherwise.
+        folder = next(
+            (Path(f) for f in (project_folder, scratch) if staged.is_relative_to(f)), None
+        )
+        if folder is None or folder == destination:
+            return None
+        target = destination / staged.relative_to(folder)
+        if target.is_symlink():
+            target = target.resolve()
+        staged.unlink(missing_ok=True)
+        if target.is_file():
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, staged)
+        return cls(staged, target, cls._sha256(staged))
+
+    def publish(self):
+        """Put the file the engine wrote in place; ``None`` if it wrote none."""
+        if self._sha256(self.staged) in (None, self.before):
+            return None
+        if self._sha256(self.target) != self.before:
+            raise RuntimeError(
+                f"{self.target.name} changed during the Rust run; the new file would "
+                "lose those changes and was not published"
+            )
+        try:
+            if self.before is not None:
+                # Reserve a unique recovery file outside the solve's scratch folder.
+                # A failed restore may leave no space to save another copy.
+                with self.target.open("rb") as original, NamedTemporaryFile(
+                    dir=self.target.parent, prefix=f"{self.target.name}.recovery-",
+                    suffix=".bak", delete=False,
+                ) as backup:
+                    self.backup = Path(backup.name)
+                    shutil.copyfileobj(original, backup)
+            _copy_over(self.staged, self.target)
+        except BaseException:
+            self.discard_backup()
+            raise
+        self.published = True
+        return str(self.target)
+
+    def discard_backup(self):
+        """Remove a recovery copy only once the project no longer needs it."""
+        if self.backup is not None:
+            try:
+                self.backup.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove DSS backup %s: %s", self.backup, exc)
+            else:
+                self.backup = None
+
+    def restore(self):
+        """Undo :meth:`publish` after the results HDF could not be published."""
+        if not self.published:
+            return
+        try:
+            if self.backup is None:
+                self.target.unlink(missing_ok=True)
+            else:
+                _copy_over(self.backup, self.target)
+        except OSError as exc:
+            logger.error("Could not restore %s: %s", self.target, exc)
+            if self.backup is not None:
+                logger.error("Original DSS retained for recovery at %s", self.backup)
+        else:
+            self.discard_backup()
 
 
 def _source_plan(plan_number, project):
@@ -1128,6 +1441,7 @@ class RasFastUnsteady:
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
         qualified_only: bool | None = None,
+        follow_ras_exactly: bool = False,
     ) -> RustEnsembleResult:
         """Solve several preprocessed plans on one mesh in one engine process.
 
@@ -1186,6 +1500,7 @@ class RasFastUnsteady:
                 ``storm-<k>.hdf``, which is kept for results. With
                 ``--cpu-workers``, also set ``writer_threads``.
             writer_threads: ``--writer-threads``, 1 to 16.
+            follow_ras_exactly: As ``rust_follow_ras_exactly`` in ``RasCmdr.compute_plan``.
             qualified_only: As ``rust_qualified_only`` in
                 ``RasCmdr.compute_plan``.
 
@@ -1258,6 +1573,7 @@ class RasFastUnsteady:
             mesh_cache=mesh_cache,
             stage_dir=stage_dir,
             qualified_only=qualified_only,
+            follow_ras_exactly=follow_ras_exactly,
         )
         if (envelope_only or pack) and not options.envelope_only:
             raise ValueError(
@@ -1582,6 +1898,9 @@ class RasFastUnsteady:
         lease = None
         try:
             accepted = _normalize_accepted(accept_omitted_outputs)
+            if options.no_dss:
+                # The caller asked for a run without the DSS file.
+                accepted = tuple(sorted({*accepted, "dss_output"}))
             number, flow_prefix = _source_plan(plan_number, source)
             if flow_prefix != "u":
                 raise _CliError(
@@ -1800,6 +2119,15 @@ class RasFastUnsteady:
                     record, _exit_code(capabilities), options.pending(accepted, record)
                 )
 
+                stage = "project_dss"
+                dss = None
+                if not options.no_dss:
+                    dss = _ProjectDss.prepare(
+                        bundle.b_file_path,
+                        stage_root,
+                        project.project_folder,
+                        destination,
+                    )
                 result_hdf = get_plan_result_artifact_paths(
                     number, ras_object=project
                 ).hdf
@@ -1874,22 +2202,41 @@ class RasFastUnsteady:
                                 "Source inputs changed during the Rust run; the "
                                 "result was not published: " + ", ".join(changed)
                             )
-                    with _timed(timings, "transaction"):
-                        published, evidence = (
-                            RasCmdr._publish_plan_artifacts_transaction(
-                                number,
-                                source_primary=candidate,
-                                source_sidecars=[],
-                                geometry_source=None,
-                                output_format="hdf",
-                                ras_object=project,
-                                destination_folder=destination,
-                                project_name=project.project_name,
+                    if dss is not None:
+                        # Before the HDF, so that no new results stand beside
+                        # a DSS file with the old ones.
+                        try:
+                            details["project_dss_file"] = dss.publish()
+                        except (OSError, RuntimeError) as exc:
+                            if "dss_output" not in accepted:
+                                raise
+                            logger.warning("Published no project DSS file: %s", exc)
+                    try:
+                        with _timed(timings, "transaction"):
+                            published, evidence = (
+                                RasCmdr._publish_plan_artifacts_transaction(
+                                    number,
+                                    source_primary=candidate,
+                                    source_sidecars=[],
+                                    geometry_source=None,
+                                    output_format="hdf",
+                                    ras_object=project,
+                                    destination_folder=destination,
+                                    project_name=project.project_name,
+                                )
                             )
-                        )
-                    details["publication"] = evidence
-                    if not published:
-                        raise RuntimeError(evidence["failure_detail"])
+                        details["publication"] = evidence
+                        if not published:
+                            raise RuntimeError(evidence["failure_detail"])
+                    except BaseException:
+                        if dss is not None:
+                            dss.restore()
+                        raise
+                    if dss is not None:
+                        dss.discard_backup()
+                    details["plan_description_tag"] = _tag_plan_description(
+                        number, source if in_place else project, destination, run
+                    )
                 finally:
                     details["publication_lock_released"] = (
                         RasCmdr._release_destination_promotion_lock(lease)

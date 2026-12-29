@@ -298,6 +298,132 @@ def test_modern_compute_removes_legacy_before_and_after_run(
     assert sidecar.read_text(encoding="ascii") == "new message\n"
 
 
+RUST_TAG = (
+    b"[ras-commander-fast-unsteady 0.7.0 | solver=mkl | target=host | "
+    b"physics=hecras-702 | tier=L1]\r\n"
+)
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_native_run_removes_the_tag_of_an_earlier_rust_run(
+    tmp_path: Path,
+    monkeypatch,
+    finishes,
+) -> None:
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    ras_obj = _write_project(tmp_path / "native", "6.60")
+    plan = ras_obj.project_folder / "Model.p01"
+    head = (
+        b"Plan Title=Base\r\nProgram Version=6.60\r\nBEGIN DESCRIPTION:\r\n"
+        b"Skew 30\xb0, by JK\r\n\r\n  - indented\r\n"
+    )
+    tail = b"Last line\r\nEND DESCRIPTION:\r\nComputation Interval=1MIN\r\n"
+    plan.write_bytes(head + RUST_TAG + tail)
+    os.utime(plan, ns=(10**18, 10**18))
+    _patch_compute_scaffolding(monkeypatch, ras_obj)
+
+    def fake_run(*_args, **_kwargs):
+        if finishes:
+            write_minimal_plan_hdf(ras_obj.project_folder / "Model.p01.hdf")
+        return SimpleNamespace(returncode=0 if finishes else 1)
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "run", fake_run)
+    result = RasCmdr.compute_plan(
+        "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+    )
+
+    assert result.success is finishes
+    # A failed run leaves the description as it was.
+    assert plan.read_bytes() == head + (b"" if finishes else RUST_TAG) + tail
+    assert plan.stat().st_mtime_ns == 10**18
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_native_retry_removes_tag_only_after_geometry_readback(tmp_path, monkeypatch, verified):
+    from ras_commander.geom import _preprocess_engine, _reference_line_connectivity as rlc
+
+    module = importlib.import_module("ras_commander.RasCmdr")
+    project = _write_project(tmp_path / "retry", "7.0")
+    plan = project.project_folder / "Model.p01"
+    plan.write_bytes(
+        b"Plan Title=Base\r\nGeom File=g01\r\nBEGIN DESCRIPTION:\r\n"
+        + RUST_TAG + b"END DESCRIPTION:\r\nComputation Interval=1MIN\r\n"
+    )
+    original = plan.read_bytes()
+    _patch_compute_scaffolding(monkeypatch, project)
+    launches = []
+
+    def run(*args, **kwargs):
+        launches.append(args)
+        if len(launches) == 1:
+            return SimpleNamespace(returncode=1)
+        write_minimal_plan_hdf(project.project_folder / "Model.p01.hdf")
+        return SimpleNamespace(returncode=0)
+
+    def connectivity(path):
+        if len(launches) == 1:
+            return {"needs_native_completion": True, "file_version": "HEC-RAS 7.0.2"}
+        if not verified:
+            raise OSError("geometry readback failed")
+        return {"has_internal_faces": True}
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(rlc, "compute_messages_report_failure", lambda *args: True)
+    monkeypatch.setattr(rlc, "geometry_hdf_state", lambda path: "present")
+    monkeypatch.setattr(rlc, "reference_line_connectivity", connectivity)
+    monkeypatch.setattr(_preprocess_engine, "ensure_geometry_not_in_use", lambda *args: None)
+    monkeypatch.setattr(
+        rlc, "complete_reference_line_connectivity", lambda *a, **kw: {"success": True}
+    )
+
+    result = RasCmdr.compute_plan(
+        "01", force_rerun=True, ras_object=project, dialog_watchdog=False
+    )
+
+    assert len(launches) == 2, result.execution_details
+    record = result.execution_details["reference_line_connectivity"]
+    assert record["relaunch_success"] is True
+    assert record["geometry_verified"] is verified
+    assert result.success is verified
+    assert (RUST_TAG in plan.read_bytes()) is not verified
+    if not verified:
+        assert plan.read_bytes() == original
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_native_run_succeeds_when_no_tag_is_removed(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    read_only,
+) -> None:
+    rascmdr_module = importlib.import_module("ras_commander.RasCmdr")
+    ras_obj = _write_project(tmp_path / "native", "6.60")
+    plan = ras_obj.project_folder / "Model.p01"
+    # Without a tag, not even the line endings of the plan file change.
+    line = RUST_TAG.strip() if read_only else b"about ras-commander-fast-unsteady"
+    text = b"Plan Title=Base\nBEGIN DESCRIPTION:\n" + line + b"\nEND DESCRIPTION:\n"
+    plan.write_bytes(text)
+    _patch_compute_scaffolding(monkeypatch, ras_obj)
+
+    def fake_run(*_args, **_kwargs):
+        write_minimal_plan_hdf(ras_obj.project_folder / "Model.p01.hdf")
+        if read_only:
+            plan.chmod(0o444)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(rascmdr_module.subprocess, "run", fake_run)
+    try:
+        result = RasCmdr.compute_plan(
+            "01", force_rerun=True, ras_object=ras_obj, dialog_watchdog=False
+        )
+    finally:
+        plan.chmod(0o666)
+    assert result.success is True
+    assert plan.read_bytes() == text
+    assert ("tag in its description was not updated" in caplog.text) is read_only
+
+
 def test_modern_cleanup_runs_after_prelaunch_plan_preparation(
     tmp_path: Path,
     monkeypatch,

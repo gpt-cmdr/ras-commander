@@ -176,6 +176,25 @@ alone does not identify a development checkout.
   also no longer mixes up two processes when Windows gives one's process ID to the other.
 - **Rust runs report where the time after the solve goes.** `execution_details` now has
   `post_solve_seconds`, and the seconds of each phase in `publication_timings`.
+- **Rust runs name their solver in the plan description.** After a successful
+  `RasCmdr.compute_plan(engine="rust")` run, the description of the plan file beside the
+  results has one line with the engine version, solver, target, physics and accuracy tier.
+  A new run replaces the line, and a successful native `compute_plan()` run removes it. See
+  [Plan execution](../user-guide/plan-execution.md#solver-tag-in-the-plan-description).
+- **Rust runs keep the project DSS file.** Engine builds after 0.6.0 write it, but
+  `compute_plan(engine="rust")` left it in a temporary folder, which it then deleted. The file
+  is now published with the results HDF, and its other records are kept.
+- **`rust_follow_ras_exactly=True` accepts unconverged 2D steps as HEC-RAS does.**
+  By default, fast-unsteady 0.7.0 retries them with smaller time steps. Single plans and
+  ensembles pass `--follow-ras-exactly` only when the engine advertises it. Version 0.6.0
+  already accepts these steps without the flag.
+- **`rust_no_dss=True` passes `--no-dss` to the Rust engine.** Builds after 0.6.0 then do not
+  write the project DSS file. Runs without the option use the same command line as before.
+- **Plan descriptions keep their special characters and indentation.**
+  `RasPlan.update_plan_description()` replaced characters such as `°` anywhere in a plan
+  file that was not UTF-8 with a placeholder. It now keeps them.
+  `RasPlan.read_plan_description()` reads such characters, and no longer removes spaces at
+  the start and end of each line.
 - **More fast-unsteady options.** `RasCmdr.compute_plan(engine="rust")` accepts
   `rust_solver`, `rust_threads`, `rust_allow_unqualified_features`,
   `rust_write_reference_output` and `rust_extra_args`. Runs without them use the same

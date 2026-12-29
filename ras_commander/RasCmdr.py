@@ -4015,6 +4015,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_no_dss: bool = False,
         rust_solver: Optional[str] = None,
         rust_threads: Optional[int] = None,
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
@@ -4027,6 +4028,7 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         acknowledge_bridge_reprocess: bool = False,
     ) -> 'ComputeResult':
         """
@@ -4201,8 +4203,8 @@ class RasCmdr:
                 Defaults to its FAST_UNSTEADY_INTEL_LIBM environment setting.
             rust_accept_omitted_outputs: Output families (``"dss_output"``) or
                 ``"family/output"`` names that an ``engine="rust"`` run may
-                omit. fast-unsteady writes only the results HDF; a plan that
-                requests another output (DSS file, restart file, detailed
+                omit. fast-unsteady writes the results HDF and, in builds after
+                0.6.0, the project DSS file; a plan that requests another output (DSS file, restart file, detailed
                 output, additional HDF variables) exits 4 and lists it in its
                 omitted-outputs record. Each listed output, and each family
                 the engine could not check, must be named here, or the run
@@ -4210,6 +4212,11 @@ class RasCmdr:
                 publication (stage ``omitted_outputs``). Accepted omissions
                 are logged and returned in
                 ``execution_details["omitted_outputs"]``. Default: none.
+            rust_no_dss: True passes ``--no-dss``, so that an ``engine="rust"``
+                run does not write the project DSS file, and accepts the
+                ``"dss_output"`` omission. The flag needs a build after 0.6.0;
+                0.6.0 never writes that file and stops with "unknown flag".
+                Default: False, which adds no argument.
             rust_solver: fast-unsteady ``--solver``, such as ``"mkl"``,
                 ``"faer"``, ``"amg"``, ``"gpu-amg"`` or ``"gpu-amg-vram"``. The
                 engine refuses a solver that its build or the plan does not
@@ -4247,6 +4254,10 @@ class RasCmdr:
                 tables that later runs reuse.
             rust_stage_dir: ``--stage-dir``, a local folder where the engine
                 writes the result before it copies it to a slower destination.
+            rust_follow_ras_exactly: True asks fast-unsteady to accept unconverged
+                2D steps as HEC-RAS does. By default 0.7.0 retries them with
+                smaller steps. Only builds advertising the switch receive it.
+                Version 0.6.0 already accepts these steps without a switch.
             rust_qualified_only: True refuses a plan that uses a feature not
                 qualified against HEC-RAS, unless
                 ``rust_allow_unqualified_features`` names it
@@ -4463,6 +4474,7 @@ class RasCmdr:
             rust_executable=rust_executable,
             intel_libm=intel_libm,
             rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+            rust_no_dss=rust_no_dss,
             rust_solver=rust_solver,
             rust_threads=rust_threads,
             rust_allow_unqualified_features=rust_allow_unqualified_features,
@@ -4475,25 +4487,35 @@ class RasCmdr:
             rust_mesh_cache=rust_mesh_cache,
             rust_stage_dir=rust_stage_dir,
             rust_qualified_only=rust_qualified_only,
+            rust_follow_ras_exactly=rust_follow_ras_exactly,
             acknowledge_bridge_reprocess=acknowledge_bridge_reprocess,
         )
         # The attempt leases a separate destination before clearing it. The
         # lease also covers the relaunch, which runs in that folder.
         with DestinationLease("RasCmdr.compute_plan") as destination_lease:
             attempt_kwargs["destination_lease"] = destination_lease
+            native_plans = []
+            attempt_kwargs["native_plans"] = native_plans
             result = RasCmdr._compute_plan_attempt(plan_number, **attempt_kwargs)
             if (
-                result.success
-                or engine != "native"
-                or str(preprocess_engine).strip().lower() != "native"
+                not result.success
+                and engine == "native"
+                and str(preprocess_engine).strip().lower() == "native"
             ):
-                return result
-            return RasCmdr._retry_after_reference_line_completion(
-                result,
-                ras_object=ras_object,
-                dest_folder=dest_folder,
-                attempt_kwargs=attempt_kwargs,
-            )
+                result = RasCmdr._retry_after_reference_line_completion(
+                    result,
+                    ras_object=ras_object,
+                    dest_folder=dest_folder,
+                    attempt_kwargs=attempt_kwargs,
+                )
+            # A successful relaunch can still fail geometry readback. Only
+            # the final result supersedes an earlier Rust run.
+            if result.success and native_plans:
+                from .RasFastUnsteady import _set_plan_tag
+
+                plan, number, project = native_plans[-1]
+                _set_plan_tag(plan, number, project, None)
+            return result
 
     @staticmethod
     def _retry_after_reference_line_completion(
@@ -4912,6 +4934,7 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         campaign_pack: str | Path | None = None,
         writer_threads: int | None = None,
     ) -> 'RustEnsembleResult':
@@ -4965,6 +4988,7 @@ class RasCmdr:
             mesh_cache=rust_mesh_cache,
             stage_dir=rust_stage_dir,
             qualified_only=rust_qualified_only,
+            follow_ras_exactly=rust_follow_ras_exactly,
             campaign_pack=campaign_pack,
             writer_threads=writer_threads,
         )
@@ -4999,6 +5023,7 @@ class RasCmdr:
         rust_executable: str | Path | None = None,
         intel_libm: str | Path | None = None,
         rust_accept_omitted_outputs: Optional[Iterable[str]] = None,
+        rust_no_dss: bool = False,
         rust_solver: Optional[str] = None,
         rust_threads: Optional[int] = None,
         rust_allow_unqualified_features: Optional[Sequence[str]] = None,
@@ -5011,8 +5036,10 @@ class RasCmdr:
         rust_mesh_cache: str | Path | None = None,
         rust_stage_dir: str | Path | None = None,
         rust_qualified_only: bool | None = None,
+        rust_follow_ras_exactly: bool = False,
         acknowledge_bridge_reprocess: bool = False,
         destination_lease: DestinationLease,
+        native_plans: list[tuple[Path, str, RasPrj]],
     ) -> 'ComputeResult':
         """Run one plan execution attempt. ``compute_plan`` documents the arguments.
 
@@ -5067,6 +5094,7 @@ class RasCmdr:
                 max_runtime=max_runtime_seconds, dialog_watchdog=dialog_watchdog,
                 require_dialog_watchdog=require_dialog_watchdog,
                 accept_omitted_outputs=rust_accept_omitted_outputs,
+                no_dss=rust_no_dss,
                 solver=rust_solver,
                 threads=rust_threads,
                 allow_unqualified_features=rust_allow_unqualified_features,
@@ -5079,6 +5107,7 @@ class RasCmdr:
                 mesh_cache=rust_mesh_cache,
                 stage_dir=rust_stage_dir,
                 qualified_only=rust_qualified_only,
+                follow_ras_exactly=rust_follow_ras_exactly,
             )
         if engine != "native":
             raise ValueError('engine must be "native" or "rust"')
@@ -5086,6 +5115,7 @@ class RasCmdr:
             "rust_executable": rust_executable,
             "intel_libm": intel_libm,
             "rust_accept_omitted_outputs": rust_accept_omitted_outputs,
+            "rust_no_dss": rust_no_dss or None,
             "rust_solver": rust_solver,
             "rust_threads": rust_threads,
             "rust_allow_unqualified_features": rust_allow_unqualified_features,
@@ -5098,6 +5128,7 @@ class RasCmdr:
             "rust_mesh_cache": rust_mesh_cache,
             "rust_stage_dir": rust_stage_dir,
             "rust_qualified_only": rust_qualified_only,
+            "rust_follow_ras_exactly": rust_follow_ras_exactly or None,
         }
         requested = [name for name, value in rust_only.items() if value is not None]
         if requested:
@@ -6899,6 +6930,12 @@ class RasCmdr:
                                 "failure_detail": _restore_outcome.detail,
                             }
                         )
+
+            if _success and _did_execute:
+                # Keep the actual project (possibly a copy) for final tag cleanup.
+                native_plans.append(
+                    (Path(compute_plan_path), RasUtils.normalize_ras_number(plan_number), compute_ras)
+                )
 
             # Update the RAS object's dataframes ONLY if executing in original folder
             # When dest_folder is used, the original project is unchanged
