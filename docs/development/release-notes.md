@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **`GeomBridge.set_hydraulic_methods()` refuses `highest_energy` without an enabled
+  method.** HEC-RAS 7.0 and 7.0.2 stop such a plan with "must select at least one low flow
+  method". The call now raises `ValueError` before the file is changed.
+- **Two notebooks check more of what HEC-RAS computed.** Notebook 208 adds the
+  highest-energy selection, and notebook 209 compares the culvert sizes in the geometry HDF
+  with the requested sizes.
 - **A repeated EnDMC download keeps its checksum record.**
   `LouisianaEndmc.download_resource()` skips files already present, but replaced their
   receipt entries and erased the earlier checksum result. It now keeps that result while the

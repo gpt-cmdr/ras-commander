@@ -679,6 +679,21 @@ def test_highest_energy_reads_and_writes_code_0(tmp_path):
     assert result["after"]["low_flow_method_code"] == 0
 
 
+def test_highest_energy_needs_an_enabled_method(tmp_path):
+    geom_file = _write_bridge_fixture(tmp_path)
+    before = geom_file.read_bytes()
+
+    # HEC-RAS: "must select at least one low flow method."
+    with pytest.raises(ValueError, match="at least one enabled method"):
+        GeomBridge.set_hydraulic_methods(
+            geom_file, "Beaver Creek", "Kentwood", "5.4",
+            low_flow_method="highest_energy",
+            use_energy=False,
+        )
+
+    assert geom_file.read_bytes() == before
+
+
 @pytest.mark.parametrize("code", [4, 5, 9])
 def test_unknown_low_flow_code_is_preserved_not_coerced(tmp_path, code):
     line = f"BR Coef=-1 , 0 , 0 ,, 0 ,,0.34,0.7,0,,{code},"

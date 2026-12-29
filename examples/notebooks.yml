@@ -957,8 +957,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 14
-  executed_cells: 14
+  code_cells: 15
+  executed_cells: 15
 - id: 210_xs_interpolation_settings
   filename: 210_xs_interpolation_settings.ipynb
   title: Cross-Section Interpolation Settings
