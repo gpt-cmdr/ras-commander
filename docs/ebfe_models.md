@@ -1108,7 +1108,7 @@ Complete working examples demonstrating each model:
 - Confirming local projection, terrain, land-cover, and RASMapper assets.
 - Checking that the terrain, land cover and projection file share the project coordinate system.
 - Reading the completion status, volume error and peak inflow of the seven delivered runs.
-- Comparing maximum water surfaces between events and finding isolated numerical spikes.
+- Comparing maximum water surfaces between events and locating isolated reversals, some of which are likely numerical spikes.
 
 ### 956_hydrofabric_conflation_visual_qa.ipynb
 
