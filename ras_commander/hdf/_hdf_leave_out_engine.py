@@ -91,6 +91,8 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     | {f"LPT{i}" for i in range(1, 10)}
 )
 _STATE = threading.local()
+# Elsewhere a rename replaces a file that is there, so a hard link takes its place.
+_RENAME_KEEPS_EXISTING = os.name == "nt"
 
 BAD_REQUEST_CODES = ("HDF_SLIM_INPUT_INVALID", "HDF_SLIM_OUTPUT_EXISTS")
 REASON_CODES = (
@@ -1009,17 +1011,26 @@ def _run_independent_check(source: Path, partial: Path, table_path: str | Path |
 
 def _publish_exclusive(partial: Path, output: Path) -> None:
     """Publish ``partial`` to ``output`` atomically without ever overwriting an existing file."""
-    if os.name == "nt":
+    published = _active_published()
+    if _RENAME_KEEPS_EXISTING:
         os.rename(partial, output)
+        if published is not None:
+            published.add(output)
     else:
         os.link(partial, output)
-        os.unlink(partial)
+        # From here on the output is there, also when an interrupt comes before the next line.
+        if published is not None:
+            published.add(output)
+        try:
+            os.unlink(partial)
+        except OSError:
+            os.unlink(output)
+            if published is not None:
+                published.discard(output)
+            raise
     claims = _active_claims()
     if claims is not None:
         claims.discard(partial)
-    published = _active_published()
-    if published is not None:
-        published.add(output)
 
 
 def manifest_aliases(manifest: Path, protected: Sequence[Path]) -> bool:

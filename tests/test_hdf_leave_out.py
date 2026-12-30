@@ -23,12 +23,8 @@ from h5py import h5a, h5d, h5g, h5o, h5p, h5s, h5t, h5z
 
 from ras_commander.hdf import _hdf_leave_out_check as checker
 from ras_commander.hdf import _hdf_leave_out_engine as engine
+from ras_commander.hdf.HdfSlim import HdfSlim, HdfSlimError
 
-try:
-    from ras_commander.hdf.HdfSlim import HdfSlim, HdfSlimError
-except Exception:  # pragma: no cover - namespace-only checkout without full package
-    HdfSlim = None  # type: ignore[assignment]
-    HdfSlimError = engine.HdfLeaveOutError  # type: ignore[assignment]
 
 SERIES_ROOT = (
     "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/2D Flow Areas"
@@ -1247,7 +1243,6 @@ def test_isolation_lf_and_no_forbidden_words() -> None:
             assert "ras_commander" not in (node.module or "")
 
 
-@pytest.mark.skipif(HdfSlim is None, reason="HdfSlim class not importable in standalone mode")
 def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
     """HdfSlim.plan_leave_out and HdfSlim.leave_out wrap the engine with HdfSlimError."""
     src = _make_ras_hdf(tmp_path / "pub.hdf")
@@ -1448,10 +1443,9 @@ def test_finding4_root_tuning_hints_documented() -> None:
     for text in (engine.__doc__ or "", engine.leave_out.__doc__ or ""):
         assert "link_phase_change" in text
         assert "est_link_info" in text
-    if HdfSlim is not None:
-        doc = HdfSlim.leave_out.__doc__ or ""
-        assert "link_phase_change" in doc
-        assert "est_link_info" in doc
+    doc = HdfSlim.leave_out.__doc__ or ""
+    assert "link_phase_change" in doc
+    assert "est_link_info" in doc
 
 
 def test_finding5_strict_series_identity_rules_in_writer_and_checker(tmp_path: Path) -> None:
@@ -1552,6 +1546,37 @@ def test_finding6_strict_release_version_and_bool_allow_unproven(tmp_path: Path)
             engine.leave_out(src_ok, tmp_path / "out_flag.hdf", allow_unproven=bad_flag)  # type: ignore[arg-type]
         assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", repr(bad_flag)
         assert not (tmp_path / "out_flag.hdf").exists()
+
+
+def test_publish_with_a_hard_link_as_on_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a rename that keeps existing files: the output is whole or not there, also when unlink fails."""
+    monkeypatch.setattr(engine, "_RENAME_KEEPS_EXISTING", False)
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    folder = tmp_path / "out"
+    folder.mkdir()
+    out, man = folder / "out.hdf", folder / "out.json"
+    real, refused = os.unlink, []
+
+    def _refuse_once(path: Any, *args: Any, **kwargs: Any) -> None:
+        if str(path).endswith("out.hdf.partial") and not refused:
+            refused.append(path)
+            raise PermissionError(13, "in use")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine.os, "unlink", _refuse_once)
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_IO_ERROR"
+    assert refused and list(folder.iterdir()) == []
+
+    engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
+    assert sorted(p.name for p in folder.iterdir()) == ["out.hdf", "out.json"]
+    assert checker.check(src, out) == []
+    partial = folder / "other.partial"
+    partial.write_text("new", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        engine._publish_exclusive(partial, out)
+    assert checker.check(src, out) == []
 
 
 def test_finding7_unwritable_manifest_publishes_nothing(
