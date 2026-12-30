@@ -350,7 +350,10 @@ class HdfSlim:
         *,
         allow_unproven: bool = False,
     ) -> dict[str, Any]:
-        """Write a copy that leaves out table-listed optional 2D series and changes nothing else.
+        """Write a copy that leaves out table-listed optional 2D series.
+
+        All else stays as it is, but the root group gets one new attribute,
+        ``RAS Commander Left Out``, that says what was left out.
 
         Copies the file via a working copy and a single ``H5Ocopy`` so every retained name,
         hard-link identity, datatype, dataspace, attribute, creation property, comment, and
@@ -365,7 +368,9 @@ class HdfSlim:
         The original is never opened for writing. Until the copy is done, no other program
         can write to, rename or delete it, and one that has it open for writing already is
         a reason to refuse (``HDF_SLIM_IO_ERROR``). Reading it is no obstacle. Two temporary
-        files beside ``output_hdf`` go away by themselves, even if Python is ended.
+        files beside ``output_hdf`` go away by themselves, even if Python is ended. The one
+        exception: ended just as the checked copy gets its name, it can stay behind as
+        ``<output_hdf>.partial``. That file can be deleted.
         ``source.sha256`` in the returned record is the hash of the bytes that were copied.
         When nothing matches the table or the file already carries
         ``RAS Commander Left Out``, nothing is written and the returned dict reports

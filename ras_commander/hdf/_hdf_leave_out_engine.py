@@ -27,8 +27,10 @@ Windows deletes the temporary files when they are closed, however this program e
 output was given its name. Other systems have no such lock. Planning and checking work
 everywhere.
 
-On any failure or interruption there is no output. Only a power failure can leave temporary
-files. Imports only stdlib, h5py, and numpy.
+On any failure or interruption there is no output, and the temporary files are gone. Two
+exceptions: a power failure, and a program ended in step 6, between "keep this file" and "give
+it its name", which leaves the checked copy as ``<output>.partial``. (Windows doesn't rename a
+file that is still marked for deletion.) Imports only stdlib, h5py, and numpy.
 
 Command line::
 
@@ -1100,7 +1102,8 @@ def leave_out(
     """Write a leave-out copy of ``source`` to ``output`` after independent checking.
 
     Never opens ``source`` for writing and never overwrites an existing ``output``.
-    ``source.sha256`` in the returned record is the hash of the bytes that were copied, and
+    ``source.sha256`` in the returned record is the hash of the bytes that were copied (None
+    with ``hash_source=False``), and
     ``output.sha256`` that of the bytes that were checked and published. Root-group storage
     tuning hints (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are
     not copied; they affect only internal group storage thresholds and change no data, names,

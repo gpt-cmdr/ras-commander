@@ -1513,6 +1513,34 @@ def test_a_killed_program_leaves_nothing_behind(tmp_path: Path, moment: str) -> 
 
 
 @windows_only
+def test_a_program_ended_just_before_the_name_leaves_the_checked_copy(tmp_path: Path) -> None:
+    """The one moment in which a file can stay behind: never under the name of the output, and whole."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    before = src.read_bytes()
+    program = (
+        "import os, sys\n"
+        "import _hdf_leave_out_engine as engine\n"
+        "engine._rename = lambda *_: os._exit(7)\n"
+        "engine.leave_out(sys.argv[1], sys.argv[2], allow_unproven=True)\n"
+    )
+    ended = subprocess.run(
+        [sys.executable, "-c", program, str(src), str(tmp_path / "out.hdf")],
+        cwd=Path(engine.__file__).parent,
+        timeout=120,
+    )
+    assert ended.returncode == 7
+    left = tmp_path / "out.hdf.partial"
+    assert sorted(tmp_path.iterdir()) == [left, src]
+    assert src.read_bytes() == before
+    assert checker.check(src, left) == []
+    # It is in the way of the next try, which says so; once it is deleted, that works
+    with pytest.raises(engine.HdfLeaveOutError, match="out.hdf.partial"):
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    left.unlink()
+    assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["status"] == "completed"
+
+
+@windows_only
 @pytest.mark.parametrize("ending", [".partial", ".working"])
 def test_a_file_with_the_name_of_a_temporary_one_stays(tmp_path: Path, ending: str) -> None:
     src = _make_ras_hdf(tmp_path / "src.hdf")
