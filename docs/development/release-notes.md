@@ -21,6 +21,16 @@ alone does not identify a development checkout.
   further `RasCmdr.compute_plan()` arguments. HEC-RAS still preprocesses every plan. Up to
   `max_workers` batch folders run at the same time, and the plans of one folder run one after
   another, so choose `max_plans_per_batch` to create enough folders.
+- **One subdomain at a time can run beside other HEC-RAS jobs.**
+  `RasSubdomain.compute_subdomains(max_workers=1)` now solves each breakout in the working
+  project. It used a worker folder before, and copying the results back stopped when any other
+  HEC-RAS process was running on the machine, although the solve had succeeded.
+- **HEC-RAS 6.6 keeps the mesh of an exact-cell cut.** When the geometry HDF is newer than its
+  `.g##` text file, HEC-RAS 6.6 discards the stored 2D mesh and builds another one from the
+  cell points. `GeomPreprocessor.run_geometry_preprocessor()` rewrote the HDF just before the
+  launch, so a subdomain cut in 6.6 could stop with "face errors detected on the perimeter of
+  the mesh". Removing old tables no longer changes the date of the HDF, and
+  `GeomMesh.apply_cell_subset()` leaves the text file as the newer one.
 - **Subdomain outlets must use exactly the faces of their split line.**
   `RasSubdomain.apply_breakouts()` accepted an outlet or inflow line as soon as HEC-RAS gave
   it at least one face and not all of them. On Salt Draw, HEC-RAS gave a three-face outlet

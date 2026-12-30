@@ -1892,12 +1892,12 @@ notebooks:
   title: 'Hydraulic subdomains: split a rain-on-grid parent at normal-depth locations'
   series: 200
   series_name: Geometry & Calibration
-  summary: In the delivered HEC-RAS 6.4.1, delineate TauDEM stream links on the FEMA eBFE Salt Draw terrain,
-    find normal-depth split lines that hold in both the 1% and 0.2% AEP parent runs across the whole HUC,
-    nest them into tiered hydraulic subdomains, then cut, author, validate and run a headwater and a larger
-    main-stem subdomain as exact-cell breakouts and compare them with the parent; compare walled closed
-    edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and compare runtime
-    with the parent at 2 cores.
+  summary: In HEC-RAS 6.6 on the delivered mesh, delineate TauDEM stream links on the FEMA eBFE Salt Draw
+    terrain, find normal-depth split lines that hold in both the 1% and 0.2% AEP parent runs across the
+    whole HUC, nest them into tiered hydraulic subdomains, then cut, author, validate and run a headwater
+    and a larger main-stem subdomain as exact-cell breakouts and compare them with the parent; compare
+    walled closed edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and
+    compare runtime with the parent.
   tags:
   - 2d
   - rain-on-grid
@@ -1909,14 +1909,15 @@ notebooks:
   - face-flow
   - validation
   difficulty: advanced
-  est_runtime: 36 min (cached parent runs; computing both parent events takes about 13 h each)
+  est_runtime: 63 min (cached parent runs; computing each parent event takes about 10 h)
   data_project: null
   functions_used:
   - HdfMesh.get_mesh_cell_polygons
   - HdfResultsMesh.get_boundary_conditions_timeseries
   - HdfResultsMesh.get_mesh_summary_values
+  - HdfResultsMesh.get_mesh_timeseries
+  - HdfResultsPlan.get_unsteady_summary
   - RasCmdr.compute_plan
-  - RasCurrency.check_plan_hdf_complete
   - RasEbfeModels.organize_salt_draw
   - RasPlan.add_hdf_output_variable
   - RasSubdomain.apply_breakouts

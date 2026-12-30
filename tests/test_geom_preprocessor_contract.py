@@ -1,6 +1,7 @@
 """Completion contracts on native-layout HDF fixtures, including ghost cells."""
 
 import hashlib
+import os
 import time
 
 import h5py
@@ -1345,6 +1346,17 @@ def test_7x_product_invalidation_preserves_authored_geometry(tmp_path, version, 
         assert "Property Tables Last Computed" not in hdf[f"{AREA}/Synthetic"].attrs
     assert invalidate_products(path) == []
     assert validate(text, path, expected, time.time() - 1)[1]
+
+
+def test_invalidation_does_not_make_the_hdf_newer_than_its_text(tmp_path):
+    """HEC-RAS 6.6 rebuilds the stored mesh when the geometry HDF is the newer file."""
+    text, path, _ = fixture(tmp_path)
+    older = text.stat().st_mtime_ns - 60_000_000_000
+    os.utime(path, ns=(older, older))
+    assert invalidate_products(path)
+    assert path.stat().st_mtime_ns == older
+    assert invalidate_products(path) == []
+    assert path.stat().st_mtime_ns == older
 
 
 @pytest.mark.parametrize("version", ["HEC-RAS 8.0", "HEC-RAS 70.1", "unknown"])

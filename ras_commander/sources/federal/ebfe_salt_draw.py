@@ -136,8 +136,11 @@ KNOWN_NOTES: tuple[str, ...] = (
         "written."
     ),
     (
-        "HEC-RAS 6.6 cannot regenerate the delivered mesh as-is: 48 cells have "
-        "more than eight sides. Use GeomMesh.plan_computation_point_repair / "
+        "HEC-RAS 6.6 runs the delivered mesh when SLDR_004.g02 is newer than "
+        "SLDR_004.g02.hdf. The delivered HDF is the newer file, so 6.6 builds "
+        "the mesh again and stops, because 48 cells have more than eight sides. "
+        "Date the text file later than the HDF, or use "
+        "GeomMesh.plan_computation_point_repair / "
         "apply_computation_point_repair before regenerating the mesh in 6.6. "
         "The organizer does not modify the mesh."
     ),

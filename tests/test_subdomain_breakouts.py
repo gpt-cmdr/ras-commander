@@ -395,3 +395,28 @@ def test_each_compiled_face_matches_only_one_split_face():
     # 0.4 is nearest to both 0.0 and 0.8, but a full pairing exists.
     outlet["face_midpoints"] = np.array([[0.4, 0.0], [0.0, 0.0]])
     assert bo._line_problem(outlet, {"Out_ND_1": np.array([[0.4, 0.0], [0.8, 0.0]])}, set(), 2) == ""
+
+
+@pytest.mark.parametrize("max_workers, expected", [(1, ["plan 08", "plan 09"]), (2, ["parallel 08 09"])])
+def test_compute_subdomains_uses_worker_folders_only_for_parallel_runs(monkeypatch, max_workers, expected):
+    from ras_commander.RasCmdr import RasCmdr
+    from ras_commander.subdomain._breakouts import compute_subdomains
+
+    calls = []
+    monkeypatch.setattr(RasCmdr, "compute_plan", staticmethod(
+        lambda plan, **kwargs: calls.append(f"plan {plan}") or plan == "08"))
+    monkeypatch.setattr(RasCmdr, "compute_parallel", staticmethod(
+        lambda plan_number, **kwargs: calls.append("parallel " + " ".join(plan_number))
+        or SimpleNamespace(execution_results={"08": True, "09": False})))
+    plans = pd.DataFrame({"plan_number": ["08", "09"], "HDF_Results_Path": ["a.hdf", None]})
+    breakout_set = SimpleNamespace(
+        ras_object=SimpleNamespace(plan_df=plans, get_plan_entries=lambda: plans),
+        children=pd.DataFrame({"subdomain_id": ["1", "2"], "plan_number": ["08", "09"], "tier": [1, 1]}),
+        plan=SimpleNamespace(mesh_name="area", breakouts=[
+            SimpleNamespace(subdomain_id=s, bc_lines=()) for s in ("1", "2")]),
+    )
+
+    runs = compute_subdomains(breakout_set, max_workers=max_workers)
+
+    assert calls == expected
+    assert runs["success"].tolist() == [True, False]
