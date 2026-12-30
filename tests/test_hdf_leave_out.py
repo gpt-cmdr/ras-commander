@@ -7,6 +7,7 @@ installation or external fixtures are needed.
 from __future__ import annotations
 
 import ast
+import ctypes
 import json
 import os
 import stat
@@ -532,27 +533,20 @@ def test_chunk_filter_mask_change_is_caught(tmp_path: Path) -> None:
         "_unlink_listed_series",
         "_build_output_from_working",
         "_run_independent_check",
-        "_publish_exclusive",
     ],
 )
 def test_interruption_at_each_step_leaves_no_artifacts_and_source_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_name: str
 ) -> None:
-    """Interruption at each step leaves no output, partial or working file; original untouched."""
+    """Interruption after each real pre-publish step leaves no output, partial or working file."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
     out = tmp_path / "out.hdf"
     before_sha = engine.sha256_file(src)
     orig_fn = getattr(engine, hook_name)
 
     def _interrupt(*args: Any, **kwargs: Any) -> Any:
-        if hook_name == "_copy_to_working":
-            # Simulate partial copy before interruption
-            Path(args[1]).write_bytes(b"half-written")
-            raise KeyboardInterrupt("simulated interrupt")
-        if hook_name == "_publish_exclusive":
-            raise KeyboardInterrupt("simulated interrupt")
         orig_fn(*args, **kwargs)
-        raise KeyboardInterrupt("simulated interrupt after step work")
+        raise KeyboardInterrupt(f"simulated interrupt after real {hook_name}")
 
     monkeypatch.setattr(engine, hook_name, _interrupt)
 
@@ -1188,13 +1182,23 @@ def test_standalone_cli_writer_and_independent_checker(tmp_path: Path) -> None:
     assert p_ref.returncode == 1
     assert json.loads(man.read_text(encoding="utf-8"))["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
 
-    # With --allow-unproven -> exit 0
-    p_ok = subprocess.run(
+    # Reusing an existing manifest path is refused with exit 2 (never overwrites)
+    p_dup_man = subprocess.run(
         [sys.executable, str(writer_py), str(src), str(out), "--manifest", str(man), "--allow-unproven"],
         capture_output=True, text=True, check=False, timeout=30,
     )
+    assert p_dup_man.returncode == 2
+    assert "HDF_SLIM_OUTPUT_EXISTS" in p_dup_man.stderr
+    assert not out.exists()
+
+    # With --allow-unproven and a fresh manifest path -> exit 0
+    man_ok = tmp_path / "cli_man_ok.json"
+    p_ok = subprocess.run(
+        [sys.executable, str(writer_py), str(src), str(out), "--manifest", str(man_ok), "--allow-unproven"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
     assert p_ok.returncode == 0
-    assert json.loads(man.read_text(encoding="utf-8"))["reason_code"] == "HDF_SLIM_VERIFIED"
+    assert json.loads(man_ok.read_text(encoding="utf-8"))["reason_code"] == "HDF_SLIM_VERIFIED"
 
     # Independent checker standalone -> exit 0
     p_chk = subprocess.run(
@@ -1263,3 +1267,676 @@ def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
     assert res["status"] == "completed"
     assert man.is_file()
     assert checker.check(src, out) == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for review findings 1-9
+# ---------------------------------------------------------------------------
+
+
+def _hdf5_c_lib() -> ctypes.CDLL:
+    h5_dir = Path(h5py.__file__).parent
+    for cand in (h5_dir / "hdf5.dll", *sorted(h5_dir.glob("*hdf5*.dll")), *sorted(h5_dir.glob("libhdf5*.so*"))):
+        if cand.is_file():
+            lib = ctypes.CDLL(str(cand))
+            lib.H5Pset_fill_value.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+            lib.H5Pset_fill_value.restype = ctypes.c_int
+            return lib
+    pytest.skip("HDF5 shared library not found beside h5py")
+
+
+def test_finding1_unsafe_output_and_manifest_names_refused(tmp_path: Path) -> None:
+    """Finding 1: names ending in dot/space or containing ':' after drive are refused."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    existing = tmp_path / "slim.hdf"
+    existing.write_bytes(b"precious-existing-hdf")
+
+    for bad_name in ("slim.hdf.", "slim.hdf ", "slim.hdf::$DATA"):
+        with pytest.raises(engine.HdfLeaveOutError) as exc:
+            engine.leave_out(src, tmp_path / bad_name, allow_unproven=True)
+        assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", bad_name
+        assert existing.read_bytes() == b"precious-existing-hdf"
+
+    out = tmp_path / "real_out.hdf"
+    for bad_man in ("slim.hdf.", "slim.hdf ", "slim.hdf::$DATA"):
+        with pytest.raises(engine.HdfLeaveOutError) as exc:
+            engine.leave_out(src, out, manifest_path=tmp_path / bad_man, allow_unproven=True)
+        assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", bad_man
+        assert existing.read_bytes() == b"precious-existing-hdf"
+        assert not out.exists()
+
+
+def test_finding1_manifest_hard_link_race_cannot_truncate_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 1: a hard link to source appearing at manifest_path mid-run must not truncate source."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    before_sha = engine.sha256_file(src)
+    out = tmp_path / "out.hdf"
+    man = tmp_path / "race_man.json"
+
+    orig_check = engine._run_independent_check
+
+    def _inject_hardlink(*args: Any, **kwargs: Any) -> Any:
+        result = orig_check(*args, **kwargs)
+        os.link(src, man)
+        return result
+
+    monkeypatch.setattr(engine, "_run_independent_check", _inject_hardlink)
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
+    assert engine.sha256_file(src) == before_sha
+    assert not out.exists()
+    assert not out.with_name(out.name + ".partial").exists()
+    assert not man.with_name(man.name + ".partial").exists()
+
+
+def test_finding2_changed_fill_value_for_i24_array_opaque_and_fixed_text_caught(tmp_path: Path) -> None:
+    """Finding 2: changed fill values for 3-byte int, array, opaque, and fixed-text raw bytes are caught."""
+    lib = _hdf5_c_lib()
+
+    def _add_exotic_fills(
+        h: h5py.File,
+        fv_i24: bytes,
+        fv_arr: bytes,
+        fv_opq: bytes,
+        fv_str: bytes,
+    ) -> None:
+        t3 = h5t.STD_I32LE.copy()
+        t3.set_size(3)
+        dcpl3 = h5p.create(h5p.DATASET_CREATE)
+        assert lib.H5Pset_fill_value(dcpl3.id, t3.id, fv_i24) >= 0
+        h5d.create(h.id, b"Plan Data/FillI24", t3, h5s.create_simple((4,)), dcpl=dcpl3).close()
+
+        ta = h5t.array_create(h5t.NATIVE_INT32, (2,))
+        dcpla = h5p.create(h5p.DATASET_CREATE)
+        assert lib.H5Pset_fill_value(dcpla.id, ta.id, fv_arr) >= 0
+        h5d.create(h.id, b"Plan Data/FillArr", ta, h5s.create_simple((2,)), dcpl=dcpla).close()
+
+        to = h5t.create(h5t.OPAQUE, 4)
+        to.set_tag(b"op4")
+        dcplo = h5p.create(h5p.DATASET_CREATE)
+        assert lib.H5Pset_fill_value(dcplo.id, to.id, fv_opq) >= 0
+        h5d.create(h.id, b"Plan Data/FillOpq", to, h5s.create_simple((2,)), dcpl=dcplo).close()
+
+        ts = h5t.C_S1.copy()
+        ts.set_size(8)
+        ts.set_strpad(h5t.STR_NULLTERM)
+        dcpls = h5p.create(h5p.DATASET_CREATE)
+        assert lib.H5Pset_fill_value(dcpls.id, ts.id, fv_str) >= 0
+        h5d.create(h.id, b"Plan Data/FillFStr", ts, h5s.create_simple((2,)), dcpl=dcpls).close()
+
+    orig_fills = (b"\x01\x02\x03", np.array([1, 2], "<i4").tobytes(), b"ABCD", b"hi\x00\x11\x22\x33\x44\x55")
+    src = _make_ras_hdf(tmp_path / "src.hdf", extra_setup=lambda h: _add_exotic_fills(h, *orig_fills))
+    out = tmp_path / "out.hdf"
+    res = engine.leave_out(src, out, allow_unproven=True)
+    assert res["status"] == "completed"
+    assert checker.check(src, out) == []
+
+    # Mutate each exotic fill value one at a time and verify checker catches it
+    mutated_cases = [
+        ("FillI24", (b"\x09\x02\x03", orig_fills[1], orig_fills[2], orig_fills[3])),
+        ("FillArr", (orig_fills[0], np.array([9, 2], "<i4").tobytes(), orig_fills[2], orig_fills[3])),
+        ("FillOpq", (orig_fills[0], orig_fills[1], b"WXYZ", orig_fills[3])),
+        ("FillFStr", (orig_fills[0], orig_fills[1], orig_fills[2], b"hi\x00\x99\x99\x99\x99\x99")),
+    ]
+    for ds_name, new_fills in mutated_cases:
+        alt_src = _make_ras_hdf(tmp_path / f"alt_{ds_name}.hdf", extra_setup=lambda h, nf=new_fills: _add_exotic_fills(h, *nf))
+        alt_out = tmp_path / f"alt_{ds_name}_out.hdf"
+        engine.leave_out(alt_src, alt_out, allow_unproven=True)
+        findings = checker.check(src, alt_out)
+        assert any(ds_name in f for f in findings), f"missed changed fill value on {ds_name}: {findings}"
+
+
+def test_finding3_original_modified_during_run_is_refused_with_dedicated_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3: modifying original during run refuses with HDF_SLIM_SOURCE_CHANGED."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    out = tmp_path / "out.hdf"
+    orig_check = engine._run_independent_check
+
+    def _mutate_src_mid_run(*args: Any, **kwargs: Any) -> Any:
+        result = orig_check(*args, **kwargs)
+        # Touch mtime + size on original before publish
+        with open(src, "ab") as fh:
+            fh.write(b"\x00")
+        return result
+
+    monkeypatch.setattr(engine, "_run_independent_check", _mutate_src_mid_run)
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src, out, allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_SOURCE_CHANGED"
+    assert not out.exists()
+    assert not out.with_name(out.name + ".partial").exists()
+    assert not out.with_name(out.name + ".working").exists()
+
+
+def test_finding3_source_hashed_during_copy_and_output_hashed_before_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3: source SHA-256 comes from copy stream; partial is hashed before check."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    out = tmp_path / "out.hdf"
+    events: list[str] = []
+
+    orig_sha = engine.sha256_file
+    orig_check = engine._run_independent_check
+
+    def _tracked_sha(path: Path, *args: Any, **kwargs: Any) -> str:
+        events.append(f"sha:{Path(path).name}")
+        return orig_sha(path, *args, **kwargs)
+
+    def _tracked_check(*args: Any, **kwargs: Any) -> Any:
+        events.append("check")
+        return orig_check(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "sha256_file", _tracked_sha)
+    monkeypatch.setattr(engine, "_run_independent_check", _tracked_check)
+
+    res = engine.leave_out(src, out, allow_unproven=True)
+    assert res["source"]["sha256"] == orig_sha(src)
+    assert res["output"]["sha256"] == orig_sha(out)
+    # Source was NOT hashed separately via sha256_file (hashed during copy), and partial was hashed BEFORE check
+    assert f"sha:{src.name}" not in events
+    assert events.index(f"sha:{out.name}.partial") < events.index("check")
+
+
+def test_finding4_root_tuning_hints_documented() -> None:
+    """Finding 4: root group tuning hints limitation is documented in module and leave_out docstrings."""
+    for text in (engine.__doc__ or "", engine.leave_out.__doc__ or ""):
+        assert "link_phase_change" in text
+        assert "est_link_info" in text
+    if HdfSlim is not None:
+        doc = HdfSlim.leave_out.__doc__ or ""
+        assert "link_phase_change" in doc
+        assert "est_link_info" in doc
+
+
+def test_finding5_strict_series_identity_rules_in_writer_and_checker(tmp_path: Path) -> None:
+    """Finding 5: Location, Rows/Columns, Time/geometry dtypes, and float series enforced in both."""
+    # 1. 6.6 series missing Location -> refused by writer AND flagged by checker
+    def _drop_loc(h: h5py.File) -> None:
+        h5a.delete(h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id, b"Location")
+
+    src_noloc = _make_ras_hdf(tmp_path / "noloc66.hdf", extra_setup=_drop_loc)
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src_noloc, tmp_path / "out_noloc.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert any("Location" in f for f in checker.check(src_noloc, src_noloc))
+
+    # 2. 5.0.7 series without Location -> allowed in both writer and checker
+    def _drop_507_locs(h: h5py.File) -> None:
+        for nm in ("Depth", "Face Shear Stress"):
+            h5a.delete(h[f"{SERIES_ROOT}/Area A/{nm}"].id, b"Location")
+
+    src_507 = _make_ras_hdf(
+        tmp_path / "v507_noloc.hdf",
+        file_version="HEC-RAS 5.0.7 March 2019",
+        series_66=("Face Shear Stress",),
+        include_depth=True,
+        extra_setup=_drop_507_locs,
+    )
+    out_507 = tmp_path / "v507_out.hdf"
+    assert engine.leave_out(src_507, out_507, allow_unproven=True)["status"] == "completed"
+    assert checker.check(src_507, out_507) == []
+
+    # 3. Contradictory Rows / Columns attributes -> refused by writer AND checker
+    def _bad_rows_attr(h: h5py.File) -> None:
+        _write_fixed_str_attr(h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id, b"Rows", b"Cells")
+
+    def _bad_cols_attr(h: h5py.File) -> None:
+        _write_fixed_str_attr(h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id, b"Columns", b"Cells")
+
+    # 4. Non-numeric Time axis
+    def _str_time(h: h5py.File) -> None:
+        del h[TIME_PATH]
+        h.create_dataset(TIME_PATH, data=np.array([f"t{i}".encode() for i in range(T)], dtype="S4"))
+
+    # 5. Float face table (must be integer)
+    def _float_faces(h: h5py.File) -> None:
+        del h[f"{GEOM_2D}/Area A/Faces FacePoint Indexes"]
+        h.create_dataset(f"{GEOM_2D}/Area A/Faces FacePoint Indexes", data=np.ones((FACES, 2), dtype="<f4"))
+
+    # 6. Non-numeric cell table
+    def _str_cells(h: h5py.File) -> None:
+        del h[f"{GEOM_2D}/Area A/Cells Center Coordinate"]
+        h.create_dataset(f"{GEOM_2D}/Area A/Cells Center Coordinate", data=np.full((CELLS, 2), b"xy", dtype="S2"))
+
+    # 7. Integer listed series (must be floating-point)
+    def _int_series(h: h5py.File) -> None:
+        g = h[f"{SERIES_ROOT}/Area A"]
+        del g["Face Water Surface"]
+        ds = g.create_dataset("Face Water Surface", data=np.ones((T, FACES), dtype="<i4"))
+        _write_fixed_str_attr(ds.id, b"Location", b"Faces")
+
+    for label, fn in (
+        ("bad_rows_attr", _bad_rows_attr),
+        ("bad_cols_attr", _bad_cols_attr),
+        ("str_time", _str_time),
+        ("float_faces", _float_faces),
+        ("str_cells", _str_cells),
+        ("int_series", _int_series),
+    ):
+        s = _make_ras_hdf(tmp_path / f"f5_{label}.hdf", extra_setup=fn)
+        assert engine.plan_leave_out(s)["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT", label
+        with pytest.raises(engine.HdfLeaveOutError) as e:
+            engine.leave_out(s, tmp_path / f"f5_{label}_out.hdf", allow_unproven=True)
+        assert e.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT", label
+        assert checker.check(s, s), f"checker did not flag {label}"
+
+
+def test_finding6_strict_release_version_and_bool_allow_unproven(tmp_path: Path) -> None:
+    """Finding 6: prerelease File Version strings refused; allow_unproven must be strict bool."""
+    for bad_ver in (
+        "HEC-RAS 6.6 Beta1",
+        "HEC-RAS 6.6 RC2",
+        "HEC-RAS 6.6 Preview_2",
+        "HEC-RAS 6.6",
+        "HEC-RAS 6.6 September 2024 Extra",
+    ):
+        tag = bad_ver.replace(" ", "_")
+        src = _make_ras_hdf(tmp_path / f"ver_{tag}.hdf", file_version=bad_ver)
+        plan = engine.plan_leave_out(src)
+        assert plan["must_stay_full"] is True, bad_ver
+        assert plan["reason_code"] == "HDF_SLIM_UNSUPPORTED_VERSION", bad_ver
+        with pytest.raises(engine.HdfLeaveOutError) as exc:
+            engine.leave_out(src, tmp_path / f"out_{tag}.hdf", allow_unproven=True)
+        assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_VERSION", bad_ver
+        assert any("File Version" in f for f in checker.check(src, src)), bad_ver
+
+    src_ok = _make_ras_hdf(tmp_path / "ok66.hdf")
+    for bad_flag in ("False", "True", 1, 0, None):
+        with pytest.raises(engine.HdfLeaveOutError) as exc:
+            engine.leave_out(src_ok, tmp_path / "out_flag.hdf", allow_unproven=bad_flag)  # type: ignore[arg-type]
+        assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", repr(bad_flag)
+        assert not (tmp_path / "out_flag.hdf").exists()
+
+
+def test_finding7_unwritable_manifest_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 7: if manifest cannot be written (existing read-only or write OSError), nothing is published."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    out = tmp_path / "out.hdf"
+    man = tmp_path / "readonly_man.json"
+    man.write_text("keep", encoding="utf-8")
+    os.chmod(man, stat.S_IREAD)
+    try:
+        with pytest.raises(engine.HdfLeaveOutError) as exc:
+            engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
+        assert exc.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
+        assert not out.exists()
+        assert not out.with_name(out.name + ".partial").exists()
+        assert not out.with_name(out.name + ".working").exists()
+        assert man.read_text(encoding="utf-8") == "keep"
+    finally:
+        os.chmod(man, stat.S_IREAD | stat.S_IWRITE)
+
+    # Also test manifest write OSError when manifest_path does not exist yet -> HDF is NOT published
+    out2 = tmp_path / "out2.hdf"
+    man2 = tmp_path / "fail_write_man.json"
+
+    def _fail_write_manifest(path: Path, data: bytes, label: str) -> None:
+        raise PermissionError("simulated unwritable manifest")
+
+    monkeypatch.setattr(engine, "_write_exclusive_bytes", _fail_write_manifest)
+    with pytest.raises(engine.HdfLeaveOutError) as exc2:
+        engine.leave_out(src, out2, manifest_path=man2, allow_unproven=True)
+    assert exc2.value.reason_code == "HDF_SLIM_IO_ERROR"
+    assert not out2.exists()
+    assert not man2.exists()
+    assert not out2.with_name(out2.name + ".partial").exists()
+    assert not out2.with_name(out2.name + ".working").exists()
+
+
+def test_finding7_interrupt_right_after_partial_claim_and_after_real_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 7: interrupt right after partial claim deletes partial; after real publish keeps output."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+
+    # 1. Interrupt immediately after claiming <output>.partial
+    out1 = tmp_path / "out1.hdf"
+    orig_claim = engine._claim_exclusive_file
+    calls = {"n": 0}
+
+    def _interrupt_after_first_claim(path: Path, label: str) -> None:
+        orig_claim(path, label)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            assert path.exists()
+            raise KeyboardInterrupt("interrupt right after partial claim")
+
+    monkeypatch.setattr(engine, "_claim_exclusive_file", _interrupt_after_first_claim)
+    with pytest.raises(KeyboardInterrupt):
+        engine.leave_out(src, out1, allow_unproven=True)
+    assert not out1.exists()
+    assert not out1.with_name(out1.name + ".partial").exists()
+    monkeypatch.setattr(engine, "_claim_exclusive_file", orig_claim)
+
+    # 2. Interrupt right after real _copy_to_working (not instead of it)
+    out2 = tmp_path / "out2.hdf"
+    orig_copy = engine._copy_to_working
+
+    def _interrupt_after_real_copy(*args: Any, **kwargs: Any) -> Any:
+        orig_copy(*args, **kwargs)
+        assert Path(args[1]).stat().st_size == src.stat().st_size
+        raise KeyboardInterrupt("interrupt after real copy")
+
+    monkeypatch.setattr(engine, "_copy_to_working", _interrupt_after_real_copy)
+    with pytest.raises(KeyboardInterrupt):
+        engine.leave_out(src, out2, allow_unproven=True)
+    assert not out2.exists()
+    assert not out2.with_name(out2.name + ".partial").exists()
+    assert not out2.with_name(out2.name + ".working").exists()
+    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
+
+    # 3. Interrupt right after real _publish_exclusive rename -> finished checked file kept and reported
+    out3 = tmp_path / "out3.hdf"
+    orig_pub = engine._publish_exclusive
+
+    def _interrupt_after_real_publish(partial: Path, target: Path) -> None:
+        orig_pub(partial, target)
+        assert target.is_file()
+        raise KeyboardInterrupt("interrupt after real publish")
+
+    monkeypatch.setattr(engine, "_publish_exclusive", _interrupt_after_real_publish)
+    with pytest.raises(KeyboardInterrupt):
+        engine.leave_out(src, out3, allow_unproven=True)
+    err_text = capsys.readouterr().err
+    assert out3.is_file()
+    assert not out3.with_name(out3.name + ".partial").exists()
+    assert checker.check(src, out3) == []
+    assert out3.name in err_text and "kept" in err_text.lower()
+
+
+def test_finding8_dedicated_single_property_checks_in_checker(tmp_path: Path) -> None:
+    """Finding 8: one isolated test per comparison (hard-link swap, link_creation_order, link order, attr order, fill value)."""
+    # 1. Hard-link identity swap with identical rc=2 on both objects and identical data
+    def _add_two_pairs(h: h5py.File) -> None:
+        g = h.create_group("Pairs")
+        d1 = g.create_dataset("A1", data=np.array([1, 2, 3], dtype="<i4"))
+        g["A2"] = d1
+        d2 = g.create_dataset("B1", data=np.array([1, 2, 3], dtype="<i4"))
+        g["B2"] = d2
+
+    s_swap = _make_ras_hdf(tmp_path / "swap_s.hdf", extra_setup=_add_two_pairs)
+    o_swap = tmp_path / "swap_o.hdf"
+    engine.leave_out(s_swap, o_swap, allow_unproven=True)
+    with h5py.File(o_swap, "r+") as h:
+        g = h["Pairs"]
+        del g["A2"]
+        del g["B2"]
+        g["A2"] = g["B1"]
+        g["B2"] = g["A1"]
+    assert any("hard-link identity" in f for f in checker.check(s_swap, o_swap))
+
+    # 2. Group link_creation_order flag changed ONLY (children already alphabetical ['a', 'b'])
+    def _add_alpha_tracked(h: h5py.File) -> None:
+        g = h.create_group("AlphaTracked", track_order=True)
+        g.create_dataset("a", data=np.int32(1))
+        g.create_dataset("b", data=np.int32(2))
+
+    s_flag = _make_ras_hdf(tmp_path / "flag_s.hdf", extra_setup=_add_alpha_tracked)
+    o_flag = tmp_path / "flag_o.hdf"
+    engine.leave_out(s_flag, o_flag, allow_unproven=True)
+    with h5py.File(o_flag, "r+") as h:
+        del h["AlphaTracked"]
+        g = h.create_group("AlphaTracked", track_order=False)
+        g.create_dataset("a", data=np.int32(1))
+        g.create_dataset("b", data=np.int32(2))
+    assert any("link_creation_order" in f for f in checker.check(s_flag, o_flag))
+
+    # 3. Tracked link order swapped ONLY (both files track_order=True, same names)
+    def _add_link_order(h: h5py.File) -> None:
+        g = h.create_group("OrdLinks", track_order=True)
+        g.create_dataset("z_child", data=np.int32(1))
+        g.create_dataset("a_child", data=np.int32(2))
+
+    s_lo = _make_ras_hdf(tmp_path / "lo_s.hdf", extra_setup=_add_link_order)
+    o_lo = tmp_path / "lo_o.hdf"
+    engine.leave_out(s_lo, o_lo, allow_unproven=True)
+    with h5py.File(o_lo, "r+") as h:
+        del h["OrdLinks"]
+        g = h.create_group("OrdLinks", track_order=True)
+        g.create_dataset("a_child", data=np.int32(2))
+        g.create_dataset("z_child", data=np.int32(1))
+    assert any("tracked link creation order" in f for f in checker.check(s_lo, o_lo))
+
+    # 4. Tracked attribute order swapped ONLY (both files track_order=True, same attrs)
+    def _add_attr_order(h: h5py.File) -> None:
+        g = h.create_group("OrdAttrs", track_order=True)
+        g.attrs["z_attr"] = np.int32(1)
+        g.attrs["a_attr"] = np.int32(2)
+
+    s_ao = _make_ras_hdf(tmp_path / "ao_s.hdf", extra_setup=_add_attr_order)
+    o_ao = tmp_path / "ao_o.hdf"
+    engine.leave_out(s_ao, o_ao, allow_unproven=True)
+    with h5py.File(o_ao, "r+") as h:
+        del h["OrdAttrs"]
+        g = h.create_group("OrdAttrs", track_order=True)
+        g.attrs["a_attr"] = np.int32(2)
+        g.attrs["z_attr"] = np.int32(1)
+    assert any("tracked attribute creation order" in f for f in checker.check(s_ao, o_ao))
+
+    # 5. Standard float32 fill value changed ONLY
+    def _add_fill(h: h5py.File) -> None:
+        ds = h.create_dataset("Plan Data/WithFill", shape=(4,), dtype="<f4", fillvalue=-1.0)
+        ds[:] = [1.0, 2.0, 3.0, 4.0]
+
+    s_fv = _make_ras_hdf(tmp_path / "fv_s.hdf", extra_setup=_add_fill)
+    o_fv = tmp_path / "fv_o.hdf"
+    engine.leave_out(s_fv, o_fv, allow_unproven=True)
+    with h5py.File(o_fv, "r+") as h:
+        del h["Plan Data/WithFill"]
+        ds = h.create_dataset("Plan Data/WithFill", shape=(4,), dtype="<f4", fillvalue=-2.0)
+        ds[:] = [1.0, 2.0, 3.0, 4.0]
+    assert any("WithFill" in f and ("fill value" in f or "DCPL" in f) for f in checker.check(s_fv, o_fv))
+
+
+def test_finding8_checker_handles_object_kind_swap_and_refuses_disallowed_features(tmp_path: Path) -> None:
+    """Finding 8: dataset<->group swap returns finding (no AttributeError); checker refuses filter 32005 etc."""
+    src = _make_ras_hdf(tmp_path / "kind_s.hdf")
+    out = tmp_path / "kind_o.hdf"
+    engine.leave_out(src, out, allow_unproven=True)
+
+    # Replace a dataset with a group
+    out_d2g = tmp_path / "kind_d2g.hdf"
+    out_d2g.write_bytes(out.read_bytes())
+    with h5py.File(out_d2g, "r+") as h:
+        del h["Plan Data/ScalarFlag"]
+        h.create_group("Plan Data/ScalarFlag")
+    findings1 = checker.check(src, out_d2g)
+    assert any("ScalarFlag" in f and "object type differs" in f for f in findings1)
+
+    # Replace a group with a dataset
+    out_g2d = tmp_path / "kind_g2d.hdf"
+    out_g2d.write_bytes(out.read_bytes())
+    with h5py.File(out_g2d, "r+") as h:
+        del h["Plan Data"]
+        h.create_dataset("Plan Data", data=np.int32(1))
+    findings2 = checker.check(src, out_g2d)
+    assert any("Plan Data" in f and "object type differs" in f for f in findings2)
+
+    # Checker itself refuses unavailable filter 32005, vlen, ref, external storage, and soft links
+    def _add_uf(h: h5py.File) -> None:
+        dcpl = h5p.create(h5p.DATASET_CREATE)
+        dcpl.set_chunk((4,))
+        dcpl.set_filter(32005, h5z.FLAG_OPTIONAL, (1,))
+        ds = h5d.create(h.id, b"Plan Data/UF", h5t.NATIVE_INT32, h5s.create_simple((4,)), dcpl=dcpl)
+        ds.write_direct_chunk((0,), b"\x01\x02\x03\x04" * 4, filter_mask=0)
+        ds.close()
+
+    uf_file = _make_ras_hdf(tmp_path / "uf.hdf", extra_setup=_add_uf)
+    assert any("filter" in f.lower() for f in checker.check(uf_file, uf_file))
+
+    def _add_vlen(h: h5py.File) -> None:
+        h.create_dataset("Plan Data/VL", data=np.array([b"a", b"bc"], dtype=h5py.string_dtype("utf-8")))
+
+    vl_file = _make_ras_hdf(tmp_path / "vl.hdf", extra_setup=_add_vlen)
+    assert any("variable-length" in f.lower() for f in checker.check(vl_file, vl_file))
+
+    def _add_ref(h: h5py.File) -> None:
+        h.create_dataset("Plan Data/Ref", data=h["Plan Data/ScalarFlag"].ref, dtype=h5py.ref_dtype)
+
+    ref_file = _make_ras_hdf(tmp_path / "ref.hdf", extra_setup=_add_ref)
+    assert any("reference" in f.lower() for f in checker.check(ref_file, ref_file))
+
+    ext_bin = tmp_path / "chk_ext.bin"
+    ext_bin.write_bytes(b"\x00" * 16)
+
+    def _add_ext(h: h5py.File) -> None:
+        h.create_dataset("Plan Data/Ext", shape=(4,), dtype="<i4", external=[(ext_bin.name, 0, 16)])
+
+    ext_file = _make_ras_hdf(tmp_path / "ext.hdf", extra_setup=_add_ext)
+    assert any("external storage" in f.lower() for f in checker.check(ext_file, ext_file))
+
+    def _add_soft(h: h5py.File) -> None:
+        h["Plan Data/SLink"] = h5py.SoftLink("/Plan Data/ScalarFlag")
+
+    soft_file = _make_ras_hdf(tmp_path / "soft.hdf", extra_setup=_add_soft)
+    assert any("non-hard link" in f.lower() for f in checker.check(soft_file, soft_file))
+
+
+def test_finding9_malformed_inputs_return_coded_refusals_in_plan_and_leave_out(tmp_path: Path) -> None:
+    """Finding 9: bad table, 0xff area name, 3-byte series, output '.', and array/opaque fill values."""
+    src = _make_ras_hdf(tmp_path / "base.hdf")
+
+    # 1. Table missing dimension_sources -> HDF_SLIM_INPUT_INVALID (no KeyError)
+    bad_tbl = tmp_path / "bad_table.json"
+    bad_tbl.write_text(
+        json.dumps({"schema": engine.TABLE_SCHEMA, "table_version": 1, "series_root": SERIES_ROOT, "versions": {"6.6": {"state": "unproven", "series": []}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(engine.HdfLeaveOutError) as e1:
+        engine.plan_leave_out(src, table_path=bad_tbl)
+    assert e1.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+    with pytest.raises(engine.HdfLeaveOutError) as e1b:
+        engine.leave_out(src, tmp_path / "out1.hdf", allow_unproven=True, table_path=bad_tbl)
+    assert e1b.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+    assert any("table" in f.lower() for f in checker.check(src, src, table_path=bad_tbl))
+
+    # 2. Area name with byte 0xff -> HDF_SLIM_UNSUPPORTED_LAYOUT (no UnicodeEncodeError)
+    def _add_bad_utf8_area(h: h5py.File) -> None:
+        sr = h5g.open(h.id, SERIES_ROOT.encode("ascii"))
+        ag = h5g.create(sr, b"Area_\xff")
+        ds = h5d.create(ag, b"Face Water Surface", h5t.NATIVE_FLOAT, h5s.create_simple((T, FACES)))
+        _write_fixed_str_attr(ds, b"Location", b"Faces")
+        ds.close()
+        ag.close()
+        sr.close()
+
+    src_ff = _make_ras_hdf(tmp_path / "bad_utf8.hdf", extra_setup=_add_bad_utf8_area)
+    p_ff = engine.plan_leave_out(src_ff)
+    assert p_ff["must_stay_full"] is True and p_ff["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    with pytest.raises(engine.HdfLeaveOutError) as e2:
+        engine.leave_out(src_ff, tmp_path / "out_ff.hdf", allow_unproven=True)
+    assert e2.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert any("utf-8" in f.lower() for f in checker.check(src_ff, src_ff))
+
+    # 3. Listed series of a 3-byte integer type -> HDF_SLIM_UNSUPPORTED_LAYOUT (no TypeError)
+    def _add_i24_series(h: h5py.File) -> None:
+        del h[f"{SERIES_ROOT}/Area A/Face Water Surface"]
+        t3 = h5t.STD_I32LE.copy()
+        t3.set_size(3)
+        ag = h5g.open(h.id, f"{SERIES_ROOT}/Area A".encode("ascii"))
+        ds = h5d.create(ag, b"Face Water Surface", t3, h5s.create_simple((T, FACES)))
+        _write_fixed_str_attr(ds, b"Location", b"Faces")
+        ds.close()
+        ag.close()
+
+    src_i24 = _make_ras_hdf(tmp_path / "i24_series.hdf", extra_setup=_add_i24_series)
+    p_i24 = engine.plan_leave_out(src_i24)
+    assert p_i24["must_stay_full"] is True and p_i24["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    with pytest.raises(engine.HdfLeaveOutError) as e3:
+        engine.leave_out(src_i24, tmp_path / "out_i24.hdf", allow_unproven=True)
+    assert e3.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+
+    # 4. Output '.' -> HDF_SLIM_INPUT_INVALID (no ValueError) in API and CLI
+    with pytest.raises(engine.HdfLeaveOutError) as e4:
+        engine.leave_out(src, Path("."), allow_unproven=True)
+    assert e4.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+    assert engine.main([str(src), ".", "--allow-unproven"]) == 2
+
+
+def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sibling edge cases: len-1 Location, reserved names, non-bool hash_source, partial tamper, rollback."""
+    # 1. Location as 1D length-1 fixed string is accepted (per HdfResultsMesh.py); length-2 is refused
+    def _loc_len1(h: h5py.File) -> None:
+        ds_id = h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id
+        h5a.delete(ds_id, b"Location")
+        tid = h5t.C_S1.copy()
+        tid.set_size(5)
+        tid.set_strpad(h5t.STR_NULLPAD)
+        sid = h5s.create_simple((1,))
+        aid = h5a.create(ds_id, b"Location", tid, sid)
+        aid.write(np.frombuffer(b"Faces", dtype=np.uint8), mtype=tid)
+        aid.close()
+
+    s_len1 = _make_ras_hdf(tmp_path / "loc1.hdf", extra_setup=_loc_len1)
+    o_len1 = tmp_path / "loc1_out.hdf"
+    assert engine.leave_out(s_len1, o_len1, allow_unproven=True)["status"] == "completed"
+    assert checker.check(s_len1, o_len1) == []
+
+    def _loc_len2(h: h5py.File) -> None:
+        ds_id = h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id
+        h5a.delete(ds_id, b"Location")
+        tid = h5t.C_S1.copy()
+        tid.set_size(5)
+        tid.set_strpad(h5t.STR_NULLPAD)
+        sid = h5s.create_simple((2,))
+        aid = h5a.create(ds_id, b"Location", tid, sid)
+        aid.write(np.frombuffer(b"FacesFaces", dtype=np.uint8), mtype=tid)
+        aid.close()
+
+    s_len2 = _make_ras_hdf(tmp_path / "loc2.hdf", extra_setup=_loc_len2)
+    assert engine.plan_leave_out(s_len2)["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+
+    # 2. Reserved Windows device names & non-bool hash_source refused with HDF_SLIM_INPUT_INVALID
+    src = _make_ras_hdf(tmp_path / "audit_src.hdf")
+    for bad in ("NUL.hdf", "CON.json"):
+        with pytest.raises(engine.HdfLeaveOutError) as e_res:
+            engine.leave_out(src, tmp_path / bad, allow_unproven=True)
+        assert e_res.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+    with pytest.raises(engine.HdfLeaveOutError) as e_hs:
+        engine.leave_out(src, tmp_path / "hs.hdf", allow_unproven=True, hash_source="False")  # type: ignore[arg-type]
+    assert e_hs.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+
+    # 3. Partial modified during independent check -> refused with HDF_SLIM_VERIFY_FAILED
+    orig_chk = engine._run_independent_check
+
+    def _tamper_partial(s: Path, p: Path, tp: Any) -> list[str]:
+        res = orig_chk(s, p, tp)
+        with open(p, "ab") as fh:
+            fh.write(b"\x00")
+        return res
+
+    monkeypatch.setattr(engine, "_run_independent_check", _tamper_partial)
+    out_tp = tmp_path / "tamper_out.hdf"
+    with pytest.raises(engine.HdfLeaveOutError) as e_tp:
+        engine.leave_out(src, out_tp, allow_unproven=True)
+    assert e_tp.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert not out_tp.exists()
+    assert not out_tp.with_name(out_tp.name + ".partial").exists()
+    monkeypatch.setattr(engine, "_run_independent_check", orig_chk)
+
+    # 4. Manifest published then HDF publish hits FileExistsError -> manifest rolled back too
+    out_rb = tmp_path / "rb_out.hdf"
+    man_rb = tmp_path / "rb_man.json"
+    orig_pub = engine._publish_exclusive
+
+    def _race_second_publish(partial: Path, target: Path) -> None:
+        if target == out_rb:
+            out_rb.write_bytes(b"raced")
+        orig_pub(partial, target)
+
+    monkeypatch.setattr(engine, "_publish_exclusive", _race_second_publish)
+    with pytest.raises(engine.HdfLeaveOutError) as e_rb:
+        engine.leave_out(src, out_rb, manifest_path=man_rb, allow_unproven=True)
+    assert e_rb.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
+    assert out_rb.read_bytes() == b"raced"
+    assert not man_rb.exists()
+    assert not out_rb.with_name(out_rb.name + ".partial").exists()
+    assert not man_rb.with_name(man_rb.name + ".partial").exists()

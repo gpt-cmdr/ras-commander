@@ -5,10 +5,11 @@ importing the writer or receiving any omission list from it. Derives allowed
 omissions solely from the original file and ``_hdf_leave_out_table.json``, then
 checks file creation properties, graph structure, hard-link equivalence classes
 (both directions), reference counts, object comments, group/dataset creation
-properties, tracked link/attribute order, exact encoded datatypes and dataspaces,
-committed datatype identity, exact attribute raw bytes, allocated chunk sets with
-raw bytes and filter masks, and bounded-memory streaming of contiguous/compact/scalar
-bytes (< 200 MB).
+properties (including full ``PropDCID.equal`` checks for fill values), tracked
+link/attribute order, exact encoded datatypes and dataspaces, committed datatype
+identity, exact attribute raw bytes, allocated chunk sets with raw bytes and
+filter masks, and bounded-memory streaming of contiguous/compact/scalar bytes
+(< 200 MB).
 
 Standalone CLI (stdlib, h5py, numpy only)::
 
@@ -30,7 +31,7 @@ from typing import Any
 
 import h5py
 import numpy as np
-from h5py import h5, h5a, h5d, h5g, h5l, h5o, h5p, h5s, h5t
+from h5py import h5, h5a, h5d, h5g, h5l, h5o, h5p, h5s, h5t, h5z
 
 HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
 TABLE_SCHEMA = "ras-commander-hdf-leave-out-table/v1"
@@ -41,20 +42,53 @@ TABLE_FILENAME = "_hdf_leave_out_table.json"
 MAX_READ_BUFFER_BYTES = 32 << 20  # 32 MiB per file (~64 MiB total, well below 200 MB)
 MAX_FINDINGS = 500
 _HADDR_UNDEF = (1 << 64) - 1
-_VERSION_RE = re.compile(r"^HEC-RAS\s+(\d+(?:\.\d+)+)(?:\s+(.*))?$")
-_PRERELEASE_RE = re.compile(r"\b(alpha|beta|rc|dev|preview|test)\b", re.IGNORECASE)
+_MONTHS = (
+    "January|February|March|April|May|June|"
+    "July|August|September|October|November|December"
+)
+_VERSION_RE = re.compile(rf"^HEC-RAS (\d+(?:\.\d+)+) ({_MONTHS}) (\d{{4}})$")
+_VALID_ROW_LABELS = frozenset({"times", "time", "time steps", "timesteps"})
+_VALID_COL_LABELS = {
+    "cells": frozenset({"cells", "cell"}),
+    "faces": frozenset({"faces", "face"}),
+}
+_LEGACY_NO_LOCATION_SERIES = frozenset(
+    {"Depth", "Water Surface", "Face Velocity", "Face Shear Stress", "Face Area", "Face Manning's n"}
+)
 
 
 def load_table(table_path: str | Path | None = None) -> dict[str, Any]:
-    """Load and check the leave-out table JSON."""
+    """Load and check the leave-out table JSON structure."""
     path = Path(table_path) if table_path is not None else Path(__file__).with_name(TABLE_FILENAME)
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema") != TABLE_SCHEMA:
         raise ValueError(f"Unsupported leave-out table schema in {path.name}")
     if type(data.get("table_version")) is not int or data["table_version"] < 1:
         raise ValueError(f"Invalid table_version in {path.name}")
-    if not isinstance(data.get("series_root"), str) or not isinstance(data.get("versions"), dict):
-        raise ValueError(f"Malformed table structure in {path.name}")
+    if not isinstance(data.get("series_root"), str) or not data["series_root"].strip("/"):
+        raise ValueError(f"Invalid series_root in {path.name}")
+    dims = data.get("dimension_sources")
+    if not isinstance(dims, dict) or not all(
+        isinstance(dims.get(k), str) and dims[k].strip("/") for k in ("rows", "cells", "faces")
+    ):
+        raise ValueError(f"Missing or malformed dimension_sources in {path.name}")
+    versions = data.get("versions")
+    if not isinstance(versions, dict):
+        raise ValueError(f"Malformed versions mapping in {path.name}")
+    for ver_key, entry in versions.items():
+        if not isinstance(ver_key, str) or not isinstance(entry, dict):
+            raise ValueError(f"Malformed version entry {ver_key!r} in {path.name}")
+        if entry.get("state") not in ("proven", "unproven"):
+            raise ValueError(f"Invalid state for version {ver_key!r} in {path.name}")
+        series = entry.get("series")
+        if not isinstance(series, list) or not all(
+            isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and bool(item["name"])
+            and item.get("columns") in ("cells", "faces")
+            for item in series
+        ):
+            raise ValueError(f"Malformed series list for version {ver_key!r} in {path.name}")
     return data
 
 
@@ -66,7 +100,7 @@ def _add(findings: list[str], message: str) -> None:
 def _fmt_path(parts: tuple[bytes, ...]) -> str:
     if not parts:
         return "/"
-    return "/" + "/".join(p.decode("utf-8", errors="surrogateescape") for p in parts)
+    return "/" + "/".join(p.decode("utf-8", errors="replace") for p in parts)
 
 
 def _has_hdf5_signature_at_zero(path: Path) -> bool:
@@ -77,6 +111,13 @@ def _has_hdf5_signature_at_zero(path: Path) -> bool:
 def _obj_addr(oid: Any) -> int | None:
     addr = int(h5o.get_info(oid).addr)
     return None if addr in (0, _HADDR_UNDEF) else addr
+
+
+def _safe_numpy_dtype(tid: h5t.TypeID) -> np.dtype[Any] | None:
+    try:
+        return tid.dtype
+    except (TypeError, ValueError):
+        return None
 
 
 def _find_vlen_or_ref(tid: h5t.TypeID) -> str | None:
@@ -157,14 +198,19 @@ def _read_attr_raw(oid: Any, name: bytes) -> tuple[bytes, bytes, bytes, int, boo
         return t_enc, s_enc, raw, int(ai.cset), committed, ct_addr, vlen_reason
 
 
-def _read_scalar_fixed_str(oid: Any, name: bytes) -> tuple[str | None, str | None]:
+def _read_single_fixed_str(oid: Any, name: bytes, *, allow_len1_array: bool = False) -> tuple[str | None, str | None]:
     if not h5a.exists(oid, name):
         return None, "missing"
     with closing(h5a.open(oid, name)) as aid, closing(aid.get_type()) as tid, closing(aid.get_space()) as sid:
         if tid.get_class() != h5t.STRING or tid.is_variable_str():
             return None, "not a fixed-length string"
-        if sid.get_simple_extent_type() != h5s.SCALAR:
-            return None, "not scalar"
+        stype = sid.get_simple_extent_type()
+        if stype == h5s.SCALAR:
+            pass
+        elif allow_len1_array and stype == h5s.SIMPLE and sid.get_simple_extent_dims() == (1,):
+            pass
+        else:
+            return None, "not a single text value"
         buf = np.empty(int(tid.get_size()), dtype=np.uint8)
         aid.read(buf, mtype=tid)
         raw = buf.tobytes()
@@ -172,26 +218,25 @@ def _read_scalar_fixed_str(oid: Any, name: bytes) -> tuple[str | None, str | Non
             nul = raw.find(b"\x00")
             if nul != -1:
                 raw = raw[:nul]
+        elif tid.get_strpad() == h5t.STR_SPACEPAD:
+            raw = raw.rstrip(b" ")
         else:
             raw = raw.rstrip(b"\x00")
         try:
             return raw.decode("utf-8"), None
         except UnicodeDecodeError:
-            return raw.decode("latin-1"), None
+            return None, "not valid UTF-8"
 
 
 def _parse_file_version(root_gid: h5g.GroupID) -> tuple[str | None, str | None]:
-    text, err = _read_scalar_fixed_str(root_gid, b"File Version")
+    text, err = _read_single_fixed_str(root_gid, b"File Version")
     if err is not None or text is None:
         return None, f"root attribute 'File Version' is {err}"
     cleaned = text.strip()
     m = _VERSION_RE.match(cleaned)
     if m is None:
-        return None, f"root attribute 'File Version' ({cleaned!r}) does not match 'HEC-RAS <version>'"
-    ver, tail = m.group(1), (m.group(2) or "").strip()
-    if tail and _PRERELEASE_RE.search(tail):
-        return f"{ver} {tail}", None
-    return ver, None
+        return None, f"root attribute 'File Version' ({cleaned!r}) does not match 'HEC-RAS <version> <Month> <YYYY>'"
+    return m.group(1), None
 
 
 def _read_expected_rows(root_gid: h5g.GroupID, rows_path: str) -> tuple[int | None, str | None]:
@@ -202,32 +247,44 @@ def _read_expected_rows(root_gid: h5g.GroupID, rows_path: str) -> tuple[int | No
     with closing(oid):
         if h5o.get_info(oid).type != h5o.TYPE_DATASET:
             return None, f"original /{rows_path}: Time path is not a dataset"
-        with closing(oid.get_space()) as sid:
+        with closing(oid.get_space()) as sid, closing(oid.get_type()) as tid:
             if sid.get_simple_extent_type() != h5s.SIMPLE:
                 return None, f"original /{rows_path}: Time dataset is not 1D"
             dims = sid.get_simple_extent_dims()
             if len(dims) != 1 or dims[0] < 1:
                 return None, f"original /{rows_path}: Time shape {dims} invalid"
+            np_dt = _safe_numpy_dtype(tid)
+            if tid.get_class() not in (h5t.FLOAT, h5t.INTEGER) or np_dt is None or np_dt.kind not in "iuf":
+                return None, f"original /{rows_path}: Time dataset is not numeric"
             return int(dims[0]), None
 
 
-def _read_geom_count(root_gid: h5g.GroupID, template: str, area: str) -> int | None:
+def _read_geom_count(root_gid: h5g.GroupID, template: str, area: str, col_kind: str) -> tuple[int | None, str | None]:
     g_path = template.replace("{area}", area)
     oid = _open_by_parts(root_gid, tuple(p.encode("utf-8") for p in g_path.strip("/").split("/")))
     if oid is None:
-        return None
+        return None, f"geometry count for {col_kind!r} missing at /{g_path}"
     with closing(oid):
         if h5o.get_info(oid).type != h5o.TYPE_DATASET:
-            return None
-        with closing(oid.get_space()) as sid:
+            return None, f"/{g_path} is not a dataset"
+        with closing(oid.get_space()) as sid, closing(oid.get_type()) as tid:
             if sid.get_simple_extent_type() != h5s.SIMPLE:
-                return None
+                return None, f"/{g_path} is not a 2D geometry table"
             dims = sid.get_simple_extent_dims()
-            return int(dims[0]) if len(dims) == 2 and dims[1] == 2 and dims[0] >= 1 else None
+            if len(dims) != 2 or dims[1] != 2 or dims[0] < 1:
+                return None, f"/{g_path} has shape {dims}, expected (N, 2)"
+            np_dt = _safe_numpy_dtype(tid)
+            if col_kind == "faces":
+                if tid.get_class() != h5t.INTEGER or np_dt is None or np_dt.kind not in "iu":
+                    return None, f"/{g_path} must have an integer datatype"
+            else:
+                if tid.get_class() not in (h5t.FLOAT, h5t.INTEGER) or np_dt is None or np_dt.kind not in "iuf":
+                    return None, f"/{g_path} must have a numeric datatype"
+            return int(dims[0]), None
 
 
 def _check_single_file_safety(h: h5py.File, label: str, findings: list[str]) -> bool:
-    """Walk one file by object address (3-color DFS) to catch cycles, bad links, vlen/ref, storage."""
+    """Walk one file by object address (3-color DFS) to catch cycles, bad links, vlen/ref, storage, filters."""
     ok = True
     with closing(h5g.open(h.id, b"/")) as root_gid:
         root_addr = _obj_addr(root_gid)
@@ -238,12 +295,23 @@ def _check_single_file_safety(h: h5py.File, label: str, findings: list[str]) -> 
         black: set[int] = set()
 
         def _check_attrs(oid: Any, path_str: str) -> None:
+            nonlocal ok
             for i in range(h5a.get_num_attrs(oid)):
                 with closing(h5a.open(oid, index=i, index_type=h5.INDEX_NAME, order=h5.ITER_INC)) as aid:
-                    aname = aid.get_name().decode("utf-8", errors="surrogateescape")
+                    aname_b = aid.get_name()
+                    try:
+                        aname = aname_b.decode("utf-8")
+                    except UnicodeDecodeError:
+                        ok = False
+                        _add(findings, f"{label} {path_str}: attribute name {aname_b!r} is not valid UTF-8")
+                        aname = aname_b.decode("utf-8", errors="replace")
+                    if b"\x00" in aname_b:
+                        ok = False
+                        _add(findings, f"{label} {path_str}: attribute name {aname_b!r} contains NUL byte")
                     with closing(aid.get_type()) as tid:
                         reason = _find_vlen_or_ref(tid)
                         if reason is not None:
+                            ok = False
                             _add(findings, f"{label} {path_str} @{aname}: {reason}")
 
         def _dfs(gid: h5g.GroupID, addr: int, parts: tuple[bytes, ...]) -> None:
@@ -255,6 +323,16 @@ def _check_single_file_safety(h: h5py.File, label: str, findings: list[str]) -> 
             for name_b, ltype, _ in _list_links(gid, link_ord):
                 c_parts = parts + (name_b,)
                 c_str = _fmt_path(c_parts)
+                try:
+                    name_b.decode("utf-8")
+                except UnicodeDecodeError:
+                    ok = False
+                    _add(findings, f"{label} {c_str}: link name {name_b!r} is not valid UTF-8")
+                    continue
+                if b"/" in name_b or b"\x00" in name_b:
+                    ok = False
+                    _add(findings, f"{label} {c_str}: link name {name_b!r} contains '/' or NUL")
+                    continue
                 if ltype != h5l.TYPE_HARD:
                     ok = False
                     _add(findings, f"{label} {c_str}: non-hard link (type {ltype})")
@@ -280,18 +358,29 @@ def _check_single_file_safety(h: h5py.File, label: str, findings: list[str]) -> 
                             with closing(oid.get_type()) as tid:
                                 reason = _find_vlen_or_ref(tid)
                                 if reason is not None:
+                                    ok = False
                                     _add(findings, f"{label} {c_str}: {reason}")
                             with closing(oid.get_create_plist()) as dcpl:
                                 if dcpl.get_external_count() > 0:
+                                    ok = False
                                     _add(findings, f"{label} {c_str}: external storage unsupported")
                                 if dcpl.get_layout() == h5d.VIRTUAL:
+                                    ok = False
                                     _add(findings, f"{label} {c_str}: virtual dataset unsupported")
+                                nfilters = int(dcpl.get_nfilters())
+                                if nfilters > 0:
+                                    if not dcpl.all_filters_avail() or any(
+                                        not h5z.filter_avail(dcpl.get_filter(fi)[0]) for fi in range(nfilters)
+                                    ):
+                                        ok = False
+                                        _add(findings, f"{label} {c_str}: dataset uses an unavailable HDF5 filter")
                     elif info.type == h5o.TYPE_NAMED_DATATYPE:
                         if c_addr not in black:
                             black.add(c_addr)
                             _check_attrs(oid, c_str)
                             reason = _find_vlen_or_ref(oid)
                             if reason is not None:
+                                ok = False
                                 _add(findings, f"{label} {c_str}: committed datatype has {reason}")
                     else:
                         ok = False
@@ -343,7 +432,7 @@ def _determine_allowed_omissions(
             for child_b, ltype, _ in _list_links(sr_oid, sr_lord):
                 if ltype != h5l.TYPE_HARD:
                     continue
-                area = child_b.decode("utf-8", errors="surrogateescape")
+                area = child_b.decode("utf-8")
                 with closing(h5o.open(sr_oid, child_b)) as area_oid:
                     if h5o.get_info(area_oid).type != h5o.TYPE_GROUP:
                         if area in listed_map:
@@ -357,11 +446,11 @@ def _determine_allowed_omissions(
                         seen_area_addrs.add(area_addr)
                     with closing(area_oid.get_create_plist()) as ag_gcpl:
                         ag_lord = int(ag_gcpl.get_link_creation_order())
-                    geom_counts: dict[str, int | None] = {}
+                    geom_counts: dict[str, tuple[int | None, str | None]] = {}
                     for ser_b, sltype, _ in _list_links(area_oid, ag_lord):
                         if sltype != h5l.TYPE_HARD:
                             continue
-                        ser = ser_b.decode("utf-8", errors="surrogateescape")
+                        ser = ser_b.decode("utf-8")
                         if ser not in listed_map:
                             continue
                         col_kind = listed_map[ser]
@@ -375,30 +464,49 @@ def _determine_allowed_omissions(
                                 _add(findings, f"original {s_path}: listed series has {int(s_info.rc)} hard links (expected 1)")
                                 continue
                             if col_kind not in geom_counts:
-                                geom_counts[col_kind] = _read_geom_count(root_gid, dim_sources[col_kind], area)
-                            expected_cols = geom_counts[col_kind]
-                            if expected_cols is None:
-                                _add(findings, f"original {s_path}: geometry count for {col_kind!r} missing or invalid")
+                                geom_counts[col_kind] = _read_geom_count(root_gid, dim_sources[col_kind], area, col_kind)
+                            expected_cols, g_err = geom_counts[col_kind]
+                            if g_err is not None or expected_cols is None:
+                                _add(findings, f"original {s_path}: {g_err}")
                                 continue
                             with closing(s_oid.get_space()) as dsid, closing(s_oid.get_type()) as dtid:
                                 stype = dsid.get_simple_extent_type()
                                 ddims = dsid.get_simple_extent_dims() if stype == h5s.SIMPLE else ()
                                 tcls = dtid.get_class()
+                                np_dt = _safe_numpy_dtype(dtid)
                             if stype != h5s.SIMPLE or ddims != (expected_rows, expected_cols):
                                 _add(findings, f"original {s_path}: shape {ddims} != expected {(expected_rows, expected_cols)}")
                                 continue
-                            if tcls not in (h5t.FLOAT, h5t.INTEGER):
-                                _add(findings, f"original {s_path}: listed series datatype class {tcls} is not numeric")
+                            if tcls != h5t.FLOAT or np_dt is None or np_dt.kind != "f":
+                                _add(findings, f"original {s_path}: listed series must be a floating-point dataset")
                                 continue
-                            loc_text, loc_err = _read_scalar_fixed_str(s_oid, b"Location")
-                            if loc_err != "missing":
-                                if loc_err is not None or loc_text is None:
-                                    _add(findings, f"original {s_path}: Location attribute malformed ({loc_err})")
+
+                            loc_text, loc_err = _read_single_fixed_str(s_oid, b"Location", allow_len1_array=True)
+                            if loc_err == "missing":
+                                if version != "5.0.7" or ser not in _LEGACY_NO_LOCATION_SERIES:
+                                    _add(findings, f"original {s_path}: missing required Location attribute for HEC-RAS {version}")
                                     continue
-                                valid = ("Cells", "Cell") if col_kind == "cells" else ("Faces",)
-                                if loc_text.strip() not in valid:
-                                    _add(findings, f"original {s_path}: Location={loc_text.strip()!r} contradicts {col_kind!r}")
+                            elif loc_err is not None or loc_text is None:
+                                _add(findings, f"original {s_path}: Location attribute malformed ({loc_err})")
+                                continue
+                            else:
+                                valid_locs = ("Cells", "Cell") if col_kind == "cells" else ("Faces",)
+                                if loc_text not in valid_locs:
+                                    _add(findings, f"original {s_path}: Location={loc_text!r} contradicts {col_kind!r}")
                                     continue
+
+                            rows_text, rows_err = _read_single_fixed_str(s_oid, b"Rows", allow_len1_array=True)
+                            if rows_err != "missing":
+                                if rows_err is not None or rows_text is None or rows_text.strip().lower() not in _VALID_ROW_LABELS:
+                                    _add(findings, f"original {s_path}: Rows attribute ({rows_text!r}, {rows_err}) contradicts time axis")
+                                    continue
+
+                            cols_text, cols_err = _read_single_fixed_str(s_oid, b"Columns", allow_len1_array=True)
+                            if cols_err != "missing":
+                                if cols_err is not None or cols_text is None or cols_text.strip().lower() not in _VALID_COL_LABELS[col_kind]:
+                                    _add(findings, f"original {s_path}: Columns attribute ({cols_text!r}, {cols_err}) contradicts {col_kind!r}")
+                                    continue
+
                             s_addr = _obj_addr(s_oid)
                             if s_addr is not None:
                                 allowed_addrs.add(s_addr)
@@ -470,6 +578,8 @@ def _compare_marker_attr(
             nul = raw.find(b"\x00")
             if nul != -1:
                 raw = raw[:nul]
+        elif tid.get_strpad() == h5t.STR_SPACEPAD:
+            raw = raw.rstrip(b" ")
         else:
             raw = raw.rstrip(b"\x00")
     try:
@@ -506,15 +616,15 @@ def _compare_attrs(
     expected_o = s_names + [MARKER_ATTR_BYTES] if is_root else s_names
     s_set, o_set = set(expected_o), set(o_names)
     for m in sorted(s_set - o_set):
-        _add(findings, f"{path_str}: missing attribute {m.decode('utf-8', errors='surrogateescape')!r}")
+        _add(findings, f"{path_str}: missing attribute {m.decode('utf-8', errors='replace')!r}")
     for e in sorted(o_set - s_set):
-        _add(findings, f"{path_str}: unexpected attribute {e.decode('utf-8', errors='surrogateescape')!r}")
+        _add(findings, f"{path_str}: unexpected attribute {e.decode('utf-8', errors='replace')!r}")
     if (s_ao & h5p.CRT_ORDER_TRACKED) and (o_ao & h5p.CRT_ORDER_TRACKED) and s_set == o_set and expected_o != o_names:
         _add(findings, f"{path_str}: tracked attribute creation order differs")
     for name in s_names:
         if name not in o_set:
             continue
-        aname = name.decode("utf-8", errors="surrogateescape")
+        aname = name.decode("utf-8", errors="replace")
         s_te, s_se, s_raw, s_cset, s_com, s_cta, s_vr = _read_attr_raw(s_oid, name)
         o_te, o_se, o_raw, o_cset, o_com, o_cta, o_vr = _read_attr_raw(o_oid, name)
         if s_vr is not None or o_vr is not None:
@@ -542,7 +652,7 @@ def _fill_value_bytes(dcpl: h5p.PropDCID, tid: h5t.TypeID) -> tuple[int, bytes |
         arr = np.zeros((), dtype=tid.dtype)
         dcpl.get_fill_value(arr)
         return defined, arr.tobytes()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RuntimeError):
         return defined, None
 
 
@@ -570,6 +680,8 @@ def _compare_dcpl(
                     _add(findings, f"{path_str}: filter {i} differs ({sd.get_filter(i)!r} vs {od.get_filter(i)!r})")
         if _fill_value_bytes(sd, s_tid) != _fill_value_bytes(od, o_tid):
             _add(findings, f"{path_str}: fill value differs")
+        if not sd.equal(od):
+            _add(findings, f"{path_str}: dataset creation property list (DCPL) differs")
         for name, sv, ov in (
             ("fill_time", sd.get_fill_time(), od.get_fill_time()),
             ("alloc_time", sd.get_alloc_time(), od.get_alloc_time()),
@@ -712,6 +824,13 @@ def _compare_object(
                 _add(findings, f"{p_str}: encoded committed datatype differs")
             with closing(s_oid.get_create_plist()) as st, closing(o_oid.get_create_plist()) as ot:
                 s_ao, o_ao = int(st.get_attr_creation_order()), int(ot.get_attr_creation_order())
+                for name, sv, ov in (
+                    ("attr_creation_order", s_ao, o_ao),
+                    ("attr_phase_change", st.get_attr_phase_change(), ot.get_attr_phase_change()),
+                    ("obj_track_times", st.get_obj_track_times(), ot.get_obj_track_times()),
+                ):
+                    if sv != ov:
+                        _add(findings, f"{p_str}: committed datatype property {name} differs ({sv!r} vs {ov!r})")
             _compare_attrs(p_str, s_oid, o_oid, s_ao, o_ao, False, s_to_o, findings)
         elif s_info.type == h5o.TYPE_DATASET:
             with closing(s_oid.get_type()) as s_tid, closing(o_oid.get_type()) as o_tid, closing(
@@ -758,20 +877,27 @@ def check(
     ``RAS Commander Left Out`` root attribute.
     """
     findings: list[str] = []
-    orig_p, out_p = Path(original_path), Path(output_path)
-    if not orig_p.is_file():
+    try:
+        orig_p, out_p = Path(original_path), Path(output_path)
+        orig_ok, out_ok = orig_p.is_file(), out_p.is_file()
+    except (TypeError, ValueError, OSError) as exc:
+        return [f"invalid file path: {exc}"]
+    if not orig_ok:
         return [f"original file not found: {orig_p.name}"]
-    if not out_p.is_file():
+    if not out_ok:
         return [f"output file not found: {out_p.name}"]
     try:
         table = load_table(table_path)
     except (OSError, ValueError) as exc:
         return [f"leave-out table unreadable: {exc}"]
 
-    if not _has_hdf5_signature_at_zero(orig_p):
-        _add(findings, "original /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
-    if not _has_hdf5_signature_at_zero(out_p):
-        _add(findings, "output /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
+    try:
+        if not _has_hdf5_signature_at_zero(orig_p):
+            _add(findings, "original /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
+        if not _has_hdf5_signature_at_zero(out_p):
+            _add(findings, "output /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
+    except OSError as exc:
+        return [f"cannot read HDF5 signature: {exc}"]
 
     try:
         orig = h5py.File(orig_p, "r")
@@ -798,7 +924,7 @@ def check(
                     _add(findings, "/: root object address unavailable")
                     return findings
 
-                # Pass 1: traverse group DAG, verify links, order, and address bijection
+                # Pass 1: traverse group DAG, verify links, object kinds, order, and address bijection
                 s_to_o: dict[int, int] = {s_root_addr: o_root_addr}
                 o_to_s: dict[int, int] = {o_root_addr: s_root_addr}
                 matched: list[tuple[bytes, ...]] = [()]
@@ -822,17 +948,21 @@ def check(
                         _add(findings, f"{g_str}: group disappeared during traversal")
                         continue
                     try:
+                        if h5o.get_info(s_gid).type != h5o.TYPE_GROUP or h5o.get_info(o_gid).type != h5o.TYPE_GROUP:
+                            _add(findings, f"{g_str}: HDF5 object type differs")
+                            continue
                         s_lo, o_lo, _s_ao, _o_ao = _compare_gcpl(g_str, s_gid, o_gid, findings)
                         s_links, o_links = _list_links(s_gid, s_lo), _list_links(o_gid, o_lo)
                         o_map = {nm: (lt, cs) for nm, lt, cs in o_links}
                         kept_order: list[bytes] = []
-                        kept_map: dict[bytes, tuple[int, int]] = {}
+                        kept_map: dict[bytes, tuple[int, int, int]] = {}
                         for nm, lt, s_cset in s_links:
                             if lt != h5l.TYPE_HARD:
                                 continue
                             c_str = _fmt_path(g_parts + (nm,))
                             with closing(h5o.open(s_gid, nm)) as c_oid:
                                 c_addr = _obj_addr(c_oid)
+                                c_type = int(h5o.get_info(c_oid).type)
                             if c_addr is None:
                                 _add(findings, f"{c_str}: object address unavailable")
                                 continue
@@ -841,7 +971,7 @@ def check(
                                     _add(findings, f"{c_str}: allowed omitted series is still present")
                                 continue
                             kept_order.append(nm)
-                            kept_map[nm] = (c_addr, s_cset)
+                            kept_map[nm] = (c_addr, s_cset, c_type)
                             if nm not in o_map:
                                 _add(findings, f"{c_str}: retained object missing in output")
                         for nm, _, _ in o_links:
@@ -859,14 +989,17 @@ def check(
                                 continue
                             c_parts = g_parts + (nm,)
                             c_str = _fmt_path(c_parts)
-                            s_caddr, s_cset = kept_map[nm]
+                            s_caddr, s_cset, s_ctype = kept_map[nm]
                             if s_cset != o_map[nm][1]:
                                 _add(findings, f"{c_str}: link character encoding differs ({s_cset} vs {o_map[nm][1]})")
                             with closing(h5o.open(o_gid, nm)) as o_coid:
                                 o_caddr = _obj_addr(o_coid)
-                                o_ctype = h5o.get_info(o_coid).type
+                                o_ctype = int(h5o.get_info(o_coid).type)
                             if o_caddr is None:
                                 _add(findings, f"{c_str}: output object address unavailable")
+                                continue
+                            if s_ctype != o_ctype:
+                                _add(findings, f"{c_str}: HDF5 object type differs ({s_ctype} vs {o_ctype})")
                                 continue
                             if s_caddr in s_to_o:
                                 if s_to_o[s_caddr] != o_caddr:
@@ -878,7 +1011,7 @@ def check(
                             s_to_o[s_caddr] = o_caddr
                             o_to_s[o_caddr] = s_caddr
                             matched.append(c_parts)
-                            if o_ctype == h5o.TYPE_GROUP:
+                            if s_ctype == h5o.TYPE_GROUP and o_ctype == h5o.TYPE_GROUP:
                                 queue.append((c_parts, s_caddr))
                     finally:
                         if g_parts:

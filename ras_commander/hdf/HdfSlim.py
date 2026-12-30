@@ -357,7 +357,10 @@ class HdfSlim:
         hard-link identity, datatype, dataspace, attribute, creation property, comment, and
         raw stored chunk or byte sequence stays equal to the original, then runs the
         independent check before publishing ``<output_hdf>.partial`` to ``output_hdf``
-        without ever overwriting an existing file.
+        without ever overwriting an existing file. Root-group storage tuning hints
+        (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not
+        copied; they affect only internal group storage thresholds and change no data,
+        names, links, types, or attributes.
 
         The original is never opened for writing. When nothing matches the table or the
         file already carries ``RAS Commander Left Out``, nothing is written and the
@@ -383,11 +386,11 @@ class HdfSlim:
         """
         from .. import __version__ as _lib_version
 
-        source, output = Path(hdf_path), Path(output_hdf)
+        source = Path(hdf_path)
         try:
             manifest = _leave_out_engine.leave_out(
                 source,
-                output,
+                output_hdf,
                 allow_unproven=allow_unproven,
                 manifest_path=manifest_path,
                 library_version=_lib_version,

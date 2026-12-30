@@ -3,22 +3,28 @@
 Removes only the optional 2D unsteady time series listed in ``_hdf_leave_out_table.json``
 and changes nothing else in the HDF5 file: every retained name, hard-link identity,
 datatype, dataspace, attribute, creation property, comment, and raw stored chunk or
-byte sequence stays equal to the original.
+byte sequence stays equal to the original. Root-group storage tuning hints
+(``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not copied;
+they affect only internal group storage thresholds and change no data, names, links,
+types, or attributes.
 
 Method:
 1. Read-only preflight on the original file (never opened for writing).
-2. Copy the original to a writable working copy beside the output and unlink listed series.
+2. Copy the original to a writable working copy beside the output (hashing the copied
+   bytes as they stream) and unlink listed series.
 3. Create ``<output>.partial`` with the original's file creation and root group creation
    properties, copy the working tree with one ``H5Ocopy`` into a non-colliding temporary
    group, move its children to the root in order, and write the root comment and root
    attributes with their exact HDF5 types via low-level ``h5a``.
 4. Add one root attribute ``RAS Commander Left Out`` (fixed-length UTF-8 JSON).
-5. Run ``_hdf_leave_out_check.py`` independently on original and ``<output>.partial``.
-6. Publish ``<output>.partial`` to ``<output>`` without ever overwriting an existing file.
+5. Hash ``<output>.partial``, run ``_hdf_leave_out_check.py`` independently on original
+   and ``<output>.partial``, and verify neither the original nor the partial file changed.
+6. Write and publish the manifest (if requested) exclusively, then publish
+   ``<output>.partial`` to ``<output>`` without ever overwriting an existing file.
 
-On any failure or interruption, neither the output nor temporary files stay and the
-original is untouched. Imports only stdlib, h5py, and numpy so a Linux job can run it
-standalone alongside ``_hdf_leave_out_check.py`` and ``_hdf_leave_out_table.json``.
+On any failure or interruption before publish, neither the output nor temporary files stay
+and the original is untouched. Imports only stdlib, h5py, and numpy so a Linux job can run
+it standalone alongside ``_hdf_leave_out_check.py`` and ``_hdf_leave_out_table.json``.
 
 Command line::
 
@@ -42,6 +48,7 @@ import platform
 import re
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -63,9 +70,27 @@ TABLE_FILENAME = "_hdf_leave_out_table.json"
 TEMP_GROUP_BASE = b"__ras_commander_leave_out_staging__"
 HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
 SPACE_RESERVE_BYTES = 64 << 20  # 64 MiB safety margin above working copy + estimated output
+_COPY_BLOCK_BYTES = 16 << 20
 _HADDR_UNDEF = (1 << 64) - 1
-_VERSION_RE = re.compile(r"^HEC-RAS\s+(\d+(?:\.\d+)+)(?:\s+(.*))?$")
-_PRERELEASE_RE = re.compile(r"\b(alpha|beta|rc|dev|preview|test)\b", re.IGNORECASE)
+_MONTHS = (
+    "January|February|March|April|May|June|"
+    "July|August|September|October|November|December"
+)
+_VERSION_RE = re.compile(rf"^HEC-RAS (\d+(?:\.\d+)+) ({_MONTHS}) (\d{{4}})$")
+_VALID_ROW_LABELS = frozenset({"times", "time", "time steps", "timesteps"})
+_VALID_COL_LABELS = {
+    "cells": frozenset({"cells", "cell"}),
+    "faces": frozenset({"faces", "face"}),
+}
+_LEGACY_NO_LOCATION_SERIES = frozenset(
+    {"Depth", "Water Surface", "Face Velocity", "Face Shear Stress", "Face Area", "Face Manning's n"}
+)
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_STATE = threading.local()
 
 BAD_REQUEST_CODES = ("HDF_SLIM_INPUT_INVALID", "HDF_SLIM_OUTPUT_EXISTS")
 REASON_CODES = (
@@ -83,6 +108,7 @@ REASON_CODES = (
     "HDF_SLIM_UNSUPPORTED_FILTER",
     "HDF_SLIM_SERIES_HARD_LINKED",
     "HDF_SLIM_UNSUPPORTED_LAYOUT",
+    "HDF_SLIM_SOURCE_CHANGED",
     "HDF_SLIM_INSUFFICIENT_SPACE",
     "HDF_SLIM_VERIFY_FAILED",
     "HDF_SLIM_INPUT_INVALID",
@@ -125,8 +151,62 @@ def _default_library_version() -> str:
         return "standalone"
 
 
+def _file_fingerprint(path: Path) -> tuple[int, int, int, int]:
+    """Return (size, mtime_ns, inode/file_index, device) for change detection."""
+    st = os.stat(path)
+    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
+
+
+def _check_safe_target_path(raw: str | Path, label: str) -> Path:
+    """Validate an output or manifest path, refusing unsafe Windows/POSIX names."""
+    if not isinstance(raw, (str, Path)):
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"{label} must be a file path.")
+    raw_str = str(raw)
+    if not raw_str or "\x00" in raw_str:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"{label} is empty or contains a NUL byte.")
+    if raw_str.endswith(("/", "\\", ".", " ")):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"{label} ({raw_str!r}) cannot end with a slash, dot, or space.",
+        )
+    path = Path(raw_str)
+    name = path.name
+    if not name or name in (".", "..") or name.endswith((".", " ")):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"{label} ({raw_str!r}) must name a file, not a directory or a name ending in a dot or space.",
+        )
+    # Strip leading drive/anchor (e.g. 'C:\', 'C:', '\\?\C:\') before checking for ':'
+    anchor = path.anchor
+    tail_parts = path.parts[1:] if anchor and path.parts else path.parts
+    for idx, part in enumerate(tail_parts):
+        if ":" in part:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_INPUT_INVALID",
+                f"{label} ({raw_str!r}) contains ':' after the drive letter, which is refused.",
+            )
+        if idx < len(tail_parts) - 1:
+            if part not in (".", "..") and part.endswith((".", " ")):
+                raise HdfLeaveOutError(
+                    "HDF_SLIM_INPUT_INVALID",
+                    f"{label} ({raw_str!r}) has a path segment ending in a dot or space.",
+                )
+    stem = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"{label} ({name!r}) uses a reserved device name.",
+        )
+    if path.is_dir():
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"{label} ({raw_str!r}) is an existing directory, not a file path.",
+        )
+    return path
+
+
 def load_table(table_path: str | Path | None = None) -> dict[str, Any]:
-    """Load the data-only leave-out table JSON."""
+    """Load and validate the data-only leave-out table JSON."""
     path = Path(table_path) if table_path is not None else Path(__file__).with_name(TABLE_FILENAME)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -145,18 +225,62 @@ def load_table(table_path: str | Path | None = None) -> dict[str, Any]:
             "HDF_SLIM_INPUT_INVALID",
             f"Leave-out table {path.name} has an invalid table_version. Keep the full file.",
         )
+    if not isinstance(data.get("series_root"), str) or not data["series_root"].strip("/"):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"Leave-out table {path.name} is missing a valid series_root. Keep the full file.",
+        )
+    dims = data.get("dimension_sources")
+    if not isinstance(dims, dict) or not all(
+        isinstance(dims.get(k), str) and dims[k].strip("/") for k in ("rows", "cells", "faces")
+    ):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"Leave-out table {path.name} is missing required dimension_sources (rows, cells, faces). Keep the full file.",
+        )
+    versions = data.get("versions")
+    if not isinstance(versions, dict):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"Leave-out table {path.name} has a malformed versions mapping. Keep the full file.",
+        )
+    for ver_key, entry in versions.items():
+        if not isinstance(ver_key, str) or not isinstance(entry, dict) or entry.get("state") not in ("proven", "unproven"):
+            raise HdfLeaveOutError(
+                "HDF_SLIM_INPUT_INVALID",
+                f"Leave-out table {path.name} has a malformed version entry {ver_key!r}. Keep the full file.",
+            )
+        series = entry.get("series")
+        if not isinstance(series, list) or not all(
+            isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and bool(item["name"])
+            and item.get("columns") in ("cells", "faces")
+            for item in series
+        ):
+            raise HdfLeaveOutError(
+                "HDF_SLIM_INPUT_INVALID",
+                f"Leave-out table {path.name} has a malformed series list for version {ver_key!r}. Keep the full file.",
+            )
     return data
 
 
 def _fmt_path(parts: tuple[bytes, ...]) -> str:
     if not parts:
         return "/"
-    return "/" + "/".join(p.decode("utf-8", errors="surrogateescape") for p in parts)
+    return "/" + "/".join(p.decode("utf-8", errors="replace") for p in parts)
 
 
 def _obj_addr(oid: Any) -> int | None:
     addr = int(h5o.get_info(oid).addr)
     return None if addr in (0, _HADDR_UNDEF) else addr
+
+
+def _safe_numpy_dtype(tid: h5t.TypeID) -> np.dtype[Any] | None:
+    try:
+        return tid.dtype
+    except (TypeError, ValueError):
+        return None
 
 
 def _find_vlen_or_ref(tid: h5t.TypeID) -> str | None:
@@ -211,14 +335,19 @@ def _open_by_parts(root_gid: h5g.GroupID, parts: Sequence[bytes]) -> Any | None:
     return cur if owned else None
 
 
-def _read_scalar_fixed_str(oid: Any, name: bytes) -> tuple[str | None, str | None]:
+def _read_single_fixed_str(oid: Any, name: bytes, *, allow_len1_array: bool = False) -> tuple[str | None, str | None]:
     if not h5a.exists(oid, name):
         return None, "missing"
     with closing(h5a.open(oid, name)) as aid, closing(aid.get_type()) as tid, closing(aid.get_space()) as sid:
         if tid.get_class() != h5t.STRING or tid.is_variable_str():
             return None, "not a fixed-length string"
-        if sid.get_simple_extent_type() != h5s.SCALAR:
-            return None, "not scalar"
+        stype = sid.get_simple_extent_type()
+        if stype == h5s.SCALAR:
+            pass
+        elif allow_len1_array and stype == h5s.SIMPLE and sid.get_simple_extent_dims() == (1,):
+            pass
+        else:
+            return None, "not a single text value"
         buf = np.empty(int(tid.get_size()), dtype=np.uint8)
         aid.read(buf, mtype=tid)
         raw = buf.tobytes()
@@ -226,26 +355,29 @@ def _read_scalar_fixed_str(oid: Any, name: bytes) -> tuple[str | None, str | Non
             nul = raw.find(b"\x00")
             if nul != -1:
                 raw = raw[:nul]
+        elif tid.get_strpad() == h5t.STR_SPACEPAD:
+            raw = raw.rstrip(b" ")
         else:
             raw = raw.rstrip(b"\x00")
         try:
             return raw.decode("utf-8"), None
         except UnicodeDecodeError:
-            return raw.decode("latin-1"), None
+            return None, "not valid UTF-8"
 
 
 def _parse_file_version(root_gid: h5g.GroupID) -> tuple[str | None, str | None, str | None]:
-    text, err = _read_scalar_fixed_str(root_gid, b"File Version")
+    text, err = _read_single_fixed_str(root_gid, b"File Version")
     if err is not None or text is None:
         return None, None, f"Root attribute 'File Version' is {err}."
     cleaned = text.strip()
     m = _VERSION_RE.match(cleaned)
     if m is None:
-        return cleaned, None, f"Root attribute 'File Version' ({cleaned!r}) does not start with 'HEC-RAS <version>'."
-    ver, tail = m.group(1), (m.group(2) or "").strip()
-    if tail and _PRERELEASE_RE.search(tail):
-        return cleaned, f"{ver} {tail}", None
-    return cleaned, ver, None
+        return (
+            cleaned,
+            None,
+            f"Root attribute 'File Version' ({cleaned!r}) does not match release format 'HEC-RAS <version> <Month> <YYYY>'.",
+        )
+    return cleaned, m.group(1), None
 
 
 def _read_expected_rows(root_gid: h5g.GroupID, rows_path: str) -> tuple[int | None, str | None]:
@@ -255,12 +387,15 @@ def _read_expected_rows(root_gid: h5g.GroupID, rows_path: str) -> tuple[int | No
     with closing(oid):
         if h5o.get_info(oid).type != h5o.TYPE_DATASET:
             return None, f"/{rows_path} is not a dataset, so time-step count cannot be read. Keep the full file."
-        with closing(oid.get_space()) as sid:
+        with closing(oid.get_space()) as sid, closing(oid.get_type()) as tid:
             if sid.get_simple_extent_type() != h5s.SIMPLE:
                 return None, f"/{rows_path} is not a 1D dataset. Keep the full file."
             dims = sid.get_simple_extent_dims()
             if len(dims) != 1 or dims[0] < 1:
                 return None, f"/{rows_path} has invalid shape {dims}. Keep the full file."
+            np_dt = _safe_numpy_dtype(tid)
+            if tid.get_class() not in (h5t.FLOAT, h5t.INTEGER) or np_dt is None or np_dt.kind not in "iuf":
+                return None, f"/{rows_path} is not a numeric Time axis. Keep the full file."
             return int(dims[0]), None
 
 
@@ -272,12 +407,19 @@ def _read_geom_count(root_gid: h5g.GroupID, template: str, area: str, col_kind: 
     with closing(oid):
         if h5o.get_info(oid).type != h5o.TYPE_DATASET:
             return None, f"/{g_path} is not a dataset. Keep the full file."
-        with closing(oid.get_space()) as sid:
+        with closing(oid.get_space()) as sid, closing(oid.get_type()) as tid:
             if sid.get_simple_extent_type() != h5s.SIMPLE:
                 return None, f"/{g_path} is not a 2D geometry table. Keep the full file."
             dims = sid.get_simple_extent_dims()
             if len(dims) != 2 or dims[1] != 2 or dims[0] < 1:
                 return None, f"/{g_path} has unexpected shape {dims}; expected (N, 2). Keep the full file."
+            np_dt = _safe_numpy_dtype(tid)
+            if col_kind == "faces":
+                if tid.get_class() != h5t.INTEGER or np_dt is None or np_dt.kind not in "iu":
+                    return None, f"/{g_path} must be an integer face table. Keep the full file."
+            else:
+                if tid.get_class() not in (h5t.FLOAT, h5t.INTEGER) or np_dt is None or np_dt.kind not in "iuf":
+                    return None, f"/{g_path} must be a numeric cell table. Keep the full file."
             return int(dims[0]), None
 
 
@@ -295,7 +437,18 @@ def _preflight_scan_tree(src: h5py.File) -> tuple[tuple[str, str] | None, dict[i
             for i in range(h5a.get_num_attrs(oid)):
                 with closing(h5a.open(oid, index=i, index_type=h5.INDEX_NAME, order=h5.ITER_INC)) as aid:
                     aname_b = aid.get_name()
-                    aname = aname_b.decode("utf-8", errors="surrogateescape")
+                    try:
+                        aname = aname_b.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return (
+                            "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                            f"Attribute name {aname_b!r} on {path_str} is not valid UTF-8. Keep the full file.",
+                        )
+                    if b"\x00" in aname_b:
+                        return (
+                            "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                            f"Attribute name {aname_b!r} on {path_str} contains a NUL byte. Keep the full file.",
+                        )
                     if is_root and int(h5a.get_info(oid, aname_b).cset) != h5t.CSET_ASCII:
                         return (
                             "HDF_SLIM_UNSUPPORTED_LAYOUT",
@@ -320,8 +473,15 @@ def _preflight_scan_tree(src: h5py.File) -> tuple[tuple[str, str] | None, dict[i
             for name_b, ltype, _ in _list_links(gid, link_ord):
                 c_parts = parts + (name_b,)
                 c_str = _fmt_path(c_parts)
-                if b"/" in name_b:
-                    return ("HDF_SLIM_UNSUPPORTED_LAYOUT", f"Link {c_str} contains '/' in its name. Keep the full file.")
+                try:
+                    name_b.decode("utf-8")
+                except UnicodeDecodeError:
+                    return (
+                        "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                        f"Link name {name_b!r} under {_fmt_path(parts)} is not valid UTF-8. Keep the full file.",
+                    )
+                if b"/" in name_b or b"\x00" in name_b:
+                    return ("HDF_SLIM_UNSUPPORTED_LAYOUT", f"Link {c_str} contains '/' or NUL in its name. Keep the full file.")
                 if ltype != h5l.TYPE_HARD:
                     kind = "soft link" if ltype == h5l.TYPE_SOFT else "external link" if ltype == h5l.TYPE_EXTERNAL else f"user-defined link (type {ltype})"
                     return ("HDF_SLIM_UNSUPPORTED_LINK", f"{c_str} is a {kind}. Only hard links are supported. Keep the full file.")
@@ -382,7 +542,7 @@ def _preflight_scan_tree(src: h5py.File) -> tuple[tuple[str, str] | None, dict[i
             return blocker, committed_paths
         for i in range(h5a.get_num_attrs(root_gid)):
             with closing(h5a.open(root_gid, index=i, index_type=h5.INDEX_NAME, order=h5.ITER_INC)) as aid:
-                aname = aid.get_name().decode("utf-8", errors="surrogateescape")
+                aname = aid.get_name().decode("utf-8")
                 with closing(aid.get_type()) as tid:
                     if tid.committed():
                         ct_addr = _obj_addr(tid)
@@ -396,11 +556,18 @@ def _preflight_scan_tree(src: h5py.File) -> tuple[tuple[str, str] | None, dict[i
 
 def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dict[int, tuple[bytes, ...]]]:
     """Inspect ``source`` read-only and return ``(plan_dict, committed_type_paths)``."""
-    source = Path(source)
-    if not source.is_file():
+    try:
+        source = Path(source)
+        is_file = source.is_file()
+    except (TypeError, ValueError) as exc:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Invalid source path: {exc}.") from exc
+    if not is_file:
         raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Source file not found: {source.name}. Check the path.")
 
-    source_bytes = source.stat().st_size
+    try:
+        source_bytes = source.stat().st_size
+    except OSError as exc:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Cannot stat source file {source.name}: {exc}.") from exc
     plan: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "table_version": table["table_version"],
@@ -465,7 +632,7 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
         if ver_err is not None or parsed_ver is None:
             return _stop(
                 "HDF_SLIM_UNSUPPORTED_VERSION",
-                f"{ver_err} Only versions in leave-out table v{table['table_version']} "
+                f"{ver_err} Only release versions in leave-out table v{table['table_version']} "
                 f"({', '.join(sorted(table['versions']))}) are supported; keep the full file.",
             )
 
@@ -501,7 +668,7 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
                         sr_lord = int(sr_gcpl.get_link_creation_order())
                     seen_area_addrs: set[int] = set()
                     for child_b, _, _ in _list_links(sr_oid, sr_lord):
-                        area = child_b.decode("utf-8", errors="surrogateescape")
+                        area = child_b.decode("utf-8")
                         with closing(h5o.open(sr_oid, child_b)) as area_oid:
                             if h5o.get_info(area_oid).type != h5o.TYPE_GROUP:
                                 if area in listed_map:
@@ -524,7 +691,7 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
                                 ag_lord = int(ag_gcpl.get_link_creation_order())
                             area_counts: dict[str, int] = {}
                             for ser_b, _, _ in _list_links(area_oid, ag_lord):
-                                ser = ser_b.decode("utf-8", errors="surrogateescape")
+                                ser = ser_b.decode("utf-8")
                                 if ser not in listed_map:
                                     continue
                                 col_kind = listed_map[ser]
@@ -558,21 +725,57 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
                                                 f"{s_path} has shape {ddims} instead of expected {(expected_rows, expected_cols)}. Keep the full file.",
                                                 committed_paths,
                                             )
-                                        if dtid.get_class() not in (h5t.FLOAT, h5t.INTEGER):
-                                            return _stop("HDF_SLIM_UNSUPPORTED_LAYOUT", f"{s_path} is not a numeric dataset. Keep the full file.", committed_paths)
-                                        raw_bytes = int(dtid.get_size()) * expected_rows * expected_cols
-                                        dtype_str = str(dtid.dtype)
-                                    loc_text, loc_err = _read_scalar_fixed_str(s_oid, b"Location")
-                                    if loc_err != "missing":
-                                        if loc_err is not None or loc_text is None:
-                                            return _stop("HDF_SLIM_UNSUPPORTED_LAYOUT", f"{s_path} has a malformed Location attribute ({loc_err}). Keep the full file.", committed_paths)
-                                        valid_locs = ("Cells", "Cell") if col_kind == "cells" else ("Faces",)
-                                        if loc_text.strip() not in valid_locs:
+                                        np_dt = _safe_numpy_dtype(dtid)
+                                        if dtid.get_class() != h5t.FLOAT or np_dt is None or np_dt.kind != "f":
                                             return _stop(
                                                 "HDF_SLIM_UNSUPPORTED_LAYOUT",
-                                                f"{s_path} has Location={loc_text.strip()!r}, contradicting {col_kind!r}. Keep the full file.",
+                                                f"{s_path} is not a standard floating-point series dataset. Keep the full file.",
                                                 committed_paths,
                                             )
+                                        raw_bytes = int(dtid.get_size()) * expected_rows * expected_cols
+                                        dtype_str = str(np_dt)
+
+                                    loc_text, loc_err = _read_single_fixed_str(s_oid, b"Location", allow_len1_array=True)
+                                    if loc_err == "missing":
+                                        if parsed_ver != "5.0.7" or ser not in _LEGACY_NO_LOCATION_SERIES:
+                                            return _stop(
+                                                "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                                f"{s_path} is missing the required Location attribute for HEC-RAS {parsed_ver}. Keep the full file.",
+                                                committed_paths,
+                                            )
+                                    elif loc_err is not None or loc_text is None:
+                                        return _stop(
+                                            "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                            f"{s_path} has a malformed Location attribute ({loc_err}). Keep the full file.",
+                                            committed_paths,
+                                        )
+                                    else:
+                                        valid_locs = ("Cells", "Cell") if col_kind == "cells" else ("Faces",)
+                                        if loc_text not in valid_locs:
+                                            return _stop(
+                                                "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                                f"{s_path} has Location={loc_text!r}, contradicting {col_kind!r}. Keep the full file.",
+                                                committed_paths,
+                                            )
+
+                                    rows_text, rows_err = _read_single_fixed_str(s_oid, b"Rows", allow_len1_array=True)
+                                    if rows_err != "missing":
+                                        if rows_err is not None or rows_text is None or rows_text.strip().lower() not in _VALID_ROW_LABELS:
+                                            return _stop(
+                                                "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                                f"{s_path} has Rows={rows_text!r} ({rows_err}), contradicting a time-step row axis. Keep the full file.",
+                                                committed_paths,
+                                            )
+
+                                    cols_text, cols_err = _read_single_fixed_str(s_oid, b"Columns", allow_len1_array=True)
+                                    if cols_err != "missing":
+                                        if cols_err is not None or cols_text is None or cols_text.strip().lower() not in _VALID_COL_LABELS[col_kind]:
+                                            return _stop(
+                                                "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                                f"{s_path} has Columns={cols_text!r} ({cols_err}), contradicting {col_kind!r}. Keep the full file.",
+                                                committed_paths,
+                                            )
+
                                     would_leave_out.append(
                                         {
                                             "area": area,
@@ -637,7 +840,18 @@ def _pick_temp_group_name(existing: set[bytes]) -> bytes:
         idx += 1
 
 
+def _active_claims() -> set[Path] | None:
+    stack: list[set[Path]] | None = getattr(_STATE, "claims", None)
+    return stack[-1] if stack else None
+
+
+def _active_published() -> set[Path] | None:
+    stack: list[set[Path]] | None = getattr(_STATE, "published", None)
+    return stack[-1] if stack else None
+
+
 def _claim_exclusive_file(path: Path, label: str) -> None:
+    """Create ``path`` exclusively with O_CREAT|O_EXCL and register ownership immediately."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags, 0o666)
@@ -646,12 +860,41 @@ def _claim_exclusive_file(path: Path, label: str) -> None:
             "HDF_SLIM_OUTPUT_EXISTS",
             f"{label} already exists ({path.name}), or another process is writing it. Choose another output path.",
         ) from exc
+    claims = _active_claims()
+    if claims is not None:
+        claims.add(path)
     os.close(fd)
 
 
-def _copy_to_working(source: Path, work: Path) -> None:
-    """Copy raw bytes to writable ``work`` without copying read-only permission bits."""
-    shutil.copyfile(source, work)
+def _write_exclusive_bytes(path: Path, data: bytes, label: str) -> None:
+    """Create ``path`` with O_CREAT|O_EXCL, register ownership immediately, and write ``data`` to that fd."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags, 0o666)
+    except FileExistsError as exc:
+        raise HdfLeaveOutError(
+            "HDF_SLIM_OUTPUT_EXISTS",
+            f"{label} already exists ({path.name}), or another process is writing it. Choose another path.",
+        ) from exc
+    claims = _active_claims()
+    if claims is not None:
+        claims.add(path)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def _copy_to_working(source: Path, work: Path, *, compute_sha256: bool = True) -> str | None:
+    """Stream raw bytes from ``source`` to writable ``work`` and hash the exact copied bytes."""
+    digest = hashlib.sha256() if compute_sha256 else None
+    with open(source, "rb") as src_fh, open(work, "wb") as dst_fh:
+        while True:
+            chunk = src_fh.read(_COPY_BLOCK_BYTES)
+            if not chunk:
+                break
+            dst_fh.write(chunk)
+            if digest is not None:
+                digest.update(chunk)
+    return digest.hexdigest() if digest is not None else None
 
 
 def _unlink_listed_series(work: Path, plan: Mapping[str, Any], table: Mapping[str, Any]) -> None:
@@ -662,23 +905,20 @@ def _unlink_listed_series(work: Path, plan: Mapping[str, Any], table: Mapping[st
             raise HdfLeaveOutError("HDF_SLIM_UNSUPPORTED_LAYOUT", "2D series root missing in working copy.")
         with closing(sr_gid):
             for area, names in plan["areas_left_out"].items():
-                with closing(h5o.open(sr_gid, area.encode("utf-8", errors="surrogateescape"))) as ag_gid:
+                with closing(h5o.open(sr_gid, area.encode("utf-8"))) as ag_gid:
                     for name in names:
-                        ag_gid.unlink(name.encode("utf-8", errors="surrogateescape"))
+                        ag_gid.unlink(name.encode("utf-8"))
 
 
 def _build_output_from_working(
-    source: Path,
     work: Path,
     partial: Path,
     committed_paths: Mapping[int, tuple[bytes, ...]],
     marker: Mapping[str, Any],
 ) -> None:
-    """Create ``partial`` with original FCPL/root GCPL, single H5Ocopy, root attrs, and marker."""
-    with h5py.File(source, "r") as src, h5py.File(work, "r") as wrk, closing(
-        h5g.open(src.id, b"/")
-    ) as src_root, closing(h5g.open(wrk.id, b"/")) as wrk_root:
-        with closing(src.id.get_create_plist()) as fcpl_s, closing(src_root.get_create_plist()) as gcpl_s:
+    """Create ``partial`` from the working copy with original FCPL/root GCPL, single H5Ocopy, root attrs, and marker."""
+    with h5py.File(work, "r") as wrk, closing(h5g.open(wrk.id, b"/")) as wrk_root:
+        with closing(wrk.id.get_create_plist()) as fcpl_s, closing(wrk_root.get_create_plist()) as gcpl_s:
             fcpl_d = fcpl_s.copy()
             root_link_ord = int(gcpl_s.get_link_creation_order())
             root_attr_ord = int(gcpl_s.get_attr_creation_order())
@@ -711,13 +951,13 @@ def _build_output_from_working(
                             tmp_gid.links.move(name_b, dst_root, name_b, lcpl=lcpl)
                 dst_root.unlink(tmp_name)
 
-                root_comment = h5o.get_comment(src_root, b".")
+                root_comment = h5o.get_comment(wrk_root, b".")
                 if root_comment:
                     h5o.set_comment(dst_root, root_comment)
 
                 a_idx = h5.INDEX_CRT_ORDER if (root_attr_ord & h5p.CRT_ORDER_TRACKED) else h5.INDEX_NAME
-                for i in range(h5a.get_num_attrs(src_root)):
-                    with closing(h5a.open(src_root, index=i, index_type=a_idx, order=h5.ITER_INC)) as s_aid, closing(
+                for i in range(h5a.get_num_attrs(wrk_root)):
+                    with closing(h5a.open(wrk_root, index=i, index_type=a_idx, order=h5.ITER_INC)) as s_aid, closing(
                         s_aid.get_type()
                     ) as s_tid, closing(s_aid.get_space()) as s_sid:
                         aname_b = s_aid.get_name()
@@ -771,9 +1011,15 @@ def _publish_exclusive(partial: Path, output: Path) -> None:
     """Publish ``partial`` to ``output`` atomically without ever overwriting an existing file."""
     if os.name == "nt":
         os.rename(partial, output)
-        return
-    os.link(partial, output)
-    os.unlink(partial)
+    else:
+        os.link(partial, output)
+        os.unlink(partial)
+    claims = _active_claims()
+    if claims is not None:
+        claims.discard(partial)
+    published = _active_published()
+    if published is not None:
+        published.add(output)
 
 
 def manifest_aliases(manifest: Path, protected: Sequence[Path]) -> bool:
@@ -786,11 +1032,38 @@ def manifest_aliases(manifest: Path, protected: Sequence[Path]) -> bool:
     return False
 
 
-def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> None:
-    """Write indented, key-sorted UTF-8 JSON with LF line endings."""
+def _serialize_manifest(manifest: Mapping[str, Any]) -> bytes:
     text = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text + "\n")
+    return (text + "\n").encode("utf-8")
+
+
+def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> None:
+    """Write indented, key-sorted UTF-8 JSON with LF line endings via exclusive create + publish.
+
+    Never opens an existing target path for writing and never overwrites an existing file.
+    """
+    man_p = _check_safe_target_path(path, "manifest_path")
+    if not man_p.parent.is_dir():
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Manifest folder does not exist: {man_p.parent.name}.")
+    if man_p.exists():
+        raise HdfLeaveOutError(
+            "HDF_SLIM_OUTPUT_EXISTS",
+            f"Manifest file already exists: {man_p.name}. Never overwrites an existing file.",
+        )
+    man_partial = man_p.with_name(man_p.name + ".partial")
+    payload = _serialize_manifest(manifest)
+    _write_exclusive_bytes(man_partial, payload, "Manifest temporary file")
+    try:
+        _publish_exclusive(man_partial, man_p)
+    except FileExistsError as exc:
+        man_partial.unlink(missing_ok=True)
+        raise HdfLeaveOutError(
+            "HDF_SLIM_OUTPUT_EXISTS",
+            f"Manifest file appeared before publish: {man_p.name}. Existing file was kept untouched.",
+        ) from exc
+    except BaseException:
+        man_partial.unlink(missing_ok=True)
+        raise
 
 
 def leave_out(
@@ -805,22 +1078,54 @@ def leave_out(
 ) -> dict[str, Any]:
     """Write a leave-out copy of ``source`` to ``output`` after independent checking.
 
-    Never opens ``source`` for writing and never overwrites an existing ``output``. When
-    nothing matches the table or ``source`` already carries ``RAS Commander Left Out``,
-    nothing is written and the returned dict reports ``status='skipped'`` and
-    ``written=False``.
+    Never opens ``source`` for writing and never overwrites an existing ``output`` or
+    ``manifest_path``. Root-group storage tuning hints (``link_phase_change`` and
+    ``est_link_info``) are not exposed by h5py and are not copied; they affect only
+    internal group storage thresholds and change no data, names, links, types, or
+    attributes. When nothing matches the table or ``source`` already carries
+    ``RAS Commander Left Out``, nothing is written and the returned dict reports
+    ``status='skipped'`` and ``written=False``.
     """
-    src_path, out_path = Path(source), Path(output)
+    if type(allow_unproven) is not bool:
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"allow_unproven must be True or False, got {allow_unproven!r} ({type(allow_unproven).__name__}).",
+        )
+    if type(hash_source) is not bool:
+        raise HdfLeaveOutError(
+            "HDF_SLIM_INPUT_INVALID",
+            f"hash_source must be True or False, got {hash_source!r} ({type(hash_source).__name__}).",
+        )
+
+    out_path = _check_safe_target_path(output, "output")
     partial = out_path.with_name(out_path.name + ".partial")
     work = out_path.with_name(out_path.name + ".working")
+    try:
+        src_path = Path(source)
+        src_is_file = src_path.is_file()
+    except (TypeError, ValueError) as exc:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Invalid source path: {exc}.") from exc
+    if not src_is_file:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Source file not found: {src_path.name}. Check the path.")
 
+    man_p: Path | None = None
+    man_partial: Path | None = None
     if manifest_path is not None:
-        man_p = Path(manifest_path)
-        if manifest_aliases(man_p, [src_path, out_path, partial, work]):
+        man_p = _check_safe_target_path(manifest_path, "manifest_path")
+        man_partial = man_p.with_name(man_p.name + ".partial")
+        if manifest_aliases(man_p, [src_path, out_path, partial, work]) or manifest_aliases(
+            man_partial, [src_path, out_path, partial, work]
+        ):
             raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", "manifest_path aliases a protected HDF path.")
         if not man_p.parent.is_dir():
             raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Manifest folder does not exist: {man_p.parent.name}.")
+        if man_p.exists():
+            raise HdfLeaveOutError(
+                "HDF_SLIM_OUTPUT_EXISTS",
+                f"Manifest file already exists: {man_p.name}. Never overwrites an existing file.",
+            )
 
+    src_fp_start = _file_fingerprint(src_path)
     table = load_table(table_path)
     plan, committed_paths = _preflight(src_path, table)
     code = plan["reason_code"]
@@ -841,9 +1146,11 @@ def leave_out(
             "left_out": [],
             "finished_at": _stamp(),
         }
-        if manifest_path is not None:
+        if man_p is not None:
             try:
-                write_manifest(manifest_path, result)
+                write_manifest(man_p, result)
+            except HdfLeaveOutError:
+                raise
             except OSError as exc:
                 raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"Manifest not written: {exc}") from exc
         return result
@@ -879,21 +1186,39 @@ def leave_out(
         "areas": plan["areas_left_out"],
     }
     started, t0 = _stamp(), time.monotonic()
-    created_partial = created_work = published = False
+
+    claims_stack: list[set[Path]] = getattr(_STATE, "claims", None) or []
+    pub_stack: list[set[Path]] = getattr(_STATE, "published", None) or []
+    _STATE.claims = claims_stack
+    _STATE.published = pub_stack
+    claimed: set[Path] = set()
+    published_files: set[Path] = set()
+    claims_stack.append(claimed)
+    pub_stack.append(published_files)
 
     try:
         _claim_exclusive_file(partial, "Partial output")
-        created_partial = True
         _claim_exclusive_file(work, "Working copy")
-        created_work = True
 
-        _copy_to_working(src_path, work)
+        source_sha = _copy_to_working(src_path, work, compute_sha256=hash_source)
+        if _file_fingerprint(src_path) != src_fp_start:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_SOURCE_CHANGED",
+                f"Original file {src_path.name} changed while copying to working copy. "
+                "Output was discarded and the original was not modified.",
+            )
+
         _unlink_listed_series(work, plan, table)
-        _build_output_from_working(src_path, work, partial, committed_paths, marker)
+        _build_output_from_working(work, partial, committed_paths, marker)
         write_seconds = time.monotonic() - t0
 
         work.unlink(missing_ok=True)
-        created_work = False
+        claimed.discard(work)
+
+        # Hash the new partial file BEFORE the independent check to shorten check->publish window
+        output_sha = sha256_file(partial)
+        partial_fp_before_check = _file_fingerprint(partial)
+        output_bytes = partial_fp_before_check[0]
 
         t_chk = time.monotonic()
         findings = _run_independent_check(src_path, partial, table_path)
@@ -905,81 +1230,105 @@ def leave_out(
                 "Output was discarded and the original file is untouched.",
             )
 
-        source_sha = sha256_file(src_path) if hash_source else None
+        # Re-check fingerprints of both original and partial right before publishing
+        if _file_fingerprint(src_path) != src_fp_start:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_SOURCE_CHANGED",
+                f"Original file {src_path.name} changed while leave-out was running "
+                "(size, modification time, or file identity differs). Output was discarded.",
+            )
+        if _file_fingerprint(partial) != partial_fp_before_check:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_VERIFY_FAILED",
+                f"Temporary output {partial.name} changed during or after the independent check. "
+                "Output was discarded.",
+            )
+
+        source_bytes = src_fp_start[0]
+        manifest = {
+            "schema": SCHEMA,
+            "status": "completed",
+            "written": True,
+            "reason_code": "HDF_SLIM_VERIFIED",
+            "hydraulic_review": "not_reviewed",
+            "table_version": table["table_version"],
+            "version": plan["version"],
+            "version_state": plan["version_state"],
+            "allow_unproven": bool(allow_unproven),
+            "started_at": started,
+            "finished_at": _stamp(),
+            "write_seconds": round(write_seconds, 2),
+            "check_seconds": round(check_seconds, 2),
+            "source": {
+                "name": src_path.name,
+                "bytes": source_bytes,
+                "sha256": source_sha,
+                "sha256_checked": bool(hash_source),
+            },
+            "output": {"name": out_path.name, "bytes": output_bytes, "sha256": output_sha},
+            "size_ratio": round(output_bytes / source_bytes, 4) if source_bytes else 1.0,
+            "dimension_sources": plan["dimension_sources"],
+            "areas_left_out": plan["areas_left_out"],
+            "left_out": plan["would_leave_out"],
+            "root_marker_attribute": MARKER_ATTR,
+            "independent_check": {"finding_count": 0, "findings": []},
+            "software": {
+                "library_version": lib_ver,
+                "python": platform.python_version(),
+                "h5py": h5py.__version__,
+                "hdf5": h5py.version.hdf5_version,
+                "numpy": np.__version__,
+                "implementation_sha256": implementation_sha256(),
+            },
+        }
+
+        # Write and publish manifest to its own exclusive file BEFORE publishing the HDF
+        if man_p is not None and man_partial is not None:
+            _write_exclusive_bytes(man_partial, _serialize_manifest(manifest), "Manifest temporary file")
+            _publish_exclusive(man_partial, man_p)
+
         _publish_exclusive(partial, out_path)
-        published, created_partial = True, False
-        source_bytes, output_bytes = src_path.stat().st_size, out_path.stat().st_size
-        output_sha = sha256_file(out_path)
+        return manifest
     except HdfLeaveOutError:
-        if created_work:
-            work.unlink(missing_ok=True)
-        if created_partial and not published:
-            partial.unlink(missing_ok=True)
+        for p in list(claimed):
+            p.unlink(missing_ok=True)
+        if out_path not in published_files:
+            for p in list(published_files):
+                p.unlink(missing_ok=True)
         raise
     except FileExistsError as exc:
-        if created_work:
-            work.unlink(missing_ok=True)
-        if created_partial and not published:
-            partial.unlink(missing_ok=True)
+        for p in list(claimed):
+            p.unlink(missing_ok=True)
+        if out_path not in published_files:
+            for p in list(published_files):
+                p.unlink(missing_ok=True)
         raise HdfLeaveOutError(
             "HDF_SLIM_OUTPUT_EXISTS",
-            f"Output file appeared before publish: {out_path.name}. Existing file was kept untouched.",
+            f"Destination file already exists before publish ({exc}). Existing file was kept untouched.",
         ) from exc
     except OSError as exc:
-        if created_work:
-            work.unlink(missing_ok=True)
-        if created_partial and not published:
-            partial.unlink(missing_ok=True)
+        for p in list(claimed):
+            p.unlink(missing_ok=True)
+        if out_path not in published_files:
+            for p in list(published_files):
+                p.unlink(missing_ok=True)
         raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"I/O error while creating leave-out copy: {exc}") from exc
     except BaseException:
-        if created_work:
-            work.unlink(missing_ok=True)
-        if created_partial and not published:
-            partial.unlink(missing_ok=True)
+        for p in list(claimed):
+            p.unlink(missing_ok=True)
+        if out_path in published_files:
+            print(
+                f"Interrupted after publishing finished, checked output {out_path.name}; "
+                "the finished file was kept in place.",
+                file=sys.stderr,
+            )
+        else:
+            for p in list(published_files):
+                p.unlink(missing_ok=True)
         raise
-
-    manifest = {
-        "schema": SCHEMA,
-        "status": "completed",
-        "written": True,
-        "reason_code": "HDF_SLIM_VERIFIED",
-        "hydraulic_review": "not_reviewed",
-        "table_version": table["table_version"],
-        "version": plan["version"],
-        "version_state": plan["version_state"],
-        "allow_unproven": bool(allow_unproven),
-        "started_at": started,
-        "finished_at": _stamp(),
-        "write_seconds": round(write_seconds, 2),
-        "check_seconds": round(check_seconds, 2),
-        "source": {
-            "name": src_path.name,
-            "bytes": source_bytes,
-            "sha256": source_sha,
-            "sha256_checked": bool(hash_source),
-        },
-        "output": {"name": out_path.name, "bytes": output_bytes, "sha256": output_sha},
-        "size_ratio": round(output_bytes / source_bytes, 4) if source_bytes else 1.0,
-        "dimension_sources": plan["dimension_sources"],
-        "areas_left_out": plan["areas_left_out"],
-        "left_out": plan["would_leave_out"],
-        "root_marker_attribute": MARKER_ATTR,
-        "independent_check": {"finding_count": 0, "findings": []},
-        "software": {
-            "library_version": lib_ver,
-            "python": platform.python_version(),
-            "h5py": h5py.__version__,
-            "hdf5": h5py.version.hdf5_version,
-            "numpy": np.__version__,
-            "implementation_sha256": implementation_sha256(),
-        },
-    }
-    if manifest_path is not None:
-        try:
-            write_manifest(manifest_path, manifest)
-        except OSError as exc:
-            raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"Manifest not written: {exc}") from exc
-    return manifest
+    finally:
+        claims_stack.pop()
+        pub_stack.pop()
 
 
 def failure_manifest(reason_code: str, message: str, source: Path, output: Path | None) -> dict[str, Any]:
@@ -1017,16 +1366,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.dry_run and args.output is None:
         print("error: HDF_SLIM_INPUT_INVALID: OUTPUT is required unless --dry-run is set", file=sys.stderr)
         return 2
-    if args.manifest is not None:
+    try:
+        out_checked = _check_safe_target_path(args.output, "output") if args.output is not None else None
+        man_checked = _check_safe_target_path(args.manifest, "manifest_path") if args.manifest is not None else None
+    except HdfLeaveOutError as exc:
+        print(f"error: {exc.reason_code}: {exc}", file=sys.stderr)
+        return 2
+
+    if man_checked is not None:
         protected = [args.source]
-        if args.output is not None:
+        if out_checked is not None:
             protected += [
-                args.output,
-                args.output.with_name(args.output.name + ".partial"),
-                args.output.with_name(args.output.name + ".working"),
+                out_checked,
+                out_checked.with_name(out_checked.name + ".partial"),
+                out_checked.with_name(out_checked.name + ".working"),
             ]
-        if manifest_aliases(args.manifest, protected):
+        if manifest_aliases(man_checked, protected):
             print("error: HDF_SLIM_INPUT_INVALID: manifest aliases a protected HDF path", file=sys.stderr)
+            return 2
+        if man_checked.exists():
+            print(
+                f"error: HDF_SLIM_OUTPUT_EXISTS: Manifest file already exists: {man_checked.name}. "
+                "Never overwrites an existing file.",
+                file=sys.stderr,
+            )
             return 2
 
     failure: tuple[str, str] | None = None
@@ -1034,14 +1397,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.dry_run:
             manifest = plan_leave_out(args.source, table_path=args.table)
-            if args.manifest is not None:
-                write_manifest(args.manifest, manifest)
+            if man_checked is not None:
+                write_manifest(man_checked, manifest)
         else:
+            assert out_checked is not None
             manifest = leave_out(
                 args.source,
-                args.output,
+                out_checked,
                 allow_unproven=args.allow_unproven,
-                manifest_path=args.manifest,
+                manifest_path=man_checked,
                 table_path=args.table,
                 hash_source=not args.no_source_hash,
             )
@@ -1054,16 +1418,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = 1
 
     if failure is not None:
-        manifest = failure_manifest(failure[0], failure[1], args.source, args.output)
+        manifest = failure_manifest(failure[0], failure[1], args.source, out_checked)
         print(f"error: {failure[0]}: {failure[1]}", file=sys.stderr)
-        if args.manifest is not None:
+        if man_checked is not None:
             try:
-                write_manifest(args.manifest, manifest)
-            except OSError as exc:
+                write_manifest(man_checked, manifest)
+            except (HdfLeaveOutError, OSError) as exc:
                 print(f"error: HDF_SLIM_IO_ERROR: manifest not written: {exc}", file=sys.stderr)
                 return 1
 
-    if args.dry_run and failure is None and args.manifest is None:
+    if args.dry_run and failure is None and man_checked is None:
         print(json.dumps(manifest, indent=2, sort_keys=True))
     else:
         print(json.dumps({k: manifest.get(k) for k in ("status", "reason_code", "size_ratio")}))
