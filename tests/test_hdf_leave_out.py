@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import hashlib
+import io
 import json
 import os
 import re
@@ -42,14 +43,28 @@ CELLS = 20
 FACES = 35
 
 
-_really_leave_out = engine.leave_out
+windows_only = pytest.mark.skipif(os.name != "nt", reason="only Windows can keep other programs away")
+
+
+class _GoneWhenClosed(io.FileIO):
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            os.unlink(self.name)
+
+
+def _publish_plainly(file: _GoneWhenClosed, output: Path) -> None:
+    os.link(file.name, output)
 
 
 @pytest.fixture(autouse=True)
-def _writing_needs_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Elsewhere a test runs until it writes."""
+def _write_without_locks_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``leave_out`` refuses to write on other systems. What it reads, copies and checks is tested there too."""
     if os.name != "nt":
-        monkeypatch.setattr(engine, "leave_out", lambda *_, **__: pytest.skip("writes on Windows only"))
+        monkeypatch.setattr(engine, "_WINDOWS", True)
+        monkeypatch.setattr(engine, "_keep", lambda path: open(path, "rb"))
+        monkeypatch.setattr(engine, "_make", lambda path: _GoneWhenClosed(path, "x+"))
+        monkeypatch.setattr(engine, "_publish", _publish_plainly)
 
 
 def _write_fixed_str_attr(
@@ -584,6 +599,7 @@ def test_interruption_at_each_step_leaves_no_artifacts_and_source_untouched(
     assert engine.sha256_file(src) == before_sha
 
 
+@windows_only
 def test_existing_output_and_race_before_publish_never_overwrite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -653,6 +669,7 @@ def test_source_on_read_only_path_succeeds(tmp_path: Path) -> None:
         os.chmod(src, stat.S_IREAD | stat.S_IWRITE)
 
 
+@windows_only
 def test_two_processes_making_same_output(tmp_path: Path) -> None:
     """Two processes racing on the same output: one succeeds, one fails cleanly."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
@@ -1183,20 +1200,31 @@ def test_contradictory_location_and_duplicate_area_group_refused(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_standalone_cli_writer_and_independent_checker(tmp_path: Path) -> None:
-    """Both writer and independent checker run as standalone scripts."""
+def test_standalone_cli_plan_and_independent_checker(tmp_path: Path) -> None:
+    """Planning and the independent check run as standalone scripts, on every system."""
     src = _make_ras_hdf(tmp_path / "cli_src.hdf")
     out = tmp_path / "cli_out.hdf"
-    writer_py = Path(engine.__file__).resolve()
-    checker_py = Path(checker.__file__).resolve()
-
-    # Dry-run
     p_dry = subprocess.run(
-        [sys.executable, str(writer_py), str(src), "--dry-run"],
+        [sys.executable, str(Path(engine.__file__).resolve()), str(src), "--dry-run"],
         capture_output=True, text=True, check=False, timeout=30,
     )
     assert p_dry.returncode == 0
     assert json.loads(p_dry.stdout)["schema"] == engine.PLAN_SCHEMA
+
+    engine.leave_out(src, out, allow_unproven=True)
+    for other, wanted in [(out, 0), (src, 1)]:
+        p_chk = subprocess.run(
+            [sys.executable, str(Path(checker.__file__).resolve()), str(src), str(other)],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert p_chk.returncode == wanted, p_chk.stdout + p_chk.stderr
+
+
+@windows_only
+def test_standalone_cli_writer(tmp_path: Path) -> None:
+    src = _make_ras_hdf(tmp_path / "cli_src.hdf")
+    out = tmp_path / "cli_out.hdf"
+    writer_py = Path(engine.__file__).resolve()
 
     # Without --allow-unproven -> exit 1
     p_ref = subprocess.run(
@@ -1216,13 +1244,7 @@ def test_standalone_cli_writer_and_independent_checker(tmp_path: Path) -> None:
         )
         assert p_ok.returncode == wanted
         assert json.loads(p_ok.stdout)["reason_code"] == reason
-
-    # Independent checker standalone -> exit 0
-    p_chk = subprocess.run(
-        [sys.executable, str(checker_py), str(src), str(out)],
-        capture_output=True, text=True, check=False, timeout=30,
-    )
-    assert p_chk.returncode == 0
+    assert checker.check(src, out) == []
 
 
 def test_isolation_lf_and_no_forbidden_words() -> None:
@@ -1293,7 +1315,7 @@ def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
 
 def _hdf5_c_lib() -> ctypes.CDLL:
     h5_dir = Path(h5py.__file__).parent
-    for cand in (h5_dir / "hdf5.dll", *sorted(h5_dir.glob("*hdf5*.dll")), *sorted(h5_dir.glob("libhdf5*.so*"))):
+    for cand in (h5_dir / "hdf5.dll", *sorted(h5_dir.glob("*hdf5*.dll")), *sorted((h5_dir.parent / "h5py.libs").glob("libhdf5-*.so*"))):
         if cand.is_file():
             lib = ctypes.CDLL(str(cand))
             lib.H5Pset_fill_value.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
@@ -1374,14 +1396,16 @@ def test_finding2_changed_fill_value_for_i24_array_opaque_and_fixed_text_caught(
         assert any(ds_name in f for f in findings), f"missed changed fill value on {ds_name}: {findings}"
 
 
-_WRITE, _EVERYBODY_MAY, _THERE = 0x40000000, 7, 3
+def _open_like_a_tolerant_program(file: Path, access: int) -> None:
+    """Open it as a program does that lets everybody else read, write and delete meanwhile."""
+    engine._winapi.CloseHandle(engine._winapi.CreateFile(str(file), access, 7, 0, engine._OPEN_EXISTING, 0, 0))
 
 
 def _attacks(file: Path, elsewhere: Path, replacement: Path) -> list[Any]:
     return [
         lambda: open(file, "r+b"),
         lambda: open(file, "ab"),
-        lambda: engine._winapi.CreateFile(str(file), _WRITE, _EVERYBODY_MAY, 0, _THERE, 0, 0),
+        lambda: _open_like_a_tolerant_program(file, engine._WRITE),
         lambda: os.unlink(file),
         lambda: os.rename(file, elsewhere),
         lambda: os.replace(replacement, file),
@@ -1398,7 +1422,8 @@ STEPS = [
 ]
 
 
-@pytest.mark.parametrize("moment", ["_preflight", *STEPS])
+@windows_only
+@pytest.mark.parametrize("moment", ["_preflight", *STEPS, "_rename"])
 def test_nobody_can_touch_any_of_the_files_during_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
@@ -1417,7 +1442,11 @@ def test_nobody_can_touch_any_of_the_files_during_the_run(
         temporary = sorted(tmp_path.glob("*.hdf.*"))
         for file in (src, *temporary):
             attacks = _attacks(file, tmp_path / "elsewhere", replacement)
-            for attack in attacks if file == src else [*attacks, lambda: open(file, "rb")]:
+            if file == src:
+                _open_like_a_tolerant_program(file, engine._READ)
+            else:
+                attacks += [lambda: open(file, "rb"), lambda: _open_like_a_tolerant_program(file, engine._READ)]
+            for attack in attacks:
                 with pytest.raises(PermissionError):
                     attack()
             refused.append(file.name.removeprefix(out.name))
@@ -1443,7 +1472,7 @@ def test_nobody_can_touch_any_of_the_files_during_the_run(
         pass
 
 
-@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+@windows_only
 def test_an_original_that_another_program_can_write_to_is_refused(tmp_path: Path) -> None:
     src = _make_ras_hdf(tmp_path / "src.hdf")
     with open(src, "r+b"), pytest.raises(engine.HdfLeaveOutError, match="Close it there first") as exc:
@@ -1454,7 +1483,7 @@ def test_an_original_that_another_program_can_write_to_is_refused(tmp_path: Path
         assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["status"] == "completed"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+@windows_only
 @pytest.mark.parametrize("moment", STEPS)
 def test_a_killed_program_leaves_nothing_behind(tmp_path: Path, moment: str) -> None:
     src = _make_ras_hdf(tmp_path / "src.hdf")
@@ -1483,6 +1512,7 @@ def test_a_killed_program_leaves_nothing_behind(tmp_path: Path, moment: str) -> 
     assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
 
 
+@windows_only
 @pytest.mark.parametrize("ending", [".partial", ".working"])
 def test_a_file_with_the_name_of_a_temporary_one_stays(tmp_path: Path, ending: str) -> None:
     src = _make_ras_hdf(tmp_path / "src.hdf")
@@ -1517,6 +1547,9 @@ def test_finding3_the_recorded_hashes_are_those_of_the_copied_and_of_the_checked
     ]
     assert res["source"]["sha256"] == engine.sha256_file(src)
     assert res["output"]["sha256"] == engine.sha256_file(out)
+    sizes = res["source"]["bytes"], res["output"]["bytes"]
+    assert sizes == (src.stat().st_size, out.stat().st_size)
+    assert res["size_ratio"] == round(sizes[1] / sizes[0], 4)
 
 
 @pytest.mark.parametrize(
@@ -1665,6 +1698,7 @@ def test_finding6_strict_release_version_and_bool_allow_unproven(tmp_path: Path)
         assert not (tmp_path / "out_flag.hdf").exists()
 
 
+@windows_only
 @pytest.mark.parametrize(
     ("step", "times"),
     [
@@ -1955,7 +1989,7 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+@windows_only
 @pytest.mark.parametrize("moment", ["_leave_out", "_preflight", *STEPS])
 def test_a_link_in_the_path_that_changes_leads_nowhere_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
@@ -1986,6 +2020,7 @@ def test_a_link_in_the_path_that_changes_leads_nowhere_else(
     assert [engine.sha256_file(other) for other in others] == before
 
 
+@windows_only
 def test_a_folder_with_a_temporary_file_in_it_stays_where_it_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2005,7 +2040,7 @@ def test_a_folder_with_a_temporary_file_in_it_stays_where_it_is(
     assert len(refused) == 2
 
 
-@pytest.mark.parametrize("moment", ["_leave_out", "_preflight", *STEPS])
+@pytest.mark.parametrize("moment", ["_keep", "_leave_out", "_preflight", *STEPS])
 def test_changing_the_current_folder_leads_nowhere_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
@@ -2048,7 +2083,7 @@ def test_other_systems_plan_and_check_but_never_write(
     monkeypatch.setattr(engine, "_WINDOWS", False)
     assert engine.plan_leave_out(src)["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
     with pytest.raises(engine.HdfLeaveOutError) as exc:
-        _really_leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
     assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
     assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
 

@@ -968,7 +968,6 @@ def _copy_to_working(source: BinaryIO, work: BinaryIO, *, compute_sha256: bool =
         work.write(chunk)
         if digest is not None:
             digest.update(chunk)
-    work.flush()
     return digest.hexdigest() if digest is not None else None
 
 
