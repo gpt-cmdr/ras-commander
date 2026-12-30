@@ -24,9 +24,6 @@ alone does not identify a development checkout.
       new key `use_prior_ws` tells whether it's on.
     - `inspect_project_assets()`, the ScienceBase check and the check before preprocessing ask for the
       file only when HEC-RAS reads it.
-    - These functions read a flow file the way HEC-RAS 6.6 and 7.0.2 do: the settings count wherever they
-      stand in it, also after the boundaries, but not inside `BEGIN FILE DESCRIPTION:`. That text is
-      never read or changed. A plain `BEGIN DESCRIPTION:` hides nothing in a flow file.
     - Names saved in the Windows code page, such as `Río`, keep their bytes.
 - **Optional 2D time series can be left out of result HDF files without repacking.**
   `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be

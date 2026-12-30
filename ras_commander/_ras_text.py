@@ -6,37 +6,6 @@ import tempfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
-# The one description of an unsteady flow file (.u##). HEC-RAS 6.6 and 7.0.2 read the
-# settings inside any other block there.
-_FLOW_DESCRIPTION = {"BEGIN FILE DESCRIPTION:": "END FILE DESCRIPTION:"}
-# With those of plan (.p##) and geometry (.g##) files.
-_DESCRIPTIONS = {
-    "BEGIN DESCRIPTION:": "END DESCRIPTION:",
-    "BEGIN GEOM DESCRIPTION:": "END GEOM DESCRIPTION:",
-    **_FLOW_DESCRIPTION,
-}
-
-
-def _mark_descriptions(lines, markers=_DESCRIPTIONS):
-    """Yield each line, and whether it is a description's text or marker, not a setting.
-
-    Only its own end marker ends a description, as in HEC-RAS: any other is text in it.
-    """
-    end = None
-    for line in lines:
-        marker = line.strip()
-        inside = end is not None
-        if not inside:
-            end = markers.get(marker)
-        yield line, end is not None
-        if inside and marker == end:
-            end = None
-
-
-def _without_descriptions(lines, markers=_DESCRIPTIONS):
-    """Drop the free text between description markers."""
-    return (line for line, described in _mark_descriptions(lines, markers) if not described)
-
 
 def _split_ras_records(
     text: str | bytes, *, keepends: bool = True
