@@ -85,6 +85,8 @@ def load_table(table_path: str | Path | None = None) -> dict[str, Any]:
             isinstance(item, dict)
             and isinstance(item.get("name"), str)
             and bool(item["name"])
+            and isinstance(item.get("stored_name"), str)
+            and bool(item["stored_name"])
             and item.get("columns") in ("cells", "faces")
             for item in series
         ):
@@ -410,7 +412,9 @@ def _determine_allowed_omissions(
         if not isinstance(ver_entry, dict):
             _add(findings, f"original /: HEC-RAS version {version!r} is not in leave-out table v{table['table_version']}")
             return allowed_addrs, expected_areas
-        listed_map = {item["name"]: item["columns"] for item in ver_entry.get("series", [])}
+        listed_map = {
+            item["name"]: (item["columns"], item["stored_name"]) for item in ver_entry.get("series", [])
+        }
         dim_sources = table["dimension_sources"]
         expected_rows, row_err = _read_expected_rows(root_gid, dim_sources["rows"])
         if row_err is not None or expected_rows is None:
@@ -453,7 +457,7 @@ def _determine_allowed_omissions(
                         ser = ser_b.decode("utf-8")
                         if ser not in listed_map:
                             continue
-                        col_kind = listed_map[ser]
+                        col_kind, expected_stored_name = listed_map[ser]
                         s_path = f"/{sr_str}/{area}/{ser}"
                         with closing(h5o.open(area_oid, ser_b)) as s_oid:
                             s_info = h5o.get_info(s_oid)
@@ -494,6 +498,21 @@ def _determine_allowed_omissions(
                                 if loc_text not in valid_locs:
                                     _add(findings, f"original {s_path}: Location={loc_text!r} contradicts {col_kind!r}")
                                     continue
+
+                            name_text, name_err = _read_single_fixed_str(s_oid, b"Name", allow_len1_array=True)
+                            if name_err == "missing":
+                                if version != "5.0.7" or ser not in _LEGACY_NO_LOCATION_SERIES:
+                                    _add(findings, f"original {s_path}: missing required Name attribute for HEC-RAS {version}")
+                                    continue
+                            elif name_err is not None or name_text is None:
+                                _add(findings, f"original {s_path}: Name attribute malformed ({name_err})")
+                                continue
+                            elif name_text != expected_stored_name:
+                                _add(
+                                    findings,
+                                    f"original {s_path}: Name={name_text!r} contradicts expected {expected_stored_name!r}",
+                                )
+                                continue
 
                             rows_text, rows_err = _read_single_fixed_str(s_oid, b"Rows", allow_len1_array=True)
                             if rows_err != "missing":

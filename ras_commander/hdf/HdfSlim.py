@@ -362,9 +362,13 @@ class HdfSlim:
         copied; they affect only internal group storage thresholds and change no data,
         names, links, types, or attributes.
 
-        The original is never opened for writing. When nothing matches the table or the
-        file already carries ``RAS Commander Left Out``, nothing is written and the
-        returned dict reports ``status="skipped"`` and ``written=False``.
+        The original is never opened for writing and is never locked; ``source.sha256`` in
+        the manifest records the hash of the bytes that were copied. On non-Windows
+        systems (and on Windows drives without hard-link support) the OS cannot lock out
+        in-place writes to temporary files between the check and publish. When nothing
+        matches the table or the file already carries ``RAS Commander Left Out``, nothing
+        is written and the returned dict reports ``status="skipped"`` and
+        ``written=False``.
 
         Args:
             hdf_path: Plan result HDF path, or plan number (pass ``ras_object=`` to

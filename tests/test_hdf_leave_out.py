@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import errno
 import json
 import os
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +157,18 @@ def _make_ras_hdf(
                 compression_opts=4,
             )
 
+            stored_names = {
+                "Depth": b"Depth",
+                "Face Shear Stress": b"Shear Stress",
+                "Cell Velocity - Velocity X": b"Velocity X",
+                "Cell Velocity - Velocity Y": b"Velocity Y",
+                "Face Water Surface": b"Face Water Surface",
+                "Cell Eddy Viscosity - Eddy Viscosity X": b"Eddy Viscosity X",
+                "Cell Eddy Viscosity - Eddy Viscosity Y": b"Eddy Viscosity Y",
+                "Face Eddy Viscosity": b"Eddy Viscosity",
+            }
+            is_v507 = bool(file_version and file_version.startswith("HEC-RAS 5.0.7"))
+
             to_add = list(series_66)
             if include_depth and "Depth" not in to_add:
                 to_add.append("Depth")
@@ -167,8 +181,11 @@ def _make_ras_hdf(
                     compression="gzip",
                     compression_opts=4,
                 )
-                loc = b"Cells" if name in cell_names else b"Faces"
-                _write_fixed_str_attr(ds.id, b"Location", loc, strpad=h5t.STR_NULLTERM)
+                if not is_v507:
+                    loc = b"Cells" if name in cell_names else b"Faces"
+                    _write_fixed_str_attr(ds.id, b"Location", loc, strpad=h5t.STR_NULLTERM)
+                    if name in stored_names:
+                        _write_fixed_str_attr(ds.id, b"Name", stored_names[name], strpad=h5t.STR_NULLTERM)
 
             bc = s.create_group("Boundary Conditions")
             bc.create_dataset("BC_1", data=rng.random((T, 5)).astype("<f4"))
@@ -1463,7 +1480,10 @@ def test_finding5_strict_series_identity_rules_in_writer_and_checker(tmp_path: P
     # 2. 5.0.7 series without Location -> allowed in both writer and checker
     def _drop_507_locs(h: h5py.File) -> None:
         for nm in ("Depth", "Face Shear Stress"):
-            h5a.delete(h[f"{SERIES_ROOT}/Area A/{nm}"].id, b"Location")
+            ds_id = h[f"{SERIES_ROOT}/Area A/{nm}"].id
+            for aname in (b"Location", b"Name"):
+                if h5a.exists(ds_id, aname):
+                    h5a.delete(ds_id, aname)
 
     src_507 = _make_ras_hdf(
         tmp_path / "v507_noloc.hdf",
@@ -1627,12 +1647,13 @@ def test_finding7_interrupt_right_after_partial_claim_and_after_real_publish(
     orig_claim = engine._claim_exclusive_file
     calls = {"n": 0}
 
-    def _interrupt_after_first_claim(path: Path, label: str) -> None:
-        orig_claim(path, label)
+    def _interrupt_after_first_claim(path: Path, label: str, **kwargs: Any) -> Any:
+        claim = orig_claim(path, label, **kwargs)
         calls["n"] += 1
         if calls["n"] == 1:
             assert path.exists()
             raise KeyboardInterrupt("interrupt right after partial claim")
+        return claim
 
     monkeypatch.setattr(engine, "_claim_exclusive_file", _interrupt_after_first_claim)
     with pytest.raises(KeyboardInterrupt):
@@ -1929,7 +1950,8 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
         engine.leave_out(src, tmp_path / "hs.hdf", allow_unproven=True, hash_source="False")  # type: ignore[arg-type]
     assert e_hs.value.reason_code == "HDF_SLIM_INPUT_INVALID"
 
-    # 3. Partial modified during independent check -> refused with HDF_SLIM_VERIFY_FAILED
+    # 3. Partial modified during independent check (non-Windows path) -> refused with HDF_SLIM_VERIFY_FAILED
+    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False)
     orig_chk = engine._run_independent_check
 
     def _tamper_partial(s: Path, p: Path, tp: Any) -> list[str]:
@@ -1946,6 +1968,7 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
     assert not out_tp.exists()
     assert not out_tp.with_name(out_tp.name + ".partial").exists()
     monkeypatch.setattr(engine, "_run_independent_check", orig_chk)
+    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", os.name == "nt")
 
     # 4. Manifest published then HDF publish hits FileExistsError -> manifest rolled back too
     out_rb = tmp_path / "rb_out.hdf"
@@ -1965,3 +1988,399 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
     assert not man_rb.exists()
     assert not out_rb.with_name(out_rb.name + ".partial").exists()
     assert not man_rb.with_name(man_rb.name + ".partial").exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-3 regression tests (temp-file guards, post-check freeze, Name attr, reverse hard-link guard)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_temp_file_substitution_blocked_on_windows_for_partial_and_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point 1 (Windows): second thread cannot unlink/replace .partial or .working with hard link to source."""
+    if os.name != "nt":
+        pytest.skip("Windows share-mode guard test")
+
+    # 1a. Attack .partial during _copy_to_working
+    src1 = _make_ras_hdf(tmp_path / "src1.hdf")
+    src1_sha = engine.sha256_file(src1)
+    out1 = tmp_path / "out1.hdf"
+    partial1 = out1.with_name(out1.name + ".partial")
+    attack1_err: list[BaseException | None] = [None]
+    orig_copy = engine._copy_to_working
+
+    def _copy_with_partial_attack(*args: Any, **kwargs: Any) -> Any:
+        done = threading.Event()
+
+        def _attacker() -> None:
+            try:
+                partial1.unlink()
+                os.link(src1, partial1)
+            except BaseException as exc:  # noqa: BLE001
+                attack1_err[0] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_attacker)
+        t.start()
+        assert done.wait(timeout=10)
+        t.join(timeout=10)
+        return orig_copy(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_copy_to_working", _copy_with_partial_attack)
+    res1 = engine.leave_out(src1, out1, allow_unproven=True)
+    assert res1["status"] == "completed"
+    assert isinstance(attack1_err[0], PermissionError), f"expected PermissionError blocking partial unlink, got {attack1_err[0]!r}"
+    assert engine.sha256_file(src1) == src1_sha
+    assert checker.check(src1, out1) == []
+    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
+
+    # 1b. Attack .working right before _unlink_listed_series
+    src2 = _make_ras_hdf(tmp_path / "src2.hdf")
+    src2_sha = engine.sha256_file(src2)
+    out2 = tmp_path / "out2.hdf"
+    work2 = out2.with_name(out2.name + ".working")
+    attack2_err: list[BaseException | None] = [None]
+    orig_unlink = engine._unlink_listed_series
+
+    def _unlink_with_working_attack(*args: Any, **kwargs: Any) -> Any:
+        done = threading.Event()
+
+        def _attacker() -> None:
+            try:
+                work2.unlink()
+                os.link(src2, work2)
+            except BaseException as exc:  # noqa: BLE001
+                attack2_err[0] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_attacker)
+        t.start()
+        assert done.wait(timeout=10)
+        t.join(timeout=10)
+        return orig_unlink(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_unlink_listed_series", _unlink_with_working_attack)
+    res2 = engine.leave_out(src2, out2, allow_unproven=True)
+    assert res2["status"] == "completed"
+    assert isinstance(attack2_err[0], PermissionError), f"expected PermissionError blocking working unlink, got {attack2_err[0]!r}"
+    assert engine.sha256_file(src2) == src2_sha
+    assert checker.check(src2, out2) == []
+
+
+def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point 1 (non-Windows path): identity check catches swapped .partial/.working and cleanup skips foreign files."""
+    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False, raising=False)
+
+    # A. Substitute .partial during _copy_to_working -> refused before ACC_TRUNC; src untouched; foreign partial NOT unlinked
+    src_a = _make_ras_hdf(tmp_path / "src_a.hdf")
+    src_a_sha = engine.sha256_file(src_a)
+    out_a = tmp_path / "out_a.hdf"
+    partial_a = out_a.with_name(out_a.name + ".partial")
+    orig_copy = engine._copy_to_working
+
+    def _swap_partial(*args: Any, **kwargs: Any) -> Any:
+        res = orig_copy(*args, **kwargs)
+        done = threading.Event()
+
+        def _attacker() -> None:
+            partial_a.unlink()
+            os.link(src_a, partial_a)
+            done.set()
+
+        t = threading.Thread(target=_attacker)
+        t.start()
+        assert done.wait(timeout=10)
+        t.join(timeout=10)
+        return res
+
+    monkeypatch.setattr(engine, "_copy_to_working", _swap_partial)
+    with pytest.raises(engine.HdfLeaveOutError) as exc_a:
+        engine.leave_out(src_a, out_a, allow_unproven=True)
+    assert exc_a.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert engine.sha256_file(src_a) == src_a_sha
+    assert not out_a.exists()
+    assert partial_a.exists() and partial_a.samefile(src_a)
+    partial_a.unlink()
+    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
+
+    # B. Substitute .working right after copy -> refused before unlinking series; src untouched; foreign working NOT unlinked
+    src_b = _make_ras_hdf(tmp_path / "src_b.hdf")
+    src_b_sha = engine.sha256_file(src_b)
+    out_b = tmp_path / "out_b.hdf"
+    work_b = out_b.with_name(out_b.name + ".working")
+
+    def _swap_working(*args: Any, **kwargs: Any) -> Any:
+        res = orig_copy(*args, **kwargs)
+        done = threading.Event()
+
+        def _attacker() -> None:
+            work_b.unlink()
+            os.link(src_b, work_b)
+            done.set()
+
+        t = threading.Thread(target=_attacker)
+        t.start()
+        assert done.wait(timeout=10)
+        t.join(timeout=10)
+        return res
+
+    monkeypatch.setattr(engine, "_copy_to_working", _swap_working)
+    with pytest.raises(engine.HdfLeaveOutError) as exc_b:
+        engine.leave_out(src_b, out_b, allow_unproven=True)
+    assert exc_b.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert engine.sha256_file(src_b) == src_b_sha
+    assert not out_b.exists()
+    assert work_b.exists() and work_b.samefile(src_b)
+    work_b.unlink()
+    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
+
+    # C. Substitute .partial right after independent check with a foreign file of matching size+mtime -> refused before publish
+    src_c = _make_ras_hdf(tmp_path / "src_c.hdf")
+    out_c = tmp_path / "out_c.hdf"
+    partial_c = out_c.with_name(out_c.name + ".partial")
+    decoy_c = tmp_path / "decoy_c.hdf"
+    orig_chk = engine._run_independent_check
+
+    def _swap_after_check(*args: Any, **kwargs: Any) -> Any:
+        res = orig_chk(*args, **kwargs)
+        st = os.stat(partial_c)
+        decoy_c.write_bytes(b"\x00" * st.st_size)
+        os.utime(decoy_c, ns=(st.st_atime_ns, st.st_mtime_ns))
+        partial_c.unlink()
+        os.link(decoy_c, partial_c)
+        return res
+
+    monkeypatch.setattr(engine, "_run_independent_check", _swap_after_check)
+    with pytest.raises(engine.HdfLeaveOutError) as exc_c:
+        engine.leave_out(src_c, out_c, allow_unproven=True)
+    assert exc_c.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert not out_c.exists()
+    assert partial_c.exists() and partial_c.samefile(decoy_c)
+    partial_c.unlink()
+
+
+def test_r3_partial_modification_after_check_with_restored_mtime_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point 2 (Windows): second thread cannot modify .partial in-place after check even with mtime restore."""
+    if os.name != "nt":
+        pytest.skip("Windows read-only guard test")
+
+    src = _make_ras_hdf(tmp_path / "src_freeze.hdf")
+    out = tmp_path / "out_freeze.hdf"
+    partial = out.with_name(out.name + ".partial")
+    attack_err: list[BaseException | None] = [None]
+    orig_chk = engine._run_independent_check
+
+    def _tamper_after_check(*args: Any, **kwargs: Any) -> Any:
+        findings = orig_chk(*args, **kwargs)
+        done = threading.Event()
+
+        def _attacker() -> None:
+            try:
+                st = os.stat(partial)
+                with open(partial, "r+b") as fh:
+                    fh.seek(0)
+                    b0 = fh.read(1)
+                    fh.seek(0)
+                    fh.write(bytes([b0[0] ^ 0xFF]))
+                os.utime(partial, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except BaseException as exc:  # noqa: BLE001
+                attack_err[0] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_attacker)
+        t.start()
+        assert done.wait(timeout=10)
+        t.join(timeout=10)
+        return findings
+
+    monkeypatch.setattr(engine, "_run_independent_check", _tamper_after_check)
+    res = engine.leave_out(src, out, allow_unproven=True)
+    assert res["status"] == "completed"
+    assert isinstance(attack_err[0], PermissionError), f"expected PermissionError blocking post-check write, got {attack_err[0]!r}"
+    assert checker.check(src, out) == []
+    assert engine.sha256_file(out) == res["output"]["sha256"]
+
+
+def test_r3_stored_name_mismatch_and_missing_name_refused_in_writer_and_checker(tmp_path: Path) -> None:
+    """Point 3: renamed series (Name=Velocity under Face Water Surface) and missing Name on 6.6 refused by both."""
+    # 1. Face Velocity renamed to Face Water Surface: Location=Faces matches, but Name=Velocity contradicts table
+    def _renamed_velocity(h: h5py.File) -> None:
+        ds_id = h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id
+        if h5a.exists(ds_id, b"Name"):
+            h5a.delete(ds_id, b"Name")
+        _write_fixed_str_attr(ds_id, b"Name", b"Velocity", strpad=h5t.STR_NULLTERM)
+
+    src_ren = _make_ras_hdf(tmp_path / "renamed_vel.hdf", extra_setup=_renamed_velocity)
+    plan_ren = engine.plan_leave_out(src_ren)
+    assert plan_ren["must_stay_full"] is True
+    assert plan_ren["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    with pytest.raises(engine.HdfLeaveOutError) as exc_ren:
+        engine.leave_out(src_ren, tmp_path / "out_ren.hdf", allow_unproven=True)
+    assert exc_ren.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert any("Name" in f for f in checker.check(src_ren, src_ren))
+
+    # 2. Missing Name attribute on 6.6 series -> refused by writer and flagged by checker
+    def _missing_name(h: h5py.File) -> None:
+        ds_id = h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id
+        if h5a.exists(ds_id, b"Name"):
+            h5a.delete(ds_id, b"Name")
+
+    src_miss = _make_ras_hdf(tmp_path / "missing_name66.hdf", extra_setup=_missing_name)
+    assert engine.plan_leave_out(src_miss)["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    with pytest.raises(engine.HdfLeaveOutError) as exc_miss:
+        engine.leave_out(src_miss, tmp_path / "out_miss.hdf", allow_unproven=True)
+    assert exc_miss.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert any("Name" in f for f in checker.check(src_miss, src_miss))
+
+    # 3. 5.0.7 with no attributes at all on Depth / Face Shear Stress -> allowed by both
+    def _strip_507_attrs(h: h5py.File) -> None:
+        for nm in ("Depth", "Face Shear Stress"):
+            ds_id = h[f"{SERIES_ROOT}/Area A/{nm}"].id
+            for aname in (b"Location", b"Name"):
+                if h5a.exists(ds_id, aname):
+                    h5a.delete(ds_id, aname)
+
+    src_507 = _make_ras_hdf(
+        tmp_path / "v507_noattrs.hdf",
+        file_version="HEC-RAS 5.0.7 March 2019",
+        series_66=("Face Shear Stress",),
+        include_depth=True,
+        extra_setup=_strip_507_attrs,
+    )
+    out_507 = tmp_path / "v507_noattrs_out.hdf"
+    assert engine.leave_out(src_507, out_507, allow_unproven=True)["status"] == "completed"
+    assert checker.check(src_507, out_507) == []
+
+    # 4. 5.0.7 with a contradicting Name=Velocity on Face Shear Stress -> refused by both
+    def _bad_507_name(h: h5py.File) -> None:
+        _strip_507_attrs(h)
+        _write_fixed_str_attr(h[f"{SERIES_ROOT}/Area A/Face Shear Stress"].id, b"Name", b"Velocity")
+
+    src_507_bad = _make_ras_hdf(
+        tmp_path / "v507_badname.hdf",
+        file_version="HEC-RAS 5.0.7 March 2019",
+        series_66=("Face Shear Stress",),
+        include_depth=True,
+        extra_setup=_bad_507_name,
+    )
+    assert engine.plan_leave_out(src_507_bad)["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert any("Name" in f for f in checker.check(src_507_bad, src_507_bad))
+
+
+def test_r3_reverse_hard_link_guard_specifically_tested(tmp_path: Path) -> None:
+    """Point 4: explicitly asserts 'hard-link identity merged' (o_caddr in o_to_s) with identical rc=2."""
+    def _add_two_pairs_ab_cd(h: h5py.File) -> None:
+        g = h.create_group("RevPairs")
+        d1 = g.create_dataset("A1", data=np.array([7, 8, 9], dtype="<i4"))
+        d2 = g.create_dataset("B1", data=np.array([7, 8, 9], dtype="<i4"))
+        g["C_a2"] = d1
+        g["D_b2"] = d2
+
+    src = _make_ras_hdf(tmp_path / "rev_src.hdf", extra_setup=_add_two_pairs_ab_cd)
+    out = tmp_path / "rev_out.hdf"
+    engine.leave_out(src, out, allow_unproven=True)
+    assert checker.check(src, out) == []
+
+    # Re-wire so every dataset keeps rc=2 and identical data, while B1 merges onto A1's object in output
+    with h5py.File(out, "r+") as h:
+        g = h["RevPairs"]
+        del g["B1"]
+        del g["C_a2"]
+        g["B1"] = g["A1"]
+        g["C_a2"] = g["D_b2"]
+
+    findings = checker.check(src, out)
+    assert any("hard-link identity merged" in f for f in findings), findings
+    assert any("hard-link identity split" in f for f in findings), findings
+
+
+def test_r3_windows_no_hardlink_fallback_and_copy_uses_claimed_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows fallback when drive lacks hard links; non-Windows copy writes through claimed fd."""
+    src = _make_ras_hdf(tmp_path / "fb_src.hdf")
+
+    # 1. Windows hard-link unsupported fallback -> releases guard, checks identity, renames
+    if os.name == "nt":
+        out_fb = tmp_path / "fb_out.hdf"
+
+        def _no_hardlinks(*args: Any, **kwargs: Any) -> None:
+            err = OSError(errno.EOPNOTSUPP, "hard links unsupported")
+            err.winerror = 50  # ERROR_NOT_SUPPORTED
+            raise err
+
+        monkeypatch.setattr(engine.os, "link", _no_hardlinks)
+        res = engine.leave_out(src, out_fb, allow_unproven=True)
+        assert res["status"] == "completed"
+        assert checker.check(src, out_fb) == []
+        assert not out_fb.with_name(out_fb.name + ".partial").exists()
+        monkeypatch.setattr(engine.os, "link", os.link)
+
+    # 2. Non-Windows path: _copy_to_working writes through claimed fd (never reopens work by name)
+    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False)
+    src_fd = _make_ras_hdf(tmp_path / "fd_src.hdf")
+    src_fd_sha = engine.sha256_file(src_fd)
+    out_fd = tmp_path / "fd_out.hdf"
+    work_fd = out_fd.with_name(out_fd.name + ".working")
+    orig_copy = engine._copy_to_working
+    orig_fdopen = engine.os.fdopen
+    used_fd: list[int] = []
+
+    def _track_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        used_fd.append(fd)
+        return orig_fdopen(fd, *args, **kwargs)
+
+    def _check_claimed_fd(*args: Any, **kwargs: Any) -> Any:
+        claims = engine._active_claims()
+        assert claims is not None and claims[work_fd].fd is not None
+        expected = claims[work_fd].fd
+        res = orig_copy(*args, **kwargs)
+        assert expected in used_fd
+        assert claims[work_fd].fd is None
+        return res
+
+    monkeypatch.setattr(engine.os, "fdopen", _track_fdopen)
+    monkeypatch.setattr(engine, "_copy_to_working", _check_claimed_fd)
+    res_fd = engine.leave_out(src_fd, out_fd, allow_unproven=True)
+    assert res_fd["status"] == "completed"
+    assert engine.sha256_file(src_fd) == src_fd_sha
+    assert checker.check(src_fd, out_fd) == []
+    monkeypatch.setattr(engine.os, "fdopen", orig_fdopen)
+    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
+
+    # 3. Table missing stored_name is refused by both engine and checker
+    bad_tbl = tmp_path / "no_stored_name.json"
+    bad_tbl.write_text(
+        json.dumps(
+            {
+                "schema": engine.TABLE_SCHEMA,
+                "table_version": 1,
+                "series_root": SERIES_ROOT,
+                "dimension_sources": {
+                    "rows": TIME_PATH,
+                    "cells": f"{GEOM_2D}/{{area}}/Cells Center Coordinate",
+                    "faces": f"{GEOM_2D}/{{area}}/Faces FacePoint Indexes",
+                },
+                "versions": {"6.6": {"state": "unproven", "series": [{"name": "Face Water Surface", "columns": "faces"}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(engine.HdfLeaveOutError) as e_tbl:
+        engine.plan_leave_out(src_fd, table_path=bad_tbl)
+    assert e_tbl.value.reason_code == "HDF_SLIM_INPUT_INVALID"
+    assert any("table" in f.lower() for f in checker.check(src_fd, out_fd, table_path=bad_tbl))
+
+    # 4. Docs mention source.sha256 meaning and non-Windows limitation
+    for text in (engine.__doc__ or "", engine.leave_out.__doc__ or "", HdfSlim.leave_out.__doc__ or ""):
+        norm = " ".join(text.lower().split())
+        assert "source.sha256" in norm
+        assert "non-windows" in norm or "other systems" in norm

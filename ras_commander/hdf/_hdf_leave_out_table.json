@@ -12,11 +12,13 @@
       "series": [
         {
           "columns": "cells",
-          "name": "Depth"
+          "name": "Depth",
+          "stored_name": "Depth"
         },
         {
           "columns": "faces",
-          "name": "Face Shear Stress"
+          "name": "Face Shear Stress",
+          "stored_name": "Shear Stress"
         }
       ],
       "state": "unproven"
@@ -25,31 +27,38 @@
       "series": [
         {
           "columns": "faces",
-          "name": "Face Shear Stress"
+          "name": "Face Shear Stress",
+          "stored_name": "Shear Stress"
         },
         {
           "columns": "cells",
-          "name": "Cell Velocity - Velocity X"
+          "name": "Cell Velocity - Velocity X",
+          "stored_name": "Velocity X"
         },
         {
           "columns": "cells",
-          "name": "Cell Velocity - Velocity Y"
+          "name": "Cell Velocity - Velocity Y",
+          "stored_name": "Velocity Y"
         },
         {
           "columns": "faces",
-          "name": "Face Water Surface"
+          "name": "Face Water Surface",
+          "stored_name": "Face Water Surface"
         },
         {
           "columns": "cells",
-          "name": "Cell Eddy Viscosity - Eddy Viscosity X"
+          "name": "Cell Eddy Viscosity - Eddy Viscosity X",
+          "stored_name": "Eddy Viscosity X"
         },
         {
           "columns": "cells",
-          "name": "Cell Eddy Viscosity - Eddy Viscosity Y"
+          "name": "Cell Eddy Viscosity - Eddy Viscosity Y",
+          "stored_name": "Eddy Viscosity Y"
         },
         {
           "columns": "faces",
-          "name": "Face Eddy Viscosity"
+          "name": "Face Eddy Viscosity",
+          "stored_name": "Eddy Viscosity"
         }
       ],
       "state": "unproven"

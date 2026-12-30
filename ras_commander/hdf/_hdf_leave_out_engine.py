@@ -9,16 +9,23 @@ they affect only internal group storage thresholds and change no data, names, li
 types, or attributes.
 
 Method:
-1. Read-only preflight on the original file (never opened for writing).
+1. Read-only preflight on the original file (never opened for writing and never locked).
 2. Copy the original to a writable working copy beside the output (hashing the copied
-   bytes as they stream) and unlink listed series.
+   bytes as they stream; ``source.sha256`` records the hash of those copied bytes) and
+   unlink listed series.
 3. Create ``<output>.partial`` with the original's file creation and root group creation
    properties, copy the working tree with one ``H5Ocopy`` into a non-colliding temporary
    group, move its children to the root in order, and write the root comment and root
    attributes with their exact HDF5 types via low-level ``h5a``.
 4. Add one root attribute ``RAS Commander Left Out`` (fixed-length UTF-8 JSON).
-5. Hash ``<output>.partial``, run ``_hdf_leave_out_check.py`` independently on original
-   and ``<output>.partial``, and verify neither the original nor the partial file changed.
+5. On Windows, hold a non-delete share guard on each temporary file from creation and
+   replace ``<output>.partial``'s guard with a read-only share guard (with no gap) before
+   hashing, running ``_hdf_leave_out_check.py``, and publishing via hard link. On other
+   systems (and on Windows drives without hard-link support) the OS provides no mandatory
+   share-mode lock across check and publish, so another process with write access to the
+   output folder could still modify temporary bytes in place; path identity
+   (``st_dev``, ``st_ino``, ``st_nlink == 1``) is checked before every write, publish, and
+   clean-up unlink.
 6. Write and publish the manifest (if requested) exclusively, then publish
    ``<output>.partial`` to ``<output>`` without ever overwriting an existing file.
 
@@ -38,6 +45,7 @@ Exit codes: 0 completed or skipped, 1 refused or failed, 2 bad arguments or exis
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib
 import importlib.metadata
@@ -47,14 +55,21 @@ import os
 import platform
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+if os.name == "nt":
+    import _winapi
+else:  # pragma: no cover - non-Windows
+    _winapi = None  # type: ignore[assignment]
 
 import h5py
 import numpy as np
@@ -93,6 +108,27 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 _STATE = threading.local()
 # Elsewhere a rename replaces a file that is there, so a hard link takes its place.
 _RENAME_KEEPS_EXISTING = os.name == "nt"
+_USE_WINDOWS_GUARDS = os.name == "nt"
+_WIN_GENERIC_READ = 0x80000000
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_CREATE_NEW = 1
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+_WIN_HARDLINK_UNSUPPORTED = frozenset({1, 50, 1142})
+_POSIX_HARDLINK_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK})
+
+
+@dataclass
+class _TempClaim:
+    """Tracks an exclusively created temporary file, its identity, and optional Windows guard."""
+
+    path: Path
+    dev: int
+    ino: int
+    win_handle: int | None = None
+    fd: int | None = None
+    frozen: bool = False
 
 BAD_REQUEST_CODES = ("HDF_SLIM_INPUT_INVALID", "HDF_SLIM_OUTPUT_EXISTS")
 REASON_CODES = (
@@ -257,6 +293,8 @@ def load_table(table_path: str | Path | None = None) -> dict[str, Any]:
             isinstance(item, dict)
             and isinstance(item.get("name"), str)
             and bool(item["name"])
+            and isinstance(item.get("stored_name"), str)
+            and bool(item["stored_name"])
             and item.get("columns") in ("cells", "faces")
             for item in series
         ):
@@ -648,7 +686,9 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
 
         ver_state = str(ver_entry.get("state", "unproven"))
         plan["version_state"] = ver_state
-        listed_map = {item["name"]: item["columns"] for item in ver_entry.get("series", [])}
+        listed_map = {
+            item["name"]: (item["columns"], item["stored_name"]) for item in ver_entry.get("series", [])
+        }
 
         blocker, committed_paths = _preflight_scan_tree(src)
         if blocker is not None:
@@ -696,7 +736,7 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
                                 ser = ser_b.decode("utf-8")
                                 if ser not in listed_map:
                                     continue
-                                col_kind = listed_map[ser]
+                                col_kind, expected_stored_name = listed_map[ser]
                                 s_path = f"/{sr_str}/{area}/{ser}"
                                 with closing(h5o.open(area_oid, ser_b)) as s_oid:
                                     s_info = h5o.get_info(s_oid)
@@ -759,6 +799,27 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
                                                 f"{s_path} has Location={loc_text!r}, contradicting {col_kind!r}. Keep the full file.",
                                                 committed_paths,
                                             )
+
+                                    name_text, name_err = _read_single_fixed_str(s_oid, b"Name", allow_len1_array=True)
+                                    if name_err == "missing":
+                                        if parsed_ver != "5.0.7" or ser not in _LEGACY_NO_LOCATION_SERIES:
+                                            return _stop(
+                                                "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                                f"{s_path} is missing the required Name attribute for HEC-RAS {parsed_ver}. Keep the full file.",
+                                                committed_paths,
+                                            )
+                                    elif name_err is not None or name_text is None:
+                                        return _stop(
+                                            "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                            f"{s_path} has a malformed Name attribute ({name_err}). Keep the full file.",
+                                            committed_paths,
+                                        )
+                                    elif name_text != expected_stored_name:
+                                        return _stop(
+                                            "HDF_SLIM_UNSUPPORTED_LAYOUT",
+                                            f"{s_path} has Name={name_text!r}, contradicting expected {expected_stored_name!r}. Keep the full file.",
+                                            committed_paths,
+                                        )
 
                                     rows_text, rows_err = _read_single_fixed_str(s_oid, b"Rows", allow_len1_array=True)
                                     if rows_err != "missing":
@@ -842,19 +903,180 @@ def _pick_temp_group_name(existing: set[bytes]) -> bytes:
         idx += 1
 
 
-def _active_claims() -> set[Path] | None:
-    stack: list[set[Path]] | None = getattr(_STATE, "claims", None)
+def _active_claims() -> dict[Path, _TempClaim] | None:
+    stack: list[dict[Path, _TempClaim]] | None = getattr(_STATE, "claims", None)
     return stack[-1] if stack else None
 
 
-def _active_published() -> set[Path] | None:
-    stack: list[set[Path]] | None = getattr(_STATE, "published", None)
+def _active_published() -> dict[Path, tuple[int, int]] | None:
+    stack: list[dict[Path, tuple[int, int]]] | None = getattr(_STATE, "published", None)
     return stack[-1] if stack else None
 
 
-def _claim_exclusive_file(path: Path, label: str) -> None:
-    """Create ``path`` exclusively with O_CREAT|O_EXCL and register ownership immediately."""
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+def _release_guard(claim: _TempClaim) -> None:
+    """Close any open descriptor or Windows guard handle held for ``claim``."""
+    if claim.fd is not None:
+        fd = claim.fd
+        claim.fd = None
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if claim.win_handle is not None:
+        handle = claim.win_handle
+        claim.win_handle = None
+        if _winapi is not None:
+            try:
+                _winapi.CloseHandle(handle)
+            except OSError:
+                pass
+
+
+def _verify_temp_identity(claim: _TempClaim, *, expected_nlink: int = 1) -> None:
+    """Verify ``claim.path`` is still the exact regular file we created exclusively."""
+    try:
+        st = os.lstat(claim.path)
+    except OSError as exc:
+        raise HdfLeaveOutError(
+            "HDF_SLIM_VERIFY_FAILED",
+            f"Temporary file {claim.path.name} disappeared or became unreadable ({exc}). Output was discarded.",
+        ) from exc
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or int(st.st_dev) != claim.dev
+        or int(st.st_ino) != claim.ino
+        or int(st.st_nlink) != expected_nlink
+    ):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_VERIFY_FAILED",
+            f"Temporary file {claim.path.name} no longer matches the file created by this run "
+            "(replaced, hard-linked, or altered externally). Output was discarded.",
+        )
+
+
+def _matches_identity(path: Path, dev: int, ino: int, *, expected_nlink: int | None = None) -> bool:
+    """Return True only when ``path`` is a regular file with exact ``(dev, ino)`` (and link count)."""
+    if dev == 0 and ino == 0:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or int(st.st_dev) != dev or int(st.st_ino) != ino:
+        return False
+    if expected_nlink is not None and int(st.st_nlink) != expected_nlink:
+        return False
+    return True
+
+
+def _safe_unlink_claim(claim: _TempClaim, *, expected_nlink: int | None = 1) -> None:
+    """Release guards and unlink ``claim.path`` only if it is still the file we created."""
+    is_ours = _matches_identity(claim.path, claim.dev, claim.ino, expected_nlink=expected_nlink)
+    _release_guard(claim)
+    if not is_ours:
+        return
+    if not _matches_identity(claim.path, claim.dev, claim.ino, expected_nlink=expected_nlink):
+        return
+    try:
+        os.unlink(claim.path)
+    except FileNotFoundError:
+        pass
+
+
+def _cleanup_claims(
+    claimed: dict[Path, _TempClaim],
+    published_files: dict[Path, tuple[int, int]],
+    *,
+    keep_published: bool = False,
+) -> None:
+    """Release all temporary guards and remove only files verified to belong to this run."""
+    for claim in list(claimed.values()):
+        try:
+            _safe_unlink_claim(claim, expected_nlink=1)
+        except OSError:
+            pass
+    claimed.clear()
+    if not keep_published:
+        for pub_path, (dev, ino) in list(published_files.items()):
+            if _matches_identity(pub_path, dev, ino):
+                try:
+                    os.unlink(pub_path)
+                except OSError:
+                    pass
+        published_files.clear()
+
+
+def _freeze_temp_readonly(claim: _TempClaim) -> None:
+    """On Windows, acquire a read-only share guard before releasing the rw guard (zero gap)."""
+    _verify_temp_identity(claim, expected_nlink=1)
+    if _USE_WINDOWS_GUARDS and _winapi is not None:
+        try:
+            ro_handle = _winapi.CreateFile(
+                str(claim.path),
+                _WIN_GENERIC_READ,
+                _WIN_FILE_SHARE_READ,
+                0,
+                _WIN_OPEN_EXISTING,
+                _WIN_FILE_ATTRIBUTE_NORMAL,
+                0,
+            )
+        except OSError as exc:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_VERIFY_FAILED",
+                f"Could not lock temporary file {claim.path.name} read-only "
+                f"(another handle may still have write access): {exc}. Output was discarded.",
+            ) from exc
+        old_handle = claim.win_handle
+        claim.win_handle = ro_handle
+        claim.frozen = True
+        if old_handle is not None:
+            try:
+                _winapi.CloseHandle(old_handle)
+            except OSError:
+                pass
+        _verify_temp_identity(claim, expected_nlink=1)
+    else:
+        claim.frozen = True
+
+
+def _claim_exclusive_file(path: Path, label: str, *, keep_fd: bool = False) -> _TempClaim:
+    """Create ``path`` exclusively, record its identity, and hold a Windows non-delete guard."""
+    claims = _active_claims()
+    if _USE_WINDOWS_GUARDS and _winapi is not None:
+        try:
+            handle = _winapi.CreateFile(
+                str(path),
+                _WIN_GENERIC_READ,
+                _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+                0,
+                _WIN_CREATE_NEW,
+                _WIN_FILE_ATTRIBUTE_NORMAL,
+                0,
+            )
+        except FileExistsError as exc:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_OUTPUT_EXISTS",
+                f"{label} already exists ({path.name}), or another process is writing it. Choose another output path.",
+            ) from exc
+        claim = _TempClaim(path=path, dev=0, ino=0, win_handle=handle)
+        if claims is not None:
+            claims[path] = claim
+        try:
+            st = os.lstat(path)
+            claim.dev = int(st.st_dev)
+            claim.ino = int(st.st_ino)
+        except BaseException:
+            _release_guard(claim)
+            if claims is not None:
+                claims.pop(path, None)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return claim
+
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags, 0o666)
     except FileExistsError as exc:
@@ -862,44 +1084,65 @@ def _claim_exclusive_file(path: Path, label: str) -> None:
             "HDF_SLIM_OUTPUT_EXISTS",
             f"{label} already exists ({path.name}), or another process is writing it. Choose another output path.",
         ) from exc
-    claims = _active_claims()
-    if claims is not None:
-        claims.add(path)
-    os.close(fd)
-
-
-def _write_exclusive_bytes(path: Path, data: bytes, label: str) -> None:
-    """Create ``path`` with O_CREAT|O_EXCL, register ownership immediately, and write ``data`` to that fd."""
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, flags, 0o666)
-    except FileExistsError as exc:
-        raise HdfLeaveOutError(
-            "HDF_SLIM_OUTPUT_EXISTS",
-            f"{label} already exists ({path.name}), or another process is writing it. Choose another path.",
-        ) from exc
-    claims = _active_claims()
+        st = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    claim = _TempClaim(path=path, dev=int(st.st_dev), ino=int(st.st_ino), fd=fd if keep_fd else None)
     if claims is not None:
-        claims.add(path)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
+        claims[path] = claim
+    if not keep_fd:
+        os.close(fd)
+    return claim
+
+
+def _write_exclusive_bytes(path: Path, data: bytes, label: str) -> _TempClaim:
+    """Create ``path`` exclusively, write ``data``, and freeze it read-only on Windows."""
+    claim = _claim_exclusive_file(path, label, keep_fd=not _USE_WINDOWS_GUARDS)
+    if claim.fd is not None:
+        fd = claim.fd
+        claim.fd = None
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    else:
+        _verify_temp_identity(claim, expected_nlink=1)
+        with open(path, "wb") as fh:
+            fh.write(data)
+    _freeze_temp_readonly(claim)
+    return claim
 
 
 def _copy_to_working(source: Path, work: Path, *, compute_sha256: bool = True) -> str | None:
     """Stream raw bytes from ``source`` to writable ``work`` and hash the exact copied bytes."""
+    claims = _active_claims()
+    claim = claims.get(work) if claims is not None else None
+    fd: int | None = None
+    if claim is not None and claim.fd is not None:
+        fd = claim.fd
+        claim.fd = None
+    elif claim is not None:
+        _verify_temp_identity(claim, expected_nlink=1)
+
     digest = hashlib.sha256() if compute_sha256 else None
-    with open(source, "rb") as src_fh, open(work, "wb") as dst_fh:
-        while True:
-            chunk = src_fh.read(_COPY_BLOCK_BYTES)
-            if not chunk:
-                break
-            dst_fh.write(chunk)
-            if digest is not None:
-                digest.update(chunk)
+    with open(source, "rb") as src_fh:
+        dst_ctx = os.fdopen(fd, "wb") if fd is not None else open(work, "wb")
+        with dst_ctx as dst_fh:
+            while True:
+                chunk = src_fh.read(_COPY_BLOCK_BYTES)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
     return digest.hexdigest() if digest is not None else None
 
 
 def _unlink_listed_series(work: Path, plan: Mapping[str, Any], table: Mapping[str, Any]) -> None:
+    claims = _active_claims()
+    claim = claims.get(work) if claims is not None else None
+    if claim is not None:
+        _verify_temp_identity(claim, expected_nlink=1)
     sr_parts = tuple(p.encode("utf-8") for p in str(table["series_root"]).strip("/").split("/"))
     with h5py.File(work, "r+") as h, closing(h5g.open(h.id, b"/")) as root_gid:
         sr_gid = _open_by_parts(root_gid, sr_parts)
@@ -919,6 +1162,12 @@ def _build_output_from_working(
     marker: Mapping[str, Any],
 ) -> None:
     """Create ``partial`` from the working copy with original FCPL/root GCPL, single H5Ocopy, root attrs, and marker."""
+    claims = _active_claims()
+    if claims is not None:
+        if work in claims:
+            _verify_temp_identity(claims[work], expected_nlink=1)
+        if partial in claims:
+            _verify_temp_identity(claims[partial], expected_nlink=1)
     with h5py.File(work, "r") as wrk, closing(h5g.open(wrk.id, b"/")) as wrk_root:
         with closing(wrk.id.get_create_plist()) as fcpl_s, closing(wrk_root.get_create_plist()) as gcpl_s:
             fcpl_d = fcpl_s.copy()
@@ -1011,26 +1260,64 @@ def _run_independent_check(source: Path, partial: Path, table_path: str | Path |
 
 def _publish_exclusive(partial: Path, output: Path) -> None:
     """Publish ``partial`` to ``output`` atomically without ever overwriting an existing file."""
+    claims = _active_claims()
     published = _active_published()
-    if _RENAME_KEEPS_EXISTING:
-        os.rename(partial, output)
-        if published is not None:
-            published.add(output)
+    claim = claims.get(partial) if claims is not None else None
+    if claim is not None:
+        _verify_temp_identity(claim, expected_nlink=1)
+        dev, ino = claim.dev, claim.ino
     else:
+        st = os.lstat(partial)
+        dev, ino = int(st.st_dev), int(st.st_ino)
+
+    def _link_then_unlink() -> None:
         os.link(partial, output)
         # From here on the output is there, also when an interrupt comes before the next line.
         if published is not None:
-            published.add(output)
+            published[output] = (dev, ino)
+        if claim is not None:
+            _release_guard(claim)
         try:
-            os.unlink(partial)
+            # The output is right already. A name that is not ours any more is left alone.
+            if _matches_identity(partial, dev, ino):
+                os.unlink(partial)
         except OSError:
-            os.unlink(output)
+            if _matches_identity(output, dev, ino):
+                os.unlink(output)
             if published is not None:
-                published.discard(output)
+                published.pop(output, None)
             raise
-    claims = _active_claims()
+
+    if _USE_WINDOWS_GUARDS and claim is not None and claim.win_handle is not None:
+        # Hold the read-only guard across os.link so the file stays unmodifiable until published.
+        try:
+            _link_then_unlink()
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if (
+                getattr(exc, "winerror", None) not in _WIN_HARDLINK_UNSUPPORTED
+                and exc.errno not in _POSIX_HARDLINK_UNSUPPORTED
+            ):
+                raise
+            # Drive without hard-link support (e.g. FAT32/exFAT): release guard, re-check, rename.
+            _release_guard(claim)
+            _verify_temp_identity(claim, expected_nlink=1)
+            os.rename(partial, output)
+            if published is not None:
+                published[output] = (dev, ino)
+    elif _RENAME_KEEPS_EXISTING:
+        if claim is not None:
+            _release_guard(claim)
+            _verify_temp_identity(claim, expected_nlink=1)
+        os.rename(partial, output)
+        if published is not None:
+            published[output] = (dev, ino)
+    else:
+        _link_then_unlink()
+
     if claims is not None:
-        claims.discard(partial)
+        claims.pop(partial, None)
 
 
 def manifest_aliases(manifest: Path, protected: Sequence[Path]) -> bool:
@@ -1063,18 +1350,30 @@ def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> None:
         )
     man_partial = man_p.with_name(man_p.name + ".partial")
     payload = _serialize_manifest(manifest)
-    _write_exclusive_bytes(man_partial, payload, "Manifest temporary file")
+
+    claims_stack: list[dict[Path, _TempClaim]] = getattr(_STATE, "claims", None) or []
+    pub_stack: list[dict[Path, tuple[int, int]]] = getattr(_STATE, "published", None) or []
+    _STATE.claims = claims_stack
+    _STATE.published = pub_stack
+    local_claims: dict[Path, _TempClaim] = {}
+    local_pub: dict[Path, tuple[int, int]] = {}
+    claims_stack.append(local_claims)
+    pub_stack.append(local_pub)
     try:
+        _write_exclusive_bytes(man_partial, payload, "Manifest temporary file")
         _publish_exclusive(man_partial, man_p)
     except FileExistsError as exc:
-        man_partial.unlink(missing_ok=True)
+        _cleanup_claims(local_claims, local_pub, keep_published=(man_p in local_pub))
         raise HdfLeaveOutError(
             "HDF_SLIM_OUTPUT_EXISTS",
             f"Manifest file appeared before publish: {man_p.name}. Existing file was kept untouched.",
         ) from exc
     except BaseException:
-        man_partial.unlink(missing_ok=True)
+        _cleanup_claims(local_claims, local_pub, keep_published=(man_p in local_pub))
         raise
+    finally:
+        claims_stack.pop()
+        pub_stack.pop()
 
 
 def leave_out(
@@ -1089,11 +1388,14 @@ def leave_out(
 ) -> dict[str, Any]:
     """Write a leave-out copy of ``source`` to ``output`` after independent checking.
 
-    Never opens ``source`` for writing and never overwrites an existing ``output`` or
-    ``manifest_path``. Root-group storage tuning hints (``link_phase_change`` and
-    ``est_link_info``) are not exposed by h5py and are not copied; they affect only
-    internal group storage thresholds and change no data, names, links, types, or
-    attributes. When nothing matches the table or ``source`` already carries
+    Never opens ``source`` for writing, never locks ``source``, and never overwrites an
+    existing ``output`` or ``manifest_path``. ``source.sha256`` in the returned manifest
+    records the hash of the bytes that were copied. Root-group storage tuning hints
+    (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not
+    copied; they affect only internal group storage thresholds and change no data, names,
+    links, types, or attributes. On non-Windows systems (and on Windows drives without
+    hard-link support) the OS cannot lock out in-place writes to temporary files between
+    the check and publish. When nothing matches the table or ``source`` already carries
     ``RAS Commander Left Out``, nothing is written and the returned dict reports
     ``status='skipped'`` and ``written=False``.
     """
@@ -1198,18 +1500,18 @@ def leave_out(
     }
     started, t0 = _stamp(), time.monotonic()
 
-    claims_stack: list[set[Path]] = getattr(_STATE, "claims", None) or []
-    pub_stack: list[set[Path]] = getattr(_STATE, "published", None) or []
+    claims_stack: list[dict[Path, _TempClaim]] = getattr(_STATE, "claims", None) or []
+    pub_stack: list[dict[Path, tuple[int, int]]] = getattr(_STATE, "published", None) or []
     _STATE.claims = claims_stack
     _STATE.published = pub_stack
-    claimed: set[Path] = set()
-    published_files: set[Path] = set()
+    claimed: dict[Path, _TempClaim] = {}
+    published_files: dict[Path, tuple[int, int]] = {}
     claims_stack.append(claimed)
     pub_stack.append(published_files)
 
     try:
-        _claim_exclusive_file(partial, "Partial output")
-        _claim_exclusive_file(work, "Working copy")
+        partial_claim = _claim_exclusive_file(partial, "Partial output")
+        work_claim = _claim_exclusive_file(work, "Working copy", keep_fd=not _USE_WINDOWS_GUARDS)
 
         source_sha = _copy_to_working(src_path, work, compute_sha256=hash_source)
         if _file_fingerprint(src_path) != src_fp_start:
@@ -1223,8 +1525,11 @@ def leave_out(
         _build_output_from_working(work, partial, committed_paths, marker)
         write_seconds = time.monotonic() - t0
 
-        work.unlink(missing_ok=True)
-        claimed.discard(work)
+        claimed.pop(work, None)
+        _safe_unlink_claim(work_claim, expected_nlink=1)
+
+        # Lock partial read-only (Windows) and confirm identity BEFORE hashing and checking
+        _freeze_temp_readonly(partial_claim)
 
         # Hash the new partial file BEFORE the independent check to shorten check->publish window
         output_sha = sha256_file(partial)
@@ -1241,13 +1546,14 @@ def leave_out(
                 "Output was discarded and the original file is untouched.",
             )
 
-        # Re-check fingerprints of both original and partial right before publishing
+        # Re-check fingerprints and temp identity right before publishing
         if _file_fingerprint(src_path) != src_fp_start:
             raise HdfLeaveOutError(
                 "HDF_SLIM_SOURCE_CHANGED",
                 f"Original file {src_path.name} changed while leave-out was running "
                 "(size, modification time, or file identity differs). Output was discarded.",
             )
+        _verify_temp_identity(partial_claim, expected_nlink=1)
         if _file_fingerprint(partial) != partial_fp_before_check:
             raise HdfLeaveOutError(
                 "HDF_SLIM_VERIFY_FAILED",
@@ -1301,41 +1607,25 @@ def leave_out(
         _publish_exclusive(partial, out_path)
         return manifest
     except HdfLeaveOutError:
-        for p in list(claimed):
-            p.unlink(missing_ok=True)
-        if out_path not in published_files:
-            for p in list(published_files):
-                p.unlink(missing_ok=True)
+        _cleanup_claims(claimed, published_files, keep_published=(out_path in published_files))
         raise
     except FileExistsError as exc:
-        for p in list(claimed):
-            p.unlink(missing_ok=True)
-        if out_path not in published_files:
-            for p in list(published_files):
-                p.unlink(missing_ok=True)
+        _cleanup_claims(claimed, published_files, keep_published=(out_path in published_files))
         raise HdfLeaveOutError(
             "HDF_SLIM_OUTPUT_EXISTS",
             f"Destination file already exists before publish ({exc}). Existing file was kept untouched.",
         ) from exc
     except OSError as exc:
-        for p in list(claimed):
-            p.unlink(missing_ok=True)
-        if out_path not in published_files:
-            for p in list(published_files):
-                p.unlink(missing_ok=True)
+        _cleanup_claims(claimed, published_files, keep_published=(out_path in published_files))
         raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"I/O error while creating leave-out copy: {exc}") from exc
     except BaseException:
-        for p in list(claimed):
-            p.unlink(missing_ok=True)
+        _cleanup_claims(claimed, published_files, keep_published=(out_path in published_files))
         if out_path in published_files:
             print(
                 f"Interrupted after publishing finished, checked output {out_path.name}; "
                 "the finished file was kept in place.",
                 file=sys.stderr,
             )
-        else:
-            for p in list(published_files):
-                p.unlink(missing_ok=True)
         raise
     finally:
         claims_stack.pop()
