@@ -9,6 +9,10 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **One subdomain at a time can run beside other HEC-RAS jobs.**
+  `RasSubdomain.compute_subdomains(max_workers=1)` now solves each breakout in the working
+  project. It used a worker folder before, and copying the results back stopped when any other
+  HEC-RAS process was running on the machine, although the solve had succeeded.
 - **HEC-RAS 6.6 keeps the mesh of an exact-cell cut.** When the geometry HDF is newer than its
   `.g##` text file, HEC-RAS 6.6 discards the stored 2D mesh and builds another one from the
   cell points. `GeomPreprocessor.run_geometry_preprocessor()` rewrote the HDF just before the

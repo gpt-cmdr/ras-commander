@@ -920,13 +920,19 @@ def compute_subdomains(breakout_set: SubdomainBreakoutSet, *, max_workers: int =
                 if not ok:
                     raise RuntimeError(f"{sid}: could not write the inflow from {up} to {line['name']}")
         start = time.time()
-        result = RasCmdr.compute_parallel(plan_number=[plan_of[s] for s in ids], max_workers=max_workers,
-                                          num_cores=num_cores, ras_object=ras, force_rerun=True)
+        if max_workers == 1:
+            # Nothing runs in parallel, so solve in the working project itself. Worker folders would
+            # only add a copy, and their copy-back waits for every HEC-RAS process on the machine.
+            solved = {plan_of[s]: bool(RasCmdr.compute_plan(plan_of[s], ras_object=ras, num_cores=num_cores,
+                                                            force_rerun=True)) for s in ids}
+        else:
+            result = RasCmdr.compute_parallel(plan_number=[plan_of[s] for s in ids], max_workers=max_workers,
+                                              num_cores=num_cores, ras_object=ras, force_rerun=True)
+            solved = {p: bool(ok) for p, ok in result.execution_results.items()}
         wall = time.time() - start
         ras.plan_df = ras.get_plan_entries()
         for sid in ids:
-            ok = bool(getattr(result, "execution_results", {}).get(plan_of[sid], False)) \
-                if hasattr(result, "execution_results") else bool(result)
+            ok = solved.get(plan_of[sid], False)
             hdf = ras.plan_df.set_index("plan_number").loc[plan_of[sid], "HDF_Results_Path"]
             rows.append({"subdomain_id": sid, "tier": int(tier), "plan_number": plan_of[sid],
                          "success": ok, "tier_wall_clock_s": wall, "plan_hdf_path": hdf})

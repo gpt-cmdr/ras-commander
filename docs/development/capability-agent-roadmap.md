@@ -45,7 +45,7 @@ Current release notes explicitly remove unimplemented SSH, WinRM, AWS, Azure, an
 
 [October 24: exact-cell subdomain authoring, validation, runs, and comparisons](https://github.com/gpt-cmdr/ras-commander/commit/ed4446a8a8d85800ea746ae3c7d9e7ecf335905d) introduced the full workflow in `RasSubdomain` and its tests. [October 25: parent-plan inflow selection](https://github.com/gpt-cmdr/ras-commander/commit/f83f326642) and [optional closed-edge normal-depth outflow](https://github.com/gpt-cmdr/ras-commander/commit/a52ff7ed1a) show why the workflow needs more than geometric clipping.
 
-[237: hydraulic subdomain breakout](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/237_hydraulic_subdomain_breakout.ipynb) demonstrates two Salt Draw subdomains and parent comparisons in HEC-RAS 6.4.1. Use its comparison design and documented limitations when creating the skill; do not generalize its outcome to arbitrary partitions, bidirectional exchanges, or metric models without current capability evidence.
+[237: hydraulic subdomain breakout](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/237_hydraulic_subdomain_breakout.ipynb) demonstrates two Salt Draw subdomains and parent comparisons in HEC-RAS 6.6. Use its comparison design and documented limitations when creating the skill; do not generalize its outcome to arbitrary partitions, bidirectional exchanges, or metric models without current capability evidence.
 
 ### Floodway and encroachment
 
