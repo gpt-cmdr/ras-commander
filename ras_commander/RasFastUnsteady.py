@@ -1112,12 +1112,46 @@ def _contains(ancestor, path):
     return any(_same_file(ancestor, candidate) for candidate in candidates)
 
 
-def _copy_project(source, destination):
+def _other_plan_results(source, number, input_paths):
+    """Names of the result HDFs that a run of plan ``number`` does not read.
+
+    A result that the plan or flow text names is kept: ``Prior WS Filename``
+    starts a run from the water surface of another plan.
+    """
+    result = re.compile(
+        re.escape(source.project_name) + r"(\.p\d\d)\.hdf", re.IGNORECASE
+    )
+    text = "\n".join(
+        path.read_text(encoding="utf-8", errors="replace").lower()
+        for path in input_paths
+        if re.fullmatch(r"\.[pu]\d\d", path.suffix, re.IGNORECASE) and path.is_file()
+    )
+    names = set()
+    for child in Path(source.project_folder).iterdir():
+        match = result.fullmatch(child.name)
+        if match is None:
+            continue
+        plan = match.group(1).lower()
+        if plan != f".p{number}" and plan not in text:
+            names.add(child.name)
+    return names
+
+
+def _copy_project(source, destination, *, skip=()):
+    """Copy the project folder, without the ``skip`` files at its top level."""
+    root = os.path.normcase(str(source.project_folder))
+
+    def ignore(directory, names):
+        ignored = _ignore_for_copy(directory, names)
+        if os.path.normcase(str(directory)) == root:
+            ignored.update(skip)
+        return ignored
+
     shutil.copytree(
         source.project_folder,
         destination,
         dirs_exist_ok=True,
-        ignore=_ignore_for_copy,
+        ignore=ignore,
     )
     project = RasPrj()
     project.initialize(
@@ -2015,7 +2049,15 @@ class RasFastUnsteady:
             with TemporaryDirectory(prefix=".fu-", dir=destination.parent) as scratch:
                 stage_root = Path(scratch)
                 project = _copy_project(
-                    source, stage_root / "project" if in_place else destination
+                    source,
+                    stage_root / "project" if in_place else destination,
+                    # A batch solves its plans in one project: copying the
+                    # results so far would make each run slower than the last.
+                    skip=(
+                        _other_plan_results(source, number, input_paths)
+                        if in_place
+                        else ()
+                    ),
                 )
                 if in_place:
                     # The copy must hold the snapshotted inputs: an edit made

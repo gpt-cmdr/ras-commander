@@ -468,10 +468,10 @@ def test_input_changed_and_restored_around_the_copy_is_refused(
     copy_project = fu._copy_project
     solved = []
 
-    def copy_edited_plan(ras, destination):
+    def copy_edited_plan(ras, destination, **kwargs):
         plan_file.write_bytes(original_text + b"\n")
         try:
-            return copy_project(ras, destination)
+            return copy_project(ras, destination, **kwargs)
         finally:
             plan_file.write_bytes(original_text)
 
@@ -485,6 +485,42 @@ def test_input_changed_and_restored_around_the_copy_is_refused(
     assert details["failure_stage"] == "staging"
     assert details["changed_inputs"] == [plan_file.name]
     assert solved == []
+
+
+def test_in_place_run_does_not_copy_the_results_of_other_plans(
+    source, tmp_path, monkeypatch
+):
+    folder = Path(source.project_folder)
+    name = source.project_name
+    results = {plan: folder / f"{name}.p{plan}.hdf" for plan in ("91", "92")}
+    for path in results.values():
+        path.write_bytes(b"result of another plan")
+    unrelated = folder / "Other.p91.hdf"
+    unrelated.write_bytes(b"not a result of this project")
+    # The plan starts from the water surface of plan 92, so it reads that result.
+    flow = next(p for p in fu._source_input_paths(source, PLAN) if ".u" in p.suffix)
+    with flow.open("a", encoding="utf-8") as stream:
+        stream.write(f"Prior WS Filename={name}.p92\n")
+    copied = []
+    copy_project = fu._copy_project
+
+    def record_copy(ras, destination, **kwargs):
+        project = copy_project(ras, destination, **kwargs)
+        copied.append({path.name for path in Path(destination).iterdir()})
+        return project
+
+    monkeypatch.setattr(fu, "_copy_project", record_copy)
+    _fake_pipeline(monkeypatch)
+
+    assert _run(source).success is True
+    assert _run(source, tmp_path / "dest").success is True
+
+    in_place, separate = copied
+    assert results["91"].name not in in_place
+    assert {results["92"].name, unrelated.name, flow.name} <= in_place
+    # A separate destination is a complete copy of the project.
+    assert {results["91"].name, results["92"].name} <= separate
+    assert all(p.read_bytes() == b"result of another plan" for p in results.values())
 
 
 def test_overwrite_refuses_a_destination_locked_for_another_project(

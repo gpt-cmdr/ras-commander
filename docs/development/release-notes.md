@@ -9,6 +9,11 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **In-place fast-unsteady runs no longer copy the results of other plans.**
+  `RasCmdr.compute_plan(engine="rust")` without `dest_folder` prepares the plan in a temporary
+  copy of the project. That copy included every result HDF in the folder, so each plan of a batch
+  needed more time and disk space than the one before. A result that the plan or its unsteady
+  flow file names, such as in `Prior WS Filename`, is still copied.
 - **Starting a run from an earlier result now works.** `RasUnsteady.set_prior_ws_filename()` and
   `set_initial_flow_method("prior_ws")` wrote the file and the profile without `Use Prior WS=-1`, so
   HEC-RAS ignored them and started as if they weren't there. They now switch the option on, write the
