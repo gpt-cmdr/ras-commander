@@ -543,6 +543,8 @@ def _line_problem(line: Dict[str, Any], compiled: Dict[str, np.ndarray], shared:
     Outlet and inflow lines must get exactly the faces of their split line. The
     other lines must get at least one face, and not every face.
     """
+    from scipy.optimize import linear_sum_assignment
+
     name = line["name"]
     got = compiled.get(name, np.empty((0, 2)))
     total = sum(len(v) for v in compiled.values())
@@ -551,8 +553,9 @@ def _line_problem(line: Dict[str, Any], compiled: Dict[str, np.ndarray], shared:
         problems.append("no external faces")
     elif line.get("face_midpoints") is not None:
         gap = np.linalg.norm(np.asarray(line["face_midpoints"], float)[:, None] - got[None], axis=2)
-        missing = int((gap.min(axis=1) > _FACE_MATCH_TOL).sum())
-        extra = int((gap.min(axis=0) > _FACE_MATCH_TOL).sum())
+        close = gap <= _FACE_MATCH_TOL
+        matched = int(close[linear_sum_assignment(close, maximize=True)].sum())  # one-to-one
+        missing, extra = len(gap) - matched, len(got) - matched
         if missing or extra:
             problems.append(f"split line has {len(gap)} faces: {missing} missing, {extra} extra")
     elif line_count > 1 and len(got) >= max(total, 2):

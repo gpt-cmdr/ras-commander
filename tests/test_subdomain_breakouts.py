@@ -383,3 +383,15 @@ def test_perimeter_placement_keeps_the_long_way_round():
     placed = LineString(dict(bo._placement_variants(line, child, child.exterior))[
         "along perimeter, ends trimmed 10 ft"])
     assert placed.length == pytest.approx(280, abs=10)
+
+
+def test_each_compiled_face_matches_only_one_split_face():
+    outlet = {**_outlet(), "face_midpoints": np.array([[0.0, 0.0]])}
+    close_pair = {"Out_ND_1": np.array([[0.0, 0.0], [0.4, 0.0]])}
+    assert bo._line_problem(outlet, close_pair, set(), 2) == "split line has 1 faces: 0 missing, 1 extra"
+    outlet["face_midpoints"] = np.array([[0.0, 0.0], [0.4, 0.0]])
+    assert bo._line_problem(outlet, {"Out_ND_1": np.array([[0.0, 0.0]])}, set(), 2) \
+        == "split line has 2 faces: 1 missing, 0 extra"
+    # 0.4 is nearest to both 0.0 and 0.8, but a full pairing exists.
+    outlet["face_midpoints"] = np.array([[0.4, 0.0], [0.0, 0.0]])
+    assert bo._line_problem(outlet, {"Out_ND_1": np.array([[0.4, 0.0], [0.8, 0.0]])}, set(), 2) == ""
