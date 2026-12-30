@@ -2114,6 +2114,9 @@ class RasMonteCarlo:
         clear_geompre: bool = False,
         clone_geom: bool = False,
         workers: Optional[list] = None,
+        *,
+        engine: str = "native",
+        engine_options: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """
         Run a Monte Carlo ensemble using RasPermutation as the execution engine.
@@ -2135,6 +2138,14 @@ class RasMonteCarlo:
                 init_ras_worker(). When provided, plans are distributed
                 across the remote fleet via compute_parallel_remote()
                 instead of local compute_parallel().
+            engine: "native" for HEC-RAS or "rust" for fast-unsteady. With
+                "rust", up to max_workers batch folders run at the same time
+                and the plans of one folder run one after another: lower
+                max_plans_per_batch to create enough folders. HEC-RAS still
+                preprocesses every plan, so a perturbed geometry needs only
+                clone_geom=True. Not available with workers or clear_geompre.
+            engine_options: Further RasCmdr.compute_plan() arguments for
+                engine="rust", such as {"rust_executable": path}.
 
         Returns:
             Dictionary containing the master log path, enriched results
@@ -2156,6 +2167,9 @@ class RasMonteCarlo:
         timeout_sec = RasCmdr._normalize_max_runtime(timeout_sec)
         if workers and timeout_sec is not None:
             raise ValueError("timeout_sec is not supported for remote workers; configure worker runtime limits instead")
+        RasPermutation._check_engine(
+            engine, engine_options, bool(workers), clear_geompre, False
+        )
         prepared_samples = RasMonteCarlo._prepare_samples_df(samples_df)
 
         plan_matrix = RasPermutation.generate_plans(
@@ -2176,6 +2190,8 @@ class RasMonteCarlo:
             timeout_sec=timeout_sec,
             clear_geompre=clear_geompre,
             workers=workers,
+            engine=engine,
+            engine_options=engine_options,
         )
 
         if "sample_id" in results_df.columns:

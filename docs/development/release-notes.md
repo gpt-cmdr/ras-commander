@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Ensembles of 2D models no longer log two misleading warnings.** `RasPermutation` and
+  `RasMonteCarlo` warned that cross-section results were missing from every plan without cross
+  sections. `HdfResultsPlan.get_runtime_data()` divided by zero for runs that store no compute
+  time, such as fast-unsteady runs. Their speed is now `NaN` instead of infinity.
+- **Failed ensemble runs are now counted.** When one plan of a batch failed without writing a
+  result HDF, `RasPermutation.execute_and_summarize()` left its status blank, and
+  `RasMonteCarlo.run_ensemble()` did not include it in `failed`. The plan is now `failed`.
+- **Ensembles can run on fast-unsteady.** `RasMonteCarlo.run_ensemble()` and
+  `RasPermutation.execute_and_summarize()` accept `engine="rust"`, and `engine_options` for
+  further `RasCmdr.compute_plan()` arguments. HEC-RAS still preprocesses every plan. Up to
+  `max_workers` batch folders run at the same time, and the plans of one folder run one after
+  another, so choose `max_plans_per_batch` to create enough folders.
 - **One subdomain at a time can run beside other HEC-RAS jobs.**
   `RasSubdomain.compute_subdomains(max_workers=1)` now solves each breakout in the working
   project. It used a worker folder before, and copying the results back stopped when any other

@@ -1,6 +1,7 @@
 """Suite-wide isolation for process state that real HEC-RAS interop changes."""
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -44,6 +45,45 @@ def pytest_collection_modifyitems(config, items):
         callspec = getattr(item, "callspec", None)
         if not marker.args or (callspec is not None and callspec.id in marker.args):
             item.add_marker(skip)
+
+
+_FAILED = pytest.StashKey[bool]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.failed:
+        item.stash[_FAILED] = True
+    return report
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item):
+    """Empty the tmp_path of a test that passed.
+
+    The offline tier writes about 26 GB of project copies, more than a CI runner
+    can be relied on to have free. The empty folder stays, so no later test gets
+    the same path: pytest shortens long test names, and
+    ``tmp_path_retention_policy=failed`` would let two tests share a path. The
+    library remembers some paths for the life of the process, for example to
+    warn once per file.
+    """
+    folder = (getattr(item, "funcargs", None) or {}).get("tmp_path")
+    result = yield
+    if folder is None or item.stash.get(_FAILED, False):
+        return result
+    basetemp = item.config._tmp_path_factory.getbasetemp()
+    if basetemp in Path(folder).parents:
+        for child in Path(folder).iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+    return result
 
 
 def _detach_dotnet_console():

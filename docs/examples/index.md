@@ -39,13 +39,13 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
     | Runtime requirements | Installed HEC-RAS release compatible with the project; notebook config selects 7.0; Writable working-copy destination |
     | Evidence scope | Execution and completion evidence are separate from hydraulic acceptance; inspect the final result and diagnostics. |
 
-??? info "117 - Monte Carlo Preparation and Ensemble Workflow"
+??? info "117 - Monte Carlo Uncertainty for a Dam-Breach Model"
 
     [Open notebook](../notebooks/117_monte_carlo_uncertainty.md)
 
     | Contract | Scope |
     | --- | --- |
-    | Evidence scope | Saved outputs demonstrate model inspection and sampling only; no hydraulic ensemble or uncertainty estimate was computed. |
+    | Evidence scope | Saved outputs hold 130 completed runs and two HEC-RAS comparisons. The input distributions are demonstrations, so the spread is not an uncertainty estimate for this dam. |
 
 ??? info "118 - Repeat an Unsteady Run from Compiled Inputs"
 
@@ -331,7 +331,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [114 - Parameter Permutation Sweeps with RasPermutation](../notebooks/114_parameter_permutation.md)<br>Generate Cartesian products of parameter ranges, automatically partition into batch folders (respecting the 99-plan HEC-RAS limit), execute in parallel, and collect results into audit-friendly CSV logs. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/114_parameter_permutation.ipynb) | 3.5 min |
 | [115 - Real-Time Execution Monitoring with Callbacks](../notebooks/115_real_time_execution_monitoring.md)<br>This notebook demonstrates how to use execution callbacks for real-time monitoring of HEC-RAS plan execution. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/115_real_time_execution_monitoring.ipynb) | 1.4 min |
 | [116 - HDF Output Options Read Benchmark](../notebooks/116_hdf_output_options_benchmark.md)<br>Use the `BaldEagleCrkMulti2D` example project and plan `06` to compare HDF write settings by measuring ras-commander HDF read performance after the plans have been computed. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/116_hdf_output_options_benchmark.ipynb) | 13.8 min |
-| [117 - Monte Carlo Preparation and Ensemble Workflow](../notebooks/117_monte_carlo_uncertainty.md)<br>Inspect a real model and generate parameter samples; retain an unexecuted ensemble recipe with explicit convergence and failure-handling requirements. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/117_monte_carlo_uncertainty.ipynb) | 10.4 min |
+| [117 - Monte Carlo Uncertainty for a Dam-Breach Model](../notebooks/117_monte_carlo_uncertainty.md)<br>Run 100 breach and inflow samples and 30 roughness samples of a dam-breach model with fast-unsteady, check the solver against HEC-RAS, test whether the samples suffice, and compare the spread of the maximum water surface at points below the dam. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/117_monte_carlo_uncertainty.ipynb) | 1.1 h |
 | [118 - Repeat an Unsteady Run from Compiled Inputs](../notebooks/118_precompiled_unsteady_runs.md)<br>Capture one compiled HEC-RAS 7.0.2 unsteady bundle, solve it twice with compute_plan_precompiled(), and compare the solver-only results with a normal run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/118_precompiled_unsteady_runs.ipynb) | 3.6 min |
 | [120 - Win32COM Automation](../notebooks/120_automating_ras_with_win32com.md)<br>Demonstrate Windows HEC-RAS GUI automation helpers for dialogs, RAS Mapper, and stored-map workflows that require an interactive desktop. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/120_automating_ras_with_win32com.ipynb) | 13 s |
 | [121 - HECRASController Profiles](../notebooks/121_legacy_hecrascontroller_and_rascontrol.md)<br>Use the Windows HECRASController through RasControl to execute configured legacy plans and extract steady profiles or unsteady time series. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/121_legacy_hecrascontroller_and_rascontrol.ipynb) | 2.2 min |
