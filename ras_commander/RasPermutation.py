@@ -867,7 +867,17 @@ class RasPermutation:
         from concurrent.futures import ThreadPoolExecutor
 
         from .RasCmdr import RasCmdr
+        from .RasFastUnsteady import _normalize_accepted
         from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project
+
+        # Every plan reads these, so a one-shot iterator must become a tuple first.
+        if engine_options.get("rust_accept_omitted_outputs") is not None:
+            engine_options = {
+                **engine_options,
+                "rust_accept_omitted_outputs": _normalize_accepted(
+                    engine_options["rust_accept_omitted_outputs"]
+                ),
+            }
 
         def run(batch_folder: Path) -> Dict[str, Tuple[bool, float]]:
             log = pd.read_csv(batch_folder / "permutations_log.csv")

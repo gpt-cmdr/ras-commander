@@ -74,7 +74,11 @@ def test_batch_folders_run_together_and_plans_of_one_folder_in_order(
         ras_object=SimpleNamespace(ras_exe_path="Ras.exe"),
         timeout_sec=60,
         engine="rust",
-        engine_options={"rust_executable": "fast-unsteady.exe"},
+        engine_options={
+            "rust_executable": "fast-unsteady.exe",
+            # Every plan needs the approvals, although this iterator can be read only once.
+            "rust_accept_omitted_outputs": iter(["write_detailed"]),
+        },
     )
 
     for folder in ("batch_1", "batch_2"):
@@ -86,6 +90,7 @@ def test_batch_folders_run_together_and_plans_of_one_folder_in_order(
             "num_cores": 1,
             "max_runtime": 60.0,
             "rust_executable": "fast-unsteady.exe",
+            "rust_accept_omitted_outputs": ("write_detailed",),
         }
         for _, _, kwargs in calls
     )
