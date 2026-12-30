@@ -13,6 +13,7 @@ import itertools
 import math
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -816,6 +817,98 @@ class RasPermutation:
         }
 
     @staticmethod
+    def _check_engine(
+        engine: str,
+        engine_options: Optional[Dict[str, Any]],
+        use_remote: bool,
+        clear_geompre: bool,
+        force_geompre: bool,
+    ) -> None:
+        """Reject engine settings before any plan runs."""
+        if engine not in ("native", "rust"):
+            raise ValueError('engine must be "native" or "rust"')
+        if engine == "native":
+            if engine_options:
+                raise ValueError('engine_options require engine="rust"')
+            return
+        refused = {
+            "workers": use_remote,
+            "clear_geompre": clear_geompre,
+            "force_geompre": force_geompre,
+        }
+        requested = [name for name, selected in refused.items() if selected]
+        if requested:
+            raise ValueError('engine="rust" does not accept: ' + ", ".join(requested))
+        # Results must land in the batch project, where they are summarized.
+        reserved = {
+            "plan_number", "ras_object", "engine", "dest_folder",
+            "num_cores", "max_runtime",
+        } & set(engine_options or {})
+        if reserved:
+            raise ValueError(
+                "engine_options cannot set: " + ", ".join(sorted(reserved))
+            )
+
+    @staticmethod
+    def _compute_batches_rust(
+        batch_folders: List[Path],
+        source_ras: Any,
+        *,
+        max_workers: int,
+        num_cores: int,
+        max_runtime: Optional[float],
+        engine_options: Dict[str, Any],
+    ) -> Dict[Path, Dict[str, Tuple[bool, float]]]:
+        """Solve each batch project with fast-unsteady, several folders at once.
+
+        Plans of one project run in sequence because each run publishes into it.
+        Returns the success and the elapsed seconds of each plan. The seconds
+        include HEC-RAS preprocessing.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from .RasCmdr import RasCmdr
+        from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project
+
+        def run(batch_folder: Path) -> Dict[str, Tuple[bool, float]]:
+            log = pd.read_csv(batch_folder / "permutations_log.csv")
+            batch_ras = RasPrj()
+            batch_prj = _matching_copied_prj_file(
+                batch_folder, getattr(source_ras, "prj_file", None)
+            )
+            init_ras_project(
+                batch_prj or batch_folder,
+                getattr(source_ras, "ras_exe_path", None),
+                ras_object=batch_ras,
+                load_results_summary=False,
+                hide_intro=True,
+            )
+            _inherit_ras_version(batch_ras, source_ras)
+            outcomes = {}
+            for plan_number in log["plan_number"].astype(str).str.zfill(2):
+                started = time.perf_counter()
+                result = RasCmdr.compute_plan(
+                    plan_number,
+                    ras_object=batch_ras,
+                    engine="rust",
+                    num_cores=num_cores,
+                    max_runtime=max_runtime,
+                    **engine_options,
+                )
+                outcomes[plan_number] = (bool(result), time.perf_counter() - started)
+                if not result:
+                    details = getattr(result, "execution_details", None) or {}
+                    logger.error(
+                        "fast-unsteady did not complete plan %s in %s: %s",
+                        plan_number, batch_folder.name,
+                        details.get("failure_detail") or details.get("status"),
+                    )
+            return outcomes
+
+        with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as executor:
+            return dict(zip(batch_folders, executor.map(run, batch_folders)))
+
+    @staticmethod
     @log_call
     def execute_and_summarize(
         plan_matrix: dict,
@@ -826,6 +919,9 @@ class RasPermutation:
         clear_geompre: bool = False,
         force_geompre: bool = False,
         workers: Optional[List[Any]] = None,
+        *,
+        engine: str = "native",
+        engine_options: Optional[Dict[str, Any]] = None,
     ) -> pd.DataFrame:
         """
         Execute generated batch folders and append summary metrics to master log.
@@ -845,6 +941,18 @@ class RasPermutation:
                 init_ras_worker(). When provided, plans are distributed
                 across the remote fleet via compute_parallel_remote()
                 instead of local compute_parallel().
+            engine: "native" for HEC-RAS or "rust" for fast-unsteady, as in
+                RasCmdr.compute_plan(). With "rust", up to max_workers batch
+                folders run at the same time and the plans of one folder run
+                one after another, so set max_plans_per_batch in
+                generate_plans() to create several folders. HEC-RAS still
+                preprocesses every plan. Not available with workers,
+                clear_geompre or force_geompre.
+            engine_options: Further RasCmdr.compute_plan() arguments for
+                engine="rust", such as {"rust_executable": path}.
+
+        With engine="rust", ``runtime_seconds`` is the elapsed time of each
+        compute_plan() call, HEC-RAS preprocessing included.
         """
         from .RasCmdr import RasCmdr
         from .RasPrj import RasPrj, _inherit_ras_version, _matching_copied_prj_file, init_ras_project, ras
@@ -865,6 +973,19 @@ class RasPermutation:
         timeout_sec = RasCmdr._normalize_max_runtime(timeout_sec)
         if use_remote and timeout_sec is not None:
             raise ValueError("timeout_sec is not supported for remote workers; configure worker runtime limits instead")
+        RasPermutation._check_engine(
+            engine, engine_options, use_remote, clear_geompre, force_geompre
+        )
+        rust_results: Dict[Path, Dict[str, Tuple[bool, float]]] = {}
+        if engine == "rust":
+            rust_results = RasPermutation._compute_batches_rust(
+                [Path(folder) for folder in plan_matrix["batch_folders"]],
+                source_ras,
+                max_workers=max_workers,
+                num_cores=num_cores,
+                max_runtime=timeout_sec,
+                engine_options=engine_options or {},
+            )
 
         batch_results: List[pd.DataFrame] = []
         for batch_folder in plan_matrix["batch_folders"]:
@@ -894,7 +1015,16 @@ class RasPermutation:
 
             plan_numbers = batch_log_df["plan_number"].tolist()
 
-            if use_remote:
+            if engine == "rust":
+                execution_success_map = {
+                    plan_num: success
+                    for plan_num, (success, _) in rust_results[batch_folder].items()
+                }
+                summary_df = RasPermutation._rows_for_plans(
+                    batch_ras.update_results_df(plan_numbers=plan_numbers),
+                    plan_numbers,
+                )
+            elif use_remote:
                 from .remote import compute_parallel_remote
 
                 remote_results = compute_parallel_remote(
@@ -989,6 +1119,11 @@ class RasPermutation:
             else:
                 runtime_hours = pd.Series(np.nan, index=summary_df.index)
             summary_df["runtime_seconds"] = runtime_hours * 3600.0
+            if engine == "rust":
+                # The engine does not write HEC-RAS's process timings.
+                summary_df["runtime_seconds"] = summary_df["plan_number"].map(
+                    {plan: seconds for plan, (_, seconds) in rust_results[batch_folder].items()}
+                )
 
             summary_df["max_wse"] = summary_df["hdf_path"].apply(
                 lambda value: RasPermutation._extract_max_wse(

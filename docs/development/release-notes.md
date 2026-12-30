@@ -9,6 +9,11 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Ensembles can run on fast-unsteady.** `RasMonteCarlo.run_ensemble()` and
+  `RasPermutation.execute_and_summarize()` accept `engine="rust"`, and `engine_options` for
+  further `RasCmdr.compute_plan()` arguments. HEC-RAS still preprocesses every plan. Up to
+  `max_workers` batch folders run at the same time, and the plans of one folder run one after
+  another, so choose `max_plans_per_batch` to create enough folders.
 - **Subdomain outlets must use exactly the faces of their split line.**
   `RasSubdomain.apply_breakouts()` accepted an outlet or inflow line as soon as HEC-RAS gave
   it at least one face and not all of them. On Salt Draw, HEC-RAS gave a three-face outlet
