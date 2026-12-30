@@ -9,6 +9,19 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Optional 2D time series can be left out of result HDF files without repacking.**
+  `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
+  omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`
+  copies the file via a working copy and a single `H5Ocopy` so every retained name,
+  hard-link identity, datatype, dataspace, attribute, creation property, comment, and
+  raw stored chunk or byte sequence stays equal to the original, records the omissions in
+  the root attribute `RAS Commander Left Out`, and runs an independent check
+  (`_hdf_leave_out_check.py`) before publishing `<output>.partial` without overwriting an
+  existing file. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
+  marked `unproven` pending five-model RAS Mapper map comparisons; pass
+  `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
+  (variable-length types, references, external/virtual storage, non-hard links, link
+  loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
 - **Ensembles of 2D models no longer log two misleading warnings.** `RasPermutation` and
   `RasMonteCarlo` warned that cross-section results were missing from every plan without cross
   sections. `HdfResultsPlan.get_runtime_data()` divided by zero for runs that store no compute

@@ -1,0 +1,58 @@
+{
+  "dimension_sources": {
+    "cells": "Geometry/2D Flow Areas/{area}/Cells Center Coordinate",
+    "faces": "Geometry/2D Flow Areas/{area}/Faces FacePoint Indexes",
+    "rows": "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Time"
+  },
+  "schema": "ras-commander-hdf-leave-out-table/v1",
+  "series_root": "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/2D Flow Areas",
+  "table_version": 1,
+  "versions": {
+    "5.0.7": {
+      "series": [
+        {
+          "columns": "cells",
+          "name": "Depth"
+        },
+        {
+          "columns": "faces",
+          "name": "Face Shear Stress"
+        }
+      ],
+      "state": "unproven"
+    },
+    "6.6": {
+      "series": [
+        {
+          "columns": "faces",
+          "name": "Face Shear Stress"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Velocity - Velocity X"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Velocity - Velocity Y"
+        },
+        {
+          "columns": "faces",
+          "name": "Face Water Surface"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Eddy Viscosity - Eddy Viscosity X"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Eddy Viscosity - Eddy Viscosity Y"
+        },
+        {
+          "columns": "faces",
+          "name": "Face Eddy Viscosity"
+        }
+      ],
+      "state": "unproven"
+    }
+  }
+}

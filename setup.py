@@ -141,6 +141,9 @@ setup(
             "resources/*.json",
             "resources/templates/*/*",
         ],
+        "ras_commander.hdf": [
+            "_hdf_leave_out_table.json",
+        ],
         "ras_commander.native": [
             "InvokeRas5GeometryLandCover.ps1",
             "InvokeRas5LandCover.ps1",
