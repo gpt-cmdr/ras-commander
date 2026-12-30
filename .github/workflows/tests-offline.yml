@@ -24,6 +24,9 @@ name: Offline tests
 # includes a real 0.4 s wall-clock deadline test.
 # pytest is held below 9 because several tests compare sequences of
 # coordinate tuples with pytest.approx, which pytest 9 rejects.
+# The parallel pass writes about 26 GB of temporary project copies, more than the
+# runner can be relied on to have free. tmp_path_retention_policy=failed deletes a
+# test's tmp_path when it passes and keeps it when it fails.
 # TESTING.md documents the tiers and how to run each one.
 on:
   pull_request:
@@ -87,6 +90,7 @@ jobs:
           --deselect tests/test_owned_process_scope.py
           --deselect tests/test_rust_preprocess_review_fixes.py
           -p no:cacheprovider
+          -o tmp_path_retention_policy=failed
           -n auto
           -q
           -rfE
