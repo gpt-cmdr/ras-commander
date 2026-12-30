@@ -502,6 +502,25 @@ def test_second_pair_replacement_failure_restores_exact_original_bytes(
     assert len(list(tmp_path.glob("*.cell-subset-*.bak"))) == 2
 
 
+def test_written_pair_leaves_the_text_newer_than_its_hdf(tmp_path, monkeypatch):
+    """HEC-RAS 6.6 rebuilds the stored mesh when the geometry HDF is the newer file."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    plan, _, target = planned(tmp_path)
+    _fake_native_runtime(monkeypatch, tmp_path)
+
+    def worker(argv, **kwargs):
+        Path(argv[-1]).write_text(json.dumps({"mesh_state": "Complete"}))
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    assert GeomMesh.apply_cell_subset(plan).ok
+    hdf = Path(str(target) + ".hdf")
+    assert target.stat().st_mtime - hdf.stat().st_mtime >= 1
+
+
 def written_subset(tmp_path):
     from ras_commander.geom._cell_subset import _selection, _write_subset
 

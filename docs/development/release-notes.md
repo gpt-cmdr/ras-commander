@@ -9,6 +9,12 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **HEC-RAS 6.6 keeps the mesh of an exact-cell cut.** When the geometry HDF is newer than its
+  `.g##` text file, HEC-RAS 6.6 discards the stored 2D mesh and builds another one from the
+  cell points. `GeomPreprocessor.run_geometry_preprocessor()` rewrote the HDF just before the
+  launch, so a subdomain cut in 6.6 could stop with "face errors detected on the perimeter of
+  the mesh". Removing old tables no longer changes the date of the HDF, and
+  `GeomMesh.apply_cell_subset()` leaves the text file as the newer one.
 - **Subdomain outlets must use exactly the faces of their split line.**
   `RasSubdomain.apply_breakouts()` accepted an outlet or inflow line as soon as HEC-RAS gave
   it at least one face and not all of them. On Salt Draw, HEC-RAS gave a three-face outlet
