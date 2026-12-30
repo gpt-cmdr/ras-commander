@@ -1054,7 +1054,7 @@ def test_preserves_comments_committed_types_fill_sparse_dense_unicode(tmp_path: 
         assert marker["schema"] == engine.MARKER_SCHEMA
         assert marker["table_version"] == 1
         assert marker["areas"] == res["areas_left_out"]
-        assert h5o.get_comment(h.id, b".") == b"root object comment"
+        assert h["/"].id.get_comment(b".") == b"root object comment"
         assert h["Plan Data/SparseChunks"].id.get_num_chunks() == 1
         # Committed type identity preserved on both dataset and root attribute
         ds_t = h["Plan Data/UsingShared"].id.get_type()
@@ -1613,22 +1613,27 @@ def test_an_h5py_that_cannot_list_chunks_is_refused(tmp_path: Path, monkeypatch:
     assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
 
 
-def test_leftover_memory_is_not_taken_for_a_comment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """h5py returns that for an object without a comment. On Linux it is seldom empty."""
+def test_comments_are_read_from_memory_that_still_holds_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``h5o.get_comment`` of h5py 3.16 doesn't, and on Linux it gives garbage."""
+    comments = {b".": b"of the root", b"Geometry": b"of a group", f"{SERIES_ROOT}/Area A/Water Surface".encode(): b"x"}
     src = _make_ras_hdf(tmp_path / "src.hdf")
     with h5py.File(src, "r+") as h:
-        h5o.set_comment(h["Geometry"].id, b"a real one")
-    orig, asked = h5o.get_comment, []
-
-    def _get_comment(loc: Any, name: bytes) -> bytes:
-        comment = orig(loc, name)
-        asked.append(comment)
-        return comment if comment == b"a real one" else os.urandom(6)
-
-    monkeypatch.setattr(h5o, "get_comment", _get_comment)
-    assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["written"]
-    assert checker.check(src, tmp_path / "out.hdf") == []
-    assert asked and set(asked) == {b"a real one"}
+        for name, comment in comments.items():
+            h5o.set_comment(h.id, comment, obj_name=name)
+    monkeypatch.setattr(h5o, "get_comment", lambda *_, **__: os.urandom(6))
+    out = tmp_path / "out.hdf"
+    assert engine.leave_out(src, out, allow_unproven=True)["written"]
+    assert checker.check(src, out) == []
+    with h5py.File(out, "r+") as h:
+        root = h["/"].id
+        assert {name: root.get_comment(name) for name in comments} == comments
+        assert root.get_comment(b"Results") == b""
+    for name in comments:
+        shutil.copyfile(out, tmp_path / "other.hdf")
+        with h5py.File(tmp_path / "other.hdf", "r+") as h:
+            h5o.set_comment(h.id, b"other", obj_name=name)
+        [finding] = checker.check(src, tmp_path / "other.hdf")
+        assert "object comment differs" in finding
 
 
 def test_finding4_root_tuning_hints_documented() -> None:
