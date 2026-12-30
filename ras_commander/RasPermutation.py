@@ -1013,6 +1013,10 @@ class RasPermutation:
             _inherit_ras_version(batch_ras, source_ras)
 
             plan_numbers = batch_log_df["plan_number"].tolist()
+            rust_seconds = {
+                plan_num: seconds
+                for plan_num, (_, seconds) in rust_results.get(batch_folder, {}).items()
+            }
 
             if engine == "rust":
                 execution_success_map = {
@@ -1077,7 +1081,9 @@ class RasPermutation:
                     )
                 )
                 batch_summary["max_wse"] = np.nan
-                batch_summary["runtime_seconds"] = np.nan
+                batch_summary["runtime_seconds"] = batch_summary["plan_number"].map(
+                    rust_seconds
+                )
                 batch_summary["hdf_path"] = batch_summary["plan_number"].map(
                     lambda plan_num: str(
                         batch_folder
@@ -1118,11 +1124,6 @@ class RasPermutation:
             else:
                 runtime_hours = pd.Series(np.nan, index=summary_df.index)
             summary_df["runtime_seconds"] = runtime_hours * 3600.0
-            if engine == "rust":
-                # The engine does not write HEC-RAS's process timings.
-                summary_df["runtime_seconds"] = summary_df["plan_number"].map(
-                    {plan: seconds for plan, (_, seconds) in rust_results[batch_folder].items()}
-                )
 
             summary_df["max_wse"] = summary_df["hdf_path"].apply(
                 lambda value: RasPermutation._extract_max_wse(
@@ -1144,6 +1145,20 @@ class RasPermutation:
                 on="plan_number",
                 how="left",
             )
+            # A plan that left no result HDF has no summary row.
+            missing = ~batch_summary["plan_number"].isin(reduced_summary["plan_number"])
+            batch_summary.loc[missing, "status"] = batch_summary.loc[
+                missing, "plan_number"
+            ].map(
+                lambda plan_num: RasPermutation._derive_status(
+                    pd.Series(dtype="object"), execution_success_map.get(plan_num)
+                )
+            )
+            if engine == "rust":
+                # The engine does not write HEC-RAS's process timings.
+                batch_summary["runtime_seconds"] = batch_summary["plan_number"].map(
+                    rust_seconds
+                )
             batch_results.append(batch_summary)
 
         if batch_results:

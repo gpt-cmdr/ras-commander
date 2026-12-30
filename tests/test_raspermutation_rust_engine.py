@@ -96,6 +96,58 @@ def test_batch_folders_run_together_and_plans_of_one_folder_in_order(
     assert result["status"].tolist()[3] != "completed"
 
 
+@pytest.mark.parametrize("engine", ["native", "rust"])
+@pytest.mark.parametrize("summarized", [["02"], []])
+def test_a_failed_plan_without_result_hdf_is_reported_as_failed(
+    tmp_path, monkeypatch, engine, summarized
+):
+    """The results summary holds no row for a plan that left no result HDF."""
+    matrix = _matrix(tmp_path, {"batch_1": ["02", "03"]})
+    summary = pd.DataFrame(
+        {
+            "plan_number": summarized,
+            "completed": [True] * len(summarized),
+            "has_errors": [False] * len(summarized),
+            "hdf_exists": [True] * len(summarized),
+            "hdf_path": [None] * len(summarized),
+        }
+    )
+
+    def fake_init(project_folder, ras_exe_path, ras_object=None, **kwargs):
+        ras_object.folder = project_folder
+        ras_object.project_name = "Model"
+        ras_object.update_results_df = lambda plan_numbers=None: summary.copy()
+        return ras_object
+
+    succeeded = {plan: plan in summarized for plan in ("02", "03")}
+    monkeypatch.setattr(
+        sys.modules["ras_commander.RasPrj"], "init_ras_project", fake_init
+    )
+    monkeypatch.setattr(
+        ras_commander.RasCmdr,
+        "compute_plan",
+        staticmethod(lambda plan_number, **kwargs: succeeded[plan_number]),
+    )
+    monkeypatch.setattr(
+        ras_commander.RasCmdr,
+        "compute_parallel",
+        staticmethod(
+            lambda **kwargs: SimpleNamespace(
+                execution_results=succeeded, results_df=summary.copy()
+            )
+        ),
+    )
+    result = RasPermutation.execute_and_summarize(
+        matrix, ras_object=SimpleNamespace(ras_exe_path="Ras.exe"), engine=engine
+    ).set_index("plan_number")
+
+    assert result["status"].tolist() == [
+        "completed" if succeeded[plan] else "failed" for plan in ("02", "03")
+    ]
+    if engine == "rust":
+        assert (result["runtime_seconds"] >= 0).all()
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [

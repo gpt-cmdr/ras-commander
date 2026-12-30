@@ -13,6 +13,9 @@ alone does not identify a development checkout.
   `RasMonteCarlo` warned that cross-section results were missing from every plan without cross
   sections. `HdfResultsPlan.get_runtime_data()` divided by zero for runs that store no compute
   time, such as fast-unsteady runs. Their speed is now `NaN` instead of infinity.
+- **Failed ensemble runs are now counted.** When one plan of a batch failed without writing a
+  result HDF, `RasPermutation.execute_and_summarize()` left its status blank, and
+  `RasMonteCarlo.run_ensemble()` did not include it in `failed`. The plan is now `failed`.
 - **Ensembles can run on fast-unsteady.** `RasMonteCarlo.run_ensemble()` and
   `RasPermutation.execute_and_summarize()` accept `engine="rust"`, and `engine_options` for
   further `RasCmdr.compute_plan()` arguments. HEC-RAS still preprocesses every plan. Up to
