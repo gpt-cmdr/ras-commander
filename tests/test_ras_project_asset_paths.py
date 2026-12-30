@@ -295,3 +295,35 @@ def test_prior_water_surface_is_an_input_only_when_hec_ras_reads_it(tmp_path: Pa
     assert len(rows) == int(listed)
     if listed:
         assert rows.iloc[0]["readiness"] == "not_ready"
+
+
+def test_a_prior_water_surface_without_a_name_is_missing(tmp_path: Path) -> None:
+    project = _write_project(tmp_path / "source")
+    flow = next(project.parent.glob("*.u[0-9][0-9]"))
+    flow.write_text(flow.read_text() + "Use Prior WS=-1\nPrior WS Filename=\n")
+    assets = inspect_project_assets(project, depth="current_plan")
+    row = assets.loc[assets["asset_kind"] == "prior_ws"].iloc[0]
+    assert (row["readiness"], row["reason_code"]) == ("not_ready", "reference_missing")
+
+
+@pytest.mark.parametrize("trouble", ["missing", "locked"])
+def test_a_flow_file_that_cannot_be_read_leaves_the_rest_of_the_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    project = _write_project(tmp_path / "source")
+    flow = next(project.parent.glob("*.u[0-9][0-9]"))
+    if trouble == "missing":
+        flow.unlink()
+    else:
+        really_open = open
+
+        def refuse(path, *args, **kwargs):
+            if str(path) == str(flow):
+                raise PermissionError("locked")
+            return really_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", refuse)
+    assets = inspect_project_assets(project, depth="current_plan")
+    for kind in ("restart", "prior_ws"):
+        row = assets.loc[assets["asset_kind"] == kind].iloc[0]
+        assert (row["inspection_state"], row["reason_code"]) == ("failed", f"{kind}_parse_failed")

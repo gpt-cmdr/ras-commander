@@ -1715,10 +1715,10 @@ def _inspect_project_assets_impl(
                 )
 
             # HEC-RAS ignores the file while the switch is off or a restart file is used.
-            prior_ws = _path_is_file(unsteady_path) and RasUnsteady.get_initial_flow_method(
-                unsteady_path, ras_object=ras_obj
-            )["prior_ws_filename"]
-            if prior_ws:
+            try:
+                initial = RasUnsteady.get_initial_flow_method(unsteady_path, ras_object=ras_obj)
+            except (OSError, ValueError) as exc:
+                initial = {}
                 _add_asset(
                     rows,
                     inventory_id=inventory_id,
@@ -1727,13 +1727,37 @@ def _inspect_project_assets_impl(
                     kind="prior_ws",
                     role="declared_input",
                     owner=unsteady_path,
-                    raw=prior_ws,
-                    path=_resolve_reference(unsteady_path, prior_ws),
+                    raw=None,
+                    path=None,
+                    required=None,
+                    source_api="RasUnsteady.get_initial_flow_method",
+                    hash_files=hash_files,
+                    plan_number=first_plan,
+                    unsteady_number=unsteady_number,
+                    state="failed",
+                    readiness="unknown",
+                    reason_code="prior_ws_parse_failed",
+                    detail=str(exc)[:500],
+                    id_discriminator="prior_ws_parse_failed",
+                )
+            if initial.get("method") == "prior_ws":
+                raw_prior = initial["prior_ws_filename"] or ""
+                _add_asset(
+                    rows,
+                    inventory_id=inventory_id,
+                    depth=depth,
+                    project_root=project_root,
+                    kind="prior_ws",
+                    role="declared_input",
+                    owner=unsteady_path,
+                    raw=raw_prior,
+                    path=_resolve_reference(unsteady_path, raw_prior) if raw_prior else None,
                     required=True,
                     source_api="RasUnsteady.get_initial_flow_method",
                     hash_files=hash_files,
                     plan_number=first_plan,
                     unsteady_number=unsteady_number,
+                    reason_code="reference_missing" if not raw_prior else None,
                 )
 
             try:

@@ -489,12 +489,11 @@ class ScienceBaseValidation:
                     project_root=project_root,
                 )
 
-            # None unless the run starts from it.
             prior_ws = RasUnsteady.get_initial_flow_method(
                 unsteady_path,
                 ras_object=ras_obj,
             )
-            if prior_ws["prior_ws_filename"]:
+            if prior_ws["method"] == "prior_ws":
                 ScienceBaseValidation._add_dependency_issue(
                     issues,
                     kind="prior_ws_file",

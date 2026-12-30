@@ -6,24 +6,36 @@ import tempfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
-# Plain, geometry (.g##) and unsteady flow (.u##) description markers.
-_DESCRIPTION_BEGIN = {"BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "BEGIN FILE DESCRIPTION:"}
-_DESCRIPTION_END = {"END DESCRIPTION:", "END GEOM DESCRIPTION:", "END FILE DESCRIPTION:"}
+# The one description of an unsteady flow file (.u##). HEC-RAS 6.6 and 7.0.2 read the
+# settings inside any other block there.
+_FLOW_DESCRIPTION = {"BEGIN FILE DESCRIPTION:": "END FILE DESCRIPTION:"}
+# With those of plan (.p##) and geometry (.g##) files.
+_DESCRIPTIONS = {
+    "BEGIN DESCRIPTION:": "END DESCRIPTION:",
+    "BEGIN GEOM DESCRIPTION:": "END GEOM DESCRIPTION:",
+    **_FLOW_DESCRIPTION,
+}
 
 
-def _mark_descriptions(lines):
-    """Yield each line, and whether it is a description's text or marker, not a setting."""
-    inside = False
+def _mark_descriptions(lines, markers=_DESCRIPTIONS):
+    """Yield each line, and whether it is a description's text or marker, not a setting.
+
+    Only its own end marker ends a description, as in HEC-RAS: any other is text in it.
+    """
+    end = None
     for line in lines:
         marker = line.strip()
-        begins, ends = marker in _DESCRIPTION_BEGIN, marker in _DESCRIPTION_END
-        yield line, inside or begins or ends
-        inside = begins or (inside and not ends)
+        inside = end is not None
+        if not inside:
+            end = markers.get(marker)
+        yield line, end is not None
+        if inside and marker == end:
+            end = None
 
 
-def _without_descriptions(lines):
+def _without_descriptions(lines, markers=_DESCRIPTIONS):
     """Drop the free text between description markers."""
-    return (line for line, described in _mark_descriptions(lines) if not described)
+    return (line for line, described in _mark_descriptions(lines, markers) if not described)
 
 
 def _split_ras_records(
