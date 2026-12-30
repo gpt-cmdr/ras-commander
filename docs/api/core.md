@@ -58,7 +58,9 @@ If that line is absent, `insert_before` gives the line number for insertion
 (after the first line). For a missing XML attribute, an empty `old` means
 to add the named attribute, for example `relativeToVRT="1"`. HDF locations use
 object paths, attribute names and zero-based value indices. Review the report
-before sharing it because it includes source paths.
+before sharing it because it includes source paths. A destination conflict
+blocks the affected plans and identifies both sources. Companion files stay
+in the same folder.
 
 `can_run` describes file dependencies within the reported scope. Each path
 includes its `needed_for` classification and the `rationale` behind it.
@@ -101,7 +103,7 @@ the file missing, both versions stopped before computing.
 The planner reads selected HDF attributes and dataset metadata and follows
 recognized text, RAS Mapper and VRT references. GeoRAS import history is
 listed without following the references. External HDF links must name a
-file in the same folder that can be copied without changing the link.
+`.hdf` file in the same folder that can be copied without changing the link.
 Other external links, virtual datasets and external dataset storage in
 required files block the plan. Legacy text supports NUL padding only in
 empty fields. Padding after text remains unsupported. Imported rainfall

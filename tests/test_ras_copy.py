@@ -677,7 +677,7 @@ def test_reserved_output_collision(tmp_path):
     put(tmp_path / "ext/a.dss")
     put(root / "M.u01", "DSS File=../ext/a.dss")
     put(root / "M.p01", "Geom File=g01\nFlow File=u01\nDSS File=DSS/1/6/a.dss\nDSS Export Filename=DSS/1/a.dss")
-    assert len({p["destination"].lower() for p in RasCopy.plan(root).paths if p["kind"] == "DSS"}) == 3
+    assert not RasCopy.plan(root).plans["01"]["can_run"]
 
 
 def test_only_edit_copied_references(tmp_path):
@@ -868,8 +868,7 @@ def test_destination_tree(tmp_path, reverse):
     rows = ["DSS File=./DSS", "DSS File=../rain.dss"]
     put(root / "M.u01", "\n".join(rows[::-1] if reverse else rows))
     r = RasCopy.plan(root)
-    assert r.plans["01"]["can_run"]
-    assert not any(f["destination"].lower().startswith("dss/") for f in r.files)
+    assert not r.plans["01"]["can_run"]
 
 
 @pytest.mark.parametrize("name", ["NUL.dss", "aux/a.dss", "COM1.a.dss", "bad./out.dss", '"out.dss "'])
@@ -902,15 +901,15 @@ def test_clone_link(tmp_path):
     root = model(tmp_path)
     put(root / "M.g01", "Terrain Filename=../clone.hdf")
     with h5py.File(tmp_path / "clone.hdf", "w") as h:
-        h["Terrain"] = h5py.ExternalLink("base.hdf", "/Terrain")
-    with h5py.File(tmp_path / "base.hdf", "w") as h:
+        h["Terrain"] = h5py.ExternalLink("base.HDF", "/Terrain")
+    with h5py.File(tmp_path / "base.HDF", "w") as h:
         h.create_group("Terrain")
     for name in ("clone", "base"):
         put(tmp_path / f"{name}.vrt", "<VRTDataset/>")
     r = RasCopy.plan(root)
-    assert r.plans["01"]["can_run"] and {"base.hdf", "base.vrt"} <= names(r)
-    assert not any(c["old"] == "base.hdf" for c in r.changes)
-    (tmp_path / "base.hdf").unlink()
+    assert r.plans["01"]["can_run"] and {"base.HDF", "base.vrt"} <= names(r)
+    assert not any(c["old"] == "base.HDF" for c in r.changes)
+    (tmp_path / "base.HDF").unlink()
     assert not RasCopy.plan(root).plans["01"]["can_run"]
 
 
@@ -955,21 +954,23 @@ def test_cover_vrt(tmp_path):
     assert r.plans["01"]["can_run"] and "tile.tif" in names(r)
 
 
-def test_link_target_is_inspected(tmp_path):
+def test_non_hdf_link_is_refused(tmp_path):
     root = model(tmp_path)
     with h5py.File(root / "M.u01.hdf", "w") as h:
         h["Linked"] = h5py.ExternalLink("other.h5", "/data")
     with h5py.File(root / "other.h5", "w") as h:
         h.create_group("data").attrs["DSS Filename"] = np.bytes_("missing.dss")
     issue, = RasCopy.plan(root).plans["01"]["blockers"]
-    assert issue["old"] == "missing.dss"
+    assert "external link /Linked to other.h5" in issue["reason"]
 
 
-def test_map_alias_cannot_hide_terrain(tmp_path):
+@pytest.mark.parametrize("present", [True, False])
+def test_map_alias_cannot_hide_terrain(tmp_path, present):
     root = model(tmp_path)
     put(root / "M.g01", "Storage Area Is2D=-1")
-    with h5py.File(root / "t.hdf", "w"):
-        pass
+    if present:
+        with h5py.File(root / "t.hdf", "w"):
+            pass
     put(root / "M.rasmap", '<Map><Layer Filename="t.hdf"/><Layer Type="TerrainLayer" Filename="t.hdf"/></Map>')
     assert not RasCopy.plan(root).plans["01"]["can_run"]
 
@@ -978,8 +979,7 @@ def test_map_alias_cannot_hide_terrain(tmp_path):
 def test_output_prefix_collision(tmp_path, paths):
     root = model(tmp_path)
     put(root / "M.p01", f"Geom File=g01\nFlow File=u01\nDSS File={paths[0]}\nDSS Export Filename={paths[1]}")
-    a, b = [p["destination"].lower() for p in RasCopy.plan(root).paths if p["kind"] == "DSS"]
-    assert not (a.startswith(b + "/") or b.startswith(a + "/"))
+    assert not RasCopy.plan(root).plans["01"]["can_run"]
 
 
 def test_trailing_space(tmp_path):
@@ -992,3 +992,46 @@ def test_table_source(tmp_path):
     root = model(tmp_path)
     put(root / "M.u01", "Met BC=Precipitation|Mode=Point\nMet BC=Precipitation|Point Source=Table")
     assert RasCopy.plan(root).plans["01"]["can_run"]
+
+
+@pytest.mark.parametrize("first", ["display", "history"])
+def test_terrain_sidecar_checked_before_optional_references(tmp_path, first):
+    root = model(tmp_path)
+    put(root / "M.g01", "Storage Area Is2D=True\nGIS DTM=t.vrt" if first == "history" else "Storage Area Is2D=True")
+    with h5py.File(root / "t.hdf", "w"):
+        pass
+    put(root / "t.vrt", "<VRTDataset><SourceFilename>gone.tif</SourceFilename></VRTDataset>")
+    display = '<Layer Filename="t.vrt"/>' if first == "display" else ""
+    put(root / "M.rasmap", f'<Map>{display}<Layer Type="TerrainLayer" Filename="t.hdf"/></Map>')
+    issue, = RasCopy.plan(root).plans["01"]["blockers"]
+    assert issue["old"] == "gone.tif" and issue["needed_for"] == "prepare"
+
+
+@pytest.mark.parametrize("group,kind,parts", [
+    ("Map layer", "Shape", ["shp", "dbf", "shx"]),
+    ("Land cover", "LandCoverLayer", ["hdf", "tif"]),
+])
+def test_collision_keeps_companions_together(tmp_path, group, kind, parts):
+    root = model(tmp_path)
+    put(root / "M.p01", f"Geom File=g01\nFlow File=u01\nGradation File Name={group}/1")
+    for ext in parts:
+        if ext == "hdf":
+            with h5py.File(tmp_path / "area.hdf", "w"):
+                pass
+        else:
+            put(tmp_path / ("area." + ext))
+    put(root / "M.rasmap", f'<Map><Layer Type="{kind}" Filename="../area.{parts[0]}"/></Map>')
+    r = RasCopy.plan(root)
+    dests = [Path(f["destination"]) for f in r.files if Path(f["source"]).stem == "area"]
+    assert len(dests) == len(parts) and {d.parent for d in dests} == {Path(group, "1")}
+    assert not r.plans["01"]["can_run"]
+    assert any("area." in b["reason"] and group in b["reason"] for b in r.plans["01"]["blockers"])
+
+
+def test_collision_only_blocks_owners(tmp_path):
+    root = model(tmp_path, 3)
+    put(tmp_path / "a.dss")
+    put(root / "M.u01", "DSS File=../a.dss")
+    put(root / "M.p02", "Geom File=g01\nFlow File=u02\nDSS File=DSS/1/a.dss")
+    r = RasCopy.plan(root)
+    assert [s["can_run"] for s in r.plans.values()] == [False, False, True]

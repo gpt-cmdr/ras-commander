@@ -321,7 +321,7 @@ def _hdf(path):
             for name in links:
                 filename = obj.get(name, getlink=True).filename
                 label = f"{obj.name.rstrip('/')}/{name.decode()}"
-                if not filename or PureWindowsPath(filename).name != filename or filename in (".", ".."):
+                if PureWindowsPath(filename).name != filename or PureWindowsPath(filename).suffix.lower() != ".hdf":
                     raise ValueError(f"external link {label} to {filename}")
                 loc = dict(object=label, attribute="External Link", old=filename, rule=("hdf", "external link"))
                 found.append((loc, "map layer", "read"))
@@ -406,7 +406,7 @@ class _Inventory:
         self.project, self.root = project, project.parent
         self.drives = drives
         self.full, self.read, self.resolve = full, read, resolve
-        self.files, self.places, self.groups, self.reserved = {}, {}, {}, set()
+        self.files, self.places, self.groups = {}, {}, {}
         self.paths, self.changes, self.omitted = [], [], []
         self.plans = {n: dict(can_run=True, blockers=[], prepare_again=True) for n in selected}
         self.owners = defaultdict(set)
@@ -416,7 +416,7 @@ class _Inventory:
         self.selected_components = set()
         self.context = {}
         self.missing = {}
-        self.folders = set()
+        self.deferred = []
         self.rebuild = False
         self.mapper = resolve(self.root, project.stem + ".rasmap")
 
@@ -433,27 +433,10 @@ class _Inventory:
                 if group not in self.groups:
                     i = len(self.groups) + 1
                     base = self.resolve(self.root, folder)
-                    j = 0
-                    while base.is_file() or folder.casefold() in self.reserved:
-                        j += 1
-                        folder = f"{group[0]}_{j}"
-                        base = self.resolve(self.root, folder)
                     while (base / str(i)).exists() or Path(folder, str(i)) in self.groups.values():
                         i += 1
                     self.groups[group] = Path(folder, str(i))
                 dest = self.groups[group] / path.name
-            def conflicts(candidate):
-                key = candidate.as_posix().casefold()
-                return (key in self.reserved or key in self.folders
-                        or any(p.as_posix().casefold() in self.reserved for p in candidate.parents))
-
-            if conflicts(dest):
-                i = len(self.places)
-                while conflicts(Path(f"Relocated_{i}", path.name)) or self.resolve(self.root, f"Relocated_{i}").exists():
-                    i += 1
-                dest = Path(f"Relocated_{i}", path.name)
-            self.folders.update(p.as_posix().casefold() for p in dest.parents)
-            self.reserved.add(dest.as_posix().casefold())
             self.places[path] = dest.as_posix()
         return self.places[path]
 
@@ -473,6 +456,10 @@ class _Inventory:
             self.faults[owner].append(dict(row, reason="already missing", source=str(source)))
 
     def reference(self, parent, loc, kind, access, *, excluded=False):
+        if (self.deferred is not None and not excluded and access == "read"
+                and _PURPOSE.get(loc.get("rule"), (None,))[0] in ("map", "history")):
+            self.deferred.append((parent, loc, kind, access))
+            return
         loc = loc.copy()
         rule = loc.pop("rule", None)
         if "detail" in loc:
@@ -573,10 +560,6 @@ class _Inventory:
                 self.context[target] = "history"
             else:
                 self.context[target] = purpose
-        # A display alias can precede the preparation layer in Mapper XML.
-        if purpose in ("run", "prepare") and target in self.context:
-            del self.context[target]
-            self.files.pop(target, None)
         self.take(target, kind, dict(file=str(parent), **loc))
         return target
 
@@ -585,10 +568,10 @@ class _Inventory:
         if path == self.project:
             self.faults[parent].append(dict(file=str(parent), old=name, reason="sidecar conflicts with project"))
         elif path.is_file():
-            if history or parent in self.context:
-                self.context.setdefault(path, "history" if history else self.context[parent])
-            else:
+            if not history and parent not in self.context:
                 self.links[parent].add(path)
+            elif path not in self.files:
+                self.context[path] = "history" if history else self.context[parent]
             self.take(path, kind, dict(belongs_to=str(parent)))
         elif required:
             purpose = self.context.get(parent, "prepare" if kind in _SPATIAL else "map")
@@ -603,14 +586,12 @@ class _Inventory:
         self.files[path] = dict(source=str(path), destination=self.place(path, kind),
                                 size=path.stat().st_size, kind=kind, why=[why])
         try:
-            if ext == ".hdf" or kind == "linked HDF":
+            if ext == ".hdf":
                 refs, imported, virtual = self.read(path, "hdf")
                 flow = path.with_suffix("")
                 settings = self.read(flow, "weather") if kind == "flow HDF" else None
                 for loc, child, access in refs:
-                    if loc["attribute"] == "External Link":
-                        child = kind if kind in _SPATIAL else "linked HDF"
-                    elif loc["attribute"].lower() == "file" and child == "map layer":
+                    if loc["attribute"].lower() in ("file", "external link") and child == "map layer" and kind in _SPATIAL:
                         child = kind
                     if settings and loc["object"].startswith("/Event Conditions/Meteorology/"):
                         variable = loc["object"].split("/")[3].lower()
@@ -774,8 +755,11 @@ class _Inventory:
                     edit["insert_before"] = n
                 self.changes.append(edit)
         self.sidecar(project, project.stem + ".dss", "DSS")
-        # Inspect Mapper preparation inputs before optional result history.
         self.sidecar(project, self.mapper.name, "Mapper")
+        # Finish the required graph, including Mapper preparation, before display and history.
+        deferred, self.deferred = self.deferred, None
+        for ref in deferred:
+            self.reference(*ref)
         for number in self.plans:
             plan = self.resolve(self.root, project.stem + ".p" + number)
             self.prepared(number, plan)
@@ -790,11 +774,26 @@ class _Inventory:
                                     and r["needed_for"] == "prepare" for r in self.paths):
             self.faults[self.mapper].append(dict(file=str(self.mapper), needed_for="prepare",
                                                  reason="missing Mapper terrain for 2D geometry preparation"))
+        affected = defaultdict(set)
         for row in self.paths:
             if row["access"] == "written" and "source" in row:
+                affected[Path(row["source"])].add(Path(row["file"]))
                 existing = self.files.get(Path(row["source"]))
                 if existing and existing["kind"] != row["kind"]:
                     self.faults[Path(row["file"])].append(dict(row, reason="output conflicts with input"))
+        # Keep each group intact. Refuse conflicting files and file/directory pairs.
+        destinations = defaultdict(set)
+        for path, dest in self.places.items():
+            destinations[PureWindowsPath(dest.casefold())].add(path)
+            if path in self.files and path not in self.context:
+                affected[path].add(path)
+        for dest, paths in destinations.items():
+            conflicts = paths.union(*(destinations.get(p, ()) for p in dest.parents))
+            if len(conflicts) > 1:
+                reason = "destination conflict between " + " and ".join(sorted(map(str, conflicts)))
+                for path in conflicts:
+                    for owner in affected[path]:
+                        self.faults[owner].append(dict(file=str(owner), reason=reason))
         # Project catalogues can include components that no selected plan reads.
         # Track their reach separately from shared project or Mapper faults.
         catalogue = set()
