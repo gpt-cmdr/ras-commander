@@ -1,7 +1,7 @@
 """Self-contained engine for leaving out optional 2D time series from HEC-RAS HDF5 files.
 
 Removes only the optional 2D unsteady time series listed in ``_hdf_leave_out_table.json``
-and changes nothing else in the HDF5 file: every retained name, hard-link identity,
+and notes them in one new root attribute. All else stays: every retained name, hard-link identity,
 datatype, dataspace, attribute, creation property, comment, and raw stored chunk or
 byte sequence stays equal to the original. Root-group storage tuning hints
 (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not copied;
@@ -11,7 +11,7 @@ types, or attributes.
 Method:
 1. Read-only preflight on the original file, which is never opened for writing.
 2. Copy the original to ``<output>.working`` beside the output (hashing the copied bytes as
-   they stream; ``source.sha256`` is the hash of those bytes) and unlink the listed series.
+   they stream, unless told not to; ``source.sha256`` is that hash) and unlink the listed series.
 3. Create ``<output>.partial`` with the original's file creation and root group creation
    properties, copy the working tree with one ``H5Ocopy`` into a non-colliding temporary
    group, move its children to the root in order, and write the root comment and root
