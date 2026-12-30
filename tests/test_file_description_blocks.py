@@ -12,6 +12,7 @@ non-native block to unsteady files.
 
 from pathlib import Path
 
+import pytest
 from ras_commander import RasPlan, RasUnsteady
 from ras_commander.RasUtils import RasUtils
 
@@ -370,13 +371,27 @@ def test_a_flow_file_s_dss_references_follow_its_own_description(tmp_path):
     assert _dss_references(tmp_path / "M.prj", flow) == ["c.dss", "d.dss"]
 
 
-def test_the_check_before_preprocessing_reads_the_settings_in_another_block(tmp_path):
+@pytest.mark.parametrize("begin", ["BEGIN DESCRIPTION:", "BEGIN FILE DESCRIPTION: "])
+def test_the_check_before_preprocessing_reads_the_settings_in_another_block(tmp_path, begin):
     from ras_commander._preprocess_inputs import _missing_preprocess_inputs
 
     for name, text in {
         "M.prj": "", "M.g01": "", "M.p01": "Geom File=g01\nFlow File=u01\n",
-        "M.u01": "BEGIN DESCRIPTION:\nUse Prior WS=-1\nPrior WS Filename=M.p04.hdf\nEND DESCRIPTION:\n",
+        "M.u01": f"{begin}\nUse Prior WS=-1\nPrior WS Filename=M.p04.hdf\nEND DESCRIPTION:\n",
     }.items():
         (tmp_path / name).write_text(text)
     missing = _missing_preprocess_inputs(*(tmp_path / f"M.{kind}" for kind in ("prj", "p01", "g01", "u01")))
     assert missing == [f"Prior WS Filename={tmp_path / 'M.p04.hdf'}"]
+
+
+def test_a_plan_file_knows_no_description_of_a_boundary(tmp_path):
+    """Whether HEC-RAS does isn't known, so the check asks for the file rather than miss one."""
+    from ras_commander._preprocess_inputs import _missing_preprocess_inputs
+
+    for name, text in {
+        "M.prj": "", "M.g01": "", "M.u01": "",
+        "M.p01": "Geom File=g01\nBEGIN BOUNDARY DESCRIPTION:\nFlow File=u99\nEND BOUNDARY DESCRIPTION:\n",
+    }.items():
+        (tmp_path / name).write_text(text)
+    missing = _missing_preprocess_inputs(*(tmp_path / f"M.{kind}" for kind in ("prj", "p01", "g01", "u01")))
+    assert missing == [f"Flow File={tmp_path / 'M.u99'}"]

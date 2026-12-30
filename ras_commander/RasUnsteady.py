@@ -136,7 +136,7 @@ import numpy as np
 import re
 from typing import TYPE_CHECKING, Union, Optional, Any, Tuple, Dict, List, Sequence
 from ._ras_text import (
-    _FLOW_DESCRIPTIONS, _mark_descriptions, _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records,
+    _mark_descriptions, _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records,
     _without_descriptions, _write_ras_text,
 )
 
@@ -2847,7 +2847,7 @@ class RasUnsteady:
         program_version_index = None
         retained_lines = []
 
-        for line, described in _mark_descriptions(lines, _FLOW_DESCRIPTIONS):
+        for line, described in _mark_descriptions(lines, flow=True):
             if described:
                 retained_lines.append(line)
                 continue
@@ -3043,7 +3043,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as file:
-                for line in _without_descriptions(file, _FLOW_DESCRIPTIONS):
+                for line in _without_descriptions(file, flow=True):
                     if line.startswith("Use Restart="):
                         raw_values["Use Restart"] = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and raw_values["Restart Filename"] is None:
@@ -3126,7 +3126,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in _without_descriptions(f, _FLOW_DESCRIPTIONS):
+                for line in _without_descriptions(f, flow=True):
                     if line.startswith("Use Restart="):
                         raw_use_restart = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and restart_filename is None:
@@ -3272,7 +3272,7 @@ class RasUnsteady:
         use_restart_idx = None
         program_version_idx = None
 
-        for line, described in _mark_descriptions(lines, _FLOW_DESCRIPTIONS):
+        for line, described in _mark_descriptions(lines, flow=True):
             if described:
                 retained.append(line)
                 continue
@@ -3379,7 +3379,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in _without_descriptions(f, _FLOW_DESCRIPTIONS):
+                for line in _without_descriptions(f, flow=True):
                     if line.startswith("Use Prior WS="):
                         use_prior_ws = line.split("=", 1)[1].strip().lower() in {"-1", "1", "true"}
                     elif line.startswith("Prior WS Filename="):

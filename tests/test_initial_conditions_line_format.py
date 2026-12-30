@@ -420,6 +420,33 @@ def test_no_other_block_hides_settings_in_a_flow_file(tmp_path, kind):
     assert "Use Prior WS=0\n" in path.read_text()
 
 
+@pytest.mark.parametrize("begin, end", [
+    ("BEGIN FILE DESCRIPTION: ", "END FILE DESCRIPTION:"),
+    (" BEGIN FILE DESCRIPTION:", "END FILE DESCRIPTION:"),
+    ("begin file description:", "end file description:"),
+    ("BEGIN FILE DESCRIPTION: note", "END FILE DESCRIPTION:"),
+    ("BEGIN BOUNDARY DESCRIPTION: ", "END BOUNDARY DESCRIPTION:"),
+])
+def test_a_marker_with_anything_else_on_its_line_begins_nothing(tmp_path, begin, end):
+    """HEC-RAS 6.6 and 7.0.2 start from the prior water surface here."""
+    path = _flow(tmp_path, f"Use Restart= 0 \n{begin}\n{PRIOR}{end}\n")
+    assert RasUnsteady.get_initial_flow_method(path)["prior_ws_filename"] == "doc.p01.hdf"
+    RasUnsteady.set_initial_flow_method(path, "none")
+    text = path.read_text()
+    assert "Use Prior WS=0\n" in text and "Prior WS Filename=" not in text
+
+
+@pytest.mark.parametrize("kind", ["FILE", "BOUNDARY"])
+@pytest.mark.parametrize("end", ["END {} DESCRIPTION: ", " END {} DESCRIPTION:", "end {} description:"])
+def test_a_marker_with_anything_else_on_its_line_ends_nothing(tmp_path, kind, end):
+    """HEC-RAS 6.6 and 7.0.2 take the settings for text here."""
+    text = f"BEGIN {kind} DESCRIPTION:\n{end.format(kind)}\n{PRIOR}END {kind} DESCRIPTION:\n"
+    path = _flow(tmp_path, "Use Restart= 0 \n" + text)
+    assert RasUnsteady.get_initial_flow_method(path)["method"] == "none"
+    RasUnsteady.set_restart_settings(path, True, "x.rst", ras_object=_Project())
+    assert text in path.read_text()
+
+
 def test_the_markers_belong_to_the_description():
     from ras_commander._ras_text import _without_descriptions
 

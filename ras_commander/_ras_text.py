@@ -6,28 +6,29 @@ import tempfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
-# The descriptions of an unsteady flow file (.u##): its own, and those of its boundaries.
-# HEC-RAS 6.6 and 7.0.2 read the settings inside any other block there.
+# The descriptions of a plan (.p##) or geometry (.g##) file, as far as they are known.
+_DESCRIPTIONS = {
+    "BEGIN DESCRIPTION:": "END DESCRIPTION:",
+    "BEGIN GEOM DESCRIPTION:": "END GEOM DESCRIPTION:",
+    "BEGIN FILE DESCRIPTION:": "END FILE DESCRIPTION:",
+}
+# Those of an unsteady flow file (.u##): its own, and one for each boundary. HEC-RAS 6.6 and
+# 7.0.2 know no other there, and only when nothing else is on the line, not even a space.
 _FLOW_DESCRIPTIONS = {
     "BEGIN FILE DESCRIPTION:": "END FILE DESCRIPTION:",
     "BEGIN BOUNDARY DESCRIPTION:": "END BOUNDARY DESCRIPTION:",
 }
-# With those of plan (.p##) and geometry (.g##) files.
-_DESCRIPTIONS = {
-    "BEGIN DESCRIPTION:": "END DESCRIPTION:",
-    "BEGIN GEOM DESCRIPTION:": "END GEOM DESCRIPTION:",
-    **_FLOW_DESCRIPTIONS,
-}
 
 
-def _mark_descriptions(lines, markers=_DESCRIPTIONS):
+def _mark_descriptions(lines, *, flow=False):
     """Yield each line, and whether it is a description's text or marker, not a setting.
 
     Only its own end marker ends a description, as in HEC-RAS: any other is text in it.
     """
+    markers = _FLOW_DESCRIPTIONS if flow else _DESCRIPTIONS
     end = None
     for line in lines:
-        marker = line.strip()
+        marker = line.rstrip("\r\n") if flow else line.strip()
         inside = end is not None
         if not inside:
             end = markers.get(marker)
@@ -36,9 +37,9 @@ def _mark_descriptions(lines, markers=_DESCRIPTIONS):
             end = None
 
 
-def _without_descriptions(lines, markers=_DESCRIPTIONS):
+def _without_descriptions(lines, *, flow=False):
     """Drop the free text between description markers."""
-    return (line for line, described in _mark_descriptions(lines, markers) if not described)
+    return (line for line, described in _mark_descriptions(lines, flow=flow) if not described)
 
 
 def _split_ras_records(
