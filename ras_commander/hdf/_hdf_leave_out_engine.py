@@ -81,6 +81,7 @@ HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
 SPACE_RESERVE_BYTES = 64 << 20  # 64 MiB safety margin above working copy + estimated output
 _COPY_BLOCK_BYTES = 16 << 20
 _HADDR_UNDEF = (1 << 64) - 1
+_COMMENT_MESSAGE = 13  # its number in an object's header
 _MONTHS = (
     "January|February|March|April|May|June|"
     "July|August|September|October|November|December"
@@ -285,6 +286,12 @@ def _fmt_path(parts: tuple[bytes, ...]) -> str:
     if not parts:
         return "/"
     return "/" + "/".join(p.decode("utf-8", errors="replace") for p in parts)
+
+
+def _comment(oid: Any) -> bytes:
+    """The comment of an object. For one that has none, ``h5o.get_comment`` returns leftover memory."""
+    has_one = h5o.get_info(oid).hdr.mesg.present >> _COMMENT_MESSAGE & 1
+    return h5o.get_comment(oid, b".") if has_one else b""
 
 
 def _obj_addr(oid: Any) -> int | None:
@@ -1026,8 +1033,7 @@ def _build_output_from_working(
                             tmp_gid.links.move(name_b, dst_root, name_b, lcpl=lcpl)
                 dst_root.unlink(tmp_name)
 
-                root_comment = h5o.get_comment(wrk_root, b".")
-                if root_comment:
+                if root_comment := _comment(wrk_root):
                     h5o.set_comment(dst_root, root_comment)
 
                 a_idx = h5.INDEX_CRT_ORDER if (root_attr_ord & h5p.CRT_ORDER_TRACKED) else h5.INDEX_NAME

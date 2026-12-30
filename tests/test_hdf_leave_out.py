@@ -1585,6 +1585,24 @@ def test_an_h5py_that_cannot_list_chunks_is_refused(tmp_path: Path, monkeypatch:
     assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
 
 
+def test_leftover_memory_is_not_taken_for_a_comment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """h5py returns that for an object without a comment. On Linux it is seldom empty."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    with h5py.File(src, "r+") as h:
+        h5o.set_comment(h["Geometry"].id, b"a real one")
+    orig, asked = h5o.get_comment, []
+
+    def _get_comment(loc: Any, name: bytes) -> bytes:
+        comment = orig(loc, name)
+        asked.append(comment)
+        return comment if comment == b"a real one" else os.urandom(6)
+
+    monkeypatch.setattr(h5o, "get_comment", _get_comment)
+    assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["written"]
+    assert checker.check(src, tmp_path / "out.hdf") == []
+    assert asked and set(asked) == {b"a real one"}
+
+
 def test_finding4_root_tuning_hints_documented() -> None:
     """Finding 4: root group tuning hints limitation is documented in module and leave_out docstrings."""
     for text in (engine.__doc__ or "", engine.leave_out.__doc__ or ""):

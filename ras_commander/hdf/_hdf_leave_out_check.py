@@ -46,6 +46,7 @@ TABLE_FILENAME = "_hdf_leave_out_table.json"
 MAX_READ_BUFFER_BYTES = 32 << 20  # 32 MiB per file (~64 MiB total, well below 200 MB)
 MAX_FINDINGS = 500
 _HADDR_UNDEF = (1 << 64) - 1
+_COMMENT_MESSAGE = 13  # its number in an object's header
 _MONTHS = (
     "January|February|March|April|May|June|"
     "July|August|September|October|November|December"
@@ -121,6 +122,12 @@ def _index_sizes(header: bytes) -> bytes:
     """The sizes of index nodes (``H5Pget_sym_k``, ``H5Pget_istore_k``), which h5py can't read."""
     version = header[8]
     return {0: header[16:20], 1: header[16:20] + header[24:26]}.get(version, b"")
+
+
+def _comment(oid: Any) -> bytes:
+    """The comment of an object. For one that has none, ``h5o.get_comment`` returns leftover memory."""
+    has_one = h5o.get_info(oid).hdr.mesg.present >> _COMMENT_MESSAGE & 1
+    return h5o.get_comment(oid, b".") if has_one else b""
 
 
 def _obj_addr(oid: Any) -> int | None:
@@ -843,7 +850,7 @@ def _compare_object(
             return
         if int(s_info.rc) != int(o_info.rc):
             _add(findings, f"{p_str}: hard-link reference count (rc) differs ({int(s_info.rc)} vs {int(o_info.rc)})")
-        s_cmt, o_cmt = h5o.get_comment(s_oid, b"."), h5o.get_comment(o_oid, b".")
+        s_cmt, o_cmt = _comment(s_oid), _comment(o_oid)
         if s_cmt != o_cmt:
             _add(findings, f"{p_str}: object comment differs ({s_cmt!r} vs {o_cmt!r})")
 
