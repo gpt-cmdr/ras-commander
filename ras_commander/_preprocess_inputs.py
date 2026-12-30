@@ -9,7 +9,7 @@ from .LoggingConfig import get_logger
 from .RasProject import _expand_reference_text, _resolve_reference
 from .RasUnsteady import RasUnsteady
 from .RasUtils import RasUtils
-from ._ras_text import _without_descriptions
+from ._ras_text import _split_ras_records, _without_descriptions
 
 logger = get_logger(__name__)
 
@@ -48,7 +48,7 @@ def _input_lines(path: Path, *, settings_only: bool = False) -> list[str]:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = data.decode("cp1252", errors="replace")
-    return text.splitlines()
+    return _split_ras_records(text, keepends=False)
 
 
 def _file_records(lines, *, flow=False):

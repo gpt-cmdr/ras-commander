@@ -371,7 +371,8 @@ def test_a_flow_file_s_dss_references_follow_its_own_description(tmp_path):
     assert _dss_references(tmp_path / "M.prj", flow) == ["c.dss", "d.dss"]
 
 
-@pytest.mark.parametrize("begin", ["BEGIN DESCRIPTION:", "BEGIN FILE DESCRIPTION: "])
+# A vertical tab ends no line.
+@pytest.mark.parametrize("begin", ["BEGIN DESCRIPTION:", "BEGIN FILE DESCRIPTION: ", "BEGIN FILE DESCRIPTION:\vnote"])
 def test_the_check_before_preprocessing_reads_the_settings_in_another_block(tmp_path, begin):
     from ras_commander._preprocess_inputs import _missing_preprocess_inputs
 
