@@ -11,6 +11,10 @@ identity, exact attribute raw bytes, allocated chunk sets with raw bytes and
 filter masks, and bounded-memory streaming of contiguous/compact/scalar bytes
 (< 200 MB).
 
+Not compared, because h5py can't read them: ``link_phase_change`` and ``est_link_info`` of groups,
+and in files with a version 2 or 3 superblock the node sizes ``sym_k`` and ``istore_k``. All of them
+only tune how HDF5 stores its index.
+
 Standalone CLI (stdlib, h5py, numpy only)::
 
     python _hdf_leave_out_check.py ORIGINAL.hdf OUTPUT.hdf [--table TABLE.json]
@@ -27,7 +31,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import h5py
 import numpy as np
@@ -105,9 +109,18 @@ def _fmt_path(parts: tuple[bytes, ...]) -> str:
     return "/" + "/".join(p.decode("utf-8", errors="replace") for p in parts)
 
 
-def _has_hdf5_signature_at_zero(path: Path) -> bool:
-    with open(path, "rb") as fh:
-        return fh.read(8) == HDF5_SIGNATURE
+def _header(file: Path | BinaryIO) -> bytes:
+    if isinstance(file, Path):
+        with open(file, "rb") as fh:
+            return fh.read(26)
+    file.seek(0)
+    return file.read(26)
+
+
+def _index_sizes(header: bytes) -> bytes:
+    """The sizes of index nodes (``H5Pget_sym_k``, ``H5Pget_istore_k``), which h5py can't read."""
+    version = header[8]
+    return {0: header[16:20], 1: header[16:20] + header[24:26]}.get(version, b"")
 
 
 def _obj_addr(oid: Any) -> int | None:
@@ -884,36 +897,41 @@ def _compare_object(
 
 
 def check(
-    original_path: str | Path,
-    output_path: str | Path,
+    original: str | Path | BinaryIO,
+    output: str | Path | BinaryIO,
     *,
     table_path: str | Path | None = None,
 ) -> list[str]:
-    """Compare ``original_path`` and ``output_path`` independently against the table.
+    """Compare ``original`` and ``output`` (paths, or files open for reading) independently against the table.
 
-    Returns a list of findings; an empty list means ``output_path`` matches
-    ``original_path`` everywhere except for the table-allowed 2D series and the single
+    Returns a list of findings; an empty list means ``output`` matches ``original`` everywhere except for the table-allowed 2D series and the single
     ``RAS Commander Left Out`` root attribute.
     """
     findings: list[str] = []
-    try:
-        orig_p, out_p = Path(original_path), Path(output_path)
-        orig_ok, out_ok = orig_p.is_file(), out_p.is_file()
-    except (TypeError, ValueError, OSError) as exc:
-        return [f"invalid file path: {exc}"]
-    if not orig_ok:
-        return [f"original file not found: {orig_p.name}"]
-    if not out_ok:
-        return [f"output file not found: {out_p.name}"]
+    files: list[Path | BinaryIO] = []
+    for label, file in (("original", original), ("output", output)):
+        if hasattr(file, "read"):
+            files.append(file)
+            continue
+        try:
+            path = Path(file)
+            is_file = path.is_file()
+        except (TypeError, ValueError, OSError) as exc:
+            return [f"invalid file path: {exc}"]
+        if not is_file:
+            return [f"{label} file not found: {path.name}"]
+        files.append(path)
+    orig_p, out_p = files
     try:
         table = load_table(table_path)
     except (OSError, ValueError) as exc:
         return [f"leave-out table unreadable: {exc}"]
 
     try:
-        if not _has_hdf5_signature_at_zero(orig_p):
+        orig_header, out_header = _header(orig_p), _header(out_p)
+        if not orig_header.startswith(HDF5_SIGNATURE):
             _add(findings, "original /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
-        if not _has_hdf5_signature_at_zero(out_p):
+        if not out_header.startswith(HDF5_SIGNATURE):
             _add(findings, "output /: bytes before HDF5 signature (user block or non-HDF5 prefix)")
     except OSError as exc:
         return [f"cannot read HDF5 signature: {exc}"]
@@ -931,6 +949,8 @@ def check(
             return findings
         with out:
             _compare_fcpl(orig, out, findings)
+            if _index_sizes(orig_header) != _index_sizes(out_header):
+                _add(findings, "/: file creation property sym_k or istore_k differs")
             if not _check_single_file_safety(orig, "original", findings) or not _check_single_file_safety(
                 out, "output", findings
             ):

@@ -8,20 +8,22 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
-import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import h5py
 import numpy as np
 import pytest
-from h5py import h5a, h5d, h5g, h5o, h5p, h5s, h5t, h5z
+from h5py import h5a, h5d, h5f, h5g, h5o, h5p, h5s, h5t, h5z
 
 from ras_commander.hdf import _hdf_leave_out_check as checker
 from ras_commander.hdf import _hdf_leave_out_engine as engine
@@ -1279,7 +1281,6 @@ def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
 
     res = HdfSlim.leave_out(src, out, allow_unproven=True)
     assert res["status"] == "completed"
-    assert res["left_behind"] == []
     HdfSlim.write_manifest(man, res)
     assert json.loads(man.read_text(encoding="utf-8")) == res
     assert checker.check(src, out) == []
@@ -1297,6 +1298,8 @@ def _hdf5_c_lib() -> ctypes.CDLL:
             lib = ctypes.CDLL(str(cand))
             lib.H5Pset_fill_value.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
             lib.H5Pset_fill_value.restype = ctypes.c_int
+            lib.H5Pset_sym_k.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint]
+            lib.H5Pset_istore_k.argtypes = [ctypes.c_int64, ctypes.c_uint]
             return lib
     pytest.skip("HDF5 shared library not found beside h5py")
 
@@ -1371,58 +1374,182 @@ def test_finding2_changed_fill_value_for_i24_array_opaque_and_fixed_text_caught(
         assert any(ds_name in f for f in findings), f"missed changed fill value on {ds_name}: {findings}"
 
 
-def test_finding3_original_modified_during_run_is_refused_with_dedicated_code(
+_WRITE, _EVERYBODY_MAY, _THERE = 0x40000000, 7, 3
+
+
+def _attacks(file: Path, elsewhere: Path, replacement: Path) -> list[Any]:
+    return [
+        lambda: open(file, "r+b"),
+        lambda: open(file, "ab"),
+        lambda: engine._winapi.CreateFile(str(file), _WRITE, _EVERYBODY_MAY, 0, _THERE, 0, 0),
+        lambda: os.unlink(file),
+        lambda: os.rename(file, elsewhere),
+        lambda: os.replace(replacement, file),
+    ]
+
+
+STEPS = [
+    "_copy_to_working",
+    "_unlink_listed_series",
+    "_build_output_from_working",
+    "_sha256",
+    "_run_independent_check",
+    "_publish",
+]
+
+
+@pytest.mark.parametrize("moment", ["_preflight", *STEPS])
+def test_nobody_can_touch_any_of_the_files_during_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    """The original can be read by others; the temporary files not even that."""
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    # A name with letters outside of the first 65,536
+    out = tmp_path / "Größe 雨 \U0001f600\U0001f601\U0001f602.hdf"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"somebody else's")
+    before = src.read_bytes()
+    orig, refused = getattr(engine, moment), []
+
+    def _attack(*args: Any, **kwargs: Any) -> Any:
+        if refused:  # _sha256 is used for the program's own text too
+            return orig(*args, **kwargs)
+        temporary = sorted(tmp_path.glob("*.hdf.*"))
+        for file in (src, *temporary):
+            attacks = _attacks(file, tmp_path / "elsewhere", replacement)
+            for attack in attacks if file == src else [*attacks, lambda: open(file, "rb")]:
+                with pytest.raises(PermissionError):
+                    attack()
+            refused.append(file.name.removeprefix(out.name))
+        assert src.read_bytes() == before
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(engine, moment, _attack)
+    res = engine.leave_out(src, out, allow_unproven=True)
+    assert refused == {
+        "_preflight": ["src.hdf"],
+        "_copy_to_working": ["src.hdf", ".partial", ".working"],
+        "_unlink_listed_series": ["src.hdf", ".partial", ".working"],
+        "_build_output_from_working": ["src.hdf", ".partial", ".working"],
+    }.get(moment, ["src.hdf", ".partial"])
+    assert sorted(f.name for f in tmp_path.iterdir()) == sorted([src.name, out.name, replacement.name])
+    assert src.read_bytes() == before
+    assert res["source"]["sha256"] == hashlib.sha256(before).hexdigest()
+    assert res["output"]["sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
+    assert checker.check(src, out) == []
+    # Afterwards all of it is possible again
+    os.rename(out, tmp_path / "moved.hdf")
+    with open(src, "ab"):
+        pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+def test_an_original_that_another_program_can_write_to_is_refused(tmp_path: Path) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    with open(src, "r+b"), pytest.raises(engine.HdfLeaveOutError, match="Close it there first") as exc:
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_IO_ERROR"
+    assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
+    with open(src, "rb"):  # reading is no obstacle
+        assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["status"] == "completed"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+@pytest.mark.parametrize("moment", STEPS)
+def test_a_killed_program_leaves_nothing_behind(tmp_path: Path, moment: str) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    program = (
+        "import sys, time\n"
+        "import _hdf_leave_out_engine as engine\n"
+        f"engine.{moment} = lambda *_, **__: (print('there', flush=True), time.sleep(300))\n"
+        "engine.leave_out(sys.argv[1], sys.argv[2], allow_unproven=True)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", program, str(src), str(tmp_path / "out.hdf")],
+        cwd=Path(engine.__file__).parent,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    with child:
+        try:
+            assert child.stdout.readline() == "there\n"
+            assert (tmp_path / "out.hdf.partial").exists()
+        finally:
+            child.kill()
+    for _ in range(100):  # Windows closes the files of a killed program a moment later
+        if [f.name for f in tmp_path.iterdir()] == ["src.hdf"]:
+            break
+        time.sleep(0.05)
+    assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
+
+
+@pytest.mark.parametrize("ending", [".partial", ".working"])
+def test_a_file_with_the_name_of_a_temporary_one_stays(tmp_path: Path, ending: str) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    other = tmp_path / f"out.hdf{ending}"
+    other.write_bytes(b"somebody else's")
+    with pytest.raises(engine.HdfLeaveOutError, match=re.escape(other.name)) as exc:
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
+    assert other.read_bytes() == b"somebody else's"
+    assert sorted(f.name for f in tmp_path.iterdir()) == [other.name, "src.hdf"]
+
+
+def test_finding3_the_recorded_hashes_are_those_of_the_copied_and_of_the_checked_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Finding 3: modifying original during run refuses with HDF_SLIM_SOURCE_CHANGED."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
     out = tmp_path / "out.hdf"
-    orig_check = engine._run_independent_check
+    events: list[tuple[str, Any]] = []
+    for name in ("_sha256", "_run_independent_check", "_publish"):
+        def _tracked(*args: Any, _name: str = name, _orig: Any = getattr(engine, name)) -> Any:
+            events.append((_name, args[1] if _name == "_run_independent_check" else args[0]))
+            return _orig(*args)
 
-    def _mutate_src_mid_run(*args: Any, **kwargs: Any) -> Any:
-        result = orig_check(*args, **kwargs)
-        # Touch mtime + size on original before publish
-        with open(src, "ab") as fh:
-            fh.write(b"\x00")
-        return result
-
-    monkeypatch.setattr(engine, "_run_independent_check", _mutate_src_mid_run)
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, out, allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_SOURCE_CHANGED"
-    assert not out.exists()
-    assert not out.with_name(out.name + ".partial").exists()
-    assert not out.with_name(out.name + ".working").exists()
-
-
-def test_finding3_source_hashed_during_copy_and_output_hashed_before_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Finding 3: source SHA-256 comes from copy stream; partial is hashed before check."""
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    out = tmp_path / "out.hdf"
-    events: list[str] = []
-
-    orig_sha = engine.sha256_file
-    orig_check = engine._run_independent_check
-
-    def _tracked_sha(path: Path, *args: Any, **kwargs: Any) -> str:
-        events.append(f"sha:{Path(path).name}")
-        return orig_sha(path, *args, **kwargs)
-
-    def _tracked_check(*args: Any, **kwargs: Any) -> Any:
-        events.append("check")
-        return orig_check(*args, **kwargs)
-
-    monkeypatch.setattr(engine, "sha256_file", _tracked_sha)
-    monkeypatch.setattr(engine, "_run_independent_check", _tracked_check)
+        monkeypatch.setattr(engine, name, _tracked)
 
     res = engine.leave_out(src, out, allow_unproven=True)
-    assert res["source"]["sha256"] == orig_sha(src)
-    assert res["output"]["sha256"] == orig_sha(out)
-    # Source was NOT hashed separately via sha256_file (hashed during copy), and partial was hashed BEFORE check
-    assert f"sha:{src.name}" not in events
-    assert events.index(f"sha:{out.name}.partial") < events.index("check")
+    one_open_file = events[0][1]
+    assert [name for name, file in events if file is one_open_file] == [
+        "_sha256",
+        "_run_independent_check",
+        "_publish",
+    ]
+    assert res["source"]["sha256"] == engine.sha256_file(src)
+    assert res["output"]["sha256"] == engine.sha256_file(out)
+
+
+@pytest.mark.parametrize(
+    ("setter", "sizes", "others"), [("H5Pset_sym_k", (32, 8), (32, 9)), ("H5Pset_istore_k", (64,), (65,))]
+)
+def test_other_sizes_of_index_nodes_are_kept_and_a_difference_is_found(
+    tmp_path: Path, setter: str, sizes: tuple[int, ...], others: tuple[int, ...]
+) -> None:
+    usual = _make_ras_hdf(tmp_path / "usual.hdf")
+
+    def _make(name: str, sizes: tuple[int, ...]) -> Path:
+        fcpl, fapl = h5p.create(h5p.FILE_CREATE), h5p.create(h5p.FILE_ACCESS)
+        fapl.set_libver_bounds(h5f.LIBVER_EARLIEST, h5f.LIBVER_LATEST)
+        assert getattr(_hdf5_c_lib(), setter)(fcpl.id, *sizes) >= 0
+        with h5py.File(usual) as old, h5py.File(h5f.create(bytes(tmp_path / name), fcpl=fcpl, fapl=fapl)) as new:
+            for key in old:
+                old.copy(key, new)
+            for key, value in old.attrs.items():
+                new.attrs.create(key, value, dtype=old.attrs.get_id(key).dtype)
+        return tmp_path / name
+
+    src, other = _make("src.hdf", sizes), _make("other.hdf", others)
+    assert checker.check(src, other)[0] == "/: file creation property sym_k or istore_k differs"
+    assert engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)["written"]
+    assert checker.check(src, tmp_path / "out.hdf") == []
+
+
+def test_an_h5py_that_cannot_list_chunks_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    monkeypatch.setattr(engine, "h5d", type("Old", (), {"DatasetID": object}))
+    with pytest.raises(engine.HdfLeaveOutError, match="Update h5py") as exc:
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
 
 
 def test_finding4_root_tuning_hints_documented() -> None:
@@ -1538,72 +1665,36 @@ def test_finding6_strict_release_version_and_bool_allow_unproven(tmp_path: Path)
         assert not (tmp_path / "out_flag.hdf").exists()
 
 
-def test_finding7_interrupt_right_after_partial_claim_and_after_real_publish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("step", "times"),
+    [
+        ("_make", 1),
+        ("_make", 2),
+        ("_delete_when_closed", 1),
+        ("_delete_when_closed", 2),
+        ("_delete_when_closed", 3),
+        ("_sha256", 1),
+        ("_rename", 1),
+    ],
+)
+def test_finding7_an_interruption_inside_a_step_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, times: int
 ) -> None:
-    """Finding 7: interrupt right after partial claim deletes partial; after real publish keeps output."""
+    """Even right after a file was made, or got its final name."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
+    orig, calls = getattr(engine, step), []
 
-    # 1. Interrupt immediately after claiming <output>.partial
-    out1 = tmp_path / "out1.hdf"
-    orig_create = engine._Held.create
+    def _interrupt(*args: Any) -> Any:
+        result = orig(*args)
+        calls.append(args)
+        if len(calls) == times:
+            raise KeyboardInterrupt(f"after {step}")
+        return result
 
-    def _interrupt_after_create(self: Any) -> None:
-        orig_create(self)
-        assert self.path.exists()
-        raise KeyboardInterrupt("interrupt right after partial claim")
-
-    monkeypatch.setattr(engine._Held, "create", _interrupt_after_create)
+    monkeypatch.setattr(engine, step, _interrupt)
     with pytest.raises(KeyboardInterrupt):
-        engine.leave_out(src, out1, allow_unproven=True)
-    assert not list(tmp_path.glob("out1.hdf*"))
-
-    # Even before it was noted which file that is
-    monkeypatch.setattr(engine._Held, "create", orig_create)
-    orig_know, looks = engine._Held._know, []
-
-    def _interrupt_first_look(self: Any) -> None:
-        looks.append(self)
-        if len(looks) == 1:
-            raise KeyboardInterrupt("interrupt before the first look")
-        orig_know(self)
-
-    monkeypatch.setattr(engine._Held, "_know", _interrupt_first_look)
-    with pytest.raises(KeyboardInterrupt):
-        engine.leave_out(src, out1, allow_unproven=True)
-    assert not list(tmp_path.glob("out1.hdf*"))
-    monkeypatch.setattr(engine._Held, "_know", orig_know)
-
-    # 2. Interrupt right after real _copy_to_working (not instead of it)
-    out2 = tmp_path / "out2.hdf"
-    orig_copy = engine._copy_to_working
-
-    def _interrupt_after_real_copy(*args: Any, **kwargs: Any) -> Any:
-        orig_copy(*args, **kwargs)
-        assert Path(args[1]).stat().st_size == src.stat().st_size
-        raise KeyboardInterrupt("interrupt after real copy")
-
-    monkeypatch.setattr(engine, "_copy_to_working", _interrupt_after_real_copy)
-    with pytest.raises(KeyboardInterrupt):
-        engine.leave_out(src, out2, allow_unproven=True)
-    assert not out2.exists()
-    assert not out2.with_name(out2.name + ".partial").exists()
-    assert not out2.with_name(out2.name + ".working").exists()
-    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
-
-    # 3. Interrupt right after the rename: the finished, checked file is there and nothing else
-    out3 = tmp_path / "out3.hdf"
-    orig_rename = engine._rename
-
-    def _interrupt_after_real_rename(handle: int, target: Path) -> None:
-        orig_rename(handle, target)
-        raise KeyboardInterrupt("interrupt after real rename")
-
-    monkeypatch.setattr(engine, "_rename", _interrupt_after_real_rename)
-    with pytest.raises(KeyboardInterrupt):
-        engine.leave_out(src, out3, allow_unproven=True)
-    assert [f.name for f in tmp_path.glob("out3.hdf*")] == ["out3.hdf"]
-    assert checker.check(src, out3) == []
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
 
 
 def test_finding8_dedicated_single_property_checks_in_checker(tmp_path: Path) -> None:
@@ -1864,199 +1955,8 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
 # ---------------------------------------------------------------------------
 
 
-def test_r3_temp_file_substitution_blocked_on_windows_for_partial_and_working(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Point 1 (Windows): second thread cannot unlink/replace .partial or .working with hard link to source."""
-    if os.name != "nt":
-        pytest.skip("Windows share-mode guard test")
-
-    # 1a. Attack .partial during _copy_to_working
-    src1 = _make_ras_hdf(tmp_path / "src1.hdf")
-    src1_sha = engine.sha256_file(src1)
-    out1 = tmp_path / "out1.hdf"
-    partial1 = out1.with_name(out1.name + ".partial")
-    attack1_err: list[BaseException | None] = [None]
-    orig_copy = engine._copy_to_working
-
-    def _copy_with_partial_attack(*args: Any, **kwargs: Any) -> Any:
-        done = threading.Event()
-
-        def _attacker() -> None:
-            try:
-                partial1.unlink()
-                os.link(src1, partial1)
-            except BaseException as exc:  # noqa: BLE001
-                attack1_err[0] = exc
-            finally:
-                done.set()
-
-        t = threading.Thread(target=_attacker)
-        t.start()
-        assert done.wait(timeout=10)
-        t.join(timeout=10)
-        return orig_copy(*args, **kwargs)
-
-    monkeypatch.setattr(engine, "_copy_to_working", _copy_with_partial_attack)
-    res1 = engine.leave_out(src1, out1, allow_unproven=True)
-    assert res1["status"] == "completed"
-    assert isinstance(attack1_err[0], PermissionError), f"expected PermissionError blocking partial unlink, got {attack1_err[0]!r}"
-    assert engine.sha256_file(src1) == src1_sha
-    assert checker.check(src1, out1) == []
-    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
-
-    # 1b. Attack .working right before _unlink_listed_series
-    src2 = _make_ras_hdf(tmp_path / "src2.hdf")
-    src2_sha = engine.sha256_file(src2)
-    out2 = tmp_path / "out2.hdf"
-    work2 = out2.with_name(out2.name + ".working")
-    attack2_err: list[BaseException | None] = [None]
-    orig_unlink = engine._unlink_listed_series
-
-    def _unlink_with_working_attack(*args: Any, **kwargs: Any) -> Any:
-        done = threading.Event()
-
-        def _attacker() -> None:
-            try:
-                work2.unlink()
-                os.link(src2, work2)
-            except BaseException as exc:  # noqa: BLE001
-                attack2_err[0] = exc
-            finally:
-                done.set()
-
-        t = threading.Thread(target=_attacker)
-        t.start()
-        assert done.wait(timeout=10)
-        t.join(timeout=10)
-        return orig_unlink(*args, **kwargs)
-
-    monkeypatch.setattr(engine, "_unlink_listed_series", _unlink_with_working_attack)
-    res2 = engine.leave_out(src2, out2, allow_unproven=True)
-    assert res2["status"] == "completed"
-    assert isinstance(attack2_err[0], PermissionError), f"expected PermissionError blocking working unlink, got {attack2_err[0]!r}"
-    assert engine.sha256_file(src2) == src2_sha
-    assert checker.check(src2, out2) == []
-
-
-def test_r3_a_substituted_temporary_file_is_neither_published_nor_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Point 1: another file in its place, after its lock was lost, is not published and stays."""
-    held: dict[Path, Any] = {}
-    orig_create = engine._Held.create
-
-    def _create(self: Any) -> None:
-        orig_create(self)
-        held[self.path] = self
-
-    monkeypatch.setattr(engine._Held, "create", _create)
-
-    # A. Substitute .partial right after independent check with a foreign file of matching size+mtime -> refused before publish
-    src_a = _make_ras_hdf(tmp_path / "src_a.hdf")
-    out_a = tmp_path / "out_a.hdf"
-    partial_a = out_a.with_name(out_a.name + ".partial")
-    decoy_a = tmp_path / "decoy_a.hdf"
-    orig_chk = engine._run_independent_check
-
-    def _swap_after_check(*args: Any, **kwargs: Any) -> Any:
-        res = orig_chk(*args, **kwargs)
-        st = os.stat(partial_a)
-        decoy_a.write_bytes(b"\x00" * st.st_size)
-        os.utime(decoy_a, ns=(st.st_atime_ns, st.st_mtime_ns))
-        held[partial_a].release()
-        partial_a.unlink()
-        os.link(decoy_a, partial_a)
-        return res
-
-    monkeypatch.setattr(engine, "_run_independent_check", _swap_after_check)
-    with pytest.raises(engine.HdfLeaveOutError) as exc_a:
-        engine.leave_out(src_a, out_a, allow_unproven=True)
-    assert exc_a.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
-    assert not out_a.exists()
-    assert partial_a.exists() and partial_a.samefile(decoy_a)
-    partial_a.unlink()
-    monkeypatch.setattr(engine, "_run_independent_check", orig_chk)
-
-    # B. The same in the moment between the two locks -> its bytes are not the checked ones
-    orig_release = engine._Held.release
-    swapped: list[Path] = []
-
-    def _swap_after_release(self: Any) -> None:
-        orig_release(self)
-        if self.path == partial_a and not swapped:
-            partial_a.unlink()
-            os.link(decoy_a, partial_a)
-            swapped.append(partial_a)
-
-    monkeypatch.setattr(engine._Held, "release", _swap_after_release)
-    with pytest.raises(engine.HdfLeaveOutError) as exc_b:
-        engine.leave_out(src_a, out_a, allow_unproven=True)
-    assert exc_b.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
-    assert swapped and not out_a.exists()
-    assert partial_a.exists() and partial_a.samefile(decoy_a)
-
-
-def test_r3_partial_modification_after_check_with_restored_mtime_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Point 2: a .partial modified in the moment between the two locks is not published, whatever its mtime."""
-    src = _make_ras_hdf(tmp_path / "src_freeze.hdf")
-    out = tmp_path / "out_freeze.hdf"
-    partial = out.with_name(out.name + ".partial")
-    orig_release = engine._Held.release
-    changed = []
-
-    def _change_after_release(self: Any) -> None:
-        orig_release(self)
-        if self.path == partial and not changed:
-            st = os.stat(partial)
-            with open(partial, "r+b") as fh:
-                first = fh.read(1)
-                fh.seek(0)
-                fh.write(bytes([first[0] ^ 0xFF]))
-            os.utime(partial, ns=(st.st_atime_ns, st.st_mtime_ns))
-            changed.append(partial)
-
-    monkeypatch.setattr(engine._Held, "release", _change_after_release)
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, out, allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
-    assert changed
-    assert not list(tmp_path.glob("out_freeze.hdf*"))
-
-
-def test_the_checked_bytes_are_the_hashed_ones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Changing the file for the check only, and back again, is not possible: it can't be written any more."""
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    out = tmp_path / "out.hdf"
-    partial = out.with_name(out.name + ".partial")
-    refused = []
-
-    def _attacked(name: str) -> None:
-        orig = getattr(engine, name)
-
-        def hooked(*args: Any, **kwargs: Any) -> Any:
-            if partial in args:
-                for attack in (
-                    lambda: open(partial, "r+b"),
-                    lambda: os.unlink(partial),
-                    lambda: os.rename(partial, tmp_path / "elsewhere"),
-                ):
-                    with pytest.raises(PermissionError):
-                        attack()
-                    refused.append(name)
-            return orig(*args, **kwargs)
-
-        monkeypatch.setattr(engine, name, hooked)
-
-    _attacked("sha256_file")
-    _attacked("_run_independent_check")
-    assert engine.leave_out(src, out, allow_unproven=True)["status"] == "completed"
-    assert refused == ["sha256_file"] * 3 + ["_run_independent_check"] * 3
-
-
-@pytest.mark.parametrize("moment", ["_copy_to_working", "_unlink_listed_series", "_build_output_from_working"])
+@pytest.mark.skipif(os.name != "nt", reason="writes on Windows only")
+@pytest.mark.parametrize("moment", ["_leave_out", "_preflight", *STEPS])
 def test_a_link_in_the_path_that_changes_leads_nowhere_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
@@ -2064,9 +1964,10 @@ def test_a_link_in_the_path_that_changes_leads_nowhere_else(
     here, elsewhere, link = tmp_path / "here", tmp_path / "elsewhere", tmp_path / "link"
     here.mkdir()
     elsewhere.mkdir()
-    others = [elsewhere / f"out.hdf{end}" for end in (".partial", ".working")]
+    shutil.copyfile(src, here / "in.hdf")
+    others = [elsewhere / name for name in ("in.hdf", "out.hdf.partial", "out.hdf.working")]
     for other in others:
-        shutil.copyfile(src, other)
+        _make_ras_hdf(other, areas=("Area A", "Area B"))
     before = [engine.sha256_file(other) for other in others]
     engine._winapi.CreateJunction(str(here), str(link))
     orig = getattr(engine, moment)
@@ -2077,8 +1978,9 @@ def test_a_link_in_the_path_that_changes_leads_nowhere_else(
         return orig(*args, **kwargs)
 
     monkeypatch.setattr(engine, moment, _redirect)
-    assert engine.leave_out(src, link / "out.hdf", allow_unproven=True)["status"] == "completed"
-    assert [f.name for f in here.iterdir()] == ["out.hdf"]
+    res = engine.leave_out(link / "in.hdf", link / "out.hdf", allow_unproven=True)
+    assert res["source"]["sha256"] == engine.sha256_file(src)
+    assert sorted(f.name for f in here.iterdir()) == ["in.hdf", "out.hdf"]
     assert checker.check(src, here / "out.hdf") == []
     assert sorted(elsewhere.iterdir()) == others
     assert [engine.sha256_file(other) for other in others] == before
@@ -2103,21 +2005,7 @@ def test_a_folder_with_a_temporary_file_in_it_stays_where_it_is(
     assert len(refused) == 2
 
 
-def test_a_link_that_changes_while_a_temporary_file_is_made_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    decoy = tmp_path / "decoy"
-    decoy.write_bytes(b"somebody else's")
-    monkeypatch.setattr(engine.os.path, "realpath", lambda _: str(decoy))
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
-    assert decoy.read_bytes() == b"somebody else's"
-    assert not list(tmp_path.glob("out.hdf*"))
-
-
-@pytest.mark.parametrize("moment", ["_preflight", "_copy_to_working"])
+@pytest.mark.parametrize("moment", ["_leave_out", "_preflight", *STEPS])
 def test_changing_the_current_folder_leads_nowhere_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
@@ -2131,9 +2019,8 @@ def test_changing_the_current_folder_leads_nowhere_else(
     orig = getattr(engine, moment)
 
     def _change(*args: Any, **kwargs: Any) -> Any:
-        result = orig(*args, **kwargs)
         os.chdir(elsewhere)
-        return result
+        return orig(*args, **kwargs)
 
     monkeypatch.chdir(here)
     monkeypatch.setattr(engine, moment, _change)
@@ -2141,91 +2028,6 @@ def test_changing_the_current_folder_leads_nowhere_else(
     assert checker.check(src, here / "out.hdf") == []
     assert sorted(f.name for f in here.iterdir()) == ["out.hdf", "src.hdf"]
     assert [other.read_bytes() for other in others] == [b"somebody else's"] * 3
-
-
-def test_nobody_can_touch_the_file_once_its_bytes_are_known_to_be_the_checked_ones(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    # A name with letters outside of the first 65,536
-    out = tmp_path / "Größe 雨 \U0001f600.hdf"
-    partial = out.with_name(out.name + ".partial")
-    orig_rename = engine._rename
-    refused = []
-
-    def _attack_then_rename(handle: int, target: Path) -> None:
-        everybody_may, write, there = 7, 0x40000000, 3
-        for attack in (
-            lambda: open(partial, "r+b"),
-            lambda: engine._winapi.CreateFile(str(partial), write, everybody_may, 0, there, 0, 0),
-            lambda: os.unlink(partial),
-            lambda: os.rename(partial, tmp_path / "elsewhere"),
-            lambda: os.replace(src, partial),
-        ):
-            with pytest.raises(PermissionError):
-                attack()
-            refused.append(attack)
-        orig_rename(handle, target)
-
-    monkeypatch.setattr(engine, "_rename", _attack_then_rename)
-    res = engine.leave_out(src, out, allow_unproven=True)
-    assert len(refused) == 5
-    assert checker.check(src, out) == []
-    assert engine.sha256_file(out) == res["output"]["sha256"]
-    assert sorted(f.name for f in tmp_path.iterdir()) == sorted([src.name, out.name])
-
-
-def test_a_program_that_holds_a_temporary_file_is_waited_for_and_then_named(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    monkeypatch.setattr(engine, "_PAUSE_SECONDS", 0.05)
-    orig_check = engine._run_independent_check
-    orig_unlink = engine._unlink_listed_series
-    held: list[Any] = []
-
-    def _hold(after: Any, name: str, mode: str) -> Any:
-        def hooked(*args: Any, **kwargs: Any) -> Any:
-            result = after(*args, **kwargs)
-            held.append(open(tmp_path / name, mode))
-            return result
-
-        return hooked
-
-    # For a moment: nobody notices
-    monkeypatch.setattr(engine, "_unlink_listed_series", _hold(orig_unlink, "one.hdf.working", "rb"))
-    threading.Timer(0.6, lambda: held[0].close()).start()
-    assert engine.leave_out(src, tmp_path / "one.hdf", allow_unproven=True)["left_behind"] == []
-    assert not (tmp_path / "one.hdf.working").exists()
-    monkeypatch.setattr(engine, "_unlink_listed_series", orig_unlink)
-    monkeypatch.setattr(engine, "_run_independent_check", _hold(orig_check, "again.hdf.partial", "rb"))
-    threading.Timer(0.6, lambda: held[1].close()).start()
-    assert engine.leave_out(src, tmp_path / "again.hdf", allow_unproven=True)["left_behind"] == []
-    assert not (tmp_path / "again.hdf.partial").exists()
-    monkeypatch.setattr(engine, "_run_independent_check", orig_check)
-    orig_build = engine._build_output_from_working
-    monkeypatch.setattr(engine, "_build_output_from_working", _hold(orig_build, "more.hdf.partial", "r+b"))
-    threading.Timer(0.6, lambda: held[2].close()).start()
-    assert engine.leave_out(src, tmp_path / "more.hdf", allow_unproven=True)["status"] == "completed"
-    monkeypatch.setattr(engine, "_build_output_from_working", orig_build)
-
-    # For good: the output is right, and what is left is said
-    monkeypatch.setattr(engine, "_TRIES", 2)
-    monkeypatch.setattr(engine, "_unlink_listed_series", _hold(orig_unlink, "two.hdf.working", "rb"))
-    res = engine.leave_out(src, tmp_path / "two.hdf", allow_unproven=True)
-    assert (res["status"], res["left_behind"]) == ("completed", ["two.hdf.working"])
-    assert checker.check(src, tmp_path / "two.hdf") == []
-    assert "two.hdf.working could not be deleted" in caplog.text
-    monkeypatch.setattr(engine, "_unlink_listed_series", orig_unlink)
-
-    # One that could still write to it: there is no output
-    monkeypatch.setattr(engine, "_build_output_from_working", _hold(orig_build, "three.hdf.partial", "r+b"))
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, tmp_path / "three.hdf", allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_IO_ERROR"
-    assert not (tmp_path / "three.hdf").exists()
-    for fh in held:
-        fh.close()
 
 
 def test_what_the_independent_check_finds_stops_the_output(

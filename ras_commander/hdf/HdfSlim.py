@@ -362,8 +362,10 @@ class HdfSlim:
         names, links, types, or attributes. For other groups HDF5 copies them, and the
         check can't compare them.
 
-        The original is never opened for writing. While it is read, HDF5 holds its usual
-        read lock on it, so programs that want to write to it may have to wait.
+        The original is never opened for writing. Until the copy is done, no other program
+        can write to, rename or delete it, and one that has it open for writing already is
+        a reason to refuse (``HDF_SLIM_IO_ERROR``). Reading it is no obstacle. Two temporary
+        files beside ``output_hdf`` go away by themselves, even if Python is ended.
         ``source.sha256`` in the returned record is the hash of the bytes that were copied.
         When nothing matches the table or the file already carries
         ``RAS Commander Left Out``, nothing is written and the returned dict reports
@@ -383,8 +385,6 @@ class HdfSlim:
 
         Returns:
             dict: Schema ``ras-commander-hdf-leave-out/v1`` record of the result.
-            ``left_behind`` names temporary files that another program kept from being
-            deleted.
 
         Raises:
             FileNotFoundError: ``hdf_path`` does not exist (raised by input resolution).

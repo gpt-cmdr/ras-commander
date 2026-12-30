@@ -17,19 +17,18 @@ Method:
    group, move its children to the root in order, and write the root comment and root
    attributes with their exact HDF5 types via low-level ``h5a``.
 4. Add one root attribute ``RAS Commander Left Out`` (fixed-length UTF-8 JSON).
-5. Keep everybody from writing to ``<output>.partial``, hash it, and compare it with the
-   original (``_hdf_leave_out_check.py``).
-6. Open it with the right to rename it. If it still has the hash of step 5, give it its name
-   through the same handle. A file that is there is never replaced.
+5. Hash ``<output>.partial`` and compare it with the original (``_hdf_leave_out_check.py``).
+6. Give it its name. A file that is there is never replaced.
 
-Writing works on Windows only. There, both temporary files are held open from creation, so
-that nobody can delete them or put another file, such as the original, in their place while
-HDF5 opens them by name. Links in their paths are followed once, when they are created. Other
-systems have no such lock. Planning and checking work everywhere.
+Writing works on Windows only. There, each of the three files is opened once and stays open to
+the end, and everything goes through that handle: reading, writing, checking and naming. Until
+then nobody else can write to, rename or delete the original, or even open the other two.
+Windows deletes the temporary files when they are closed, however this program ends, unless the
+output was given its name. Other systems have no such lock. Planning and checking work
+everywhere.
 
-On any failure or interruption before step 6 is done there is no output, and the temporary
-files are deleted. Only an interruption in the very moment one of them is opened can leave it,
-locked until the program ends. Imports only stdlib, h5py, and numpy.
+On any failure or interruption there is no output. Only a power failure can leave temporary
+files. Imports only stdlib, h5py, and numpy.
 
 Command line::
 
@@ -56,11 +55,11 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 if os.name == "nt":
     import _winapi
@@ -68,7 +67,7 @@ if os.name == "nt":
 
 import h5py
 import numpy as np
-from h5py import h5, h5a, h5d, h5f, h5g, h5l, h5o, h5p, h5s, h5t, h5z
+from h5py import h5, h5a, h5d, h5f, h5fd, h5g, h5l, h5o, h5p, h5s, h5t, h5z
 
 SCHEMA = "ras-commander-hdf-leave-out/v1"
 PLAN_SCHEMA = "ras-commander-hdf-leave-out-plan/v1"
@@ -101,13 +100,11 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     | {f"LPT{i}" for i in range(1, 10)}
 )
 _WINDOWS = os.name == "nt"
-_READ, _DELETE = 0x80000000, 0x00010000
-_SHARE_READ, _SHARE_WRITE = 1, 2
+_READ, _WRITE, _DELETE = 0x80000000, 0x40000000, 0x00010000
+_SHARE_READ = 1
 _CREATE_NEW, _OPEN_EXISTING = 1, 3
-_FILE_RENAME_INFO = 3
+_FILE_RENAME_INFO, _FILE_DISPOSITION_INFO = 3, 4
 _SHARING_VIOLATION = 32
-# Virus scanners and indexers look at new files for a moment.
-_TRIES, _PAUSE_SECONDS = 25, 0.2
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +124,6 @@ REASON_CODES = (
     "HDF_SLIM_UNSUPPORTED_FILTER",
     "HDF_SLIM_SERIES_HARD_LINKED",
     "HDF_SLIM_UNSUPPORTED_LAYOUT",
-    "HDF_SLIM_SOURCE_CHANGED",
     "HDF_SLIM_INSUFFICIENT_SPACE",
     "HDF_SLIM_UNSUPPORTED_PLATFORM",
     "HDF_SLIM_VERIFY_FAILED",
@@ -149,9 +145,10 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
 
 
-def _sha256(fh: Any) -> str:
+def _sha256(file: BinaryIO) -> str:
     digest = hashlib.sha256()
-    while chunk := fh.read(_COPY_BLOCK_BYTES):
+    file.seek(0)
+    while chunk := file.read(_COPY_BLOCK_BYTES):
         digest.update(chunk)
     return digest.hexdigest()
 
@@ -172,12 +169,6 @@ def _default_library_version() -> str:
         return importlib.metadata.version("ras-commander")
     except importlib.metadata.PackageNotFoundError:
         return "standalone"
-
-
-def _file_fingerprint(path: Path) -> tuple[int, int, int, int]:
-    """Return (size, mtime_ns, inode/file_index, device) for change detection."""
-    st = os.stat(path)
-    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
 
 
 def _check_safe_target_path(raw: str | Path, label: str) -> Path:
@@ -579,24 +570,24 @@ def _preflight_scan_tree(src: h5py.File) -> tuple[tuple[str, str] | None, dict[i
         return None, committed_paths
 
 
-def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dict[int, tuple[bytes, ...]]]:
-    """Inspect ``source`` read-only and return ``(plan_dict, committed_type_paths)``."""
+def _source_path(source: str | Path, folder: str = "") -> Path:
     try:
-        source = Path(source)
-        is_file = source.is_file()
+        path = Path(os.path.join(folder, source))
+        is_file = path.is_file()
     except (TypeError, ValueError) as exc:
         raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Invalid source path: {exc}.") from exc
     if not is_file:
-        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Source file not found: {source.name}. Check the path.")
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Source file not found: {path.name}. Check the path.")
+    return path
 
-    try:
-        source_bytes = source.stat().st_size
-    except OSError as exc:
-        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Cannot stat source file {source.name}: {exc}.") from exc
+
+def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict[str, Any], dict[int, tuple[bytes, ...]]]:
+    """Inspect ``source`` read-only and return ``(plan_dict, committed_type_paths)``."""
+    source_bytes = os.fstat(source.fileno()).st_size
     plan: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "table_version": table["table_version"],
-        "source": {"name": source.name, "bytes": source_bytes},
+        "source": {"name": name, "bytes": source_bytes},
         "file_version_raw": None,
         "version": None,
         "version_state": None,
@@ -619,21 +610,21 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
         return plan, (ct_paths or {})
 
     try:
-        with open(source, "rb") as fh:
-            sig = fh.read(8)
+        source.seek(0)
+        sig = source.read(8)
     except OSError as exc:
-        return _stop("HDF_SLIM_INPUT_INVALID", f"Cannot read {source.name}: {exc}.")
+        return _stop("HDF_SLIM_INPUT_INVALID", f"Cannot read {name}: {exc}.")
 
     if sig != HDF5_SIGNATURE:
         return _stop(
             "HDF_SLIM_USER_BLOCK",
-            f"{source.name} has a user block or bytes before the HDF5 signature at byte 0. Keep the full file.",
+            f"{name} has a user block or bytes before the HDF5 signature at byte 0. Keep the full file.",
         )
 
     try:
         src = h5py.File(source, "r")
     except OSError as exc:
-        return _stop("HDF_SLIM_INPUT_INVALID", f"{source.name} cannot be opened as an HDF5 file ({exc}).")
+        return _stop("HDF_SLIM_INPUT_INVALID", f"{name} cannot be opened as an HDF5 file ({exc}).")
 
     with src:
         with closing(src.id.get_create_plist()) as fcpl:
@@ -641,14 +632,14 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
         if ub != 0:
             return _stop(
                 "HDF_SLIM_USER_BLOCK",
-                f"{source.name} has a {ub}-byte HDF5 user block that H5Ocopy would drop. Keep the full file.",
+                f"{name} has a {ub}-byte HDF5 user block that H5Ocopy would drop. Keep the full file.",
             )
 
         with closing(h5g.open(src.id, b"/")) as root_gid:
             if h5a.exists(root_gid, MARKER_ATTR_BYTES):
                 return _stop(
                     "HDF_SLIM_ALREADY_LEFT_OUT",
-                    f"{source.name} already carries '{MARKER_ATTR}'; nothing will be written.",
+                    f"{name} already carries '{MARKER_ATTR}'; nothing will be written.",
                 )
             raw_ver, parsed_ver, ver_err = _parse_file_version(root_gid)
             plan["file_version_raw"] = raw_ver
@@ -853,7 +844,7 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
         if not would_leave_out:
             return _stop(
                 "HDF_SLIM_NOTHING_TO_LEAVE_OUT",
-                f"{source.name} has none of the optional 2D series listed for HEC-RAS {parsed_ver}. Nothing will be written.",
+                f"{name} has none of the optional 2D series listed for HEC-RAS {parsed_ver}. Nothing will be written.",
                 committed_paths,
             )
         if ver_state != "proven":
@@ -873,8 +864,13 @@ def _preflight(source: Path, table: dict[str, Any]) -> tuple[dict[str, Any], dic
 def plan_leave_out(source: str | Path, *, table_path: str | Path | None = None) -> dict[str, Any]:
     """Report what ``leave_out`` would omit, sizes, and whether the file must stay full; writes nothing."""
     table = load_table(table_path)
-    plan, _ = _preflight(Path(source), table)
-    return plan
+    path = _source_path(source)
+    try:
+        file = open(path, "rb")
+    except OSError as exc:
+        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Cannot read {path.name}: {exc}.") from exc
+    with file:
+        return _preflight(file, path.name, table)[0]
 
 
 def _pick_temp_group_name(existing: set[bytes]) -> bytes:
@@ -888,104 +884,56 @@ def _pick_temp_group_name(existing: set[bytes]) -> bytes:
         idx += 1
 
 
-def _patiently(action: Callable[[], Any]) -> Any:
-    """Do something with a file that another program may hold for a moment."""
-    for _ in range(_TRIES):
-        try:
-            return action()
-        except OSError as exc:
-            if getattr(exc, "winerror", None) != _SHARING_VIOLATION:
-                raise
-            time.sleep(_PAUSE_SECONDS)
-    return action()
+def _keep(path: Path) -> BinaryIO:
+    """Open the original so that nobody can write to, rename or delete it until it is closed."""
+    try:
+        handle = _winapi.CreateFile(str(path), _READ, _SHARE_READ, 0, _OPEN_EXISTING, 0, 0)
+    except OSError as exc:
+        if exc.winerror != _SHARING_VIOLATION:
+            raise
+        raise HdfLeaveOutError(
+            "HDF_SLIM_IO_ERROR", f"Another program has {path.name} open and can write to it. Close it there first."
+        ) from exc
+    return os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb")
 
 
-class _Held:
-    """A temporary file of this run. While it is held, nobody can delete, rename, or replace it."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._fd: int | None = None
-        self._identity: tuple[int, int] | None = None
-
-    def _open(self, access: int, share: int, how: int) -> None:
-        handle = _winapi.CreateFile(str(self.path), access, share, 0, how, 0, 0)
-        before, self._fd = self._fd, msvcrt.open_osfhandle(handle, os.O_RDONLY)
-        if before is not None:
-            os.close(before)
-
-    def create(self) -> None:
-        try:
-            self._open(_READ, _SHARE_READ | _SHARE_WRITE, _CREATE_NEW)
-        except FileExistsError as exc:
-            raise HdfLeaveOutError(
-                "HDF_SLIM_OUTPUT_EXISTS",
-                f"Temporary file already exists ({self.path.name}), or another process is writing it. "
-                "Choose another output path.",
-            ) from exc
-        self._know()
-        # Links in the path could lead elsewhere later. Without them it stays where it is: Windows
-        # renames no folder with an open file in it.
-        real = Path(os.path.realpath(self.path))
-        if _identity_of(real) != self._identity:
-            raise HdfLeaveOutError(
-                "HDF_SLIM_VERIFY_FAILED",
-                f"The path to temporary file {self.path.name} changed. Output was discarded.",
-            )
-        self.path = real
-
-    def _know(self) -> None:
-        st = os.fstat(self._fd)
-        self._identity = st.st_dev, st.st_ino
-
-    def freeze(self) -> None:
-        """From here on nobody can write to it either."""
-        _patiently(lambda: self._open(_READ, _SHARE_READ, _OPEN_EXISTING))
-
-    def release(self) -> None:
-        fd, self._fd = self._fd, None
-        if fd is not None:
-            os.close(fd)
-
-    def remove(self) -> str | None:
-        """Delete the file if it is still there and ours. Returns its name if it could not be deleted."""
-        try:
-            if self._fd is not None and self._identity is None:
-                self._know()
-            self.release()
-            if self._identity is None or _identity_of(self.path) != self._identity:
-                return None
-            _patiently(self.path.unlink)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            logger.warning("%s could not be deleted (%s). Delete it by hand.", self.path.name, exc)
-            return self.path.name
-        finally:
-            self.release()
-        return None
-
-    def publish(self, name: str, sha256: str) -> None:
-        """Give the file its name if it still has this hash. Never replaces a file that is there."""
-        # The right to rename can't be had while another handle keeps others from it.
-        self.release()
-        _patiently(lambda: self._open(_READ | _DELETE, _SHARE_READ, _OPEN_EXISTING))
-        with os.fdopen(self._fd, "rb", closefd=False) as fh:
-            if _sha256(fh) != sha256:
-                raise HdfLeaveOutError(
-                    "HDF_SLIM_VERIFY_FAILED",
-                    f"Temporary output {self.path.name} changed after the independent check. "
-                    "Output was discarded.",
-                )
-        _rename(self._fd, self.path.with_name(name))
+def _make(path: Path) -> BinaryIO:
+    """Make a file that nobody else can open, and that is gone once it is closed."""
+    try:
+        handle = _winapi.CreateFile(str(path), _READ | _WRITE | _DELETE, 0, 0, _CREATE_NEW, 0, 0)
+    except OSError as exc:
+        # Windows calls it "access denied" when that file is about to go.
+        if not os.path.lexists(path):
+            raise
+        raise HdfLeaveOutError(
+            "HDF_SLIM_OUTPUT_EXISTS",
+            f"There is a temporary file {path.name} already. If no other run is making this output, "
+            "delete it, or choose another output path.",
+        ) from exc
+    file = os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+b")
+    try:
+        _delete_when_closed(file, True)
+    except BaseException:
+        file.close()
+        raise
+    return file
 
 
-def _identity_of(path: Path) -> tuple[int, int]:
-    st = os.lstat(path)
-    return st.st_dev, st.st_ino
+def _set(file: BinaryIO, what: int, value: ctypes.Structure) -> None:
+    set_it = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    set_it.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    if not set_it(msvcrt.get_osfhandle(file.fileno()), what, ctypes.byref(value), ctypes.sizeof(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _rename(fd: int, new: Path) -> None:
+def _delete_when_closed(file: BinaryIO, yes: bool) -> None:
+    class DispositionInfo(ctypes.Structure):
+        _fields_ = [("delete", ctypes.c_ubyte)]
+
+    _set(file, _FILE_DISPOSITION_INFO, DispositionInfo(yes))
+
+
+def _rename(file: BinaryIO, new: Path) -> None:
     """Rename an open file, on any kind of drive. Fails if there is a file of that name."""
     name = str(new)
     size = len(name.encode("utf-16-le"))
@@ -998,25 +946,33 @@ def _rename(fd: int, new: Path) -> None:
             ("name", ctypes.c_wchar * (size // 2 + 1)),
         ]
 
-    info = RenameInfo(0, None, size, name)
-    rename = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
-    rename.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
-    if not rename(msvcrt.get_osfhandle(fd), _FILE_RENAME_INFO, ctypes.byref(info), ctypes.sizeof(info)):
-        raise ctypes.WinError(ctypes.get_last_error())
+    _set(file, _FILE_RENAME_INFO, RenameInfo(0, None, size, name))
 
 
-def _copy_to_working(source: Path, work: Path, *, compute_sha256: bool = True) -> str | None:
+def _publish(file: BinaryIO, output: Path) -> None:
+    """Give a file of :func:`_make` its name, and keep it. Never replaces a file that is there."""
+    os.fsync(file.fileno())
+    try:
+        _delete_when_closed(file, False)
+        _rename(file, output)
+    except BaseException:
+        _delete_when_closed(file, True)
+        raise
+
+
+def _copy_to_working(source: BinaryIO, work: BinaryIO, *, compute_sha256: bool = True) -> str | None:
     """Stream raw bytes from ``source`` to ``work`` and hash the exact copied bytes."""
     digest = hashlib.sha256() if compute_sha256 else None
-    with open(source, "rb") as src_fh, open(work, "r+b") as dst_fh:
-        while chunk := src_fh.read(_COPY_BLOCK_BYTES):
-            dst_fh.write(chunk)
-            if digest is not None:
-                digest.update(chunk)
+    source.seek(0)
+    while chunk := source.read(_COPY_BLOCK_BYTES):
+        work.write(chunk)
+        if digest is not None:
+            digest.update(chunk)
+    work.flush()
     return digest.hexdigest() if digest is not None else None
 
 
-def _unlink_listed_series(work: Path, plan: Mapping[str, Any], table: Mapping[str, Any]) -> None:
+def _unlink_listed_series(work: BinaryIO, plan: Mapping[str, Any], table: Mapping[str, Any]) -> None:
     sr_parts = tuple(p.encode("utf-8") for p in str(table["series_root"]).strip("/").split("/"))
     with h5py.File(work, "r+") as h, closing(h5g.open(h.id, b"/")) as root_gid:
         sr_gid = _open_by_parts(root_gid, sr_parts)
@@ -1030,8 +986,8 @@ def _unlink_listed_series(work: Path, plan: Mapping[str, Any], table: Mapping[st
 
 
 def _build_output_from_working(
-    work: Path,
-    partial: Path,
+    work: BinaryIO,
+    partial: BinaryIO,
     committed_paths: Mapping[int, tuple[bytes, ...]],
     marker: Mapping[str, Any],
 ) -> None:
@@ -1057,7 +1013,8 @@ def _build_output_from_working(
         wrk_links = _list_links(wrk_root, root_link_ord)
         tmp_name = _pick_temp_group_name({nm for nm, _, _ in wrk_links})
         with closing(fcpl_d), closing(fapl_d):
-            fid_d = h5f.create(os.fsencode(partial), flags=h5f.ACC_TRUNC, fcpl=fcpl_d, fapl=fapl_d)
+            fapl_d.set_fileobj_driver(h5fd.fileobj_driver, partial)
+            fid_d = h5f.create(b"partial", flags=h5f.ACC_TRUNC, fcpl=fcpl_d, fapl=fapl_d)
 
         with h5py.File(fid_d) as dst:
             with closing(h5p.create(h5p.OBJECT_COPY)) as ocpypl:
@@ -1122,7 +1079,7 @@ def _load_check_module() -> Any:
     return mod
 
 
-def _run_independent_check(source: Path, partial: Path, table_path: str | Path | None) -> list[str]:
+def _run_independent_check(source: BinaryIO, partial: BinaryIO, table_path: str | Path | None) -> list[str]:
     return list(_load_check_module().check(source, partial, table_path=table_path))
 
 
@@ -1145,14 +1102,19 @@ def leave_out(
     links, types, or attributes. For other groups HDF5 copies them, and the check can't compare
     them. When nothing matches the table or ``source`` already carries
     ``RAS Commander Left Out``, nothing is written and the returned dict reports
-    ``status='skipped'`` and ``written=False``. Works on Windows only. ``left_behind`` names
-    temporary files that another program kept from being deleted.
+    ``status='skipped'`` and ``written=False``. Works on Windows only. While it runs, no
+    other program can write to ``source``; if one has it open for writing already, it is refused.
     """
     if not _WINDOWS:
         raise HdfLeaveOutError(
             "HDF_SLIM_UNSUPPORTED_PLATFORM",
             "Leaving series out works on Windows only: other systems can't keep other programs from "
             "swapping the temporary files. Planning and checking work here.",
+        )
+    if not hasattr(h5d.DatasetID, "chunk_iter"):
+        raise HdfLeaveOutError(
+            "HDF_SLIM_UNSUPPORTED_PLATFORM",
+            f"h5py {h5py.__version__} can't list the stored chunks, which the check needs. Update h5py to 3.8 or newer.",
         )
     if type(allow_unproven) is not bool:
         raise HdfLeaveOutError(
@@ -1165,20 +1127,29 @@ def leave_out(
             f"hash_source must be True or False, got {hash_source!r} ({type(hash_source).__name__}).",
         )
 
+    # Another thread may change the current folder, and links may lead elsewhere later.
+    here = os.getcwd()
     out_path = _check_safe_target_path(output, "output")
-    # The current folder may be another one later.
-    out_path = Path(os.path.abspath(out_path))
+    out_path = Path(os.path.realpath(os.path.join(here, out_path)))
+    src_path = _source_path(source, here)
     try:
-        src_path = Path(os.path.abspath(source))
-        src_is_file = src_path.is_file()
-    except (TypeError, ValueError) as exc:
-        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Invalid source path: {exc}.") from exc
-    if not src_is_file:
-        raise HdfLeaveOutError("HDF_SLIM_INPUT_INVALID", f"Source file not found: {src_path.name}. Check the path.")
+        with _keep(src_path) as original:
+            return _leave_out(original, src_path.name, out_path, allow_unproven, table_path, library_version, hash_source)
+    except OSError as exc:
+        raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"I/O error while creating leave-out copy: {exc}") from exc
 
-    src_fp_start = _file_fingerprint(src_path)
+
+def _leave_out(
+    original: BinaryIO,
+    name: str,
+    out_path: Path,
+    allow_unproven: bool,
+    table_path: str | Path | None,
+    library_version: str | None,
+    hash_source: bool,
+) -> dict[str, Any]:
     table = load_table(table_path)
-    plan, committed_paths = _preflight(src_path, table)
+    plan, committed_paths = _preflight(original, name, table)
     code = plan["reason_code"]
 
     if code in ("HDF_SLIM_ALREADY_LEFT_OUT", "HDF_SLIM_NOTHING_TO_LEAVE_OUT"):
@@ -1229,34 +1200,18 @@ def leave_out(
     }
     started, t0 = _stamp(), time.monotonic()
 
-    held = [_Held(out_path.with_name(out_path.name + end)) for end in (".partial", ".working")]
-    left_behind: list[str] = []
-    try:
-        for file in held:
-            file.create()
-        held_partial, held_work = held
-        partial, work = held_partial.path, held_work.path
-
-        source_sha = _copy_to_working(src_path, work, compute_sha256=hash_source)
-        if _file_fingerprint(src_path) != src_fp_start:
-            raise HdfLeaveOutError(
-                "HDF_SLIM_SOURCE_CHANGED",
-                f"Original file {src_path.name} changed while copying to working copy. "
-                "Output was discarded and the original was not modified.",
-            )
-
-        _unlink_listed_series(work, plan, table)
-        _build_output_from_working(work, partial, committed_paths, marker)
+    with _make(out_path.with_name(out_path.name + ".partial")) as partial:
+        with _make(out_path.with_name(out_path.name + ".working")) as work:
+            source_sha = _copy_to_working(original, work, compute_sha256=hash_source)
+            _unlink_listed_series(work, plan, table)
+            _build_output_from_working(work, partial, committed_paths, marker)
         write_seconds = time.monotonic() - t0
-        # Its space may be needed, and the check doesn't.
-        held_work.remove()
-
-        held_partial.freeze()
-        output_bytes = partial.stat().st_size
-        output_sha = sha256_file(partial)
+        partial.flush()
+        output_bytes = os.fstat(partial.fileno()).st_size
+        output_sha = _sha256(partial)
 
         t_chk = time.monotonic()
-        findings = _run_independent_check(src_path, partial, table_path)
+        findings = _run_independent_check(original, partial, table_path)
         check_seconds = time.monotonic() - t_chk
         if findings:
             raise HdfLeaveOutError(
@@ -1265,15 +1220,8 @@ def leave_out(
                 "Output was discarded and the original file is untouched.",
             )
 
-        if _file_fingerprint(src_path) != src_fp_start:
-            raise HdfLeaveOutError(
-                "HDF_SLIM_SOURCE_CHANGED",
-                f"Original file {src_path.name} changed while leave-out was running "
-                "(size, modification time, or file identity differs). Output was discarded.",
-            )
-
-        source_bytes = src_fp_start[0]
-        manifest = {
+        source_bytes = plan["source"]["bytes"]
+        record = {
             "schema": SCHEMA,
             "status": "completed",
             "written": True,
@@ -1288,7 +1236,7 @@ def leave_out(
             "write_seconds": round(write_seconds, 2),
             "check_seconds": round(check_seconds, 2),
             "source": {
-                "name": src_path.name,
+                "name": name,
                 "bytes": source_bytes,
                 "sha256": source_sha,
                 "sha256_checked": bool(hash_source),
@@ -1309,18 +1257,14 @@ def leave_out(
                 "implementation_sha256": implementation_sha256(),
             },
         }
-
-        held_partial.publish(out_path.name, output_sha)
-    except FileExistsError as exc:
-        raise HdfLeaveOutError(
-            "HDF_SLIM_OUTPUT_EXISTS",
-            f"{out_path.name} appeared meanwhile. It was left as it is, and this output was discarded.",
-        ) from exc
-    except OSError as exc:
-        raise HdfLeaveOutError("HDF_SLIM_IO_ERROR", f"I/O error while creating leave-out copy: {exc}") from exc
-    finally:
-        left_behind += [name for file in held if (name := file.remove())]
-    return manifest | {"left_behind": left_behind}
+        try:
+            _publish(partial, out_path)
+        except FileExistsError as exc:
+            raise HdfLeaveOutError(
+                "HDF_SLIM_OUTPUT_EXISTS",
+                f"{out_path.name} appeared meanwhile. It was left as it is, and this output was discarded.",
+            ) from exc
+    return record
 
 
 def _parser() -> argparse.ArgumentParser:
