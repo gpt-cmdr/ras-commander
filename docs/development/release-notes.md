@@ -9,6 +9,17 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Subdomain outlets must use exactly the faces of their split line.**
+  `RasSubdomain.apply_breakouts()` accepted an outlet or inflow line as soon as HEC-RAS gave
+  it at least one face and not all of them. On Salt Draw, HEC-RAS gave a three-face outlet
+  five faces, and the breakout drained through a wider opening than the parent's split line.
+  Such a line now moves to its next placement. `validate_breakouts()` reports missing and
+  extra faces as a failure. When HEC-RAS stops because a line crosses the 2D area perimeter,
+  only that line now moves, and faces left in the file by an earlier pass are no longer read.
+  A new placement follows the perimeter between trimmed ends, for boundaries that bend within a
+  face.
+  **Validate earlier breakouts again; those that fail need new
+  boundary lines and a new run.**
 - **Monte Carlo flow multipliers now stay with their sample.** Every sample of
   `RasMonteCarlo.run_ensemble()` used the unsteady flow file of the template plan, and
   `make_flow_multiplier_apply_fn()` wrote each multiplier into that one file. All samples
