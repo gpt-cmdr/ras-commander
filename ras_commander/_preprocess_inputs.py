@@ -9,15 +9,13 @@ from .LoggingConfig import get_logger
 from .RasProject import _expand_reference_text, _resolve_reference
 from .RasUnsteady import RasUnsteady
 from .RasUtils import RasUtils
+from ._ras_text import _split_ras_records, _without_descriptions
 
 logger = get_logger(__name__)
 
 _COMPONENT = re.compile(r"[a-z]\d{1,3}", re.IGNORECASE)
 _UNSTEADY = re.compile(r"\.u\d{1,3}", re.IGNORECASE)
 _ENABLED = {"true", "1", "-1", "yes"}
-# Plain, geometry (.g##) and unsteady flow (.u##) description markers.
-_DESCRIPTION_BEGIN = {"BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "BEGIN FILE DESCRIPTION:"}
-_DESCRIPTION_END = {"END DESCRIPTION:", "END GEOM DESCRIPTION:", "END FILE DESCRIPTION:"}
 _ADVISORY_INPUTS = {
     "ic file", "initial conditions file",
     "dss import file", "dss import filename", "dss input file", "dss input filename",
@@ -50,25 +48,12 @@ def _input_lines(path: Path, *, settings_only: bool = False) -> list[str]:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = data.decode("cp1252", errors="replace")
-    return text.splitlines()
+    return _split_ras_records(text, keepends=False)
 
 
-def _without_descriptions(lines):
-    """Drop the free text between description markers."""
-    in_description = False
-    for line in lines:
-        marker = line.strip()
-        if marker in _DESCRIPTION_BEGIN:
-            in_description = True
-        elif marker in _DESCRIPTION_END:
-            in_description = False
-        elif not in_description:
-            yield line
-
-
-def _file_records(lines):
+def _file_records(lines, *, flow=False):
     """Read HEC-RAS key/value records, preserving repeated declarations."""
-    for line in _without_descriptions(lines):
+    for line in _without_descriptions(lines, flow=flow):
         label, separator, value = line.partition("=")
         if separator:
             yield label.strip().casefold(), value.strip().strip('"').strip()
@@ -136,11 +121,11 @@ def _gridded_precipitation_inputs(records: list[tuple[str, str]]):
 
 def _boundary_dss_inputs(project_file: Path, flow_path: Path, lines: list[str]):
     """Yield the DSS reference of each boundary or gate with Use DSS enabled."""
-    lines = list(_without_descriptions(lines))
+    lines = list(_without_descriptions(lines, flow=True))
     for block in RasUnsteady._find_boundary_blocks(lines):
         # A boundary can hold several gates, each with its own DSS settings.
         sections = [{}]
-        for label, value in _file_records(lines[block["start_idx"]:block["end_idx"]]):
+        for label, value in _file_records(lines[block["start_idx"]:block["end_idx"]], flow=True):
             if label == "gate name":
                 sections.append({})
             sections[-1 if label.startswith("gate ") else 0][label] = value
@@ -158,7 +143,7 @@ def _dss_references(project_file: Path, flow_path: Path) -> list[str]:
     """List the distinct DSS references an unsteady flow file has enabled."""
     lines = _input_lines(flow_path, settings_only=True)
     values = [
-        value for label, value, _ in _gridded_precipitation_inputs(list(_file_records(lines)))
+        value for label, value, _ in _gridded_precipitation_inputs(list(_file_records(lines, flow=True)))
         if label == "Gridded DSS Filename"
     ]
     values += [value for _, value in _boundary_dss_inputs(project_file, flow_path, lines)]
@@ -323,7 +308,7 @@ def _missing_preprocess_inputs(
         return list(missing)
 
     lines = _input_lines(flow_path)
-    records = list(_file_records(lines))
+    records = list(_file_records(lines, flow=True))
     settings = dict(records)
     # HEC-RAS takes the restart file when both are on.
     if settings.get("use restart", "").casefold() in _ENABLED:
