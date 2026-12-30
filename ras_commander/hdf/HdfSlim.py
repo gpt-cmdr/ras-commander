@@ -47,6 +47,7 @@ from typing import Any, Union
 
 from ..Decorators import log_call, standardize_input
 from ..LoggingConfig import get_logger
+from . import _hdf_leave_out_engine as _leave_out_engine
 from . import _hdf_slim_engine as _engine
 
 logger = get_logger(__name__)
@@ -82,6 +83,10 @@ class HdfSlim:
     SERIES_ROOT = _engine.SERIES_ROOT
     DEFAULT_PRESET = _engine.DEFAULT_PRESET
     REASON_CODES = _engine.REASON_CODES
+    LEAVE_OUT_SCHEMA = _leave_out_engine.SCHEMA
+    LEAVE_OUT_PLAN_SCHEMA = _leave_out_engine.PLAN_SCHEMA
+    LEAVE_OUT_MARKER_ATTR = _leave_out_engine.MARKER_ATTR
+    LEAVE_OUT_REASON_CODES = _leave_out_engine.REASON_CODES
 
     @staticmethod
     @log_call
@@ -306,6 +311,116 @@ class HdfSlim:
             "problem_count": count,
             "problems": problems[:50],
         }
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type="plan_hdf")
+    def plan_leave_out(hdf_path: str | Path | int) -> dict[str, Any]:
+        """Report which optional 2D series :meth:`leave_out` would omit, without writing.
+
+        Read-only: inspects HDF5 structure, file version, geometry counts, and stored
+        sizes. Never opens ``hdf_path`` for writing and writes nothing.
+
+        Args:
+            hdf_path: Plan result HDF path, or plan number (pass ``ras_object=`` to
+                resolve it in a project other than the global one).
+
+        Returns:
+            dict: Schema ``ras-commander-hdf-leave-out-plan/v1`` with ``must_stay_full``,
+            ``requires_allow_unproven``, ``reason_code``, ``reason``, ``version``,
+            ``version_state``, ``would_leave_out``, ``areas_left_out``,
+            ``total_leave_out_stored_bytes``, ``estimated_output_bytes``,
+            ``required_free_bytes``, and ``dimension_sources``.
+
+        Raises:
+            FileNotFoundError: ``hdf_path`` does not exist (raised by input resolution).
+            HdfSlimError: If the leave-out table cannot be read.
+        """
+        try:
+            return _leave_out_engine.plan_leave_out(Path(hdf_path))
+        except _leave_out_engine.HdfLeaveOutError as exc:
+            raise HdfSlimError(exc.reason_code, str(exc)) from exc
+
+    @staticmethod
+    @log_call
+    @standardize_input(file_type="plan_hdf")
+    def leave_out(
+        hdf_path: str | Path | int,
+        output_hdf: str | Path,
+        *,
+        allow_unproven: bool = False,
+    ) -> dict[str, Any]:
+        """Write a copy that leaves out table-listed optional 2D series.
+
+        All else stays as it is, but the root group gets one new attribute,
+        ``RAS Commander Left Out``, that says what was left out.
+
+        Copies the file via a working copy and a single ``H5Ocopy`` so every retained name,
+        hard-link identity, datatype, dataspace, attribute, creation property, comment, and
+        raw stored chunk or byte sequence stays equal to the original, then runs the
+        independent check and gives exactly the checked bytes the name ``output_hdf``,
+        without ever overwriting an existing file. Root-group storage tuning hints
+        (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not
+        copied; they affect only internal group storage thresholds and change no data,
+        names, links, types, or attributes. For other groups HDF5 copies them, and the
+        check can't compare them.
+
+        The original is never opened for writing. Until the copy is done, no other program
+        can write to, rename or delete it, and one that has it open for writing already is
+        a reason to refuse (``HDF_SLIM_IO_ERROR``). Reading it is no obstacle. Two temporary
+        files beside ``output_hdf`` go away by themselves, even if Python is ended. The one
+        exception: ended just as the checked copy gets its name, it can stay behind as
+        ``<output_hdf>.partial``. That file can be deleted.
+        ``source.sha256`` in the returned record is the hash of the bytes that were copied.
+        When nothing matches the table or the file already carries
+        ``RAS Commander Left Out``, nothing is written and the returned dict reports
+        ``status="skipped"`` and ``written=False``.
+
+        Works on Windows only; :meth:`plan_leave_out` works everywhere. The function writes
+        nothing but the HDF. Keep the returned record with :meth:`write_manifest` if you
+        want it as a file.
+
+        Args:
+            hdf_path: Plan result HDF path, or plan number (pass ``ras_object=`` to
+                resolve it in a project other than the global one).
+            output_hdf: Destination HDF path (must not exist; its folder must exist).
+            allow_unproven: Required when the file's HEC-RAS version is marked
+                ``unproven`` in ``_hdf_leave_out_table.json``. Versions absent from the
+                table are always refused.
+
+        Returns:
+            dict: Schema ``ras-commander-hdf-leave-out/v1`` record of the result.
+
+        Raises:
+            FileNotFoundError: ``hdf_path`` does not exist (raised by input resolution).
+            HdfSlimError: With a ``reason_code`` from :attr:`LEAVE_OUT_REASON_CODES` when
+                the file must stay full, the output exists, disk space is insufficient, the
+                independent check reports any difference, or this is not Windows.
+        """
+        from .. import __version__ as _lib_version
+
+        source = Path(hdf_path)
+        try:
+            manifest = _leave_out_engine.leave_out(
+                source,
+                output_hdf,
+                allow_unproven=allow_unproven,
+                library_version=_lib_version,
+            )
+        except _leave_out_engine.HdfLeaveOutError as exc:
+            raise HdfSlimError(exc.reason_code, str(exc)) from exc
+        if manifest.get("written"):
+            logger.info(
+                "Left out optional 2D series from %s: %d of %d bytes (ratio %.4f), %d datasets omitted",
+                source.name,
+                manifest["output"]["bytes"],
+                manifest["source"]["bytes"],
+                manifest["size_ratio"],
+                len(manifest["left_out"]),
+            )
+        else:
+            logger.info("Skipped leave-out for %s: %s", source.name, manifest.get("reason_code"))
+        return manifest
 
     @staticmethod
     @log_call

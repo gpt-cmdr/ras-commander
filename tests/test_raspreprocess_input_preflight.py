@@ -123,6 +123,20 @@ def test_preflight_requires_initial_condition_source_only_when_enabled(
 
 
 @pytest.mark.network
+def test_preflight_asks_only_for_the_restart_file_when_both_are_on(example_project):
+    project = example_project("Example 17 - Unsteady Flow Application", "Diamond")
+    folder = project.project_folder
+    flow = folder / "Diamond.u01"
+    for key, value in [
+        ("Use Prior WS", "-1"), ("Prior WS Filename", "prior.p99.hdf"),
+        ("Use Restart", "-1"), ("Restart Filename", "prior.rst"),
+    ]:
+        _set_flow_setting(flow, key, value)
+    missing = _missing_preprocess_inputs(project.prj_file, folder / "Diamond.p01", folder / "Diamond.g01", flow)
+    assert missing == [f"Restart Filename={(folder / 'prior.rst').absolute()}"]
+
+
+@pytest.mark.network
 def test_preflight_requires_gridded_dss_only_when_precipitation_enabled(example_project, monkeypatch):
     project = example_project("BaldEagleCrkMulti2D", "BaldEagleDamBrk")
     folder = project.project_folder

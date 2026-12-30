@@ -14,6 +14,46 @@ alone does not identify a development checkout.
   copy of the project. That copy included every result HDF in the folder, so each plan of a batch
   needed more time and disk space than the one before. A result that the plan or its unsteady
   flow file names, such as in `Prior WS Filename`, is still copied.
+- **Starting a run from an earlier result now works.** `RasUnsteady.set_prior_ws_filename()` and
+  `set_initial_flow_method("prior_ws")` wrote the file and the profile without `Use Prior WS=-1`, so
+  HEC-RAS ignored them and started as if they weren't there. They now switch the option on, write the
+  name of the result file (`Project.p01` becomes `Project.p01.hdf`), and refuse an empty profile,
+  which HEC-RAS doesn't accept. Checked with HEC-RAS 6.6 and 7.0.2.
+  **Check older work:** a run set up with these functions before this fix didn't use the earlier
+  result.
+    - A run has one starting point. `set_initial_flow_method()` with any other method switches the
+      option off, and so do `set_restart_settings(use_restart=True)`, `update_restart_settings()` and
+      `stage_restart_file()`.
+    - `get_initial_flow_method()` answers `prior_ws` only while the option is on and no restart file is
+      used. `get_prior_ws_filename()` still returns a name that is there while the option is off; its
+      new key `use_prior_ws` tells whether it's on.
+    - `inspect_project_assets()`, the ScienceBase check and the check before preprocessing ask for the
+      file only when HEC-RAS reads it.
+    - These functions read a flow file the way HEC-RAS 6.6 and 7.0.2 do: the settings count wherever they
+      stand in it, also after the boundaries, but not inside `BEGIN FILE DESCRIPTION:` or
+      `BEGIN BOUNDARY DESCRIPTION:`. That text is never read or changed. No other block hides settings
+      in a flow file.
+    - Names saved in the Windows code page, such as `Río`, keep their bytes.
+- **Optional 2D time series can be left out of result HDF files without repacking.**
+  `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
+  omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`
+  copies the file via a working copy and a single `H5Ocopy` so every retained name,
+  hard-link identity, datatype, dataspace, attribute, creation property, comment, and
+  raw stored chunk or byte sequence stays equal to the original, except for two storage
+  hints of the root group that h5py can't read. It records the omissions in the root
+  attribute `RAS Commander Left Out`, runs an independent check
+  (`_hdf_leave_out_check.py`), and gives exactly the checked bytes their name without
+  overwriting an existing file. Meanwhile no other program can change the original. The
+  temporary files go away even if Python is ended, except that ending it just as the checked
+  copy gets its name can leave that copy as `<output>.partial`. Writing works on Windows only; planning
+  and checking work everywhere. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
+  marked `unproven` pending five-model RAS Mapper map comparisons; pass
+  `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
+  (variable-length types, references, external/virtual storage, non-hard links, link
+  loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
+
+### 0.129.0 — 2026-12-30
+
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.26.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.26.0,<0.27` on Windows x64 and Linux
@@ -69,6 +109,10 @@ alone does not identify a development checkout.
   in a batch folder therefore ran with the multiplier of the last sample, while the master
   log listed the intended values. Each sample now gets its own flow file. **Rerun earlier
   ensembles that varied a flow multiplier.**
+- **Mesh generation clips breaklines to the 2D area perimeter.** Breaklines and structure
+  lines that extend past the perimeter are clipped before cell points are generated, and
+  lines fully outside are left out. They no longer trigger a containment warning. The lines
+  stored in the geometry do not change.
 - **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
   face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
   `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now

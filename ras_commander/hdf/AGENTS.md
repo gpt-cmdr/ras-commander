@@ -16,7 +16,11 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
 - Infrastructure and land surface: `HdfPipe`, `HdfPump`, `HdfInfiltration`, `HdfLandCover`
 - Result storage: `HdfSlim` (lossless slim copies; self-contained engine in
   `_hdf_slim_engine.py`, staged byte-for-byte into Linux jobs, so it imports only the
-  standard library, h5py and numpy)
+  standard library, h5py and numpy). `HdfSlim.leave_out` drops optional 2D series that
+  RAS Mapper can work out itself and keeps everything else as stored. Its table,
+  `_hdf_leave_out_table.json`, marks each HEC-RAS version `proven` or `unproven`. Set
+  `proven` only after comparing RAS Mapper's maps from full and smaller files.
+  `_hdf_leave_out_check.py` shares no code with the engine; keep it that way.
 - Plotting and analysis: `HdfPlot`, `HdfResultsPlot`, `HdfBenefitAreas`, `HdfChannelCapacity`, `HdfFluvialPluvial`
 
 - `HdfChannelCapacity` measures capacity against the higher bank station by

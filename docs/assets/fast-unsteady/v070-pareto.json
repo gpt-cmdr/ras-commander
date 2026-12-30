@@ -1,0 +1,745 @@
+{
+  "source": "475c7cb88d95f0af3c3d5818ae155b05cb5a842e",
+  "cpu_faster": {
+    "one_core": {
+      "setup": "12/14",
+      "loop": "14/14",
+      "wall": "14/14"
+    },
+    "eight_original": {
+      "setup": "21/23",
+      "loop": "21/23",
+      "wall": "22/23"
+    },
+    "eight_all": {
+      "setup": "22/24",
+      "loop": "22/24",
+      "wall": "23/24"
+    }
+  },
+  "eight_core": {
+    "be01-swe-5s-1h": {
+      "cells": 87039,
+      "runs": {
+        "native": {
+          "wall_s": 26.911
+        },
+        "cpu": {
+          "wall_s": 12.259,
+          "speedup": 2.195203523941594,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 16.148,
+          "speedup": 1.6665221699281645,
+          "stage_pass": true
+        }
+      }
+    },
+    "be01-swe-5s-72h": {
+      "cells": 87039,
+      "runs": {
+        "native": {
+          "wall_s": 2602.916
+        },
+        "cpu": {
+          "wall_s": 1283.255,
+          "speedup": 2.0283700433662832,
+          "stage_pass": false
+        }
+      }
+    },
+    "be06-dw-5d": {
+      "cells": 18066,
+      "runs": {
+        "native": {
+          "wall_s": 155.042
+        },
+        "cpu": {
+          "wall_s": 122.26,
+          "speedup": 1.268133486013414,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 160.715,
+          "speedup": 0.964701490215599,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 143.746,
+          "speedup": 1.0785830562241732,
+          "stage_pass": true
+        }
+      }
+    },
+    "be19-dw-3d": {
+      "cells": 3439,
+      "runs": {
+        "native": {
+          "wall_s": 12.509
+        },
+        "cpu": {
+          "wall_s": 14.7635,
+          "speedup": 0.8472923087343787,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 31.576,
+          "speedup": 0.3961553078287307,
+          "stage_pass": true
+        }
+      }
+    },
+    "chip-p02-elm-20s-6h": {
+      "cells": 354,
+      "runs": {
+        "native": {
+          "wall_s": 0.5365
+        },
+        "cpu": {
+          "wall_s": 0.364,
+          "speedup": 1.4739010989010988,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 2.469,
+          "speedup": 0.21729445119481572,
+          "stage_pass": true
+        }
+      }
+    },
+    "cum-dw-30s-3h": {
+      "cells": 1511766,
+      "runs": {
+        "native": {
+          "wall_s": 111.0415
+        },
+        "cpu": {
+          "wall_s": 35.649,
+          "speedup": 3.114855956688827,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 14.75,
+          "speedup": 7.5282372881355935,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 15.44,
+          "speedup": 7.191806994818653,
+          "stage_pass": true
+        }
+      }
+    },
+    "cum-swe-2s-10m": {
+      "cells": 1511766,
+      "runs": {
+        "native": {
+          "wall_s": 591.3199999999999,
+          "setup_s": 23.348,
+          "loop_s": 565.63
+        },
+        "cpu": {
+          "wall_s": 181.756,
+          "setup_s": 8.215396361,
+          "loop_s": 171.964052848,
+          "speedup": 3.2533726534474785,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 60.496,
+          "setup_s": 9.493658219,
+          "loop_s": 49.490051509,
+          "speedup": 9.774530547474212,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 44.087,
+          "setup_s": 13.345401067000001,
+          "loop_s": 28.196722919,
+          "speedup": 13.4125705990428,
+          "stage_pass": true
+        }
+      }
+    },
+    "egb-dw-30s-10m": {
+      "cells": 1133288,
+      "runs": {
+        "native": {
+          "wall_s": 165.82150000000001
+        },
+        "cpu": {
+          "wall_s": 18.97,
+          "speedup": 8.74124934106484,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 11.789,
+          "speedup": 14.065781660870304,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 9.63,
+          "speedup": 17.21926272066459,
+          "stage_pass": true
+        }
+      }
+    },
+    "egb-swe-t06-1s-10m": {
+      "cells": 1133288,
+      "runs": {
+        "native": {
+          "wall_s": 502.468
+        },
+        "cpu": {
+          "wall_s": 160.385,
+          "speedup": 3.1328864918789168,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 46.018,
+          "speedup": 10.918944760745795,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 33.273,
+          "speedup": 15.101373486009676,
+          "stage_pass": true
+        }
+      }
+    },
+    "gal-swe-1s-6m": {
+      "cells": 533639,
+      "runs": {
+        "native": {
+          "wall_s": 157.65433333333334,
+          "setup_s": 38.11066666666667,
+          "loop_s": 118.80666666666666
+        },
+        "cpu": {
+          "wall_s": 42.8655,
+          "setup_s": 1.5981978205,
+          "loop_s": 40.734131061,
+          "speedup": 3.677883923745981,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 16.15,
+          "setup_s": 1.9891199199999998,
+          "loop_s": 13.58958105,
+          "speedup": 9.761878224974202,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 12.285,
+          "setup_s": 2.7882924190000002,
+          "loop_s": 8.666881605,
+          "speedup": 12.8330755664089,
+          "stage_pass": true
+        }
+      }
+    },
+    "guad-dw-20m": {
+      "cells": 5365818,
+      "runs": {
+        "native": {
+          "wall_s": 500.926,
+          "setup_s": 82.244,
+          "loop_s": 410.635
+        },
+        "cpu": {
+          "wall_s": 147.716,
+          "setup_s": 22.959868157000002,
+          "loop_s": 120.114791639,
+          "speedup": 3.391142462563297,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 59.794,
+          "setup_s": 11.234004533,
+          "loop_s": 44.495741586,
+          "speedup": 8.37752951801184,
+          "stage_pass": true,
+          "max_stage_ft": 0.0
+        },
+        "a100": {
+          "wall_s": 66.323,
+          "setup_s": 15.57561829,
+          "loop_s": 43.959298026,
+          "speedup": 7.5528248119053725,
+          "stage_pass": true,
+          "max_stage_ft": 0.0
+        }
+      }
+    },
+    "guad-dw-20m-nodeidx1": {
+      "cells": 5365818,
+      "runs": {
+        "native": {
+          "wall_s": 884.918,
+          "setup_s": 458.067,
+          "loop_s": 418.57
+        },
+        "cpu": {
+          "wall_s": 149.54000000000002,
+          "setup_s": 22.9675293665,
+          "loop_s": 121.571029956,
+          "speedup": 5.917600641968703,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 63.602,
+          "setup_s": 11.368425096000001,
+          "loop_s": 46.882869982,
+          "speedup": 13.913367504166537,
+          "stage_pass": false,
+          "max_stage_ft": 0.191833
+        },
+        "a100": {
+          "wall_s": 64.528,
+          "setup_s": 15.619885878000002,
+          "loop_s": 41.476132784,
+          "speedup": 13.713705678155218,
+          "stage_pass": false,
+          "max_stage_ft": 0.191833
+        }
+      }
+    },
+    "kz-dw-10s-6h": {
+      "cells": 48124,
+      "runs": {
+        "native": {
+          "wall_s": 90.3355
+        },
+        "cpu": {
+          "wall_s": 45.3065,
+          "speedup": 1.9938750510412413,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 68.745,
+          "speedup": 1.3140664775620043,
+          "stage_pass": true
+        }
+      }
+    },
+    "kz-swe-2s-30m": {
+      "cells": 48124,
+      "runs": {
+        "native": {
+          "wall_s": 346.1735,
+          "setup_s": 329.16949999999997,
+          "loop_s": 16.814999999999998
+        },
+        "cpu": {
+          "wall_s": 218.122,
+          "setup_s": 206.02747854199998,
+          "loop_s": 12.006387798,
+          "speedup": 1.587063661620561,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 118.439,
+          "setup_s": 114.89428720299999,
+          "loop_s": 3.378781921,
+          "speedup": 2.9227999223228838,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 80.792,
+          "setup_s": 78.17506408700001,
+          "loop_s": 2.353143124,
+          "speedup": 4.284749727695811,
+          "stage_pass": true
+        }
+      }
+    },
+    "mid-dw-60s-4h": {
+      "cells": 507853,
+      "runs": {
+        "native": {
+          "wall_s": 601.425
+        },
+        "cpu": {
+          "wall_s": 322.727,
+          "speedup": 1.8635719973847866,
+          "stage_pass": false
+        },
+        "a10": {
+          "wall_s": 106.796,
+          "speedup": 5.63153114348852,
+          "stage_pass": false
+        },
+        "a100": {
+          "wall_s": 85.854,
+          "speedup": 7.005206513383185,
+          "stage_pass": false
+        }
+      }
+    },
+    "mid-swe-2s-36m": {
+      "cells": 507853,
+      "runs": {
+        "native": {
+          "wall_s": 398.1195,
+          "setup_s": 10.596,
+          "loop_s": 386.64
+        },
+        "cpu": {
+          "wall_s": 147.3,
+          "setup_s": 2.648867163,
+          "loop_s": 143.800990484,
+          "speedup": 2.7027800407331974,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 50.929,
+          "setup_s": 3.166024482,
+          "loop_s": 46.765766544,
+          "speedup": 7.81714740128414,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 36.023,
+          "setup_s": 4.308475116,
+          "loop_s": 30.120462507,
+          "speedup": 11.05181411875746,
+          "stage_pass": true
+        }
+      }
+    },
+    "mun-dw-1s-60m": {
+      "cells": 7257,
+      "runs": {
+        "native": {
+          "wall_s": 7.471
+        },
+        "cpu": {
+          "wall_s": 2.618,
+          "speedup": 2.8537051184110007,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 5.174,
+          "speedup": 1.443950521839969,
+          "stage_pass": true
+        }
+      }
+    },
+    "mun-swe-1s-60m": {
+      "cells": 7257,
+      "runs": {
+        "native": {
+          "wall_s": 7.7235
+        },
+        "cpu": {
+          "wall_s": 2.969,
+          "speedup": 2.6013809363422027,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 9.282,
+          "speedup": 0.8320943762120232,
+          "stage_pass": true
+        }
+      }
+    },
+    "tuo-dw-1s-60m": {
+      "cells": 25462,
+      "runs": {
+        "native": {
+          "wall_s": 15.21
+        },
+        "cpu": {
+          "wall_s": 6.9005,
+          "speedup": 2.2041881023114267,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 10.033,
+          "speedup": 1.5159972092096086,
+          "stage_pass": true
+        }
+      }
+    },
+    "tuo-swe-02s-60m": {
+      "cells": 25462,
+      "runs": {
+        "native": {
+          "wall_s": 76.21000000000001
+        },
+        "cpu": {
+          "wall_s": 35.2735,
+          "speedup": 2.1605454519681917,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 47.454,
+          "speedup": 1.6059763139039913,
+          "stage_pass": true
+        }
+      }
+    },
+    "upgu3-dw-60s-3h": {
+      "cells": 292677,
+      "runs": {
+        "native": {
+          "wall_s": 29.1425
+        },
+        "cpu": {
+          "wall_s": 11.658000000000001,
+          "speedup": 2.499785554983702,
+          "stage_pass": false
+        },
+        "a10": {
+          "wall_s": 4.574,
+          "speedup": 6.371337997376475,
+          "stage_pass": false
+        },
+        "a100": {
+          "wall_s": 4.722,
+          "speedup": 6.171643371452773,
+          "stage_pass": false
+        }
+      }
+    },
+    "upgu3-swe-2s-3h": {
+      "cells": 292677,
+      "runs": {
+        "native": {
+          "wall_s": 437.231
+        },
+        "cpu": {
+          "wall_s": 194.997,
+          "speedup": 2.2422447524833715,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 90.274,
+          "speedup": 4.84337683053814,
+          "stage_pass": true
+        },
+        "a100": {
+          "wall_s": 66.992,
+          "speedup": 6.526615118223071,
+          "stage_pass": true
+        }
+      }
+    },
+    "wa2-dw-2s-60m": {
+      "cells": 138005,
+      "runs": {
+        "native": {
+          "wall_s": 93.00800000000001
+        },
+        "cpu": {
+          "wall_s": 73.26400000000001,
+          "speedup": 1.2694911552740773,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 17.25,
+          "speedup": 5.391768115942029,
+          "stage_pass": true
+        }
+      }
+    },
+    "wa2-swe-t06-2s-10m": {
+      "cells": 138005,
+      "runs": {
+        "native": {
+          "wall_s": 41.6095
+        },
+        "cpu": {
+          "wall_s": 14.8965,
+          "speedup": 2.793240022824153,
+          "stage_pass": true
+        },
+        "a10": {
+          "wall_s": 7.13,
+          "speedup": 5.835834502103786,
+          "stage_pass": true
+        }
+      }
+    }
+  },
+  "campaign": {
+    "native": {
+      "measured": 4,
+      "basis": "projected",
+      "hours": 90.46026388888889,
+      "usd_per_h": 0.368,
+      "cost": 33.29,
+      "storms_per_h": 1.11
+    },
+    "a10": {
+      "measured": 100,
+      "basis": "measured",
+      "hours": 7.457850555555556,
+      "usd_per_h": 1.29,
+      "cost": 9.62,
+      "storms_per_h": 13.41,
+      "batch_s": [
+        2581.722,
+        2768.215,
+        2615.909,
+        2594.782,
+        2831.192,
+        2525.306,
+        2708.102,
+        2627.188,
+        2851.528,
+        2744.318
+      ],
+      "peak_gib": 6.5791015625,
+      "time_ratio": 12.13,
+      "cost_ratio": 3.46
+    },
+    "a100": {
+      "measured": 10,
+      "basis": "projected",
+      "hours": 3.141858333333333,
+      "usd_per_h": 1.99,
+      "cost": 6.25,
+      "storms_per_h": 31.83,
+      "batch_s": [
+        1131.069
+      ],
+      "peak_gib": 6.4931640625,
+      "time_ratio": 28.8,
+      "cost_ratio": 5.33
+    }
+  },
+  "explicit": {
+    "scope": "Experimental, non-regulatory, hydraulically ungraded on large windows. Official HEC-RAS 2025 timing deferred pending cloud Windows GPU credentials.",
+    "nominal_mps": "Sum of total cells times accepted global steps per area / solve_s / 1e6",
+    "rates": {
+      "tuolumne_25k": {
+        "a10": {
+          "cells": 25462,
+          "solve_s": 91.454281209,
+          "wall_s": 91.68518186999972,
+          "nominal_mps": 21.941119316375207,
+          "realtime": 942.3551138558729
+        },
+        "a100": {
+          "cells": 25462,
+          "solve_s": 79.80026931,
+          "wall_s": 80.19016805399997,
+          "nominal_mps": 25.145395038767695,
+          "realtime": 1077.4388194550027
+        }
+      },
+      "kalamazoo_48k": {
+        "a10": {
+          "cells": 48124,
+          "solve_s": 7.188726504,
+          "wall_s": 7.518684427999688,
+          "nominal_mps": 55.45616678811962,
+          "realtime": 239.4035841292626
+        },
+        "a100": {
+          "cells": 48124,
+          "solve_s": 6.701802783,
+          "wall_s": 7.2240406760000155,
+          "nominal_mps": 59.485369669673254,
+          "realtime": 249.16803223160537
+        }
+      },
+      "midg02_508k_rain": {
+        "a10": {
+          "cells": 507853,
+          "solve_s": 186.128696932,
+          "wall_s": 189.1649966079999,
+          "nominal_mps": 23.555179944131627,
+          "realtime": 11.41860301182514
+        },
+        "a100": {
+          "cells": 507853,
+          "solve_s": 81.67460645,
+          "wall_s": 85.827728761,
+          "nominal_mps": 53.680025402803764,
+          "realtime": 25.166691827705698
+        }
+      },
+      "midg02_508k_flow_nd": {
+        "a10": {
+          "cells": 507853,
+          "solve_s": 13.530094303,
+          "wall_s": 16.533994308000047,
+          "nominal_mps": 324.3029813197304,
+          "realtime": 130.63993852682498
+        },
+        "a100": {
+          "cells": 507853,
+          "solve_s": 9.402743428,
+          "wall_s": 13.354094885000222,
+          "nominal_mps": 466.65634913887175,
+          "realtime": 161.7481393236307
+        }
+      },
+      "galveston_534k": {
+        "a10": {
+          "cells": 533639,
+          "solve_s": 41.714375928,
+          "wall_s": 43.45271322199983,
+          "nominal_mps": 18.383092781337126,
+          "realtime": 8.284868154509955
+        },
+        "a100": {
+          "cells": 533639,
+          "solve_s": 18.824857145,
+          "wall_s": 21.25464853899996,
+          "nominal_mps": 40.735461474865815,
+          "realtime": 16.93747131783616
+        }
+      },
+      "cummins_151m": {
+        "a10": {
+          "cells": 1511766,
+          "solve_s": 35.963859796,
+          "wall_s": 44.68858109200005,
+          "nominal_mps": 25.17938394645609,
+          "realtime": 13.426248615161544
+        },
+        "a100": {
+          "cells": 1511766,
+          "solve_s": 14.267742535,
+          "wall_s": 25.644903917999955,
+          "nominal_mps": 63.468192797747314,
+          "realtime": 23.39646121968368
+        }
+      },
+      "guadalupe_537m_10areas_flow_nd": {
+        "a10": {
+          "cells": 5365818,
+          "solve_s": 24.472707418,
+          "wall_s": 55.65585014399994,
+          "nominal_mps": 260.389370704158,
+          "realtime": 21.56107573409096
+        },
+        "a100": {
+          "cells": 5365818,
+          "solve_s": 16.834829239,
+          "wall_s": 56.76591801299992,
+          "nominal_mps": 378.5267313099593,
+          "realtime": 21.139444969870635
+        }
+      }
+    },
+    "bitwise": {
+      "cpu_gpu": "16/16",
+      "gpu_gpu": "11/11"
+    },
+    "cross_physics": {
+      "cummins_151m": {
+        "wall": 23.05799241403892,
+        "loop": 39.643973012020716
+      },
+      "midg02_508k_rain": {
+        "wall": 4.638588318101981,
+        "loop": 4.733907107794824
+      }
+    }
+  }
+}

@@ -131,7 +131,7 @@ class CustomBuildPy(build_py):
 
 setup(
     name="ras-commander",
-    version="0.128.0",
+    version="0.129.0",
     packages=find_packages(include=['ras_commander', 'ras_commander.*']),
     include_package_data=True,
     package_data={
@@ -140,6 +140,9 @@ setup(
             "fim/THIRD_PARTY_NOTICES.md",
             "resources/*.json",
             "resources/templates/*/*",
+        ],
+        "ras_commander.hdf": [
+            "_hdf_leave_out_table.json",
         ],
         "ras_commander.native": [
             "InvokeRas5GeometryLandCover.ps1",

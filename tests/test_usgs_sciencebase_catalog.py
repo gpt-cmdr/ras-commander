@@ -1049,6 +1049,26 @@ def test_dependency_inspection_rejects_absolute_and_external_paths(tmp_path):
     }
 
 
+@pytest.mark.parametrize("header, missing", [
+    ("Use Prior WS=-1\n", {"prior_ws_file"}),
+    ("Use Prior WS=0\n", set()),
+    ("Use Prior WS=-1\nBLANK", {"prior_ws_file"}),
+    ("Use Restart=-1\nRestart Filename=start.rst\nUse Prior WS=-1\n", {"restart_file"}),
+])
+def test_dependency_inspection_asks_for_the_file_a_run_starts_from(tmp_path, header, missing):
+    flow = tmp_path / "Model.u01"
+    names = "Prior WS Filename=Model.p04.hdf\nPrior WS Profile=PF 1\n"
+    flow.write_text(header.replace("BLANK", "Prior WS Filename=\n") if "BLANK" in header else header + names)
+    ras_object = SimpleNamespace(
+        boundaries_df=None, unsteady_df=pd.DataFrame({"full_path": [str(flow)]}), check_initialized=lambda: None,
+    )
+    issues = []
+
+    ScienceBaseValidation._inspect_unsteady_dependencies(ras_object, issues, tmp_path)
+
+    assert {issue["kind"] for issue in issues} == missing
+
+
 def test_rasmap_dependency_inspection_reports_document_failure(
     monkeypatch,
     tmp_path,
