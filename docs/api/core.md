@@ -78,11 +78,12 @@ reference. A result used for initial conditions counts as an input even with
 inputs. An unreadable optional result has an `inspection_warning`.
 
 The planner follows spatial HDF references, including virtual dependencies.
-It checks terrain VRTs and their tiles, and companion TIFFs for land cover,
-infiltration, imperviousness, soils and bed material. A virtual classification
+It checks terrain VRTs and their tiles. For land cover, infiltration,
+imperviousness, soils and bed material it checks a companion TIFF or,
+when absent, a VRT and its tiles. A virtual classification
 without a raster map uses the rasters of its dependencies. If a 2D geometry
 lacks its geometry HDF, the planner requires Mapper terrain and checks the
-land cover layers listed in the project's `.rasmap` for preparation.
+spatial layers listed in the project's `.rasmap` for preparation.
 In a short Muncie plan 03 run, HEC-RAS 6.6 rebuilt the geometry HDF with
 Mapper available. With both files absent, the run failed.
 
@@ -98,8 +99,12 @@ with the file, without it and with the setting removed. With the switch on and
 the file missing, both versions stopped before computing.
 
 The planner reads selected HDF attributes and dataset metadata and follows
-recognized text, RAS Mapper and VRT references. External HDF links and
-external dataset storage in required files block the plan. Imported rainfall
+recognized text, RAS Mapper and VRT references. GeoRAS import history is
+listed without following the references. External HDF links must name a
+file in the same folder that can be copied without changing the link.
+Other external links, virtual datasets and external dataset storage in
+required files block the plan. Legacy text supports NUL padding only in
+empty fields. Padding after text remains unsupported. Imported rainfall
 values alone do not establish that the source raster can be omitted.
 The planner does not validate hydraulic inputs, read DSS records or HDF
 dataset values, or launch a solver. It excludes unverified

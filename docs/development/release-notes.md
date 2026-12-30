@@ -16,7 +16,8 @@ alone does not identify a development checkout.
   The read-only planner keeps required prior results and flags unverified
   prepared sets for preparation. It checks spatial raster companions,
   Mapper inputs for rebuilding 2D geometry, and active weather sources.
-  Required HDF files with external links or storage need review.
+  Same-folder HDF links are followed. Other external links, external
+  storage and virtual datasets in required files block the plan.
   See [Plan a project copy](../api/core.md#plan-a-project-copy) for the
   versioned JSON report and scope.
 
