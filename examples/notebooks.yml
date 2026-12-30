@@ -3063,31 +3063,36 @@ notebooks:
   executed_cells: 15
 - id: 500_remote_execution_psexec
   filename: 500_remote_execution_psexec.ipynb
-  title: Remote Execution with ras-commander
+  title: 'Parallel Execution: Local, fast-unsteady, and Remote'
   series: 500
   series_name: Remote Execution
-  summary: 'This notebook demonstrates how to execute HEC-RAS plans using: 1. **Local parallel execution**
-    - `RasCmdr.compute_parallel()` on your local machine 2. **Remote execution** - `compute_parallel_remote()`
-    on remote machines via PsExec/Docker'
+  summary: Run several HEC-RAS plans at the same time on one computer with `RasCmdr.compute_parallel()`,
+    solve the same plans on fast-unsteady and compare the water surfaces, and set up remote workers for
+    `compute_parallel_remote()`.
   tags:
   - execution
+  - parallel
+  - fast-unsteady
   - remote
   difficulty: advanced
   est_runtime: null
   data_project: null
   functions_used:
+  - HdfResultsMesh.get_mesh_max_ws
   - HdfResultsPlan.get_compute_messages
   - HdfResultsPlan.get_volume_accounting
   - RasCmdr.compute_parallel
+  - RasCmdr.compute_plan
   - RasExamples.extract_project
   - ras.plan_df
+  - ras.project_folder
   - ras.project_name
   - ras.results_df
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 16
-  executed_cells: 16
+  code_cells: 18
+  executed_cells: 18
 - id: 510_linux_execution
   filename: 510_linux_execution.ipynb
   title: Linux Execution of HEC-RAS with ras-commander

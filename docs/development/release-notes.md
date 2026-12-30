@@ -26,6 +26,25 @@ alone does not identify a development checkout.
   `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
   (variable-length types, references, external/virtual storage, non-hard links, link
   loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
+
+### 0.129.0 — 2026-12-30
+
+- **The native mapping engine requirement is now ras-commander-fast-map
+  0.26.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
+  installs `ras-commander-fast-map>=0.26.0,<0.27` on Windows x64 and Linux
+  x86_64 (was `>=0.23.0,<0.24`). Mapping is faster, mostly in grouped depth
+  frames and derived maximum products. The mapping and terrain suites give the
+  same results on the published 0.23.0 and 0.26.0 Windows wheels, and the 2,048
+  raster files they write hold the same pixels.
+    - Effective terrain with modifications can change on some cells,
+      because Fast-Map 0.24.0 moved its profile arithmetic closer to RAS Mapper's.
+      Compressed effective-terrain GeoTIFFs can also differ in bytes with the
+      same pixels.
+    - Fast-Map 0.24.0 can sample polygon boundary elevations from the terrain
+      under the 7.0.1 rule. By default, `RasFim.build_effective_terrain()` still
+      refuses those polygons, as before.
+    - See the
+      [Fast-Map changelog](https://github.com/gpt-cmdr/ras-commander-fast-map/blob/main/CHANGELOG.md).
 - **Ensembles of 2D models no longer log two misleading warnings.** `RasPermutation` and
   `RasMonteCarlo` warned that cross-section results were missing from every plan without cross
   sections. `HdfResultsPlan.get_runtime_data()` divided by zero for runs that store no compute
@@ -65,6 +84,10 @@ alone does not identify a development checkout.
   in a batch folder therefore ran with the multiplier of the last sample, while the master
   log listed the intended values. Each sample now gets its own flow file. **Rerun earlier
   ensembles that varied a flow multiplier.**
+- **Mesh generation clips breaklines to the 2D area perimeter.** Breaklines and structure
+  lines that extend past the perimeter are clipped before cell points are generated, and
+  lines fully outside are left out. They no longer trigger a containment warning. The lines
+  stored in the geometry do not change.
 - **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
   face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
   `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now
