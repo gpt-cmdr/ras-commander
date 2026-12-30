@@ -5,12 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
 
 pytest.importorskip("shapely")
-from shapely.geometry import Polygon, box  # noqa: E402
+from shapely.geometry import LineString, Polygon, box  # noqa: E402
 
 from ras_commander.subdomain import _breakouts as bo  # noqa: E402
 
@@ -224,3 +225,173 @@ def test_plan_event_is_none_without_a_unique_match(tmp_path):
     assert bo._plan_event(_search(paths), row, "SLDR_004") is None
     row = pd.Series({"HDF_Results_Path": float("nan"), "unsteady_number": "03"})
     assert bo._plan_event(_search(paths), row, "SLDR_004") is None
+
+
+# --- outlet and inflow lines must get exactly the faces of their split line ---------------
+
+
+def _outlet(xs=(5.0, 15.0, 25.0)):
+    return {"name": "Out_ND_1", "role": bo.OUTLET, "bc_type": "Normal Depth", "friction_slope": 0.001,
+            "coordinates": np.array([[0.0, 0.0], [30.0, 0.0]]),
+            "face_midpoints": np.array([[x, 0.0] for x in xs])}
+
+
+def _edge():
+    return {"name": "Edge_ND_1", "role": bo.PERIMETER, "bc_type": "Normal Depth", "friction_slope": 0.01,
+            "coordinates": np.array([[0.0, 50.0], [30.0, 50.0]])}
+
+
+def _faces(*xs, y=0.0):
+    return np.array([[float(x), y] for x in xs])
+
+
+def test_split_line_pieces_carry_their_parent_faces():
+    # Faces 0 and 1 are contiguous; face 2 stands apart and becomes its own piece.
+    mesh = SimpleNamespace(points=np.array([[0, 1], [1, 2], [3, 4]]),
+                           point_xy=np.array([[0, 0], [10, 0], [20, 5], [50, 0], [60, 0]], float))
+    pieces = bo._split_line_pieces(mesh, [0, 1, 2])
+    assert sorted(info["parent_face_ids"] for _, info in pieces) == [(0, 1), (2,)]
+    for _, info in pieces:
+        assert len(info["face_midpoints"]) == len(info["parent_face_ids"])
+
+
+@pytest.mark.parametrize("got, expected", [
+    (_faces(5, 15, 25), ""),
+    (_faces(25, 5, 15.01), ""),  # order and round-off do not matter
+    (_faces(5, 15, 25, 35, 45), "0 missing, 2 extra"),
+    (_faces(5, 15), "1 missing, 0 extra"),
+    (_faces(15, 25, 35), "1 missing, 1 extra"),  # right count, wrong faces
+])
+def test_outlet_needs_exactly_its_split_line_faces(got, expected):
+    compiled = {"Out_ND_1": got, "Edge_ND_1": _faces(5, 15, y=50.0)}
+    problem = bo._line_problem(_outlet(), compiled, set(), 2)
+    assert problem.endswith(expected) and bool(problem) == bool(expected)
+
+
+def test_other_lines_keep_the_at_least_one_not_all_rule():
+    outlet, edge = _faces(5, 15, 25), _faces(5, y=50.0)
+    assert bo._line_problem(_edge(), {"Out_ND_1": outlet, "Edge_ND_1": edge}, set(), 2) == ""
+    assert bo._line_problem(_edge(), {"Out_ND_1": outlet}, set(), 2) == "no external faces"
+    assert "every external face" in bo._line_problem(_edge(), {"Edge_ND_1": _faces(5, 15, y=50.0)}, set(), 2)
+    assert "shares faces" in bo._line_problem(_edge(), {"Out_ND_1": outlet, "Edge_ND_1": edge}, {"Edge_ND_1"}, 2)
+
+
+def _compiled_hdf(path: Path, lines) -> Path:
+    """A plan HDF holding only what HEC-RAS records about BC lines and their external faces."""
+    points, rows = [], []
+    for line_id, (_, faces) in enumerate(lines):
+        for x, y in faces:
+            points += [(x - 5.0, y), (x + 5.0, y)]
+            rows.append((line_id, len(rows), len(points) - 2, len(points) - 1, 0.0, 10.0))
+    with h5py.File(path, "w") as f:
+        g = f.create_group("Geometry/Boundary Condition Lines")
+        g["Attributes"] = np.array([(n.encode(), b"Area", b"External") for n, _ in lines],
+                                   dtype=[("Name", "S32"), ("SA-2D", "S16"), ("Type", "S16")])
+        g["External Faces"] = np.array(rows, dtype=[
+            ("BC Line ID", "<i4"), ("Face Index", "<i4"), ("FP Start Index", "<i4"),
+            ("FP End Index", "<i4"), ("Station Start", "<f4"), ("Station End", "<f4")])
+        f["Geometry/2D Flow Areas/Area/FacePoints Coordinate"] = np.array(points, float)
+    return path
+
+
+def _place(tmp_path, monkeypatch, outcomes):
+    """Run the placement loop against prepared HEC-RAS outcomes, one per preprocess.
+
+    An outcome is the outlet's face midpoints, or the message HEC-RAS stops with.
+    """
+    from ras_commander.RasPreprocess import RasPreprocess
+    from ras_commander.geom.GeomBcLines import GeomBcLines
+    from ras_commander.geom.GeomStorage import GeomStorage
+
+    child = box(0.0, 0.0, 30.0, 50.0)
+    monkeypatch.setattr(GeomStorage, "get_storage_area_polygons",
+                        lambda *a, **k: pd.DataFrame({"Name": ["Area"], "geometry": [child]}))
+    monkeypatch.setattr(GeomBcLines, "replace_bc_lines", lambda *a, **k: {})
+    queue = list(outcomes)
+
+    def preprocess(*args, **kwargs):
+        outlet = queue.pop(0) if len(queue) > 1 else queue[0]
+        messages = tmp_path / "Model.p02.hdf"
+        messages.unlink(missing_ok=True)
+        if isinstance(outlet, str):  # HEC-RAS leaves the earlier pass's faces in place
+            with h5py.File(messages, "w") as f:
+                f["Results/Summary/Compute Messages (text)"] = np.array([outlet.encode()])
+            return SimpleNamespace(success=False, error="incomplete")
+        _compiled_hdf(tmp_path / "Model.p02.tmp.hdf",
+                      [("Out_ND_1", outlet), ("Edge_ND_1", _faces(5, 15, y=50.0))])
+        return SimpleNamespace(success=True, error=None)
+
+    monkeypatch.setattr(RasPreprocess, "preprocess_plan", preprocess)
+    clone = SimpleNamespace(plan_path=tmp_path / "Model.p02", plan_number="02",
+                            geometry_path=tmp_path / "Model.g02", unsteady_path=tmp_path / "Model.u02")
+    breakout = SimpleNamespace(bc_lines=(_outlet(), _edge()))
+    return bo._place_bc_lines(breakout, clone, "Area", None, max_wait=1)
+
+
+def test_outlet_with_extra_faces_moves_to_its_next_placement(tmp_path, monkeypatch):
+    # Salt Draw 3081: five faces for a three-face split line, then exactly three.
+    result = _place(tmp_path, monkeypatch, [_faces(5, 15, 25, 35, 45), _faces(5, 15, 25)])
+    assert result["passed"]
+    first, second = result["attempts"]
+    assert first["failing"] == ["Out_ND_1"]
+    assert first["external_faces"] == {"Out_ND_1": 5, "Edge_ND_1": 2}
+    assert "2 extra" in first["problems"]["Out_ND_1"]
+    assert second["placements"] == {"Out_ND_1": "offset 1 ft, ends trimmed 10 ft", "Edge_ND_1": "on perimeter"}
+
+
+def test_placement_fails_when_no_variant_gives_the_split_line_faces(tmp_path, monkeypatch):
+    result = _place(tmp_path, monkeypatch, [_faces(5, 15, 25, 35)])
+    assert not result["passed"]
+    assert len(result["attempts"]) == len(bo._PLACEMENTS)
+
+
+def test_only_the_line_hecras_names_moves_and_old_faces_are_not_read(tmp_path, monkeypatch):
+    stopped = ("BC Line 'Edge_ND_1' intersects the perimeter of 2D Flow Area 'Area'. "
+               "Geometry Writer Failed\r\nError Processing Geometry")
+    # The file already holds faces of an earlier pass that would satisfy both lines.
+    _compiled_hdf(tmp_path / "Model.p02.tmp.hdf",
+                  [("Out_ND_1", _faces(5, 15, 25)), ("Edge_ND_1", _faces(5, 15, y=50.0))])
+    result = _place(tmp_path, monkeypatch, [stopped, _faces(5, 15, 25)])
+    assert result["passed"]
+    first, second = result["attempts"]
+    assert first["external_faces"] == {} and first["failing"] == ["Edge_ND_1"]
+    assert second["placements"] == {"Out_ND_1": "on perimeter",
+                                    "Edge_ND_1": "offset 1 ft, ends trimmed 10 ft"}
+
+
+def test_every_line_moves_when_hecras_names_none(tmp_path, monkeypatch):
+    result = _place(tmp_path, monkeypatch, ["Error Processing Geometry", _faces(5, 15, 25)])
+    assert result["attempts"][0]["failing"] == ["Out_ND_1", "Edge_ND_1"]
+
+
+def test_trimmed_perimeter_placement_follows_a_bend_inside_a_face():
+    # The bottom edge bows outward to (50, -8) between the face ends (0, 0) and (100, 0).
+    child = Polygon([(0, 0), (50, -8), (100, 0), (100, 100), (0, 100)])
+    variants = dict(bo._placement_variants([(0, 0), (100, 0)], child, child.exterior))
+    assert list(variants) == list(bo._PLACEMENTS)
+    straight = LineString(variants["offset 1 ft, ends trimmed 10 ft"])
+    bent = LineString(variants["along perimeter, ends trimmed 10 ft"])
+    assert straight.intersects(child)
+    assert not bent.intersects(child)
+    assert 75 < bent.length < 85  # stays inside the end faces
+
+
+def test_perimeter_placement_keeps_the_long_way_round():
+    # A line along three sides of a square covers more than half of the ring.
+    child = box(0.0, 0.0, 100.0, 100.0)
+    line = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    placed = LineString(dict(bo._placement_variants(line, child, child.exterior))[
+        "along perimeter, ends trimmed 10 ft"])
+    assert placed.length == pytest.approx(280, abs=10)
+
+
+def test_each_compiled_face_matches_only_one_split_face():
+    outlet = {**_outlet(), "face_midpoints": np.array([[0.0, 0.0]])}
+    close_pair = {"Out_ND_1": np.array([[0.0, 0.0], [0.4, 0.0]])}
+    assert bo._line_problem(outlet, close_pair, set(), 2) == "split line has 1 faces: 0 missing, 1 extra"
+    outlet["face_midpoints"] = np.array([[0.0, 0.0], [0.4, 0.0]])
+    assert bo._line_problem(outlet, {"Out_ND_1": np.array([[0.0, 0.0]])}, set(), 2) \
+        == "split line has 2 faces: 1 missing, 0 extra"
+    # 0.4 is nearest to both 0.0 and 0.8, but a full pairing exists.
+    outlet["face_midpoints"] = np.array([[0.4, 0.0], [0.0, 0.0]])
+    assert bo._line_problem(outlet, {"Out_ND_1": np.array([[0.4, 0.0], [0.8, 0.0]])}, set(), 2) == ""

@@ -202,12 +202,21 @@ a divide with no ponded storage against it.
     (`prepare_cloned_geometry(parent_cell_ids=...)`);
   - writes the BC lines and their forcing (`GeomBcLines.replace_bc_lines`).
 - **BC line placement:** HEC-RAS can misclassify a line drawn on the perimeter
-  or assign a short line to the whole ring. After each full preprocess, a line
-  that HEC-RAS rejects, that attaches to no face, that shares faces with
-  another line, or that spreads over the whole perimeter moves to its next
-  placement. The placements, in order: on the perimeter; offset 1 ft outward
-  with ends trimmed; extended 50 ft; following the perimeter 200, 400 or 800 ft
-  past each end.
+  or assign a short line to the whole ring. It can also give an outlet more
+  faces than its split line has. After each full preprocess, these lines move to
+  their next placement:
+  - an outlet or inflow line whose external faces are not exactly the faces of
+    its split line;
+  - any line that HEC-RAS rejects, that attaches to no face, that shares faces
+    with another line, or that spreads over the whole perimeter.
+
+  If HEC-RAS stops on the geometry, only the lines it names move.
+
+  The placements, in order: on the perimeter; offset 1 ft outward with ends
+  trimmed 10 ft; following the perimeter with ends trimmed 10 ft; extended 50 ft; following the perimeter 200, 400 or 800 ft past each
+  end. If none works, `apply_breakouts` logs a warning, the record in
+  `preparation[subdomain_id]["bc_placement"]` has `passed=False`, and
+  `validate_breakouts` reports the line as failed.
 - **Time step:** `time_step="parent_minimum"` fixes each child at the shortest
   step the parent can take, with the Courant-adaptive step off. A child must
   not out-step its parent, whose adaptive step is set by its most restrictive
@@ -216,7 +225,9 @@ a divide with no ponded storage against it.
 ### `validate_breakouts`, `compute_subdomains` and `compare_to_parent`
 
 - **`validate_breakouts`** preprocesses every child and checks each line
-  against its compiled external faces (schema `subdomain_breakout_checks`).
+  against its compiled external faces (schema `subdomain_breakout_checks`). For
+  an outlet or inflow line, the detail gives the number of split line faces
+  that are missing and the number of extra faces.
 - **`compute_subdomains`** runs one tier at a time through
   `RasCmdr.compute_parallel`. Before each tier, each upstream child's outlet
   flow is written into the matching inflow line downstream (schema

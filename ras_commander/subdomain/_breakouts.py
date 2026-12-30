@@ -65,7 +65,7 @@ class SubdomainBreakout:
             "parent_cell_count": len(self.parent_cell_ids),
             "upstream_subdomain_ids": list(self.upstream_subdomain_ids),
             "outlet_split_line_id": self.outlet_split_line_id,
-            "bc_lines": [{k: v for k, v in b.items() if k not in ("coordinates", "hydrograph_df")}
+            "bc_lines": [{k: v for k, v in b.items() if k not in ("coordinates", "hydrograph_df", "face_midpoints")}
                          for b in self.bc_lines],
         }
 
@@ -139,6 +139,8 @@ class SubdomainBreakoutSet:
 _CONTAINMENT_TOL = 1e-3
 #: Vertices within this distance of the parent perimeter lie on it (horizontal units).
 _ON_PERIMETER_TOL = 0.01
+#: A compiled child face is the intended parent face when their midpoints are this close.
+_FACE_MATCH_TOL = 0.5
 
 
 def _perimeter_stretches(child, parent_area) -> List[Any]:
@@ -224,6 +226,24 @@ def _merge_faces(mesh, faces: Sequence[int]):
     segs = [mesh.point_xy[mesh.points[int(f)]] for f in faces]
     merged = shapely.line_merge(shapely.MultiLineString(segs))
     return list(getattr(merged, "geoms", [merged]))
+
+
+def _split_line_pieces(mesh, faces: Sequence[int]) -> List[Tuple[Any, Dict[str, Any]]]:
+    """Each merged piece of a split line with the parent faces it must be given.
+
+    The child numbers its faces anew, so the faces are also carried as midpoints,
+    which the exact-cell cut keeps.
+    """
+    import shapely
+
+    faces = np.asarray(faces, int)
+    midpoints = mesh.point_xy[mesh.points[faces]].mean(axis=1)
+    pieces = []
+    for g in _merge_faces(mesh, faces):
+        on = shapely.distance(shapely.points(midpoints), g) < _ON_PERIMETER_TOL
+        pieces.append((g, {"parent_face_ids": tuple(int(f) for f in faces[on]),
+                           "face_midpoints": midpoints[on]}))
+    return pieces
 
 
 def _plan_event(search, plan_row, project_name: str) -> Optional[str]:
@@ -366,20 +386,20 @@ def plan_breakouts(partition, plan_number, *, ras_object, perimeter_friction_slo
             s = lines[outlet_id]
             slope = float(np.mean([v for k, v in partition.search.split_lines.set_index("split_line_id")
                                    .loc[outlet_id].items() if k.startswith("best_slope_") and v]))
-            for i, g in enumerate(_merge_faces(mesh, s["faces"])):
+            for i, (g, intended) in enumerate(_split_line_pieces(mesh, s["faces"])):
                 bc.append({"role": OUTLET, "name": f"{_NAME[OUTLET]}_{sid}"[:32] + (f"_{i}" if i else ""),
                            "bc_type": "Normal Depth", "friction_slope": slope,
-                           "coordinates": np.asarray(g.coords), "split_line_id": outlet_id})
+                           "coordinates": np.asarray(g.coords), "split_line_id": outlet_id, **intended})
         for up in sub["upstream_subdomain_ids"] if forcing_event is not None else ():
             up_line = int(subs.loc[up, "split_line_id"])
             s = lines[up_line]
             hydro = _parent_hydrograph(search, s["faces"], s["signs"], forcing_event)
-            for i, g in enumerate(_merge_faces(mesh, s["faces"])):
+            for i, (g, intended) in enumerate(_split_line_pieces(mesh, s["faces"])):
                 bc.append({"role": INFLOW, "name": f"{_NAME[INFLOW]}_{up}"[:32] + (f"_{i}" if i else ""),
                            "bc_type": "Flow Hydrograph", "friction_slope": perimeter_friction_slope,
                            "hydrograph_df": hydro, "coordinates": np.asarray(g.coords),
                            "upstream_subdomain_id": up, "split_line_id": up_line,
-                           "hydrograph_source": "parent", "hydrograph_event": forcing_event})
+                           "hydrograph_source": "parent", "hydrograph_event": forcing_event, **intended})
         if len(on_parent_perimeter) and poly is not None:
             pieces = _perimeter_stretches(poly, parent_area)
             for i, g in enumerate(sorted(pieces, key=lambda g: -g.length)):
@@ -437,9 +457,13 @@ def _bc_dicts(breakout: SubdomainBreakout) -> List[Dict[str, Any]]:
 
 #: BC line placement variants, tried in order until HEC-RAS attaches each line to
 #: the intended perimeter faces (ported from the Salt Draw authoring loop).
-_PLACEMENTS = ("on perimeter", "offset 1 ft, ends trimmed 10 ft", "offset 1 ft, extended 50 ft",
+_PLACEMENTS = ("on perimeter", "offset 1 ft, ends trimmed 10 ft",
+               "along perimeter, ends trimmed 10 ft", "offset 1 ft, extended 50 ft",
                "along perimeter +200 ft", "along perimeter +400 ft", "along perimeter +800 ft")
-_BC_MESSAGE = re.compile(r"BC Line '([^']+)' appears to be")
+#: HEC-RAS names a line it cannot classify, or one that crosses the 2D area perimeter.
+_BC_MESSAGE = re.compile(r"BC Line '([^']+)' (?:appears to be|intersects the perimeter)")
+#: After either message the external faces in the HDF are missing or from an earlier pass.
+_GEOMETRY_FAILED = ("Error Processing Geometry", "Geometry Writer Failed")
 
 
 def _placement_variants(coords, child, perimeter_ring) -> List[Tuple[str, Any]]:
@@ -472,18 +496,24 @@ def _placement_variants(coords, child, perimeter_ring) -> List[Tuple[str, Any]]:
         a = perimeter_ring.project(Point(*pts[0]))
         b = perimeter_ring.project(Point(*pts[-1]))
         a, b = sorted((a, b))
-        if b - a > length / 2:
+        # Of the two ways round the ring, take the one as long as the line itself.
+        span = LineString(pts).length
+        if abs((length - (b - a)) - span) < abs((b - a) - span):
             a, b = b, a + length
+        if b - a <= -4 * e:
+            e = 0.0  # too short to trim
         ss = np.linspace(a - e, b + e, max(int((b - a + 2 * e) / 5.0), 2) + 1)
         return outward(np.asarray([perimeter_ring.interpolate(v % length).coords[0] for v in ss]))
 
     return [("on perimeter", c), ("offset 1 ft, ends trimmed 10 ft", trimmed(outward(c), 10.0)),
+            # Follows bends inside a face, which a line between face ends cuts across.
+            ("along perimeter, ends trimmed 10 ft", along(c, -10.0)),
             ("offset 1 ft, extended 50 ft", extended(outward(c), 50.0)),
             *[(f"along perimeter +{e:g} ft", along(c, e)) for e in (200.0, 400.0, 800.0)]]
 
 
-def _compiled_line_faces(tmp_hdf: Path) -> Tuple[Dict[str, int], set]:
-    """External faces per BC line in a preprocessed plan HDF, and lines that share a face."""
+def _compiled_line_faces(tmp_hdf: Path) -> Tuple[Dict[str, np.ndarray], set]:
+    """External face midpoints per BC line in a preprocessed plan HDF, and lines that share a face."""
     import h5py
 
     if not tmp_hdf.is_file():
@@ -496,8 +526,43 @@ def _compiled_line_faces(tmp_hdf: Path) -> Tuple[Dict[str, int], set]:
     faces = HdfBndry.get_bc_external_faces(tmp_hdf, on_duplicate_ownership="report")
     if not len(faces):
         return {}, set()
-    shared = set(faces.loc[faces["duplicate_ownership"].astype(bool), "bc_line_name"].astype(str))         if "duplicate_ownership" in faces.columns else set()
-    return faces.groupby("bc_line_name").size().to_dict(), shared
+    shared = set(faces.loc[faces["duplicate_ownership"].astype(bool), "bc_line_name"].astype(str)) \
+        if "duplicate_ownership" in faces.columns else set()
+    midpoints = {}
+    with h5py.File(tmp_hdf, "r") as f:
+        for (name, mesh_name), group in faces.groupby(["bc_line_name", "mesh_name"]):
+            xy = f[f"Geometry/2D Flow Areas/{mesh_name}/FacePoints Coordinate"][()]
+            ends = group[["fp_start_index", "fp_end_index"]].to_numpy(int)
+            midpoints[str(name)] = xy[ends].mean(axis=1)
+    return midpoints, shared
+
+
+def _line_problem(line: Dict[str, Any], compiled: Dict[str, np.ndarray], shared: set, line_count: int) -> str:
+    """Why the external faces HEC-RAS gave a BC line are not acceptable, or an empty string.
+
+    Outlet and inflow lines must get exactly the faces of their split line. The
+    other lines must get at least one face, and not every face.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    name = line["name"]
+    got = compiled.get(name, np.empty((0, 2)))
+    total = sum(len(v) for v in compiled.values())
+    problems = []
+    if not len(got):
+        problems.append("no external faces")
+    elif line.get("face_midpoints") is not None:
+        gap = np.linalg.norm(np.asarray(line["face_midpoints"], float)[:, None] - got[None], axis=2)
+        close = gap <= _FACE_MATCH_TOL
+        matched = int(close[linear_sum_assignment(close, maximize=True)].sum())  # one-to-one
+        missing, extra = len(gap) - matched, len(got) - matched
+        if missing or extra:
+            problems.append(f"split line has {len(gap)} faces: {missing} missing, {extra} extra")
+    elif line_count > 1 and len(got) >= max(total, 2):
+        problems.append("holds every external face")
+    if name in shared:
+        problems.append("shares faces with another line")
+    return "; ".join(problems)
 
 
 def _compute_messages(plan_hdf: Path) -> str:
@@ -515,11 +580,15 @@ def _compute_messages(plan_hdf: Path) -> str:
 
 
 def _place_bc_lines(breakout: SubdomainBreakout, clone, mesh_name: str, ras, *, max_wait: int,
-                    max_passes: int = 12) -> Dict[str, Any]:
+                    max_passes: int = 24) -> Dict[str, Any]:
     """Write the BC lines, preprocess, and move any line HEC-RAS rejects to its next placement.
 
-    A line passes when HEC-RAS attaches it to at least one external face and to
-    fewer than all of them (a short line can be assigned the whole perimeter).
+    An outlet or inflow line passes when HEC-RAS gives it exactly the faces of its
+    split line. Any other line passes with at least one external face and fewer
+    than all of them (a short line can be assigned the whole perimeter).
+
+    When HEC-RAS stops on the geometry, no external faces are read. Only the lines
+    it names move on, or every line if it names none.
     """
     from ..RasPreprocess import RasPreprocess
     from ..geom.GeomBcLines import GeomBcLines
@@ -546,15 +615,19 @@ def _place_bc_lines(breakout: SubdomainBreakout, clone, mesh_name: str, ras, *, 
         replaced = GeomBcLines.replace_bc_lines(clone.geometry_path, [clone.unsteady_path], area_2d=mesh_name,
                                                 lines=lines, ras_object=ras)
         result = RasPreprocess.preprocess_plan(plan, ras_object=ras, max_wait=max_wait)
-        counts, shared = _compiled_line_faces(tmp_hdf)
-        total = sum(counts.values())
-        named = set(_BC_MESSAGE.findall(_compute_messages(plan_hdf))) & set(variants)
-        failing = [n for n in variants
-                   if n in named or n in shared or not counts
-                   or not (0 < counts.get(n, 0) < max(total, 2) or len(variants) == 1)]
+        compiled, shared = _compiled_line_faces(tmp_hdf)
+        messages = _compute_messages(plan_hdf)
+        named = set(_BC_MESSAGE.findall(messages)) & set(variants)
+        if any(text in messages for text in _GEOMETRY_FAILED):
+            compiled, shared = {}, set()
+            problems = {n: "HEC-RAS rejected the geometry" if n in named or not named else "" for n in variants}
+        else:
+            problems = {b["name"]: _line_problem(b, compiled, shared, len(variants)) for b in breakout.bc_lines}
+        failing = [n for n in variants if n in named or problems[n]]
         attempts.append({"attempt": attempt, "preprocess_success": bool(result.success),
                          "placements": {n: variants[n][state[n]][0] for n in variants},
-                         "external_faces": counts, "shared_faces": sorted(shared), "failing": failing,
+                         "external_faces": {n: len(v) for n, v in compiled.items()}, "shared_faces": sorted(shared),
+                         "failing": failing, "problems": {n: p for n, p in problems.items() if p},
                          "named_in_messages": sorted(named)})
         if not failing:
             return {"passed": True, "attempts": attempts, "replaced": replaced}
@@ -700,6 +773,10 @@ def _apply_breakouts(breakout_plan: SubdomainBreakoutPlan, dest_folder, overwrit
                                                time_step_use_courant=False, ras_object=working):
                 raise RuntimeError(f"{bo.subdomain_id}: could not set the computation interval to {step}")
         placement = _place_bc_lines(bo, clone, breakout_plan.mesh_name, working, max_wait=timeout)
+        if not placement["passed"]:
+            logger.warning("Subdomain %s: no placement gave every BC line its intended faces: %s",
+                           bo.subdomain_id, placement["attempts"][-1]["problems"]
+                           or placement["attempts"][-1]["failing"])
         prep[bo.subdomain_id] = {"clone": clone, "preparation": prepared, "bc_lines": placement["replaced"],
                                  "bc_placement": placement, "computation_interval": step}
         rows.append({"subdomain_id": bo.subdomain_id, "tier": bo.tier, "plan_number": clone.plan_number,
@@ -778,21 +855,22 @@ def validate_breakouts(breakout_set: SubdomainBreakoutSet, *, max_wait: int = 36
         project = plan_path.name.rsplit(".p", 1)[0]
         tmp_hdf = plan_path.with_name(f"{project}.p{plan}.tmp.hdf")
         result = RasPreprocess.preprocess_plan(plan, ras_object=ras, max_wait=max_wait)
-        counts, shared = _compiled_line_faces(tmp_hdf)
+        compiled, shared = _compiled_line_faces(tmp_hdf)
         messages = _compute_messages(plan_path.with_name(f"{project}.p{plan}.hdf"))
         # A small child can finish before process ownership is established; judge
         # completion from HEC-RAS's own output, not the process signal.
-        complete = bool(counts) and "Error Processing Geometry" not in messages
+        complete = bool(compiled) and not any(text in messages for text in _GEOMETRY_FAILED)
+        if not complete:
+            compiled, shared = {}, set()
         _check(rows, sid, "preprocess", complete,
                "geometry and event conditions written" if complete
                else (result.error or messages.strip().splitlines()[-1:] or ["no external faces written"])[0])
-        total = sum(counts.values())
+        total = sum(len(v) for v in compiled.values())
         lines = by_id[sid].bc_lines
         for line in lines:
-            n = int(counts.get(line["name"], 0))
-            _check(rows, sid, f"bc_line:{line['name']}",
-                   (0 < n < max(total, 2) or len(lines) == 1) and line["name"] not in shared,
-                   f"{n} of {total} external faces" + ("; shares faces with another line" if line["name"] in shared else ""))
+            problem = _line_problem(line, compiled, shared, len(lines))
+            _check(rows, sid, f"bc_line:{line['name']}", not problem,
+                   f"{len(compiled.get(line['name'], ()))} of {total} external faces" + (f"; {problem}" if problem else ""))
     return pd.DataFrame(rows, columns=["subdomain_id", "check", "passed", "blocking", "detail"])
 
 
