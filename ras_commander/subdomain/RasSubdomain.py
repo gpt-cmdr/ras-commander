@@ -793,7 +793,9 @@ class RasSubdomain:
         """Run the children tier by tier, handing each outlet hydrograph downstream.
 
         Each tier is one :meth:`RasCmdr.compute_parallel` call in the working
-        project. Before a tier runs, the summed flow of each upstream child's
+        project. With ``max_workers=1`` the children run one after another in the
+        project itself through :meth:`RasCmdr.compute_plan`, without worker
+        folders. Before a tier runs, the summed flow of each upstream child's
         outlet BC line is written as the inline hydrograph of the matching inflow
         line (:meth:`RasUnsteady.set_boundary_inline_hydrograph`). Returns one row
         per subdomain: ``subdomain_id``, ``tier``, ``plan_number``, ``success``,

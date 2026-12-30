@@ -229,7 +229,9 @@ a divide with no ponded storage against it.
   an outlet or inflow line, the detail gives the number of split line faces
   that are missing and the number of extra faces.
 - **`compute_subdomains`** runs one tier at a time through
-  `RasCmdr.compute_parallel`. Before each tier, each upstream child's outlet
+  `RasCmdr.compute_parallel`. With `max_workers=1` the children run one after
+  another in the working project through `RasCmdr.compute_plan`, which also works
+  while other HEC-RAS runs are active on the machine. Before each tier, each upstream child's outlet
   flow is written into the matching inflow line downstream (schema
   `subdomain_compute_runs`).
 - **`compare_to_parent`** compares each child cell with the same parent cell
@@ -264,8 +266,9 @@ cells) was cut, preprocessed and run in 6.4.1, held at the parent's 15 s:
 |---|---|---|---|
 | 0.0005 / 0.017 / 0.083 / 1.15 | +2.1% | +2.0% | 0.9994 |
 
-Running in the parent's own version needs no mesh repair. HEC-RAS 6.6 rejects
-48 cells of the delivered mesh that have more than eight sides.
+HEC-RAS 6.6 also runs the delivered mesh without repair, as long as the `.g##`
+text file is newer than its HDF. Otherwise it builds the mesh again and rejects
+48 cells that have more than eight sides.
 
 ## Example notebook
 
