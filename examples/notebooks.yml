@@ -394,19 +394,30 @@ notebooks:
   executed_cells: 15
 - id: 117_monte_carlo_uncertainty
   filename: 117_monte_carlo_uncertainty.ipynb
-  title: Monte Carlo Preparation and Ensemble Workflow
+  title: Monte Carlo Uncertainty for a Dam-Breach Model
   series: 100
   series_name: Initialization & Execution
-  summary: Inspect a real model and generate parameter samples; retain an unexecuted ensemble recipe with
-    explicit convergence and failure-handling requirements.
+  summary: Run 100 breach and inflow samples and 30 roughness samples of a dam-breach model with fast-unsteady,
+    check the solver against HEC-RAS, test whether the samples suffice, and compare the spread of the
+    maximum water surface at points below the dam.
   tags:
   - sensitivity
-  difficulty: beginner
+  - execution
+  difficulty: advanced
   est_runtime: null
   data_project: null
   functions_used:
   - GeomLandCover.get_base_mannings_n
+  - GeomLandCover.replace_base_mannings_n
+  - HdfLandCover.get_classification_polygons
+  - HdfLandCover.get_landcover_raster_map
   - HdfMesh.get_mesh_cell_points
+  - HdfResultsBreach.get_breach_summary
+  - HdfResultsMesh.get_mesh_max_depth
+  - HdfResultsMesh.get_mesh_max_ws
+  - HdfStruc.get_structures
+  - RasCmdr.compute_plan
+  - RasEnsembleFields.collect_matrix
   - RasExamples.extract_project
   - RasMonteCarlo.convergence
   - RasMonteCarlo.exceedance_probabilities
@@ -424,10 +435,10 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  evidence_scope: Saved outputs demonstrate model inspection and sampling only; no hydraulic ensemble
-    or uncertainty estimate was computed.
-  code_cells: 16
-  executed_cells: 4
+  evidence_scope: Saved outputs hold 130 completed runs and two HEC-RAS comparisons. The input distributions
+    are demonstrations, so the spread is not an uncertainty estimate for this dam.
+  code_cells: 18
+  executed_cells: 18
 - id: 118_precompiled_unsteady_runs
   filename: 118_precompiled_unsteady_runs.ipynb
   title: Repeat an Unsteady Run from Compiled Inputs
