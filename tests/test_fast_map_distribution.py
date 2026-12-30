@@ -62,6 +62,6 @@ def test_mapping_engine_dependency_is_optional_and_platform_scoped():
     ):
         selected = [item for item in engines if item.marker.evaluate(dict(extra=extra, platform_system=system, platform_machine=machine))]
         assert bool(selected) is expected
-        assert all("0.23.0" in item.specifier and "0.23.9" in item.specifier
-                   and not any(v in item.specifier for v in ("0.21.9", "0.22.0", "0.22.5", "0.22.9", "0.24.0"))
+        assert all("0.26.0" in item.specifier and "0.26.9" in item.specifier
+                   and not any(v in item.specifier for v in ("0.22.9", "0.23.0", "0.23.9", "0.24.0", "0.25.2", "0.27.0"))
                    for item in selected)
