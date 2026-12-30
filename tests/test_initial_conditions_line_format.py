@@ -156,8 +156,8 @@ def test_written_starred_station_reads_back(examples, tmp_path):
     "header, method, kwargs, added",
     [
         (b"Use Restart=-1", "restart_file", {"restart_filename": "x.rst"}, [b"Restart Filename=x.rst"]),
-        (b"Use Restart= 0", "prior_ws", {"prior_ws_filename": "M.p01", "prior_ws_profile": "PF 1"},
-         [b"Prior WS Filename=M.p01", b"Prior WS Profile=PF 1"]),
+        (b"Use Restart= 0", "prior_ws", {"prior_ws_filename": "M.p01.hdf", "prior_ws_profile": "PF 1"},
+         [b"Use Prior WS=-1", b"Prior WS Filename=M.p01.hdf", b"Prior WS Profile=PF 1"]),
         (b"Program Version=6.60", "initial_flow_distribution", {}, [b"Use Restart=0"]),
     ],
 )
@@ -175,3 +175,68 @@ def test_ic_lines_added_after_an_unterminated_flag_stay_separate(tmp_path):
     assert path.read_bytes().splitlines() == [
         b"Flow Title=t", b"Use Restart= 0", b"Initial Storage Elev=Pool            ,5"
     ]
+
+
+# Runs of HEC-RAS 6.6 and 7.0.2 on a copy of Muncie, started through RAS Commander, showed how it
+# reads these records: "Use Prior WS" alone decides, the name is that of the result file, and an
+# empty profile stops the run ("IC Prior WS Profile not specified.").
+def _flow(tmp_path, text):
+    path = tmp_path / "M.u01"
+    path.write_text("Flow Title=t\n" + text + "Boundary Location=A\n")
+    return path
+
+
+def test_prior_water_surface_is_switched_on_for_hec_ras(tmp_path):
+    path = _flow(tmp_path, "Use Restart=-1\nRestart Filename=x.rst\n")
+    RasUnsteady.set_initial_flow_method(
+        path, "prior_ws", prior_ws_filename="M.p04.hdf", prior_ws_profile="02JAN1900 01:00:00"
+    )
+    assert path.read_text().splitlines()[:5] == [
+        "Flow Title=t", "Use Restart=0", "Use Prior WS=-1",
+        "Prior WS Filename=M.p04.hdf", "Prior WS Profile=02JAN1900 01:00:00",
+    ]
+    found = RasUnsteady.get_initial_flow_method(path)
+    assert found["method"] == "prior_ws" and found["use_prior_ws"] is True
+    assert (found["prior_ws_filename"], found["prior_ws_profile"]) == ("M.p04.hdf", "02JAN1900 01:00:00")
+
+
+@pytest.mark.parametrize("given, written", [
+    ("M.p04", "M.p04.hdf"), (r".\Old\M.P04", r".\Old\M.P04.hdf"), ("M.p04.hdf", "M.p04.hdf"),
+    ("other.hdf", "other.hdf"),
+])
+def test_a_plan_name_becomes_the_name_of_its_results(tmp_path, given, written):
+    path = _flow(tmp_path, "Use Restart= 0 \n")
+    RasUnsteady.set_initial_flow_method(path, "prior_ws", prior_ws_filename=given, prior_ws_profile="PF 1")
+    assert f"Prior WS Filename={written}\n" in path.read_text()
+
+
+@pytest.mark.parametrize("profile", [None, "", "  "])
+def test_prior_water_surface_needs_a_profile(tmp_path, profile):
+    path = _flow(tmp_path, "Use Restart= 0 \n")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="prior_ws_profile is required"):
+        RasUnsteady.set_initial_flow_method(
+            path, "prior_ws", prior_ws_filename="M.p04.hdf", prior_ws_profile=profile
+        )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("switch, method", [
+    ("", "none"), ("Use Prior WS= 0 \n", "none"), ("Use Prior WS=-1\n", "prior_ws"), ("Use Prior WS=1\n", "prior_ws"),
+])
+def test_the_switch_alone_decides_about_the_prior_water_surface(tmp_path, switch, method):
+    path = _flow(tmp_path, "Use Restart= 0 \n" + switch + "Prior WS Filename=M.p04.hdf\nPrior WS Profile=PF 1\n")
+    found = RasUnsteady.get_initial_flow_method(path)
+    assert found["method"] == method
+    assert found["prior_ws_filename"] == ("M.p04.hdf" if method == "prior_ws" else None)
+
+
+@pytest.mark.parametrize("method, kwargs", [
+    ("restart_file", {"restart_filename": "x.rst"}), ("initial_flow_distribution", {}), ("none", {}),
+])
+def test_another_method_switches_the_prior_water_surface_off(tmp_path, method, kwargs):
+    path = _flow(tmp_path, "Use Restart= 0 \nUse Prior WS=-1\nPrior WS Filename=M.p04.hdf\nPrior WS Profile=PF 1\n")
+    RasUnsteady.set_initial_flow_method(path, method, **kwargs)
+    text = path.read_text()
+    assert "Use Prior WS=0\n" in text and "Prior WS Filename" not in text
+    assert RasUnsteady.get_initial_flow_method(path)["method"] in (method, "none")

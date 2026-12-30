@@ -104,7 +104,7 @@ Initial Conditions Method Selection:
 - get_initial_flow_method() - Determine which IC method is active (restart_file, prior_ws, initial_flow_distribution, none)
 - set_initial_flow_method() - Set the IC method selection (restart_file, prior_ws, initial_flow_distribution, none)
 - get_prior_ws_filename() - Read Prior WS Filename and Profile from unsteady file
-- set_prior_ws_filename() - Write Prior WS Filename and Profile to unsteady file
+- set_prior_ws_filename() - Start from an earlier result: switch, result file and profile
 
 Initial Flow Distribution Table:
 - get_initial_conditions() - Read all IC entries (flow, storage, rrr) as DataFrame
@@ -3070,9 +3070,10 @@ class RasUnsteady:
 
         HEC-RAS uses implicit state to select the IC method:
         - ``Use Restart= -1`` or ``1`` → Restart File mode
-        - ``Use Restart= 0`` with ``Prior WS Filename=`` → Prior Water Surface mode
-        - ``Use Restart= 0`` with ``Initial Flow Loc=`` lines → Enter Initial Flow Distribution
-        - ``Use Restart= 0`` without IC lines → no IC configured (HEC-RAS uses zero flow)
+        - ``Use Prior WS=-1`` or ``1`` → Prior Water Surface mode. HEC-RAS ignores
+          ``Prior WS Filename=`` without this switch, even when the file is missing.
+        - neither, with ``Initial Flow Loc=`` lines → Enter Initial Flow Distribution
+        - neither, without IC lines → no IC configured (HEC-RAS uses zero flow)
 
         Parameters
         ----------
@@ -3088,8 +3089,9 @@ class RasUnsteady:
             - ``method`` (str): ``'restart_file'``, ``'prior_ws'``,
               ``'initial_flow_distribution'``, or ``'none'``
             - ``use_restart`` (bool): Parsed ``Use Restart`` flag
+            - ``use_prior_ws`` (bool): Parsed ``Use Prior WS`` flag
             - ``restart_filename`` (str or None): Restart filename when method is restart_file
-            - ``prior_ws_filename`` (str or None): Plan file when method is prior_ws
+            - ``prior_ws_filename`` (str or None): Result file when method is prior_ws
             - ``prior_ws_profile`` (str or None): Profile name when method is prior_ws
             - ``ic_count`` (int): Number of ``Initial Flow Loc`` / ``Initial Storage Elev`` /
               ``Initial RRR Elev`` lines present
@@ -3105,6 +3107,7 @@ class RasUnsteady:
                 unsteady_path = Path(resolved_path)
 
         raw_use_restart = None
+        use_prior_ws = False
         restart_filename = None
         prior_ws_filename = None
         prior_ws_profile = None
@@ -3117,6 +3120,8 @@ class RasUnsteady:
                         raw_use_restart = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and restart_filename is None:
                         restart_filename = line.split("=", 1)[1].strip()
+                    elif line.startswith("Use Prior WS="):
+                        use_prior_ws = line.split("=", 1)[1].strip().lower() in {"-1", "1", "true"}
                     elif line.startswith("Prior WS Filename="):
                         prior_ws_filename = line.split("=", 1)[1].strip()
                     elif line.startswith("Prior WS Profile="):
@@ -3138,7 +3143,7 @@ class RasUnsteady:
 
         if use_restart:
             method = "restart_file"
-        elif prior_ws_filename:
+        elif use_prior_ws:
             method = "prior_ws"
         elif ic_count > 0:
             method = "initial_flow_distribution"
@@ -3153,6 +3158,7 @@ class RasUnsteady:
         return {
             "method": method,
             "use_restart": use_restart,
+            "use_prior_ws": use_prior_ws,
             "restart_filename": restart_filename if use_restart else None,
             "prior_ws_filename": prior_ws_filename if method == "prior_ws" else None,
             "prior_ws_profile": prior_ws_profile if method == "prior_ws" else None,
@@ -3174,7 +3180,8 @@ class RasUnsteady:
         Set the Initial Conditions method selection in an unsteady flow file.
 
         Configures which IC approach HEC-RAS will use by writing the appropriate
-        ``Use Restart`` value and optionally adding or removing associated lines.
+        ``Use Restart`` and ``Use Prior WS`` values and optionally adding or
+        removing associated lines.
 
         Parameters
         ----------
@@ -3183,18 +3190,21 @@ class RasUnsteady:
         method : str
             One of:
             - ``'restart_file'`` — enable restart mode (requires *restart_filename*)
-            - ``'prior_ws'`` — use prior water surface profile (requires
-              *prior_ws_filename*; *prior_ws_profile* defaults to first profile)
+            - ``'prior_ws'`` — start from a water surface in an earlier result
+              (requires *prior_ws_filename* and *prior_ws_profile*)
             - ``'initial_flow_distribution'`` — disable restart; existing IC lines are kept
             - ``'none'`` — disable restart and remove all IC lines
         restart_filename : str, optional
             Required when *method* is ``'restart_file'``.
         prior_ws_filename : str, optional
-            Plan file path (e.g. ``'ProjectName.p01'``). Required when *method*
-            is ``'prior_ws'``.
+            Result file, relative to the project folder (e.g.
+            ``'ProjectName.p01.hdf'``). Required when *method* is ``'prior_ws'``.
+            HEC-RAS does not find a plan file here, so ``'ProjectName.p01'`` is
+            written as ``'ProjectName.p01.hdf'``.
         prior_ws_profile : str, optional
-            Profile name within the prior steady plan. Defaults to empty string
-            (HEC-RAS uses the first available profile).
+            Name of the profile or output time in that result, such as
+            ``'02JAN1900 01:00:00'``. Required when *method* is ``'prior_ws'``:
+            HEC-RAS does not run without it.
         ras_object : optional
             RAS project object. If None, uses the global ``ras`` object.
 
@@ -3212,6 +3222,15 @@ class RasUnsteady:
 
         if method == "prior_ws" and not prior_ws_filename:
             raise ValueError("prior_ws_filename is required when method is 'prior_ws'")
+
+        if method == "prior_ws":
+            if not (prior_ws_profile or "").strip():
+                raise ValueError(
+                    "prior_ws_profile is required when method is 'prior_ws': "
+                    "HEC-RAS stops with 'IC Prior WS Profile not specified.'"
+                )
+            if re.search(r"\.p\d{2,3}$", prior_ws_filename, re.IGNORECASE):
+                prior_ws_filename += ".hdf"
 
         ras_obj = ras_object or ras
         unsteady_path = Path(unsteady_file)
@@ -3241,6 +3260,11 @@ class RasUnsteady:
                 continue
             if line.startswith("Prior WS Profile="):
                 continue
+            if line.startswith("Use Prior WS="):
+                if method == "prior_ws":
+                    continue
+                if line.split("=", 1)[1].strip() != "0":
+                    line = "Use Prior WS=0\n"
             if method == "none" and (
                 line.startswith("Initial Flow Loc=")
                 or line.startswith("Initial Storage Elev=")
@@ -3273,9 +3297,11 @@ class RasUnsteady:
         if method == "restart_file":
             retained.insert(use_restart_idx + 1, f"Restart Filename={restart_filename}\n")
         elif method == "prior_ws":
-            profile = prior_ws_profile if prior_ws_profile is not None else ""
-            retained.insert(use_restart_idx + 1, f"Prior WS Filename={prior_ws_filename}\n")
-            retained.insert(use_restart_idx + 2, f"Prior WS Profile={profile}\n")
+            retained[use_restart_idx + 1:use_restart_idx + 1] = [
+                "Use Prior WS=-1\n",
+                f"Prior WS Filename={prior_ws_filename}\n",
+                f"Prior WS Profile={prior_ws_profile}\n",
+            ]
 
         _write_ras_text(
             unsteady_path, "".join(retained), encoding="utf-8", errors="replace"
@@ -3298,9 +3324,8 @@ class RasUnsteady:
         """
         Read Prior WS Filename and Profile from an unsteady flow file.
 
-        When HEC-RAS is configured to use a prior steady-state water surface
-        profile as initial conditions, the ``.u##`` file contains
-        ``Prior WS Filename=`` and ``Prior WS Profile=`` lines.
+        These lines can remain in the ``.u##`` file while the option is off.
+        ``use_prior_ws`` tells whether HEC-RAS reads the file.
 
         Parameters
         ----------
@@ -3313,9 +3338,10 @@ class RasUnsteady:
         -------
         dict
             Keys:
-            - ``prior_ws_filename`` (str or None): Plan file reference
-              (e.g. ``'ProjectName.p01'``)
-            - ``prior_ws_profile`` (str or None): Profile name within that plan
+            - ``use_prior_ws`` (bool): Whether the option is on
+            - ``prior_ws_filename`` (str or None): Result file reference
+              (e.g. ``'ProjectName.p01.hdf'``)
+            - ``prior_ws_profile`` (str or None): Profile name or output time in it
         """
         ras_obj = ras_object or ras
         ras_obj.check_initialized()
@@ -3327,13 +3353,16 @@ class RasUnsteady:
             if resolved_path:
                 unsteady_path = Path(resolved_path)
 
+        use_prior_ws = False
         prior_ws_filename = None
         prior_ws_profile = None
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
-                    if line.startswith("Prior WS Filename="):
+                    if line.startswith("Use Prior WS="):
+                        use_prior_ws = line.split("=", 1)[1].strip().lower() in {"-1", "1", "true"}
+                    elif line.startswith("Prior WS Filename="):
                         prior_ws_filename = line.split("=", 1)[1].strip()
                     elif line.startswith("Prior WS Profile="):
                         prior_ws_profile = line.split("=", 1)[1].strip()
@@ -3343,6 +3372,7 @@ class RasUnsteady:
             raise FileNotFoundError(f"Unsteady flow file not found: {unsteady_path}")
 
         return {
+            "use_prior_ws": use_prior_ws,
             "prior_ws_filename": prior_ws_filename or None,
             "prior_ws_profile": prior_ws_profile or None,
         }
@@ -3359,17 +3389,18 @@ class RasUnsteady:
         Write Prior WS Filename and Profile to an unsteady flow file.
 
         Convenience wrapper around ``set_initial_flow_method(method='prior_ws')``.
-        Sets the IC method to prior water surface and writes the plan file
-        reference and optional profile name.
+        Sets the IC method to prior water surface and writes the result file
+        and the profile in it.
 
         Parameters
         ----------
         unsteady_file : str or Path
             Path to unsteady flow file or unsteady number.
         prior_ws_filename : str
-            Plan file to use (e.g. ``'ProjectName.p01'``).
-        prior_ws_profile : str, optional
-            Profile name. Defaults to empty (HEC-RAS uses first profile).
+            Result file to start from (e.g. ``'ProjectName.p01.hdf'``).
+        prior_ws_profile : str
+            Profile name or output time in that result (e.g.
+            ``'02JAN1900 01:00:00'``). HEC-RAS does not run without it.
         ras_object : optional
             RAS project object. If None, uses the global ``ras`` object.
         """

@@ -9,6 +9,14 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Starting a run from an earlier result now works.** `RasUnsteady.set_prior_ws_filename()` and
+  `set_initial_flow_method("prior_ws")` wrote the file and the profile without `Use Prior WS=-1`, so
+  HEC-RAS ignored them and started as if they weren't there. They now switch the option on, write the
+  name of the result file (`Project.p01` becomes `Project.p01.hdf`), and refuse an empty profile,
+  which HEC-RAS doesn't accept. Another method switches the option off. `get_initial_flow_method()`
+  and `inspect_project_assets()` count the file as an input only while the option is on.
+  **Check older work:** a run set up with these functions before this fix didn't use the earlier
+  result. Checked with HEC-RAS 6.6 and 7.0.2.
 - **Optional 2D time series can be left out of result HDF files without repacking.**
   `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
   omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`
