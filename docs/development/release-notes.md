@@ -14,7 +14,9 @@ alone does not identify a development checkout.
   omitted files and per-plan blockers. Missing map layers and historical
   sources appear separately from computation and preparation blockers.
   The read-only planner keeps required prior results and flags unverified
-  prepared sets for preparation.
+  prepared sets for preparation. It checks spatial raster companions,
+  Mapper inputs for rebuilding 2D geometry, and active weather sources.
+  Required HDF files with external links or storage need review.
   See [Plan a project copy](../api/core.md#plan-a-project-copy) for the
   versioned JSON report and scope.
 

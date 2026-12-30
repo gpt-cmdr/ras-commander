@@ -52,7 +52,11 @@ sources and copy-relative destinations, `paths` with access classifications,
 `changes` with proposed replacements, and `omitted` items with reasons.
 Text line numbers start at 1. XML locations also include the element's byte
 offset in the UTF-8 encoding of the decoded document. XML values are decoded.
-An empty replacement removes a declaration or element. HDF locations use
+Path edits replace the recorded value. An empty `new` removes a whole
+declaration or XML element. A current-plan edit replaces the whole line.
+If that line is absent, `insert_before` gives the line number for insertion
+(after the first line). For a missing XML attribute, an empty `old` means
+to add the named attribute, for example `relativeToVRT="1"`. HDF locations use
 object paths, attribute names and zero-based value indices. Review the report
 before sharing it because it includes source paths.
 
@@ -73,8 +77,16 @@ reference. A result used for initial conditions counts as an input even with
 `results="none"`. Its spatial dependencies receive the same checks as other
 inputs. An unreadable optional result has an `inspection_warning`.
 
-The planner conservatively treats geometry layer references as preparation
-inputs. HEC describes the use of terrain and land cover when
+The planner follows spatial HDF references, including virtual dependencies.
+It checks terrain VRTs and their tiles, and companion TIFFs for land cover,
+infiltration, imperviousness, soils and bed material. A virtual classification
+without a raster map uses the rasters of its dependencies. If a 2D geometry
+lacks its geometry HDF, the planner requires Mapper terrain and checks the
+land cover layers listed in the project's `.rasmap` for preparation.
+In a short Muncie plan 03 run, HEC-RAS 6.6 rebuilt the geometry HDF with
+Mapper available. With both files absent, the run failed.
+
+HEC describes the use of terrain and land cover when
 [creating hydraulic property tables](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/6.0/development-of-a-2d-or-combined-1d-2d-model/creating-hydraulic-property-tables-for-2d-flow-areas).
 Whether HEC-RAS reopens each source for a particular run remains unverified.
 The planner also flags `ADH Filename` because its use at run time is
@@ -85,9 +97,12 @@ runs of HEC-RAS 6.6 and 7.0.2 without that switch, the results were the same
 with the file, without it and with the setting removed. With the switch on and
 the file missing, both versions stopped before computing.
 
-The planner reads selected HDF attributes and follows recognized text,
-RAS Mapper and VRT references. It does not validate hydraulic inputs, read
-DSS records or HDF datasets, or launch a solver. It excludes unverified
+The planner reads selected HDF attributes and dataset metadata and follows
+recognized text, RAS Mapper and VRT references. External HDF links and
+external dataset storage in required files block the plan. Imported rainfall
+values alone do not establish that the source raster can be omitted.
+The planner does not validate hydraulic inputs, read DSS records or HDF
+dataset values, or launch a solver. It excludes unverified
 prepared sets and flags every plan for preparation. Check `limitations`
 before using the inventory.
 

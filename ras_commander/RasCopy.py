@@ -15,6 +15,7 @@ from xml.parsers import expat
 import h5py
 import numpy as np
 
+from ._preprocess_inputs import _without_descriptions
 from ._ras_text import _split_ras_records
 from .Decorators import log_call
 from .fast_hdf import read_attr, reraise_required
@@ -52,16 +53,16 @@ _UNCERTAIN = "not known whether HEC-RAS reads it"
 # extension alone cannot establish what the program does with a reference.
 _RULES = [
     ("text", ("plan file", "geom file", "flow file", "unsteady file", "quasiunsteady file",
-              "quasi-steady file", "sediment file", "water quality file", "wq file"),
+              "quasi-steady file", "quasisteady file", "sediment file", "water quality file", "wq file"),
      "run", "The project and plan select the model inputs."),
     ("text", ("dss file", "dss filename", "gate dss file", "gate dss filename", "specific gage file"),
      "run", "Boundary and gate data are inputs. Plan and project DSS outputs must be writable."),
-    ("text", ("restart filename", "prior ws filename", "hotstart file", "prior plan file",
+    ("text", ("restart filename", "prior ws filename", "hotstart file", "sediment hotstart file", "prior plan file",
               "initial conditions file", "initial condition file", "ic file"),
      "run", "Initial conditions depend on the named state or earlier result."),
     ("text", ("output dss", "dss export filename", "gradation file name"),
      "run", "The computation can write these outputs."),
-    ("weather", ("gridded dss filename", "point dss filename", "gridded gdal filename"),
+    ("weather", ("gridded dss filename", "point dss filename", "gridded gdal filename", "point gdal filename"),
      "run", "Active meteorological forcing supplies the solver."),
     ("geometry", ("geom raster", "gis dtm", "gis stream layer", "gis cross section layer"),
      "history", "These GeoRAS records identify the sources of imported geometry."),
@@ -95,6 +96,9 @@ _LAYERS = {"landcover": "land cover", "terrain": "terrain", "infiltration": "inf
            "projection": "projection", "dss": "DSS"}
 
 
+_SPATIAL = {"terrain", "land cover", "infiltration", "impervious", "bed material", "soils"}
+
+
 def _kind(label, value):
     ext = Path(value).suffix.lower()
     if ext in (".prj", ".dss", ".shp"):
@@ -107,6 +111,8 @@ def _kind(label, value):
 
 def _decode(data):
     if b"\0" in data:
+        data = re.sub(rb"(?<=[,=])\0+(?=,|\r|\n|$)", b"", data)
+    if re.search(rb"[\x00-\x08\x0e-\x1f]", data):
         raise ValueError("binary or UTF-16 text")
     try:
         return data.decode("utf-8-sig")
@@ -116,15 +122,16 @@ def _decode(data):
 
 def _records(text):
     previous = ""
-    description = False
+    # The shared filter yields the original lines. Keep their source positions.
+    def numbered():
+        nonlocal n
+        for n, record in enumerate(_split_ras_records(text, keepends=False), 1):
+            yield record
+
+    n = 0
     numeric = re.compile(r"[\d .,E+\t-]*", re.I)
-    for n, line in enumerate(_split_ras_records(text, keepends=False), 1):
+    for line in _without_descriptions(numbered()):
         if numeric.fullmatch(line):
-            continue
-        if line.strip().lower() in ("begin description:", "end description:"):
-            description = line.strip().lower().startswith("begin")
-            continue
-        if description:
             continue
         key, sep, val = line.partition("=")
         if not sep:
@@ -139,15 +146,58 @@ def _records(text):
             key = variable.lower() + "|" + key.strip().lower()
             val = val.strip().strip('"')
         if val and (key.endswith(("file", "filename", "file name", "folder", "mode", "source",
-                                  "use restart", "use prior ws", "use dss", "gate name", "boundary location", "current plan"))
+                                  "read hdf5 sediment hotstart", "use restart", "use prior ws", "use dss",
+                                  "gate name", "boundary location", "current plan"))
                     or _PATH.search(val) or _BARE.fullmatch(val)):
             yield n, line, key, val
 
 
-def _text(text, role):
+def _weather_off(settings, variable, field=""):
+    modes = settings[variable + "|mode"]
+    if (variable == "precipitation" and settings["precipitation mode"] == {"disable"}
+            or variable.startswith("wind ") and settings["wind mode"] == {"no wind forces"}
+            or modes in ({"none"}, {"constant"}, {"disable"})):
+        return True
+    parts = field.split()
+    if len(parts) < 2 or parts[0] not in ("point", "gridded"):
+        return False
+    sources = settings[variable + "|" + parts[0] + " source"]
+    return (modes in ({"point"}, {"gridded"}) and parts[0] not in modes
+            or bool(sources) and all(s.split()[0] != parts[1] for s in sources))
+
+
+def _weather_errors(rows, settings):
+    for n, _, key, val in rows:
+        variable, _, field = key.partition("|")
+        if key in ("precipitation mode", "wind mode"):
+            variable = key.split()[0]
+            if val.lower() in ("disable", "no wind forces"):
+                continue
+            if any(k.startswith(variable) and k.endswith(("|mode", " filename")) for k in settings):
+                continue
+            yield dict(line=n, old="", detail=f"not understood ({variable} input)", needed_for="unknown")
+        elif field == "mode" and not _weather_off(settings, variable):
+            mode = val.lower()
+            prefix = variable + "|" + mode + " "
+            sources = {s.split()[0] for s in settings[prefix + "source"]}
+            if not sources:
+                sources = {s for s in ("dss", "gdal") if settings[prefix + s + " filename"]}
+            if (len(settings[key]) != 1 or mode not in ("point", "gridded")
+                    or len(sources) != 1 or not sources <= {"dss", "gdal"}):
+                yield dict(line=n, old="", detail=f"not understood ({variable} {mode} source)",
+                           needed_for="unknown")
+            else:
+                source, = sources
+                if not settings[prefix + source + " filename"]:
+                    yield dict(line=n, old="", detail=f"missing {variable} {mode} {source} filename")
+
+
+def _text(text, role, settings=None):
     """Keep switches local to each boundary, gate and weather variable."""
     rows = list(_records(text))
-    settings, switches = defaultdict(set), defaultdict(set)
+    if settings is None:
+        settings = defaultdict(set)
+    switches = defaultdict(set)
     groups = {}
     boundary = gate = 0
     for n, _, key, val in rows:
@@ -156,22 +206,20 @@ def _text(text, role):
         if key == "gate name":
             gate += 1
         groups[n] = boundary, gate
+        if key in ("dss filename", "gate dss filename"):
+            key = key.removesuffix("name")
         if key in ("use dss", "gate use dss", "gate dss file", "dss file"):
             switches[boundary, gate if key.startswith("gate") else None, key].add(val.lower())
         else:
             settings[key].add(val.lower())
     off = {"false", "0", "no"}
-    for switch, name in (("use restart", "Restart Filename"), ("use prior ws", "Prior WS Filename")):
+    for switch, name in (("use restart", "Restart Filename"), ("use prior ws", "Prior WS Filename"),
+                         ("read hdf5 sediment hotstart", "Sediment Hotstart File")):
         if settings[switch] - off and not settings[name.lower()]:
             n = next(n for n, _, k, _ in rows if k == switch)
             yield dict(line=n, old="", detail="missing " + name), "restart", _UNKNOWN
-    if "enable" in settings["precipitation mode"] and "gridded" in settings["precipitation|mode"]:
-        for source in settings["precipitation|gridded source"]:
-            prefix = "precipitation|gridded " + source.split()[0]
-            if not settings[prefix + " filename"] and not settings[prefix + " folder"]:
-                n = next(n for n, _, k, _ in rows if k == "precipitation|gridded source")
-                yield dict(line=n, old="", detail="cannot verify the active gridded precipitation source",
-                           needed_for="unknown"), "precipitation", _UNKNOWN
+    for issue in _weather_errors(rows, settings):
+        yield issue, "weather", _UNKNOWN
     inherited = {b for (b, g, k), values in switches.items()
                  if k == "gate use dss" and values - off and not switches.get((b, g, "gate dss file"))}
     for n, line, key, val in rows:
@@ -185,7 +233,7 @@ def _text(text, role):
         access, kind = "read", _kind(field, val)
         if key == "current plan" or (key.endswith(("dss path", "pathname")) and val.startswith("/") and val.endswith("/")):
             continue
-        if val.lower() in {"ft/s", "m/s", "kg/m3", "lb/ft3", "mm/hr", "in/hr"}:
+        if field.rpartition(" ")[2] in ("title", "identifier", "units"):
             continue
         if key.endswith(" file") and _SLOT.fullmatch(val):
             kind = _ROLES[val[0].lower()]
@@ -206,22 +254,23 @@ def _text(text, role):
             # this switch. With it, a missing file stops the computation.
             if key == "prior ws filename" and settings["use prior ws"] <= off:
                 access = _OFF
-            if key in ("dss file", "gate dss file"):
-                flags = switches[b, g if key.startswith("gate") else None, key.replace("dss file", "use dss")]
+            if (key == "sediment hotstart file" and settings["read hdf5 sediment hotstart"]
+                    and settings["read hdf5 sediment hotstart"] <= off):
+                access = _OFF
+            if key in ("dss file", "gate dss file", "dss filename", "gate dss filename"):
+                switch = key.removesuffix("name").replace("dss file", "use dss")
+                flags = switches[b, g if key.startswith("gate") else None, switch]
                 if flags and flags <= off and (key.startswith("gate") or b not in inherited):
                     access = _OFF
-            if variable:
-                modes, sources = settings[variable + "|mode"], settings[variable + "|gridded source"]
-                if variable == "precipitation" and settings["precipitation mode"] == {"disable"}:
-                    access = _OFF
-                if field.startswith("gridded ") and (modes == {"point"} or
-                        (modes == {"gridded"} and sources and all(
-                            not s.startswith(field.split()[1]) for s in sources))):
-                    access = _OFF
+            if variable and _weather_off(settings, variable, field):
+                access = _OFF
             if field.endswith("gdal folder") and access != _OFF:
                 access = _UNKNOWN
         elif key == "geom raster":
-            val = val.split(",", 1)[0]
+            val = re.sub(r"(?:,\s*[-+.\d]+)+$", "", val).strip('"')
+        elif ("hdf", key) in _PURPOSE and kind in _SPATIAL:
+            yield dict(line=n, old=val, key=key, rule=("hdf", key)), kind, access
+            continue
         elif key in ("gis dtm", "gis stream layer", "gis cross section layer", "dxf filename", "adh filename"):
             pass
         elif key.endswith((" filename", " file name")) or _PATH.search(val) or _BARE.fullmatch(val) or (
@@ -236,24 +285,45 @@ def _text(text, role):
 def _hdf(path):
     """Visit hard-linked objects once. Never read dataset payloads."""
     found = []
+    imported = False
 
     def visit(_, obj):
+        nonlocal imported
+        if isinstance(obj, h5py.Group):
+            # Inspect link metadata without opening the external file.
+            def external(raw, info):
+                if info.type == h5py.h5l.TYPE_EXTERNAL:
+                    return raw
+
+            name, _ = obj.id.links.iterate(external, info=True)
+            if name:
+                link = obj.get(name, getlink=True)
+                raise ValueError(f"external link {obj.name.rstrip('/')}/{name.decode()} to {link.filename}")
+        elif isinstance(obj, h5py.Dataset):
+            if obj.external:
+                raise ValueError(f"external storage {obj.name} in {obj.external[0][0]}")
+            if obj.name == "/Event Conditions/Meteorology/Precipitation/Imported Raster Data/Values" and obj.size:
+                imported = True
         for attr in obj.attrs:
             key = attr.lower()
             if not any(word in key for word in ("file", "virtual dependencies", "projection", "terrain",
                                                 "land cover", "infiltration", "impervious", "bed material")):
                 continue
             info = obj.attrs.get_id(attr)
-            if info.dtype.kind not in "OSU":
+            if info.shape is None or info.dtype.kind not in "OSU":
                 continue
             if info.get_storage_size() > 65536 or info.get_space().get_simple_extent_npoints() > 256:
                 raise ValueError(f"large attribute {obj.name} {attr}")
             for i, raw in enumerate(np.asarray(read_attr(obj, attr)).flat):
                 val = (_decode(raw) if isinstance(raw, bytes) else str(raw)).strip(" \0")
+                if key == "projection" and re.match(r"^\w+\s*[\[(]", val):
+                    continue
                 if not val or not (_PATH.search(val) or ("file" in key and _BARE.fullmatch(val))):
                     continue
                 loc = dict(object=obj.name, attribute=attr, index=i, old=val, rule=("hdf", key))
                 kind = _kind(key, val)
+                if key == "virtual dependencies" and val.lower().endswith(".hdf"):
+                    kind = "land cover"
                 if key in ("project filename", "project file name", "geometry filename", "plan filename", "flow filename"):
                     access = _OFF
                 elif ("hdf", key) in _PURPOSE:
@@ -268,7 +338,9 @@ def _hdf(path):
             raise ValueError("plan HDF has no local Results group")
         visit("", h)
         h.visititems(visit)
-    return found
+        virtual = ("Dependency Classifications" in h and "Virtual Dependencies" in h.attrs
+                   and "Raster Map" not in h)
+    return found, imported, virtual
 
 
 def _xml(text):
@@ -314,6 +386,8 @@ class _Inventory:
         self.used = set()
         self.context = {}
         self.missing = {}
+        self.rebuild = False
+        self.mapper = resolve(self.root, project.stem + ".rasmap")
 
     def place(self, path, kind):
         if path not in self.places:
@@ -334,7 +408,8 @@ class _Inventory:
                 dest = self.groups[group] / path.name
             if dest.as_posix().casefold() in self.reserved:
                 i = len(self.places)
-                while self.resolve(self.root, str(dest.parent / str(i))).exists():
+                while (self.resolve(self.root, str(dest.parent / str(i))).exists()
+                       or (dest.parent / str(i) / path.name).as_posix().casefold() in self.reserved):
                     i += 1
                 dest = dest.parent / str(i) / path.name
             self.reserved.add(dest.as_posix().casefold())
@@ -428,6 +503,11 @@ class _Inventory:
                 self.faults[parent].append(dict(row, reason="unsafe or unsupported file location"))
             self.omit(old, "unsafe or unsupported file location", **row)
             return
+        if access == "read" and not target.is_file():
+            if purpose in ("run", "prepare"):
+                self.links[parent].add(target)
+            self.missing_file(parent, row, target)
+            return
         dest = self.place(target, kind)
         row.update(destination=dest, source=str(target), kind=kind)
         if not shorthand and name == old:
@@ -439,11 +519,11 @@ class _Inventory:
         if purpose in ("run", "prepare"):
             self.links[parent].add(target)
         elif target not in self.files and (purpose == "map" or parent in self.context):
-            self.context[target] = purpose
-        if not target.is_file():
-            self.missing_file(parent, row, target)
-        else:
-            self.take(target, kind, dict(file=str(parent), **loc))
+            if parent == self.mapper and kind == "result" and self.full:
+                self.context[target] = "history"
+            else:
+                self.context[target] = purpose
+        self.take(target, kind, dict(file=str(parent), **loc))
         return target
 
     def sidecar(self, parent, name, kind, *, required=False, history=False):
@@ -457,7 +537,9 @@ class _Inventory:
                 self.links[parent].add(path)
             self.take(path, kind, dict(belongs_to=str(parent)))
         elif required:
-            self.missing_file(parent, dict(file=str(parent), old=name, needed_for="map"), path)
+            purpose = self.context.get(parent, "prepare" if kind in _SPATIAL else "map")
+            self.missing_file(parent, dict(file=str(parent), old=name, needed_for=purpose), path)
+        return path
 
     def take(self, path, kind, why):
         if path in self.files:
@@ -468,12 +550,33 @@ class _Inventory:
                                 size=path.stat().st_size, kind=kind, why=[why])
         try:
             if ext == ".hdf":
-                for loc, child, access in self.read(path, "hdf"):
+                refs, imported, virtual = self.read(path, "hdf")
+                flow = path.with_suffix("")
+                settings = self.read(flow, "weather") if kind == "flow HDF" else None
+                for loc, child, access in refs:
                     if loc["attribute"].lower() == "file" and child == "map layer":
                         child = kind
+                    if settings and loc["object"].startswith("/Event Conditions/Meteorology/"):
+                        variable = loc["object"].split("/")[3].lower()
+                        mode = settings[variable + "|mode"]
+                        field = loc["attribute"].lower()
+                        if len(mode) == 1:
+                            field = next(iter(mode)) + " " + field
+                        if _weather_off(settings, variable, field):
+                            access = _OFF
                     self.reference(path, loc, child, access)
-                if kind in ("terrain", "land cover"):
-                    self.sidecar(path, path.with_suffix(".vrt" if kind == "terrain" else ".tif").name, kind)
+                if kind in _SPATIAL:
+                    suffix = ".vrt" if kind == "terrain" else ".tif"
+                    # Virtual classifications derive pixels from their input rasters.
+                    self.sidecar(path, path.with_suffix(suffix).name, kind, required=not virtual or kind == "terrain")
+                if imported:
+                    for issue in self.faults[flow] + self.faults[path]:
+                        if (issue.get("key") == "precipitation|gridded gdal filename" or
+                                issue.get("object", "").endswith("/Precipitation") and
+                                issue.get("attribute", "").lower() == "gdal filename") and issue["reason"] == "already missing":
+                            issue["reason"] = "imported precipitation values present, source raster missing"
+                        if issue["reason"] == "missing precipitation gridded gdal filename":
+                            issue["reason"] = "imported precipitation values present, source raster filename missing"
             elif ext == ".shp":
                 for suffix in (".dbf", ".shx", ".prj", ".cpg", ".sbn", ".sbx", ".qix", ".shp.xml"):
                     self.sidecar(path, path.with_suffix(suffix).name, kind, required=suffix in (".dbf", ".shx"))
@@ -493,7 +596,12 @@ class _Inventory:
                     for ref in refs:
                         self.reference(path, *ref)
                 if ext.startswith((".g", ".u")):
-                    self.sidecar(path, path.name + ".hdf", kind + " HDF")
+                    companion = self.sidecar(path, path.name + ".hdf", kind + " HDF")
+                    if kind == "geometry" and not companion.is_file() and any(
+                            re.fullmatch(r"\s*Storage Area Is2D\s*=\s*(?:-?1|true)\s*", line, re.I)
+                            for line in _without_descriptions(_split_ras_records(text, keepends=False))):
+                        self.rebuild = True
+                        self.links[path].add(self.mapper)
         except (ValueError, OSError, RuntimeError, KeyError, expat.ExpatError) as exc:
             reraise_required(exc)
             if path in self.context:
@@ -516,7 +624,8 @@ class _Inventory:
             if slot and slot[1].lower() not in self.declared | self.used:
                 slot = None
             reason = None
-            if slot and slot[1].lower() not in self.used:
+            if (slot and slot[1].lower() not in self.used
+                    and self.resolve(path.parent, filename) not in self.files):
                 reason = "plan or component left out"
             elif (slot and slot[1].lower().startswith("p") and slot[2] and not self.full
                   and self.resolve(self.root, PureWindowsPath(filename).name) not in self.files):
@@ -537,8 +646,6 @@ class _Inventory:
                 if key == "text" and tag == "sourcefilename":
                     child = kind
                     rule = ("vrt", tag)
-                    if attrs.get("relativetovrt") == "0":
-                        self.changes.append(dict(file=str(path), **location, attribute="relativeToVRT", old="0", new="1"))
                 elif key == "text" and tag.endswith("folder"):
                     access = _OFF  # Mapper file picker history
                     rule = ("mapper", "folder")
@@ -550,7 +657,12 @@ class _Inventory:
                     access = _UNKNOWN
                 else:
                     continue
-                self.reference(path, dict(location, attribute=key, old=val, rule=rule), child, access)
+                if self.rebuild and path == self.mapper and key == "filename" and child in ("terrain", "land cover"):
+                    rule = ("hdf", child + " filename")
+                target = self.reference(path, dict(location, attribute=key, old=val, rule=rule), child, access)
+                if target and rule == ("vrt", "sourcefilename") and attrs.get("relativetovrt") != "1":
+                    self.changes.append(dict(file=str(path), **location, attribute="relativeToVRT",
+                                             old=attrs.get("relativetovrt", ""), new="1"))
 
     def prepared(self, number, plan):
         geom = next((f.suffix[2:] for f in self.links[plan] if f.suffix.lower().startswith(".g")), number)
@@ -568,7 +680,7 @@ class _Inventory:
             if part.suffix.lower().startswith(".c"):
                 continue
             try:
-                refs = (self.read(part, "hdf") if part.suffix.lower() == ".hdf"
+                refs = (self.read(part, "hdf")[0] if part.suffix.lower() == ".hdf"
                         else self.read(part, "prepared"))
                 for ref in refs:
                     self.reference(part, *ref, excluded=True)
@@ -595,10 +707,15 @@ class _Inventory:
                 path = self.resolve(self.root, project.stem + "." + token)
                 self.owners[path].add(token[1:])
         current = [(n, line, val) for n, line, key, val in rows if key == "current plan"]
-        for n, line, val in current or [(1, "", "")]:
+        for n, line, val in current or [(2, "", "")]:
             if val.lower() not in {"p" + num for num in self.plans}:
-                self.changes.append(dict(file=str(project), line=n, old=line, new="Current Plan=p" + next(iter(self.plans))))
+                edit = dict(file=str(project), line=n, old=line, new="Current Plan=p" + next(iter(self.plans)))
+                if not line:
+                    edit["insert_before"] = n
+                self.changes.append(edit)
         self.sidecar(project, project.stem + ".dss", "DSS")
+        # Inspect Mapper preparation inputs before optional result history.
+        self.sidecar(project, self.mapper.name, "Mapper")
         for number in self.plans:
             plan = self.resolve(self.root, project.stem + ".p" + number)
             self.prepared(number, plan)
@@ -609,7 +726,10 @@ class _Inventory:
                         self.sidecar(plan, result.name, "result", history=True)
                     else:
                         self.omit(result, "result left out")
-        self.sidecar(project, project.stem + ".rasmap", "Mapper")
+        if self.rebuild and not any(r["file"] == str(self.mapper) and r["kind"] == "terrain"
+                                    and r["needed_for"] == "prepare" for r in self.paths):
+            self.faults[self.mapper].append(dict(file=str(self.mapper), needed_for="prepare",
+                                                 reason="missing Mapper terrain for 2D geometry preparation"))
         for row in self.paths:
             if row["access"] == "written" and "source" in row:
                 existing = self.files.get(Path(row["source"]))
@@ -709,6 +829,13 @@ class RasCopy:
                 return _hdf(path)
             if role == "text":
                 return _decode(path.read_bytes())
+            if role == "weather":
+                return read(path, "flow records")[1]
+            if role == "flow":
+                return read(path, "flow records")[0]
+            if role == "flow records":
+                settings = defaultdict(set)
+                return list(_text(read(path, "text"), "flow", settings)), settings
             return list(_text(read(path, "text"), role))
 
         @cache
@@ -736,8 +863,15 @@ class RasCopy:
 
         project = Path(str(project).replace("\\", "/")).resolve()
         candidates = project.iterdir() if project.is_dir() else [project]
-        projects = [p for p in candidates if p.suffix.lower() == ".prj" and p.is_file()
-                    and re.search(r"(?im)^Plan File\s*=", read(p, "text"))]
+        projects = []
+        for p in candidates:
+            if p.suffix.lower() == ".prj" and p.is_file():
+                try:
+                    if re.search(r"(?im)^Plan File\s*=", read(p, "text")):
+                        projects.append(p)
+                except ValueError:
+                    if p == project:
+                        raise
         if len(projects) != 1:
             raise ValueError("Specify one HEC-RAS project with Plan File entries")
         project = projects[0]
@@ -759,4 +893,4 @@ class RasCopy:
         return CopyPlan(list(chosen.files.values()), chosen.changes, chosen.paths, chosen.plans,
                         chosen.omitted, sizes, "Every plan can be run" if ready else "Can't be run as it is",
                         results, ["Prepared sets and Desktop records are unverified. Prepare all plans again.",
-                                  "HDF datasets, DSS records and stored map caches are not inspected."])
+                                  "HDF dataset values, DSS records and stored map caches are not inspected."])
