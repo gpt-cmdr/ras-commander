@@ -325,10 +325,11 @@ def _missing_preprocess_inputs(
     lines = _input_lines(flow_path)
     records = list(_file_records(lines))
     settings = dict(records)
-    if settings.get("use prior ws", "").casefold() in _ENABLED:
-        add_reference(flow_path, "Prior WS Filename", settings.get("prior ws filename", ""))
+    # HEC-RAS takes the restart file when both are on.
     if settings.get("use restart", "").casefold() in _ENABLED:
         add_reference(flow_path, "Restart Filename", settings.get("restart filename", ""))
+    elif settings.get("use prior ws", "").casefold() in _ENABLED:
+        add_reference(flow_path, "Prior WS Filename", settings.get("prior ws filename", ""))
 
     for label, value, directory in _gridded_precipitation_inputs(records):
         add_reference(flow_path, label, value, directory=directory)
