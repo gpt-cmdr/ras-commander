@@ -14,10 +14,12 @@ alone does not identify a development checkout.
   omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`
   copies the file via a working copy and a single `H5Ocopy` so every retained name,
   hard-link identity, datatype, dataspace, attribute, creation property, comment, and
-  raw stored chunk or byte sequence stays equal to the original, records the omissions in
-  the root attribute `RAS Commander Left Out`, and runs an independent check
-  (`_hdf_leave_out_check.py`) before publishing `<output>.partial` without overwriting an
-  existing file. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
+  raw stored chunk or byte sequence stays equal to the original, except for two storage
+  hints of the root group that h5py can't read. It records the omissions in the root
+  attribute `RAS Commander Left Out`, runs an independent check
+  (`_hdf_leave_out_check.py`), and gives exactly the checked bytes their name without
+  overwriting an existing file. Writing works on Windows only; planning and checking work
+  everywhere. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
   marked `unproven` pending five-model RAS Mapper map comparisons; pass
   `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
   (variable-length types, references, external/virtual storage, non-hard links, link

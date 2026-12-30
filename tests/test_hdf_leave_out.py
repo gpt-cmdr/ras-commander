@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import ctypes
-import errno
 import json
 import os
 import stat
@@ -38,6 +37,16 @@ GEOM_2D = "Geometry/2D Flow Areas"
 T = 12
 CELLS = 20
 FACES = 35
+
+
+_really_leave_out = engine.leave_out
+
+
+@pytest.fixture(autouse=True)
+def _writing_needs_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Elsewhere a test runs until it writes."""
+    if os.name != "nt":
+        monkeypatch.setattr(engine, "leave_out", lambda *_, **__: pytest.skip("writes on Windows only"))
 
 
 def _write_fixed_str_attr(
@@ -587,13 +596,13 @@ def test_existing_output_and_race_before_publish_never_overwrite(
 
     # Also test output appearing right before publish!
     out.unlink()
-    orig_publish = engine._publish_exclusive
+    orig_rename = engine._rename
 
-    def _race_publish(partial: Path, target: Path) -> None:
+    def _race_rename(handle: int, target: Path) -> None:
         target.write_bytes(b"appeared-mid-run")
-        orig_publish(partial, target)
+        orig_rename(handle, target)
 
-    monkeypatch.setattr(engine, "_publish_exclusive", _race_publish)
+    monkeypatch.setattr(engine, "_rename", _race_rename)
     with pytest.raises(engine.HdfLeaveOutError) as exc2:
         engine.leave_out(src, out, allow_unproven=True)
     assert exc2.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
@@ -1175,7 +1184,6 @@ def test_standalone_cli_writer_and_independent_checker(tmp_path: Path) -> None:
     """Both writer and independent checker run as standalone scripts."""
     src = _make_ras_hdf(tmp_path / "cli_src.hdf")
     out = tmp_path / "cli_out.hdf"
-    man = tmp_path / "cli_man.json"
     writer_py = Path(engine.__file__).resolve()
     checker_py = Path(checker.__file__).resolve()
 
@@ -1189,29 +1197,22 @@ def test_standalone_cli_writer_and_independent_checker(tmp_path: Path) -> None:
 
     # Without --allow-unproven -> exit 1
     p_ref = subprocess.run(
-        [sys.executable, str(writer_py), str(src), str(out), "--manifest", str(man)],
+        [sys.executable, str(writer_py), str(src), str(out)],
         capture_output=True, text=True, check=False, timeout=30,
     )
     assert p_ref.returncode == 1
-    assert json.loads(man.read_text(encoding="utf-8"))["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
-
-    # Reusing an existing manifest path is refused with exit 2 (never overwrites)
-    p_dup_man = subprocess.run(
-        [sys.executable, str(writer_py), str(src), str(out), "--manifest", str(man), "--allow-unproven"],
-        capture_output=True, text=True, check=False, timeout=30,
-    )
-    assert p_dup_man.returncode == 2
-    assert "HDF_SLIM_OUTPUT_EXISTS" in p_dup_man.stderr
+    assert json.loads(p_ref.stdout)["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
+    assert "HDF_SLIM_UNPROVEN_VERSION" in p_ref.stderr
     assert not out.exists()
 
-    # With --allow-unproven and a fresh manifest path -> exit 0
-    man_ok = tmp_path / "cli_man_ok.json"
-    p_ok = subprocess.run(
-        [sys.executable, str(writer_py), str(src), str(out), "--manifest", str(man_ok), "--allow-unproven"],
-        capture_output=True, text=True, check=False, timeout=30,
-    )
-    assert p_ok.returncode == 0
-    assert json.loads(man_ok.read_text(encoding="utf-8"))["reason_code"] == "HDF_SLIM_VERIFIED"
+    # With --allow-unproven -> exit 0, and again -> exit 2 (never overwrites)
+    for wanted, reason in [(0, "HDF_SLIM_VERIFIED"), (2, "HDF_SLIM_OUTPUT_EXISTS")]:
+        p_ok = subprocess.run(
+            [sys.executable, str(writer_py), str(src), str(out), "--allow-unproven"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert p_ok.returncode == wanted
+        assert json.loads(p_ok.stdout)["reason_code"] == reason
 
     # Independent checker standalone -> exit 0
     p_chk = subprocess.run(
@@ -1275,9 +1276,11 @@ def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
         HdfSlim.leave_out(src, out)
     assert exc.value.reason_code == "HDF_SLIM_UNPROVEN_VERSION"
 
-    res = HdfSlim.leave_out(src, out, manifest_path=man, allow_unproven=True)
+    res = HdfSlim.leave_out(src, out, allow_unproven=True)
     assert res["status"] == "completed"
-    assert man.is_file()
+    assert res["left_behind"] == []
+    HdfSlim.write_manifest(man, res)
+    assert json.loads(man.read_text(encoding="utf-8")) == res
     assert checker.check(src, out) == []
 
 
@@ -1297,7 +1300,7 @@ def _hdf5_c_lib() -> ctypes.CDLL:
     pytest.skip("HDF5 shared library not found beside h5py")
 
 
-def test_finding1_unsafe_output_and_manifest_names_refused(tmp_path: Path) -> None:
+def test_finding1_unsafe_output_names_refused(tmp_path: Path) -> None:
     """Finding 1: names ending in dot/space or containing ':' after drive are refused."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
     existing = tmp_path / "slim.hdf"
@@ -1308,40 +1311,6 @@ def test_finding1_unsafe_output_and_manifest_names_refused(tmp_path: Path) -> No
             engine.leave_out(src, tmp_path / bad_name, allow_unproven=True)
         assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", bad_name
         assert existing.read_bytes() == b"precious-existing-hdf"
-
-    out = tmp_path / "real_out.hdf"
-    for bad_man in ("slim.hdf.", "slim.hdf ", "slim.hdf::$DATA"):
-        with pytest.raises(engine.HdfLeaveOutError) as exc:
-            engine.leave_out(src, out, manifest_path=tmp_path / bad_man, allow_unproven=True)
-        assert exc.value.reason_code == "HDF_SLIM_INPUT_INVALID", bad_man
-        assert existing.read_bytes() == b"precious-existing-hdf"
-        assert not out.exists()
-
-
-def test_finding1_manifest_hard_link_race_cannot_truncate_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Finding 1: a hard link to source appearing at manifest_path mid-run must not truncate source."""
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    before_sha = engine.sha256_file(src)
-    out = tmp_path / "out.hdf"
-    man = tmp_path / "race_man.json"
-
-    orig_check = engine._run_independent_check
-
-    def _inject_hardlink(*args: Any, **kwargs: Any) -> Any:
-        result = orig_check(*args, **kwargs)
-        os.link(src, man)
-        return result
-
-    monkeypatch.setattr(engine, "_run_independent_check", _inject_hardlink)
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
-    assert engine.sha256_file(src) == before_sha
-    assert not out.exists()
-    assert not out.with_name(out.name + ".partial").exists()
-    assert not man.with_name(man.name + ".partial").exists()
 
 
 def test_finding2_changed_fill_value_for_i24_array_opaque_and_fixed_text_caught(tmp_path: Path) -> None:
@@ -1568,99 +1537,41 @@ def test_finding6_strict_release_version_and_bool_allow_unproven(tmp_path: Path)
         assert not (tmp_path / "out_flag.hdf").exists()
 
 
-def test_publish_with_a_hard_link_as_on_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without a rename that keeps existing files: the output is whole or not there, also when unlink fails."""
-    monkeypatch.setattr(engine, "_RENAME_KEEPS_EXISTING", False)
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    folder = tmp_path / "out"
-    folder.mkdir()
-    out, man = folder / "out.hdf", folder / "out.json"
-    real, refused = os.unlink, []
-
-    def _refuse_once(path: Any, *args: Any, **kwargs: Any) -> None:
-        if str(path).endswith("out.hdf.partial") and not refused:
-            refused.append(path)
-            raise PermissionError(13, "in use")
-        real(path, *args, **kwargs)
-
-    monkeypatch.setattr(engine.os, "unlink", _refuse_once)
-    with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
-    assert exc.value.reason_code == "HDF_SLIM_IO_ERROR"
-    assert refused and list(folder.iterdir()) == []
-
-    engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
-    assert sorted(p.name for p in folder.iterdir()) == ["out.hdf", "out.json"]
-    assert checker.check(src, out) == []
-    partial = folder / "other.partial"
-    partial.write_text("new", encoding="utf-8")
-    with pytest.raises(FileExistsError):
-        engine._publish_exclusive(partial, out)
-    assert checker.check(src, out) == []
-
-
-def test_finding7_unwritable_manifest_publishes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Finding 7: if manifest cannot be written (existing read-only or write OSError), nothing is published."""
-    src = _make_ras_hdf(tmp_path / "src.hdf")
-    out = tmp_path / "out.hdf"
-    man = tmp_path / "readonly_man.json"
-    man.write_text("keep", encoding="utf-8")
-    os.chmod(man, stat.S_IREAD)
-    try:
-        with pytest.raises(engine.HdfLeaveOutError) as exc:
-            engine.leave_out(src, out, manifest_path=man, allow_unproven=True)
-        assert exc.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
-        assert not out.exists()
-        assert not out.with_name(out.name + ".partial").exists()
-        assert not out.with_name(out.name + ".working").exists()
-        assert man.read_text(encoding="utf-8") == "keep"
-    finally:
-        os.chmod(man, stat.S_IREAD | stat.S_IWRITE)
-
-    # Also test manifest write OSError when manifest_path does not exist yet -> HDF is NOT published
-    out2 = tmp_path / "out2.hdf"
-    man2 = tmp_path / "fail_write_man.json"
-
-    def _fail_write_manifest(path: Path, data: bytes, label: str) -> None:
-        raise PermissionError("simulated unwritable manifest")
-
-    monkeypatch.setattr(engine, "_write_exclusive_bytes", _fail_write_manifest)
-    with pytest.raises(engine.HdfLeaveOutError) as exc2:
-        engine.leave_out(src, out2, manifest_path=man2, allow_unproven=True)
-    assert exc2.value.reason_code == "HDF_SLIM_IO_ERROR"
-    assert not out2.exists()
-    assert not man2.exists()
-    assert not out2.with_name(out2.name + ".partial").exists()
-    assert not out2.with_name(out2.name + ".working").exists()
-
-
 def test_finding7_interrupt_right_after_partial_claim_and_after_real_publish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Finding 7: interrupt right after partial claim deletes partial; after real publish keeps output."""
     src = _make_ras_hdf(tmp_path / "src.hdf")
 
     # 1. Interrupt immediately after claiming <output>.partial
     out1 = tmp_path / "out1.hdf"
-    orig_claim = engine._claim_exclusive_file
-    calls = {"n": 0}
+    orig_create = engine._Held.create
 
-    def _interrupt_after_first_claim(path: Path, label: str, **kwargs: Any) -> Any:
-        claim = orig_claim(path, label, **kwargs)
-        calls["n"] += 1
-        if calls["n"] == 1:
-            assert path.exists()
-            raise KeyboardInterrupt("interrupt right after partial claim")
-        return claim
+    def _interrupt_after_create(self: Any) -> None:
+        orig_create(self)
+        assert self.path.exists()
+        raise KeyboardInterrupt("interrupt right after partial claim")
 
-    monkeypatch.setattr(engine, "_claim_exclusive_file", _interrupt_after_first_claim)
+    monkeypatch.setattr(engine._Held, "create", _interrupt_after_create)
     with pytest.raises(KeyboardInterrupt):
         engine.leave_out(src, out1, allow_unproven=True)
-    assert not out1.exists()
-    assert not out1.with_name(out1.name + ".partial").exists()
-    monkeypatch.setattr(engine, "_claim_exclusive_file", orig_claim)
+    assert not list(tmp_path.glob("out1.hdf*"))
+
+    # Even before it was noted which file that is
+    monkeypatch.setattr(engine._Held, "create", orig_create)
+    orig_look, looks = engine._Held._look, []
+
+    def _interrupt_first_look(self: Any) -> Any:
+        looks.append(self)
+        if len(looks) == 1:
+            raise KeyboardInterrupt("interrupt before the first look")
+        return orig_look(self)
+
+    monkeypatch.setattr(engine._Held, "_look", _interrupt_first_look)
+    with pytest.raises(KeyboardInterrupt):
+        engine.leave_out(src, out1, allow_unproven=True)
+    assert not list(tmp_path.glob("out1.hdf*"))
+    monkeypatch.setattr(engine._Held, "_look", orig_look)
 
     # 2. Interrupt right after real _copy_to_working (not instead of it)
     out2 = tmp_path / "out2.hdf"
@@ -1679,23 +1590,19 @@ def test_finding7_interrupt_right_after_partial_claim_and_after_real_publish(
     assert not out2.with_name(out2.name + ".working").exists()
     monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
 
-    # 3. Interrupt right after real _publish_exclusive rename -> finished checked file kept and reported
+    # 3. Interrupt right after the rename: the finished, checked file is there and nothing else
     out3 = tmp_path / "out3.hdf"
-    orig_pub = engine._publish_exclusive
+    orig_rename = engine._rename
 
-    def _interrupt_after_real_publish(partial: Path, target: Path) -> None:
-        orig_pub(partial, target)
-        assert target.is_file()
-        raise KeyboardInterrupt("interrupt after real publish")
+    def _interrupt_after_real_rename(handle: int, target: Path) -> None:
+        orig_rename(handle, target)
+        raise KeyboardInterrupt("interrupt after real rename")
 
-    monkeypatch.setattr(engine, "_publish_exclusive", _interrupt_after_real_publish)
+    monkeypatch.setattr(engine, "_rename", _interrupt_after_real_rename)
     with pytest.raises(KeyboardInterrupt):
         engine.leave_out(src, out3, allow_unproven=True)
-    err_text = capsys.readouterr().err
-    assert out3.is_file()
-    assert not out3.with_name(out3.name + ".partial").exists()
+    assert [f.name for f in tmp_path.glob("out3.hdf*")] == ["out3.hdf"]
     assert checker.check(src, out3) == []
-    assert out3.name in err_text and "kept" in err_text.lower()
 
 
 def test_finding8_dedicated_single_property_checks_in_checker(tmp_path: Path) -> None:
@@ -1908,7 +1815,7 @@ def test_finding9_malformed_inputs_return_coded_refusals_in_plan_and_leave_out(t
 
 
 def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sibling edge cases: len-1 Location, reserved names, non-bool hash_source, partial tamper, rollback."""
+    """Sibling edge cases: len-1 Location, reserved names, non-bool hash_source, partial tamper."""
     # 1. Location as 1D length-1 fixed string is accepted (per HdfResultsMesh.py); length-2 is refused
     def _loc_len1(h: h5py.File) -> None:
         ds_id = h[f"{SERIES_ROOT}/Area A/Face Water Surface"].id
@@ -1950,8 +1857,7 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
         engine.leave_out(src, tmp_path / "hs.hdf", allow_unproven=True, hash_source="False")  # type: ignore[arg-type]
     assert e_hs.value.reason_code == "HDF_SLIM_INPUT_INVALID"
 
-    # 3. Partial modified during independent check (non-Windows path) -> refused with HDF_SLIM_VERIFY_FAILED
-    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False)
+    # 3. Partial modified during independent check -> refused with HDF_SLIM_VERIFY_FAILED
     orig_chk = engine._run_independent_check
 
     def _tamper_partial(s: Path, p: Path, tp: Any) -> list[str]:
@@ -1967,27 +1873,6 @@ def test_sibling_edge_cases_from_audit(tmp_path: Path, monkeypatch: pytest.Monke
     assert e_tp.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
     assert not out_tp.exists()
     assert not out_tp.with_name(out_tp.name + ".partial").exists()
-    monkeypatch.setattr(engine, "_run_independent_check", orig_chk)
-    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", os.name == "nt")
-
-    # 4. Manifest published then HDF publish hits FileExistsError -> manifest rolled back too
-    out_rb = tmp_path / "rb_out.hdf"
-    man_rb = tmp_path / "rb_man.json"
-    orig_pub = engine._publish_exclusive
-
-    def _race_second_publish(partial: Path, target: Path) -> None:
-        if target == out_rb:
-            out_rb.write_bytes(b"raced")
-        orig_pub(partial, target)
-
-    monkeypatch.setattr(engine, "_publish_exclusive", _race_second_publish)
-    with pytest.raises(engine.HdfLeaveOutError) as e_rb:
-        engine.leave_out(src, out_rb, manifest_path=man_rb, allow_unproven=True)
-    assert e_rb.value.reason_code == "HDF_SLIM_OUTPUT_EXISTS"
-    assert out_rb.read_bytes() == b"raced"
-    assert not man_rb.exists()
-    assert not out_rb.with_name(out_rb.name + ".partial").exists()
-    assert not man_rb.with_name(man_rb.name + ".partial").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -2070,11 +1955,18 @@ def test_r3_temp_file_substitution_blocked_on_windows_for_partial_and_working(
     assert checker.check(src2, out2) == []
 
 
-def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cleanup(
+def test_r3_identity_check_refuses_substituted_temp_and_protects_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Point 1 (non-Windows path): identity check catches swapped .partial/.working and cleanup skips foreign files."""
-    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False, raising=False)
+    """Point 1: if a path leads to another file after all, it is neither written, published nor deleted."""
+    held: dict[Path, Any] = {}
+    orig_create = engine._Held.create
+
+    def _create(self: Any) -> None:
+        orig_create(self)
+        held[self.path] = self
+
+    monkeypatch.setattr(engine._Held, "create", _create)
 
     # A. Substitute .partial during _copy_to_working -> refused before ACC_TRUNC; src untouched; foreign partial NOT unlinked
     src_a = _make_ras_hdf(tmp_path / "src_a.hdf")
@@ -2088,6 +1980,7 @@ def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cle
         done = threading.Event()
 
         def _attacker() -> None:
+            held[partial_a].release()
             partial_a.unlink()
             os.link(src_a, partial_a)
             done.set()
@@ -2119,6 +2012,7 @@ def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cle
         done = threading.Event()
 
         def _attacker() -> None:
+            held[work_b].release()
             work_b.unlink()
             os.link(src_b, work_b)
             done.set()
@@ -2151,6 +2045,7 @@ def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cle
         st = os.stat(partial_c)
         decoy_c.write_bytes(b"\x00" * st.st_size)
         os.utime(decoy_c, ns=(st.st_atime_ns, st.st_mtime_ns))
+        held[partial_c].release()
         partial_c.unlink()
         os.link(decoy_c, partial_c)
         return res
@@ -2162,15 +2057,31 @@ def test_r3_non_windows_identity_check_refuses_substituted_temp_and_protects_cle
     assert not out_c.exists()
     assert partial_c.exists() and partial_c.samefile(decoy_c)
     partial_c.unlink()
+    monkeypatch.setattr(engine, "_run_independent_check", orig_chk)
+
+    # D. The same in the moment between the two locks -> its bytes are not the checked ones
+    orig_release = engine._Held.release
+    swapped: list[Path] = []
+
+    def _swap_after_release(self: Any) -> None:
+        orig_release(self)
+        if self.path == partial_c and not swapped:
+            partial_c.unlink()
+            os.link(decoy_c, partial_c)
+            swapped.append(partial_c)
+
+    monkeypatch.setattr(engine._Held, "release", _swap_after_release)
+    with pytest.raises(engine.HdfLeaveOutError) as exc_d:
+        engine.leave_out(src_c, out_c, allow_unproven=True)
+    assert exc_d.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert swapped and not out_c.exists()
+    assert partial_c.exists() and partial_c.samefile(decoy_c)
 
 
-def test_r3_partial_modification_after_check_with_restored_mtime_blocked(
+def test_r3_partial_modification_after_check_with_restored_mtime_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Point 2 (Windows): second thread cannot modify .partial in-place after check even with mtime restore."""
-    if os.name != "nt":
-        pytest.skip("Windows read-only guard test")
-
+    """Point 2: a .partial that was modified in-place after the check is not published, whatever its mtime."""
     src = _make_ras_hdf(tmp_path / "src_freeze.hdf")
     out = tmp_path / "out_freeze.hdf"
     partial = out.with_name(out.name + ".partial")
@@ -2202,11 +2113,114 @@ def test_r3_partial_modification_after_check_with_restored_mtime_blocked(
         return findings
 
     monkeypatch.setattr(engine, "_run_independent_check", _tamper_after_check)
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src, out, allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert attack_err[0] is None
+    assert not list(tmp_path.glob("out_freeze.hdf*"))
+
+
+def test_nobody_can_touch_the_file_once_its_bytes_are_known_to_be_the_checked_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    # A name with letters outside of the first 65,536
+    out = tmp_path / "Größe 雨 \U0001f600.hdf"
+    partial = out.with_name(out.name + ".partial")
+    orig_rename = engine._rename
+    refused = []
+
+    def _attack_then_rename(handle: int, target: Path) -> None:
+        everybody_may, write, there = 7, 0x40000000, 3
+        for attack in (
+            lambda: open(partial, "r+b"),
+            lambda: engine._winapi.CreateFile(str(partial), write, everybody_may, 0, there, 0, 0),
+            lambda: os.unlink(partial),
+            lambda: os.rename(partial, tmp_path / "elsewhere"),
+            lambda: os.replace(src, partial),
+        ):
+            with pytest.raises(PermissionError):
+                attack()
+            refused.append(attack)
+        orig_rename(handle, target)
+
+    monkeypatch.setattr(engine, "_rename", _attack_then_rename)
     res = engine.leave_out(src, out, allow_unproven=True)
-    assert res["status"] == "completed"
-    assert isinstance(attack_err[0], PermissionError), f"expected PermissionError blocking post-check write, got {attack_err[0]!r}"
+    assert len(refused) == 5
     assert checker.check(src, out) == []
     assert engine.sha256_file(out) == res["output"]["sha256"]
+    assert sorted(f.name for f in tmp_path.iterdir()) == sorted([src.name, out.name])
+
+
+def test_a_program_that_holds_a_temporary_file_is_waited_for_and_then_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    monkeypatch.setattr(engine, "_PAUSE_SECONDS", 0.05)
+    orig_check = engine._run_independent_check
+    orig_unlink = engine._unlink_listed_series
+    held: list[Any] = []
+
+    def _hold(after: Any, name: str, mode: str) -> Any:
+        def hooked(*args: Any, **kwargs: Any) -> Any:
+            result = after(*args, **kwargs)
+            held.append(open(tmp_path / name, mode))
+            return result
+
+        return hooked
+
+    # For a moment: nobody notices
+    monkeypatch.setattr(engine, "_unlink_listed_series", _hold(orig_unlink, "one.hdf.working", "rb"))
+    threading.Timer(0.6, lambda: held[0].close()).start()
+    assert engine.leave_out(src, tmp_path / "one.hdf", allow_unproven=True)["left_behind"] == []
+    assert not (tmp_path / "one.hdf.working").exists()
+    monkeypatch.setattr(engine, "_unlink_listed_series", orig_unlink)
+    monkeypatch.setattr(engine, "_run_independent_check", _hold(orig_check, "again.hdf.partial", "rb"))
+    threading.Timer(0.6, lambda: held[1].close()).start()
+    assert engine.leave_out(src, tmp_path / "again.hdf", allow_unproven=True)["left_behind"] == []
+    assert not (tmp_path / "again.hdf.partial").exists()
+    monkeypatch.setattr(engine, "_run_independent_check", orig_check)
+
+    # For good: the output is right, and what is left is said
+    monkeypatch.setattr(engine, "_TRIES", 2)
+    monkeypatch.setattr(engine, "_unlink_listed_series", _hold(orig_unlink, "two.hdf.working", "rb"))
+    res = engine.leave_out(src, tmp_path / "two.hdf", allow_unproven=True)
+    assert (res["status"], res["left_behind"]) == ("completed", ["two.hdf.working"])
+    assert checker.check(src, tmp_path / "two.hdf") == []
+    assert "two.hdf.working could not be deleted" in caplog.text
+    monkeypatch.setattr(engine, "_unlink_listed_series", orig_unlink)
+
+    # One that could still write to it: there is no output
+    monkeypatch.setattr(engine, "_run_independent_check", _hold(orig_check, "three.hdf.partial", "r+b"))
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        engine.leave_out(src, tmp_path / "three.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_IO_ERROR"
+    assert not (tmp_path / "three.hdf").exists()
+    for fh in held:
+        fh.close()
+
+
+def test_what_the_independent_check_finds_stops_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    monkeypatch.setattr(engine, "_run_independent_check", lambda *_: ["/keep: values differ"])
+    with pytest.raises(engine.HdfLeaveOutError, match="/keep: values differ") as exc:
+        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_VERIFY_FAILED"
+    assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
+
+
+def test_other_systems_plan_and_check_but_never_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf")
+    monkeypatch.setattr(engine, "_WINDOWS", False)
+    assert engine.plan_leave_out(src)["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
+    with pytest.raises(engine.HdfLeaveOutError) as exc:
+        _really_leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+    assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
+    assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
 
 
 def test_r3_stored_name_mismatch_and_missing_name_refused_in_writer_and_checker(tmp_path: Path) -> None:
@@ -2302,61 +2316,12 @@ def test_r3_reverse_hard_link_guard_specifically_tested(tmp_path: Path) -> None:
     assert any("hard-link identity split" in f for f in findings), findings
 
 
-def test_r3_windows_no_hardlink_fallback_and_copy_uses_claimed_fd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Windows fallback when drive lacks hard links; non-Windows copy writes through claimed fd."""
-    src = _make_ras_hdf(tmp_path / "fb_src.hdf")
+def test_r3_table_without_stored_name_refused_and_limits_documented(tmp_path: Path) -> None:
+    src_fd = _make_ras_hdf(tmp_path / "src.hdf")
+    out_fd = tmp_path / "out.hdf"
+    engine.leave_out(src_fd, out_fd, allow_unproven=True)
 
-    # 1. Windows hard-link unsupported fallback -> releases guard, checks identity, renames
-    if os.name == "nt":
-        out_fb = tmp_path / "fb_out.hdf"
-
-        def _no_hardlinks(*args: Any, **kwargs: Any) -> None:
-            err = OSError(errno.EOPNOTSUPP, "hard links unsupported")
-            err.winerror = 50  # ERROR_NOT_SUPPORTED
-            raise err
-
-        monkeypatch.setattr(engine.os, "link", _no_hardlinks)
-        res = engine.leave_out(src, out_fb, allow_unproven=True)
-        assert res["status"] == "completed"
-        assert checker.check(src, out_fb) == []
-        assert not out_fb.with_name(out_fb.name + ".partial").exists()
-        monkeypatch.setattr(engine.os, "link", os.link)
-
-    # 2. Non-Windows path: _copy_to_working writes through claimed fd (never reopens work by name)
-    monkeypatch.setattr(engine, "_USE_WINDOWS_GUARDS", False)
-    src_fd = _make_ras_hdf(tmp_path / "fd_src.hdf")
-    src_fd_sha = engine.sha256_file(src_fd)
-    out_fd = tmp_path / "fd_out.hdf"
-    work_fd = out_fd.with_name(out_fd.name + ".working")
-    orig_copy = engine._copy_to_working
-    orig_fdopen = engine.os.fdopen
-    used_fd: list[int] = []
-
-    def _track_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
-        used_fd.append(fd)
-        return orig_fdopen(fd, *args, **kwargs)
-
-    def _check_claimed_fd(*args: Any, **kwargs: Any) -> Any:
-        claims = engine._active_claims()
-        assert claims is not None and claims[work_fd].fd is not None
-        expected = claims[work_fd].fd
-        res = orig_copy(*args, **kwargs)
-        assert expected in used_fd
-        assert claims[work_fd].fd is None
-        return res
-
-    monkeypatch.setattr(engine.os, "fdopen", _track_fdopen)
-    monkeypatch.setattr(engine, "_copy_to_working", _check_claimed_fd)
-    res_fd = engine.leave_out(src_fd, out_fd, allow_unproven=True)
-    assert res_fd["status"] == "completed"
-    assert engine.sha256_file(src_fd) == src_fd_sha
-    assert checker.check(src_fd, out_fd) == []
-    monkeypatch.setattr(engine.os, "fdopen", orig_fdopen)
-    monkeypatch.setattr(engine, "_copy_to_working", orig_copy)
-
-    # 3. Table missing stored_name is refused by both engine and checker
+    # Table missing stored_name is refused by both engine and checker
     bad_tbl = tmp_path / "no_stored_name.json"
     bad_tbl.write_text(
         json.dumps(
@@ -2379,8 +2344,8 @@ def test_r3_windows_no_hardlink_fallback_and_copy_uses_claimed_fd(
     assert e_tbl.value.reason_code == "HDF_SLIM_INPUT_INVALID"
     assert any("table" in f.lower() for f in checker.check(src_fd, out_fd, table_path=bad_tbl))
 
-    # 4. Docs mention source.sha256 meaning and non-Windows limitation
+    # Docs mention source.sha256 meaning and the limit to Windows
     for text in (engine.__doc__ or "", engine.leave_out.__doc__ or "", HdfSlim.leave_out.__doc__ or ""):
         norm = " ".join(text.lower().split())
         assert "source.sha256" in norm
-        assert "non-windows" in norm or "other systems" in norm
+        assert "works on windows only" in norm

@@ -348,7 +348,6 @@ class HdfSlim:
         hdf_path: str | Path | int,
         output_hdf: str | Path,
         *,
-        manifest_path: str | Path | None = None,
         allow_unproven: bool = False,
     ) -> dict[str, Any]:
         """Write a copy that leaves out table-listed optional 2D series and changes nothing else.
@@ -356,37 +355,41 @@ class HdfSlim:
         Copies the file via a working copy and a single ``H5Ocopy`` so every retained name,
         hard-link identity, datatype, dataspace, attribute, creation property, comment, and
         raw stored chunk or byte sequence stays equal to the original, then runs the
-        independent check before publishing ``<output_hdf>.partial`` to ``output_hdf``
+        independent check and gives exactly the checked bytes the name ``output_hdf``,
         without ever overwriting an existing file. Root-group storage tuning hints
         (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not
         copied; they affect only internal group storage thresholds and change no data,
         names, links, types, or attributes.
 
-        The original is never opened for writing and is never locked; ``source.sha256`` in
-        the manifest records the hash of the bytes that were copied. On non-Windows
-        systems (and on Windows drives without hard-link support) the OS cannot lock out
-        in-place writes to temporary files between the check and publish. When nothing
-        matches the table or the file already carries ``RAS Commander Left Out``, nothing
-        is written and the returned dict reports ``status="skipped"`` and
-        ``written=False``.
+        The original is never opened for writing. While it is read, HDF5 holds its usual
+        read lock on it, so programs that want to write to it may have to wait.
+        ``source.sha256`` in the returned record is the hash of the bytes that were copied.
+        When nothing matches the table or the file already carries
+        ``RAS Commander Left Out``, nothing is written and the returned dict reports
+        ``status="skipped"`` and ``written=False``.
+
+        Works on Windows only; :meth:`plan_leave_out` works everywhere. The function writes
+        nothing but the HDF. Keep the returned record with :meth:`write_manifest` if you
+        want it as a file.
 
         Args:
             hdf_path: Plan result HDF path, or plan number (pass ``ras_object=`` to
                 resolve it in a project other than the global one).
             output_hdf: Destination HDF path (must not exist; its folder must exist).
-            manifest_path: When given, writes the JSON manifest there.
             allow_unproven: Required when the file's HEC-RAS version is marked
                 ``unproven`` in ``_hdf_leave_out_table.json``. Versions absent from the
                 table are always refused.
 
         Returns:
-            dict: Schema ``ras-commander-hdf-leave-out/v1`` result manifest.
+            dict: Schema ``ras-commander-hdf-leave-out/v1`` record of the result.
+            ``left_behind`` names temporary files that another program kept from being
+            deleted.
 
         Raises:
             FileNotFoundError: ``hdf_path`` does not exist (raised by input resolution).
             HdfSlimError: With a ``reason_code`` from :attr:`LEAVE_OUT_REASON_CODES` when
-                the file must stay full, the output exists, disk space is insufficient, or
-                the independent check reports any difference.
+                the file must stay full, the output exists, disk space is insufficient, the
+                independent check reports any difference, or this is not Windows.
         """
         from .. import __version__ as _lib_version
 
@@ -396,7 +399,6 @@ class HdfSlim:
                 source,
                 output_hdf,
                 allow_unproven=allow_unproven,
-                manifest_path=manifest_path,
                 library_version=_lib_version,
             )
         except _leave_out_engine.HdfLeaveOutError as exc:
