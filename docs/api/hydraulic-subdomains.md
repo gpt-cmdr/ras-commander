@@ -266,22 +266,33 @@ cells) was cut, preprocessed and run in 6.4.1, held at the parent's 15 s:
 |---|---|---|---|
 | 0.0005 / 0.017 / 0.083 / 1.15 | +2.1% | +2.0% | 0.9994 |
 
-HEC-RAS 6.6 also runs the delivered mesh without repair, as long as the `.g##`
+### Salt Draw headwater 3081, run in HEC-RAS 6.6 on the delivered mesh
+
+This is the same area as headwater 2864, under the split-line number of a different search run. The
+parent was re-run in 6.6 without a re-mesh. The search again accepted 116 split lines in 25 tiers.
+The outlet line drains exactly the three faces of the split line; the 6.4.1 breakout above drained
+five.
+
+| Max-WSE diff p50 / p95 / p99 / max (ft) | Outlet peak | Outlet volume | Outlet NSE |
+|---|---|---|---|
+| 0.0005 / 0.016 / 0.082 / 1.15 | +0.6% | +1.7% | 0.9996 |
+
+HEC-RAS 6.6 runs the delivered mesh without repair, as long as the `.g##`
 text file is newer than its HDF. Otherwise it builds the mesh again and rejects
 48 cells that have more than eight sides.
 
 ## Example notebook
 
 `examples/237_hydraulic_subdomain_breakout.ipynb` runs the whole workflow on
-Salt Draw in the delivered version, HEC-RAS 6.4.1:
+Salt Draw in HEC-RAS 6.6, on the mesh delivered in 6.4.1:
 
 1. organize the eBFE delivery;
 2. run the delivered parent once with native Face Flow for the 1% and 0.2% AEP
    events (cached; no re-mesh);
 3. delineate TauDEM links;
 4. search the HUC for split lines that pass in both events;
-5. author, validate and run one headwater subdomain;
-6. compare it with the parent.
+5. author, validate and run a headwater and a larger main-stem subdomain;
+6. compare each with the parent.
 
 ## Provenance
 
