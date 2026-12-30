@@ -344,3 +344,39 @@ def test_preprocess_records_skip_native_description_text():
         ("flow title", "Existing"),
         ("use prior ws", "0"),
     ]
+
+
+def test_a_flow_file_s_dss_references_follow_its_own_description(tmp_path):
+    """HEC-RAS reads the settings in any block of a flow file but its own description and a boundary's."""
+    from ras_commander._preprocess_inputs import _dss_references
+
+    def boundary(name):
+        return f"Boundary Location=Creek           ,Reach 1         ,1000    \nDSS File={name}\nUse DSS=True\n"
+
+    def precipitation(name):
+        return (
+            "Precipitation Mode=Enable\nMet BC=Precipitation|Mode=Gridded\n"
+            f"Met BC=Precipitation|Gridded Source=DSS\nMet BC=Precipitation|Gridded DSS Filename={name}\n"
+        )
+
+    flow = tmp_path / "M.u01"
+    text = "BEGIN FILE DESCRIPTION:\nEND DESCRIPTION:\n" + precipitation("a.dss") + boundary("b.dss")
+    flow.write_text(
+        text + "END FILE DESCRIPTION:\nBEGIN DESCRIPTION:\n" + precipitation("c.dss") + "END DESCRIPTION:\n"
+        + boundary("d.dss").replace("DSS File", "BEGIN DESCRIPTION:\nDSS File") + "END DESCRIPTION:\n"
+        + "BEGIN BOUNDARY DESCRIPTION:\nDSS File=e.dss\nUse DSS=True\n" + precipitation("f.dss")
+        + "END BOUNDARY DESCRIPTION:\n"
+    )
+    assert _dss_references(tmp_path / "M.prj", flow) == ["c.dss", "d.dss"]
+
+
+def test_the_check_before_preprocessing_reads_the_settings_in_another_block(tmp_path):
+    from ras_commander._preprocess_inputs import _missing_preprocess_inputs
+
+    for name, text in {
+        "M.prj": "", "M.g01": "", "M.p01": "Geom File=g01\nFlow File=u01\n",
+        "M.u01": "BEGIN DESCRIPTION:\nUse Prior WS=-1\nPrior WS Filename=M.p04.hdf\nEND DESCRIPTION:\n",
+    }.items():
+        (tmp_path / name).write_text(text)
+    missing = _missing_preprocess_inputs(*(tmp_path / f"M.{kind}" for kind in ("prj", "p01", "g01", "u01")))
+    assert missing == [f"Prior WS Filename={tmp_path / 'M.p04.hdf'}"]

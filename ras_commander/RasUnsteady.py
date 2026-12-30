@@ -136,7 +136,8 @@ import numpy as np
 import re
 from typing import TYPE_CHECKING, Union, Optional, Any, Tuple, Dict, List, Sequence
 from ._ras_text import (
-    _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records, _write_ras_text,
+    _FLOW_DESCRIPTIONS, _mark_descriptions, _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records,
+    _without_descriptions, _write_ras_text,
 )
 
 if TYPE_CHECKING:
@@ -2846,7 +2847,10 @@ class RasUnsteady:
         program_version_index = None
         retained_lines = []
 
-        for line in lines:
+        for line, described in _mark_descriptions(lines, _FLOW_DESCRIPTIONS):
+            if described:
+                retained_lines.append(line)
+                continue
             if use_restart:
                 line = RasUnsteady._prior_ws_off(line)
             if line.startswith("Restart Filename="):
@@ -3039,7 +3043,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as file:
-                for line in file:
+                for line in _without_descriptions(file, _FLOW_DESCRIPTIONS):
                     if line.startswith("Use Restart="):
                         raw_values["Use Restart"] = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and raw_values["Restart Filename"] is None:
@@ -3122,7 +3126,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
+                for line in _without_descriptions(f, _FLOW_DESCRIPTIONS):
                     if line.startswith("Use Restart="):
                         raw_use_restart = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and restart_filename is None:
@@ -3139,8 +3143,6 @@ class RasUnsteady:
                         ic_count += 1
                     elif line.startswith("Initial RRR Elev="):
                         ic_count += 1
-                    elif line.startswith("Boundary Location="):
-                        break
         except FileNotFoundError:
             raise FileNotFoundError(f"Unsteady flow file not found: {unsteady_path}")
 
@@ -3270,7 +3272,10 @@ class RasUnsteady:
         use_restart_idx = None
         program_version_idx = None
 
-        for line in lines:
+        for line, described in _mark_descriptions(lines, _FLOW_DESCRIPTIONS):
+            if described:
+                retained.append(line)
+                continue
             if line.startswith("Restart Filename="):
                 continue
             if line.startswith("Prior WS Filename="):
@@ -3374,15 +3379,13 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
+                for line in _without_descriptions(f, _FLOW_DESCRIPTIONS):
                     if line.startswith("Use Prior WS="):
                         use_prior_ws = line.split("=", 1)[1].strip().lower() in {"-1", "1", "true"}
                     elif line.startswith("Prior WS Filename="):
                         prior_ws_filename = line.split("=", 1)[1].strip()
                     elif line.startswith("Prior WS Profile="):
                         prior_ws_profile = line.split("=", 1)[1].strip()
-                    elif line.startswith("Boundary Location="):
-                        break
         except FileNotFoundError:
             raise FileNotFoundError(f"Unsteady flow file not found: {unsteady_path}")
 

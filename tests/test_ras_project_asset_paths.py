@@ -282,6 +282,7 @@ PRIOR = "Prior WS Filename=.\\missing.p04.hdf\nPrior WS Profile=02JAN1900 01:00:
     ("Use Prior WS=-1\nUse Prior WS=0\n" + PRIOR, False),
     ("Use Prior WS=0\nUse Prior WS=-1\n" + PRIOR, True),
     ("Use Restart=-1\nRestart Filename=missing.rst\nUse Prior WS=-1\n" + PRIOR, False),
+    ("BEGIN FILE DESCRIPTION:\nUse Prior WS=-1\n" + PRIOR + "END FILE DESCRIPTION:\n", False),
 ])
 def test_prior_water_surface_is_an_input_only_when_hec_ras_reads_it(tmp_path: Path, header: str, listed: bool) -> None:
     project = _write_project(tmp_path / "source")

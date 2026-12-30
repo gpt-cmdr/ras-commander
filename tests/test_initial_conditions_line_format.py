@@ -178,9 +178,9 @@ def test_ic_lines_added_after_an_unterminated_flag_stay_separate(tmp_path):
 
 
 # Runs of HEC-RAS 6.6 and 7.0.2 on a copy of Muncie, started through RAS Commander, showed how it
-# reads these records: "Use Prior WS" alone decides (-1, 1 or True; the last one in the file), the
-# name is that of the result file, an empty profile stops the run ("IC Prior WS Profile not
-# specified."), and a restart file wins when both are on.
+# reads these records: "Use Prior WS" alone decides (-1, 1 or True; the last one in the file, and none
+# in a description), the name is that of the result file, an empty profile stops the run ("IC Prior WS
+# Profile not specified."), and a restart file wins when both are on.
 class _Project:
     def check_initialized(self):
         return None
@@ -246,6 +246,23 @@ def test_the_switch_alone_decides_about_the_prior_water_surface(tmp_path, switch
     assert RasUnsteady.get_prior_ws_filename(path, ras_object=_Project()) == {
         "use_prior_ws": method == "prior_ws", "prior_ws_filename": "M.p04.hdf", "prior_ws_profile": "PF 1",
     }
+
+
+def test_settings_count_wherever_they_stand_in_the_file(tmp_path):
+    """HEC-RAS 6.6 and 7.0.2 read the switches after a boundary too."""
+    path = _flow(tmp_path, "Use Restart= 0 \n")
+    with path.open("a") as file:
+        file.write("Use Prior WS=-1\nPrior WS Filename=M.p04.hdf\nPrior WS Profile=PF 1\nInitial Flow Loc=A\n")
+    expected = {"use_prior_ws": True, "prior_ws_filename": "M.p04.hdf", "prior_ws_profile": "PF 1"}
+    assert RasUnsteady.get_prior_ws_filename(path, ras_object=_Project()) == expected
+    found = RasUnsteady.get_initial_flow_method(path)
+    assert found["method"] == "prior_ws" and found["ic_count"] == 1
+    assert {key: found[key] for key in expected} == expected
+    # What the setter writes, the reader finds, also after a second switch behind the boundary.
+    with path.open("a") as file:
+        file.write("Use Restart= 0 \n")
+    RasUnsteady.set_prior_ws_filename(path, "N.p05.hdf", "PF 2", ras_object=_Project())
+    assert RasUnsteady.get_initial_flow_method(path)["prior_ws_filename"] == "N.p05.hdf"
 
 
 @pytest.mark.parametrize("names", ["", "Prior WS Filename=\nPrior WS Profile= \n"])
@@ -323,6 +340,91 @@ def test_no_restart_file_leaves_the_prior_water_surface_on(tmp_path):
     path = _flow(tmp_path, "Use Restart= 0 \nUse Prior WS=-1\nPrior WS Filename=M.p04.hdf\nPrior WS Profile=PF 1\n")
     RasUnsteady.set_restart_settings(path, False, ras_object=_Project())
     assert RasUnsteady.get_initial_flow_method(path)["prior_ws_filename"] == "M.p04.hdf"
+
+
+DESCRIPTION = (
+    "BEGIN FILE DESCRIPTION:\nProgram Version=5.00\nUse Restart=0\nUse Prior WS=-1\nPrior WS Filename=doc.p01.hdf\n"
+    "Prior WS Profile=doc\nRestart Filename=doc.rst\nInitial Flow Loc=doc\nEND FILE DESCRIPTION:\n"
+)
+
+
+@pytest.mark.parametrize("change", [
+    lambda path: RasUnsteady.set_initial_flow_method(path, "none"),
+    lambda path: RasUnsteady.set_initial_flow_method(path, "restart_file", restart_filename="x.rst"),
+    lambda path: RasUnsteady.set_prior_ws_filename(path, "M.p04.hdf", "PF 1", ras_object=_Project()),
+    lambda path: RasUnsteady.set_restart_settings(path, True, "x.rst", ras_object=_Project()),
+    lambda path: RasUnsteady.set_restart_settings(path, False, ras_object=_Project()),
+])
+@pytest.mark.parametrize("header", [
+    DESCRIPTION, "Use Restart= 0 \n" + DESCRIPTION, DESCRIPTION + "Use Restart= 0 \n",
+], ids=["no switch", "switch before", "switch after"])
+def test_text_in_a_description_is_no_setting(tmp_path, change, header):
+    path = _flow(tmp_path, "Program Version=6.60\n" + header)
+    assert RasUnsteady.get_initial_flow_method(path)["method"] == "none"
+    assert RasUnsteady.get_restart_settings(path)["restart_filename"] is None
+    assert RasUnsteady.get_prior_ws_filename(path, ras_object=_Project())["prior_ws_filename"] is None
+    change(path)
+    text = path.read_text()
+    assert DESCRIPTION in text
+    found = text.replace(DESCRIPTION, "")
+    assert found.count("Use Restart=") == 1 and found.startswith("Flow Title=t\nProgram Version=6.60\nUse Restart=")
+
+
+PRIOR = "Use Prior WS=-1\nPrior WS Filename=doc.p01.hdf\nPrior WS Profile=doc\n"
+
+
+@pytest.mark.parametrize("text", [
+    "BEGIN FILE DESCRIPTION:\nEND DESCRIPTION:\n" + PRIOR + "END FILE DESCRIPTION:\n",
+    "BEGIN FILE DESCRIPTION:\nBEGIN DESCRIPTION:\nEND DESCRIPTION:\n" + PRIOR + "END FILE DESCRIPTION:\n",
+    "BEGIN FILE DESCRIPTION:\nBEGIN BOUNDARY DESCRIPTION:\n" + PRIOR + "END FILE DESCRIPTION:\n",
+    "BEGIN FILE DESCRIPTION:\n" + PRIOR,
+], ids=["another end", "another block", "a boundary's block", "no end"])
+def test_a_description_ends_only_at_its_own_marker(tmp_path, text):
+    """As HEC-RAS 6.6 and 7.0.2 read it."""
+    path = _flow(tmp_path, "Use Restart= 0 \n" + text)
+    assert RasUnsteady.get_initial_flow_method(path)["method"] == "none"
+    RasUnsteady.set_initial_flow_method(path, "none")
+    assert text in path.read_text()
+
+
+def _boundary_description(text):
+    return "BEGIN BOUNDARY DESCRIPTION:\n" + text + "END BOUNDARY DESCRIPTION:\n"
+
+
+@pytest.mark.parametrize("change", [
+    lambda path: RasUnsteady.set_initial_flow_method(path, "none"),
+    lambda path: RasUnsteady.set_prior_ws_filename(path, "M.p04.hdf", "PF 1", ras_object=_Project()),
+    lambda path: RasUnsteady.set_restart_settings(path, True, "x.rst", ras_object=_Project()),
+])
+@pytest.mark.parametrize("before", ["", "END DESCRIPTION:\nEND FILE DESCRIPTION:\n"], ids=["", "other ends"])
+def test_text_in_the_description_of_a_boundary_is_no_setting(tmp_path, change, before):
+    """HEC-RAS 6.6 and 7.0.2 ignore the prior water surface here, and end the text at its own marker."""
+    path = _flow(tmp_path, "Use Restart= 0 \n")
+    text = _boundary_description(before + PRIOR + "Restart Filename=doc.rst\nInitial Flow Loc=doc\n")
+    with path.open("a") as file:
+        file.write(text)
+    found = RasUnsteady.get_initial_flow_method(path)
+    assert (found["method"], found["ic_count"]) == ("none", 0)
+    assert RasUnsteady.get_restart_settings(path)["restart_filename"] is None
+    assert RasUnsteady.get_prior_ws_filename(path, ras_object=_Project())["prior_ws_filename"] is None
+    change(path)
+    assert path.read_text().endswith(text)
+
+
+@pytest.mark.parametrize("kind", ["DESCRIPTION", "GEOM DESCRIPTION"])
+def test_no_other_block_hides_settings_in_a_flow_file(tmp_path, kind):
+    """HEC-RAS 6.6 and 7.0.2 start from the prior water surface here."""
+    path = _flow(tmp_path, f"Use Restart= 0 \nBEGIN {kind}:\n{PRIOR}END {kind}:\n")
+    assert RasUnsteady.get_initial_flow_method(path)["prior_ws_filename"] == "doc.p01.hdf"
+    RasUnsteady.set_restart_settings(path, True, "x.rst", ras_object=_Project())
+    assert "Use Prior WS=0\n" in path.read_text()
+
+
+def test_the_markers_belong_to_the_description():
+    from ras_commander._ras_text import _without_descriptions
+
+    lines = ["BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "END GEOM DESCRIPTION:", "A=1", "END DESCRIPTION:", "B=2"]
+    assert list(_without_descriptions(lines)) == ["B=2"]
 
 
 @pytest.mark.parametrize("change", [
