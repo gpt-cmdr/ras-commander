@@ -121,7 +121,7 @@ def _decode(data):
         return data.decode("cp1252")
 
 
-def _records(text):
+def _records(text, *, flow=False):
     previous = ""
     # The shared filter yields the original lines. Keep their source positions.
     def numbered():
@@ -131,7 +131,7 @@ def _records(text):
 
     n = 0
     numeric = re.compile(r"[\d .,E+\t-]*", re.I)
-    for line in _without_descriptions(numbered()):
+    for line in _without_descriptions(numbered(), flow=flow):
         if numeric.fullmatch(line):
             continue
         key, sep, val = line.partition("=")
@@ -208,9 +208,9 @@ def _weather_errors(rows, settings):
                     yield dict(line=n, old="", detail=f"missing {variable} {mode} {source} filename")
 
 
-def _text(text, role, settings=None):
+def _text(text, role, settings=None, *, unsteady=False):
     """Keep switches local to each boundary, gate and weather variable."""
-    rows = list(_records(text))
+    rows = list(_records(text, flow=unsteady))
     if settings is None:
         settings = defaultdict(set)
     switches = defaultdict(set)
@@ -894,7 +894,8 @@ class RasCopy:
                 return read(path, "flow records")[0]
             if role == "flow records":
                 settings = defaultdict(set)
-                return list(_text(read(path, "text"), "flow", settings)), settings
+                unsteady = path.suffix.lower().startswith(".u")
+                return list(_text(read(path, "text"), "flow", settings, unsteady=unsteady)), settings
             return list(_text(read(path, "text"), role))
 
         @cache

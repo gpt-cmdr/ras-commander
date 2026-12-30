@@ -648,12 +648,17 @@ def test_non_paths(tmp_path, line):
     assert RasCopy.plan(put(model(tmp_path) / "M.u01", line).parent).plans["01"]["can_run"]
 
 
-@pytest.mark.parametrize("label", ["FILE ", "GEOM ", ""])
-def test_description_line_numbers(tmp_path, label):
+# An unsteady flow file knows two descriptions; in it the other blocks hold settings.
+@pytest.mark.parametrize("name, label, lines", [
+    ("u01", "FILE ", [4]), ("u01", "BOUNDARY ", [4]), ("u01", "GEOM ", [2, 4]), ("u01", "", [2, 4]),
+    ("p01", "FILE ", [4]), ("p01", "GEOM ", [4]), ("p01", "", [4]), ("p01", "BOUNDARY ", [2, 4])])
+def test_description_line_numbers(tmp_path, name, label, lines):
     root = model(tmp_path)
-    put(root / "M.u01", f"BEGIN {label}DESCRIPTION:\nDSS File=lost.dss\nEND {label}DESCRIPTION:\nDSS File=lost.dss")
+    lost = "DSS File=lost.dss" if name == "u01" else "Restart Filename=lost.rst"
+    after = "" if name == "u01" else "\nGeom File=g01\nFlow File=u01"
+    put(root / f"M.{name}", f"BEGIN {label}DESCRIPTION:\n{lost}\nEND {label}DESCRIPTION:\n{lost}{after}")
     issue, = RasCopy.plan(root).plans["01"]["blockers"]
-    assert [p["line"] for p in issue["places"]] == [4]
+    assert [p["line"] for p in issue["places"]] == lines
 
 
 @pytest.mark.parametrize("text", ["Use DSS=True\nDSS Filename=in.dss", "Gate Use DSS=True\nGate DSS Filename=in.dss",
