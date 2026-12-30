@@ -6,6 +6,7 @@ on:
       - 'ras_commander/_fast_hdf_typed.py'
       - 'ras_commander/schemas.py'
       - 'tests/test_hdf_stored_data*.py'
+      - 'tests/test_hdf_leave_out.py'
       - '.github/workflows/hdf-stored-data.yml'
   workflow_dispatch:
 permissions:
@@ -35,3 +36,5 @@ jobs:
         env:
           RAS_HDF_DATA_CORPUS: ${{ github.workspace }}/.corpus
         run: python -m pytest tests/test_hdf_stored_data_readers.py tests/test_hdf_stored_data_corpus.py -q
+      - name: Plan and check copies that leave series out
+        run: python -m pytest tests/test_hdf_leave_out.py -q -rs

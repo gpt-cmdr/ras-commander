@@ -9,6 +9,24 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Optional 2D time series can be left out of result HDF files without repacking.**
+  `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
+  omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`
+  copies the file via a working copy and a single `H5Ocopy` so every retained name,
+  hard-link identity, datatype, dataspace, attribute, creation property, comment, and
+  raw stored chunk or byte sequence stays equal to the original, except for two storage
+  hints of the root group that h5py can't read. It records the omissions in the root
+  attribute `RAS Commander Left Out`, runs an independent check
+  (`_hdf_leave_out_check.py`), and gives exactly the checked bytes their name without
+  overwriting an existing file. Meanwhile no other program can change the original. The
+  temporary files go away even if Python is ended, except that ending it just as the checked
+  copy gets its name can leave that copy as `<output>.partial`. Writing works on Windows only; planning
+  and checking work everywhere. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
+  marked `unproven` pending five-model RAS Mapper map comparisons; pass
+  `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
+  (variable-length types, references, external/virtual storage, non-hard links, link
+  loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
+
 ### 0.129.0 — 2026-12-30
 
 - **The native mapping engine requirement is now ras-commander-fast-map
