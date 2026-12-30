@@ -1106,8 +1106,9 @@ Complete working examples demonstrating each model:
 **Demonstrates**:
 - Organizing Pattern 3 single-archive Louisiana 2D model delivery with results.
 - Confirming local projection, terrain, land-cover, and RASMapper assets.
-- Reusing saved ras-commander geometry-preprocessor evidence for plan 13.
-- Verifying that all seven plan result HDF paths resolve inside the organized RAS project folder.
+- Checking that the terrain, land cover and projection file share the project coordinate system.
+- Reading the completion status, volume error and peak inflow of the seven delivered runs.
+- Comparing maximum water surfaces between events and locating isolated reversals, some of which are likely numerical spikes.
 
 ### 956_hydrofabric_conflation_visual_qa.ipynb
 
