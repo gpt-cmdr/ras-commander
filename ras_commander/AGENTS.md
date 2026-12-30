@@ -11,6 +11,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 ## Core Module Groups
 
 - Project management: `RasPrj`, `init_ras_project()`
+- Project copies use `RasCopy.copy()` for verified publication in a new folder. Show `CopyBlocked.report` and reserve `make_anyway=True` for an explicit human decision. Ask before consuming disk space on an agent's behalf. Keep source files immutable and use `RasProject._publish_directory_noreplace()`. Re-prepare all plans in HEC-RAS.
 - Copy planning: `RasCopy.plan()` inventories selected plans without running HEC-RAS. Check `CopyPlan.plans` for blockers and `limitations` for inspection scope. See `examples/105_plan_a_project_copy.ipynb`.
 - Network conflation: `RasNetworkConflation`, `NetworkConflationResult`, and `NetworkAdapter` are the generic network-to-RAS API; keep NWM/NextGen behavior in their adapters rather than the core workflow.
 - Plan execution: `RasCmdr`

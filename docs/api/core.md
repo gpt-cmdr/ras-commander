@@ -100,7 +100,10 @@ runs of HEC-RAS 6.6 and 7.0.2 without that switch, the results were the same
 with the file, without it and with the setting removed. With the switch on and
 the file missing, both versions stopped before computing.
 
-The planner reads selected HDF attributes and dataset metadata and follows
+The planner reads selected HDF attributes, dataset metadata and small string
+datasets with recognized path names (for example, "Terrain Filename"). A
+dataset edit has the dataset path in `object`, the field name in `attribute`
+and `dataset=True`. The planner follows
 recognized text, RAS Mapper and VRT references. GeoRAS import history is
 listed without following the references. External HDF links must name a
 `.hdf` file in the same folder that can be copied without changing the link.
@@ -108,10 +111,59 @@ Other external links, virtual datasets and external dataset storage in
 required files block the plan. Legacy text supports NUL padding only in
 empty fields. Padding after text remains unsupported. Imported rainfall
 values alone do not establish that the source raster can be omitted.
-The planner does not validate hydraulic inputs, read DSS records or HDF
+The planner does not validate hydraulic inputs, read DSS records or other HDF
 dataset values, or launch a solver. It excludes unverified
 prepared sets and flags every plan for preparation. Check `limitations`
 before using the inventory.
+
+### Make a project copy
+
+Choose a new folder under an existing parent. Review the sizes and blockers
+first, especially before an application or agent commits disk space.
+
+```python
+from ras_commander import CopyBlocked, RasCopy
+
+try:
+    result = RasCopy.copy("Model.prj", "Delivery", plans=[2, 4], results="none")
+except CopyBlocked as error:
+    print(error.report.answer, error.report.plans)
+else:
+    print(result.folder, result.warnings)
+    payload = result.to_dict()
+```
+
+Only pass `make_anyway=True` after a person has reviewed the blockers and
+chosen to keep an incomplete copy. This preserves the planner's assessment.
+It cannot override failed verification, an unsafe destination or a missing
+external file that would still point outside. A relative missing file inside
+the copy can remain missing. A missing current plan is filled in. A copy can
+itself be the source.
+
+`result.report` is the original inventory. Each entry in `result.changed` gives
+the destination, SHA-256 hashes `before` and `after`, and the applied `changes`.
+Warnings identify files modified in the last two minutes. The report includes
+private source paths and calculation history. Check it before sharing.
+
+Pass `progress(stage, name)` for progress and `stopped()` for cancellation.
+The name is a relative file name or `None`. Stages include planning, checking
+the destination, copying, checking the sources again, editing, validating
+the inventory, verifying hashes and publishing. Cancellation raises
+`InterruptedError`. The writer tries once more if the source inventory changes.
+A file saved halfway through an edit can still look stable.
+
+The writer stages ordinary writable files in a hidden sibling folder, checks
+their contents, restores modification times and publishes with one rename
+that cannot replace another folder. Keep paths within 259 characters including
+the staging name. Download cloud-only files first. An unexpected entry or
+wrong marker prevents cleanup. After a forced exit, inspect any remaining
+`.ras-*` directory manually. Desktop recovery records are outside this API.
+
+The supported result modes are `none` and `full`. HEC-RAS prepares every plan
+again. Slim results, prepared sets, substitution of Rust solver output and
+removal of historical folder names are outside this operation. Unsupported
+encodings, ambiguous edits and paths too wide for fixed HDF fields can prevent
+publication. The inventory has the inspection limits described above.
 
 ::: ras_commander.RasCopy.RasCopy
     options:
