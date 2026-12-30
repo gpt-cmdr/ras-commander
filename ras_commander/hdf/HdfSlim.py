@@ -359,7 +359,8 @@ class HdfSlim:
         without ever overwriting an existing file. Root-group storage tuning hints
         (``link_phase_change`` and ``est_link_info``) are not exposed by h5py and are not
         copied; they affect only internal group storage thresholds and change no data,
-        names, links, types, or attributes.
+        names, links, types, or attributes. For other groups HDF5 copies them, and the
+        check can't compare them.
 
         The original is never opened for writing. While it is read, HDF5 holds its usual
         read lock on it, so programs that want to write to it may have to wait.
