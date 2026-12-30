@@ -13,10 +13,19 @@ alone does not identify a development checkout.
   `set_initial_flow_method("prior_ws")` wrote the file and the profile without `Use Prior WS=-1`, so
   HEC-RAS ignored them and started as if they weren't there. They now switch the option on, write the
   name of the result file (`Project.p01` becomes `Project.p01.hdf`), and refuse an empty profile,
-  which HEC-RAS doesn't accept. Another method switches the option off. `get_initial_flow_method()`
-  and `inspect_project_assets()` count the file as an input only while the option is on.
+  which HEC-RAS doesn't accept. Checked with HEC-RAS 6.6 and 7.0.2.
   **Check older work:** a run set up with these functions before this fix didn't use the earlier
-  result. Checked with HEC-RAS 6.6 and 7.0.2.
+  result.
+    - A run has one starting point. `set_initial_flow_method()` with any other method switches the
+      option off, and so do `set_restart_settings(use_restart=True)`, `update_restart_settings()` and
+      `stage_restart_file()`.
+    - `get_initial_flow_method()` answers `prior_ws` only while the option is on and no restart file is
+      used. `get_prior_ws_filename()` still returns a name that is there while the option is off; its
+      new key `use_prior_ws` tells whether it's on.
+    - `inspect_project_assets()`, the ScienceBase check and the check before preprocessing ask for the
+      file only when HEC-RAS reads it.
+    - These functions no longer read or change text inside `BEGIN FILE DESCRIPTION:`, and names saved in
+      the Windows code page, such as `Río`, keep their bytes.
 - **Optional 2D time series can be left out of result HDF files without repacking.**
   `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
   omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`

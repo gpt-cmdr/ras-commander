@@ -9,15 +9,13 @@ from .LoggingConfig import get_logger
 from .RasProject import _expand_reference_text, _resolve_reference
 from .RasUnsteady import RasUnsteady
 from .RasUtils import RasUtils
+from ._ras_text import _without_descriptions
 
 logger = get_logger(__name__)
 
 _COMPONENT = re.compile(r"[a-z]\d{1,3}", re.IGNORECASE)
 _UNSTEADY = re.compile(r"\.u\d{1,3}", re.IGNORECASE)
 _ENABLED = {"true", "1", "-1", "yes"}
-# Plain, geometry (.g##) and unsteady flow (.u##) description markers.
-_DESCRIPTION_BEGIN = {"BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "BEGIN FILE DESCRIPTION:"}
-_DESCRIPTION_END = {"END DESCRIPTION:", "END GEOM DESCRIPTION:", "END FILE DESCRIPTION:"}
 _ADVISORY_INPUTS = {
     "ic file", "initial conditions file",
     "dss import file", "dss import filename", "dss input file", "dss input filename",
@@ -51,19 +49,6 @@ def _input_lines(path: Path, *, settings_only: bool = False) -> list[str]:
     except UnicodeDecodeError:
         text = data.decode("cp1252", errors="replace")
     return text.splitlines()
-
-
-def _without_descriptions(lines):
-    """Drop the free text between description markers."""
-    in_description = False
-    for line in lines:
-        marker = line.strip()
-        if marker in _DESCRIPTION_BEGIN:
-            in_description = True
-        elif marker in _DESCRIPTION_END:
-            in_description = False
-        elif not in_description:
-            yield line
 
 
 def _file_records(lines):
@@ -325,10 +310,11 @@ def _missing_preprocess_inputs(
     lines = _input_lines(flow_path)
     records = list(_file_records(lines))
     settings = dict(records)
-    if settings.get("use prior ws", "").casefold() in _ENABLED:
-        add_reference(flow_path, "Prior WS Filename", settings.get("prior ws filename", ""))
+    # HEC-RAS takes the restart file when both are on.
     if settings.get("use restart", "").casefold() in _ENABLED:
         add_reference(flow_path, "Restart Filename", settings.get("restart filename", ""))
+    elif settings.get("use prior ws", "").casefold() in _ENABLED:
+        add_reference(flow_path, "Prior WS Filename", settings.get("prior ws filename", ""))
 
     for label, value, directory in _gridded_precipitation_inputs(records):
         add_reference(flow_path, label, value, directory=directory)

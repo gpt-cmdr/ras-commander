@@ -1714,9 +1714,11 @@ def _inspect_project_assets_impl(
                     id_discriminator="restart_parse_failed",
                 )
 
-            # HEC-RAS ignores the file name while the switch is off.
-            prior_ws = _read_key(unsteady_path, "Prior WS Filename")
-            if prior_ws and (_read_key(unsteady_path, "Use Prior WS") or "").lower() in {"-1", "1", "true"}:
+            # HEC-RAS ignores the file while the switch is off or a restart file is used.
+            prior_ws = _path_is_file(unsteady_path) and RasUnsteady.get_initial_flow_method(
+                unsteady_path, ras_object=ras_obj
+            )["prior_ws_filename"]
+            if prior_ws:
                 _add_asset(
                     rows,
                     inventory_id=inventory_id,

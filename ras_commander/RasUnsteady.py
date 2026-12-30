@@ -136,7 +136,8 @@ import numpy as np
 import re
 from typing import TYPE_CHECKING, Union, Optional, Any, Tuple, Dict, List, Sequence
 from ._ras_text import (
-    _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records, _write_ras_text,
+    _mark_descriptions, _normalize_ras_newlines, _replace_ras_bytes, _split_ras_records,
+    _without_descriptions, _write_ras_text,
 )
 
 if TYPE_CHECKING:
@@ -2790,6 +2791,8 @@ class RasUnsteady:
         This method controls restart-file usage only. To configure a plan to write restart
         files, use ``RasPlan.set_restart_output_settings()``.
 
+        A run has one starting point: using a restart file switches ``Use Prior WS`` off.
+
         Parameters:
             unsteady_file (str): Path to the unsteady flow file or unsteady number
             use_restart (bool): Whether to use a restart file (True) or not (False)
@@ -2823,7 +2826,8 @@ class RasUnsteady:
                 unsteady_path = Path(resolved_path)
         
         try:
-            with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
+            # surrogateescape gives bytes that aren't UTF-8 back unchanged.
+            with open(unsteady_path, 'r', encoding='utf-8', errors='surrogateescape') as f:
                 lines = f.readlines()
             logger.debug(f"Successfully read unsteady flow file: {unsteady_path}")
         except FileNotFoundError:
@@ -2843,7 +2847,12 @@ class RasUnsteady:
         program_version_index = None
         retained_lines = []
 
-        for line in lines:
+        for line, described in _mark_descriptions(lines):
+            if described:
+                retained_lines.append(line)
+                continue
+            if use_restart:
+                line = RasUnsteady._prior_ws_off(line)
             if line.startswith("Restart Filename="):
                 continue
             if line.startswith("Program Version="):
@@ -2874,7 +2883,7 @@ class RasUnsteady:
                     unsteady_path,
                     "".join(retained_lines),
                     encoding="utf-8",
-                    errors="replace",
+                    errors="surrogateescape",
                 )
                 logger.debug(f"Successfully wrote modifications to unsteady flow file: {unsteady_path}")
             except PermissionError:
@@ -3032,7 +3041,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as file:
-                for line in file:
+                for line in _without_descriptions(file):
                     if line.startswith("Use Restart="):
                         raw_values["Use Restart"] = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and raw_values["Restart Filename"] is None:
@@ -3069,7 +3078,7 @@ class RasUnsteady:
         Determine which Initial Conditions method is active in an unsteady flow file.
 
         HEC-RAS uses implicit state to select the IC method:
-        - ``Use Restart= -1`` or ``1`` → Restart File mode
+        - ``Use Restart= -1`` or ``1`` → Restart File mode, also when ``Use Prior WS`` is on
         - ``Use Prior WS=-1`` or ``1`` → Prior Water Surface mode. HEC-RAS ignores
           ``Prior WS Filename=`` without this switch, even when the file is missing.
         - neither, with ``Initial Flow Loc=`` lines → Enter Initial Flow Distribution
@@ -3115,7 +3124,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
+                for line in _without_descriptions(f):
                     if line.startswith("Use Restart="):
                         raw_use_restart = line.split("=", 1)[1].strip()
                     elif line.startswith("Restart Filename=") and restart_filename is None:
@@ -3160,11 +3169,19 @@ class RasUnsteady:
             "use_restart": use_restart,
             "use_prior_ws": use_prior_ws,
             "restart_filename": restart_filename if use_restart else None,
-            "prior_ws_filename": prior_ws_filename if method == "prior_ws" else None,
-            "prior_ws_profile": prior_ws_profile if method == "prior_ws" else None,
+            "prior_ws_filename": (prior_ws_filename or None) if method == "prior_ws" else None,
+            "prior_ws_profile": (prior_ws_profile or None) if method == "prior_ws" else None,
             "ic_count": ic_count,
             "raw_use_restart": raw_use_restart,
         }
+
+    @staticmethod
+    def _prior_ws_off(line: str) -> str:
+        """Return a ``Use Prior WS`` line switched off; any other line as it is."""
+        key, equals, value = line.partition("=")
+        if key != "Use Prior WS" or not equals or value.strip() == "0":
+            return line
+        return "Use Prior WS=0" + line[len(line.rstrip("\r\n")):]
 
     @staticmethod
     @log_call
@@ -3172,7 +3189,7 @@ class RasUnsteady:
         unsteady_file: Union[str, Path],
         method: str,
         restart_filename: Optional[str] = None,
-        prior_ws_filename: Optional[str] = None,
+        prior_ws_filename: Optional[Union[str, Path]] = None,
         prior_ws_profile: Optional[str] = None,
         ras_object: Optional[Any] = None
     ) -> None:
@@ -3196,11 +3213,11 @@ class RasUnsteady:
             - ``'none'`` — disable restart and remove all IC lines
         restart_filename : str, optional
             Required when *method* is ``'restart_file'``.
-        prior_ws_filename : str, optional
+        prior_ws_filename : str or Path, optional
             Result file, relative to the project folder (e.g.
             ``'ProjectName.p01.hdf'``). Required when *method* is ``'prior_ws'``.
-            HEC-RAS does not find a plan file here, so ``'ProjectName.p01'`` is
-            written as ``'ProjectName.p01.hdf'``.
+            HEC-RAS cannot start from the plan file itself, so
+            ``'ProjectName.p01'`` is written as ``'ProjectName.p01.hdf'``.
         prior_ws_profile : str, optional
             Name of the profile or output time in that result, such as
             ``'02JAN1900 01:00:00'``. Required when *method* is ``'prior_ws'``:
@@ -3220,10 +3237,10 @@ class RasUnsteady:
         if method == "restart_file" and not restart_filename:
             raise ValueError("restart_filename is required when method is 'restart_file'")
 
-        if method == "prior_ws" and not prior_ws_filename:
-            raise ValueError("prior_ws_filename is required when method is 'prior_ws'")
-
         if method == "prior_ws":
+            prior_ws_filename = os.fspath(prior_ws_filename or "").strip().strip('"').strip()
+            if not prior_ws_filename:
+                raise ValueError("prior_ws_filename is required when method is 'prior_ws'")
             if not (prior_ws_profile or "").strip():
                 raise ValueError(
                     "prior_ws_profile is required when method is 'prior_ws': "
@@ -3242,7 +3259,8 @@ class RasUnsteady:
                 unsteady_path = Path(resolved_path)
 
         try:
-            with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
+            # surrogateescape gives bytes that aren't UTF-8 back unchanged.
+            with open(unsteady_path, 'r', encoding='utf-8', errors='surrogateescape') as f:
                 lines = f.readlines()
         except FileNotFoundError:
             raise FileNotFoundError(f"Unsteady flow file not found: {unsteady_path}")
@@ -3253,18 +3271,19 @@ class RasUnsteady:
         use_restart_idx = None
         program_version_idx = None
 
-        for line in lines:
+        for line, described in _mark_descriptions(lines):
+            if described:
+                retained.append(line)
+                continue
             if line.startswith("Restart Filename="):
                 continue
             if line.startswith("Prior WS Filename="):
                 continue
             if line.startswith("Prior WS Profile="):
                 continue
-            if line.startswith("Use Prior WS="):
-                if method == "prior_ws":
-                    continue
-                if line.split("=", 1)[1].strip() != "0":
-                    line = "Use Prior WS=0\n"
+            if method == "prior_ws" and line.startswith("Use Prior WS="):
+                continue
+            line = RasUnsteady._prior_ws_off(line)
             if method == "none" and (
                 line.startswith("Initial Flow Loc=")
                 or line.startswith("Initial Storage Elev=")
@@ -3304,7 +3323,7 @@ class RasUnsteady:
             ]
 
         _write_ras_text(
-            unsteady_path, "".join(retained), encoding="utf-8", errors="replace"
+            unsteady_path, "".join(retained), encoding="utf-8", errors="surrogateescape"
         )
 
         logger.info(f"Set IC method to '{method}' in {unsteady_path.name}")
@@ -3359,7 +3378,7 @@ class RasUnsteady:
 
         try:
             with open(unsteady_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
+                for line in _without_descriptions(f):
                     if line.startswith("Use Prior WS="):
                         use_prior_ws = line.split("=", 1)[1].strip().lower() in {"-1", "1", "true"}
                     elif line.startswith("Prior WS Filename="):
@@ -3381,7 +3400,7 @@ class RasUnsteady:
     @log_call
     def set_prior_ws_filename(
         unsteady_file: Union[str, Path],
-        prior_ws_filename: str,
+        prior_ws_filename: Union[str, Path],
         prior_ws_profile: Optional[str] = None,
         ras_object: Optional[Any] = None
     ) -> None:
@@ -3396,7 +3415,7 @@ class RasUnsteady:
         ----------
         unsteady_file : str or Path
             Path to unsteady flow file or unsteady number.
-        prior_ws_filename : str
+        prior_ws_filename : str or Path
             Result file to start from (e.g. ``'ProjectName.p01.hdf'``).
         prior_ws_profile : str
             Profile name or output time in that result (e.g.

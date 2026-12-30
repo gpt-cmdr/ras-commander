@@ -6,6 +6,25 @@ import tempfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
+# Plain, geometry (.g##) and unsteady flow (.u##) description markers.
+_DESCRIPTION_BEGIN = {"BEGIN DESCRIPTION:", "BEGIN GEOM DESCRIPTION:", "BEGIN FILE DESCRIPTION:"}
+_DESCRIPTION_END = {"END DESCRIPTION:", "END GEOM DESCRIPTION:", "END FILE DESCRIPTION:"}
+
+
+def _mark_descriptions(lines):
+    """Yield each line, and whether it is a description's text or marker, not a setting."""
+    inside = False
+    for line in lines:
+        marker = line.strip()
+        begins, ends = marker in _DESCRIPTION_BEGIN, marker in _DESCRIPTION_END
+        yield line, inside or begins or ends
+        inside = begins or (inside and not ends)
+
+
+def _without_descriptions(lines):
+    """Drop the free text between description markers."""
+    return (line for line, described in _mark_descriptions(lines) if not described)
+
 
 def _split_ras_records(
     text: str | bytes, *, keepends: bool = True

@@ -270,14 +270,26 @@ def test_dss_relative_path_and_foreign_anchor_remain_truthful(tmp_path: Path) ->
         assert dss["readiness"] == "unknown"
 
 
-@pytest.mark.parametrize("switch, listed", [("", False), ("Use Prior WS= 0 \n", False), ("Use Prior WS=-1\n", True)])
-def test_prior_water_surface_is_an_input_only_when_switched_on(tmp_path: Path, switch: str, listed: bool) -> None:
+PRIOR = "Prior WS Filename=.\\missing.p04.hdf\nPrior WS Profile=02JAN1900 01:00:00\n"
+
+
+@pytest.mark.parametrize("header, listed", [
+    (PRIOR, False),
+    ("Use Prior WS= 0 \n" + PRIOR, False),
+    ("Use Prior WS=-1\n" + PRIOR, True),
+    ("Use Prior WS=1\n" + PRIOR, True),
+    # HEC-RAS 6.6 and 7.0.2 take the restart file when both are on, and the last switch in the file.
+    ("Use Prior WS=-1\nUse Prior WS=0\n" + PRIOR, False),
+    ("Use Prior WS=0\nUse Prior WS=-1\n" + PRIOR, True),
+    ("Use Restart=-1\nRestart Filename=missing.rst\nUse Prior WS=-1\n" + PRIOR, False),
+    ("BEGIN FILE DESCRIPTION:\nUse Prior WS=-1\n" + PRIOR + "END FILE DESCRIPTION:\n", False),
+])
+def test_prior_water_surface_is_an_input_only_when_hec_ras_reads_it(tmp_path: Path, header: str, listed: bool) -> None:
     project = _write_project(tmp_path / "source")
     flow = next(project.parent.glob("*.u[0-9][0-9]"))
-    flow.write_text(
-        flow.read_text() + "\nUse Restart= 0 \n" + switch
-        + "Prior WS Filename=.\\missing.p04.hdf\nPrior WS Profile=02JAN1900 01:00:00\n"
-    )
+    before, restart, after = flow.read_text().partition("Use Restart=0\n")
+    assert restart
+    flow.write_text(before + restart + header + after)
     assets = inspect_project_assets(project, depth="current_plan")
     rows = assets.loc[assets["asset_kind"] == "prior_ws"]
     assert len(rows) == int(listed)
