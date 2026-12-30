@@ -136,6 +136,8 @@ _LAZY_EXPORTS = {
     'AlabamaBleModels': ('.sources.state', 'AlabamaBleModels'),
     'M3Model': ('.sources.county', 'M3Model'),
     'RasCurrency': ('.RasCurrency', 'RasCurrency'),
+    'RasCopy': ('.RasCopy', 'RasCopy'),
+    'CopyPlan': ('.RasCopy', 'CopyPlan'),
     'RasControl': ('.RasControl', 'RasControl'),
     'RasTcu': ('.RasTcu', 'RasTcu'),
     'TcuStatus': ('.RasTcu', 'TcuStatus'),
@@ -476,6 +478,7 @@ __all__ = [
     'RasDocker', 'ContainerResult', 'ContainerEvent', 'ContainerBatchResult',
     # Core functionality
     'RasPrj', 'init_ras_project', 'get_ras_exe', 'ras', 'create_project_from_template',
+    'RasCopy', 'CopyPlan',
     'RasText', 'RasPlan', 'RasUnsteady', 'RasRestart', 'RasSteady', 'RasUtils', 'RasHydroCompare',
     'ProjectStageError', 'ProjectPopulationError', 'ProjectPathAmbiguityError',
     'ProjectLockedError', 'ProjectDriftError', 'ProjectCopyVerificationError',

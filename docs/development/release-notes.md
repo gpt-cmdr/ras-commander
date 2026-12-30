@@ -9,6 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Preview a project copy with `RasCopy.plan()`.** Select plans, compare
+  source sizes with and without results, and inspect proposed path edits,
+  omitted files and per-plan blockers. The read-only planner keeps required
+  prior results and flags unverified prepared sets for preparation.
+  See [Plan a project copy](../api/core.md#plan-a-project-copy) for the
+  versioned JSON report and scope.
+
 - **Optional 2D time series can be left out of result HDF files without repacking.**
   `HdfSlim.plan_leave_out()` reports which table-listed optional 2D series would be
   omitted, their stored sizes, and whether the file must stay full. `HdfSlim.leave_out()`

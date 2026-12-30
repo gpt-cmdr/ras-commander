@@ -28,6 +28,51 @@ and configuration types are instances. Construct those as documented.
 
 ## Project Management
 
+### Plan a project copy
+
+Use `RasCopy.plan()` before choosing a destination. This synthetic example
+selects two plans and compares the source bytes for both result options.
+
+```python
+from ras_commander import RasCopy
+
+report = RasCopy.plan("Model.prj", plans=[2, 4], results="none")
+print(report.answer, report.sizes)
+for number, status in report.plans.items():
+    print(number, status["blockers"], status["preparation_reason"])
+payload = report.to_dict()
+```
+
+Omit `plans` to include all declared plans. Pass `results="full"` to include
+available plan results. Both options retain a result used as an input.
+Planning writes no files and requires no HEC-RAS installation.
+
+The `ras-commander.copy-plan` version 1 report lists `files` with absolute
+sources and copy-relative destinations, `paths` with access classifications,
+`changes` with proposed replacements, and `omitted` items with reasons.
+Text line numbers start at 1. XML locations also include the element's byte
+offset in the UTF-8 encoding of the decoded document. XML values are decoded.
+An empty replacement removes a declaration or element. HDF locations use
+object paths, attribute names and zero-based value indices. Review the report
+before sharing it because it includes source paths.
+
+`can_run` describes file dependencies within the reported scope. The planner
+does not validate hydraulic inputs, read DSS records or HDF datasets, or
+launch a solver. It reads selected HDF attributes and follows recognized text,
+RAS Mapper and VRT references. It reports unrecognized paths as blockers.
+It excludes unverified prepared sets and flags every plan for preparation.
+Check `limitations` before using the inventory.
+
+::: ras_commander.RasCopy.RasCopy
+    options:
+      show_root_heading: true
+      heading_level: 4
+
+::: ras_commander.RasCopy.CopyPlan
+    options:
+      show_root_heading: true
+      heading_level: 4
+
 ### init_ras_project
 
 <a id="ras_commander.init_ras_project--create-a-new-rasprj-instance-with-prj-file"></a>
