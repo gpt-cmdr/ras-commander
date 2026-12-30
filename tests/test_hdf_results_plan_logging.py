@@ -154,3 +154,24 @@ def test_list_steady_variables_on_nonsteady_hdf_is_debug_only(tmp_path, caplog):
         record for record in caplog.records
         if record.name == LOGGER_NAME and record.levelno >= logging.WARNING
     ]
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_runtime_without_stored_compute_time_has_no_speed(tmp_path):
+    hdf_path = tmp_path / "zero_times.p01.hdf"
+    with h5py.File(hdf_path, "w") as hdf:
+        info = hdf.require_group("Plan Data/Plan Information")
+        info.attrs["Plan Name"] = np.bytes_("Plan")
+        info.attrs["Simulation Start Time"] = np.bytes_("01JAN1999 00:00:00")
+        info.attrs["Simulation End Time"] = np.bytes_("02JAN1999 00:00:00")
+        table = np.array(
+            [(b"Unsteady Flow Computations", b"model.p01", 0)],
+            dtype=[("Process", "S40"), ("Filename", "S40"), ("Compute Time (ms)", "<i4")],
+        )
+        hdf["Results/Summary/Compute Processes"] = table
+
+    runtime = HdfResultsPlan.get_runtime_data(hdf_path).iloc[0]
+
+    assert runtime["Complete Process (hr)"] == 0
+    assert np.isnan(runtime["Complete Process Speed (hr/hr)"])
+    assert np.isnan(runtime["Unsteady Flow Speed (hr/hr)"])

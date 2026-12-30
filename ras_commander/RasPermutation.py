@@ -428,15 +428,14 @@ class RasPermutation:
         from .hdf import HdfChannelCapacity, HdfResultsMesh
 
         try:
-            xs_df = HdfChannelCapacity.extract_max_wse(
-                hdf_path,
-                profile_names=["max_wse"],
-                ras_object=ras_object,
+            # extract_max_wse() warns about every plan without cross sections, which is
+            # the normal case for a 2D-only model.
+            values = pd.to_numeric(
+                pd.Series(HdfChannelCapacity._extract_single_plan_wse(hdf_path)[0]),
+                errors="coerce",
             )
-            if not xs_df.empty and "max_wse" in xs_df.columns:
-                values = pd.to_numeric(xs_df["max_wse"], errors="coerce")
-                if values.notna().any():
-                    return float(values.max())
+            if values.notna().any():
+                return float(values.max())
         except Exception as exc:
             from .fast_hdf import reraise_required
 

@@ -115,3 +115,24 @@ def test_invalid_engine_settings_are_refused_before_projects_are_generated(
     monkeypatch.setattr(RasPermutation, "generate_plans", staticmethod(unexpected))
     with pytest.raises(ValueError, match=message):
         RasMonteCarlo.run_ensemble("01", None, lambda *a: None, **kwargs)
+
+
+def test_max_wse_of_a_2d_only_plan_does_not_warn_about_cross_sections(
+    tmp_path, monkeypatch, caplog
+):
+    import h5py
+
+    from ras_commander.hdf import HdfResultsMesh
+
+    hdf_path = tmp_path / "model.p01.hdf"
+    h5py.File(hdf_path, "w").close()
+    monkeypatch.setattr(
+        HdfResultsMesh,
+        "get_mesh_max_ws",
+        staticmethod(lambda *a, **k: pd.DataFrame({"maximum_water_surface": [10.0, 12.5]})),
+    )
+
+    with caplog.at_level("WARNING"):
+        assert RasPermutation._extract_max_wse(hdf_path) == 12.5
+
+    assert not caplog.records

@@ -613,16 +613,19 @@ class HdfResultsPlan:
                 total_time = compute_processes_df['Compute Time (hours)'].sum()
                 compute_processes_summary['Complete Process (hr)'] = [total_time]
 
-                # Calculate speeds
+                # Calculate speeds. A run that stored no compute time has no speed.
+                def speed(hours):
+                    return simulation_hours / hours if hours > 0 else np.nan
+
                 if compute_processes_summary['Unsteady Flow Computations (hr)'][0] != 'N/A':
                     compute_processes_summary['Unsteady Flow Speed (hr/hr)'] = [
-                        simulation_hours / compute_processes_summary['Unsteady Flow Computations (hr)'][0]
+                        speed(compute_processes_summary['Unsteady Flow Computations (hr)'][0])
                     ]
                 else:
                     compute_processes_summary['Unsteady Flow Speed (hr/hr)'] = ['N/A']
 
                 compute_processes_summary['Complete Process Speed (hr/hr)'] = [
-                    simulation_hours / total_time
+                    speed(total_time)
                 ]
 
                 return pd.DataFrame(compute_processes_summary)
