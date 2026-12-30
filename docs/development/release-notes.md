@@ -9,6 +9,8 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+### 0.129.0 — 2026-12-30
+
 - **The native mapping engine requirement is now ras-commander-fast-map
   0.26.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
   installs `ras-commander-fast-map>=0.26.0,<0.27` on Windows x64 and Linux
@@ -64,6 +66,10 @@ alone does not identify a development checkout.
   in a batch folder therefore ran with the multiplier of the last sample, while the master
   log listed the intended values. Each sample now gets its own flow file. **Rerun earlier
   ensembles that varied a flow multiplier.**
+- **Mesh generation clips breaklines to the 2D area perimeter.** Breaklines and structure
+  lines that extend past the perimeter are clipped before cell points are generated, and
+  lines fully outside are left out. They no longer trigger a containment warning. The lines
+  stored in the geometry do not change.
 - **A 2D cell with two faces now gets a polygon.** HEC-RAS can cut a cell so that one straight
   face and one bent perimeter face enclose it. `HdfMesh.get_mesh_cell_polygons()` and
   `fast_hdf.packed_meshes()` skipped such cells as if they were ghost cells. They are now
