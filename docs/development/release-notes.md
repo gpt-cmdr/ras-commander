@@ -14,6 +14,22 @@ alone does not identify a development checkout.
   copy of the project. That copy included every result HDF in the folder, so each plan of a batch
   needed more time and disk space than the one before. A result that the plan or its unsteady
   flow file names, such as in `Prior WS Filename`, is still copied.
+- **The native mapping engine requirement is now ras-commander-fast-map
+  0.26.x.** `pip install ras-commander[fast-map]` (and the `fim` extra)
+  installs `ras-commander-fast-map>=0.26.0,<0.27` on Windows x64 and Linux
+  x86_64 (was `>=0.23.0,<0.24`). Mapping is faster, mostly in grouped depth
+  frames and derived maximum products. The mapping and terrain suites give the
+  same results on the published 0.23.0 and 0.26.0 Windows wheels, and the 2,048
+  raster files they write hold the same pixels.
+    - Effective terrain with modifications can change on some cells,
+      because Fast-Map 0.24.0 moved its profile arithmetic closer to RAS Mapper's.
+      Compressed effective-terrain GeoTIFFs can also differ in bytes with the
+      same pixels.
+    - Fast-Map 0.24.0 can sample polygon boundary elevations from the terrain
+      under the 7.0.1 rule. By default, `RasFim.build_effective_terrain()` still
+      refuses those polygons, as before.
+    - See the
+      [Fast-Map changelog](https://github.com/gpt-cmdr/ras-commander-fast-map/blob/main/CHANGELOG.md).
 - **Ensembles of 2D models no longer log two misleading warnings.** `RasPermutation` and
   `RasMonteCarlo` warned that cross-section results were missing from every plan without cross
   sections. `HdfResultsPlan.get_runtime_data()` divided by zero for runs that store no compute
