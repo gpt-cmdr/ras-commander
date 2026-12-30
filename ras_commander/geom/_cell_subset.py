@@ -925,6 +925,10 @@ def _apply_cell_subset(plan, hecras_version, hecras_dir, ras_object, timeout):
             release_native_sessions(staged_hdf, target)
             os.replace(staged_hdf, target)
             os.replace(staged, geometry)
+            # HEC-RAS 6.6 keeps the stored mesh only when the text is the newer
+            # file; otherwise it builds another mesh from the seeds.
+            written = max(target.stat().st_mtime_ns, geometry.stat().st_mtime_ns)
+            os.utime(geometry, ns=(written, written + 2_000_000_000))
         except BaseException:
             shutil.copy2(hdf_backup, target)
             shutil.copy2(text_backup, geometry)

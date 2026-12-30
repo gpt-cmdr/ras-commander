@@ -8,6 +8,7 @@ from a stale HDF. All HDF contexts close before native execution.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -716,10 +717,16 @@ def snapshot(
 
 
 def invalidate_products(hdf_path: Path) -> list[str]:
-    """Remove recognized derived tables so file freshness cannot hide old products."""
+    """Remove recognized derived tables so file freshness cannot hide old products.
+
+    The file keeps its modification time. HEC-RAS 6.6 discards the stored 2D
+    mesh and builds a new one when the geometry HDF is newer than its text
+    file, so this edit must not change which of the two is newer.
+    """
     removed = []
     if not hdf_path.exists():
         return removed
+    before = hdf_path.stat()
     with h5py.File(hdf_path, "r+") as hdf:
         from .GeomPreprocessor import GeomPreprocessor
 
@@ -775,6 +782,7 @@ def invalidate_products(hdf_path: Path) -> list[str]:
             if path in hdf:
                 del hdf[path]
                 removed.append(path)
+    os.utime(hdf_path, ns=(before.st_atime_ns, before.st_mtime_ns))
     return removed
 
 
