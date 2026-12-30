@@ -602,6 +602,19 @@ class RasPermutation:
                 "cannot add permutations"
             )
 
+        if getattr(apply_fn, "clones_unsteady", False):
+            # Each sample also takes one of the 99 unsteady flow file numbers.
+            available_slots = min(
+                available_slots,
+                MAX_PLANS_PER_PROJECT
+                - len(source_ras.get_prj_entries("Unsteady").index),
+            )
+            if available_slots <= 0:
+                raise ValueError(
+                    "Template project already contains 99 unsteady flow files; "
+                    "cannot give each permutation its own"
+                )
+
         effective_batch_size = min(
             MAX_PLANS_PER_PROJECT,
             max_plans_per_batch,

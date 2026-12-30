@@ -38,6 +38,7 @@ Scope and limitations
 
 from __future__ import annotations
 
+import glob
 import re
 import warnings
 from pathlib import Path
@@ -806,6 +807,55 @@ class RasMonteCarlo:
             "geom_hdf_path": geom_hdf_path,
             "unsteady_path": unsteady_path,
         }
+
+    @staticmethod
+    def _own_unsteady_file(
+        plan_path: Path,
+        unsteady_path: Path,
+        ras_object: Any = None,
+    ) -> Path:
+        """Return an unsteady file that only this plan uses, cloning a shared one."""
+        from .RasPlan import RasPlan
+        from .RasPrj import ras
+
+        # A ras_object of another project can resolve to that project's file.
+        if not RasMonteCarlo._paths_match(
+            unsteady_path.with_suffix(""), plan_path.with_suffix("")
+        ):
+            raise ValueError(
+                f"{unsteady_path} does not belong to the project of {plan_path}. "
+                "Pass the ras_object of that project."
+            )
+
+        shared = any(
+            other.name.lower() != plan_path.name.lower()
+            and re.fullmatch(r"\.p\d{2}", other.suffix, re.IGNORECASE)
+            and (RasMonteCarlo._read_plan_key(other, "Flow File") or "").lower()
+            == unsteady_path.suffix[1:].lower()
+            for other in plan_path.parent.glob(f"{glob.escape(plan_path.stem)}.p*")
+        )
+        if not shared:
+            return unsteady_path
+
+        project = ras_object or ras
+        project.check_initialized()
+        if not any(
+            RasMonteCarlo._paths_match(path, plan_path)
+            for path in project.plan_df["full_path"].dropna()
+        ):
+            raise ValueError(
+                f"{unsteady_path.name} is used by more than one plan. Pass the "
+                f"ras_object of the project that holds {plan_path.name}, so that "
+                "the plan can get its own copy."
+            )
+        if len(project.get_prj_entries("Unsteady")) >= 99:
+            raise ValueError(
+                f"{plan_path.name} needs its own unsteady flow file, but the project "
+                "already has 99. Use a smaller max_plans_per_batch."
+            )
+        number = RasPlan.clone_unsteady(unsteady_path.suffix[2:], ras_object=project)
+        RasPlan.set_unsteady(plan_path.suffix[2:], number, ras_object=project)
+        return unsteady_path.with_suffix(f".u{number}")
 
     @staticmethod
     def _resolve_geometry_hdf_from_results(
@@ -2517,6 +2567,10 @@ class RasMonteCarlo:
         field matching (river, reach, 2D area, BC line name) and
         must match exactly one boundary unless ``allow_multiple_matches=True``.
 
+        If another plan in the project uses the same unsteady flow file, the
+        plan first gets its own copy. The multiplier of one sample therefore
+        cannot replace that of another, or change the template plan.
+
         Args:
             bc_name: one boundary identifier (str) or several (list of str).
             allow_multiple_matches: permit a single name to scale multiple
@@ -2565,6 +2619,10 @@ class RasMonteCarlo:
                 allow_multiple_matches=allow_multiple_matches,
             )
 
+            unsteady_path = RasMonteCarlo._own_unsteady_file(
+                Path(plan_path), unsteady_path, ras_object=ras_object
+            )
+
             for location_string in location_strings:
                 updated = RasUnsteady.update_flow_multiplier_by_station(
                     unsteady_path,
@@ -2578,6 +2636,8 @@ class RasMonteCarlo:
                         f"'{location_string}' in {unsteady_path.name}"
                     )
 
+        # RasPermutation then also limits a batch by the free unsteady numbers.
+        apply_fn.clones_unsteady = True
         return apply_fn
 
     @staticmethod
@@ -2602,6 +2662,9 @@ class RasMonteCarlo:
             for fn in fns:
                 fn(plan_path, param_row, ras_object)
 
+        combined.clones_unsteady = any(
+            getattr(fn, "clones_unsteady", False) for fn in fns
+        )
         return combined
 
     @staticmethod
