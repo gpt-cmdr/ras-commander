@@ -56,12 +56,40 @@ An empty replacement removes a declaration or element. HDF locations use
 object paths, attribute names and zero-based value indices. Review the report
 before sharing it because it includes source paths.
 
-`can_run` describes file dependencies within the reported scope. The planner
-does not validate hydraulic inputs, read DSS records or HDF datasets, or
-launch a solver. It reads selected HDF attributes and follows recognized text,
-RAS Mapper and VRT references. It reports unrecognized paths as blockers.
-It excludes unverified prepared sets and flags every plan for preparation.
-Check `limitations` before using the inventory.
+`can_run` describes file dependencies within the reported scope. Each path
+includes its `needed_for` classification and the `rationale` behind it.
+
+| `needed_for` | Effect on the plan |
+| --- | --- |
+| `run` | A missing active input blocks the plan. A new output can be absent. |
+| `prepare` | A missing source for rebuilding geometry or spatial layers blocks the plan. |
+| `map` | A missing display layer or DXF background appears in the project omissions. |
+| `history` | GeoRAS import sources and references in optional results do not block a new run. |
+| `unknown` | An unrecognized active reference or an unresolved read blocks the plan. |
+
+The planner groups missing files once per project and blockers once per plan
+and file. Read `message` for the first location and `places` for every
+reference. A result used for initial conditions counts as an input even with
+`results="none"`. Its spatial dependencies receive the same checks as other
+inputs. An unreadable optional result has an `inspection_warning`.
+
+The planner conservatively treats geometry layer references as preparation
+inputs. HEC describes the use of terrain and land cover when
+[creating hydraulic property tables](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/6.0/development-of-a-2d-or-combined-1d-2d-model/creating-hydraulic-property-tables-for-2d-flow-areas).
+Whether HEC-RAS reopens each source for a particular run remains unverified.
+The planner also flags `ADH Filename` because its use at run time is
+uncertain.
+
+`Prior WS Filename` counts as an input only when `Use Prior WS` is on. In
+runs of HEC-RAS 6.6 and 7.0.2 without that switch, the results were the same
+with the file, without it and with the setting removed. With the switch on and
+the file missing, both versions stopped before computing.
+
+The planner reads selected HDF attributes and follows recognized text,
+RAS Mapper and VRT references. It does not validate hydraulic inputs, read
+DSS records or HDF datasets, or launch a solver. It excludes unverified
+prepared sets and flags every plan for preparation. Check `limitations`
+before using the inventory.
 
 ::: ras_commander.RasCopy.RasCopy
     options:

@@ -141,7 +141,7 @@ def test_prior_result_and_sizes(tmp_path):
     for n in (1, 2):
         with h5py.File(root / f"M.p0{n}.hdf", "w") as h:
             h.create_group("Results")
-    put(root / "M.u02", "Prior WS Filename=M.p01.hdf")
+    put(root / "M.u02", "Use Prior WS=-1\nPrior WS Filename=M.p01.hdf")
     r = RasCopy.plan(root, plans=[2])
     assert "M.p01.hdf" in names(r) and "M.p02.hdf" not in names(r)
     assert "M.p01" not in names(r)
@@ -227,8 +227,11 @@ def test_virtual_dependencies_and_invalid_results(tmp_path):
         h.create_group("Geometry")
     r = RasCopy.plan(root, results="full")
     assert {"Soil.hdf", "Other.hdf"} <= names(r)
-    assert not r.plans["01"]["can_run"]
+    assert r.plans["01"]["can_run"]
+    assert any("inspection_warning" in f for f in r.files if f["kind"] == "result")
     assert RasCopy.plan(root).plans["01"]["can_run"]
+    put(root / "M.u01", "Use Prior WS=-1\nPrior WS Filename=M.p01.hdf")
+    assert not RasCopy.plan(root).plans["01"]["can_run"]
 
 
 def test_prepared_continuation_and_unproven_complete_set(tmp_path):
@@ -276,13 +279,14 @@ def test_missing_enabled_boundary_file(tmp_path):
     assert not RasCopy.plan(root).plans["01"]["can_run"]
 
 
-def test_mapper_missing_geometry_local(tmp_path):
+def test_mapper_missing_geometry_is_only_a_map_omission(tmp_path):
     root = model(tmp_path, 2)
     put(root / "M.p02", "Geom File=g02\nFlow File=u02")
     put(root / "M.g02", "Geom Title=G2")
     put(root / "M.rasmap", '<RASMapper><Layer Type="RASGeometry" Filename="M.g02.hdf"/></RASMapper>')
     r = RasCopy.plan(root)
-    assert r.plans["01"]["can_run"] and not r.plans["02"]["can_run"]
+    assert r.plans["01"]["can_run"] and r.plans["02"]["can_run"]
+    assert any(o["source"].endswith("M.g02.hdf") for o in r.omitted)
 
 
 def test_unrecognized_hdf_filename_and_unsafe_output(tmp_path):
@@ -314,7 +318,7 @@ def test_dss_drive_relative_and_default_extension(tmp_path):
 
 def test_mapper_preserves_unassigned_layer_and_prior_result(tmp_path):
     root = model(tmp_path, 2)
-    put(root / "M.u02", "Prior WS Filename=M.p01.hdf")
+    put(root / "M.u02", "Use Prior WS=-1\nPrior WS Filename=M.p01.hdf")
     for n in (1, 99):
         with h5py.File(root / f"M.p{n:02}.hdf", "w") as h:
             h.create_group("Results")
@@ -342,3 +346,200 @@ def test_case_insensitive_collision_with_project_folder(tmp_path):
     r = RasCopy.plan(root)
     assert len({f["destination"].lower() for f in r.files}) == len(r.files)
     assert "dss/1/Rain.dss" in {f["destination"] for f in r.files}
+
+@pytest.mark.parametrize("key", ["Geom Raster", "GIS DTM", "GIS Stream Layer", "GIS Cross Section Layer"])
+def test_georas_history(tmp_path, key):
+    root = model(tmp_path)
+    put(root / "M.g01", f"Geom Title=G\n{key}=../old.shp")
+    r = RasCopy.plan(root)
+    assert r.plans["01"]["can_run"]
+    assert any(t["old"] == "../old.shp" and t["needed_for"] == "history" for t in r.paths)
+    assert any(o["reason"] == "already missing" for o in r.omitted)
+
+
+def test_map_omissions_once_across_plans(tmp_path):
+    root = model(tmp_path, 2)
+    with (root / "M.prj").open("a") as f:
+        f.write("DXF Filename=background.\n")
+    put(root / "M.rasmap", '<RASMapper><Layer Filename="gone.shp"/><Layer Filename=".\\gone.shp"/>'
+        '<Layer Filename="extra.vrt"/></RASMapper>')
+    put(root / "extra.vrt", '<VRTDataset><SourceFilename>lost.tif</SourceFilename></VRTDataset>')
+    r = RasCopy.plan(root)
+    assert r.answer == "Every plan can be run"
+    missing = [o for o in r.omitted if o["reason"] == "already missing"]
+    assert len(missing) == 3
+    assert len(next(o for o in missing if o["source"].endswith("gone.shp"))["places"]) == 2
+    assert all(t["needed_for"] == "map" for t in r.paths if t["old"].endswith((".shp", ".tif", ".")))
+
+
+def test_shared_dss_blocker_has_only_this_plans_places(tmp_path):
+    root = model(tmp_path, 2)
+    for i in (1, 2):
+        put(root / f"M.u0{i}", "DSS File=Input/rain.dss\nDSS File=.\\Input\\rain.dss\nUse DSS=True")
+    r = RasCopy.plan(root)
+    for n, status in r.plans.items():
+        issue, = status["blockers"]
+        assert issue["needed_for"] == "run" and len(issue["places"]) == 2
+        assert {p["line"] for p in issue["places"]} == {1, 2}
+        assert all(Path(p["file"]).suffix == ".u" + n for p in issue["places"])
+        assert all(word in issue["message"] for word in ("Plan " + n, "u" + n, "line 1", "rain.dss"))
+        assert "HEC-RAS will prepare" in status["preparation_reason"]
+
+
+@pytest.mark.parametrize("key", ["Land Cover Filename", "Terrain Filename", "Infiltration Filename",
+                                 "Soils Filename", "Sediment Bed Material Filename", "Percent Impervious Filename"])
+def test_preparation_and_result_history(tmp_path, key):
+    root = model(tmp_path, 2)
+    with h5py.File(root / "M.p01.hdf", "w") as h:
+        h.create_group("Results")
+        h.create_group("Geometry").attrs[key] = "lost.hdf"
+    r = RasCopy.plan(root, results="full")
+    assert r.answer == "Every plan can be run"
+    assert any(t["needed_for"] == "history" and t["old"] == "lost.hdf" for t in r.paths)
+    put(root / "M.u02", "Use Prior WS=-1\nPrior WS Filename=M.p01.hdf")
+    r = RasCopy.plan(root, results="full")
+    assert r.plans["01"]["can_run"]
+    assert r.plans["02"]["blockers"][0]["needed_for"] == "prepare"
+    with h5py.File(root / "M.g01.hdf", "w") as h:
+        h.attrs[key] = "lost.hdf"
+    assert RasCopy.plan(root).plans["01"]["blockers"][0]["needed_for"] == "prepare"
+
+
+def test_unknown_adh(tmp_path):
+    root = model(tmp_path)
+    with (root / "M.p01").open("a") as f:
+        f.write("ADH Filename=model.bc\n")
+    issue, = RasCopy.plan(root).plans["01"]["blockers"]
+    assert issue["needed_for"] == "unknown" and issue["reason"] == "not known whether HEC-RAS reads it"
+
+
+@pytest.mark.parametrize("switch, read", [("", False), ("Use Prior WS= 0 \n", False), ("Use Prior WS=-1\n", True)])
+def test_prior_water_surface_follows_its_own_switch(tmp_path, switch, read):
+    root = model(tmp_path)
+    # Use Restart is off in every case: it does not decide about this file.
+    put(root / "M.u01", "Use Restart= 0 \n" + switch + "Prior WS Filename=.\\missing.p04.hdf\n")
+    r = RasCopy.plan(root)
+    row, = [p for p in r.paths if p.get("key") == "prior ws filename"]
+    assert row["access"] == ("read" if read else "switched off")
+    assert r.plans["01"]["can_run"] is not read
+    if read:
+        issue, = r.plans["01"]["blockers"]
+        assert issue["needed_for"] == "run" and issue["reason"] == "already missing"
+    else:
+        assert any(o["reason"] == "switched off" for o in r.omitted)
+
+
+def test_prior_water_surface_switch_without_a_file(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.u01", "Use Prior WS=-1\n")
+    issue, = RasCopy.plan(root).plans["01"]["blockers"]
+    assert "missing Prior WS Filename" in issue["reason"]
+
+
+def test_switch_without_filename_is_a_setting_error(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.u01", "Boundary Location=A\nDSS Path=\nUse DSS=True")
+    r = RasCopy.plan(root)
+    assert not any(t["file"].endswith(".u01") for t in r.paths)
+    issue, = r.plans["01"]["blockers"]
+    assert issue["needed_for"] == "run" and "missing DSS File" in issue["reason"]
+
+
+def test_unknown_even_when_target_exists(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.u01", "New DSS File=here.dss")
+    put(root / "here.dss")
+    assert RasCopy.plan(root).plans["01"]["blockers"][0]["needed_for"] == "unknown"
+
+
+@pytest.mark.parametrize("source", ["DSS", "GDAL Raster File(s)"])
+def test_active_rain_missing_source(tmp_path, source):
+    root = model(tmp_path)
+    text = ("Met BC=Precipitation|Mode=Gridded\n"
+            f"Met BC=Precipitation|Gridded Source={source}\n")
+    put(root / "M.u01", "Precipitation Mode=Enable\n" + text)
+    assert not RasCopy.plan(root).plans["01"]["can_run"]
+    put(root / "M.u01", "Precipitation Mode=Disable\n" + text)
+    assert RasCopy.plan(root).plans["01"]["can_run"]
+
+
+def test_result_only_dependencies_do_not_block_or_override_inputs(tmp_path):
+    root = model(tmp_path)
+    with h5py.File(root / "M.p01.hdf", "w") as h:
+        h.create_group("Results")
+        h.attrs["Land Cover Filename"] = "cover.hdf"
+    with h5py.File(root / "cover.hdf", "w") as h:
+        h.attrs["Virtual Dependencies"] = ["missing.hdf"]
+    assert RasCopy.plan(root, results="full").plans["01"]["can_run"]
+    with h5py.File(root / "M.g01.hdf", "w") as h:
+        h.attrs["Land Cover Filename"] = "cover.hdf"
+    assert not RasCopy.plan(root, results="full").plans["01"]["can_run"]
+
+
+def test_classification_examples_across_formats(tmp_path):
+    root = model(tmp_path)
+    with (root / "M.p01").open("a") as f:
+        f.write("DSS Export Filename=out.dss\nSediment File=s01\n")
+    put(root / "M.u01", "Use Restart=1\nRestart Filename=start.rst\n"
+        "Met BC=Precipitation|Gridded DSS Filename=weather.dss\nDSS File=flow.dss")
+    put(root / "M.s01", '<Sediment><DSS File="bed.dss"/></Sediment>')
+    put(root / "M.rasmap", '<RASMapper><TerrainSourceFolder>../old</TerrainSourceFolder>'
+        '<Layer Filename="overlay.tif"/></RASMapper>')
+    with h5py.File(root / "M.g01.hdf", "w") as h:
+        h.attrs["Project Filename"] = "past.prj"
+        h.attrs["Terrain Filename"] = "surface.hdf"
+        h.attrs["Terrain Layername"] = "layer.name"
+        h.attrs["Land Cover Filename"] = "cover.hdf"
+        h.attrs["Infiltration Filename"] = "soil.hdf"
+    with h5py.File(root / "M.u01.hdf", "w") as h:
+        h.attrs["DSS Filename"] = "input.dss"
+        h.attrs["GDAL Filename"] = "rain.nc"
+    with h5py.File(root / "cover.hdf", "w") as h:
+        h.attrs["Virtual Dependencies"] = ["other.hdf"]
+    with h5py.File(root / "surface.hdf", "w"):
+        pass
+    put(root / "surface.vrt", '<VRTDataset><SourceFilename>tile.tif</SourceFilename></VRTDataset>')
+    r = RasCopy.plan(root)
+    by_value = {row["old"]: row["needed_for"] for row in r.paths}
+    assert "layer.name" not in by_value
+    for name in ("g01", "out.dss", "start.rst", "weather.dss", "flow.dss", "bed.dss", "input.dss", "rain.nc"):
+        assert by_value[name] == "run"
+    for name in ("surface.hdf", "cover.hdf", "soil.hdf", "other.hdf", "tile.tif"):
+        assert by_value[name] == "prepare"
+    assert by_value["past.prj"] == by_value["../old"] == "history"
+    assert by_value["overlay.tif"] == "map"
+    assert all(row["rationale"] for row in r.paths)
+    assert r.to_dict() == json.loads(json.dumps(r.to_dict()))
+
+
+def test_map_reference_does_not_downgrade_a_run_dependency(tmp_path):
+    root = model(tmp_path, 2)
+    put(root / "M.u01", "DSS File=gone.dss")
+    put(root / "M.rasmap", '<RASMapper><Layer Filename="gone.dss"/></RASMapper>')
+    r = RasCopy.plan(root)
+    assert r.plans["02"]["can_run"]
+    issue, = r.plans["01"]["blockers"]
+    assert issue["needed_for"] == "run" and len(issue["places"]) == 1
+    missing, = (o for o in r.omitted if o["reason"] == "already missing")
+    assert len(missing["places"]) == 2
+
+
+def test_unknown_hdf_in_result_is_history_until_used(tmp_path):
+    root = model(tmp_path, 2)
+    with h5py.File(root / "M.p01.hdf", "w") as h:
+        h.create_group("Results")
+        h.attrs["Future Filename"] = "unresolved.hdf"
+    assert RasCopy.plan(root, results="full").plans["01"]["can_run"]
+    put(root / "M.u02", "Use Prior WS=-1\nPrior WS Filename=M.p01.hdf")
+    r = RasCopy.plan(root, results="full")
+    assert r.plans["01"]["can_run"] and not r.plans["02"]["can_run"]
+
+
+def test_registered_but_unused_flow_does_not_block_selected_plans(tmp_path):
+    root = model(tmp_path)
+    with (root / "M.prj").open("a") as f:
+        f.write("Unsteady File=u99\n")
+    put(root / "M.u99", "Use DSS=True\nDSS File=old.dss")
+    r = RasCopy.plan(root)
+    assert r.plans["01"]["can_run"]
+    assert any(o["source"].endswith("old.dss") for o in r.omitted)

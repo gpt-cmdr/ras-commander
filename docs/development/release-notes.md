@@ -11,8 +11,10 @@ alone does not identify a development checkout.
 
 - **Preview a project copy with `RasCopy.plan()`.** Select plans, compare
   source sizes with and without results, and inspect proposed path edits,
-  omitted files and per-plan blockers. The read-only planner keeps required
-  prior results and flags unverified prepared sets for preparation.
+  omitted files and per-plan blockers. Missing map layers and historical
+  sources appear separately from computation and preparation blockers.
+  The read-only planner keeps required prior results and flags unverified
+  prepared sets for preparation.
   See [Plan a project copy](../api/core.md#plan-a-project-copy) for the
   versioned JSON report and scope.
 

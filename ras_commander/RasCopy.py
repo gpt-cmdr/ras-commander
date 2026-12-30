@@ -17,6 +17,7 @@ import numpy as np
 
 from ._ras_text import _split_ras_records
 from .Decorators import log_call
+from .fast_hdf import read_attr, reraise_required
 from .LoggingConfig import get_logger
 
 logger = get_logger(__name__)
@@ -45,6 +46,45 @@ class CopyPlan:
 
 
 _OFF, _UNKNOWN = "switched off", "not understood"
+_UNCERTAIN = "not known whether HEC-RAS reads it"
+
+# Exact keys, grouped by the reason for following them. A suffix or a file
+# extension alone cannot establish what the program does with a reference.
+_RULES = [
+    ("text", ("plan file", "geom file", "flow file", "unsteady file", "quasiunsteady file",
+              "quasi-steady file", "sediment file", "water quality file", "wq file"),
+     "run", "The project and plan select the model inputs."),
+    ("text", ("dss file", "dss filename", "gate dss file", "gate dss filename", "specific gage file"),
+     "run", "Boundary and gate data are inputs. Plan and project DSS outputs must be writable."),
+    ("text", ("restart filename", "prior ws filename", "hotstart file", "prior plan file",
+              "initial conditions file", "initial condition file", "ic file"),
+     "run", "Initial conditions depend on the named state or earlier result."),
+    ("text", ("output dss", "dss export filename", "gradation file name"),
+     "run", "The computation can write these outputs."),
+    ("weather", ("gridded dss filename", "point dss filename", "gridded gdal filename"),
+     "run", "Active meteorological forcing supplies the solver."),
+    ("geometry", ("geom raster", "gis dtm", "gis stream layer", "gis cross section layer"),
+     "history", "These GeoRAS records identify the sources of imported geometry."),
+    ("project", ("dxf filename",), "map", "The DXF is a background drawing."),
+    ("plan", ("adh filename",), "unknown", "The AdH boundary link has no verified read or write direction."),
+    ("mapper", ("filename", "geometryhdf", "outputfilename", "storedfilename"),
+     "map", "Mapper displays layers and creates stored maps independently of computation."),
+    ("mapper", ("folder",), "history", "Mapper remembers file picker locations."),
+    ("xml", ("dss file",), "run", "Sediment and quasi-steady XML name DSS inputs."),
+    ("vrt", ("sourcefilename",), "prepare", "A virtual raster depends on the referenced tiles."),
+    ("hdf", ("terrain filename", "land cover filename", "projection filename", "projection"),
+     "prepare", "Geometry processing can rebuild spatial inputs and hydraulic property tables."),
+    ("hdf", ("infiltration filename", "soils filename", "soil filename", "percent impervious filename",
+             "sediment bed material filename", "bed material filename"),
+     "prepare", "Geometry may need the source layer to rebuild cell properties."),
+    ("hdf", ("file", "virtual dependencies"), "prepare", "The spatial layer depends on these external files."),
+    ("hdf", ("dss filename", "dss file"), "run", "The HDF identifies an external time series."),
+    ("hdf", ("gdal filename",), "run", "A meteorological raster may supply forcing."),
+    ("hdf", ("project filename", "project file name", "geometry filename", "plan filename", "flow filename"),
+     "history", "These identify the model that produced the HDF."),
+    ("context", ("optional result",), "history", "A new computation replaces this result."),
+]
+_PURPOSE = {(scope, key): (purpose, why) for scope, keys, purpose, why in _RULES for key in keys}
 _ROLES = dict(g="geometry", u="flow", f="flow", q="flow", s="sediment", w="water quality", p="plan")
 _SLOT = re.compile(r"[gufqswp]\d{2,}", re.I)
 _PATH = re.compile(r"\\|^(?:[a-z]:|\.{0,2}/)|/[\w.-]+\.[a-z]|"
@@ -99,7 +139,7 @@ def _records(text):
             key = variable.lower() + "|" + key.strip().lower()
             val = val.strip().strip('"')
         if val and (key.endswith(("file", "filename", "file name", "folder", "mode", "source",
-                                  "use restart", "use dss", "gate name", "boundary location", "current plan"))
+                                  "use restart", "use prior ws", "use dss", "gate name", "boundary location", "current plan"))
                     or _PATH.search(val) or _BARE.fullmatch(val)):
             yield n, line, key, val
 
@@ -121,9 +161,17 @@ def _text(text, role):
         else:
             settings[key].add(val.lower())
     off = {"false", "0", "no"}
-    if settings["use restart"] - off and not settings["restart filename"]:
-        n = next(n for n, _, k, _ in rows if k == "use restart")
-        yield dict(line=n, old="", detail="missing Restart Filename"), "restart", _UNKNOWN
+    for switch, name in (("use restart", "Restart Filename"), ("use prior ws", "Prior WS Filename")):
+        if settings[switch] - off and not settings[name.lower()]:
+            n = next(n for n, _, k, _ in rows if k == switch)
+            yield dict(line=n, old="", detail="missing " + name), "restart", _UNKNOWN
+    if "enable" in settings["precipitation mode"] and "gridded" in settings["precipitation|mode"]:
+        for source in settings["precipitation|gridded source"]:
+            prefix = "precipitation|gridded " + source.split()[0]
+            if not settings[prefix + " filename"] and not settings[prefix + " folder"]:
+                n = next(n for n, _, k, _ in rows if k == "precipitation|gridded source")
+                yield dict(line=n, old="", detail="cannot verify the active gridded precipitation source",
+                           needed_for="unknown"), "precipitation", _UNKNOWN
     inherited = {b for (b, g, k), values in switches.items()
                  if k == "gate use dss" and values - off and not switches.get((b, g, "gate dss file"))}
     for n, line, key, val in rows:
@@ -154,6 +202,10 @@ def _text(text, role):
                 kind = "restart"
                 if settings["use restart"] and settings["use restart"] <= off:
                     access = _OFF
+            # HEC-RAS 6.6 and 7.0.2 ignore the file, even a missing one, without
+            # this switch. With it, a missing file stops the computation.
+            if key == "prior ws filename" and settings["use prior ws"] <= off:
+                access = _OFF
             if key in ("dss file", "gate dss file"):
                 flags = switches[b, g if key.startswith("gate") else None, key.replace("dss file", "use dss")]
                 if flags and flags <= off and (key.startswith("gate") or b not in inherited):
@@ -170,14 +222,15 @@ def _text(text, role):
                 access = _UNKNOWN
         elif key == "geom raster":
             val = val.split(",", 1)[0]
-        elif key in ("gis dtm", "gis stream layer", "gis cross section layer"):
+        elif key in ("gis dtm", "gis stream layer", "gis cross section layer", "dxf filename", "adh filename"):
             pass
-        elif _PATH.search(val) or _BARE.fullmatch(val) or (
+        elif key.endswith((" filename", " file name")) or _PATH.search(val) or _BARE.fullmatch(val) or (
                 key.endswith(" file") and not re.fullmatch(r"[-\d TF]+", val)):
             access = _UNKNOWN
         else:
             continue
-        yield dict(line=n, old=val), kind, access
+        scope = "weather" if variable else role if (role, field) in _PURPOSE else "text"
+        yield dict(line=n, old=val, key=key, rule=(scope, field)), kind, access
 
 
 def _hdf(path):
@@ -195,15 +248,15 @@ def _hdf(path):
                 continue
             if info.get_storage_size() > 65536 or info.get_space().get_simple_extent_npoints() > 256:
                 raise ValueError(f"large attribute {obj.name} {attr}")
-            for i, raw in enumerate(np.asarray(obj.attrs[attr]).flat):
+            for i, raw in enumerate(np.asarray(read_attr(obj, attr)).flat):
                 val = (_decode(raw) if isinstance(raw, bytes) else str(raw)).strip(" \0")
-                if not val or not _PATH.search(val):
+                if not val or not (_PATH.search(val) or ("file" in key and _BARE.fullmatch(val))):
                     continue
-                loc = dict(object=obj.name, attribute=attr, index=i, old=val)
+                loc = dict(object=obj.name, attribute=attr, index=i, old=val, rule=("hdf", key))
                 kind = _kind(key, val)
                 if key in ("project filename", "project file name", "geometry filename", "plan filename", "flow filename"):
                     access = _OFF
-                elif key in ("file", "virtual dependencies") or _kind(key, "") != "map layer":
+                elif ("hdf", key) in _PURPOSE:
                     access = "read"
                 else:
                     access = _UNKNOWN
@@ -259,6 +312,8 @@ class _Inventory:
         self.links = defaultdict(set)
         self.faults = defaultdict(list)
         self.used = set()
+        self.context = {}
+        self.missing = {}
 
     def place(self, path, kind):
         if path not in self.places:
@@ -289,8 +344,34 @@ class _Inventory:
     def omit(self, source, reason, **loc):
         self.omitted.append(dict(source=str(source), reason=reason, **loc))
 
+    def missing_file(self, parent, row, source):
+        # Group mentions for the project report. Keep the dependency edges
+        # separate so two plans reading the same file see only their own lines.
+        key = str(source).replace("\\", "/").casefold()
+        if key not in self.missing:
+            self.missing[key] = dict(source=str(source), reason="already missing", places=[])
+            self.omitted.append(self.missing[key])
+        self.missing[key]["places"].append(row)
+        if row["needed_for"] in ("run", "prepare"):
+            owner = source if parent == self.project and isinstance(source, Path) else parent
+            self.faults[owner].append(dict(row, reason="already missing", source=str(source)))
+
     def reference(self, parent, loc, kind, access, *, excluded=False):
-        row = dict(file=str(parent), **loc, access=access)
+        loc = loc.copy()
+        rule = loc.pop("rule", None)
+        if "detail" in loc:
+            if not excluded:
+                loc.setdefault("needed_for", "run")
+                self.faults[parent].append(dict(file=str(parent), **loc, reason=loc["detail"]))
+            return
+        if self.context.get(parent) == "history":
+            rule = ("context", "optional result")
+            if access == _UNKNOWN:
+                access = _OFF
+        elif self.context.get(parent) == "map" and rule in _PURPOSE:
+            rule = ("mapper", "filename")
+        purpose, why = _PURPOSE.get(rule, ("unknown", "Unrecognized reference."))
+        row = dict(file=str(parent), **loc, access=access, kind=kind, needed_for=purpose, rationale=why)
         self.paths.append(row)
         old = row["old"]
         if excluded:
@@ -299,7 +380,10 @@ class _Inventory:
         if access == _OFF:
             self.omit(old, "calculation history" if "object" in loc else _OFF, **row)
             return
-        if access == _UNKNOWN:
+        if purpose == "unknown" and rule in _PURPOSE:
+            self.faults[parent].append(dict(row, reason=_UNCERTAIN))
+        elif purpose == "unknown" or access == _UNKNOWN:
+            row.update(access=_UNKNOWN, needed_for="unknown")
             self.faults[parent].append(dict(row, reason=_UNKNOWN))
             self.omit(old, _UNKNOWN, **row)
             return
@@ -314,10 +398,15 @@ class _Inventory:
         else:
             name = old
         win = PureWindowsPath(name)
+        optional = purpose in ("map", "history") and access == "read"
+        if optional and name.endswith("."):
+            self.missing_file(parent, row, old)
+            return
         if any(re.search(r'[\x00-\x1f<>:"|?*]', part) or part.endswith((" ", "."))
                for part in win.parts if part not in (win.anchor, "..")):
             row.update(access=_UNKNOWN)
-            self.faults[parent].append(dict(row, reason="invalid Windows path"))
+            if not optional:
+                self.faults[parent].append(dict(row, reason="invalid Windows path"))
             self.omit(old, "invalid Windows path", **row)
             return
         foreign = win.drive and (os.name != "nt" or (
@@ -325,8 +414,7 @@ class _Inventory:
         if foreign:
             # A Windows drive is never a relative directory on Linux.
             if access == "read":
-                self.omit(old, "already missing", **row)
-                self.faults[parent].append(dict(row, reason="unavailable drive"))
+                self.missing_file(parent, row, old)
                 return
             target = Path(win.drive + "/", *win.parts[1:]) if os.name == "nt" else Path("/", win.drive, *win.parts[1:])
         else:
@@ -336,7 +424,9 @@ class _Inventory:
         if not win.name or win.name == ".." or (not foreign and target.is_dir()) or (
                 shorthand and target.parent != self.root):
             row.update(access=_UNKNOWN)
-            self.faults[parent].append(dict(row, reason="unsafe or unsupported file location"))
+            if not optional:
+                self.faults[parent].append(dict(row, reason="unsafe or unsupported file location"))
+            self.omit(old, "unsafe or unsupported file location", **row)
             return
         dest = self.place(target, kind)
         row.update(destination=dest, source=str(target), kind=kind)
@@ -346,24 +436,28 @@ class _Inventory:
                 self.changes.append(dict(row, new=new.replace("/", "\\")))
         if access == "written":
             return
-        self.links[parent].add(target)
+        if purpose in ("run", "prepare"):
+            self.links[parent].add(target)
+        elif target not in self.files and (purpose == "map" or parent in self.context):
+            self.context[target] = purpose
         if not target.is_file():
-            self.omit(target, "already missing", file=str(parent), **loc)
-            self.faults[target].append(dict(row, reason="already missing"))
+            self.missing_file(parent, row, target)
         else:
             self.take(target, kind, dict(file=str(parent), **loc))
         return target
 
-    def sidecar(self, parent, name, kind, *, required=False):
+    def sidecar(self, parent, name, kind, *, required=False, history=False):
         path = self.resolve(parent.parent, name)
         if path == self.project:
             self.faults[parent].append(dict(file=str(parent), old=name, reason="sidecar conflicts with project"))
         elif path.is_file():
-            self.links[parent].add(path)
+            if history or parent in self.context:
+                self.context.setdefault(path, "history" if history else self.context[parent])
+            else:
+                self.links[parent].add(path)
             self.take(path, kind, dict(belongs_to=str(parent)))
         elif required:
-            self.omit(path, "already missing", belongs_to=str(parent))
-            self.faults[parent].append(dict(file=str(parent), old=name, reason="already missing"))
+            self.missing_file(parent, dict(file=str(parent), old=name, needed_for="map"), path)
 
     def take(self, path, kind, why):
         if path in self.files:
@@ -401,7 +495,11 @@ class _Inventory:
                 if ext.startswith((".g", ".u")):
                     self.sidecar(path, path.name + ".hdf", kind + " HDF")
         except (ValueError, OSError, RuntimeError, KeyError, expat.ExpatError) as exc:
-            self.faults[path].append(dict(file=str(path), reason=f"not understood ({exc})"))
+            reraise_required(exc)
+            if path in self.context:
+                self.files[path]["inspection_warning"] = f"could not inspect {self.context[path]} file ({exc})"
+            else:
+                self.faults[path].append(dict(file=str(path), reason=f"not understood ({exc})"))
 
     def xml(self, path, text, kind):
         data, nodes = _xml(text)
@@ -429,18 +527,21 @@ class _Inventory:
                 skip = node["end"]
                 self.changes.append(dict(file=str(path), **location, old=data[node["start"]:skip].decode(), new=""))
                 self.omit(filename, reason, file=str(path), **location)
-                self.reference(path, dict(location, old=filename), "map layer", _OFF, excluded=True)
+                self.reference(path, dict(location, old=filename, rule=("mapper", "filename")), "map layer", _OFF, excluded=True)
                 continue
             for key, val in [*attrs.items(), ("text", node["text"].strip())]:
                 if not val or (tag == "dss" and key == "path"):
                     continue
                 child, access = _kind(label, val), "read"
+                rule = ("mapper", key) if path.suffix.lower() == ".rasmap" else ("xml", tag + " " + key)
                 if key == "text" and tag == "sourcefilename":
                     child = kind
+                    rule = ("vrt", tag)
                     if attrs.get("relativetovrt") == "0":
                         self.changes.append(dict(file=str(path), **location, attribute="relativeToVRT", old="0", new="1"))
                 elif key == "text" and tag.endswith("folder"):
                     access = _OFF  # Mapper file picker history
+                    rule = ("mapper", "folder")
                 elif key in ("filename", "geometryhdf") or (tag == "dss" and key == "file"):
                     pass
                 elif key in ("outputfilename", "storedfilename"):
@@ -449,19 +550,16 @@ class _Inventory:
                     access = _UNKNOWN
                 else:
                     continue
-                target = self.reference(path, dict(location, attribute=key, old=val), child, access)
-                if slot and target:
-                    component = self.resolve(self.root, self.project.stem + "." + slot[1])
-                    self.links[component].add(target)
+                self.reference(path, dict(location, attribute=key, old=val, rule=rule), child, access)
 
     def prepared(self, number, plan):
         geom = next((f.suffix[2:] for f in self.links[plan] if f.suffix.lower().startswith(".g")), number)
         parts = [self.resolve(self.root, self.project.stem + "." + ext)
                  for ext in ("p" + number + ".tmp.hdf", "b" + number, "x" + geom, "c" + geom)]
         missing = [part.name for part in parts[:3] if not part.is_file()]
-        reason = "unverified prepared set"
-        if missing:
-            reason += ", missing " + ", ".join(missing)
+        cause = ("these files are missing (" + ", ".join(missing) + ")" if missing else
+                 "the available files cannot be verified as one set for the current inputs")
+        reason = f"HEC-RAS will prepare plan {number} again because {cause}."
         self.plans[number]["preparation_reason"] = reason
         for part in parts:
             if not part.is_file():
@@ -475,6 +573,7 @@ class _Inventory:
                 for ref in refs:
                     self.reference(part, *ref, excluded=True)
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
+                reraise_required(exc)
                 self.omit(part, f"not understood ({exc})")
 
     def build(self, rows, subset):
@@ -507,7 +606,7 @@ class _Inventory:
                 result = self.resolve(self.root, project.stem + "." + suffix)
                 if result.is_file() and result not in self.files:
                     if self.full:
-                        self.sidecar(plan, result.name, "result")
+                        self.sidecar(plan, result.name, "result", history=True)
                     else:
                         self.omit(result, "result left out")
         self.sidecar(project, project.stem + ".rasmap", "Mapper")
@@ -516,19 +615,24 @@ class _Inventory:
                 existing = self.files.get(Path(row["source"]))
                 if existing and existing["kind"] != row["kind"]:
                     self.faults[Path(row["file"])].append(dict(row, reason="output conflicts with input"))
-        # Attribute faults to every plan reachable through shared dependencies.
-        for path, numbers in list(self.owners.items()):
+        # Project catalogues can include components that no selected plan reads.
+        # Track their reach separately from shared project or Mapper faults.
+        catalogue = set()
+        roots = [(path, catalogue) for path in self.links[project] if _SLOT.fullmatch(path.suffix[1:])]
+        for path, numbers in list(self.owners.items()) + roots:
+            if numbers is catalogue and (self.owners[path] or path in catalogue):
+                continue
             pending, seen = [path], set()
             while pending:
                 node = pending.pop()
                 if node not in seen:
                     seen.add(node)
-                    self.owners[node].update(numbers)
+                    if numbers is catalogue:
+                        catalogue.add(node)
+                    else:
+                        self.owners[node].update(numbers)
                     pending.extend(self.links[node])
-        for path, issues in self.faults.items():
-            for number in self.owners[path] or self.plans:
-                self.plans[number]["blockers"].extend(issues)
-                self.plans[number]["can_run"] = False
+        self.report_faults(catalogue)
         modes = defaultdict(set)
         for row in self.paths:
             if "destination" in row:
@@ -539,6 +643,37 @@ class _Inventory:
             elif row["access"] == "written" and "source" in row and Path(row["source"]) not in self.files:
                 self.omit(row["source"], "output only", file=row["file"])
         return sum(f["size"] for f in self.files.values())
+
+    def report_faults(self, catalogue):
+        grouped = defaultdict(dict)
+        for owner, issues in self.faults.items():
+            if owner in catalogue and not self.owners[owner]:
+                continue
+            for issue in issues:
+                for number in self.owners[owner] or self.plans:
+                    source = issue.get("source", issue.get("old"))
+                    key = (str(source).replace("\\", "/").casefold() if source else
+                           (issue["file"], issue.get("line"), issue["reason"]))
+                    item = grouped[number].setdefault(key, dict(issue, places=[]))
+                    item["places"].append(issue)
+        for number, files in grouped.items():
+            for item in files.values():
+                path = Path(item["file"])
+                suffix = path.suffix.lower()[1:]
+                label = f"Flow file {suffix}" if suffix.startswith(("u", "f", "q")) else path.name
+                if "line" in item:
+                    label += f", line {item['line']}"
+                if "object" in item:
+                    label += f", {item['object']} attribute {item['attribute']}"
+                value = item.get("old", "")
+                if item["reason"] == "already missing":
+                    detail = f"reads {value}, which isn't there"
+                else:
+                    detail = f"{value} ({item['reason']})".strip()
+                item.setdefault("needed_for", "unknown")
+                item["message"] = f"Plan {number} — {label} {detail}."
+                self.plans[number]["blockers"].append(item)
+                self.plans[number]["can_run"] = False
 
 
 class RasCopy:
