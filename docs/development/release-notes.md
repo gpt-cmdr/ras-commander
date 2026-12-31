@@ -9,6 +9,9 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- `RasCopy` no longer stops a plan because of an AdH boundary file that is
+  missing. HEC-RAS 6.6 and 7.0.2 computed Muncie plan 04 without it.
+
 - Pass `reviewed=report.fingerprint` to `RasCopy.copy()` to copy only the
   inventory you reviewed. Even with `make_anyway=True`, a change on retry
   raises `CopyChanged` with a fresh report. The planner respects disabled
