@@ -19,18 +19,20 @@ HARNESS_TIMEOUT_SECONDS = 3600
 
 # Scripts before 0.6.0 hold every result to 0.01, whatever its unit, and report no units.
 US_ONLY_SCRIPT = (
-    "This comparison script is older than fast-unsteady 0.6.0 and holds every result to 0.01, "
-    "which is wrong for metres. Use harness/compare.py of fast-unsteady 0.6.0 or newer."
+    "This comparison script does not know SI units. Before fast-unsteady 0.6.0 it held every "
+    "result to 0.01, which is wrong for metres. Use harness/compare.py of 0.6.0 or newer."
 )
 
 
 def script_knows_si(script):
+    """Tell from its text, to save two long runs. run_harness checks the report itself."""
     return "SI Units" in Path(script).read_text(encoding="utf-8", errors="replace")
 
 
 def _is_us(path):
     with h5py.File(path, "r") as hdf:
-        return _text(hdf.attrs.get("Units System", "")) == "US Customary"
+        units = np.ravel(hdf.attrs.get("Units System", ""))
+        return units.size == 1 and _text(units[0]) == "US Customary"
 
 
 def run_harness(

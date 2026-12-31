@@ -224,6 +224,7 @@ def test_the_options_are_those_of_the_released_harness(tmp_path):
     "systems, accepted",
     [
         (("US Customary", "US Customary"), True),
+        ((["US Customary"], "US Customary"), True),
         (("SI Units", "SI Units"), False),
         (("US Customary", "SI Units"), False),
         (("US Customary", None), False),
@@ -354,3 +355,23 @@ def test_the_settings_reach_the_run_and_the_harness(
     )
     assert result.failure == "stop here"
     assert seen == {"exactly": exactly, "tolerances": (flow, volume)}
+
+
+@pytest.mark.parametrize("length", [None, "ft"])
+def test_results_that_do_not_say_si_are_not_graded_for_an_si_project(tmp_path, monkeypatch, length):
+    run = SimpleNamespace(execution_details={
+        "solver_report": {"engine_report": {"run_s": 1.0}}, "result_hdf": "rust.hdf",
+    })
+    monkeypatch.setattr(RasCmdr, "compute_plan", lambda number, **given: run)
+    monkeypatch.setattr(VALIDATE, "_source_plan", lambda plan, source: ("01", None))
+    monkeypatch.setattr(VALIDATE, "_run_native", lambda *a: Path("native.hdf"))
+    report = {"units": {"length": length}} if length else {}
+    monkeypatch.setattr(VALIDATE, "run_harness", lambda *a: report)
+    result = RasValidate.compare_engines(
+        "01",
+        ras_object=_project(tmp_path, "SI Units"),
+        output_folder=tmp_path / "out",
+        compare_script=_script(tmp_path, HARNESS),
+    )
+    assert result.failure == "The project uses SI units, but its results do not say so"
+    assert result.parity_level is None

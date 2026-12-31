@@ -114,7 +114,8 @@ class RasValidate:
         L1 requires byte-equivalent dataset values and matching non-volatile
         summary attributes. L2 uses the harness's WSE bound (0.01 ft, or 0.003 m
         for an SI plan, which needs the script of fast-unsteady 0.6.0 or newer).
-        flow_rel_tol is a share of each native peak flow. volume_rel_tol is a
+        flow_rel_tol is a share of each native peak flow (the 0.7.0 script has a
+        floor for small flows, see the user guide). volume_rel_tol is a
         share of the native boundary inflow, or of starting volume plus inflow
         if the run starts with more water than flows in. check_l3=True checks
         the candidate error distributions against a same-core native repeat
@@ -141,7 +142,8 @@ class RasValidate:
             raise ValueError(
                 "compare_script must identify fast-unsteady's harness/compare.py"
             )
-        if RasPrj.get_project_units(source.prj_file) == "m" and not script_knows_si(script):
+        si = RasPrj.get_project_units(source.prj_file) == "m"
+        if si and not script_knows_si(script):
             raise ValueError(US_ONLY_SCRIPT)
         if (
             isinstance(num_cores, bool)
@@ -216,6 +218,8 @@ class RasValidate:
                 flow_rel_tol,
                 volume_rel_tol,
             )
+            if si and report.get("units", {}).get("length") != "m":
+                raise ValueError("The project uses SI units, but its results do not say so")
             aligned = collect_evidence(report, native, candidate)
             report["l3"] = {"pass": None, "reasons": []}
             result.comparison = report

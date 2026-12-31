@@ -13,7 +13,7 @@ alone does not identify a development checkout.
   fast-unsteady 0.7.0 and other public releases. It failed after both runs
   because it passed `--volume-tol`, which the script does not have. The
   parameter `volume_tol` is now `volume_rel_tol`, a share of the native run's
-  volume. SI plans are held to 0.003 m instead of 0.01 m and need the script of
+  boundary inflow, or of starting volume plus inflow. SI plans are held to 0.003 m instead of 0.01 m and need the script of
   0.6.0 or newer. The report names their units, the engine's options and how
   many 2D steps it repeated. `rust_follow_ras_exactly=True` compares without the
   repeated steps of engine 0.7.0.
