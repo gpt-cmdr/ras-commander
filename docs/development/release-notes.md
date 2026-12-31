@@ -9,6 +9,13 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- Pass `reviewed=report.fingerprint` to `RasCopy.copy()` to copy only the
+  inventory you reviewed. Even with `make_anyway=True`, a change on retry
+  raises `CopyChanged` with a fresh report. The planner respects disabled
+  wind, recognizes extensionless DSS inputs and warns about map name
+  conflicts. Verification handles scalar compound HDF values and mixed
+  encoding markers. String overflow errors identify the original file.
+
 - **Make a project copy with `RasCopy.copy()`.** Select plans and optional
   results, bring external inputs along, and check paths and file contents
   before publishing. `CopyBlocked.report` explains why a plan needs review.

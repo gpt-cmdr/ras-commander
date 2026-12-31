@@ -138,6 +138,7 @@ _LAZY_EXPORTS = {
     'RasCurrency': ('.RasCurrency', 'RasCurrency'),
     'RasCopy': ('.RasCopy', 'RasCopy'),
     'CopyResult': ('.RasCopy', 'CopyResult'),
+    'CopyChanged': ('.RasCopy', 'CopyChanged'),
     'CopyBlocked': ('.RasCopy', 'CopyBlocked'),
     'CopyPlan': ('.RasCopy', 'CopyPlan'),
     'RasControl': ('.RasControl', 'RasControl'),
@@ -480,7 +481,7 @@ __all__ = [
     'RasDocker', 'ContainerResult', 'ContainerEvent', 'ContainerBatchResult',
     # Core functionality
     'RasPrj', 'init_ras_project', 'get_ras_exe', 'ras', 'create_project_from_template',
-    'RasCopy', 'CopyPlan', 'CopyResult', 'CopyBlocked',
+    'RasCopy', 'CopyPlan', 'CopyResult', 'CopyBlocked', 'CopyChanged',
     'RasText', 'RasPlan', 'RasUnsteady', 'RasRestart', 'RasSteady', 'RasUtils', 'RasHydroCompare',
     'ProjectStageError', 'ProjectPopulationError', 'ProjectPathAmbiguityError',
     'ProjectLockedError', 'ProjectDriftError', 'ProjectCopyVerificationError',

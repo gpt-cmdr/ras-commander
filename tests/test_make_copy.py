@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ import h5py
 import numpy as np
 import pytest
 
-from ras_commander import CopyBlocked, RasCopy
+from ras_commander import CopyBlocked, CopyChanged, RasCopy
 from ras_commander import _copy_project as writer
 from test_ras_copy import model, put
 
@@ -627,19 +628,60 @@ def test_excluded_cloud(tmp_path, monkeypatch, part):
             RasCopy.copy(root, tmp_path / "full", results="full")
 
 
-def test_changes_to_exclusions(tmp_path):
+@pytest.mark.parametrize("before", [True, False])
+def test_changes_to_exclusions(tmp_path, before):
     root = model(tmp_path)
-    result = put(root / "M.O01")
-    prepared = put(root / "M.b01")
+    made = [root / f"M.{name}" for name in ("O01", "p01.hdf", "b01", "x01", "p01.tmp.hdf")]
+    for path in made if before else ():
+        put(path)
+    reviewed = RasCopy.plan(root).fingerprint
+    for path in made if before else ():
+        put(path, "DSS File=one.dss")
     attempts = []
 
     def save(stage, name):
         if stage == "recheck" and name is None:
             attempts.append(1)
-            put(result, "changed")
-            put(prepared, "DSS File=other.dss")
-    RasCopy.copy(root, tmp_path / "out", progress=save)
+            for path in made:
+                put(path, "DSS File=../another.dss")
+    RasCopy.copy(root, tmp_path / "out", progress=save, reviewed=reviewed)
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_reviewed_list_changes_while_copying(tmp_path, monkeypatch, attempts):
+    root = model(tmp_path)
+    first = RasCopy.plan(root)
+    plan, stages = RasCopy.plan, []
+
+    def later(*args, **kw):
+        report = plan(*args, **kw)
+        if stages.count("copying") == attempts and "recheck" in stages[-1:]:
+            report.limitations.append("something new")
+        return report
+
+    def progress(stage, name):
+        if stage == "copy" and name == "M.prj":
+            stages.append("copying")
+            if stages.count("copying") < attempts:  # Only its date, so that the copy is tried again.
+                os.utime(root / "M.u01", (1, 1))
+        elif name is None:
+            stages.append(stage)
+    monkeypatch.setattr(RasCopy, "plan", later)
+    with pytest.raises(CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, progress=progress)
+    assert "something new" in error.value.report.limitations
+    assert stages.count("copying") == attempts and "validate" not in stages
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".ras-*"))
+
+
+@pytest.mark.parametrize("value", ["", "  ", 123, False, "plan"])
+def test_reviewed_must_be_a_fingerprint(tmp_path, monkeypatch, value):
+    root = model(tmp_path)
+    value = RasCopy.plan(root) if value == "plan" else value
+    monkeypatch.setattr(RasCopy, "plan", lambda *a, **kw: pytest.fail("the project was looked at"))
+    with pytest.raises(ValueError if isinstance(value, str) else TypeError, match="fingerprint"):
+        RasCopy.copy(root, tmp_path / "out", reviewed=value)
 
 
 @pytest.mark.parametrize("name", ["out.", "out ", "CON", "con.txt", "LPT2.log", "bad?", "bad*", "bad|"])
@@ -703,8 +745,8 @@ def test_human_decision(tmp_path):
 
 def test_public_copy_api_docs():
     docs = (Path(__file__).parents[1] / "docs/api/core.md").read_text("utf8")
-    for name in ("CopyResult", "CopyBlocked"):
-        assert f"::: ras_commander.RasCopy.{name}" in docs
+    for name in ("RasCopy", "CopyPlan", "CopyResult", "CopyChanged", "CopyBlocked"):
+        assert re.search(rf"::: ras_commander\.RasCopy\.{name}\n    options:\n      show_root_heading: true", docs)
 
 
 
@@ -826,3 +868,81 @@ def test_wide_hdf_blocks(tmp_path, monkeypatch):
     monkeypatch.setattr(writer, "read_dataset", record)
     RasCopy.copy(root, tmp_path / "out")
     assert sum(blocks) == 24 << 20 and max(blocks) <= 4 << 20
+
+
+def test_repair_reviewed_retry(tmp_path):
+    root = model(tmp_path, 2)
+    for n in (1, 2):
+        put(root / f"M.u0{n}", f"DSS File=Rain{n}.dss")
+    good = put(root / "Rain2.dss")
+    first = RasCopy.plan(root)
+    assert first.fingerprint == RasCopy.plan(root).fingerprint
+
+    def change(stage, name):
+        if stage == "copy":
+            good.unlink(missing_ok=True)
+
+    with pytest.raises(writer.CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, make_anyway=True, progress=change)
+    assert not error.value.report.plans["02"]["can_run"]
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".ras-*"))
+
+
+def test_repair_reviewed_size(tmp_path):
+    root = model(tmp_path)
+    first = RasCopy.plan(root)
+    put(root / "M.u01", "DSS File=../inputs/Rain.dss")
+    put(tmp_path / "inputs/Rain.dss", "x" * 10000)
+    with pytest.raises(writer.CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint)
+    assert not (tmp_path / "out").exists()
+    assert error.value.report.sizes["none"] > first.sizes["none"]
+
+
+def test_repair_compound_reference(tmp_path):
+    with h5py.File(tmp_path / "a.hdf", "w") as h:
+        target = h.create_group("target")
+        dtype = np.dtype([("link", h5py.ref_dtype), ("values", h5py.vlen_dtype(np.dtype("i4")))])
+        def value():
+            a = np.empty((), dtype=dtype)
+            a["link"][()] = target.ref
+            a["values"][()] = np.array([1, 2])
+            return a[()]
+        a, b = value(), value()
+        assert writer._same_values(a, b, h, h)
+        b["values"][1] = 3
+        assert not writer._same_values(a, b, h, h)
+
+
+def test_repair_encoding(tmp_path):
+    raw = b"\xef\xbb\xbfName=\xe9\n"
+    edit = dict(line=1, old=raw.decode("cp1252").strip(), new="Name=Test")
+    assert writer._text_bytes(raw, [edit]) == b"Name=Test\n"
+
+
+def test_repair_overflow(tmp_path):
+    original = tmp_path / "source.hdf"
+    target = tmp_path / "temporary.hdf"
+    with h5py.File(original, "w") as h:
+        h.create_dataset("name", data=np.bytes_("a"))
+    shutil.copy(original, target)
+    edit = dict(object="/name", dataset=True, index=0, old="a", new="long")
+    with pytest.raises(ValueError, match="source.hdf"):
+        writer._edit(original, target, [edit], lambda: None)
+
+
+def test_repair_fingerprint_across_processes(tmp_path):
+    import subprocess
+    import sys
+    from ras_commander import CopyChanged
+
+    root = model(tmp_path)
+    report = RasCopy.plan(root)
+    script = "import sys; from ras_commander import RasCopy; print(RasCopy.plan(sys.argv[1]).fingerprint)"
+    (root / "M.u01").touch()
+    other = subprocess.check_output([sys.executable, "-B", "-c", script, str(root)], text=True)
+    assert other.strip().splitlines()[-1] == report.fingerprint
+    assert CopyChanged is writer.CopyChanged
+    with pytest.raises(CopyChanged):
+        RasCopy.copy(root, tmp_path / "out", results="full", reviewed=report.fingerprint)
+    assert RasCopy.copy(root, tmp_path / "out", reviewed=report.fingerprint).folder.is_dir()

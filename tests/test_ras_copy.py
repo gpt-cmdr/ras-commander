@@ -1040,3 +1040,39 @@ def test_collision_only_blocks_owners(tmp_path):
     put(root / "M.p02", "Geom File=g01\nFlow File=u02\nDSS File=DSS/1/a.dss")
     r = RasCopy.plan(root)
     assert [s["can_run"] for s in r.plans.values()] == [False, False, True]
+
+
+@pytest.mark.parametrize("mode", ["Wind Mode=Disable", "Wind Mode=No Wind Forces\nWind Mode=Disable"])
+def test_repair_disabled_wind(tmp_path, mode):
+    root = model(tmp_path)
+    put(root / "M.u01", f"{mode}\nMet BC=Wind Speed|Gridded DSS Filename=gone.dss")
+    assert RasCopy.plan(root).plans["01"]["can_run"]
+
+
+def test_repair_extensionless_dss(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.u01", "DSS File=g01")
+    assert not RasCopy.plan(root).plans["01"]["can_run"]
+    put(root / "g01")
+    assert "g01" in names(RasCopy.plan(root))
+
+
+def test_repair_map_conflict(tmp_path, monkeypatch):
+    from importlib import import_module
+    cls = import_module("ras_commander.RasCopy")._Inventory
+    original = cls.place
+
+    def place(self, path, kind):
+        dest = original(self, path, kind)
+        if dest == "second.tif":
+            self.places[path] = dest = "FIRST.tif"
+        return dest
+
+    monkeypatch.setattr(cls, "place", place)
+    root = model(tmp_path)
+    put(root / "M.rasmap", '<Mapper><Layer Filename="first.tif"/><Layer Filename="second.tif"/></Mapper>')
+    for name in ("first.tif", "second.tif"):
+        put(root / name)
+    report = RasCopy.plan(root)
+    assert report.plans["01"]["can_run"]
+    assert any("destination conflict" in s for s in report.limitations)

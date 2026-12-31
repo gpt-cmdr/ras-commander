@@ -47,6 +47,14 @@ class CopyResult:
         return dict(asdict(self), folder=str(self.folder))
 
 
+class CopyChanged(ValueError):
+    """The new inventory differs from the one reviewed before copying."""
+
+    def __init__(self, report):
+        self.report = report
+        super().__init__("The copy inventory changed. Review the new report before copying.")
+
+
 class CopyBlocked(ValueError):
     """The selected plans need review before copying."""
 
@@ -72,6 +80,7 @@ def _text_spans(raw, edits):
     try:
         text, encoding = raw[bom:].decode(), "utf-8"
     except UnicodeError:
+        bom = 0
         text, encoding = raw.decode("cp1252"), "cp1252"
     if "element" in edits[0]:
         data = text.encode()
@@ -152,7 +161,7 @@ def _verify_text(source, target, edits, check):
         raise ValueError(f"Text verification failed: {target}")
 
 
-def _replacement(obj, key, edits):
+def _replacement(obj, key, edits, source):
     field = obj.id if key is None else obj.attrs.get_id(key)
     tid = field.get_type().copy()
     value = obj[()] if key is None else obj.attrs[key]
@@ -173,7 +182,7 @@ def _replacement(obj, key, edits):
             size = len(new) + (tid.get_strpad() == h5py.h5t.STR_NULLTERM)
             if size > tid.get_size():
                 if key is None or field.shape != ():
-                    raise ValueError(f"{obj.file.filename} {obj.name} {key or ''}: fixed HDF string "
+                    raise ValueError(f"{source} {obj.name} {key or ''}: fixed HDF string "
                                      f"holds {tid.get_size()} bytes, needs {size}")
                 tid.set_size(size)
         result.flat[i] = new
@@ -200,7 +209,11 @@ def _same_values(a, b, original, copy):
     if a.dtype.names:
         return all(_same_values(a[k], b[k], original, copy) for k in a.dtype.names)
     if not a.shape:
-        return a.item() == b.item()
+        # Scalar compound fields can wrap an HDF reference or a variable-length array.
+        left, right = a.item(), b.item()
+        if isinstance(left, (h5py.Reference, np.ndarray)):
+            return _same_values(left, right, original, copy)
+        return left == right
     return all(_same_values(x, y, original, copy) for x, y in zip(a.flat, b.flat))
 
 
@@ -282,7 +295,7 @@ def _edit(source, target, edits, check):
     with h5py.File(target, "r+") as h:
         for (name, key), changes in fields.items():
             obj = h[name]
-            new, tid = _replacement(obj, key, changes)
+            new, tid = _replacement(obj, key, changes, source)
             expected[name, key] = new
             if key is None:
                 obj[()] = new
@@ -480,7 +493,12 @@ def _check_tree(root, owned):
         raise OSError(f"Missing staged entries: {owned.keys() - seen}")
 
 
-def make_copy(planner, project, folder, plans, results, make_anyway, progress, stopped):
+def make_copy(planner, project, folder, plans, results, make_anyway, progress, stopped, reviewed=None):
+    if reviewed is not None and not isinstance(reviewed, str):
+        raise TypeError("reviewed must be the fingerprint of a CopyPlan")
+    if reviewed is not None and not reviewed.strip():
+        raise ValueError("reviewed must be the fingerprint of a CopyPlan, not empty")
+
     def check(stage=None, name=None):
         if stage and progress:
             progress(stage, name)
@@ -509,6 +527,8 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
     def attempt():
         check("plan")
         report, before = inventory()
+        if reviewed is not None and report.fingerprint != reviewed:
+            raise CopyChanged(report)
         if not make_anyway and any(not p["can_run"] for p in report.plans.values()):
             raise CopyBlocked(report)
         check("destination")
@@ -559,6 +579,8 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             if hashes[root / f["destination"]] != actual:
                 raise _Changed(f"Source bytes changed: {source}")
         after, stamps = inventory()
+        if reviewed is not None and after.fingerprint != reviewed:
+            raise CopyChanged(after)
         if (before != stamps or after.files != report.files or after.changes != report.changes
                 or after.answer != report.answer):
             diff = next((p for p in before.keys() | stamps.keys() if before.get(p) != stamps.get(p)), project)

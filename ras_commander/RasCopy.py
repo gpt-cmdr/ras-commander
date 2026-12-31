@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from functools import cache
+import hashlib
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import posixpath
@@ -15,7 +17,7 @@ from xml.parsers import expat
 import h5py
 import numpy as np
 
-from ._copy_project import CopyBlocked, CopyResult, _CloudFile, _observe, _read_bytes, make_copy
+from ._copy_project import CopyBlocked, CopyChanged, CopyResult, _CloudFile, _observe, _read_bytes, make_copy
 from ._preprocess_inputs import _without_descriptions
 from ._ras_text import _split_ras_records
 from .Decorators import log_call
@@ -24,7 +26,7 @@ from .LoggingConfig import get_logger
 from .RasUtils import RasUtils
 
 logger = get_logger(__name__)
-__all__ = ["CopyPlan", "RasCopy", "CopyBlocked", "CopyResult"]
+__all__ = ["CopyPlan", "RasCopy", "CopyBlocked", "CopyChanged", "CopyResult"]
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,23 @@ class CopyPlan:
     schema: str = "ras-commander.copy-plan"
     version: int = 1
 
+    @property
+    def fingerprint(self) -> str:
+        """Identify this inventory, including choices and reasons, not file contents or dates.
+
+        A run in the source changes prepared files and results. When they are not copied, what is
+        said of them is not part of it: records marked ``excluded``, why a plan is prepared again,
+        and the size of the choice for results that was not made.
+        """
+        known = self.to_dict()
+        known["sizes"] = known["sizes"].get(self.results)
+        for key in ("paths", "omitted"):
+            known[key] = [record for record in known[key] if not record.get("excluded")]
+        for plan in known["plans"].values():
+            plan.pop("preparation_reason", None)
+        payload = json.dumps(known, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
+
     def to_dict(self) -> dict:
         """Return detached JSON-compatible records, including absolute source names."""
         return asdict(self)
@@ -53,9 +72,10 @@ _UNCERTAIN = "not known whether HEC-RAS reads it"
 
 # Exact keys, grouped by the reason for following them. A suffix or a file
 # extension alone cannot establish what the program does with a reference.
+_COMPONENTS = ("plan file", "geom file", "flow file", "unsteady file", "quasiunsteady file",
+              "quasi-steady file", "quasisteady file", "sediment file", "water quality file", "wq file")
 _RULES = [
-    ("text", ("plan file", "geom file", "flow file", "unsteady file", "quasiunsteady file",
-              "quasi-steady file", "quasisteady file", "sediment file", "water quality file", "wq file"),
+    ("text", _COMPONENTS,
      "run", "The project and plan select the model inputs."),
     ("text", ("dss file", "dss filename", "gate dss file", "gate dss filename", "specific gage file"),
      "run", "Boundary and gate data are inputs. Plan and project DSS outputs must be writable."),
@@ -162,7 +182,8 @@ def _records(text, *, flow=False):
 def _weather_off(settings, variable, field=""):
     modes = settings[variable + "|mode"]
     if (variable == "precipitation" and settings["precipitation mode"] == {"disable"}
-            or variable.startswith("wind ") and settings["wind mode"] == {"no wind forces"}
+            or variable.startswith("wind ") and settings["wind mode"]
+            and settings["wind mode"] <= {"no wind forces", "disable"}
             or modes in ({"none"}, {"constant"}, {"disable"})):
         return True
     parts = field.split()
@@ -255,7 +276,7 @@ def _text(text, role, settings=None, *, unsteady=False):
                 or field.rpartition(" ")[2] in {"title", "identifier", "id", "units", "station", "stations", "names"}
                 or field.endswith(" name") and not field.endswith("file name")):
             continue
-        if key.endswith(" file") and _SLOT.fullmatch(val):
+        if (key in _COMPONENTS or key == "prior plan file") and _SLOT.fullmatch(val):
             kind = _ROLES[val[0].lower()]
             if kind == "plan" and role != "project":
                 kind = "result"
@@ -423,6 +444,7 @@ class _Inventory:
         self.used = set()
         self.selected_components = set()
         self.context = {}
+        self.warnings = set()
         self.missing = {}
         self.deferred = []
         self.rebuild = False
@@ -721,7 +743,7 @@ class _Inventory:
                                              old=attrs.get("relativetovrt", ""), new="1"))
 
     def prepared(self, number, plan):
-        geom = next((f.suffix[2:] for f in self.links[plan] if f.suffix.lower().startswith(".g")), number)
+        geom = next((f.suffix[2:] for f in sorted(self.links[plan]) if f.suffix.lower().startswith(".g")), number)
         parts = [self.resolve(self.root, self.project.stem + "." + ext)
                  for ext in ("p" + number + ".tmp.hdf", "b" + number, "x" + geom, "c" + geom)]
         missing = [part.name for part in parts[:3] if not part.is_file()]
@@ -732,7 +754,7 @@ class _Inventory:
         for part in parts:
             if not part.is_file():
                 continue
-            self.omit(part, reason, plan=number)
+            self.omit(part, reason, plan=number, excluded=True)
             if part.suffix.lower().startswith(".c"):
                 continue
             try:
@@ -746,17 +768,18 @@ class _Inventory:
                 continue  # Prepared files are always omitted.
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
                 reraise_required(exc)
-                self.omit(part, f"not understood ({exc})")
+                self.omit(part, f"not understood ({exc})", excluded=True)
 
     def build(self, rows, subset):
         project = self.project
         self.take(project, "project", dict(selected=True))
         lines = {n: line for n, line, _, _ in rows}
         refs = list(_text(self.read(project, "text"), "project"))
-        self.declared = {loc["old"].lower() for loc, _, _ in refs if _SLOT.fullmatch(loc["old"])}
+        self.declared = {loc["old"].lower() for loc, _, _ in refs
+                         if loc.get("key") in _COMPONENTS and _SLOT.fullmatch(loc["old"])}
         for loc, kind, access in sorted(refs, key=lambda r: r[1] != "plan"):
             token = loc["old"].lower()
-            if _SLOT.fullmatch(token):
+            if loc.get("key") in _COMPONENTS and _SLOT.fullmatch(token):
                 if (token[1:] not in self.plans if kind == "plan" else subset and token not in self.used):
                     self.changes.append(dict(file=str(project), line=loc["line"], old=lines[loc["line"]], new=""))
                     self.omit(token, "plan or component left out", file=str(project), line=loc["line"])
@@ -788,7 +811,7 @@ class _Inventory:
                     if self.full:
                         self.sidecar(plan, result.name, "result", history=True)
                     else:
-                        self.omit(result, "result left out")
+                        self.omit(result, "result left out", excluded=True)
         if self.rebuild and not any(r["file"] == str(self.mapper) and r["kind"] == "terrain"
                                     and r["needed_for"] == "prepare" for r in self.paths):
             self.faults[self.mapper].append(dict(file=str(self.mapper), needed_for="prepare",
@@ -810,8 +833,10 @@ class _Inventory:
             conflicts = paths.union(*(destinations.get(p, ()) for p in dest.parents))
             if len(conflicts) > 1:
                 reason = "destination conflict between " + " and ".join(sorted(map(str, conflicts)))
-                for path in conflicts:
-                    for owner in affected[path]:
+                for path in sorted(conflicts):
+                    if path in self.context:
+                        self.warnings.add(reason)
+                    for owner in sorted(affected[path]):
                         self.faults[owner].append(dict(file=str(owner), reason=reason))
         # Project catalogues can include components that no selected plan reads.
         # Track their reach separately from shared project or Mapper faults.
@@ -880,15 +905,16 @@ class RasCopy:
     @staticmethod
     @log_call
     def copy(project: str | Path, destination: str | Path, *, plans=None, results="none",
-             make_anyway=False, progress=None, stopped=None) -> CopyResult:
+             make_anyway=False, progress=None, stopped=None, reviewed=None) -> CopyResult:
         """Copy into a new directory under an existing parent.
 
         Only a person who reviewed CopyBlocked.report can approve make_anyway=True.
+        Pass reviewed=report.fingerprint to reject a changed inventory on every attempt.
         Agents must also ask before committing disk space.
         progress(stage, relative_name_or_none) reports work. Return true from
         stopped() to interrupt before publication. No HEC-RAS run is started.
         """
-        return make_copy(RasCopy.plan, project, destination, plans, results, make_anyway, progress, stopped)
+        return make_copy(RasCopy.plan, project, destination, plans, results, make_anyway, progress, stopped, reviewed)
 
     @staticmethod
     @log_call
@@ -987,4 +1013,5 @@ class RasCopy:
         return CopyPlan(list(chosen.files.values()), chosen.changes, chosen.paths, chosen.plans,
                         chosen.omitted, sizes, "Every plan can be run" if ready else "Can't be run as it is",
                         results, ["Prepared sets and Desktop records are unverified. Prepare all plans again.",
-                                  "Unrecognized HDF datasets, DSS records and stored map caches are not inspected."])
+                                  "Unrecognized HDF datasets, DSS records and stored map caches are not inspected.",
+                                  *sorted(chosen.warnings)])
