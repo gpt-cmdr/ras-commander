@@ -648,20 +648,30 @@ def test_changes_to_exclusions(tmp_path, before):
     assert len(attempts) == 1
 
 
-def test_reviewed_list_changes_while_copying(tmp_path, monkeypatch):
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_reviewed_list_changes_while_copying(tmp_path, monkeypatch, attempts):
     root = model(tmp_path)
     first = RasCopy.plan(root)
     plan, stages = RasCopy.plan, []
 
     def later(*args, **kw):
         report = plan(*args, **kw)
-        if "recheck" in stages:
+        if stages.count("copying") == attempts and "recheck" in stages[-1:]:
             report.limitations.append("something new")
         return report
+
+    def progress(stage, name):
+        if stage == "copy" and name == "M.prj":
+            stages.append("copying")
+            if stages.count("copying") < attempts:  # Only its date, so that the copy is tried again.
+                os.utime(root / "M.u01", (1, 1))
+        elif name is None:
+            stages.append(stage)
     monkeypatch.setattr(RasCopy, "plan", later)
     with pytest.raises(CopyChanged) as error:
-        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, progress=lambda s, f: stages.append(s))
-    assert error.value.report.limitations and "validate" not in stages
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, progress=progress)
+    assert "something new" in error.value.report.limitations
+    assert stages.count("copying") == attempts and "validate" not in stages
     assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".ras-*"))
 
 

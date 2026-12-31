@@ -579,8 +579,10 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             if hashes[root / f["destination"]] != actual:
                 raise _Changed(f"Source bytes changed: {source}")
         after, stamps = inventory()
+        if reviewed is not None and after.fingerprint != reviewed:
+            raise CopyChanged(after)
         if (before != stamps or after.files != report.files or after.changes != report.changes
-                or after.answer != report.answer or (reviewed is not None and after.fingerprint != reviewed)):
+                or after.answer != report.answer):
             diff = next((p for p in before.keys() | stamps.keys() if before.get(p) != stamps.get(p)), project)
             raise _Changed(f"Source inventory changed: {diff}")
         _check_tree(root, owned)
