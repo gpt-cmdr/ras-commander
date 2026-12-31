@@ -2486,14 +2486,22 @@ def _native_rename_noreplace(source: Path, destination: Path) -> None:
         )
 
 
-def _publish_directory_noreplace(source: Path, destination: Path) -> None:
+def _publish_directory_noreplace(source: Path, destination: Path, *, directory_identity=None) -> None:
     """Publish once, reconciling remote-filesystem errors by directory identity."""
-    source_identity = _directory_identity(source)
+    def matches(path, identity):
+        if directory_identity is None:
+            return _path_has_directory_identity(path, identity)
+        try:
+            return directory_identity(path) == identity
+        except OSError:
+            return False
+
+    source_identity = (directory_identity or _directory_identity)(source)
     try:
         _native_rename_noreplace(source, destination)
     except OSError as exc:
-        source_same = _path_has_directory_identity(source, source_identity)
-        destination_same = _path_has_directory_identity(destination, source_identity)
+        source_same = matches(source, source_identity)
+        destination_same = matches(destination, source_identity)
         if destination_same and not _path_lexists(source):
             # Some remote filesystems can report an error after committing rename.
             return
@@ -2524,7 +2532,7 @@ def _publish_directory_noreplace(source: Path, destination: Path) -> None:
             publication_outcome="unknown",
         ) from exc
     if (
-        _path_has_directory_identity(destination, source_identity)
+        matches(destination, source_identity)
         and not _path_lexists(source)
     ):
         return

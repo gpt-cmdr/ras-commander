@@ -15,7 +15,7 @@ from xml.parsers import expat
 import h5py
 import numpy as np
 
-from ._copy_project import CopyBlocked, CopyResult, _CloudFile, _observe, make_copy
+from ._copy_project import CopyBlocked, CopyResult, _CloudFile, _observe, _read_bytes, make_copy
 from ._preprocess_inputs import _without_descriptions
 from ._ras_text import _split_ras_records
 from .Decorators import log_call
@@ -590,11 +590,11 @@ class _Inventory:
         if path in self.files:
             self.files[path]["why"].append(why)
             return
-        _observe(path)
         ext = path.suffix.lower()
         self.files[path] = dict(source=str(path), destination=self.place(path, kind),
                                 size=path.stat().st_size, kind=kind, why=[why])
         try:
+            _observe(path)
             if ext == ".hdf":
                 refs, imported, virtual = self.read(path, "hdf")
                 flow = path.with_suffix("")
@@ -651,8 +651,12 @@ class _Inventory:
                             for line in _without_descriptions(_split_ras_records(text, keepends=False))):
                         self.rebuild = True
                         self.links[path].add(self.mapper)
-        except _CloudFile:
+        except InterruptedError:
             raise
+        except _CloudFile:
+            if not self.sizing:
+                raise
+            # Only the directory entry contributes to the unselected mode.
         except (ValueError, OSError, RuntimeError, KeyError, expat.ExpatError) as exc:
             reraise_required(exc)
             if path in self.context:
@@ -736,8 +740,10 @@ class _Inventory:
                         else self.read(part, "prepared"))
                 for ref in refs:
                     self.reference(part, *ref, excluded=True)
-            except _CloudFile:
+            except InterruptedError:
                 raise
+            except _CloudFile:
+                continue  # Prepared files are always omitted.
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
                 reraise_required(exc)
                 self.omit(part, f"not understood ({exc})")
@@ -877,7 +883,8 @@ class RasCopy:
              make_anyway=False, progress=None, stopped=None) -> CopyResult:
         """Copy into a new directory under an existing parent.
 
-        Review CopyBlocked.report before explicitly allowing an incomplete copy.
+        Only a person who reviewed CopyBlocked.report can approve make_anyway=True.
+        Agents must also ask before committing disk space.
         progress(stage, relative_name_or_none) reports work. Return true from
         stopped() to interrupt before publication. No HEC-RAS run is started.
         """
@@ -913,7 +920,7 @@ class RasCopy:
             if role == "hdf":
                 return _hdf(path)
             if role == "text":
-                return _decode(path.read_bytes())
+                return _decode(_read_bytes(path))
             if role == "weather":
                 return read(path, "flow records")[1]
             if role == "flow":
@@ -972,6 +979,7 @@ class RasCopy:
         drives = {d[:2].upper() for d in os.listdrives()} if hasattr(os, "listdrives") else None
         for mode in ("none", "full"):
             inventory = _Inventory(project, wanted, mode == "full", read, resolve, drives)
+            inventory.sizing = mode != results
             sizes[mode] = inventory.build(rows, plans is not None)
             if mode == results:
                 chosen = inventory

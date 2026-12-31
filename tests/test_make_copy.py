@@ -158,7 +158,7 @@ def test_publication(tmp_path, intrusion):
     out = tmp_path / "out"
 
     def interfere(stage, name):
-        if stage == "recheck":
+        if stage == "recheck" and name is None:
             hidden, = tmp_path.glob(".ras-*")
             if intrusion == "marker":
                 put(hidden / ".copying", "different")
@@ -267,7 +267,7 @@ def test_import_disappears_at_validation(tmp_path):
             history.unlink(missing_ok=True)
 
     result = RasCopy.copy(root, tmp_path / "out", progress=remove_history)
-    assert len(attempts) == 2
+    assert len(attempts) == 1  # Import history is not a copied input.
     assert result.missing_external[0]["source"] == str(history)
 
 
@@ -388,7 +388,7 @@ def test_restored_time(tmp_path):
     attempts = []
 
     def save(stage, name):
-        if stage == "recheck":
+        if stage == "recheck" and name is None:
             attempts.append(stage)
             if len(attempts) == 1:
                 put(path, "Flow Title=Snow")
@@ -440,3 +440,389 @@ def test_changed_inventory(tmp_path):
     changed.plans["01"]["can_run"] = False
     with pytest.raises(ValueError, match="status"):
         writer._validate(report, changed, root, [])
+
+
+@pytest.mark.parametrize("old", ["old.tif", "../old.tif"])
+def test_omitted_import(tmp_path, old):
+    root = model(tmp_path)
+    put(root / old)
+    src = put(root / "M.g01", "GIS DTM=" + old)
+    (tmp_path / "delivery").mkdir()
+    result = RasCopy.copy(root, tmp_path / "delivery/out")
+    assert (result.folder / src.name).read_bytes() == src.read_bytes()
+    assert not (result.folder / old).exists()
+    assert result.missing_external[0]["places"][0]["old"] == old
+    assert Path(result.missing_external[0]["source"]) == (result.folder / old).resolve()
+
+
+def terrain_model(tmp_path):
+    root = model(tmp_path)
+    with h5py.File(tmp_path / "T.hdf", "w"):
+        pass
+    put(tmp_path / "T.vrt", "<VRTDataset/>")
+    with h5py.File(root / "M.g01.hdf", "w") as h:
+        h.create_group("Geometry").attrs["Terrain Filename"] = "../T.hdf"
+    return root
+
+
+@pytest.mark.parametrize("dataset,width", [(False, 80), (False, 8), (True, 80), (True, None), (True, 8)])
+def test_hdf_capacity(tmp_path, dataset, width):
+    root = terrain_model(tmp_path / "src")
+    key = "Terrain Filename"
+    with h5py.File(root / "M.g01.hdf", "r+") as h:
+        g = h["Geometry"]
+        del g.attrs[key]
+        if dataset:
+            g.create_dataset(key, data=b"../T.hdf", dtype=f"S{width}" if width else h5py.string_dtype())
+        else:
+            g.attrs.create(key, b"../T.hdf", dtype=f"S{width}")
+    if dataset and width == 8:
+        with pytest.raises(ValueError, match=r"M.g01.hdf.*Geometry/Terrain Filename.*8.*15"):
+            RasCopy.copy(root, tmp_path / "out")
+        return
+    with h5py.File(RasCopy.copy(root, tmp_path / "out").folder / "M.g01.hdf") as h:
+        g = h["Geometry"]
+        assert (g[key][()] if dataset else g.attrs[key]) == rb"Terrain\1\T.hdf"
+        tid = (g[key].id if dataset else g.attrs.get_id(key)).get_type()
+        if width:
+            assert tid.get_size() == max(15, width)
+            assert tid.get_strpad() == h5py.h5t.STR_NULLPAD
+            assert tid.get_cset() == h5py.h5t.CSET_ASCII
+        else:
+            assert tid.is_variable_str()
+
+
+@pytest.mark.parametrize("kind", ["vlen", "compound", "reference", "region"])
+def test_nested_hdf_values(tmp_path, kind):
+    root = terrain_model(tmp_path / "src")
+    def populate(h, index):
+        if kind == "vlen":
+            if "x" not in h:
+                h.create_dataset("x", (1,), dtype=h5py.vlen_dtype(np.int32))
+            h["x"][0] = np.array([index, 2], dtype="i4")
+        elif kind == "compound":
+            if "x" not in h:
+                h.create_dataset("x", (1,), dtype=[("title", h5py.string_dtype()), ("n", "f4")])
+            h["x"][0] = (str(index), np.nan)
+        else:
+            if "x" not in h:
+                h["x"] = [1, 2, 3]
+            h.attrs["pointer"] = (h["x"].regionref[index:] if kind == "region"
+                                  else h["Geometry" if index else "x"].ref)
+    with h5py.File(root / "M.g01.hdf", "r+") as h:
+        populate(h, 0)
+    out = RasCopy.copy(root, tmp_path / "out").folder / "M.g01.hdf"
+    other = shutil.copyfile(out, tmp_path / "other.hdf")
+    with h5py.File(other, "r+") as h:
+        populate(h, 1)
+    with pytest.raises(ValueError, match="HDF value"):
+        writer._verify_hdf(out, other, {}, lambda: None)
+
+
+def simulated_info(info, **flags):
+    return SimpleNamespace(**{k: getattr(info, k) for k in dir(info)
+                              if k.startswith("st_") and k not in flags}, **flags)
+
+
+@pytest.mark.parametrize("tag", [0x9000001A, 0x9000501A, 0xA000000C, 0xA0000003, 0x88888888])
+def test_cloud_tag(tmp_path, monkeypatch, tag):
+    root = model(tmp_path)
+    original = Path.lstat
+
+    def tagged(path):
+        info = original(path)
+        if any(p.startswith(".ras-") or p == "out" for p in path.parts):
+            return simulated_info(info, st_file_attributes=0x400, st_reparse_tag=tag)
+        return info
+    monkeypatch.setattr(Path, "lstat", tagged)
+    out = tmp_path / "out"
+    if tag in (0x9000001A, 0x9000501A):
+        assert RasCopy.copy(root, out).folder == out
+    else:
+        with pytest.raises(Exception, match="reparse|link"):
+            RasCopy.copy(root, out)
+        assert not out.exists()
+
+
+@pytest.mark.parametrize("share,retry", [(False, False), (True, False), (True, True)])
+def test_stop_after_native_read(tmp_path, monkeypatch, share, retry):
+    from ras_commander import fast_hdf
+    parent = tmp_path
+    if share:
+        if os.name != "nt" or tmp_path.drive.upper() != "C:":
+            pytest.skip("Windows admin share")
+        parent = Path(r"\\localhost\C$") / tmp_path.relative_to(tmp_path.anchor)
+        if not parent.is_dir():
+            pytest.skip("localhost admin share unavailable")
+    root = terrain_model(tmp_path / "src")
+    with h5py.File(root / "M.g01.hdf", "r+") as h:
+        h["large"] = np.zeros(1048576, dtype="f4")
+    released, stages = [], []
+    release = fast_hdf.release_native_sessions
+
+    def record(*paths):
+        released.extend(paths)
+        return release(*paths)
+    monkeypatch.setattr(fast_hdf, "release_native_sessions", record)
+    def progress(stage, name):
+        stages.append(stage)
+        if retry and stage == "validate" and stages.count("validate") == 1:
+            put(root / "M.u01", "Flow Title=Edited")
+
+    if retry:
+        result = RasCopy.copy(root, parent / "out", progress=progress)
+        assert stages.count("plan") == 2
+        assert (result.folder / "M.u01").read_bytes() == b"Flow Title=Edited"
+    else:
+        with pytest.raises(InterruptedError):
+            RasCopy.copy(root, parent / "out", progress=progress, stopped=lambda: "validate" in stages)
+    assert any(Path(p).name.startswith(".ras-") for p in released)
+    assert not list(tmp_path.glob(".ras-*"))
+
+
+def test_original_error_on_retention(tmp_path):
+    root = model(tmp_path)
+
+    def interfere(stage, name):
+        if stage == "validate":
+            put(next(tmp_path.glob(".ras-*")) / "unexpected")
+            raise InterruptedError("cancelled by caller")
+
+    with pytest.raises(InterruptedError, match=r"cancelled by caller.*retained.*\.ras-"):
+        RasCopy.copy(root, tmp_path / "out", progress=interfere)
+
+
+@pytest.mark.parametrize("phase", ["recheck", "verify"])
+def test_hash_cancel(tmp_path, phase):
+    root = model(tmp_path)
+    (root / "M.dss").write_bytes(bytes(12 << 20))
+    stages, polls = [], []
+
+    def stop():
+        if stages[-1] == (phase, "M.dss"):
+            polls.append(1)
+        return len(polls) == 4
+
+    with pytest.raises(InterruptedError):
+        RasCopy.copy(root, tmp_path / "out", progress=lambda *args: stages.append(args), stopped=stop)
+    assert ("publish", None) not in stages
+
+
+@pytest.mark.parametrize("part", ["p01.hdf", "O01", "p01.tmp.hdf", "b01", "x01"])
+def test_excluded_cloud(tmp_path, monkeypatch, part):
+    root = model(tmp_path)
+    file = put(root / ("M." + part))
+    original = Path.stat
+
+    def offline(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        return simulated_info(info, st_file_attributes=0x400000) if path == file else info
+
+    monkeypatch.setattr(Path, "stat", offline)
+    result = RasCopy.copy(root, tmp_path / "out")
+    assert not (result.folder / file.name).exists()
+    if part in ("p01.hdf", "O01"):
+        assert result.report.sizes["full"] - result.report.sizes["none"] == 4
+        with pytest.raises(OSError, match="Cloud-only"):
+            RasCopy.copy(root, tmp_path / "full", results="full")
+
+
+def test_changes_to_exclusions(tmp_path):
+    root = model(tmp_path)
+    result = put(root / "M.O01")
+    prepared = put(root / "M.b01")
+    attempts = []
+
+    def save(stage, name):
+        if stage == "recheck" and name is None:
+            attempts.append(1)
+            put(result, "changed")
+            put(prepared, "DSS File=other.dss")
+    RasCopy.copy(root, tmp_path / "out", progress=save)
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("name", ["out.", "out ", "CON", "con.txt", "LPT2.log", "bad?", "bad*", "bad|"])
+def test_raw_destination(tmp_path, monkeypatch, name):
+    root = model(tmp_path)
+    monkeypatch.setattr(writer, "_publish_directory_noreplace", lambda *a, **kw: pytest.fail("unsafe rename"))
+    with pytest.raises(ValueError, match="destination"):
+        RasCopy.copy(root, tmp_path / name)
+
+
+@pytest.mark.parametrize("xml", [False, True])
+def test_independent_text_comparison(tmp_path, monkeypatch, xml):
+    root = model(tmp_path, 2)
+    if xml:
+        put(root / "M.rasmap", '<Mapper Name="KEEP"><Layer Filename="M.p01"/></Mapper>')
+    else:
+        p = root / "M.prj"
+        p.write_bytes(p.read_bytes().replace(b"Test", b"KEEP"))
+    write = writer._text_bytes
+    monkeypatch.setattr(writer, "_text_bytes", lambda *a, **kw: write(*a, **kw).replace(b"KEEP", b"LOST"))
+    with pytest.raises(ValueError, match="verification"):
+        RasCopy.copy(root, tmp_path / "out", plans=[2])
+
+
+@pytest.mark.parametrize("content", ["../e/a&#38;b.tif", "<![CDATA[../e/a&b.tif]]>"])
+def test_vrt_values(tmp_path, content):
+    root = terrain_model(tmp_path / "src")
+    put(tmp_path / "e/a&b.tif")
+    put(tmp_path / "src/T.vrt", f'<VRTDataset><SourceFilename relativeToVRT="">{content}</SourceFilename></VRTDataset>')
+    out = RasCopy.copy(root, tmp_path / "out").folder
+    text = next(out.rglob("*.vrt")).read_text()
+    assert text.count("relativeToVRT") == 1 and 'relativeToVRT="1"' in text
+
+
+def test_xml_quoted_attribute(tmp_path):
+    root = model(tmp_path)
+    put(tmp_path / "e/a.tif")
+    line = """<Mapper><Layer Name="see filename='../e/a.tif'" Filename="../e/a.tif"/></Mapper>"""
+    put(root / "M.rasmap", line)
+    out = RasCopy.copy(root, tmp_path / "out", make_anyway=True).folder
+    assert """Name="see filename='../e/a.tif'" """ in (out / "M.rasmap").read_text()
+
+
+def test_single_line_and_duplicate_value(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.prj", "Plan File=p01")
+    out = RasCopy.copy(root, tmp_path / "out").folder
+    assert (out / "M.prj").read_bytes().splitlines() == [b"Plan File=p01", b"Current Plan=p01"]
+    raw = b"Met BC=../e/a.dss|Point DSS Filename=../e/a.dss"
+    edit = dict(line=1, key="point dss filename", old="../e/a.dss", new="new.dss")
+    assert writer._text_bytes(raw, [edit]) == raw.rsplit(b"=", 1)[0] + b"=new.dss"
+
+
+def test_human_decision(tmp_path):
+    root = model(tmp_path)
+    put(root / "M.u01", "DSS File=missing.dss")
+    with pytest.raises(CopyBlocked, match="person.*make_anyway=True"):
+        RasCopy.copy(root, tmp_path / "out")
+    assert "person" in RasCopy.copy.__doc__ and "make_anyway=True" in RasCopy.copy.__doc__
+
+
+def test_public_copy_api_docs():
+    docs = (Path(__file__).parents[1] / "docs/api/core.md").read_text("utf8")
+    for name in ("CopyResult", "CopyBlocked"):
+        assert f"::: ras_commander.RasCopy.{name}" in docs
+
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows hidden attribute")
+def test_hidden_until_publish(tmp_path):
+    def observe(stage, name):
+        if stage == "copy":
+            assert next(tmp_path.glob(".ras-*")).stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+    out = RasCopy.copy(model(tmp_path), tmp_path / "out", progress=observe).folder
+    assert not out.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+
+
+def test_edit_verifies_hdf(tmp_path, monkeypatch):
+    root = terrain_model(tmp_path / "src")
+    def reject(*args):
+        raise ValueError("HDF check called")
+    monkeypatch.setattr(writer, "_verify_hdf", reject)
+    with pytest.raises(ValueError, match="HDF check called"):
+        RasCopy.copy(root, tmp_path / "out")
+
+
+def test_post_validation_hard_link(tmp_path):
+    def link(stage, name):
+        if stage == "publish":
+            os.link(next(tmp_path.glob(".ras-*")) / "M.u01", tmp_path / "outside")
+    with pytest.raises(OSError, match="linked"):
+        RasCopy.copy(model(tmp_path), tmp_path / "out", progress=link)
+    assert not (tmp_path / "out").exists()
+
+
+def test_creation_properties(tmp_path):
+    a, b = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    for path, level in [(a, 1), (b, 9)]:
+        with h5py.File(path, "w") as h:
+            h.create_dataset("x", data=[1, 2], chunks=(1,), compression="gzip", compression_opts=level)
+    with pytest.raises(ValueError, match="HDF dataset"):
+        writer._verify_hdf(a, b, {}, lambda: None)
+
+
+def test_pre_edit_hash(tmp_path):
+    def change(stage, name):
+        if stage == "edit":
+            f = next(tmp_path.glob(".ras-*")) / name
+            f.write_bytes(f.read_bytes() + b"Extra=1\n")
+    with pytest.raises(OSError, match="Hash mismatch"):
+        RasCopy.copy(model(tmp_path, 2), tmp_path / "out", plans=[2], progress=change)
+
+
+def test_late_source_change(tmp_path):
+    root = model(tmp_path)
+    def save(stage, name):
+        if stage == "publish":
+            with (root / "M.u01").open("ab") as stream:
+                stream.write(b" ")
+    with pytest.raises(OSError, match="M.u01"):
+        RasCopy.copy(root, tmp_path / "out", progress=save)
+
+
+@pytest.mark.parametrize("fault", ["edit", "file", "reference"])
+def test_invalid_finished_inventory(tmp_path, fault):
+    root = model(tmp_path)
+    report, finished = RasCopy.plan(root), RasCopy.plan(root)
+    if fault == "edit":
+        finished.changes.append({"file": "M.prj"})
+    elif fault == "file":
+        finished.files[0]["source"] = str(put(tmp_path / "outside.prj"))
+    else:
+        finished.paths.append({"source": str(put(tmp_path / "outside.dss"))})
+    with pytest.raises(ValueError, match="Unresolved edit|External"):
+        writer._validate(report, finished, root, [])
+
+
+def test_hdf_string_padding(tmp_path):
+    root = terrain_model(tmp_path / "src")
+    key = "Terrain Filename"
+    with h5py.File(root / "M.g01.hdf", "r+") as h:
+        obj = h["Geometry"]
+        del obj.attrs[key]
+        tid = h5py.h5t.C_S1.copy()
+        tid.set_size(8)
+        tid.set_cset(h5py.h5t.CSET_UTF8)
+        tid.set_strpad(h5py.h5t.STR_SPACEPAD)
+        attr = h5py.h5a.create(obj.id, key.encode(), tid, h5py.h5s.create(h5py.h5s.SCALAR))
+        attr.write(np.array(b"../T.hdf"), mtype=tid)
+    with h5py.File(RasCopy.copy(root, tmp_path / "out").folder / "M.g01.hdf") as h:
+        dtype = h["Geometry"].attrs.get_id(key).get_type()
+        assert dtype.get_size() == 15
+        assert dtype.get_strpad() == h5py.h5t.STR_SPACEPAD
+        assert dtype.get_cset() == h5py.h5t.CSET_UTF8
+
+
+def test_cancel_reading_final_inventory(tmp_path):
+    root = model(tmp_path)
+    (root / "M.g01").write_bytes(b"Geom Title=G\n" + b" " * (8 << 20))
+    stages, polls = [], []
+
+    def stopped():
+        if stages[-1] == "validate":
+            polls.append(1)
+        return len(polls) == 3
+
+    with pytest.raises(InterruptedError):
+        RasCopy.copy(root, tmp_path / "out", progress=lambda stage, name: stages.append(stage), stopped=stopped)
+    assert not (tmp_path / "out").exists()
+
+
+def test_wide_hdf_blocks(tmp_path, monkeypatch):
+    root = terrain_model(tmp_path / "src")
+    with h5py.File(root / "M.g01.hdf", "r+") as h:
+        h.create_dataset("wide", (1, 3 << 20), dtype="f4")
+    read = writer.read_dataset
+    blocks = []
+
+    def record(obj, *args):
+        value = read(obj, *args)
+        if obj.name == "/wide":
+            blocks.append(value.nbytes)
+        return value
+    monkeypatch.setattr(writer, "read_dataset", record)
+    RasCopy.copy(root, tmp_path / "out")
+    assert sum(blocks) == 24 << 20 and max(blocks) <= 4 << 20
