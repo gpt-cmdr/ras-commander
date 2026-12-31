@@ -891,6 +891,68 @@ def test_wrong_dimensions_or_misplaced_listed_series_is_refused(tmp_path: Path) 
     assert exc5.value.reason_code == "HDF_SLIM_UNSUPPORTED_LAYOUT"
 
 
+def _one_row(cols: int, *, write: bool = False) -> Any:
+    """Give ``Face Water Surface`` one row without values, as HEC-RAS 6.6 does when all optional outputs are chosen."""
+
+    def change(h: h5py.File) -> None:
+        g = h[f"{SERIES_ROOT}/Area A"]
+        del g["Face Water Surface"]
+        d = g.create_dataset(
+            "Face Water Surface", shape=(1, cols), maxshape=(None, cols), dtype="<f4", chunks=(4, cols), compression="gzip"
+        )
+        _write_fixed_str_attr(d.id, b"Location", b"Faces")
+        _write_fixed_str_attr(d.id, b"Name", b"Face Water Surface")
+        if write:
+            d[0, 0] = 1.0
+
+    return change
+
+
+def test_series_hec_ras_never_wrote_stays_and_the_rest_is_left_out(tmp_path: Path) -> None:
+    """HEC-RAS 6.6 makes ``Face Water Surface`` like this when a plan asks for all optional outputs."""
+    src = _make_ras_hdf(tmp_path / "src.hdf", areas=("Area A", "Area B"), extra_setup=_one_row(FACES))
+    path = f"{SERIES_ROOT}/Area A/Face Water Surface"
+    plan = engine.plan_leave_out(src)
+    assert plan["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
+    assert "Face Water Surface" not in plan["areas_left_out"]["Area A"]
+    assert len(plan["areas_left_out"]["Area A"]) == 6
+    assert len(plan["areas_left_out"]["Area B"]) == 7
+
+    out = tmp_path / "out.hdf"
+    result = engine.leave_out(src, out, allow_unproven=True)
+    assert result["status"] == "completed"
+    assert checker.check(src, out) == []
+    with h5py.File(out, "r") as h:
+        assert h[path].shape == (1, FACES)
+        assert h[path].maxshape == (None, FACES)
+        assert h[path].id.get_storage_size() == 0
+        assert "Face Shear Stress" not in h[f"{SERIES_ROOT}/Area A"]
+        assert "Face Water Surface" not in h[f"{SERIES_ROOT}/Area B"]
+
+    # The check doesn't let it go missing
+    with h5py.File(out, "r+") as h:
+        del h[path]
+    assert any("Face Water Surface" in f for f in checker.check(src, out))
+
+
+@pytest.mark.parametrize("change", [_one_row(FACES, write=True), _one_row(FACES + 1)], ids=["with a value", "other faces"])
+def test_one_row_that_is_not_an_unused_series_is_refused(tmp_path: Path, change: Any) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf", extra_setup=change)
+    plan = engine.plan_leave_out(src)
+    assert plan["must_stay_full"] is True
+    assert plan["reason_code"] == "HDF_SLIM_UNSUPPORTED_LAYOUT"
+    assert "Face Water Surface has shape (1, " in plan["reason"]
+    assert any("Face Water Surface: shape (1, " in f for f in checker.check(src, src))
+
+
+def test_file_with_nothing_but_an_unused_series_is_not_written(tmp_path: Path) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf", series_66=("Face Water Surface",), extra_setup=_one_row(FACES))
+    out = tmp_path / "out.hdf"
+    result = engine.leave_out(src, out, allow_unproven=True)
+    assert result["reason_code"] == "HDF_SLIM_NOTHING_TO_LEAVE_OUT"
+    assert not out.exists()
+
+
 # ---------------------------------------------------------------------------
 # 3. Version gating, table rules, no-op cases, and plan_leave_out
 # ---------------------------------------------------------------------------

@@ -87,6 +87,9 @@ alone does not identify a development checkout.
   `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
   (variable-length types, references, external/virtual storage, non-hard links, link
   loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
+  A listed series that HEC-RAS made with one row and never wrote to stays in the file and doesn't
+  stop the rest from being left out. HEC-RAS 6.6 does that with `Face Water Surface` when a plan
+  asks for all the other optional outputs too.
 
 ### 0.129.0 — 2026-12-30
 

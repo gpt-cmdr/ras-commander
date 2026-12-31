@@ -491,6 +491,8 @@ def _determine_allowed_omissions(
                                 ddims = dsid.get_simple_extent_dims() if stype == h5s.SIMPLE else ()
                                 tcls = dtid.get_class()
                                 np_dt = _safe_numpy_dtype(dtid)
+                            if ddims == (1, expected_cols) and expected_rows != 1 and s_oid.get_storage_size() == 0:
+                                continue  # one row that was never written: it has to stay
                             if stype != h5s.SIMPLE or ddims != (expected_rows, expected_cols):
                                 _add(findings, f"original {s_path}: shape {ddims} != expected {(expected_rows, expected_cols)}")
                                 continue
