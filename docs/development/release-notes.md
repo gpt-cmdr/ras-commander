@@ -12,8 +12,11 @@ alone does not identify a development checkout.
 - **Make a project copy with `RasCopy.copy()`.** Select plans and optional
   results, bring external inputs along, and check paths and file contents
   before publishing. `CopyBlocked.report` explains why a plan needs review.
-  Example 105 makes a copy and checks which plans it contains. HEC-RAS
-  prepares the plans again.
+  Missing external references stay in place and appear in
+  `result.missing_external` with their locations. Missing optional layers
+  need no override. A missing required input needs explicit approval with
+  `make_anyway=True`. Example 105 makes a copy and checks which plans it
+  contains. HEC-RAS prepares every copied plan again.
 
 - **Preview a project copy with `RasCopy.plan()`.** Select plans, compare
   source sizes with and without results, and inspect proposed path edits,

@@ -223,9 +223,103 @@ def test_missing_current_and_full_results(tmp_path):
 
 def test_missing_external(tmp_path):
     root = model(tmp_path)
+    flow = put(root / "M.u01", "Flow Title=T\r\nDSS File=../rain.dss")
+    dest = tmp_path / "out"
+    with pytest.raises(CopyBlocked) as blocked:
+        RasCopy.copy(root, dest)
+    assert not dest.exists()
+    result = RasCopy.copy(root, dest, make_anyway=True)
+    assert result.report == blocked.value.report
+    assert result.report.plans["01"]["blockers"][0]["line"] == 2
+    assert (dest / flow.name).read_bytes() == flow.read_bytes()
+    item, = result.missing_external
+    assert item["source"] == str(tmp_path / "rain.dss")
+    place, = item["places"]
+    assert place["file"] == "M.u01" and place["line"] == 2
+    assert place["old"] == "../rain.dss"
+    assert json.loads(json.dumps(result.to_dict()))["missing_external"] == [item]
+
+
+def test_optional_missing(tmp_path):
+    root = model(tmp_path)
+    mapper = put(root / "M.rasmap", '<Mapper>\n<Layer Filename="../old.shp"/>\n'
+                 '<Layer Filename="../old.shp"/>\n</Mapper>')
+    put(root / "M.g01", "Geom Title=G\nGIS DTM=../gone.tif")
+    result = RasCopy.copy(root, tmp_path / "out")
+    assert result.report.plans["01"]["can_run"]
+    assert (result.folder / mapper.name).read_bytes() == mapper.read_bytes()
+    items = {Path(item["source"]).name: item["places"] for item in result.missing_external}
+    assert set(items) == {"old.shp", "gone.tif"}
+    assert [loc["line"] for loc in items["old.shp"]] == [2, 3]
+    assert all(loc["element"] and loc["attribute"] == "filename" for loc in items["old.shp"])
+    assert items["gone.tif"][0]["file"] == "M.g01"
+
+
+def test_import_disappears_at_validation(tmp_path):
+    root = model(tmp_path)
+    history = put(tmp_path / "old.tif")
+    put(root / "M.g01", "Geom Title=G\nGIS DTM=../old.tif")
+    attempts = []
+
+    def remove_history(stage, name):
+        if stage == "validate":
+            attempts.append(stage)
+            history.unlink(missing_ok=True)
+
+    result = RasCopy.copy(root, tmp_path / "out", progress=remove_history)
+    assert len(attempts) == 2
+    assert result.missing_external[0]["source"] == str(history)
+
+
+def test_missing_hdf_attribute(tmp_path):
+    root = model(tmp_path)
+    with h5py.File(root / "M.g01.hdf", "w") as h:
+        h.create_group("Geometry").attrs["Terrain Filename"] = "../gone.hdf"
+    result = RasCopy.copy(root, tmp_path / "out", make_anyway=True)
+    place, = result.missing_external[0]["places"]
+    assert (place["file"], place["object"], place["attribute"]) == (
+        "M.g01.hdf", "/Geometry", "Terrain Filename")
+
+
+@pytest.mark.parametrize("present", [True, False])
+@pytest.mark.parametrize("twice", [True, False])
+def test_change_at_validation(tmp_path, present, twice):
+    root = model(tmp_path)
+    file = tmp_path / "weather/rain.dss"
+    if present:
+        put(file)
+    put(root / "M.u01", "DSS File=../weather/rain.dss")
+    attempts = []
+
+    def change(stage, name):
+        if stage == "validate":
+            attempts.append(stage)
+            if twice or len(attempts) == 1:
+                if file.exists():
+                    file.unlink()
+                else:
+                    put(file)
+
+    dest = tmp_path / "out"
+    if twice:
+        with pytest.raises(OSError, match="rain.dss"):
+            RasCopy.copy(root, dest, make_anyway=True, progress=change)
+        assert not dest.exists()
+    else:
+        result = RasCopy.copy(root, dest, make_anyway=True, progress=change)
+        assert bool(result.missing_external) == present
+        assert result.report.plans["01"]["can_run"] != present
+    assert len(attempts) == 2 and not list(tmp_path.glob(".ras-*"))
+
+
+def test_external_target_at_new_location(tmp_path):
+    root = model(tmp_path)
     put(root / "M.u01", "DSS File=../rain.dss")
-    with pytest.raises(ValueError, match="outside"):
-        RasCopy.copy(root, tmp_path / "out", make_anyway=True)
+    put(tmp_path / "delivery/rain.dss")
+    dest = tmp_path / "delivery/out"
+    with pytest.raises((ValueError, OSError), match="rain.dss"):
+        RasCopy.copy(root, dest, make_anyway=True)
+    assert not dest.exists()
 
 
 def test_cloud(tmp_path, monkeypatch):
@@ -341,8 +435,8 @@ def test_changed_inventory(tmp_path):
     changed = RasCopy.plan(root)
     changed.files.pop()
     with pytest.raises(ValueError, match="Different files"):
-        writer._validate(report, changed, root)
+        writer._validate(report, changed, root, [])
     changed = RasCopy.plan(root)
     changed.plans["01"]["can_run"] = False
     with pytest.raises(ValueError, match="status"):
-        writer._validate(report, changed, root)
+        writer._validate(report, changed, root, [])

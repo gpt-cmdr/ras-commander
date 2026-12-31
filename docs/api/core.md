@@ -118,6 +118,7 @@ before using the inventory.
 
 ### Make a project copy
 
+**HEC-RAS prepares every copied plan again.** Prepared files stay behind.
 Choose a new folder under an existing parent. Review the sizes and blockers
 first, especially before an application or agent commits disk space.
 
@@ -130,15 +131,28 @@ except CopyBlocked as error:
     print(error.report.answer, error.report.plans)
 else:
     print(result.folder, result.warnings)
+    for item in result.missing_external:
+        print(item["source"], item["places"])
     payload = result.to_dict()
 ```
 
 Only pass `make_anyway=True` after a person has reviewed the blockers and
 chosen to keep an incomplete copy. This preserves the planner's assessment.
-It cannot override failed verification, an unsafe destination or a missing
-external file that would still point outside. A relative missing file inside
-the copy can remain missing. A missing current plan is filled in. A copy can
-itself be the source.
+A missing external Mapper layer or import source that no plan needs does
+not block a copy. A missing input that a plan needs raises `CopyBlocked`
+unless explicitly allowed. In either case the reference stays as written.
+The original blockers remain in the report, including file and line when
+available. A missing current plan is filled in. A copy can itself be the source.
+
+`result.missing_external` and the same key in `to_dict()` list each missing
+external target once. Each entry has its resolved `source` as seen from the
+copy and a list of `places`. Each place has the copy-relative `file`, the
+original spelling in `old`, and the applicable line, XML element offset,
+HDF object, attribute or dataset index. Locations refer to the finished
+files, so the list can be displayed separately from the original report.
+An existing external input left behind still prevents publication. If an
+input appears or disappears during copying, the writer starts over once
+and names the file if it changes again.
 
 `result.report` is the original inventory. Each entry in `result.changed` gives
 the destination, SHA-256 hashes `before` and `after`, and the applied `changes`.

@@ -201,8 +201,8 @@ notebooks:
   est_runtime: null
   data_project: JunctionHydraulics
   functions_used:
-  - RasCopy.plan
   - RasCopy.copy
+  - RasCopy.plan
   - RasExamples.extract_project
   hec_refs: []
   learning_paths: []

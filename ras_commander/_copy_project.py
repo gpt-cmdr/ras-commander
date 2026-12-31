@@ -1,6 +1,6 @@
 """Apply and verify the edits in a RasCopy inventory."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 import hashlib
@@ -33,6 +33,7 @@ class CopyResult:
     report: "CopyPlan"
     changed: list[dict]
     warnings: list[str]
+    missing_external: list[dict]
 
     def to_dict(self):
         return dict(asdict(self), folder=str(self.folder))
@@ -258,35 +259,72 @@ def _destination(folder, root, report):
     return names
 
 
-def _validate(report, finished, root):
+def _missing(plan):
+    """Keep repeated references, using positions in the actual document."""
+    names = {f["source"]: f["destination"] for f in plan.files}
+    for item in plan.omitted:
+        if item["reason"] == "already missing":
+            for loc in item["places"]:
+                yield item["source"], names[loc["file"]], loc
+        elif item["reason"] == "import history":
+            path = Path(item["old"].replace("\\", "/"))
+            if not PureWindowsPath(item["old"]).drive:
+                path = (Path(item["file"]).parent / path).resolve()
+            if not path.is_file():
+                yield str(path), names[item["file"]], item
+
+
+def _check_sources(before, absent):
+    for path, stamp in before.items():
+        if not path.exists() or _stamp(path) != stamp:
+            raise _Changed(f"Source changed: {path}")
+    for path in absent:
+        if path.is_file():
+            raise _Changed(f"Source appeared: {path}")
+
+
+def _validate(report, finished, root, initial_missing):
     def status(plan):
         return {k: v["can_run"] for k, v in plan.plans.items()}
 
-    def missing(plan):
-        names = {f["source"]: f["destination"] for f in plan.files}
-        return {(names[loc["file"]], loc["old"]) for item in plan.omitted
-                if item["reason"] == "already missing" for loc in item["places"]}
+    # Removing declarations and Mapper layers can shift lines and byte offsets.
+    # Match by file and spelling, then report the locations in the finished copy.
+    def references(rows):
+        return Counter((name, loc["old"]) for _, name, loc in rows)
 
-    if status(report) != status(finished) or missing(finished) - missing(report):
-        raise ValueError("Changed plan status or new missing inputs in copy")
+    missing = list(_missing(finished))
+    original, current = references(initial_missing), references(missing)
+    if original != current:
+        name, old = next(iter((original - current) or (current - original)))
+        raise _Changed(f"Missing reference changed in {name}: {old}")
+    if status(report) != status(finished):
+        raise ValueError("Changed plan status in copy")
     if finished.changes:
         raise ValueError(f"Unresolved edit: {finished.changes[0]}")
     for f in finished.files:
         if Path(f["source"]).resolve() != root.resolve() / f["destination"]:
             raise ValueError(f"External file: {f['source']}")
-    for item in finished.omitted:
-        if item["reason"] == "already missing":
-            path = Path(item["source"])
-            if path.is_absolute() and not path.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f"Missing input outside copy: {path}")
-            if not path.is_absolute() and PureWindowsPath(path).anchor:
-                raise ValueError(f"Missing input outside copy: {path}")
     for p in finished.paths:
         if "source" in p and not Path(p["source"]).resolve().is_relative_to(root.resolve()):
             raise ValueError(f"External reference: {p['source']}")
     difference = {f["destination"] for f in report.files} ^ {f["destination"] for f in finished.files}
     if difference:
         raise ValueError(f"Different files in copy: {sorted(difference)}")
+
+    external = {}
+    for source, name, loc in missing:
+        path = Path(source)
+        if path.is_absolute():
+            if path.resolve().is_relative_to(root.resolve()):
+                continue
+        elif not PureWindowsPath(source).anchor:
+            continue
+        key = source.replace("\\", "/").casefold()
+        item = external.setdefault(key, dict(source=source, places=[]))
+        place = {k: loc[k] for k in ("old", "line", "element", "object", "attribute", "index", "dataset")
+                 if k in loc}
+        item["places"].append(dict(file=name, **place))
+    return list(external.values())
 
 
 def _hidden(root, hide):
@@ -349,6 +387,8 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             raise CopyBlocked(report)
         check("destination")
         names = _destination(folder, root, report)
+        initial_missing = list(_missing(report))
+        absent = {Path(source) for source, _, _ in initial_missing}
         root.mkdir()
         remember(root, True)
         with marker.open("x") as stream:
@@ -383,9 +423,7 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             if time.time_ns() - before[source][3] < 120_000_000_000:
                 warnings.append(f"Recently modified: {source}")
         check("recheck")
-        for path, stamp in before.items():
-            if not path.exists() or _stamp(path) != stamp:
-                raise _Changed(f"Source changed: {path}")
+        _check_sources(before, absent)
         for f in report.files:
             check()
             source = Path(f["source"])
@@ -414,7 +452,9 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             os.utime(target, ns=(source.stat().st_atime_ns, before[source][3]))
         check("validate")
         prj = next(f["destination"] for f in report.files if f["kind"] == "project")
-        _validate(report, planner(root / prj, results=results), root)
+        _check_sources(before, absent)
+        finished = planner(root / prj, results=results)
+        missing_external = _validate(report, finished, root, initial_missing)
         check("verify")
         check("publish")
         _check_tree(root, owned)
@@ -423,6 +463,7 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
             if digest != _sha256_file(target):
                 raise OSError(f"Hash mismatch: {target}")
         check()
+        _check_sources(before, absent | {Path(item["source"]) for item in missing_external})
         if marker.read_text() != nonce:
             raise OSError(f"Wrong copy marker: {root}")
         _hidden(root, False)
@@ -435,7 +476,7 @@ def make_copy(planner, project, folder, plans, results, make_anyway, progress, s
                     stream.write(nonce)
                 remember(marker)
             raise
-        return CopyResult(folder, report, changed, warnings)
+        return CopyResult(folder, report, changed, warnings, missing_external)
 
     folder = Path(os.path.abspath(folder))
     if plans is not None and not isinstance(plans, (int, str)):
