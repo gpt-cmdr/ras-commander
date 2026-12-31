@@ -2,7 +2,6 @@
 
 import os
 import shutil
-from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -29,6 +28,22 @@ def _decode(value):
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return value.decode("cp1252")
+
+
+def _matches_ring(native, ring):
+    if _perimeter_serialization_matches(native, ring):
+        return True
+    # A keyhole traces both sides of a cut to a hole, so it is not a simple polygon.
+    import shapely
+
+    if native.shape != ring.shape or not np.isfinite([native, ring]).all():
+        return False
+    domain = shapely.build_area(shapely.node(shapely.LineString(ring)))
+    if not any(part.interiors for part in shapely.get_parts(domain)):
+        return False
+    write = GeomStorage._format_surface_line_lines
+    authored = write(ring.tolist())
+    return authored == write(native.tolist()) or authored == write(native[::-1].tolist())
 
 
 def _check_area(group, area, index, row, block, info):
@@ -71,8 +86,7 @@ def _check_area(group, area, index, row, block, info):
     polygon = read_typed(group["Polygon Points"], slice(int(start), int(start + length)))
     perimeter = read_typed(area["Perimeter"])
     if (start < 0 or len(ring) != int(block[info["surface_line_idx"]].split("=")[1])
-            or not _centers_bind_seeds(polygon, ring)
-            or not _perimeter_serialization_matches(perimeter, ring)):
+            or not _matches_ring(polygon, ring) or not _matches_ring(perimeter, ring)):
         raise ValueError(f"Perimeter differs from the stored mesh for {name}")
     issues = _mesh_binding_issues(area, seeds, perimeter)
     if issues:
@@ -173,6 +187,7 @@ def _set_flags(path, rows, indexes):
 
 
 def lock_mesh(geom, names):
+    geom.stat()  # Fail before creating a lock file. Recheck under the lock below.
     try:
         with GeometryExclusion(geom.parent, geom.stem, geom.suffix[1:], owner="GeomStorage.lock_2d_mesh"):
             return _lock_mesh(geom, names)
@@ -208,6 +223,7 @@ def _lock_mesh(geom, names):
     saved = geom.with_name(f"{geom.name}.{uuid4().hex}.bak")
     tmp = saved.with_suffix(".tmp")
     tmp.mkdir()
+    replaced = []
     try:
         staged, compiled = tmp / geom.name, tmp / hdf.name
         staged.write_bytes(updated)
@@ -225,12 +241,23 @@ def _lock_mesh(geom, names):
             current = path.stat()
             if (current.st_mtime_ns, current.st_size) != (stat.st_mtime_ns, stat.st_size):
                 raise ValueError(f"{path.name} changed while locking the mesh")
-        with ExitStack() as rollback:
-            for src, dest in ((staged, geom), (compiled, hdf)):
-                os.replace(src, dest)
-                rollback.callback(os.replace, backup / dest.name, dest)
-            backup.rename(saved)
-            rollback.pop_all()
+        for src, dest in ((staged, geom), (compiled, hdf)):
+            os.replace(src, dest)
+            replaced.append(dest)
+        backup.rename(saved)
+        replaced.clear()
+    except BaseException as error:
+        try:
+            while replaced:
+                dest = replaced[-1]
+                src = backup / dest.name
+                # Keep the pair together until the last restore can move its original.
+                os.replace(shutil.copy2(src, tmp) if len(replaced) > 1 else src, dest)
+                replaced.pop()
+        except OSError as undo:
+            raise OSError(f"{error}. Rollback failed: {undo}. Originals saved in {backup}") from error
+        raise
     finally:
-        shutil.rmtree(tmp)
+        if not replaced:
+            shutil.rmtree(tmp)
     return geom

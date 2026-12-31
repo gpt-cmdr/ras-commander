@@ -258,6 +258,42 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
     assert not list(tmp_path.glob("*.bak"))
 
 
+@pytest.mark.parametrize("relative", ["missing.g03", "absent/missing.g03"])
+def test_missing_geometry_creates_no_lock(tmp_path, relative):
+    with pytest.raises(FileNotFoundError, match="missing.g03"):
+        GeomStorage.lock_2d_mesh(tmp_path / relative)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("failure", ["hdf", "backup"])
+def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure):
+    geom, hdf = pair = _pair(tmp_path)
+    original = _bytes(pair)
+    replace = os.replace
+    first = PermissionError(f"busy {failure}")
+
+    def fail_publish(src, dst):
+        raise first
+
+    def fail_twice(src, dst):
+        if failure == "hdf" and dst == hdf:
+            raise first
+        if dst == geom and geom.read_bytes() != original[0]:
+            raise PermissionError("busy text")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_twice)
+    if failure == "backup":
+        monkeypatch.setattr(Path, "rename", fail_publish)
+    with pytest.raises(OSError, match="busy text") as error:
+        GeomStorage.lock_2d_mesh(geom)
+    backup, = tmp_path.glob("*.tmp/originals")
+    assert str(backup) in str(error.value)
+    assert error.value.__cause__ is first
+    assert _bytes([backup / p.name for p in pair]) == original
+
+
 @pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("target", ["text", "hdf", "backup"])
 def test_replace_failure(tmp_path, monkeypatch, target):
@@ -367,7 +403,8 @@ def test_keep_filters_and_unrelated_dataset(tmp_path):
 
 @pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("reverse", [False, True])
-def test_native_perimeter_has_more_digits_than_text(tmp_path, reverse):
+@pytest.mark.parametrize("full_polygon", [False, True])
+def test_native_perimeter_has_more_digits_than_text(tmp_path, reverse, full_polygon):
     geom, hdf = _pair(tmp_path)
     native = np.array([[0., 0.], [14000000.00000004, 0.], [1., 1.], [0., 0.]])
     rows = GeomStorage._format_surface_line_lines(native.tolist())
@@ -376,8 +413,38 @@ def test_native_perimeter_has_more_digits_than_text(tmp_path, reverse):
     lines[start + 1:start + 5] = rows
     geom.write_bytes("".join(lines).encode("cp1252"))
     with h5py.File(hdf, "r+") as f:
-        f[AREA + "/Polygon Points"][4:8] = native.round(7)
+        f[AREA + "/Polygon Points"][4:8] = native if full_polygon else native.round(7)
         f[AREA + "/Synthetic/Perimeter"][...] = native[::-1] if reverse else native
+    GeomStorage.lock_2d_mesh(geom, "Synthetic")
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("reverse", [False, True])
+def test_keyhole_matches_each_rounded_vertex(tmp_path, reverse):
+    geom, hdf = pair = _pair(tmp_path)
+    native = np.array([(0, 0), (14000000.00000004, 0), (10, 10), (0, 10), (0, 0),
+                       (4, 4), (4, 6), (6, 6), (6, 4), (4, 4), (0, 0)])
+    lines = geom.read_text(encoding="cp1252").splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith("Storage Area Surface Line="))
+    lines[start:start + 5] = [f"Storage Area Surface Line= {len(native)}\n",
+                              *GeomStorage._format_surface_line_lines(native.tolist())]
+    geom.write_bytes("".join(lines).encode("cp1252"))
+    with h5py.File(hdf, "r+") as f:
+        c = f[AREA]
+        c["Polygon Info"][1, 1] = len(native)
+        other = fast_hdf.read_typed(c["Polygon Points"])[:4]
+        del c["Polygon Points"], c["Synthetic/Perimeter"]
+        c["Polygon Points"] = np.vstack([other, native])
+        c["Synthetic/Perimeter"] = native[::-1] if reverse else native
+    for key, index in (("Polygon Points", 10), ("Synthetic/Perimeter", 6)):
+        with h5py.File(hdf, "r+") as f:
+            f[AREA][key][index, 0] += 0.25
+        before = _bytes(pair)
+        with pytest.raises(ValueError, match="Perimeter"):
+            GeomStorage.lock_2d_mesh(geom, "Synthetic")
+        assert _bytes(pair) == before
+        with h5py.File(hdf, "r+") as f:
+            f[AREA][key][index, 0] -= 0.25
     GeomStorage.lock_2d_mesh(geom, "Synthetic")
 
 
