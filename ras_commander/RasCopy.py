@@ -68,7 +68,6 @@ class CopyPlan:
 
 
 _OFF, _UNKNOWN = "switched off", "not understood"
-_UNCERTAIN = "not known whether HEC-RAS reads it"
 
 # Exact keys, grouped by the reason for following them. A suffix or a file
 # extension alone cannot establish what the program does with a reference.
@@ -89,7 +88,7 @@ _RULES = [
     ("geometry", ("geom raster", "gis dtm", "gis stream layer", "gis cross section layer"),
      "history", "These GeoRAS records identify the sources of imported geometry."),
     ("project", ("dxf filename",), "map", "The DXF is a background drawing."),
-    ("plan", ("adh filename",), "unknown", "The AdH boundary link has no verified read or write direction."),
+    ("plan", ("adh filename",), "history", "HEC-RAS 6.6 and 7.0.2 compute the same with and without this AdH file."),
     ("mapper", ("filename", "geometryhdf", "outputfilename", "storedfilename"),
      "map", "Mapper displays layers and creates stored maps independently of computation."),
     ("mapper", ("folder",), "history", "Mapper remembers file picker locations."),
@@ -516,9 +515,7 @@ class _Inventory:
         if access == _OFF:
             self.omit(old, "calculation history" if "object" in loc else _OFF, **row)
             return
-        if purpose == "unknown" and rule in _PURPOSE:
-            self.faults[parent].append(dict(row, reason=_UNCERTAIN))
-        elif purpose == "unknown" or access == _UNKNOWN:
+        if purpose == "unknown" or access == _UNKNOWN:
             row.update(access=_UNKNOWN, needed_for="unknown")
             self.faults[parent].append(dict(row, reason=_UNKNOWN))
             self.omit(old, _UNKNOWN, **row)

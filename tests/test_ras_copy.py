@@ -409,12 +409,17 @@ def test_preparation_and_result_history(tmp_path, key):
     assert RasCopy.plan(root).plans["01"]["blockers"][0]["needed_for"] == "prepare"
 
 
-def test_unknown_adh(tmp_path):
+def test_adh_file_is_copied_but_not_needed(tmp_path):
     root = model(tmp_path)
     with (root / "M.p01").open("a") as f:
-        f.write("ADH Filename=model.bc\n")
-    issue, = RasCopy.plan(root).plans["01"]["blockers"]
-    assert issue["needed_for"] == "unknown" and issue["reason"] == "not known whether HEC-RAS reads it"
+        f.write("ADH Filename=model..bc\n")
+    r = RasCopy.plan(root)
+    assert r.plans["01"]["can_run"]
+    missing, = (o for o in r.omitted if o["reason"] == "already missing")
+    assert missing["source"].endswith("model..bc")
+    put(root / "model..bc")
+    r = RasCopy.plan(root)
+    assert r.plans["01"]["can_run"] and any(f["destination"] == "model..bc" for f in r.files)
 
 
 @pytest.mark.parametrize("switch, read", [("", False), ("Use Prior WS= 0 \n", False), ("Use Prior WS=-1\n", True)])
