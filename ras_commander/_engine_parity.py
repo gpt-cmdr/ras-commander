@@ -280,7 +280,10 @@ def _steps(run):
     if arguments:
         yield f"- engine options {' '.join(arguments)}"
     if options.get("follow_ras_exactly") and "--follow-ras-exactly" not in arguments:
-        yield "- exact steps were requested, but this engine has no option for them"
+        yield (
+            "- exact steps were requested, but the engine ran without --follow-ras-exactly: "
+            "its help does not name the option or could not be read"
+        )
     engine = (run.get("solver_report") or {}).get("engine_report") or {}
     if steps := engine.get("converged_steps"):
         yield (
