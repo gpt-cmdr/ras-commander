@@ -9,7 +9,7 @@ See [Example Projects](example-projects.md) for the CRS-valid source catalog and
 !!! tip "New here? Start with the 100s."
     Run **100 → 101 → 110** for the core initialize → inspect → execute loop, then branch into the series that matches your work: **200s** geometry & calibration, **300s** unsteady & DSS, **400s** HDF results, **900s** data integration & forecasting.
 
-*151 notebooks indexed - 140 with runtime data, 11 without.*
+*153 notebooks indexed - 142 with runtime data, 11 without.*
 
 ## Selected Workflow Contracts
 
@@ -385,6 +385,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [238 - Build and run BLE-style 2D meshes with TauDEM-fast](../notebooks/238_taudem_fast_ble_mesh.md)<br>Delineate a public Bald Eagle Creek headwater with TauDEM-fast, build both fast-mesh profiles from one perimeter and stream breakline, and compare locked-mesh retention, volume accounting, and maximum cell depths in HEC-RAS 7.0.2. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/238_taudem_fast_ble_mesh.ipynb) | 32 s |
 | [239 - Read, screen, and edit Flow Roughness Factors](../notebooks/239_flow_roughness_factors.md)<br>Read, screen, and replace 1D Flow Roughness Factor curves in HEC's Applications Guide Example 24, then add and remove a 2D calibration-region curve in Muncie. Edits text files only; HEC-RAS is not run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/239_flow_roughness_factors.ipynb) | 5 s |
 | [240 - Keep the stored 2D mesh in Muncie](../notebooks/240_keep_stored_mesh.md)<br>Lock the stored mesh in Muncie geometry 02, verify both flags, and compare every face with the original. HEC-RAS is not run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/240_keep_stored_mesh.ipynb) | 4 s |
+| [241 - Greenfield 2D Model Builder from Public Federal Data (Cummins2D Architecture)](../notebooks/241_greenfield_2d_model_builder.md)<br>This notebook documents and demonstrates the **greenfield 2D HEC-RAS model builder workflow** using 100% public U.S. federal and state geospatial datasets and `ras-commander` public APIs — the exact architecture used by CLB Engineering C... | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/241_greenfield_2d_model_builder.ipynb) | 26 s |
 
 ## 300s - Unsteady Flow & DSS
 
@@ -449,6 +450,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | --- | --- | --- |
 | [700 - Core Sensitivity Testing with results_df](../notebooks/700_core_sensitivity.md)<br>This notebook demonstrates **processor core sensitivity analysis** for HEC-RAS 2D unsteady flow models. Understanding how computational performance scales with available CPU cores is essential for: | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/700_core_sensitivity.ipynb) | 17.0 min |
 | [701 - Version Benchmarking and Core Scaling (HEC-RAS 5.0.5, 6.0, 6.3.1, 6.6, 7.0)](../notebooks/701_benchmarking_versions_6.1_to_6.6.md)<br>Benchmark one 2D plan across selected HEC-RAS versions and core counts; compare execution time, speedup, continuity diagnostics, and completion evidence. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/701_benchmarking_versions_6.1_to_6.6.ipynb) | 2 s |
+| [702 - Fast-Unsteady v0.7.0 Benchmark Corpus & Public Reproducibility](../notebooks/702_fast_unsteady_benchmark_corpus.md)<br>This notebook builds, inspects, and verifies the public benchmarking corpus used for [`ras-commander-fast-unsteady`](https://github.com/gpt-cmdr/ras-commander-fast-unsteady) `v0.7.0` and its accompanying preprint (`gpt-cmdr/floodproofs#5... | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/702_fast_unsteady_benchmark_corpus.ipynb) | 8 s |
 | [710 - Manning's n Bulk Sensitivity Analysis](../notebooks/710_mannings_sensitivity_bulk_analysis.md)<br>This notebook demonstrates **bulk Manning's n sensitivity analysis** for HEC-RAS 2D models with spatially variable roughness. The workflow: | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/710_mannings_sensitivity_bulk_analysis.ipynb) | 2.7 min |
 | [711 - One-at-a-Time (OAT) Manning's n Sensitivity Analysis](../notebooks/711_mannings_sensitivity_multi_interval.md)<br>This notebook performs a one-at-a-time Manning's n sensitivity analysis on the Muncie 2D example project using GeomLandCover edits, local parallel execution, preprocessed cell roughness propagation QA, and POI max-WSE sensitivity plots. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/711_mannings_sensitivity_multi_interval.ipynb) | 11.1 min |
 | [720 - Precipitation Hyetograph Generation - Complete Method Comparison](../notebooks/720_precipitation_methods_comprehensive.md)<br>precipitation methods | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/720_precipitation_methods_comprehensive.ipynb) | 16 s |

@@ -87,7 +87,8 @@ for experimental API status and the evidence required before restoring them.
 `229_model_extent_polygons.ipynb`, `230_mesh_sensitivity_analysis.ipynb`,
 `231_pipe_network_mesh_generation.ipynb`,
 `232_weise_2d_sediment_mesh_sensitivity.ipynb`,
-`233_mannings_region_polygon_authoring.ipynb`
+`233_mannings_region_polygon_authoring.ipynb`,
+`241_greenfield_2d_model_builder.ipynb`
 
 ### 300s - Unsteady Flow & DSS
 
@@ -123,6 +124,7 @@ for experimental API status and the evidence required before restoring them.
 ### 700s - Sensitivity & Precipitation
 
 `700_core_sensitivity.ipynb`, `701_benchmarking_versions_6.1_to_6.6.ipynb`,
+`702_fast_unsteady_benchmark_corpus.ipynb`,
 `710_mannings_sensitivity_bulk_analysis.ipynb`,
 `711_mannings_sensitivity_multi_interval.ipynb`,
 `720_precipitation_methods_comprehensive.ipynb`,
