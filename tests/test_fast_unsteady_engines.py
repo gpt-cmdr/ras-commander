@@ -306,7 +306,9 @@ def test_the_report_names_the_units_of_the_results(tmp_path, units, length, flow
 
 
 def test_the_report_says_how_the_steps_were_taken(tmp_path):
-    def text(**run):
+    def text(started=True, **run):
+        if started:
+            run["solve_seconds"] = 1.0
         result = EngineComparisonResult("01", tmp_path / "report.md", runs={"Rust": run})
         return format_report(result, 1)
 
@@ -319,6 +321,9 @@ def test_the_report_says_how_the_steps_were_taken(tmp_path):
     assert "- engine options --follow-ras-exactly" in text(engine_options=exact)
     assert "no option for them" not in text(engine_options=exact)
     assert "no option for them" in text(engine_options={"follow_ras_exactly": True})
+    # Stopped before the solve: nobody has asked the engine yet.
+    assert "steps" not in text(False, engine_options={"follow_ras_exactly": True})
+    assert "engine options" not in text(False, engine_options=exact)
     assert "steps" not in text()
 
 

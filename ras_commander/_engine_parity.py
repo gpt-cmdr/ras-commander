@@ -273,6 +273,8 @@ def statistical_floor(report, native_report, baseline, candidate, repeat):
 
 def _steps(run):
     """Say how unconverged 2D steps were taken, and with which options the engine ran."""
+    if "solve_seconds" not in run:  # Never started: these are only the options asked for.
+        return
     options = run.get("engine_options") or {}
     arguments = options.get("arguments") or []
     if arguments:
