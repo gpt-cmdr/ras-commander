@@ -1,5 +1,6 @@
 """Suite-wide isolation for process state that real HEC-RAS interop changes."""
 
+import copy
 import os
 import shutil
 import sys
@@ -129,20 +130,32 @@ def _worker_fim_validation_cache(tmp_path_factory):
         os.environ[name] = previous
 
 
-@pytest.fixture(autouse=True)
-def _restore_global_project():
-    """Give the next test the global project that this one found.
+def _global_project_put_back():
+    """Give what comes next the global project that was found here.
 
     A test that opens a project in its temporary folder otherwise leaves `ras`
     on files that are deleted, and a later test in the same worker that names
-    no project then fails on them.
+    no project then fails on them. The copy is a deep one, because opening a
+    project also changes dictionaries and data frames of `ras` in place.
     """
     from ras_commander import ras
 
-    before = dict(vars(ras))
+    before = copy.deepcopy(vars(ras))
     yield
     vars(ras).clear()
     vars(ras).update(before)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_global_project_after_module():
+    """Take away the project that a fixture of a whole module opened."""
+    yield from _global_project_put_back()
+
+
+@pytest.fixture(autouse=True)
+def _restore_global_project():
+    """Take away the project that a test opened or changed."""
+    yield from _global_project_put_back()
 
 
 @pytest.fixture(autouse=True)
