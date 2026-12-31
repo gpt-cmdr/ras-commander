@@ -1,4 +1,4 @@
-"""Plan a self-contained project copy without initializing or running HEC-RAS."""
+"""Plan and make a self-contained project copy without starting HEC-RAS."""
 
 from __future__ import annotations
 
@@ -15,15 +15,16 @@ from xml.parsers import expat
 import h5py
 import numpy as np
 
+from ._copy_project import CopyBlocked, CopyResult, _CloudFile, _observe, _read_bytes, make_copy
 from ._preprocess_inputs import _without_descriptions
 from ._ras_text import _split_ras_records
 from .Decorators import log_call
-from .fast_hdf import read_attr, reraise_required
+from .fast_hdf import read_attr, read_dataset, reraise_required
 from .LoggingConfig import get_logger
 from .RasUtils import RasUtils
 
 logger = get_logger(__name__)
-__all__ = ["CopyPlan", "RasCopy"]
+__all__ = ["CopyPlan", "RasCopy", "CopyBlocked", "CopyResult"]
 
 
 @dataclass(frozen=True)
@@ -302,7 +303,7 @@ def _text(text, role, settings=None, *, unsteady=False):
 
 
 def _hdf(path):
-    """Visit hard-linked objects once. Never read dataset payloads."""
+    """Visit hard-linked objects once. Only read small path datasets."""
     found = []
     imported = False
 
@@ -333,23 +334,30 @@ def _hdf(path):
                 raise ValueError(f"external storage {obj.name} in {obj.external[0][0]}")
             if obj.name == "/Event Conditions/Meteorology/Precipitation/Imported Raster Data/Values" and obj.size:
                 imported = True
-        for attr in obj.attrs:
+        fields = [(name, False) for name in obj.attrs]
+        if isinstance(obj, h5py.Dataset):
+            label = obj.name.rsplit("/", 1)[-1]
+            if ("hdf", label.lower()) in _PURPOSE and h5py.check_string_dtype(obj.dtype):
+                fields.append((label, True))
+        for attr, dataset in fields:
             key = attr.lower()
             if not any(word in key for word in ("file", "virtual dependencies", "projection", "terrain",
                                                 "land cover", "infiltration", "impervious", "bed material")):
                 continue
-            info = obj.attrs.get_id(attr)
+            info = obj.id if dataset else obj.attrs.get_id(attr)
             if info.shape is None or info.dtype.kind not in "OSU":
                 continue
             if info.get_storage_size() > 65536 or info.get_space().get_simple_extent_npoints() > 256:
                 raise ValueError(f"large attribute {obj.name} {attr}")
-            for i, raw in enumerate(np.asarray(read_attr(obj, attr)).flat):
+            for i, raw in enumerate(np.asarray(read_dataset(obj) if dataset else read_attr(obj, attr)).flat):
                 val = (_decode(raw) if isinstance(raw, bytes) else str(raw)).strip(" \0")
                 if key == "projection" and re.match(r"^\w+\s*[\[(]", val):
                     continue
                 if not val or not (_PATH.search(val) or ("file" in key and _BARE.fullmatch(val))):
                     continue
                 loc = dict(object=obj.name, attribute=attr, index=i, old=val, rule=("hdf", key))
+                if dataset:
+                    loc["dataset"] = True
                 kind = _kind(key, val)
                 if key == "virtual dependencies" and val.lower().endswith(".hdf"):
                     kind = "land cover"
@@ -586,6 +594,7 @@ class _Inventory:
         self.files[path] = dict(source=str(path), destination=self.place(path, kind),
                                 size=path.stat().st_size, kind=kind, why=[why])
         try:
+            _observe(path)
             if ext == ".hdf":
                 refs, imported, virtual = self.read(path, "hdf")
                 flow = path.with_suffix("")
@@ -642,6 +651,12 @@ class _Inventory:
                             for line in _without_descriptions(_split_ras_records(text, keepends=False))):
                         self.rebuild = True
                         self.links[path].add(self.mapper)
+        except InterruptedError:
+            raise
+        except _CloudFile:
+            if not self.sizing:
+                raise
+            # Only the directory entry contributes to the unselected mode.
         except (ValueError, OSError, RuntimeError, KeyError, expat.ExpatError) as exc:
             reraise_required(exc)
             if path in self.context:
@@ -725,6 +740,10 @@ class _Inventory:
                         else self.read(part, "prepared"))
                 for ref in refs:
                     self.reference(part, *ref, excluded=True)
+            except InterruptedError:
+                raise
+            except _CloudFile:
+                continue  # Prepared files are always omitted.
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
                 reraise_required(exc)
                 self.omit(part, f"not understood ({exc})")
@@ -856,7 +875,20 @@ class _Inventory:
 
 
 class RasCopy:
-    """Read-only project copy planning. Call methods directly on the class."""
+    """Plan and publish a project copy without starting HEC-RAS."""
+
+    @staticmethod
+    @log_call
+    def copy(project: str | Path, destination: str | Path, *, plans=None, results="none",
+             make_anyway=False, progress=None, stopped=None) -> CopyResult:
+        """Copy into a new directory under an existing parent.
+
+        Only a person who reviewed CopyBlocked.report can approve make_anyway=True.
+        Agents must also ask before committing disk space.
+        progress(stage, relative_name_or_none) reports work. Return true from
+        stopped() to interrupt before publication. No HEC-RAS run is started.
+        """
+        return make_copy(RasCopy.plan, project, destination, plans, results, make_anyway, progress, stopped)
 
     @staticmethod
     @log_call
@@ -884,10 +916,11 @@ class RasCopy:
 
         @cache
         def read(path, role):
+            _observe(path)
             if role == "hdf":
                 return _hdf(path)
             if role == "text":
-                return _decode(path.read_bytes())
+                return _decode(_read_bytes(path))
             if role == "weather":
                 return read(path, "flow records")[1]
             if role == "flow":
@@ -946,6 +979,7 @@ class RasCopy:
         drives = {d[:2].upper() for d in os.listdrives()} if hasattr(os, "listdrives") else None
         for mode in ("none", "full"):
             inventory = _Inventory(project, wanted, mode == "full", read, resolve, drives)
+            inventory.sizing = mode != results
             sizes[mode] = inventory.build(rows, plans is not None)
             if mode == results:
                 chosen = inventory
@@ -953,4 +987,4 @@ class RasCopy:
         return CopyPlan(list(chosen.files.values()), chosen.changes, chosen.paths, chosen.plans,
                         chosen.omitted, sizes, "Every plan can be run" if ready else "Can't be run as it is",
                         results, ["Prepared sets and Desktop records are unverified. Prepare all plans again.",
-                                  "HDF dataset values, DSS records and stored map caches are not inspected."])
+                                  "Unrecognized HDF datasets, DSS records and stored map caches are not inspected."])

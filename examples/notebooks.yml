@@ -193,7 +193,7 @@ notebooks:
   title: Plan a project copy
   series: 100
   series_name: Initialization & Execution
-  summary: preview selected project files and diagnose a missing input
+  summary: preview and copy selected plans and diagnose a missing input
   tags:
   - project-inventory
   - example-projects
@@ -201,13 +201,14 @@ notebooks:
   est_runtime: null
   data_project: JunctionHydraulics
   functions_used:
+  - RasCopy.copy
   - RasCopy.plan
   - RasExamples.extract_project
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 3
-  executed_cells: 3
+  code_cells: 4
+  executed_cells: 4
 - id: 110_single_plan_execution
   filename: 110_single_plan_execution.ipynb
   title: Single Plan Execution
