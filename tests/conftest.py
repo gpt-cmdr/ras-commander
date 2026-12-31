@@ -130,6 +130,22 @@ def _worker_fim_validation_cache(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _restore_global_project():
+    """Give the next test the global project that this one found.
+
+    A test that opens a project in its temporary folder otherwise leaves `ras`
+    on files that are deleted, and a later test in the same worker that names
+    no project then fails on them.
+    """
+    from ras_commander import ras
+
+    before = dict(vars(ras))
+    yield
+    vars(ras).clear()
+    vars(ras).update(before)
+
+
+@pytest.fixture(autouse=True)
 def _restore_interop_process_state():
     yield
     for name, value in _SESSION_GDAL_ENVIRONMENT.items():
