@@ -9,6 +9,18 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- **Preview a project copy with `RasCopy.plan()`.** Select plans, compare
+  source sizes with and without results, and inspect proposed path edits,
+  omitted files and per-plan blockers. Missing map layers and historical
+  sources appear separately from computation and preparation blockers.
+  The read-only planner keeps required prior results and flags unverified
+  prepared sets for preparation. It checks spatial raster companions,
+  Mapper inputs for rebuilding 2D geometry, and active weather sources.
+  Same-folder links to `.hdf` files are followed. Other external links, external
+  storage and virtual datasets in required files block the plan.
+  See [Plan a project copy](../api/core.md#plan-a-project-copy) for the
+  versioned JSON report and scope.
+
 - **In-place fast-unsteady runs no longer copy the results of other plans.**
   `RasCmdr.compute_plan(engine="rust")` without `dest_folder` prepares the plan in a temporary
   copy of the project. That copy included every result HDF in the folder, so each plan of a batch

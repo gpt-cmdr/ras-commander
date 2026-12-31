@@ -28,6 +28,101 @@ and configuration types are instances. Construct those as documented.
 
 ## Project Management
 
+### Plan a project copy
+
+Use `RasCopy.plan()` before choosing a destination. This synthetic example
+selects two plans and compares the source bytes for both result options.
+
+```python
+from ras_commander import RasCopy
+
+report = RasCopy.plan("Model.prj", plans=[2, 4], results="none")
+print(report.answer, report.sizes)
+for number, status in report.plans.items():
+    print(number, status["blockers"], status["preparation_reason"])
+payload = report.to_dict()
+```
+
+Omit `plans` to include all declared plans. Pass `results="full"` to include
+available plan results. Both options retain a result used as an input.
+Planning writes no files and requires no HEC-RAS installation.
+
+The `ras-commander.copy-plan` version 1 report lists `files` with absolute
+sources and copy-relative destinations, `paths` with access classifications,
+`changes` with proposed replacements, and `omitted` items with reasons.
+Text line numbers start at 1. XML locations also include the element's byte
+offset in the UTF-8 encoding of the decoded document. XML values are decoded.
+Path edits replace the recorded value. An empty `new` removes a whole
+declaration or XML element. A current-plan edit replaces the whole line.
+If that line is absent, `insert_before` gives the line number for insertion
+(after the first line). For a missing XML attribute, an empty `old` means
+to add the named attribute, for example `relativeToVRT="1"`. HDF locations use
+object paths, attribute names and zero-based value indices. Review the report
+before sharing it because it includes source paths. A destination conflict
+blocks the affected plans and identifies both sources. Companion files stay
+in the same folder.
+
+`can_run` describes file dependencies within the reported scope. Each path
+includes its `needed_for` classification and the `rationale` behind it.
+
+| `needed_for` | Effect on the plan |
+| --- | --- |
+| `run` | A missing active input blocks the plan. A new output can be absent. |
+| `prepare` | A missing source for rebuilding geometry or spatial layers blocks the plan. |
+| `map` | A missing display layer or DXF background appears in the project omissions. |
+| `history` | GeoRAS import sources and references in optional results do not block a new run. |
+| `unknown` | An unrecognized active reference or an unresolved read blocks the plan. |
+
+The planner groups missing files once per project and blockers once per plan
+and file. Read `message` for the first location and `places` for every
+reference. A result used for initial conditions counts as an input even with
+`results="none"`. Its spatial dependencies receive the same checks as other
+inputs. An unreadable optional result has an `inspection_warning`.
+
+The planner follows spatial HDF references, including virtual dependencies.
+It checks terrain VRTs and their tiles. For land cover, infiltration,
+imperviousness, soils and bed material it checks a companion TIFF or,
+when absent, a VRT and its tiles. A virtual classification
+without a raster map uses the rasters of its dependencies. If a 2D geometry
+lacks its geometry HDF, the planner requires Mapper terrain and checks the
+spatial layers listed in the project's `.rasmap` for preparation.
+In a short Muncie plan 03 run, HEC-RAS 6.6 rebuilt the geometry HDF with
+Mapper available. With both files absent, the run failed.
+
+HEC describes the use of terrain and land cover when
+[creating hydraulic property tables](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/6.0/development-of-a-2d-or-combined-1d-2d-model/creating-hydraulic-property-tables-for-2d-flow-areas).
+Whether HEC-RAS reopens each source for a particular run remains unverified.
+The planner also flags `ADH Filename` because its use at run time is
+uncertain.
+
+`Prior WS Filename` counts as an input only when `Use Prior WS` is on. In
+runs of HEC-RAS 6.6 and 7.0.2 without that switch, the results were the same
+with the file, without it and with the setting removed. With the switch on and
+the file missing, both versions stopped before computing.
+
+The planner reads selected HDF attributes and dataset metadata and follows
+recognized text, RAS Mapper and VRT references. GeoRAS import history is
+listed without following the references. External HDF links must name a
+`.hdf` file in the same folder that can be copied without changing the link.
+Other external links, virtual datasets and external dataset storage in
+required files block the plan. Legacy text supports NUL padding only in
+empty fields. Padding after text remains unsupported. Imported rainfall
+values alone do not establish that the source raster can be omitted.
+The planner does not validate hydraulic inputs, read DSS records or HDF
+dataset values, or launch a solver. It excludes unverified
+prepared sets and flags every plan for preparation. Check `limitations`
+before using the inventory.
+
+::: ras_commander.RasCopy.RasCopy
+    options:
+      show_root_heading: true
+      heading_level: 4
+
+::: ras_commander.RasCopy.CopyPlan
+    options:
+      show_root_heading: true
+      heading_level: 4
+
 ### init_ras_project
 
 <a id="ras_commander.init_ras_project--create-a-new-rasprj-instance-with-prj-file"></a>

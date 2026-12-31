@@ -11,6 +11,7 @@ This file is the canonical local instruction file for the `ras_commander/` packa
 ## Core Module Groups
 
 - Project management: `RasPrj`, `init_ras_project()`
+- Copy planning: `RasCopy.plan()` inventories selected plans without running HEC-RAS. Check `CopyPlan.plans` for blockers and `limitations` for inspection scope. See `examples/105_plan_a_project_copy.ipynb`.
 - Network conflation: `RasNetworkConflation`, `NetworkConflationResult`, and `NetworkAdapter` are the generic network-to-RAS API; keep NWM/NextGen behavior in their adapters rather than the core workflow.
 - Plan execution: `RasCmdr`
 - Experimental Rust unsteady engine: `RasCmdr.compute_plan(engine="rust")` runs native preprocessing and then the opt-in fast-unsteady CLI through `RasFastUnsteady`. `RasFastUnsteady.check_bundle(plan_hdf, executable=None, execution_sidecar=None, timeout=60)` returns the CLI capabilities report for an existing preprocessed `.tmp.hdf` bundle (keep its `.b##` and `.x##` beside it) without running either solver; a refusal is returned with `verdict="refused"`, and invalid bundles or CLI errors raise. `RasValidate.compare_engines()` runs both engines on independent copies and reports parity. See `docs/user-guide/plan-execution.md`. Keep the CLI defaults (`--solver mkl`, one thread): in the 0.1.1-exp benchmark (`docs/native-unsteady-engine.md#unsteady-thread-scaling`) every `--threads` value above 1 slowed the qualified SWE-ELM plans, and `--solver faer` is faster but L2 rather than L1.

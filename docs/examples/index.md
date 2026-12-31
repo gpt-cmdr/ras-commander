@@ -9,7 +9,7 @@ See [Example Projects](example-projects.md) for the CRS-valid source catalog and
 !!! tip "New here? Start with the 100s."
     Run **100 → 101 → 110** for the core initialize → inspect → execute loop, then branch into the series that matches your work: **200s** geometry & calibration, **300s** unsteady & DSS, **400s** HDF results, **900s** data integration & forecasting.
 
-*149 notebooks indexed - 139 with runtime data, 10 without.*
+*150 notebooks indexed - 139 with runtime data, 11 without.*
 
 ## Selected Workflow Contracts
 
@@ -324,6 +324,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [102 - Multiple Project Operations](../notebooks/102_multiple_project_operations.md)<br>Manage separate project objects, clone and configure plans, execute the projects concurrently, and compare their execution records with explicit ras_object context. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/102_multiple_project_operations.ipynb) | 2.2 min |
 | [103 - Plan and Geometry Operations](../notebooks/103_plan_and_geometry_operations.md)<br>Clone, associate, configure, and delete plan, geometry, and unsteady files; inspect project metadata and compute the modified plan in a working project. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/103_plan_and_geometry_operations.ipynb) | 1.8 min |
 | [104 - Plan Parameter Operations](../notebooks/104_plan_parameter_operations.md)<br>Read and update run flags, computation/output intervals, file descriptions, and simulation dates, then inspect the saved plan configuration. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/104_plan_parameter_operations.ipynb) | 1.7 min |
+| [105 - Plan a project copy](../notebooks/105_plan_a_project_copy.md)<br>preview selected project files and diagnose a missing input | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/105_plan_a_project_copy.ipynb) | N/A |
 | [110 - Single Plan Execution](../notebooks/110_single_plan_execution.md)<br>run plans through RAS Commander | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/110_single_plan_execution.ipynb) | 8.3 min |
 | [111 - Executing Plan Sets](../notebooks/111_executing_plan_sets.md)<br>Select explicit or metadata-filtered plan sets and execute them sequentially in a test copy, including plans that lack retained HDF results. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/111_executing_plan_sets.ipynb) | 3.0 min |
 | [112 - Sequential Plan Execution](../notebooks/112_sequential_plan_execution.md)<br>Run dependent plans sequentially with compute_test_mode, inspect the copied project, and summarize per-plan execution outcomes. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/112_sequential_plan_execution.ipynb) | 3.3 min |
