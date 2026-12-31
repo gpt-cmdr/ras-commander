@@ -826,3 +826,81 @@ def test_wide_hdf_blocks(tmp_path, monkeypatch):
     monkeypatch.setattr(writer, "read_dataset", record)
     RasCopy.copy(root, tmp_path / "out")
     assert sum(blocks) == 24 << 20 and max(blocks) <= 4 << 20
+
+
+def test_repair_reviewed_retry(tmp_path):
+    root = model(tmp_path, 2)
+    for n in (1, 2):
+        put(root / f"M.u0{n}", f"DSS File=Rain{n}.dss")
+    good = put(root / "Rain2.dss")
+    first = RasCopy.plan(root)
+    assert first.fingerprint == RasCopy.plan(root).fingerprint
+
+    def change(stage, name):
+        if stage == "copy":
+            good.unlink(missing_ok=True)
+
+    with pytest.raises(writer.CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, make_anyway=True, progress=change)
+    assert not error.value.report.plans["02"]["can_run"]
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".ras-*"))
+
+
+def test_repair_reviewed_size(tmp_path):
+    root = model(tmp_path)
+    first = RasCopy.plan(root)
+    put(root / "M.u01", "DSS File=../inputs/Rain.dss")
+    put(tmp_path / "inputs/Rain.dss", "x" * 10000)
+    with pytest.raises(writer.CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint)
+    assert not (tmp_path / "out").exists()
+    assert error.value.report.sizes["none"] > first.sizes["none"]
+
+
+def test_repair_compound_reference(tmp_path):
+    with h5py.File(tmp_path / "a.hdf", "w") as h:
+        target = h.create_group("target")
+        dtype = np.dtype([("link", h5py.ref_dtype), ("values", h5py.vlen_dtype(np.dtype("i4")))])
+        def value():
+            a = np.empty((), dtype=dtype)
+            a["link"][()] = target.ref
+            a["values"][()] = np.array([1, 2])
+            return a[()]
+        a, b = value(), value()
+        assert writer._same_values(a, b, h, h)
+        b["values"][1] = 3
+        assert not writer._same_values(a, b, h, h)
+
+
+def test_repair_encoding(tmp_path):
+    raw = b"\xef\xbb\xbfName=\xe9\n"
+    edit = dict(line=1, old=raw.decode("cp1252").strip(), new="Name=Test")
+    assert writer._text_bytes(raw, [edit]) == b"Name=Test\n"
+
+
+def test_repair_overflow(tmp_path):
+    original = tmp_path / "source.hdf"
+    target = tmp_path / "temporary.hdf"
+    with h5py.File(original, "w") as h:
+        h.create_dataset("name", data=np.bytes_("a"))
+    shutil.copy(original, target)
+    edit = dict(object="/name", dataset=True, index=0, old="a", new="long")
+    with pytest.raises(ValueError, match="source.hdf"):
+        writer._edit(original, target, [edit], lambda: None)
+
+
+def test_repair_fingerprint_across_processes(tmp_path):
+    import subprocess
+    import sys
+    from ras_commander import CopyChanged
+
+    root = model(tmp_path)
+    report = RasCopy.plan(root)
+    script = "import sys; from ras_commander import RasCopy; print(RasCopy.plan(sys.argv[1]).fingerprint)"
+    (root / "M.u01").touch()
+    other = subprocess.check_output([sys.executable, "-B", "-c", script, str(root)], text=True)
+    assert other.strip().splitlines()[-1] == report.fingerprint
+    assert CopyChanged is writer.CopyChanged
+    with pytest.raises(CopyChanged):
+        RasCopy.copy(root, tmp_path / "out", results="full", reviewed=report.fingerprint)
+    assert RasCopy.copy(root, tmp_path / "out", reviewed=report.fingerprint).folder.is_dir()

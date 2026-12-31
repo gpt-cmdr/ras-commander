@@ -123,10 +123,16 @@ Choose a new folder under an existing parent. Review the sizes and blockers
 first, especially before an application or agent commits disk space.
 
 ```python
-from ras_commander import CopyBlocked, RasCopy
+from ras_commander import CopyBlocked, CopyChanged, RasCopy
 
+report = RasCopy.plan("Model.prj", plans=[2, 4], results="none")
+print(report.answer, report.sizes, report.plans)
+# After the person accepts that inventory:
 try:
-    result = RasCopy.copy("Model.prj", "Delivery", plans=[2, 4], results="none")
+    result = RasCopy.copy("Model.prj", "Delivery", plans=[2, 4], results="none",
+                          reviewed=report.fingerprint)
+except CopyChanged as error:
+    print("Review the new inventory before trying again", error.report.to_dict())
 except CopyBlocked as error:
     print(error.report.answer, error.report.plans)
 else:
@@ -135,6 +141,13 @@ else:
         print(item["source"], item["places"])
     payload = result.to_dict()
 ```
+
+Applications and agents should pass `reviewed=report.fingerprint` on both ordinary and
+incomplete copies. Every attempt checks it before creating a folder, including the
+automatic retry. A different inventory raises `CopyChanged` with the new report.
+Review it again before continuing. The fingerprint describes the list, choices,
+sizes and reasons. It excludes timestamps and does not hash file contents.
+Omitting `reviewed` keeps the previous behaviour.
 
 Only pass `make_anyway=True` after a person has reviewed the blockers and
 chosen to keep an incomplete copy. This preserves the planner's assessment.
@@ -203,6 +216,8 @@ The inventory has the inspection limits described above.
     options:
       show_root_heading: true
       heading_level: 4
+
+::: ras_commander.RasCopy.CopyChanged
 
 ::: ras_commander.RasCopy.CopyBlocked
     options:
