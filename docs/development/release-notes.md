@@ -9,6 +9,8 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+### 0.130.0 — 2026-12-31
+
 - [Keep a stored 2D mesh](../user-guide/plan-execution.md#keep-a-stored-2d-mesh)
   with `RasPreprocess.preprocess_plan("03", keep_mesh=True)` or lock selected areas
   with `GeomStorage.lock_2d_mesh()`. Both check mesh content independently of
