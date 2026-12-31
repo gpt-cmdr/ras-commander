@@ -70,7 +70,7 @@ includes its `needed_for` classification and the `rationale` behind it.
 | `run` | A missing active input blocks the plan. A new output can be absent. |
 | `prepare` | A missing source for rebuilding geometry or spatial layers blocks the plan. |
 | `map` | A missing display layer or DXF background appears in the project omissions. |
-| `history` | GeoRAS import sources and references in optional results do not block a new run. |
+| `history` | GeoRAS import sources, AdH boundary files and references in optional results do not block a new run. |
 | `unknown` | An unrecognized active reference or an unresolved read blocks the plan. |
 
 The planner groups missing files once per project and blockers once per plan
@@ -94,8 +94,8 @@ HEC describes the use of terrain and land cover when
 Whether HEC-RAS reopens each source for a particular run remains unverified.
 `ADH Filename` names a boundary file for the AdH program. HEC-RAS 6.6 and
 7.0.2 gave the same results for Muncie plan 04 with a file there and without
-one, and did not change the file. The planner copies it when it is there and
-runs the plan without it.
+one, and did not change the file. The planner lists it for the copy when it
+is there. A missing one does not stop a plan.
 
 `Prior WS Filename` counts as an input only when `Use Prior WS` is on. In
 runs of HEC-RAS 6.6 and 7.0.2 without that switch, the results were the same

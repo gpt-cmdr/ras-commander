@@ -422,6 +422,18 @@ def test_adh_file_is_copied_but_not_needed(tmp_path):
     assert r.plans["01"]["can_run"] and any(f["destination"] == "model..bc" for f in r.files)
 
 
+@pytest.mark.parametrize("name, text", [("bad.hdf", "no HDF"), ("M.p99", ""), ("grid.vrt", "<VRTDataset><VRTRasterBand>"
+                         "<SimpleSource><SourceFilename>gone.tif</SourceFilename></SimpleSource></VRTRasterBand></VRTDataset>")])
+def test_unreadable_adh_file_stops_no_plan(tmp_path, name, text):
+    root = model(tmp_path)
+    with (root / "M.p01").open("a") as f:
+        f.write(f"ADH Filename={name}\n")
+    put(root / name, text)
+    r = RasCopy.plan(root)
+    assert all(plan["can_run"] for plan in r.plans.values())
+    assert any(f["destination"] == name for f in r.files)
+
+
 @pytest.mark.parametrize("switch, read", [("", False), ("Use Prior WS= 0 \n", False), ("Use Prior WS=-1\n", True)])
 def test_prior_water_surface_follows_its_own_switch(tmp_path, switch, read):
     root = model(tmp_path)

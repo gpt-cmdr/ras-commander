@@ -88,7 +88,7 @@ _RULES = [
     ("geometry", ("geom raster", "gis dtm", "gis stream layer", "gis cross section layer"),
      "history", "These GeoRAS records identify the sources of imported geometry."),
     ("project", ("dxf filename",), "map", "The DXF is a background drawing."),
-    ("plan", ("adh filename",), "history", "HEC-RAS 6.6 and 7.0.2 compute the same with and without this AdH file."),
+    ("plan", ("adh filename",), "history", "HEC-RAS 6.6 and 7.0.2 computed the same with and without this AdH file."),
     ("mapper", ("filename", "geometryhdf", "outputfilename", "storedfilename"),
      "map", "Mapper displays layers and creates stored maps independently of computation."),
     ("mapper", ("folder",), "history", "Mapper remembers file picker locations."),
@@ -582,7 +582,7 @@ class _Inventory:
             return
         if purpose in ("run", "prepare"):
             self.links[parent].add(target)
-        elif target not in self.files and (purpose == "map" or parent in self.context):
+        elif target not in self.files and (purpose in ("map", "history") or parent in self.context):
             if parent == self.mapper and kind == "result" and self.full:
                 self.context[target] = "history"
             else:
