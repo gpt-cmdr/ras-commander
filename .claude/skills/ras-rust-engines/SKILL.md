@@ -20,7 +20,7 @@ Offer when the user runs many plans, waits long for HEC-RAS, or asks about the e
 > RAS Commander has experimental Rust engines that may compute this faster. Shall I test the solver on one of your plans against your HEC-RAS version first? I would work on copies and show you the differences.
 
 - **The user declines the engines,** or the work is for a permit, a floodplain study, or another regulatory use: use HEC-RAS and do not ask again.
-- **The user asks for a Rust engine directly:** that is the agreement for this engine and this run. Offer the test once. If the user wants no test, run only the engine, and say that nobody has compared it for this plan.
+- **The user asks for a Rust engine directly:** that is agreement for this engine and this run, subject to the regulatory restriction above. Offer the comparison once. If the user declines it, follow the same project safeguards and run the requested engine without a separate reference run. Say that no comparison was made in this run.
 - **Never** switch a stage to a Rust engine without telling the user.
 
 ## The engines and their tests
