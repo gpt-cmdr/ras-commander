@@ -10,9 +10,11 @@ from tempfile import mkdtemp
 from time import perf_counter
 
 from ._engine_parity import (
+    US_ONLY_SCRIPT,
     collect_evidence,
     format_report,
     run_harness,
+    script_knows_si,
     statistical_floor,
 )
 from .Decorators import log_call
@@ -111,8 +113,10 @@ class RasValidate:
 
         L1 requires byte-equivalent dataset values and matching non-volatile
         summary attributes. L2 uses the harness's WSE bound (0.01 ft, or 0.003 m
-        for an SI plan). flow_rel_tol is a share of each native peak flow, and
-        volume_rel_tol a share of the native run's volume. check_l3=True checks
+        for an SI plan, which needs the script of fast-unsteady 0.6.0 or newer).
+        flow_rel_tol is a share of each native peak flow. volume_rel_tol is a
+        share of the native boundary inflow, or of starting volume plus inflow
+        if the run starts with more water than flows in. check_l3=True checks
         the candidate error distributions against a same-core native repeat
         when neither L1 nor L2 passes. The default native baseline uses one core.
 
@@ -125,8 +129,10 @@ class RasValidate:
         them here to let the Rust run complete.
 
         rust_follow_ras_exactly=True keeps 2D steps that do not converge, as
-        HEC-RAS does. fast-unsteady 0.7.0 otherwise repeats them with smaller
-        steps, and the results then differ from HEC-RAS there by design.
+        HEC-RAS does. fast-unsteady 0.7.0 otherwise repeats them in up to 16
+        pieces, and the results can then differ from HEC-RAS. Warm-up steps and
+        plans that couple 1D and 2D are never repeated. An engine without the
+        option keeps its own handling, and the report says so.
         """
         source = ras_object if ras_object is not None else ras
         number, _ = _source_plan(plan_number, source)
@@ -135,6 +141,8 @@ class RasValidate:
             raise ValueError(
                 "compare_script must identify fast-unsteady's harness/compare.py"
             )
+        if RasPrj.get_project_units(source.prj_file) == "m" and not script_knows_si(script):
+            raise ValueError(US_ONLY_SCRIPT)
         if (
             isinstance(num_cores, bool)
             or not isinstance(num_cores, int)

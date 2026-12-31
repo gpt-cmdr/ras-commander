@@ -17,6 +17,21 @@ XS_ATTRIBUTES = f"{ROOT}/Geometry Info/Cross Section Attributes"
 
 HARNESS_TIMEOUT_SECONDS = 3600
 
+# Scripts before 0.6.0 hold every result to 0.01, whatever its unit, and report no units.
+US_ONLY_SCRIPT = (
+    "This comparison script is older than fast-unsteady 0.6.0 and holds every result to 0.01, "
+    "which is wrong for metres. Use harness/compare.py of fast-unsteady 0.6.0 or newer."
+)
+
+
+def script_knows_si(script):
+    return "SI Units" in Path(script).read_text(encoding="utf-8", errors="replace")
+
+
+def _is_us(path):
+    with h5py.File(path, "r") as hdf:
+        return _text(hdf.attrs.get("Units System", "")) == "US Customary"
+
 
 def run_harness(
     script,
@@ -70,6 +85,8 @@ def run_harness(
     report = json.loads((output / "report.json").read_text(encoding="utf-8"))
     if report.get("schema") != "fast-unsteady-parity/v1":
         raise ValueError("Expected the fast-unsteady v1 comparison report")
+    if "units" not in report and not (_is_us(baseline) and _is_us(candidate)):
+        raise ValueError(US_ONLY_SCRIPT)
     return report
 
 
@@ -252,6 +269,23 @@ def statistical_floor(report, native_report, baseline, candidate, repeat):
     return failures
 
 
+def _steps(run):
+    """Say how unconverged 2D steps were taken, and with which options the engine ran."""
+    options = run.get("engine_options") or {}
+    arguments = options.get("arguments") or []
+    if arguments:
+        yield f"- engine options {' '.join(arguments)}"
+    if options.get("follow_ras_exactly") and "--follow-ras-exactly" not in arguments:
+        yield "- exact steps were requested, but this engine has no option for them"
+    engine = (run.get("solver_report") or {}).get("engine_report") or {}
+    if steps := engine.get("converged_steps"):
+        yield (
+            f"- steps kept as HEC-RAS keeps them {steps.get('follow_ras_exactly')}, "
+            f"steps repeated {steps.get('steps_redone')}, "
+            f"steps not converged {steps.get('steps_not_converged')}"
+        )
+
+
 def format_report(result, native_cores):
     lines = [
         f"# Engine comparison for plan {result.plan_number}",
@@ -283,6 +317,7 @@ def format_report(result, native_cores):
         ):
             if run.get(key) is not None:
                 lines.append(f"- {key.replace('_', ' ')} {run[key]}")
+        lines.extend(_steps(run))
     if result.failure:
         lines.extend(("", result.failure))
     if not result.comparison:
@@ -329,4 +364,9 @@ def format_report(result, native_cores):
             "The comparator's original evidence is in [harness/report.md](harness/report.md).",
         )
     )
+    if units["length"] != "ft":
+        lines.append(
+            "Scripts up to 0.7.0 write ft and cfs beside some values there. The values are in "
+            f"{units['length']} and {units['flow']}."
+        )
     return "\n".join(lines) + "\n"

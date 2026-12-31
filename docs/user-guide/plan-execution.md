@@ -271,19 +271,24 @@ comparison = RasValidate.compare_engines(
     rust_executable=cli,
     compare_script=Path("tools/fast-unsteady/harness/compare.py"),
     output_folder=Path("runs/junction-parity"),
+    rust_accept_omitted_outputs=["dss_output"],
     num_cores=1,
 )
 print(comparison.parity_level, comparison.report_path)
 ```
 
-If the plan writes a DSS file, pass `rust_accept_omitted_outputs=["dss_output"]`. For a
-2D plan, `rust_follow_ras_exactly=True` keeps the steps that do not converge, as HEC-RAS
-does. Otherwise the engine repeats them with smaller steps, and the results differ there.
+`rust_accept_omitted_outputs=["dss_output"]` is needed if the plan writes a DSS file, as this
+one does. For a 2D plan, `rust_follow_ras_exactly=True` keeps the steps that do not converge,
+as HEC-RAS does. Engine 0.7.0 otherwise repeats a diffusion-wave or SWE-ELM step in up to 16
+pieces, and the results can then differ. It never repeats warm-up steps or steps of a plan
+that couples a 2D area to a 1D reach. An engine without the option keeps its own handling.
+The report gives the engine's options and the number of repeated steps. SI plans need the
+script of fast-unsteady 0.6.0 or newer.
 
 | Level | Criterion |
 |---|---|
 | **L1** | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
-| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft, or 0.003 m for an SI plan (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Difference of the two volume errors ≤ `volume_rel_tol` × the volume of the native run, default 0.001. The compared axes and nonfinite values must match. |
+| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft, or 0.003 m for an SI plan (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Difference of the two volume errors ≤ `volume_rel_tol` × the native run's boundary inflow, default 0.001. If the run starts with more water than flows in, the measure is starting volume plus inflow. The compared axes and nonfinite values must match. The 0.7.0 script also holds the cumulative inflow and outflow of each 2D area to the volume limit, and measures a flow series that peaks below 0.2% of the largest boundary flow against that 0.2%. |
 | **L3** | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
 | **Other** (`not_at_parity` / `refused`) | `comparison.parity_level` is `None`. Either differences exceed the L1/L2/L3 bounds (detailed per dataset in `report.md` and `report.json`) or the scope guard refused an unsupported feature before writing output. |
 

@@ -52,7 +52,7 @@ summary attribute under `Results/Unsteady`, and grades the run for research and 
 | Grade | Criterion |
 |---|---|
 | **L1** (exact) | Every compared result dataset is byte-for-byte identical (matching shape and dtype) and every non-volatile `Results/Unsteady/Summary` attribute matches one-core native HEC-RAS. |
-| **L2** (engineering) | Max absolute water-surface difference `<= 0.01 ft`, flow series within `flow_rel_tol` (default `0.001`) of peak native flow, volume-accounting error within tolerance, and wet/dry agreement (with the [argmin-threshold rule](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/e6fd5c8aa7b6b4181ac049bff0941779f5e54db2/docs/argmin-threshold-rule.md) for 2D `Min`/`Max Water Surface` tie cells). |
+| **L2** (engineering) | Max absolute water-surface difference `<= 0.01 ft` (`0.003 m` for SI results from 0.6.0), flow series within `flow_rel_tol` (default `0.001`) of peak native flow, volume-accounting error within tolerance, and wet/dry agreement (with the [argmin-threshold rule](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/e6fd5c8aa7b6b4181ac049bff0941779f5e54db2/docs/argmin-threshold-rule.md) for 2D `Min`/`Max Water Surface` tie cells). |
 | **L3** (statistical) | If L1 and L2 fail, `check_l3=True` compares dataset error distributions with the noise floor of a same-core native HEC-RAS repeat. |
 | **Other** (`not_at_parity` / `refused`) | Either differences exceed L1/L2/L3 bounds (retaining per-dataset worst deltas and timings in `report.md` and `report.json`) or the scope guard refused an unsupported feature with a named key before writing output. |
 

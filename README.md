@@ -112,7 +112,7 @@ data by default. Install it with `pip install "ras-commander[fast-mesh]"` (publi
 **Compare native vs. `fast-unsteady` before relying on outputs:** RAS Commander wraps
 `fast-unsteady`'s comparison harness (`harness/compare.py`) in `RasValidate.compare_engines()`,
 running official HEC-RAS and `fast-unsteady` side by side on separate project copies and grading
-the result **L1** (bitwise exact), **L2** (within 0.01 ft WSE plus flow/volume checks), **L3**
+the result **L1** (bitwise exact), **L2** (within 0.01 ft or 0.003 m WSE plus flow/volume checks), **L3**
 (statistical noise floor), or **other** (`not_at_parity` / `refused`) with a retained Markdown
 and JSON report so engineers can decide whether outputs are fit for their **research and
 non-regulatory** work:
