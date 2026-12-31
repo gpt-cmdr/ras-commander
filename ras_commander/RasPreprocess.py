@@ -314,7 +314,8 @@ class RasPreprocess:
                 the caller's geometry text and geometry HDF in place, even
                 if preprocessing later fails. A missing or inconsistent mesh
                 prevents launch. Check ``result.mesh_locked`` for the lock
-                operation and ``result.success`` for preprocessing.
+                operation and ``result.success`` for preprocessing. A new
+                breakline does not reshape a locked mesh.
             clear_existing: Delete stale preprocessing files before running (default True).
             fix_line_endings: Convert .x file CRLF to LF for Linux (default True).
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard

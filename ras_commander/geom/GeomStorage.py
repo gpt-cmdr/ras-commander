@@ -2352,8 +2352,10 @@ class GeomStorage:
 
         Returns the geometry text path. Raises OSError or ValueError before
         publication for missing, incomplete or inconsistent inputs. Checks
-        include the geometry title, recorded dates, topology, computation
-        points and perimeter. Tested with HEC-RAS 6.6 and 7.0.2.
+        include the geometry title, topology, computation points, cell
+        centers and perimeter, independent of the geometry file timestamp.
+        Edits such as a new breakline do not reshape the locked mesh.
+        Tested with HEC-RAS 6.6 and 7.0.2.
         """
         from ._mesh_lock import lock_mesh
 

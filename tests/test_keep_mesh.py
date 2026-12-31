@@ -100,11 +100,82 @@ def test_named_then_all_areas(tmp_path, encoding, ending):
 
 
 @pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("offset", [-86400, 86400, None], ids=["older", "newer", "missing"])
+def test_file_time_does_not_identify_mesh(tmp_path, offset):
+    geom, hdf = _pair(tmp_path)
+    if offset is None:
+        with h5py.File(hdf, "r+") as f:
+            del f["Geometry"].attrs["Geometry Time"]
+    else:
+        changed = geom.stat().st_mtime + offset
+        os.utime(geom, (changed, changed))
+    stamp = geom.stat().st_mtime_ns
+    GeomStorage.lock_2d_mesh(geom)
+    assert geom.stat().st_mtime_ns == stamp
+    assert geom.read_bytes().count(b"2D Locked=-1") == 2
+    assert _tables(hdf, AREA)["Attributes"]["Locked"].tolist() == [1, 1]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("date,warning", [(" 01JAN2022   01:00:00 ", False), ("02Jan2022 01:00:00", True)])
+def test_area_date_is_advisory_after_coordinate_checks(tmp_path, date, warning, caplog):
+    geom, hdf = _pair(tmp_path)
+    with h5py.File(hdf, "r+") as f:
+        f[AREA + "/Synthetic"].attrs["Data Date"] = date
+    GeomStorage.lock_2d_mesh(geom)
+    assert ("Points and perimeter dates differ" in caplog.text) == warning
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("link", ["Rivière", b"Rivi\xe8re"])
+def test_accented_area_name(tmp_path, link):
+    geom, hdf = _pair(tmp_path)
+    geom.write_bytes(geom.read_bytes().replace(b"Synthetic", b"Rivi\xe8re"))
+    with h5py.File(hdf, "r+") as f:
+        c = f[AREA]
+        c["Attributes"]["Name"] = [b"Second", b"Rivi\xe8re"]
+        c[link] = c["Synthetic"]
+        del c["Synthetic"]
+    GeomStorage.lock_2d_mesh(geom, "Rivière")
+    assert b"Storage Area=Rivi\xe8re" in geom.read_bytes()
+    with h5py.File(hdf) as f:
+        assert fast_hdf.read_typed(f[AREA + "/Attributes"])["Locked"].tolist() == [0, 1]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("omitted", [False, True])
+def test_named_area_alongside_empty_area(tmp_path, omitted):
+    geom, hdf = _pair(tmp_path)
+    lines = geom.read_bytes().splitlines(keepends=True)
+    index = next(i for i, line in enumerate(lines) if line.startswith(b"Storage Area 2D Points="))
+    lines[index:index + 2] = [b"Storage Area 2D Points= 0\r\n"]
+    geom.write_bytes(b"".join(lines))
+    with h5py.File(hdf, "r+") as f:
+        f["Geometry"].attrs["Complete Geometry"] = b"False"
+        c = f[AREA]
+        del c["Synthetic"]
+        if omitted:
+            for key in ("Attributes", "Cell Info", "Polygon Info"):
+                first = fast_hdf.read_typed(c[key])[:1]
+                del c[key]
+                c[key] = first
+        else:
+            c["Attributes"]["Cell Count"] = [2, 0]
+            c["Cell Info"][1, 1] = 0
+    GeomStorage.lock_2d_mesh(geom, "Second")
+    assert geom.read_bytes().count(b"2D Locked=-1") == 1
+    assert _tables(hdf, AREA)["Attributes"]["Locked"].tolist() == ([1] if omitted else [1, 0])
+    original = _bytes((geom, hdf))
+    with pytest.raises(ValueError):
+        GeomStorage.lock_2d_mesh(geom)
+    assert _bytes((geom, hdf)) == original
+
+
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("case,message", [
     ("missing", "Missing geometry HDF"), ("bad", "file signature"),
     ("unknown", "matching 2D"), ("foreign", "title"), ("plan", "plan HDF"),
-    ("time", "Geometry Time"), ("missing_time", "Geometry Time"),
-    ("incomplete", "Incomplete"), ("truncated", "Incomplete"), ("date", "Data Date"), ("group", "Incomplete"),
+    ("truncated", "Incomplete"), ("group", "Incomplete"),
     ("topology", "Incomplete"), ("product", "Incomplete"), ("count", "Cell count"),
     ("seed", "Computation points"), ("center", "Computation points"),
     ("text", "Computation points"), ("ring", "Perimeter"), ("polygon", "Perimeter"),
@@ -120,17 +191,9 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
             f["Geometry"].attrs["Title"] = b"elsewhere"
         elif case == "plan":
             f.create_group("Plan Data")
-        elif case == "missing_time":
-            del f["Geometry"].attrs["Geometry Time"]
-        elif case == "incomplete":
-            f["Geometry"].attrs["Complete Geometry"] = b"False"
         elif case == "truncated":
             del a["Cells Volume Elevation Values"]
             a["Cells Volume Elevation Values"] = np.ones((1, 2))
-        elif case == "time":
-            f["Geometry"].attrs["Geometry Time"] = b"01Jan2000 00:00:00"
-        elif case == "date":
-            a.attrs["Data Date"] = b"01Feb2022 01:00:00"
         elif case == "group":
             del c["Synthetic"]
         elif case == "topology":
@@ -231,14 +294,20 @@ def test_muncie_upgrade(tmp_path, version):
     group = AREA + "/2D Interior Area"
     before = _tables(source / "Muncie.g02.hdf", group)
     assert len(before) == 25
-    for keep in (False, True):
-        folder = shutil.copytree(source, tmp_path / str(keep))
+    for case, days in (("control", 0), ("older", -365), ("newer", 365)):
+        folder = shutil.copytree(source, tmp_path / case)
+        geom = folder / "Muncie.g02"
+        keep = days != 0
+        if keep:
+            changed = geom.stat().st_mtime + days * 86400
+            os.utime(geom, (changed, changed))
         result = prepare(folder, version, keep_mesh=keep)
         assert result.mesh_locked is keep
         for path in (folder / "Muncie.g02.hdf", result.tmp_hdf_path):
             after = _tables(path, group)
             changed = [k for k, v in before.items() if not np.array_equal(v, after[k], equal_nan=True)]
+            print(version, case, path.name, "unchanged", len(before) - len(changed), "of", len(before))
             if keep:
-                assert not changed
+                assert not changed, (version, case, path.name, changed)
             else:
                 assert "Faces Cell Indexes" in changed

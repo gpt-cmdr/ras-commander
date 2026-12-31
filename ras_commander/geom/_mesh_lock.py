@@ -3,18 +3,20 @@
 import os
 import shutil
 import tempfile
-from datetime import datetime
 from pathlib import Path
 
 import h5py
 import numpy as np
 
 from .._ras_text import _mark_descriptions, _split_ras_records
-from ..fast_hdf import read_attr, read_typed, release_native_sessions
+from ..fast_hdf import backend_scope, native_required, read_attr, read_typed, release_native_sessions
+from ..LoggingConfig import get_logger
 from ._preprocess_contract import (
     AREA, CELL_PRODUCTS, FACE_PRODUCTS, _centers_bind_seeds, _topology_issues,
 )
 from .GeomStorage import GeomStorage
+
+logger = get_logger(__name__)
 
 
 def _decode(value):
@@ -26,9 +28,8 @@ def _decode(value):
         return value.decode("cp1252")
 
 
-def _check_area(group, index, row, block, info):
+def _check_area(group, area, index, row, block, info):
     name = info["header"]["name"]
-    area = group[name]
     issues = _topology_issues(area)
     if issues:
         raise ValueError(f"Incomplete mesh for {name}: {issues[0]}")
@@ -68,12 +69,13 @@ def _check_area(group, index, row, block, info):
             or not any(_centers_bind_seeds(r, ring) for r in (perimeter, perimeter[::-1]))):
         raise ValueError(f"Perimeter differs from the stored mesh for {name}")
     stamp = info["points_time_idx"]
-    date = _decode(read_attr(area, "Data Date", b"")).strip()
-    if stamp is None or not date or date.lower() != block[stamp].split("=")[1].strip().lower():
-        raise ValueError(f"Points and perimeter date differs from Data Date for {name}")
+    date = _decode(read_attr(area, "Data Date", b""))
+    authored = block[stamp].split("=", 1)[1] if stamp is not None else ""
+    if "".join(date.split()).casefold() != "".join(authored.split()).casefold():
+        logger.warning("Points and perimeter dates differ for %s. Keeping the matching stored mesh.", name)
 
 
-def _prepare(geom, hdf, lines, names):
+def _prepare(hdf, lines, names):
     records = ["" if hidden else line for line, hidden in _mark_descriptions(lines)]
     areas = {}
     for start, _, block in GeomStorage._iter_storage_area_blocks(records):
@@ -93,25 +95,31 @@ def _prepare(geom, hdf, lines, names):
     geometry = hdf["Geometry"]
     if not title or title != _decode(read_attr(geometry, "Title", b"")).strip() or "Plan Data" in hdf:
         raise ValueError("Geometry HDF does not match the geometry title or is a plan HDF")
-    stamp = _decode(read_attr(geometry, "Geometry Time", b"")).strip()
-    modified = datetime.fromtimestamp(geom.stat().st_mtime).strftime("%d%b%Y %H:%M:%S")
-    if stamp.lower() != modified.lower():
-        raise ValueError(f"{geom.name} modification time differs from HDF Geometry Time ({stamp})")
-    if _decode(read_attr(geometry, "Complete Geometry", b"True")).lower() != "true":
-        raise ValueError("Incomplete geometry HDF")
+    # Complete Geometry describes the whole geometry, including unselected areas.
     group = hdf[AREA]
     table = group["Attributes"]
     if table.ndim != 1 or ("Locked" in (table.dtype.names or ()) and table.dtype["Locked"] != "u1"):
         raise ValueError("Invalid 2D flow area Attributes table")
     rows = read_typed(table)
     labels = [_decode(n).strip() for n in rows["Name"]]
-    if len(labels) != len(areas) or set(labels) != areas.keys():
+    # HEC-RAS can omit an empty area from the collection.
+    missing = areas.keys() - set(labels)
+    for name in missing - targets:
+        _, block, info = areas[name]
+        pos = info["points_idx"]
+        if pos is None or int(block[pos].split("=")[1]) == 0:
+            missing.remove(name)
+    if missing or len(set(labels)) != len(labels) or set(labels) - areas.keys():
         raise ValueError("Geometry HDF and text have different 2D flow areas")
     indexes = []
     for name in sorted(targets, key=lambda n: areas[n][0], reverse=True):
         start, block, info = areas[name]
         index = labels.index(name)
-        _check_area(group, index, rows[index], block, info)
+        # Older HDFs can use a CP1252 byte string for the group link.
+        area = group[name] if name in group else group[bytes(rows[index]["Name"]).strip()]
+        legacy = isinstance(area.name, bytes) and not native_required()
+        with backend_scope("python" if legacy else "auto"):
+            _check_area(group, area, index, rows[index], block, info)
         indexes.append(index)
         keys = [i for i, line in enumerate(block) if line.startswith("2D Locked=")]
         if len(keys) > 1:
@@ -163,7 +171,7 @@ def lock_mesh(geom, names):
     lines = _split_ras_records(text)
     try:
         with h5py.File(hdf, "r") as source:
-            rows, indexes = _prepare(geom, source, lines, names)
+            rows, indexes = _prepare(source, lines, names)
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError(f"Incomplete geometry HDF or mesh in {hdf.name}: {exc}") from exc
     finally:
@@ -175,7 +183,6 @@ def lock_mesh(geom, names):
     with tempfile.TemporaryDirectory(dir=geom.parent) as tmp:
         staged, compiled = Path(tmp) / geom.name, Path(tmp) / hdf.name
         staged.write_bytes(updated)
-        # HEC-RAS records the source timestamp to whole seconds as Geometry Time.
         shutil.copystat(geom, staged)
         shutil.copy2(hdf, compiled)
         try:

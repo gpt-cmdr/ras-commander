@@ -53,11 +53,16 @@ import `GeomStorage` from `ras_commander` and call
 `GeomStorage.lock_2d_mesh("models/Muncie/Muncie.g02", "2D Interior Area")`.
 Pass a list of names for several areas or omit the second argument for all.
 
-The lock requires a complete stored mesh. The helper compares the geometry
-title, area names, recorded dates, computation points, cell centers and
-perimeter. Preserve the original geometry file timestamp when copying
-the project. If a check fails, the helper leaves both files unchanged and
-`preprocess_plan()` returns an error without launching HEC-RAS.
+The helper checks the geometry title and area names, then checks the
+topology, computation points, cell centers and perimeter of each selected
+mesh. Copying or extracting the project can change file timestamps.
+The helper ignores those timestamps and warns if the points and perimeter
+date differs from the mesh's `Data Date`. If a required check fails, both
+files stay unchanged and `preprocess_plan()` returns an error before launch.
+
+A new breakline can appear in the prepared geometry without changing any
+cells in the locked mesh. If the change should reshape the mesh, regenerate
+it with the lock removed before preparing the plan.
 
 In Muncie plan 03, HEC-RAS 6.6 and 7.0.2 each retained all 25 mesh tables
 from 6.4.1 with the lock set. Each changed 18 tables without it.
