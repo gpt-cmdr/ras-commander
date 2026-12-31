@@ -318,6 +318,9 @@ class HdfSlim:
     def plan_leave_out(hdf_path: str | Path | int) -> dict[str, Any]:
         """Report which optional 2D series :meth:`leave_out` would omit, without writing.
 
+        Switched on for results of HEC-RAS 6.6 and 7.0.2. For every other version
+        ``must_stay_full`` is True and ``reason`` says why.
+
         Read-only: inspects HDF5 structure, file version, geometry counts, and stored
         sizes. Never opens ``hdf_path`` for writing and writes nothing.
 
@@ -351,6 +354,13 @@ class HdfSlim:
         allow_unproven: bool = False,
     ) -> dict[str, Any]:
         """Write a copy that leaves out table-listed optional 2D series.
+
+        Switched on for results of HEC-RAS 6.6 and 7.0.2: for both, RAS Mapper made the same
+        stored maps from full and smaller files of five kinds of model (diffusion wave, full
+        momentum, mixed 1D/2D, several 2D areas, more than 500,000 cells). Left out are face
+        shear stress, face water surface, and the cell velocity and eddy viscosity series.
+        5.0.7 is in the table but hasn't been compared, so it needs ``allow_unproven=True``.
+        Files of any other version stay full.
 
         All else stays as it is, but the root group gets one new attribute,
         ``RAS Commander Left Out``, that says what was left out.
@@ -387,8 +397,8 @@ class HdfSlim:
                 resolve it in a project other than the global one).
             output_hdf: Destination HDF path (must not exist; its folder must exist).
             allow_unproven: Required when the file's HEC-RAS version is marked
-                ``unproven`` in ``_hdf_leave_out_table.json``. Versions absent from the
-                table are always refused.
+                ``unproven`` in ``_hdf_leave_out_table.json`` (today 5.0.7). Versions
+                absent from the table are always refused.
 
         Returns:
             dict: Schema ``ras-commander-hdf-leave-out/v1`` record of the result.

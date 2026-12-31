@@ -647,11 +647,11 @@ def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict
             plan["file_version_raw"] = raw_ver
             plan["version"] = parsed_ver
 
+        switched_on = ", ".join(sorted(v for v, e in table["versions"].items() if e["state"] == "proven")) or "none"
         if ver_err is not None or parsed_ver is None:
             return _stop(
                 "HDF_SLIM_UNSUPPORTED_VERSION",
-                f"{ver_err} Only release versions in leave-out table v{table['table_version']} "
-                f"({', '.join(sorted(table['versions']))}) are supported; keep the full file.",
+                f"{ver_err} Versions switched on: {switched_on}. Keep the full file.",
             )
 
         ver_entry = table["versions"].get(parsed_ver)
@@ -659,7 +659,7 @@ def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict
             return _stop(
                 "HDF_SLIM_UNSUPPORTED_VERSION",
                 f"HEC-RAS version {parsed_ver!r} (from {raw_ver!r}) is not in leave-out table "
-                f"v{table['table_version']} (supported: {', '.join(sorted(table['versions']))}). Keep the full file.",
+                f"v{table['table_version']}. Versions switched on: {switched_on}. Keep the full file.",
             )
 
         ver_state = str(ver_entry.get("state", "unproven"))
@@ -856,8 +856,8 @@ def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict
             return _stop(
                 "HDF_SLIM_UNPROVEN_VERSION",
                 f"HEC-RAS {parsed_ver} is marked '{ver_state}' in leave-out table v{table['table_version']} "
-                "because the five-model RAS Mapper map comparison is not complete. Keep the full file, "
-                "or pass allow_unproven=True to opt in.",
+                "because RAS Mapper's maps from full and smaller files have not been compared for all five "
+                "kinds of model. Keep the full file, or pass allow_unproven=True to opt in.",
                 committed_paths,
             )
         plan["must_stay_full"] = False

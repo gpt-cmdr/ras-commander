@@ -94,14 +94,17 @@ alone does not identify a development checkout.
   overwriting an existing file. Meanwhile no other program can change the original. The
   temporary files go away even if Python is ended, except that ending it just as the checked
   copy gets its name can leave that copy as `<output>.partial`. Writing works on Windows only; planning
-  and checking work everywhere. Table version 1 lists HEC-RAS 5.0.7 and 6.6 entries, all currently
-  marked `unproven` pending five-model RAS Mapper map comparisons; pass
-  `allow_unproven=True` to opt in, while unlisted versions and unsupported HDF5 features
-  (variable-length types, references, external/virtual storage, non-hard links, link
-  loops, user blocks, unavailable filters, hard-linked or mismatched series) stay full.
+  and checking work everywhere. It is switched on for HEC-RAS 6.6 and 7.0.2. For both versions, RAS
+  Mapper's stored maps from full and smaller files were compared for a diffusion wave, a full
+  momentum, a mixed 1D/2D and a multi-area model and one of more than 500,000 cells, and leaving the
+  series out changed none of them. A few pixels of some maps can differ between any two runs of RAS
+  Mapper, also from the same full file. Results of 5.0.7 haven't been compared and need
+  `allow_unproven=True`. Results of all other versions stay full, and so do files with unsupported HDF5
+  features (variable-length types, references, external/virtual storage, non-hard links, link
+  loops, user blocks, unavailable filters, hard-linked or mismatched series).
   A listed series that HEC-RAS made with one row and never wrote to stays in the file and doesn't
-  stop the rest from being left out. HEC-RAS 6.6 does that with `Face Water Surface` when a plan
-  asks for all the other optional outputs too.
+  stop the rest from being left out. HEC-RAS 6.6 does that with `Face Water Surface` when a full
+  momentum plan asks for all the other optional outputs too.
 
 ### 0.129.0 — 2026-12-30
 

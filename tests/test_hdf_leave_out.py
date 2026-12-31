@@ -909,17 +909,17 @@ def _one_row(cols: int, *, write: bool = False) -> Any:
 
 
 def test_series_hec_ras_never_wrote_stays_and_the_rest_is_left_out(tmp_path: Path) -> None:
-    """HEC-RAS 6.6 makes ``Face Water Surface`` like this when a plan asks for all optional outputs."""
+    """HEC-RAS 6.6 makes ``Face Water Surface`` like this in a full momentum plan with all optional outputs."""
     src = _make_ras_hdf(tmp_path / "src.hdf", areas=("Area A", "Area B"), extra_setup=_one_row(FACES))
     path = f"{SERIES_ROOT}/Area A/Face Water Surface"
     plan = engine.plan_leave_out(src)
-    assert plan["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
+    assert plan["reason_code"] == "HDF_SLIM_READY"
     assert "Face Water Surface" not in plan["areas_left_out"]["Area A"]
     assert len(plan["areas_left_out"]["Area A"]) == 6
     assert len(plan["areas_left_out"]["Area B"]) == 7
 
     out = tmp_path / "out.hdf"
-    result = engine.leave_out(src, out, allow_unproven=True)
+    result = engine.leave_out(src, out)
     assert result["status"] == "completed"
     assert checker.check(src, out) == []
     with h5py.File(out, "r") as h:
@@ -958,30 +958,72 @@ def test_file_with_nothing_but_an_unused_series_is_not_written(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
+PROVEN_SERIES = {
+    "Cell Eddy Viscosity - Eddy Viscosity X",
+    "Cell Eddy Viscosity - Eddy Viscosity Y",
+    "Cell Velocity - Velocity X",
+    "Cell Velocity - Velocity Y",
+    "Face Eddy Viscosity",
+    "Face Shear Stress",
+    "Face Water Surface",
+}
+
+
+def test_table_switches_on_only_66_and_702_with_the_compared_series() -> None:
+    """A version or series gets here only after RAS Mapper's maps from full and smaller files were compared."""
+    for table in (engine.load_table(), checker.load_table()):
+        on = {v: e for v, e in table["versions"].items() if e["state"] == "proven"}
+        assert set(on) == {"6.6", "7.0.2"}
+        for entry in on.values():
+            assert len(entry["series"]) == len(PROVEN_SERIES)
+            assert {s["name"] for s in entry["series"]} == PROVEN_SERIES
+
+
+@pytest.mark.parametrize("version", ["HEC-RAS 6.6 September 2024", "HEC-RAS 7.0.2 October 2026"])
+def test_66_and_702_are_switched_on(tmp_path: Path, version: str) -> None:
+    src = _make_ras_hdf(tmp_path / "src.hdf", file_version=version, include_depth=True)
+    plan = engine.plan_leave_out(src)
+    assert plan["version_state"] == "proven"
+    assert plan["must_stay_full"] is False
+    assert plan["requires_allow_unproven"] is False
+    assert plan["reason_code"] == "HDF_SLIM_READY"
+    assert set(plan["areas_left_out"]["Area A"]) == PROVEN_SERIES
+
+    out = tmp_path / "out.hdf"
+    res = engine.leave_out(src, out)
+    assert res["status"] == "completed"
+    assert set(res["areas_left_out"]["Area A"]) == PROVEN_SERIES
+    assert checker.check(src, out) == []
+    with h5py.File(out, "r") as h:
+        assert {"Depth", "Water Surface", "Face Flow"} <= set(h[f"{SERIES_ROOT}/Area A"])
+
+
 def test_version_gating_unproven_and_unknown(tmp_path: Path) -> None:
     """Unproven versions require allow_unproven=True; unknown versions are always refused."""
-    src66 = _make_ras_hdf(tmp_path / "v66.hdf", file_version="HEC-RAS 6.6 September 2024")
-    plan = engine.plan_leave_out(src66)
+    src507 = _make_ras_hdf(tmp_path / "v507.hdf", file_version="HEC-RAS 5.0.7 March 2019", include_depth=True)
+    plan = engine.plan_leave_out(src507)
     assert plan["must_stay_full"] is True
     assert plan["requires_allow_unproven"] is True
-    assert plan["version"] == "6.6"
+    assert plan["version"] == "5.0.7"
     assert plan["version_state"] == "unproven"
     assert plan["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
-    assert len(plan["would_leave_out"]) == 7
+    assert "maps from full and smaller files have not been compared" in plan["reason"]
+    assert len(plan["would_leave_out"]) == 2
 
     # Refused without allow_unproven
     with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src66, tmp_path / "out66.hdf")
+        engine.leave_out(src507, tmp_path / "out507.hdf")
     assert exc.value.reason_code == "HDF_SLIM_UNPROVEN_VERSION"
-    assert not (tmp_path / "out66.hdf").exists()
+    assert not (tmp_path / "out507.hdf").exists()
 
-    # Unknown version 7.0.2 is ALWAYS refused, even with allow_unproven=True
-    for bad_ver in ("HEC-RAS 7.0.2 April 2026", "HEC-RAS 6.6 Beta 1", None):
+    # A version that isn't in the table is ALWAYS refused, even with allow_unproven=True
+    for bad_ver in ("HEC-RAS 7.0.1 April 2026", "HEC-RAS 6.5 February 2024", "HEC-RAS 6.6 Beta 1", None):
         tag = str(bad_ver).replace(" ", "_")
         src_bad = _make_ras_hdf(tmp_path / f"bad_{tag}.hdf", file_version=bad_ver)
         p_bad = engine.plan_leave_out(src_bad)
         assert p_bad["must_stay_full"] is True
         assert p_bad["reason_code"] == "HDF_SLIM_UNSUPPORTED_VERSION"
+        assert "Versions switched on: 6.6, 7.0.2." in p_bad["reason"]
         with pytest.raises(engine.HdfLeaveOutError) as exc_bad:
             engine.leave_out(src_bad, tmp_path / f"out_{tag}.hdf", allow_unproven=True)
         assert exc_bad.value.reason_code == "HDF_SLIM_UNSUPPORTED_VERSION"
@@ -1114,7 +1156,7 @@ def test_preserves_comments_committed_types_fill_sparse_dense_unicode(tmp_path: 
         aid.close()
         marker = json.loads(bytes(h.attrs[engine.MARKER_ATTR]).decode("utf-8"))
         assert marker["schema"] == engine.MARKER_SCHEMA
-        assert marker["table_version"] == 1
+        assert marker["table_version"] == engine.load_table()["table_version"]
         assert marker["areas"] == res["areas_left_out"]
         assert h["/"].id.get_comment(b".") == b"root object comment"
         assert h["Plan Data/SparseChunks"].id.get_num_chunks() == 1
@@ -1284,7 +1326,9 @@ def test_standalone_cli_plan_and_independent_checker(tmp_path: Path) -> None:
 
 @windows_only
 def test_standalone_cli_writer(tmp_path: Path) -> None:
-    src = _make_ras_hdf(tmp_path / "cli_src.hdf")
+    src = _make_ras_hdf(
+        tmp_path / "cli_src.hdf", file_version="HEC-RAS 5.0.7 March 2019", series_66=("Face Shear Stress",)
+    )
     out = tmp_path / "cli_out.hdf"
     writer_py = Path(engine.__file__).resolve()
 
@@ -1350,7 +1394,11 @@ def test_isolation_lf_and_no_forbidden_words() -> None:
 
 def test_hdf_slim_public_wrappers(tmp_path: Path) -> None:
     """HdfSlim.plan_leave_out and HdfSlim.leave_out wrap the engine with HdfSlimError."""
-    src = _make_ras_hdf(tmp_path / "pub.hdf")
+    on = _make_ras_hdf(tmp_path / "on.hdf", file_version="HEC-RAS 7.0.2 October 2026")
+    assert HdfSlim.plan_leave_out(on)["must_stay_full"] is False
+    assert HdfSlim.leave_out(on, tmp_path / "on_out.hdf")["status"] == "completed"
+
+    src = _make_ras_hdf(tmp_path / "pub.hdf", file_version="HEC-RAS 5.0.7 March 2019", include_depth=True)
     out = tmp_path / "pub_out.hdf"
     man = tmp_path / "pub_man.json"
 
@@ -2194,9 +2242,9 @@ def test_other_systems_plan_and_check_but_never_write(
 ) -> None:
     src = _make_ras_hdf(tmp_path / "src.hdf")
     monkeypatch.setattr(engine, "_WINDOWS", False)
-    assert engine.plan_leave_out(src)["reason_code"] == "HDF_SLIM_UNPROVEN_VERSION"
+    assert engine.plan_leave_out(src)["reason_code"] == "HDF_SLIM_READY"
     with pytest.raises(engine.HdfLeaveOutError) as exc:
-        engine.leave_out(src, tmp_path / "out.hdf", allow_unproven=True)
+        engine.leave_out(src, tmp_path / "out.hdf")
     assert exc.value.reason_code == "HDF_SLIM_UNSUPPORTED_PLATFORM"
     assert [f.name for f in tmp_path.iterdir()] == ["src.hdf"]
 
