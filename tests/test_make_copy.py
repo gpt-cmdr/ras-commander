@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ import h5py
 import numpy as np
 import pytest
 
-from ras_commander import CopyBlocked, RasCopy
+from ras_commander import CopyBlocked, CopyChanged, RasCopy
 from ras_commander import _copy_project as writer
 from test_ras_copy import model, put
 
@@ -627,19 +628,50 @@ def test_excluded_cloud(tmp_path, monkeypatch, part):
             RasCopy.copy(root, tmp_path / "full", results="full")
 
 
-def test_changes_to_exclusions(tmp_path):
+@pytest.mark.parametrize("before", [True, False])
+def test_changes_to_exclusions(tmp_path, before):
     root = model(tmp_path)
-    result = put(root / "M.O01")
-    prepared = put(root / "M.b01")
+    made = [root / f"M.{name}" for name in ("O01", "p01.hdf", "b01", "x01", "p01.tmp.hdf")]
+    for path in made if before else ():
+        put(path)
+    reviewed = RasCopy.plan(root).fingerprint
+    for path in made if before else ():
+        put(path, "DSS File=one.dss")
     attempts = []
 
     def save(stage, name):
         if stage == "recheck" and name is None:
             attempts.append(1)
-            put(result, "changed")
-            put(prepared, "DSS File=other.dss")
-    RasCopy.copy(root, tmp_path / "out", progress=save)
+            for path in made:
+                put(path, "DSS File=../another.dss")
+    RasCopy.copy(root, tmp_path / "out", progress=save, reviewed=reviewed)
     assert len(attempts) == 1
+
+
+def test_reviewed_list_changes_while_copying(tmp_path, monkeypatch):
+    root = model(tmp_path)
+    first = RasCopy.plan(root)
+    plan, stages = RasCopy.plan, []
+
+    def later(*args, **kw):
+        report = plan(*args, **kw)
+        if "recheck" in stages:
+            report.limitations.append("something new")
+        return report
+    monkeypatch.setattr(RasCopy, "plan", later)
+    with pytest.raises(CopyChanged) as error:
+        RasCopy.copy(root, tmp_path / "out", reviewed=first.fingerprint, progress=lambda s, f: stages.append(s))
+    assert error.value.report.limitations and "validate" not in stages
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".ras-*"))
+
+
+@pytest.mark.parametrize("value", ["", "  ", 123, False, "plan"])
+def test_reviewed_must_be_a_fingerprint(tmp_path, monkeypatch, value):
+    root = model(tmp_path)
+    value = RasCopy.plan(root) if value == "plan" else value
+    monkeypatch.setattr(RasCopy, "plan", lambda *a, **kw: pytest.fail("the project was looked at"))
+    with pytest.raises(ValueError if isinstance(value, str) else TypeError, match="fingerprint"):
+        RasCopy.copy(root, tmp_path / "out", reviewed=value)
 
 
 @pytest.mark.parametrize("name", ["out.", "out ", "CON", "con.txt", "LPT2.log", "bad?", "bad*", "bad|"])
@@ -703,8 +735,8 @@ def test_human_decision(tmp_path):
 
 def test_public_copy_api_docs():
     docs = (Path(__file__).parents[1] / "docs/api/core.md").read_text("utf8")
-    for name in ("CopyResult", "CopyBlocked"):
-        assert f"::: ras_commander.RasCopy.{name}" in docs
+    for name in ("RasCopy", "CopyPlan", "CopyResult", "CopyChanged", "CopyBlocked"):
+        assert re.search(rf"::: ras_commander\.RasCopy\.{name}\n    options:\n      show_root_heading: true", docs)
 
 
 

@@ -1042,9 +1042,10 @@ def test_collision_only_blocks_owners(tmp_path):
     assert [s["can_run"] for s in r.plans.values()] == [False, False, True]
 
 
-def test_repair_disabled_wind(tmp_path):
+@pytest.mark.parametrize("mode", ["Wind Mode=Disable", "Wind Mode=No Wind Forces\nWind Mode=Disable"])
+def test_repair_disabled_wind(tmp_path, mode):
     root = model(tmp_path)
-    put(root / "M.u01", "Wind Mode=Disable\nMet BC=Wind Speed|Gridded DSS Filename=gone.dss")
+    put(root / "M.u01", f"{mode}\nMet BC=Wind Speed|Gridded DSS Filename=gone.dss")
     assert RasCopy.plan(root).plans["01"]["can_run"]
 
 

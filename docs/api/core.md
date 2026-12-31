@@ -146,7 +146,10 @@ Applications and agents should pass `reviewed=report.fingerprint` on both ordina
 incomplete copies. Every attempt checks it before creating a folder, including the
 automatic retry. A different inventory raises `CopyChanged` with the new report.
 Review it again before continuing. The fingerprint describes the list, choices,
-sizes and reasons. It excludes timestamps and does not hash file contents.
+sizes and reasons. It does not hash file contents and excludes timestamps. It
+also leaves out what a run in the source changes without changing the copy:
+prepared files, results that are not copied and their size. Their records in
+`paths` and `omitted` carry `excluded`.
 Omitting `reviewed` keeps the previous behaviour.
 
 Only pass `make_anyway=True` after a person has reviewed the blockers and
@@ -218,6 +221,9 @@ The inventory has the inspection limits described above.
       heading_level: 4
 
 ::: ras_commander.RasCopy.CopyChanged
+    options:
+      show_root_heading: true
+      heading_level: 4
 
 ::: ras_commander.RasCopy.CopyBlocked
     options:

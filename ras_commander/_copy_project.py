@@ -494,6 +494,11 @@ def _check_tree(root, owned):
 
 
 def make_copy(planner, project, folder, plans, results, make_anyway, progress, stopped, reviewed=None):
+    if reviewed is not None and not isinstance(reviewed, str):
+        raise TypeError("reviewed must be the fingerprint of a CopyPlan")
+    if reviewed is not None and not reviewed.strip():
+        raise ValueError("reviewed must be the fingerprint of a CopyPlan, not empty")
+
     def check(stage=None, name=None):
         if stage and progress:
             progress(stage, name)

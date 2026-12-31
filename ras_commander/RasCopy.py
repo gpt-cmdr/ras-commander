@@ -47,8 +47,19 @@ class CopyPlan:
 
     @property
     def fingerprint(self) -> str:
-        """Identify this inventory, including choices and reasons, not file contents or dates."""
-        payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """Identify this inventory, including choices and reasons, not file contents or dates.
+
+        A run in the source changes prepared files and results. When they are not copied, what is
+        said of them is not part of it: records marked ``excluded``, why a plan is prepared again,
+        and the size of the choice for results that was not made.
+        """
+        known = self.to_dict()
+        known["sizes"] = known["sizes"].get(self.results)
+        for key in ("paths", "omitted"):
+            known[key] = [record for record in known[key] if not record.get("excluded")]
+        for plan in known["plans"].values():
+            plan.pop("preparation_reason", None)
+        payload = json.dumps(known, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def to_dict(self) -> dict:
@@ -171,7 +182,8 @@ def _records(text, *, flow=False):
 def _weather_off(settings, variable, field=""):
     modes = settings[variable + "|mode"]
     if (variable == "precipitation" and settings["precipitation mode"] == {"disable"}
-            or variable.startswith("wind ") and settings["wind mode"] in ({"no wind forces"}, {"disable"})
+            or variable.startswith("wind ") and settings["wind mode"]
+            and settings["wind mode"] <= {"no wind forces", "disable"}
             or modes in ({"none"}, {"constant"}, {"disable"})):
         return True
     parts = field.split()
@@ -742,7 +754,7 @@ class _Inventory:
         for part in parts:
             if not part.is_file():
                 continue
-            self.omit(part, reason, plan=number)
+            self.omit(part, reason, plan=number, excluded=True)
             if part.suffix.lower().startswith(".c"):
                 continue
             try:
@@ -756,7 +768,7 @@ class _Inventory:
                 continue  # Prepared files are always omitted.
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
                 reraise_required(exc)
-                self.omit(part, f"not understood ({exc})")
+                self.omit(part, f"not understood ({exc})", excluded=True)
 
     def build(self, rows, subset):
         project = self.project
@@ -799,7 +811,7 @@ class _Inventory:
                     if self.full:
                         self.sidecar(plan, result.name, "result", history=True)
                     else:
-                        self.omit(result, "result left out")
+                        self.omit(result, "result left out", excluded=True)
         if self.rebuild and not any(r["file"] == str(self.mapper) and r["kind"] == "terrain"
                                     and r["needed_for"] == "prepare" for r in self.paths):
             self.faults[self.mapper].append(dict(file=str(self.mapper), needed_for="prepare",
