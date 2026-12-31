@@ -9,6 +9,9 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- The agent skill `ras-rust-engines` introduces the Rust engines and tests one
+  of them against HEC-RAS on the user's own model. The plugin contains it.
+
 - `RasValidate.compare_engines()` works with the comparison script of
   fast-unsteady 0.7.0 and other public releases. It failed after both runs
   because it passed `--volume-tol`, which the script does not have. The
