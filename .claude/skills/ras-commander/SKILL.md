@@ -38,6 +38,7 @@ Identify the project, requested result, engine/library versions, and whether the
 | Project inventory/readiness | `hecras-project-inspector` where available; otherwise the installed RasPrj API |
 | API discovery/integration | `ras-api-discovery` skill; current signatures and schemas |
 | Plan execution | `hecras_plan_execution`, then the appropriate local/remote execution skill |
+| Rust engines: introduce them, or test one against HEC-RAS on the user's model | `ras-rust-engines` skill |
 | Result interpretation | Results analyst or HDF specialist through public APIs |
 | Geometry/QA | Geometry or QA specialist with explicit input-change scope |
 | Boundary/initial conditions and DSS assignment | `ras-boundary-conditions` skill |
