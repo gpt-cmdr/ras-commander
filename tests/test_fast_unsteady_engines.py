@@ -319,8 +319,8 @@ def test_the_report_says_how_the_steps_were_taken(tmp_path):
 
     exact = {"arguments": ["--follow-ras-exactly"], "follow_ras_exactly": True}
     assert "- engine options --follow-ras-exactly" in text(engine_options=exact)
-    assert "ran without --follow-ras-exactly" not in text(engine_options=exact)
-    assert "ran without --follow-ras-exactly" in text(engine_options={"follow_ras_exactly": True})
+    assert "left out --follow-ras-exactly" not in text(engine_options=exact)
+    assert "left out --follow-ras-exactly" in text(engine_options={"follow_ras_exactly": True})
     # Stopped before the solve: nobody has asked the engine yet.
     assert "steps" not in text(False, engine_options={"follow_ras_exactly": True})
     assert "engine options" not in text(False, engine_options=exact)
