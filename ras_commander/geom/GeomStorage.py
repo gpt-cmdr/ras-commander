@@ -2354,6 +2354,8 @@ class GeomStorage:
         publication for missing, incomplete or inconsistent inputs. Checks
         include the geometry title, topology, computation points, cell
         centers and perimeter, independent of the geometry file timestamp.
+        Shapely 2 or later is required. A mesh saved in RAS Mapper needs
+        no precomputed hydraulic tables. HEC-RAS can update those tables.
         Edits such as a new breakline do not reshape the locked mesh.
         Tested with HEC-RAS 6.6 and 7.0.2.
         """

@@ -64,8 +64,18 @@ A new breakline can appear in the prepared geometry without changing any
 cells in the locked mesh. If the change should reshape the mesh, regenerate
 it with the lock removed before preparing the plan.
 
-In Muncie plan 03, HEC-RAS 6.6 and 7.0.2 each retained all 25 mesh tables
-from 6.4.1 with the lock set. Each changed 18 tables without it.
+A mesh saved in RAS Mapper can be locked before its first preprocessing
+run. The lock keeps the 16 tables that define the mesh itself. HEC-RAS
+may still compute or update hydraulic property tables. If any of those
+tables are present, the helper requires the complete set for that area.
+The mesh checks require Shapely 2 or later, included in `ras-commander[full]`.
+
+On the [original Muncie example](../notebooks/240_keep_stored_mesh.md),
+HEC-RAS 6.6 and 7.0.2 both kept all 16 mesh tables for plan 03 with the
+lock set. Each kept three without the lock. For the same plan prepared
+first in 6.4.1, both releases also kept all nine hydraulic tables with
+the lock set.
+
 `mesh_locked` reports the pre-launch operation. It does not compare the
 output mesh or establish hydraulic equivalence.
 

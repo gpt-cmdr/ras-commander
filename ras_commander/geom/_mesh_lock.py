@@ -2,17 +2,20 @@
 
 import os
 import shutil
-import tempfile
+from contextlib import ExitStack
 from pathlib import Path
+from uuid import uuid4
 
 import h5py
 import numpy as np
 
+from .._geometry_exclusion import GeometryExclusion, GeometryExclusionUnavailableError
 from .._ras_text import _mark_descriptions, _split_ras_records
 from ..fast_hdf import backend_scope, native_required, read_attr, read_typed, release_native_sessions
 from ..LoggingConfig import get_logger
 from ._preprocess_contract import (
-    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _centers_bind_seeds, _topology_issues,
+    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _centers_bind_seeds, _mesh_binding_issues,
+    _perimeter_serialization_matches, _topology_issues,
 )
 from .GeomStorage import GeomStorage
 
@@ -21,7 +24,7 @@ logger = get_logger(__name__)
 
 def _decode(value):
     if isinstance(value, str):
-        return value
+        value = value.encode("utf-8", "surrogateescape")
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
@@ -33,19 +36,23 @@ def _check_area(group, area, index, row, block, info):
     issues = _topology_issues(area)
     if issues:
         raise ValueError(f"Incomplete mesh for {name}: {issues[0]}")
-    for keys, size in ((CELL_PRODUCTS, len(area["Cells Center Coordinate"])),
-                       (FACE_PRODUCTS, len(area["Faces Cell Indexes"]))):
-        for key in keys:
-            data = area[key]
-            if not data.size or (not key.endswith(" Values") and len(data) != size):
-                raise ValueError(f"Incomplete mesh for {name}: {key}")
-            if key.endswith(" Info"):
-                ranges = read_typed(data)
-                values = area[key[:-4] + "Values"]
-                if (ranges.shape != (size, 2) or np.any(ranges < 0)
-                        or not np.array_equal(ranges[:, 0], np.cumsum(ranges[:, 1]) - ranges[:, 1])
-                        or ranges[:, 1].sum() != len(values)):
-                    raise ValueError(f"Incomplete mesh for {name}: {key} ranges")
+    # RAS Mapper can save just the mesh. A partial set of products is suspect.
+    if any(key in area for key in CELL_PRODUCTS + FACE_PRODUCTS):
+        for keys, size, width in ((CELL_PRODUCTS, len(area["Cells Center Coordinate"]), 2),
+                                  (FACE_PRODUCTS, len(area["Faces Cell Indexes"]), 4)):
+            for key in keys:
+                data = area[key]
+                if key.endswith(" Values"):
+                    if not data.size or data.shape[1:] != (width,):
+                        raise ValueError(f"Incomplete mesh for {name}: {key}")
+                elif key.endswith(" Info"):
+                    ranges = read_typed(data)
+                    if (ranges.shape != (size, 2) or np.any(ranges < 0)
+                            or not np.array_equal(ranges[:, 0], np.cumsum(ranges[:, 1]) - ranges[:, 1])
+                            or ranges[:, 1].sum() != len(area[key[:-4] + "Values"])):
+                        raise ValueError(f"Incomplete mesh for {name}: {key} ranges")
+                elif data.shape != (size,):
+                    raise ValueError(f"Incomplete mesh for {name}: {key}")
 
     pos = info["points_idx"]
     if pos is None or info["surface_line_idx"] is None:
@@ -56,8 +63,7 @@ def _check_area(group, area, index, row, block, info):
         raise ValueError(f"Cell count differs for {name}")
     points, _ = GeomStorage._read_2d_text_coordinates(block, pos + 1, count, name)
     seeds = read_typed(group["Cell Points"], slice(int(start), int(start) + count))
-    centers = read_typed(area["Cells Center Coordinate"], slice(0, count))
-    if not (_centers_bind_seeds(seeds, np.asarray(points)) and _centers_bind_seeds(centers, seeds)):
+    if not _centers_bind_seeds(seeds, np.asarray(points)):
         raise ValueError(f"Computation points differ from the stored mesh for {name}")
 
     ring = np.asarray(GeomStorage._parse_surface_line_coords(block, info))
@@ -66,8 +72,11 @@ def _check_area(group, area, index, row, block, info):
     perimeter = read_typed(area["Perimeter"])
     if (start < 0 or len(ring) != int(block[info["surface_line_idx"]].split("=")[1])
             or not _centers_bind_seeds(polygon, ring)
-            or not any(_centers_bind_seeds(r, ring) for r in (perimeter, perimeter[::-1]))):
+            or not _perimeter_serialization_matches(perimeter, ring)):
         raise ValueError(f"Perimeter differs from the stored mesh for {name}")
+    issues = _mesh_binding_issues(area, seeds, perimeter)
+    if issues:
+        raise ValueError(f"Invalid mesh for {name}: {issues[0]}")
     stamp = info["points_time_idx"]
     date = _decode(read_attr(area, "Data Date", b""))
     authored = block[stamp].split("=", 1)[1] if stamp is not None else ""
@@ -128,6 +137,8 @@ def _prepare(hdf, lines, names):
             pos = keys[0] if keys else info["is2d_line_idx"]
             ending = block[pos][len(block[pos].rstrip("\r\n")):]
             at = start + pos if keys else start + pos + 1
+            if not keys and not ending:
+                lines[at - 1] += block[0][len(block[0].rstrip("\r\n")):]
             lines[at:at + len(keys)] = ["2D Locked=-1" + ending]
     return rows, indexes
 
@@ -150,17 +161,28 @@ def _set_flags(path, rows, indexes):
             new[name] = rows[name]
         new["Locked"][indexes] = 1
         replacement = group.create_dataset(
-            "Attributes.new", data=new, chunks=table.chunks, maxshape=table.maxshape,
+            None, data=new, chunks=table.chunks, maxshape=table.maxshape,
             compression=table.compression, compression_opts=table.compression_opts,
+            shuffle=table.shuffle, fletcher32=table.fletcher32, scaleoffset=table.scaleoffset,
         )
         for key in table.attrs:
             value = read_attr(table, key)
             replacement.attrs.create(key, value, dtype=table.attrs.get_id(key).dtype)
         del group["Attributes"]
-        group.move("Attributes.new", "Attributes")
+        group["Attributes"] = replacement
 
 
 def lock_mesh(geom, names):
+    try:
+        with GeometryExclusion(geom.parent, geom.stem, geom.suffix[1:], owner="GeomStorage.lock_2d_mesh"):
+            return _lock_mesh(geom, names)
+    except GeometryExclusionUnavailableError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            raise PermissionError(str(exc)) from exc
+        raise OSError(str(exc)) from exc
+
+
+def _lock_mesh(geom, names):
     hdf = geom.with_name(geom.name + ".hdf")
     if not hdf.is_file():
         raise FileNotFoundError(f"Missing geometry HDF: {hdf}")
@@ -180,8 +202,14 @@ def lock_mesh(geom, names):
     if updated == original and "Locked" in rows.dtype.names and np.all(rows["Locked"][indexes] == 1):
         return geom
 
-    with tempfile.TemporaryDirectory(dir=geom.parent) as tmp:
-        staged, compiled = Path(tmp) / geom.name, Path(tmp) / hdf.name
+    if os.name == "nt" and any(not os.access(path, os.W_OK) for path in (geom, hdf)):
+        raise PermissionError(f"Read-only geometry or HDF for {geom.name}")
+    # On Windows mkdtemp retries ACL failures as if the name were taken.
+    saved = geom.with_name(f"{geom.name}.{uuid4().hex}.bak")
+    tmp = saved.with_suffix(".tmp")
+    tmp.mkdir()
+    try:
+        staged, compiled = tmp / geom.name, tmp / hdf.name
         staged.write_bytes(updated)
         shutil.copystat(geom, staged)
         shutil.copy2(hdf, compiled)
@@ -189,7 +217,7 @@ def lock_mesh(geom, names):
             _set_flags(compiled, rows, indexes)
         finally:
             release_native_sessions(compiled)
-        backup = Path(tmp) / "originals"
+        backup = tmp / "originals"
         backup.mkdir()
         for path in (geom, hdf):
             shutil.copy2(path, backup / path.name)
@@ -197,12 +225,12 @@ def lock_mesh(geom, names):
             current = path.stat()
             if (current.st_mtime_ns, current.st_size) != (stat.st_mtime_ns, stat.st_size):
                 raise ValueError(f"{path.name} changed while locking the mesh")
-        saved = geom.with_name(f"{geom.name}.{Path(tmp).name}.bak")
-        backup.rename(saved)
-        os.replace(staged, geom)
-        try:
-            os.replace(compiled, hdf)
-        except BaseException:
-            os.replace(saved / geom.name, geom)
-            raise
+        with ExitStack() as rollback:
+            for src, dest in ((staged, geom), (compiled, hdf)):
+                os.replace(src, dest)
+                rollback.callback(os.replace, backup / dest.name, dest)
+            backup.rename(saved)
+            rollback.pop_all()
+    finally:
+        shutil.rmtree(tmp)
     return geom

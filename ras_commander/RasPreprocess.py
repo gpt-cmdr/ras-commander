@@ -788,6 +788,21 @@ class RasPreprocess:
                         elapsed_seconds=time.time() - start_time,
                     )
 
+        if keep_mesh:
+            from .geom import GeomStorage
+
+            try:
+                if RasPreprocess._extract_geometry_number(plan_file) != geometry_number:
+                    raise ValueError("Plan geometry differs from project metadata. Reload the project.")
+                GeomStorage.lock_2d_mesh(project_folder / f"{project_name}.g{geometry_number}")
+                mesh_locked = True
+            except (OSError, ValueError, ImportError) as exc:
+                return make_result(
+                    success=False, plan_number=plan_num, geometry_number=geometry_number,
+                    error=f"Cannot lock the stored 2D mesh: {exc}",
+                    elapsed_seconds=time.time() - start_time,
+                )
+
         # HEC-RAS 7.0.2+ computes the project's listed plans in order and
         # ignores the plan argument and Current Plan. Expose only the
         # requested plan for this owned launch; make_result and the enclosing
@@ -816,21 +831,6 @@ class RasPreprocess:
                         f"Could not expose plan {plan_num} as the only HEC-RAS "
                         f"{release} project plan: {e}"
                     ),
-                    elapsed_seconds=time.time() - start_time,
-                )
-
-        if keep_mesh:
-            from .geom import GeomStorage
-
-            try:
-                if RasPreprocess._extract_geometry_number(plan_file) != geometry_number:
-                    raise ValueError("Plan geometry differs from project metadata. Reload the project.")
-                GeomStorage.lock_2d_mesh(project_folder / f"{project_name}.g{geometry_number}")
-                mesh_locked = True
-            except (OSError, ValueError) as exc:
-                return make_result(
-                    success=False, plan_number=plan_num, geometry_number=geometry_number,
-                    error=f"Cannot lock the stored 2D mesh: {exc}",
                     elapsed_seconds=time.time() - start_time,
                 )
 
@@ -2211,10 +2211,10 @@ class RasPreprocess:
             Geometry number as string (e.g., "04"), or None if not found.
         """
         try:
-            content = plan_path.read_text(encoding='utf-8', errors='ignore')
-            for line in content.splitlines():
-                if line.strip().startswith("Geom File="):
-                    geom_ref = line.split('=', 1)[1].strip()
+            from ._preprocess_inputs import _file_records, _input_lines
+
+            for key, geom_ref in _file_records(_input_lines(plan_path)):
+                if key == "geom file":
                     m = re.search(r'(\d+)', geom_ref)
                     if m:
                         return m.group(1)

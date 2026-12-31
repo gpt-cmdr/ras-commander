@@ -1,8 +1,12 @@
 """Keep a native 2D mesh through a change of HEC-RAS release."""
 
+import importlib
 import os
 import shutil
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from datetime import datetime
 from pathlib import Path
 
@@ -11,7 +15,8 @@ import numpy as np
 import pytest
 
 from ras_commander import GeomStorage, RasExamples, RasPreprocess, fast_hdf, init_ras_project
-from ras_commander.geom._preprocess_contract import AREA
+from ras_commander._geometry_exclusion import GeometryExclusion, acquire_launch_gate
+from ras_commander.geom._preprocess_contract import AREA, CELL_PRODUCTS, FACE_PRODUCTS
 from test_geom_preprocessor_contract import products
 from test_raspreprocess_gridded_precipitation import _seed_project
 
@@ -177,8 +182,10 @@ def test_named_area_alongside_empty_area(tmp_path, omitted):
     ("unknown", "matching 2D"), ("foreign", "title"), ("plan", "plan HDF"),
     ("truncated", "Incomplete"), ("group", "Incomplete"),
     ("topology", "Incomplete"), ("product", "Incomplete"), ("count", "Cell count"),
-    ("seed", "Computation points"), ("center", "Computation points"),
+    ("seed", "Computation points"), ("center", "computation points"),
     ("text", "Computation points"), ("ring", "Perimeter"), ("polygon", "Perimeter"),
+    ("outside", "outside"), ("columns", "Incomplete"), ("duplicate", "Duplicate"),
+    ("flag_type", "Attributes"), ("external", "local"),
     ("areas", "different 2D"), ("empty", "matching 2D"),
 ])
 def test_refusals_preserve_both_files(tmp_path, case, message):
@@ -187,7 +194,27 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
     with h5py.File(hdf, "r+") as f:
         c = f[AREA]
         a = c["Synthetic"]
-        if case == "foreign":
+        if case == "outside":
+            a["FacePoints Coordinate"][...] = fast_hdf.read_typed(a["FacePoints Coordinate"]) + 1000.
+        elif case == "columns":
+            del a["Cells Volume Elevation Values"]
+            a["Cells Volume Elevation Values"] = np.ones((4, 99))
+        elif case == "duplicate":
+            geom.write_bytes(geom.read_bytes() + b"\r\n2D Locked=0\r\n2D Locked=-1")
+        elif case == "flag_type":
+            table = fast_hdf.read_typed(c["Attributes"])
+            new = np.zeros(2, dtype=[(n, table.dtype[n]) for n in table.dtype.names] + [("Locked", "f4")])
+            for key in table.dtype.names:
+                new[key] = table[key]
+            del c["Attributes"]
+            c["Attributes"] = new
+        elif case == "external":
+            extra = tmp_path / "extra.hdf"
+            with h5py.File(extra, "w") as other:
+                c.copy("Attributes", other)
+            del c["Attributes"]
+            c["Attributes"] = h5py.ExternalLink(str(extra), "/Attributes")
+        elif case == "foreign":
             f["Geometry"].attrs["Title"] = b"elsewhere"
         elif case == "plan":
             f.create_group("Plan Data")
@@ -232,25 +259,178 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
 
 
 @pytest.mark.synthetic_hdf_layout
-def test_second_replace_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["text", "hdf", "backup"])
+def test_replace_failure(tmp_path, monkeypatch, target):
     geom, hdf = pair = _pair(tmp_path)
     original = _bytes(pair)
     replace = os.replace
 
-    def fail_hdf(src, dst):
-        if dst == hdf:
+    def fail_replace(src, dst):
+        if target == "text" and dst == geom:
+            raise PermissionError("busy text")
+        if target == "hdf" and dst == hdf:
             assert geom.read_bytes() != original[0]
             raise PermissionError("busy HDF")
         replace(src, dst)
 
-    monkeypatch.setattr(os, "replace", fail_hdf)
-    with pytest.raises(PermissionError, match="busy HDF"):
+    def fail_backup(src, dst):
+        assert geom.read_bytes() != original[0] and hdf.read_bytes() != original[1]
+        raise PermissionError("busy backup")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    if target == "backup":
+        monkeypatch.setattr(Path, "rename", fail_backup)
+    with pytest.raises(PermissionError, match="busy"):
         GeomStorage.lock_2d_mesh(geom)
+    assert _bytes(pair) == original
+    assert not list(tmp_path.glob("*.bak"))
+    assert not any(p.is_dir() for p in tmp_path.iterdir())
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_mapper_mesh_without_properties(tmp_path):
+    geom, hdf = _pair(tmp_path)
+    group = AREA + "/Synthetic"
+    with h5py.File(hdf, "r+") as f:
+        for key in (*CELL_PRODUCTS, *FACE_PRODUCTS, "Infiltration"):
+            del f[group][key]
+    before = _tables(hdf, group)
+    assert len(before) == 16
+    GeomStorage.lock_2d_mesh(geom)
+    after = _tables(hdf, group)
+    assert before.keys() == after.keys()
+    for key in before:
+        np.testing.assert_array_equal(before[key], after[key])
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_denied_directory_is_not_retried(tmp_path, monkeypatch):
+    pair = _pair(tmp_path)
+    original = _bytes(pair)
+    attempts = []
+
+    def deny(path, *args, **kwargs):
+        attempts.append(path)
+        raise PermissionError("creation denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "TMP_MAX", 3)
+        patch.setattr(os, "mkdir", deny)
+        patch.setattr(os, "access", lambda *_: True)
+        with pytest.raises(PermissionError, match="creation denied"):
+            GeomStorage.lock_2d_mesh(pair[0])
+    assert len(attempts) == 1
     assert _bytes(pair) == original
 
 
+@pytest.mark.synthetic_hdf_layout
+def test_lock_uses_launch_gate_for_both_files(tmp_path, monkeypatch):
+    geom, hdf = _pair(tmp_path)
+    contended = Event()
+    acquire = GeometryExclusion._try_acquire
+
+    def observe(self, key):
+        result = acquire(self, key)
+        if not result[0]:
+            contended.set()
+        return result
+
+    monkeypatch.setattr(GeometryExclusion, "_try_acquire", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with acquire_launch_gate(tmp_path, "fixture", "03", owner="preprocess", purpose="test"):
+            pending = pool.submit(GeomStorage.lock_2d_mesh, geom, "Second")
+            assert contended.wait(3)
+            GeomStorage.lock_2d_mesh(geom, "Synthetic")
+            assert not pending.done()
+        pending.result(timeout=5)
+    assert geom.read_bytes().count(b"2D Locked=-1") == 2
+    assert _tables(hdf, AREA)["Attributes"]["Locked"].tolist() == [1, 1]
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_keep_filters_and_unrelated_dataset(tmp_path):
+    geom, hdf = _pair(tmp_path)
+    with h5py.File(hdf, "r+") as f:
+        c = f[AREA]
+        rows = fast_hdf.read_typed(c["Attributes"])
+        del c["Attributes"]
+        c.create_dataset("Attributes", data=rows, compression="gzip", compression_opts=4,
+                         chunks=(1,), shuffle=True, fletcher32=True)
+        c["Attributes.new"] = [42]
+    GeomStorage.lock_2d_mesh(geom)
+    with h5py.File(hdf) as f:
+        t = f[AREA + "/Attributes"]
+        assert t.shuffle and t.fletcher32
+        assert (t.chunks, t.compression, t.compression_opts) == ((1,), "gzip", 4)
+        assert fast_hdf.read_typed(f[AREA + "/Attributes.new"]).tolist() == [42]
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("reverse", [False, True])
+def test_native_perimeter_has_more_digits_than_text(tmp_path, reverse):
+    geom, hdf = _pair(tmp_path)
+    native = np.array([[0., 0.], [14000000.00000004, 0.], [1., 1.], [0., 0.]])
+    rows = GeomStorage._format_surface_line_lines(native.tolist())
+    lines = geom.read_text(encoding="cp1252").splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith("Storage Area Surface Line="))
+    lines[start + 1:start + 5] = rows
+    geom.write_bytes("".join(lines).encode("cp1252"))
+    with h5py.File(hdf, "r+") as f:
+        f[AREA + "/Polygon Points"][4:8] = native.round(7)
+        f[AREA + "/Synthetic/Perimeter"][...] = native[::-1] if reverse else native
+    GeomStorage.lock_2d_mesh(geom, "Synthetic")
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("ending", [b"\r\n", b"\n"])
+def test_is2d_at_unterminated_eof(tmp_path, ending):
+    geom, _ = _pair(tmp_path, ending=ending.decode())
+    lines = geom.read_bytes().splitlines()
+    lines.append(lines.pop(max(i for i, line in enumerate(lines) if line.startswith(b"Storage Area Is2D="))))
+    geom.write_bytes(ending.join(lines))
+    GeomStorage.lock_2d_mesh(geom, "Second")
+    assert geom.read_bytes().endswith(b"Storage Area Is2D=-1" + ending + b"2D Locked=-1")
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_surrogate_escaped_title(tmp_path):
+    geom, hdf = _pair(tmp_path)
+    title = "Modèle".encode("cp1252")
+    geom.write_bytes(geom.read_bytes().replace(b"Geom Title=fixture", b"Geom Title=" + title))
+    with h5py.File(hdf, "r+") as f:
+        f["Geometry"].attrs.create("Title", title, dtype=h5py.string_dtype("utf-8"))
+    GeomStorage.lock_2d_mesh(geom)
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_concurrent_edit_is_not_overwritten(tmp_path, monkeypatch):
+    geom, hdf = _pair(tmp_path)
+    before = hdf.read_bytes()
+    copy = shutil.copy2
+
+    def edit(src, dst):
+        result = copy(src, dst)
+        if src == geom:
+            geom.write_bytes(b"external edit")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", edit)
+    with pytest.raises(ValueError, match="changed while locking"):
+        GeomStorage.lock_2d_mesh(geom)
+    assert geom.read_bytes() == b"external edit"
+    assert hdf.read_bytes() == before
+    assert not list(tmp_path.glob("*.bak"))
+
+
 def test_preprocess_refuses_before_cleanup(tmp_path, monkeypatch):
+    module = importlib.import_module("ras_commander.RasPreprocess")
+    monkeypatch.setattr(module, "single_plan_project_required", lambda **kwargs: True)
+    monkeypatch.setattr(module.SinglePlanProjectTransaction, "apply",
+                        lambda self: pytest.fail("Refusal must precede project mutation"))
     project = _seed_project(tmp_path, gridded=False)
+    (tmp_path / "fixture.p01").write_text(
+        "Plan Title=fixture\nBEGIN DESCRIPTION:\nGeom File=g04\nEND DESCRIPTION:\nGeom File=g03\nFlow File=u02\n"
+    )
     artifact = tmp_path / "fixture.x03"
     artifact.write_bytes(b"existing")
     monkeypatch.setattr(RasPreprocess, "_tcu_supervision_availability_error", lambda: None)
@@ -270,10 +450,11 @@ def test_preprocess_refuses_before_cleanup(tmp_path, monkeypatch):
 @pytest.mark.destructive_copy
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires native HEC-RAS on Windows")
 @pytest.mark.parametrize("version", ["6.6", "7.0.2"])
-def test_muncie_upgrade(tmp_path, version):
+@pytest.mark.parametrize("prepared", [True, False], ids=["upgrade", "mapper"])
+def test_muncie_upgrade(tmp_path, version, prepared):
     from ras_commander.RasPrj import get_ras_exe
 
-    for release in ("6.4.1", version):
+    for release in (("6.4.1", version) if prepared else (version,)):
         try:
             if not Path(get_ras_exe(release)).is_file():
                 pytest.skip(f"Requires HEC-RAS {release}")
@@ -290,23 +471,27 @@ def test_muncie_upgrade(tmp_path, version):
         assert result, result.error
         return result
 
-    assert not prepare(source, "6.4.1").mesh_locked
+    if prepared:
+        assert not prepare(source, "6.4.1").mesh_locked
     group = AREA + "/2D Interior Area"
     before = _tables(source / "Muncie.g02.hdf", group)
-    assert len(before) == 25
-    for case, days in (("control", 0), ("older", -365), ("newer", 365)):
+    assert len(before) == (25 if prepared else 16)
+    cases = [("control", 0), ("older", -365), ("newer", 365)] if prepared else [("control", 0), ("locked", 0)]
+    for case, days in cases:
         folder = shutil.copytree(source, tmp_path / case)
         geom = folder / "Muncie.g02"
-        keep = days != 0
-        if keep:
-            changed = geom.stat().st_mtime + days * 86400
-            os.utime(geom, (changed, changed))
+        keep = case != "control"
+        if days:
+            stamp = geom.stat().st_mtime + days * 86400
+            os.utime(geom, (stamp, stamp))
         result = prepare(folder, version, keep_mesh=keep)
         assert result.mesh_locked is keep
         for path in (folder / "Muncie.g02.hdf", result.tmp_hdf_path):
             after = _tables(path, group)
+            assert set(CELL_PRODUCTS + FACE_PRODUCTS) <= after.keys()
             changed = [k for k, v in before.items() if not np.array_equal(v, after[k], equal_nan=True)]
-            print(version, case, path.name, "unchanged", len(before) - len(changed), "of", len(before))
+            print(version, case, path.name, "unchanged", len(before) - len(changed), "of", len(before),
+                  "new", len(after.keys() - before.keys()))
             if keep:
                 assert not changed, (version, case, path.name, changed)
             else:

@@ -9,7 +9,7 @@ See [Example Projects](example-projects.md) for the CRS-valid source catalog and
 !!! tip "New here? Start with the 100s."
     Run **100 → 101 → 110** for the core initialize → inspect → execute loop, then branch into the series that matches your work: **200s** geometry & calibration, **300s** unsteady & DSS, **400s** HDF results, **900s** data integration & forecasting.
 
-*150 notebooks indexed - 139 with runtime data, 11 without.*
+*151 notebooks indexed - 140 with runtime data, 11 without.*
 
 ## Selected Workflow Contracts
 
@@ -384,6 +384,7 @@ These optional contracts are curated in `examples/notebooks.yml` and published u
 | [237 - Hydraulic subdomains: split a rain-on-grid parent at normal-depth locations](../notebooks/237_hydraulic_subdomain_breakout.md)<br>In HEC-RAS 6.6 on the delivered mesh, delineate TauDEM stream links on the FEMA eBFE Salt Draw terrain, find normal-depth split lines that hold in both the 1% and 0.2% AEP parent runs across the whole HUC, nest them into tiered hydraulic subdomains, then cut, author, validate and run a headwater and a larger main-stem subdomain as exact-cell breakouts and compare them with the parent; compare walled closed edges with closed-edge Normal Depth outflow, map the 0.1 ft agreement envelope, and compare runtime with the parent. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/237_hydraulic_subdomain_breakout.ipynb) | 1.0 h |
 | [238 - Build and run BLE-style 2D meshes with TauDEM-fast](../notebooks/238_taudem_fast_ble_mesh.md)<br>Delineate a public Bald Eagle Creek headwater with TauDEM-fast, build both fast-mesh profiles from one perimeter and stream breakline, and compare locked-mesh retention, volume accounting, and maximum cell depths in HEC-RAS 7.0.2. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/238_taudem_fast_ble_mesh.ipynb) | 32 s |
 | [239 - Read, screen, and edit Flow Roughness Factors](../notebooks/239_flow_roughness_factors.md)<br>Read, screen, and replace 1D Flow Roughness Factor curves in HEC's Applications Guide Example 24, then add and remove a 2D calibration-region curve in Muncie. Edits text files only; HEC-RAS is not run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/239_flow_roughness_factors.ipynb) | 5 s |
+| [240 - Keep the stored 2D mesh in Muncie](../notebooks/240_keep_stored_mesh.md)<br>Lock the stored mesh in Muncie geometry 02, verify both flags, and compare every face with the original. HEC-RAS is not run. | [.ipynb](https://github.com/gpt-cmdr/ras-commander/blob/main/examples/240_keep_stored_mesh.ipynb) | 4 s |
 
 ## 300s - Unsteady Flow & DSS
 
