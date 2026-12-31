@@ -9,6 +9,10 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- [Keep a stored 2D mesh](../user-guide/plan-execution.md#keep-a-stored-2d-mesh)
+  with `RasPreprocess.preprocess_plan("03", keep_mesh=True)` or lock selected areas
+  with `GeomStorage.lock_2d_mesh()`. Both edit the geometry text and HDF in place.
+
 - The agent skill `ras-rust-engines` introduces the Rust engines and tests one
   of them against HEC-RAS on the user's own model. The plugin contains it.
 

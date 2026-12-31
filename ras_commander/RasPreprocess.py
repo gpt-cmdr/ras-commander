@@ -210,6 +210,7 @@ class RasPreprocess:
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
         *,
+        keep_mesh: bool = False,
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
@@ -309,6 +310,11 @@ class RasPreprocess:
             pre_solve_stop: Use the default readiness polling (``"poll"``) or
                 the experimental Windows-only pause at solver creation
                 (``"solver_create"``).
+            keep_mesh: Lock all stored 2D meshes before launch. This changes
+                the caller's geometry text and geometry HDF in place, even
+                if preprocessing later fails. A missing or inconsistent mesh
+                prevents launch. Check ``result.mesh_locked`` for the lock
+                operation and ``result.success`` for preprocessing.
             clear_existing: Delete stale preprocessing files before running (default True).
             fix_line_endings: Convert .x file CRLF to LF for Linux (default True).
             accept_tcu: Explicitly authorize accepting an exact owned TCU wizard
@@ -389,6 +395,8 @@ class RasPreprocess:
         # every exit, including exceptions, so the launch lifecycle runs inside
         # one owned try/finally. Result paths release it through make_result;
         # this finally covers only exits that never built a result.
+        if not isinstance(keep_mesh, bool):
+            raise ValueError("keep_mesh must be a bool")
         if not isinstance(require_pre_solve, bool):
             raise ValueError("require_pre_solve must be a bool")
         if pre_solve_stop not in ("poll", "solver_create"):
@@ -423,6 +431,7 @@ class RasPreprocess:
                     clear_existing,
                     fix_line_endings,
                     require_linux_solver_ready,
+                    keep_mesh=keep_mesh,
                     accept_tcu=accept_tcu,
                     precipitation_repair_attempts=precipitation_repair_attempts,
                     precipitation_repair_timeout=precipitation_repair_timeout,
@@ -498,6 +507,7 @@ class RasPreprocess:
         fix_line_endings: bool = True,
         require_linux_solver_ready: bool = True,
         *,
+        keep_mesh: bool = False,
         accept_tcu: bool = False,
         precipitation_repair_attempts: int = 6,
         precipitation_repair_timeout: Optional[int] = None,
@@ -522,7 +532,10 @@ class RasPreprocess:
         solver_evidence = {}
         stop_at_creation = pre_solve_stop == "solver_create"
 
+        mesh_locked = False
+
         def make_result(**values):
+            values['mesh_locked'] = mesh_locked
             values.update(solver_evidence)
             if accept_tcu:
                 result = PreprocessResult(**values, tcu_acceptance_receipts=list(tcu_receipts))
@@ -802,6 +815,21 @@ class RasPreprocess:
                         f"Could not expose plan {plan_num} as the only HEC-RAS "
                         f"{release} project plan: {e}"
                     ),
+                    elapsed_seconds=time.time() - start_time,
+                )
+
+        if keep_mesh:
+            from .geom import GeomStorage
+
+            try:
+                if RasPreprocess._extract_geometry_number(plan_file) != geometry_number:
+                    raise ValueError("Plan geometry differs from project metadata. Reload the project.")
+                GeomStorage.lock_2d_mesh(project_folder / f"{project_name}.g{geometry_number}")
+                mesh_locked = True
+            except (OSError, ValueError) as exc:
+                return make_result(
+                    success=False, plan_number=plan_num, geometry_number=geometry_number,
+                    error=f"Cannot lock the stored 2D mesh: {exc}",
                     elapsed_seconds=time.time() - start_time,
                 )
 

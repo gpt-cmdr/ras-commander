@@ -1,0 +1,201 @@
+"""Validate a stored native mesh before setting both HEC-RAS lock flags."""
+
+import os
+import shutil
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from .._ras_text import _mark_descriptions, _split_ras_records
+from ..fast_hdf import read_attr, read_typed, release_native_sessions
+from ._preprocess_contract import (
+    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _centers_bind_seeds, _topology_issues,
+)
+from .GeomStorage import GeomStorage
+
+
+def _decode(value):
+    if isinstance(value, str):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("cp1252")
+
+
+def _check_area(group, index, row, block, info):
+    name = info["header"]["name"]
+    area = group[name]
+    issues = _topology_issues(area)
+    if issues:
+        raise ValueError(f"Incomplete mesh for {name}: {issues[0]}")
+    for keys, size in ((CELL_PRODUCTS, len(area["Cells Center Coordinate"])),
+                       (FACE_PRODUCTS, len(area["Faces Cell Indexes"]))):
+        for key in keys:
+            data = area[key]
+            if not data.size or (not key.endswith(" Values") and len(data) != size):
+                raise ValueError(f"Incomplete mesh for {name}: {key}")
+            if key.endswith(" Info"):
+                ranges = read_typed(data)
+                values = area[key[:-4] + "Values"]
+                if (ranges.shape != (size, 2) or np.any(ranges < 0)
+                        or not np.array_equal(ranges[:, 0], np.cumsum(ranges[:, 1]) - ranges[:, 1])
+                        or ranges[:, 1].sum() != len(values)):
+                    raise ValueError(f"Incomplete mesh for {name}: {key} ranges")
+
+    pos = info["points_idx"]
+    if pos is None or info["surface_line_idx"] is None:
+        raise ValueError(f"Missing computation points or perimeter for {name}")
+    count = int(block[pos].split("=")[1])
+    start, length = read_typed(group["Cell Info"])[index, :2]
+    if count <= 0 or start < 0 or length != count or row["Cell Count"] != count:
+        raise ValueError(f"Cell count differs for {name}")
+    points, _ = GeomStorage._read_2d_text_coordinates(block, pos + 1, count, name)
+    seeds = read_typed(group["Cell Points"], slice(int(start), int(start) + count))
+    centers = read_typed(area["Cells Center Coordinate"], slice(0, count))
+    if not (_centers_bind_seeds(seeds, np.asarray(points)) and _centers_bind_seeds(centers, seeds)):
+        raise ValueError(f"Computation points differ from the stored mesh for {name}")
+
+    ring = np.asarray(GeomStorage._parse_surface_line_coords(block, info))
+    start, length = read_typed(group["Polygon Info"])[index, :2]
+    polygon = read_typed(group["Polygon Points"], slice(int(start), int(start + length)))
+    perimeter = read_typed(area["Perimeter"])
+    if (start < 0 or len(ring) != int(block[info["surface_line_idx"]].split("=")[1])
+            or not _centers_bind_seeds(polygon, ring)
+            or not any(_centers_bind_seeds(r, ring) for r in (perimeter, perimeter[::-1]))):
+        raise ValueError(f"Perimeter differs from the stored mesh for {name}")
+    stamp = info["points_time_idx"]
+    date = _decode(read_attr(area, "Data Date", b"")).strip()
+    if stamp is None or not date or date.lower() != block[stamp].split("=")[1].strip().lower():
+        raise ValueError(f"Points and perimeter date differs from Data Date for {name}")
+
+
+def _prepare(geom, hdf, lines, names):
+    records = ["" if hidden else line for line, hidden in _mark_descriptions(lines)]
+    areas = {}
+    for start, _, block in GeomStorage._iter_storage_area_blocks(records):
+        info = GeomStorage._inspect_storage_area_block(block)
+        if info["is_2d"]:
+            name = info["header"]["name"]
+            if name in areas or not name or "/" in name:
+                raise ValueError(f"Ambiguous 2D flow area name {name!r}")
+            areas[name] = start, block, info
+    targets = set(areas) if names is None else {names} if isinstance(names, str) else set(names)
+    if not targets:
+        raise ValueError("No matching 2D flow areas to lock")
+    if targets - areas.keys():
+        raise ValueError(f"No matching 2D flow areas for {targets - areas.keys()}")
+
+    title = next((r.split("=", 1)[1].strip() for r in records if r.startswith("Geom Title=")), "")
+    geometry = hdf["Geometry"]
+    if not title or title != _decode(read_attr(geometry, "Title", b"")).strip() or "Plan Data" in hdf:
+        raise ValueError("Geometry HDF does not match the geometry title or is a plan HDF")
+    stamp = _decode(read_attr(geometry, "Geometry Time", b"")).strip()
+    modified = datetime.fromtimestamp(geom.stat().st_mtime).strftime("%d%b%Y %H:%M:%S")
+    if stamp.lower() != modified.lower():
+        raise ValueError(f"{geom.name} modification time differs from HDF Geometry Time ({stamp})")
+    if _decode(read_attr(geometry, "Complete Geometry", b"True")).lower() != "true":
+        raise ValueError("Incomplete geometry HDF")
+    group = hdf[AREA]
+    table = group["Attributes"]
+    if table.ndim != 1 or ("Locked" in (table.dtype.names or ()) and table.dtype["Locked"] != "u1"):
+        raise ValueError("Invalid 2D flow area Attributes table")
+    rows = read_typed(table)
+    labels = [_decode(n).strip() for n in rows["Name"]]
+    if len(labels) != len(areas) or set(labels) != areas.keys():
+        raise ValueError("Geometry HDF and text have different 2D flow areas")
+    indexes = []
+    for name in sorted(targets, key=lambda n: areas[n][0], reverse=True):
+        start, block, info = areas[name]
+        index = labels.index(name)
+        _check_area(group, index, rows[index], block, info)
+        indexes.append(index)
+        keys = [i for i, line in enumerate(block) if line.startswith("2D Locked=")]
+        if len(keys) > 1:
+            raise ValueError(f"Duplicate 2D Locked keys for {name}")
+        if not info["settings"]["locked"]:
+            pos = keys[0] if keys else info["is2d_line_idx"]
+            ending = block[pos][len(block[pos].rstrip("\r\n")):]
+            at = start + pos if keys else start + pos + 1
+            lines[at:at + len(keys)] = ["2D Locked=-1" + ending]
+    return rows, indexes
+
+
+def _set_flags(path, rows, indexes):
+    with h5py.File(path, "r+") as hdf:
+        group = hdf[AREA]
+        table = group["Attributes"]
+        if table.file != hdf or table.external or table.is_virtual:
+            raise ValueError("Expected a local 2D flow area Attributes table")
+        if "Locked" in rows.dtype.names:
+            rows["Locked"][indexes] = 1
+            table[...] = rows
+            return
+        # Older versions lack this member. Keep every original column and attribute.
+        fields = [(n, rows.dtype[n]) for n in rows.dtype.names]
+        fields.insert(1, ("Locked", "u1"))
+        new = np.zeros(rows.shape, dtype=fields)
+        for name in rows.dtype.names:
+            new[name] = rows[name]
+        new["Locked"][indexes] = 1
+        replacement = group.create_dataset(
+            "Attributes.new", data=new, chunks=table.chunks, maxshape=table.maxshape,
+            compression=table.compression, compression_opts=table.compression_opts,
+        )
+        for key in table.attrs:
+            value = read_attr(table, key)
+            replacement.attrs.create(key, value, dtype=table.attrs.get_id(key).dtype)
+        del group["Attributes"]
+        group.move("Attributes.new", "Attributes")
+
+
+def lock_mesh(geom, names):
+    hdf = geom.with_name(geom.name + ".hdf")
+    if not hdf.is_file():
+        raise FileNotFoundError(f"Missing geometry HDF: {hdf}")
+    before = [p.stat() for p in (geom, hdf)]
+    original = geom.read_bytes()
+    text = _decode(original)
+    encoding = "utf-8" if text.encode() == original else "cp1252"
+    lines = _split_ras_records(text)
+    try:
+        with h5py.File(hdf, "r") as source:
+            rows, indexes = _prepare(geom, source, lines, names)
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Incomplete geometry HDF or mesh in {hdf.name}: {exc}") from exc
+    finally:
+        release_native_sessions(hdf)
+    updated = "".join(lines).encode(encoding)
+    if updated == original and "Locked" in rows.dtype.names and np.all(rows["Locked"][indexes] == 1):
+        return geom
+
+    with tempfile.TemporaryDirectory(dir=geom.parent) as tmp:
+        staged, compiled = Path(tmp) / geom.name, Path(tmp) / hdf.name
+        staged.write_bytes(updated)
+        # HEC-RAS records the source timestamp to whole seconds as Geometry Time.
+        shutil.copystat(geom, staged)
+        shutil.copy2(hdf, compiled)
+        try:
+            _set_flags(compiled, rows, indexes)
+        finally:
+            release_native_sessions(compiled)
+        backup = Path(tmp) / "originals"
+        backup.mkdir()
+        for path in (geom, hdf):
+            shutil.copy2(path, backup / path.name)
+        for path, stat in zip((geom, hdf), before):
+            current = path.stat()
+            if (current.st_mtime_ns, current.st_size) != (stat.st_mtime_ns, stat.st_size):
+                raise ValueError(f"{path.name} changed while locking the mesh")
+        saved = geom.with_name(f"{geom.name}.{Path(tmp).name}.bak")
+        backup.rename(saved)
+        os.replace(staged, geom)
+        try:
+            os.replace(compiled, hdf)
+        except BaseException:
+            os.replace(saved / geom.name, geom)
+            raise
+    return geom
