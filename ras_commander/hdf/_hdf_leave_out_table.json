@@ -6,7 +6,7 @@
   },
   "schema": "ras-commander-hdf-leave-out-table/v1",
   "series_root": "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/2D Flow Areas",
-  "table_version": 1,
+  "table_version": 2,
   "versions": {
     "5.0.7": {
       "series": [
@@ -61,7 +61,47 @@
           "stored_name": "Eddy Viscosity"
         }
       ],
-      "state": "unproven"
+      "state": "proven"
+    },
+    "7.0.2": {
+      "series": [
+        {
+          "columns": "faces",
+          "name": "Face Shear Stress",
+          "stored_name": "Shear Stress"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Velocity - Velocity X",
+          "stored_name": "Velocity X"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Velocity - Velocity Y",
+          "stored_name": "Velocity Y"
+        },
+        {
+          "columns": "faces",
+          "name": "Face Water Surface",
+          "stored_name": "Face Water Surface"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Eddy Viscosity - Eddy Viscosity X",
+          "stored_name": "Eddy Viscosity X"
+        },
+        {
+          "columns": "cells",
+          "name": "Cell Eddy Viscosity - Eddy Viscosity Y",
+          "stored_name": "Eddy Viscosity Y"
+        },
+        {
+          "columns": "faces",
+          "name": "Face Eddy Viscosity",
+          "stored_name": "Eddy Viscosity"
+        }
+      ],
+      "state": "proven"
     }
   }
 }

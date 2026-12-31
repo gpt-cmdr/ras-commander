@@ -19,7 +19,8 @@ This file is the canonical local instruction file for `ras_commander/hdf/`.
   standard library, h5py and numpy). `HdfSlim.leave_out` drops optional 2D series that
   RAS Mapper can work out itself and keeps everything else as stored. Its table,
   `_hdf_leave_out_table.json`, marks each HEC-RAS version `proven` or `unproven`. Set
-  `proven` only after comparing RAS Mapper's maps from full and smaller files.
+  `proven` only after comparing RAS Mapper's maps from full and smaller files, list only
+  series that held values in such a comparison, and raise `table_version`.
   `_hdf_leave_out_check.py` shares no code with the engine; keep it that way.
 - Plotting and analysis: `HdfPlot`, `HdfResultsPlot`, `HdfBenefitAreas`, `HdfChannelCapacity`, `HdfFluvialPluvial`
 
