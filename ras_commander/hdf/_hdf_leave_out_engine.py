@@ -739,6 +739,8 @@ def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict
                                     with closing(s_oid.get_space()) as dsid, closing(s_oid.get_type()) as dtid:
                                         stype = dsid.get_simple_extent_type()
                                         ddims = dsid.get_simple_extent_dims() if stype == h5s.SIMPLE else ()
+                                        if ddims == (1, expected_cols) and expected_rows != 1 and s_oid.get_storage_size() == 0:
+                                            continue  # HEC-RAS made it and never wrote to it: it stays in the file
                                         if stype != h5s.SIMPLE or ddims != (expected_rows, expected_cols):
                                             return _stop(
                                                 "HDF_SLIM_UNSUPPORTED_LAYOUT",
@@ -846,7 +848,7 @@ def _preflight(source: BinaryIO, name: str, table: dict[str, Any]) -> tuple[dict
         if not would_leave_out:
             return _stop(
                 "HDF_SLIM_NOTHING_TO_LEAVE_OUT",
-                f"{name} has none of the optional 2D series listed for HEC-RAS {parsed_ver}. Nothing will be written.",
+                f"{name} has no values in the optional 2D series listed for HEC-RAS {parsed_ver}. Nothing will be written.",
                 committed_paths,
             )
         if ver_state != "proven":

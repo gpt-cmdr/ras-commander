@@ -372,7 +372,9 @@ class HdfSlim:
         exception: ended just as the checked copy gets its name, it can stay behind as
         ``<output_hdf>.partial``. That file can be deleted.
         ``source.sha256`` in the returned record is the hash of the bytes that were copied.
-        When nothing matches the table or the file already carries
+        A listed series with one row that HEC-RAS never wrote to, in a file with more time
+        steps, stays in the copy as it is.
+        When no other series matches the table or the file already carries
         ``RAS Commander Left Out``, nothing is written and the returned dict reports
         ``status="skipped"`` and ``written=False``.
 
