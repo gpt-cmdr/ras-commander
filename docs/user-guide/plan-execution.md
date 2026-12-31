@@ -26,6 +26,59 @@ acceptability. Check the selected result family, model diagnostics, and study
 criteria separately. Completion can verify even when later artifact handling
 fails and the overall result reports failure.
 
+## Keep a stored 2D mesh
+
+To prepare a plan with a newer HEC-RAS release and keep the original 2D
+mesh, use a working copy with its matching geometry HDF. Close the project
+in HEC-RAS first. The following example uses Muncie plan 03 after
+preprocessing it with HEC-RAS 6.4.1.
+
+```python
+from ras_commander import RasPreprocess, init_ras_project
+
+project = init_ras_project("models/Muncie", "7.0.2")
+result = RasPreprocess.preprocess_plan("03", ras_object=project, keep_mesh=True)
+print(result.mesh_locked, result.success, result.error)
+```
+
+`keep_mesh=True` locks every 2D flow area **in place** before launch.
+It sets `2D Locked=-1` in the geometry text and `Locked=1` in the
+geometry HDF. The lock persists for other plans sharing this geometry,
+even if preprocessing fails. To undo the edit, restore both original
+files from the same adjacent `.bak` directory. The default
+`keep_mesh=False` leaves existing lock settings alone.
+
+To lock just one area before a separate `RasCmdr.compute_plan()` call,
+import `GeomStorage` from `ras_commander` and call
+`GeomStorage.lock_2d_mesh("models/Muncie/Muncie.g02", "2D Interior Area")`.
+Pass a list of names for several areas or omit the second argument for all.
+
+The helper checks the geometry title and area names, then checks the
+topology, computation points, cell centers and perimeter of each selected
+mesh. Copying or extracting the project can change file timestamps.
+The helper ignores those timestamps and warns if the points and perimeter
+date differs from the mesh's `Data Date`. If a required check fails, both
+files stay unchanged and `preprocess_plan()` returns an error before launch.
+
+A new breakline can appear in the prepared geometry without changing any
+cells in the locked mesh. If the change should reshape the mesh, regenerate
+it with the lock removed before preparing the plan.
+
+A mesh saved in RAS Mapper can be locked before its first preprocessing
+run. The lock keeps the 16 tables that define the mesh itself. HEC-RAS
+may still compute or update hydraulic property tables. If any of those
+tables are present, the helper requires the complete set for that area.
+The mesh checks require Shapely 2 or later, included in `ras-commander[full]`.
+
+On the [original Muncie example](../notebooks/240_keep_stored_mesh.md),
+HEC-RAS 6.6 and 7.0.2 both kept all 16 mesh tables for plan 03 with the
+lock set. Each kept three without the lock. For the same plan prepared
+first in 6.4.1, both releases also kept all nine hydraulic tables with
+the lock set.
+
+`mesh_locked` reports the pre-launch operation. It does not compare the
+output mesh or establish hydraulic equivalence.
+
 ## Compare a plan with the Rust unsteady engine
 
 <p align="center"><img src="../../assets/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>

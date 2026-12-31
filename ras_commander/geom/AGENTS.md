@@ -13,6 +13,12 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
 - Cross sections: `GeomCrossSection`
 - 1D network topology (reaches, junctions): `GeomNetwork`
 - Storage and 2D areas: `GeomStorage`, `GeomLandCover`
+- `GeomStorage.lock_2d_mesh(geom_file, flow_area_names=None)` checks the selected
+  stored meshes and sets the lock in the geometry text and HDF together under
+  `GeometryExclusion`. RAS Mapper meshes need no precomputed hydraulic tables.
+  Restore both originals from the same `.bak` directory to undo the edit.
+  `RasPreprocess.preprocess_plan(keep_mesh=True)` locks all areas before launch.
+  See `examples/240_keep_stored_mesh.ipynb`.
 - 2D calibration-region Flow Roughness Factors: `GeomLandCover.get_flow_roughness_factors()`,
   `set_flow_roughness_factors()`, `remove_flow_roughness_factors()`, `screen_flow_roughness_table()`.
   Curves are global `Roughness Change=` blocks appended to the `.g##` file. Any reader or writer

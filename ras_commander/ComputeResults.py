@@ -841,6 +841,7 @@ class PreprocessResult:
 
     Attributes:
         success: Whether preprocessing succeeded.
+        mesh_locked: Whether this call checked and locked the stored 2D mesh before launch.
         plan_number: Plan number that was preprocessed (e.g., "01").
         geometry_number: Geometry number extracted from plan file (e.g., "04").
         tmp_hdf_path: Path to the generated .tmp.hdf file, or None on failure.
@@ -916,6 +917,7 @@ class PreprocessResult:
     solver_created_at: Optional[str] = None
     artifact_sha256: Dict[str, str] = field(default_factory=dict)
     landcover_association: Dict[str, Any] = field(default_factory=dict)
+    mesh_locked: bool = False
 
     def __bool__(self) -> bool:
         return self.success

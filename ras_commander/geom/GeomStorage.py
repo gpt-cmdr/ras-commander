@@ -17,6 +17,7 @@ List of Functions:
 - plan_2d_flow_area_perimeter() - Inspect serialization and adjacent duplicate removal
 - get_2d_flow_area_settings() - Read 2D flow area cell/face property settings
 - get_2d_flow_area_cell_spacing() - Read persisted base mesh spacing
+- lock_2d_mesh() - Keep the stored mesh during native preprocessing
 - set_2d_flow_area_settings() - Write 2D flow area cell/face property settings
 - get_breaklines() - Read authored breaklines and spacing from geometry text
 - get_2d_computation_points() - Read authored 2D computation seed points
@@ -2339,6 +2340,31 @@ class GeomStorage:
 
     @staticmethod
     @log_call
+    def lock_2d_mesh(
+        geom_file: Union[str, Path],
+        flow_area_names: Optional[Union[str, Sequence[str]]] = None,
+    ) -> Path:
+        """Lock the stored mesh for all 2D flow areas or the named areas.
+
+        Changes the geometry text and adjacent geometry HDF in place. Keeps
+        the originals together in a new sibling .bak directory. Restore both
+        files together to undo the edit. Close the project before editing.
+
+        Returns the geometry text path. Raises OSError or ValueError before
+        publication for missing, incomplete or inconsistent inputs. Checks
+        include the geometry title, topology, computation points, cell
+        centers and perimeter, independent of the geometry file timestamp.
+        Shapely 2 or later is required. A mesh saved in RAS Mapper needs
+        no precomputed hydraulic tables. HEC-RAS can update those tables.
+        Edits such as a new breakline do not reshape the locked mesh.
+        Tested with HEC-RAS 6.6 and 7.0.2.
+        """
+        from ._mesh_lock import lock_mesh
+
+        return lock_mesh(Path(geom_file), flow_area_names)
+
+    @staticmethod
+    @log_call
     def set_2d_flow_area_settings(
         geom_file: Union[str, Path],
         flow_area_name: str,
@@ -2359,7 +2385,8 @@ class GeomStorage:
     ) -> Path:
         """Update 2D flow area text settings without making HDF the edit target.
 
-        ``locked`` writes (True) or removes (False) the HEC-RAS 7.x
+        Use :meth:`lock_2d_mesh` to check and lock both files. Here,
+        ``locked`` writes (True) or removes (False) the HEC-RAS
         ``2D Locked=-1`` key. HEC-RAS 7.0.1 rebuilds an unlocked 2D mesh from its
         seed points on every geometry preprocess; a locked area keeps the mesh
         stored in the geometry HDF, which must then contain a complete mesh group
