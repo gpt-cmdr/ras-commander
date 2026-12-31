@@ -31,6 +31,7 @@ def run_harness(
     script = Path(script).resolve(strict=True)
     if not script.is_file():
         raise ValueError(f"Comparison script is not a file: {script}")
+    # The script picks the water surface limit itself: 0.01 ft, or 0.003 m in SI.
     # Safe: an argv list with no shell, run by this interpreter. The script
     # is a resolved, existing file; the other arguments are fixed flags,
     # numbers and paths the caller resolved.
@@ -47,11 +48,9 @@ def run_harness(
                 str(output),
                 "--label",
                 str(label),
-                "--wse-tol",
-                "0.01",
                 "--flow-rel-tol",
                 str(float(flow_tolerance)),
-                "--volume-tol",
+                "--volume-rel-tol",
                 str(float(volume_tolerance)),
             ],
             capture_output=True,
@@ -299,16 +298,17 @@ def format_report(result, native_cores):
         lines.extend(("", f"## {level.upper()} {status}", ""))
         lines.extend(f"- {reason}" for reason in check["reasons"])
     metrics = report["l2"]["metrics"]
+    units = {"length": "ft", "flow": "cfs", "volume": "acre-ft"} | report.get("units", {})
     lines.extend(
         (
             "",
             "## Engineering metrics",
             "",
-            f"- Maximum absolute WSE difference (ft) {metrics['wse']['max_abs']}",
-            f"- Maximum absolute flow difference (cfs) {metrics['flow']['max_abs']}",
+            f"- Maximum absolute WSE difference ({units['length']}) {metrics['wse']['max_abs']}",
+            f"- Maximum absolute flow difference ({units['flow']}) {metrics['flow']['max_abs']}",
             f"- Maximum relative flow difference {metrics['flow']['max_rel']}",
-            f"- Native volume error (acre-ft) {metrics['volume']['baseline_error_acre_ft']}",
-            f"- Rust volume error (acre-ft) {metrics['volume']['candidate_error_acre_ft']}",
+            f"- Native volume error ({units['volume']}) {metrics['volume']['baseline_error_acre_ft']}",
+            f"- Rust volume error ({units['volume']}) {metrics['volume']['candidate_error_acre_ft']}",
             "",
             "## Datasets",
             "",

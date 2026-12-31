@@ -276,10 +276,14 @@ comparison = RasValidate.compare_engines(
 print(comparison.parity_level, comparison.report_path)
 ```
 
+If the plan writes a DSS file, pass `rust_accept_omitted_outputs=["dss_output"]`. For a
+2D plan, `rust_follow_ras_exactly=True` keeps the steps that do not converge, as HEC-RAS
+does. Otherwise the engine repeats them with smaller steps, and the results differ there.
+
 | Level | Criterion |
 |---|---|
 | **L1** | Identical dataset values byte for byte, matching shapes and dtypes, and matching non-volatile summary attributes under `Results/Unsteady`. |
-| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Absolute Rust volume error ≤ absolute native error plus `volume_tol`, default 0.001 acre-ft. The compared axes and nonfinite values must match. |
+| **L2** | Max absolute water surface elevation difference ≤ 0.01 ft, or 0.003 m for an SI plan (with the argmin-threshold membership rule for 2D `Min`/`Max Water Surface` tie cells in `0.2.0-exp`). For each flow series, max absolute difference ≤ `flow_rel_tol` × max absolute native flow, default 0.001. Difference of the two volume errors ≤ `volume_rel_tol` × the volume of the native run, default 0.001. The compared axes and nonfinite values must match. |
 | **L3** | With `check_l3=True`, a same-core native repeat measures a noise floor when L1 and L2 fail. Each dataset's empirical absolute-error distribution must stay within the native repeat's distribution. |
 | **Other** (`not_at_parity` / `refused`) | `comparison.parity_level` is `None`. Either differences exceed the L1/L2/L3 bounds (detailed per dataset in `report.md` and `report.json`) or the scope guard refused an unsupported feature before writing output. |
 

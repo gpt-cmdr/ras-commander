@@ -170,3 +170,100 @@ def test_comparison_harness_has_a_timeout(tmp_path):
             tmp_path / "missing.py", tmp_path / "a.hdf", tmp_path / "b.hdf",
             tmp_path / "out", "Plan 01", 1e-3, 1e-3,
         )
+
+
+# The options of harness/compare.py in the public fast-unsteady releases 0.2.0 to 0.7.0.
+HARNESS = """
+import argparse, json, pathlib
+ap = argparse.ArgumentParser()
+for name in ("--baseline", "--candidate", "--out-dir", "--label", "--noise-floor"):
+    ap.add_argument(name)
+for name in ("--wse-tol", "--flow-rel-tol", "--volume-rel-tol", "--wet-depth-tol"):
+    ap.add_argument(name, type=float)
+a = vars(ap.parse_args())
+out = pathlib.Path(a["out_dir"])
+out.mkdir()
+report = {"schema": "fast-unsteady-parity/v1", "options": a}
+(out / "report.json").write_text(json.dumps(report), encoding="utf-8")
+"""
+
+
+def test_the_options_are_those_of_the_released_harness(tmp_path):
+    from ras_commander._engine_parity import run_harness
+
+    script = tmp_path / "compare.py"
+    script.write_text(HARNESS, encoding="utf-8")
+    report = run_harness(
+        script, tmp_path / "a.hdf", tmp_path / "b.hdf", tmp_path / "out",
+        "Plan 01", 2e-3, 3e-3,
+    )
+    options = report["options"]
+    assert options["flow_rel_tol"] == 2e-3
+    assert options["volume_rel_tol"] == 3e-3
+    # The harness knows the unit system. A limit in feet would be wrong for an SI plan.
+    assert options["wse_tol"] is None
+
+
+@pytest.mark.parametrize(
+    "units, length, flow, volume",
+    [
+        (None, "ft", "cfs", "acre-ft"),
+        ({"length": "m", "flow": "m^3/s", "volume": "1000 m^3"}, "m", "m^3/s", "1000 m^3"),
+    ],
+)
+def test_the_report_names_the_units_of_the_results(tmp_path, units, length, flow, volume):
+    from ras_commander._engine_parity import format_report
+    from ras_commander.RasValidate import EngineComparisonResult
+
+    level = {"pass": True, "reasons": []}
+    metrics = {
+        "wse": {"max_abs": 0.25},
+        "flow": {"max_abs": 1.5, "max_rel": 0.1},
+        "volume": {"baseline_error_acre_ft": 2.0, "candidate_error_acre_ft": 3.0},
+    }
+    report = {
+        "baseline": {"program_version": "HEC-RAS 7.0.2"},
+        "l1": level, "l2": {**level, "metrics": metrics}, "l3": level,
+        "datasets": [],
+    }
+    if units:
+        report["units"] = units
+    result = EngineComparisonResult("01", tmp_path / "report.md", comparison=report)
+    text = format_report(result, 1)
+    assert f"WSE difference ({length}) 0.25" in text
+    assert f"absolute flow difference ({flow}) 1.5" in text
+    assert f"Native volume error ({volume}) 2.0" in text
+    assert f"Rust volume error ({volume}) 3.0" in text
+
+
+@pytest.mark.parametrize("exactly", [False, True])
+def test_the_exact_steps_reach_the_rust_run(tmp_path, monkeypatch, exactly):
+    import importlib
+    from types import SimpleNamespace
+
+    seen = {}
+
+    class Refused(SimpleNamespace):
+        def __bool__(self):
+            return False
+
+    def compute_plan(number, **options):
+        seen.update(options)
+        return Refused(
+            execution_details={"status": "refused", "failure_detail": "stop here"}
+        )
+
+    monkeypatch.setattr(RasCmdr, "compute_plan", compute_plan)
+    module = importlib.import_module("ras_commander.RasValidate")
+    monkeypatch.setattr(module, "_source_plan", lambda plan, source: ("01", None))
+    script = tmp_path / "compare.py"
+    script.write_text(HARNESS, encoding="utf-8")
+    result = RasValidate.compare_engines(
+        "01",
+        ras_object=SimpleNamespace(project_folder=tmp_path / "project"),
+        output_folder=tmp_path / "out",
+        compare_script=script,
+        rust_follow_ras_exactly=exactly,
+    )
+    assert result.status == "refused"
+    assert seen["rust_follow_ras_exactly"] is exactly

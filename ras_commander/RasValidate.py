@@ -97,10 +97,11 @@ class RasValidate:
         intel_libm: str | Path | None = None,
         num_cores: int = 1,
         flow_rel_tol: float = 1e-3,
-        volume_tol: float = 1e-3,
+        volume_rel_tol: float = 1e-3,
         check_l3: bool = False,
         max_runtime: float | None = None,
         rust_accept_omitted_outputs: Iterable[str] | None = None,
+        rust_follow_ras_exactly: bool = False,
     ) -> EngineComparisonResult:
         """Run both engines in separate copies and write a Markdown comparison.
 
@@ -109,8 +110,9 @@ class RasValidate:
         no directory supplied, a fresh temporary directory retains all evidence.
 
         L1 requires byte-equivalent dataset values and matching non-volatile
-        summary attributes. L2 uses the harness's 0.01 ft WSE bound, relative
-        flow bound, and volume-error allowance in acre-ft. check_l3=True checks
+        summary attributes. L2 uses the harness's WSE bound (0.01 ft, or 0.003 m
+        for an SI plan). flow_rel_tol is a share of each native peak flow, and
+        volume_rel_tol a share of the native run's volume. check_l3=True checks
         the candidate error distributions against a same-core native repeat
         when neither L1 nor L2 passes. The default native baseline uses one core.
 
@@ -121,6 +123,10 @@ class RasValidate:
         the Rust run. The comparison covers the results HDF only, so outputs
         the engine omits (for example the DSS file) are not compared; name
         them here to let the Rust run complete.
+
+        rust_follow_ras_exactly=True keeps 2D steps that do not converge, as
+        HEC-RAS does. fast-unsteady 0.7.0 otherwise repeats them with smaller
+        steps, and the results then differ from HEC-RAS there by design.
         """
         source = ras_object if ras_object is not None else ras
         number, _ = _source_plan(plan_number, source)
@@ -135,7 +141,7 @@ class RasValidate:
             or num_cores < 1
         ):
             raise ValueError("num_cores must be a positive integer")
-        if any(not math.isfinite(tol) or tol < 0 for tol in (flow_rel_tol, volume_tol)):
+        if any(not math.isfinite(tol) or tol < 0 for tol in (flow_rel_tol, volume_rel_tol)):
             raise ValueError(
                 "Flow and volume tolerances must be finite and nonnegative"
             )
@@ -163,6 +169,7 @@ class RasValidate:
                 rust_executable=rust_executable,
                 intel_libm=intel_libm,
                 rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+                rust_follow_ras_exactly=rust_follow_ras_exactly,
                 num_cores=num_cores,
                 verify=True,
                 max_runtime=max_runtime,
@@ -199,7 +206,7 @@ class RasValidate:
                 output / "harness",
                 f"Plan {number}",
                 flow_rel_tol,
-                volume_tol,
+                volume_rel_tol,
             )
             aligned = collect_evidence(report, native, candidate)
             report["l3"] = {"pass": None, "reasons": []}
@@ -226,7 +233,7 @@ class RasValidate:
                         output / "native-noise-floor",
                         f"Plan {number} native repeat",
                         flow_rel_tol,
-                        volume_tol,
+                        volume_rel_tol,
                     )
                     if collect_evidence(floor, native, repeat):
                         reasons = statistical_floor(
