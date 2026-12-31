@@ -10,9 +10,11 @@ from tempfile import mkdtemp
 from time import perf_counter
 
 from ._engine_parity import (
+    US_ONLY_SCRIPT,
     collect_evidence,
     format_report,
     run_harness,
+    script_knows_si,
     statistical_floor,
 )
 from .Decorators import log_call
@@ -97,10 +99,11 @@ class RasValidate:
         intel_libm: str | Path | None = None,
         num_cores: int = 1,
         flow_rel_tol: float = 1e-3,
-        volume_tol: float = 1e-3,
+        volume_rel_tol: float = 1e-3,
         check_l3: bool = False,
         max_runtime: float | None = None,
         rust_accept_omitted_outputs: Iterable[str] | None = None,
+        rust_follow_ras_exactly: bool = False,
     ) -> EngineComparisonResult:
         """Run both engines in separate copies and write a Markdown comparison.
 
@@ -109,8 +112,12 @@ class RasValidate:
         no directory supplied, a fresh temporary directory retains all evidence.
 
         L1 requires byte-equivalent dataset values and matching non-volatile
-        summary attributes. L2 uses the harness's 0.01 ft WSE bound, relative
-        flow bound, and volume-error allowance in acre-ft. check_l3=True checks
+        summary attributes. L2 uses the harness's WSE bound (0.01 ft, or 0.003 m
+        for an SI plan, which needs the script of fast-unsteady 0.6.0 or newer).
+        flow_rel_tol is a share of each native peak flow (the 0.7.0 script has a
+        floor for small flows, see the user guide). volume_rel_tol is a
+        share of the native boundary inflow, or of starting volume plus inflow
+        if the run starts with more water than flows in. check_l3=True checks
         the candidate error distributions against a same-core native repeat
         when neither L1 nor L2 passes. The default native baseline uses one core.
 
@@ -121,6 +128,12 @@ class RasValidate:
         the Rust run. The comparison covers the results HDF only, so outputs
         the engine omits (for example the DSS file) are not compared; name
         them here to let the Rust run complete.
+
+        rust_follow_ras_exactly=True keeps 2D steps that do not converge, as
+        HEC-RAS does. fast-unsteady 0.7.0 otherwise repeats them in up to 16
+        pieces, and the results can then differ from HEC-RAS. Warm-up steps and
+        plans that couple 1D and 2D are never repeated. An engine without the
+        option keeps its own handling, and the report says so.
         """
         source = ras_object if ras_object is not None else ras
         number, _ = _source_plan(plan_number, source)
@@ -129,13 +142,16 @@ class RasValidate:
             raise ValueError(
                 "compare_script must identify fast-unsteady's harness/compare.py"
             )
+        si = RasPrj.get_project_units(source.prj_file) == "m"
+        if si and not script_knows_si(script):
+            raise ValueError(US_ONLY_SCRIPT)
         if (
             isinstance(num_cores, bool)
             or not isinstance(num_cores, int)
             or num_cores < 1
         ):
             raise ValueError("num_cores must be a positive integer")
-        if any(not math.isfinite(tol) or tol < 0 for tol in (flow_rel_tol, volume_tol)):
+        if any(not math.isfinite(tol) or tol < 0 for tol in (flow_rel_tol, volume_rel_tol)):
             raise ValueError(
                 "Flow and volume tolerances must be finite and nonnegative"
             )
@@ -163,6 +179,7 @@ class RasValidate:
                 rust_executable=rust_executable,
                 intel_libm=intel_libm,
                 rust_accept_omitted_outputs=rust_accept_omitted_outputs,
+                rust_follow_ras_exactly=rust_follow_ras_exactly,
                 num_cores=num_cores,
                 verify=True,
                 max_runtime=max_runtime,
@@ -199,8 +216,10 @@ class RasValidate:
                 output / "harness",
                 f"Plan {number}",
                 flow_rel_tol,
-                volume_tol,
+                volume_rel_tol,
             )
+            if si and report.get("units", {}).get("length") != "m":
+                raise ValueError("The project uses SI units, but its results do not say so")
             aligned = collect_evidence(report, native, candidate)
             report["l3"] = {"pass": None, "reasons": []}
             result.comparison = report
@@ -226,7 +245,7 @@ class RasValidate:
                         output / "native-noise-floor",
                         f"Plan {number} native repeat",
                         flow_rel_tol,
-                        volume_tol,
+                        volume_rel_tol,
                     )
                     if collect_evidence(floor, native, repeat):
                         reasons = statistical_floor(

@@ -17,6 +17,23 @@ XS_ATTRIBUTES = f"{ROOT}/Geometry Info/Cross Section Attributes"
 
 HARNESS_TIMEOUT_SECONDS = 3600
 
+# Scripts before 0.6.0 hold every result to 0.01, whatever its unit, and report no units.
+US_ONLY_SCRIPT = (
+    "This comparison script does not know SI units. Before fast-unsteady 0.6.0 it held every "
+    "result to 0.01, which is wrong for metres. Use harness/compare.py of 0.6.0 or newer."
+)
+
+
+def script_knows_si(script):
+    """Tell from its text, to save two long runs. run_harness checks the report itself."""
+    return "SI Units" in Path(script).read_text(encoding="utf-8", errors="replace")
+
+
+def _is_us(path):
+    with h5py.File(path, "r") as hdf:
+        units = np.ravel(hdf.attrs.get("Units System", ""))
+        return units.size == 1 and _text(units[0]) == "US Customary"
+
 
 def run_harness(
     script,
@@ -31,6 +48,7 @@ def run_harness(
     script = Path(script).resolve(strict=True)
     if not script.is_file():
         raise ValueError(f"Comparison script is not a file: {script}")
+    # The script picks the water surface limit itself: 0.01 ft, or 0.003 m in SI.
     # Safe: an argv list with no shell, run by this interpreter. The script
     # is a resolved, existing file; the other arguments are fixed flags,
     # numbers and paths the caller resolved.
@@ -47,11 +65,9 @@ def run_harness(
                 str(output),
                 "--label",
                 str(label),
-                "--wse-tol",
-                "0.01",
                 "--flow-rel-tol",
                 str(float(flow_tolerance)),
-                "--volume-tol",
+                "--volume-rel-tol",
                 str(float(volume_tolerance)),
             ],
             capture_output=True,
@@ -71,6 +87,8 @@ def run_harness(
     report = json.loads((output / "report.json").read_text(encoding="utf-8"))
     if report.get("schema") != "fast-unsteady-parity/v1":
         raise ValueError("Expected the fast-unsteady v1 comparison report")
+    if "units" not in report and not (_is_us(baseline) and _is_us(candidate)):
+        raise ValueError(US_ONLY_SCRIPT)
     return report
 
 
@@ -253,6 +271,28 @@ def statistical_floor(report, native_report, baseline, candidate, repeat):
     return failures
 
 
+def _steps(run):
+    """Say how unconverged 2D steps were taken, and with which options the engine ran."""
+    if "solve_seconds" not in run:  # Never started: these are only the options asked for.
+        return
+    options = run.get("engine_options") or {}
+    arguments = options.get("arguments") or []
+    if arguments:
+        yield f"- engine options {' '.join(arguments)}"
+    if options.get("follow_ras_exactly") and "--follow-ras-exactly" not in arguments:
+        yield (
+            "- exact steps were requested, but the solve command left out --follow-ras-exactly: "
+            "the engine's help does not name the option or could not be read"
+        )
+    engine = (run.get("solver_report") or {}).get("engine_report") or {}
+    if steps := engine.get("converged_steps"):
+        yield (
+            f"- steps kept as HEC-RAS keeps them {steps.get('follow_ras_exactly')}, "
+            f"steps repeated {steps.get('steps_redone')}, "
+            f"steps not converged {steps.get('steps_not_converged')}"
+        )
+
+
 def format_report(result, native_cores):
     lines = [
         f"# Engine comparison for plan {result.plan_number}",
@@ -284,6 +324,7 @@ def format_report(result, native_cores):
         ):
             if run.get(key) is not None:
                 lines.append(f"- {key.replace('_', ' ')} {run[key]}")
+        lines.extend(_steps(run))
     if result.failure:
         lines.extend(("", result.failure))
     if not result.comparison:
@@ -299,16 +340,17 @@ def format_report(result, native_cores):
         lines.extend(("", f"## {level.upper()} {status}", ""))
         lines.extend(f"- {reason}" for reason in check["reasons"])
     metrics = report["l2"]["metrics"]
+    units = {"length": "ft", "flow": "cfs", "volume": "acre-ft"} | report.get("units", {})
     lines.extend(
         (
             "",
             "## Engineering metrics",
             "",
-            f"- Maximum absolute WSE difference (ft) {metrics['wse']['max_abs']}",
-            f"- Maximum absolute flow difference (cfs) {metrics['flow']['max_abs']}",
+            f"- Maximum absolute WSE difference ({units['length']}) {metrics['wse']['max_abs']}",
+            f"- Maximum absolute flow difference ({units['flow']}) {metrics['flow']['max_abs']}",
             f"- Maximum relative flow difference {metrics['flow']['max_rel']}",
-            f"- Native volume error (acre-ft) {metrics['volume']['baseline_error_acre_ft']}",
-            f"- Rust volume error (acre-ft) {metrics['volume']['candidate_error_acre_ft']}",
+            f"- Native volume error ({units['volume']}) {metrics['volume']['baseline_error_acre_ft']}",
+            f"- Rust volume error ({units['volume']}) {metrics['volume']['candidate_error_acre_ft']}",
             "",
             "## Datasets",
             "",
@@ -329,4 +371,9 @@ def format_report(result, native_cores):
             "The comparator's original evidence is in [harness/report.md](harness/report.md).",
         )
     )
+    if units["length"] != "ft":
+        lines.append(
+            "Scripts up to 0.7.0 write ft and cfs beside some values there. The values are in "
+            f"{units['length']} and {units['flow']}."
+        )
     return "\n".join(lines) + "\n"
