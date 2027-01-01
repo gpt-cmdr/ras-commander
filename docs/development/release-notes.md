@@ -9,6 +9,14 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+- [`RasBreakout2D.preflight()`](../api/breakout-2d.md) blocks a source geometry
+  that contains an ordinary storage area. Before, it could report such a source
+  as ready, and the breakout geometry kept the storage area. The new check
+  `other_storage_areas_absent` names the areas it found. It also blocks a second
+  2D flow area that is in the geometry text but not in the geometry HDF.
+  `RasSubdomain` breakouts use the same preflight. If you made a breakout from a
+  source with storage areas, look for them in the breakout geometry.
+
 ### 0.130.0 — 2026-12-31
 
 - [Keep a stored 2D mesh](../user-guide/plan-execution.md#keep-a-stored-2d-mesh)

@@ -50,6 +50,7 @@ from .geom.GeomMesh import GeomMesh
 from .geom.GeomParser import GeomParser
 from .geom.GeomReferenceFeatures import GeomReferenceFeatures
 from .geom.GeomStorage import GeomStorage
+from .geom._node_delete import visible_records
 from .hdf.HdfBase import HdfBase
 from .hdf.HdfBndry import HdfBndry
 from .hdf.HdfMesh import HdfMesh
@@ -559,6 +560,7 @@ class RasBreakout2D:
             boundary_segments,
             feature_actions,
             mesh_area_count=len(mesh_areas),
+            storage_areas=_storage_area_inventory(source_geometry_path),
             containment_parent=containment_parent,
         )
         result = Breakout2DPreflight(
@@ -2031,6 +2033,7 @@ def _build_checks(
     feature_actions: gpd.GeoDataFrame,
     *,
     mesh_area_count: int,
+    storage_areas: list[tuple[str, bool]],
     containment_parent: BaseGeometry | None = None,
 ) -> pd.DataFrame:
     unsupported = {
@@ -2062,6 +2065,15 @@ def _build_checks(
         and plan.get("plan_type") == "unsteady_2d"
         and _bool_value(plan.get("plan_classification_valid"))
     )
+    # The HDF mesh inventory and the geom_df structure counts both omit
+    # ordinary storage areas, and the clone keeps every text block. Only the
+    # geometry text lists them all.
+    ordinary_storage_areas = [name for name, is_2d in storage_areas if not is_2d]
+    other_2d_flow_areas = [
+        name
+        for name, is_2d in storage_areas
+        if is_2d and name != str(spec.source_2d_area)
+    ]
     containment = parent if containment_parent is None else containment_parent
     buffered_parent = containment.buffer(float(spec.containment_tolerance))
     partition_length = float(
@@ -2083,6 +2095,16 @@ def _build_checks(
             int(mesh_area_count) == 1,
             "Initial breakout preparation requires exactly one 2D flow area",
             details={"mesh_area_count": int(mesh_area_count)},
+        ),
+        _check(
+            "other_storage_areas_absent",
+            not ordinary_storage_areas and not other_2d_flow_areas,
+            "Source geometry text must contain no storage area or 2D flow area "
+            "other than the selected one",
+            details={
+                "ordinary_storage_areas": ordinary_storage_areas,
+                "other_2d_flow_areas": other_2d_flow_areas,
+            },
         ),
         _check(
             "unsupported_structures_absent",
@@ -2174,6 +2196,21 @@ def _source_names(frame: Optional[gpd.GeoDataFrame], column: str) -> list[str]:
     if frame is None or frame.empty or column not in frame.columns:
         return []
     return frame[column].astype(str).tolist()
+
+
+def _storage_area_inventory(geometry_path: Path) -> list[tuple[str, bool]]:
+    """Return ``(name, is_2d)`` for every storage area block, in file order.
+
+    Description text is skipped. A description without its end marker raises
+    ``ValueError``.
+    """
+    with open(geometry_path, encoding="utf-8", errors="replace") as stream:
+        lines = visible_records(stream.readlines(), geometry_path)
+    blocks = [
+        GeomStorage._inspect_storage_area_block(block)
+        for _start, _end, block in GeomStorage._iter_storage_area_blocks(lines)
+    ]
+    return [(block["header"]["name"], block["is_2d"]) for block in blocks]
 
 
 def _base_cell_size(geometry_path: Path, mesh_name: str) -> float:
