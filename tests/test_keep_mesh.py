@@ -16,6 +16,7 @@ import pytest
 
 from ras_commander import GeomStorage, RasExamples, RasPreprocess, fast_hdf, init_ras_project
 from ras_commander._geometry_exclusion import GeometryExclusion, acquire_launch_gate
+from ras_commander.geom._mesh_lock import _matches_ring
 from ras_commander.geom._preprocess_contract import AREA, CELL_PRODUCTS, FACE_PRODUCTS
 from test_geom_preprocessor_contract import products
 from test_raspreprocess_gridded_precipitation import _seed_project
@@ -148,32 +149,157 @@ def test_accented_area_name(tmp_path, link):
 
 
 @pytest.mark.synthetic_hdf_layout
-@pytest.mark.parametrize("omitted", [False, True])
-def test_named_area_alongside_empty_area(tmp_path, omitted):
+@pytest.mark.parametrize("units", ["US Customary", "SI Units"])
+@pytest.mark.parametrize("delta,accepted", [
+    (1e-8, True), (9.99e-7, True), (1.001e-6, False), (1e-5, False), (0.01, False),
+])
+@pytest.mark.parametrize("outline", [False, True])
+def test_text_rounding(tmp_path, units, delta, accepted, outline):
+    geom, hdf = pair = _pair(tmp_path)
+    with h5py.File(hdf, "r+") as f:
+        f.attrs["Units System"] = np.bytes_(units)
+    value = 1.0 if outline else 0.2
+    geom.write_bytes(geom.read_bytes().replace(
+        f"{value:16}".encode(), f"{value + delta:16.10f}".encode(), 1,
+    ))
+    before = _bytes(pair)
+    if not accepted:
+        with pytest.raises(ValueError, match="Perimeter" if outline else "Computation points"):
+            GeomStorage.lock_2d_mesh(geom, "Synthetic")
+        assert _bytes(pair) == before
+        return
+    tables = _tables(hdf, AREA)
+    GeomStorage.lock_2d_mesh(geom, "Synthetic")
+    assert geom.read_bytes().replace(b"2D Locked=-1\r\n", b"") == before[0]
+    after = _tables(hdf, AREA)
+    for key in tables.keys() - {"Attributes"}:
+        np.testing.assert_array_equal(tables[key], after[key])
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_negative_eight_digit_coordinates_round_to_six_decimals(tmp_path):
+    geom, hdf = _pair(tmp_path)
+    offset = [-14_000_000.0000004, 0.]
+    with h5py.File(hdf, "r+") as f:
+        group = f[AREA]
+        for key in ("Cell Points", "Polygon Points"):
+            group[key][...] += offset
+        for name in ("Synthetic", "Second"):
+            for key in ("Cells Center Coordinate", "FacePoints Coordinate", "Perimeter"):
+                group[name][key][...] += offset
+    text = geom.read_bytes()
+    for x, y in ((0., 0.), (1., 0.), (1., 1.), (0.2, 0.2), (0.6, 0.6)):
+        text = text.replace(f"{x:16}{y:16}".encode(), f"{x + offset[0]:16.6f}{y:16}".encode())
+    geom.write_bytes(text)
+    GeomStorage.lock_2d_mesh(geom)
+
+
+@pytest.mark.parametrize("tail", [
+    [(2, 2), (2, 4), (4, 4), (4, 2), (2, 2), (0, 0), (-5, 0), (-5, -5), (0, 0)],
+    [(2, 2), (0, 0)],
+    [(np.nan, 2), (0, 0)],
+], ids=["figure-eight-with-hole", "cut-without-hole", "nan"])
+def test_invalid_outline(tail):
+    ring = np.array([(0., 0.), (10., 0.), (10., 10.), (0., 10.), (0., 0.), *tail])
+    other = ring.copy()
+    other[-3, 1] += 5e-7
+    assert not _matches_ring(other, ring) and not _matches_ring(ring, other)
+
+
+def test_outline_may_start_elsewhere_and_split_a_straight_edge():
+    ring = np.array([(0., 0.), (1., 0.), (1., 1.), (0., 0.)])
+    other = np.array([(1., 0.), (1., 1.), (0., 0.), (0.5, 0.), (1., 0.)])
+    assert _matches_ring(other, ring)
+
+
+def test_fixed_width_format_cannot_hide_large_rounding():
+    ring = np.array([(0., 0.), (1e10, 0.), (1., 1.), (0., 0.)])
+    native = ring.copy()
+    native[1, 0] += 1e-5
+    assert not _matches_ring(native, ring)
+
+
+def _empty_areas(tmp_path, empty, omitted=False):
     geom, hdf = _pair(tmp_path)
     lines = geom.read_bytes().splitlines(keepends=True)
-    index = next(i for i, line in enumerate(lines) if line.startswith(b"Storage Area 2D Points="))
-    lines[index:index + 2] = [b"Storage Area 2D Points= 0\r\n"]
+    name = None
+    for i, line in enumerate(lines):
+        if line.startswith(b"Storage Area="):
+            name = line.split(b"=")[1].split(b",")[0].decode()
+        elif line.startswith(b"Storage Area 2D Points=") and name in empty:
+            lines[i], lines[i + 1] = b"Storage Area 2D Points= 0\r\n", b""
     geom.write_bytes(b"".join(lines))
     with h5py.File(hdf, "r+") as f:
         f["Geometry"].attrs["Complete Geometry"] = b"False"
         c = f[AREA]
-        del c["Synthetic"]
+        names = ("Second", "Synthetic")
+        for name in empty:
+            del c[name]
+            c["Cell Info"][names.index(name), 1] = 0
+        c["Attributes"]["Cell Count"] = [0 if n in empty else 2 for n in names]
         if omitted:
+            keep = [n not in empty for n in names]
             for key in ("Attributes", "Cell Info", "Polygon Info"):
-                first = fast_hdf.read_typed(c[key])[:1]
+                remaining = fast_hdf.read_typed(c[key])[keep]
                 del c[key]
-                c[key] = first
-        else:
-            c["Attributes"]["Cell Count"] = [2, 0]
-            c["Cell Info"][1, 1] = 0
+                c[key] = remaining
+    return geom, hdf
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("omitted", [False, True])
+def test_named_area_alongside_empty_area(tmp_path, omitted):
+    geom, hdf = _empty_areas(tmp_path, ["Synthetic"], omitted)
     GeomStorage.lock_2d_mesh(geom, "Second")
     assert geom.read_bytes().count(b"2D Locked=-1") == 1
     assert _tables(hdf, AREA)["Attributes"]["Locked"].tolist() == ([1] if omitted else [1, 0])
     original = _bytes((geom, hdf))
+    with pytest.raises(ValueError, match="No .*mesh"):
+        GeomStorage.lock_2d_mesh(geom, "Synthetic")
+    GeomStorage.lock_2d_mesh(geom)
+    assert _bytes((geom, hdf)) == original
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("empty", ["Synthetic", "Second"])
+@pytest.mark.parametrize("omitted", [False, True])
+def test_lock_skips_empty_area(tmp_path, caplog, empty, omitted):
+    geom, hdf = _empty_areas(tmp_path, [empty], omitted)
+    before = geom.read_bytes()
+    GeomStorage.lock_2d_mesh(geom)
+    assert empty in caplog.text
+    key = b"Storage Area Is2D=-1\r\nStorage Area 2D Points= 2"
+    assert geom.read_bytes() == before.replace(key, key.replace(b"\r\n", b"\r\n2D Locked=-1\r\n"))
+    flags = [1] if omitted else [int(n != empty) for n in ("Second", "Synthetic")]
+    assert _tables(hdf, AREA)["Attributes"]["Locked"].tolist() == flags
+
+
+@pytest.mark.synthetic_hdf_layout
+def test_no_mesh_to_lock(tmp_path):
+    pair = _empty_areas(tmp_path, ["Synthetic", "Second"])
+    original = _bytes(pair)
+    with pytest.raises(ValueError, match="No .*mesh"):
+        GeomStorage.lock_2d_mesh(pair[0])
+    assert _bytes(pair) == original
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("source", ["text", "Attributes", "Cell Info"])
+def test_conflicting_counts_do_not_skip_an_area(tmp_path, source):
+    geom, hdf = pair = _empty_areas(tmp_path, ["Synthetic"])
+    if source == "text":
+        geom.write_bytes(geom.read_bytes().replace(b"2D Points= 0", b"2D Points= 1"))
+    else:
+        with h5py.File(hdf, "r+") as f:
+            if source == "Attributes":
+                f[AREA + "/Attributes"]["Cell Count"] = [2, 1]
+            else:
+                f[AREA + "/Cell Info"][1, 1] = 1
+    before = _bytes(pair)
     with pytest.raises(ValueError):
         GeomStorage.lock_2d_mesh(geom)
-    assert _bytes((geom, hdf)) == original
+    assert _bytes(pair) == before
+    GeomStorage.lock_2d_mesh(geom, "Second")
 
 
 @pytest.mark.synthetic_hdf_layout
@@ -186,7 +312,8 @@ def test_named_area_alongside_empty_area(tmp_path, omitted):
     ("text", "Computation points"), ("ring", "Perimeter"), ("polygon", "Perimeter"),
     ("outside", "outside"), ("columns", "Incomplete"), ("duplicate", "Duplicate"),
     ("flag_type", "Attributes"), ("external", "local"),
-    ("areas", "different 2D"), ("empty", "matching 2D"),
+    ("areas", "different 2D"), ("extra", "different 2D"), ("empty", "matching 2D"), ("point_count", "Cell count"),
+    ("short_points", "Computation points"), ("missing_row", "different 2D"),
 ])
 def test_refusals_preserve_both_files(tmp_path, case, message):
     geom, hdf = pair = _pair(tmp_path)
@@ -229,8 +356,19 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
             del a["Cells Minimum Elevation"]
         elif case == "count":
             c["Cell Info"][1, 1] = 1
-        elif case == "areas":
-            c["Attributes"]["Name"] = [b"Second", b"Second"]
+        elif case == "point_count":
+            geom.write_bytes(geom.read_bytes().replace(b"2D Points= 2", b"2D Points= 1", 1))
+        elif case == "short_points":
+            c["Cell Info"][1, 0] = 3
+            geom.write_bytes(geom.read_bytes().replace(b"0.2", b"0.6", 2))
+        elif case in ("missing_row", "areas", "extra"):
+            rows = fast_hdf.read_typed(c["Attributes"])
+            del c["Attributes"]
+            extra = rows[:1].copy()
+            if case == "extra":
+                extra["Name"] = b"Extra"
+            c["Attributes"] = rows[:1] if case == "missing_row" else np.append(rows, extra)
+            names = "Second"
         elif case == "seed":
             c["Cell Points"][3, 0] = 0.61
         elif case == "center":
@@ -256,6 +394,8 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
         GeomStorage.lock_2d_mesh(geom, names)
     assert _bytes(pair) == original
     assert not list(tmp_path.glob("*.bak"))
+    if case == "missing":
+        assert not list(tmp_path.glob("*.lock"))
 
 
 @pytest.mark.parametrize("relative", ["missing.g03", "absent/missing.g03"])
@@ -266,27 +406,33 @@ def test_missing_geometry_creates_no_lock(tmp_path, relative):
 
 
 @pytest.mark.synthetic_hdf_layout
-@pytest.mark.parametrize("failure", ["hdf", "backup"])
-def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure,initial,undo,expected", [
+    ("hdf", PermissionError, PermissionError, OSError),
+    ("backup", PermissionError, PermissionError, OSError),
+    ("hdf", KeyboardInterrupt, KeyboardInterrupt, KeyboardInterrupt),
+    ("hdf", KeyboardInterrupt, PermissionError, KeyboardInterrupt),
+    ("hdf", PermissionError, SystemExit, SystemExit),
+])
+def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure, initial, undo, expected):
     geom, hdf = pair = _pair(tmp_path)
     original = _bytes(pair)
     replace = os.replace
-    first = PermissionError(f"busy {failure}")
+    first = initial(f"busy {failure}")
 
     def fail_publish(src, dst):
         raise first
 
     def fail_twice(src, dst):
-        if failure == "hdf" and dst == hdf:
+        if failure != "backup" and dst == hdf:
             raise first
         if dst == geom and geom.read_bytes() != original[0]:
-            raise PermissionError("busy text")
+            raise undo("busy text")
         replace(src, dst)
 
     monkeypatch.setattr(os, "replace", fail_twice)
     if failure == "backup":
         monkeypatch.setattr(Path, "rename", fail_publish)
-    with pytest.raises(OSError, match="busy text") as error:
+    with pytest.raises(expected, match="busy text") as error:
         GeomStorage.lock_2d_mesh(geom)
     backup, = tmp_path.glob("*.tmp/originals")
     assert str(backup) in str(error.value)

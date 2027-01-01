@@ -2,7 +2,6 @@
 
 import os
 import shutil
-from pathlib import Path
 from uuid import uuid4
 
 import h5py
@@ -13,8 +12,8 @@ from .._ras_text import _mark_descriptions, _split_ras_records
 from ..fast_hdf import backend_scope, native_required, read_attr, read_typed, release_native_sessions
 from ..LoggingConfig import get_logger
 from ._preprocess_contract import (
-    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _centers_bind_seeds, _mesh_binding_issues,
-    _perimeter_serialization_matches, _topology_issues,
+    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _TEXT_TOLERANCE, _mesh_binding_issues,
+    _perimeter_serialization_matches, _points_match, _topology_issues,
 )
 from .GeomStorage import GeomStorage
 
@@ -31,19 +30,20 @@ def _decode(value):
 
 
 def _matches_ring(native, ring):
-    if _perimeter_serialization_matches(native, ring):
-        return True
-    # A keyhole traces both sides of a cut to a hole, so it is not a simple polygon.
     import shapely
 
-    if native.shape != ring.shape or not np.isfinite([native, ring]).all():
+    if _perimeter_serialization_matches(native, ring, max_rounding=_TEXT_TOLERANCE):
+        return True
+    if not (_points_match(native, ring) or _points_match(native[::-1], ring)):
         return False
-    domain = shapely.build_area(shapely.node(shapely.LineString(ring)))
-    if not any(part.interiors for part in shapely.get_parts(domain)):
-        return False
-    write = GeomStorage._format_surface_line_lines
-    authored = write(ring.tolist())
-    return authored == write(native.tolist()) or authored == write(native[::-1].tolist())
+    for outline in (native, ring):
+        if shapely.Polygon(outline).is_valid:
+            continue
+        # A keyhole traces both sides of a cut to a hole in a single polygon.
+        domain = shapely.build_area(shapely.node(shapely.LineString(outline)))
+        if not isinstance(domain, shapely.Polygon) or not domain.interiors:
+            return False
+    return True
 
 
 def _check_area(group, area, index, row, block, info):
@@ -78,7 +78,7 @@ def _check_area(group, area, index, row, block, info):
         raise ValueError(f"Cell count differs for {name}")
     points, _ = GeomStorage._read_2d_text_coordinates(block, pos + 1, count, name)
     seeds = read_typed(group["Cell Points"], slice(int(start), int(start) + count))
-    if not _centers_bind_seeds(seeds, np.asarray(points)):
+    if not _points_match(seeds, np.asarray(points)):
         raise ValueError(f"Computation points differ from the stored mesh for {name}")
 
     ring = np.asarray(GeomStorage._parse_surface_line_coords(block, info))
@@ -88,7 +88,7 @@ def _check_area(group, area, index, row, block, info):
     if (start < 0 or len(ring) != int(block[info["surface_line_idx"]].split("=")[1])
             or not _matches_ring(polygon, ring) or not _matches_ring(perimeter, ring)):
         raise ValueError(f"Perimeter differs from the stored mesh for {name}")
-    issues = _mesh_binding_issues(area, seeds, perimeter)
+    issues = _mesh_binding_issues(area, seeds, perimeter, locked=info["settings"]["locked"])
     if issues:
         raise ValueError(f"Invalid mesh for {name}: {issues[0]}")
     stamp = info["points_time_idx"]
@@ -124,20 +124,31 @@ def _prepare(hdf, lines, names):
     if table.ndim != 1 or ("Locked" in (table.dtype.names or ()) and table.dtype["Locked"] != "u1"):
         raise ValueError("Invalid 2D flow area Attributes table")
     rows = read_typed(table)
-    labels = [_decode(n).strip() for n in rows["Name"]]
-    # HEC-RAS can omit an empty area from the collection.
-    missing = areas.keys() - set(labels)
-    for name in missing - targets:
-        _, block, info = areas[name]
-        pos = info["points_idx"]
-        if pos is None or int(block[pos].split("=")[1]) == 0:
-            missing.remove(name)
-    if missing or len(set(labels)) != len(labels) or set(labels) - areas.keys():
+    labels = {_decode(n).strip(): i for i, n in enumerate(rows["Name"])}
+    if len(labels) != len(rows) or labels.keys() - areas.keys():
         raise ValueError("Geometry HDF and text have different 2D flow areas")
+    # HEC-RAS can omit an empty area or keep a zero-cell row.
+    for name, (_, block, info) in areas.items():
+        if name in labels and name not in targets:
+            continue
+        pos = info["points_idx"]
+        if pos is not None and int(block[pos].split("=")[1]) != 0:
+            if name not in labels:
+                raise ValueError("Geometry HDF and text have different 2D flow areas")
+            continue
+        if name in labels:
+            index = labels[name]
+            if rows[index]["Cell Count"] or read_typed(group["Cell Info"], (index, 1)):
+                raise ValueError(f"Cell count differs for {name}")
+        if name in targets:
+            logger.warning("Leaving 2D flow area %s unchanged because it has no cells.", name)
+            targets.remove(name)
+    if not targets:
+        raise ValueError("No selected 2D flow area has a mesh to lock")
     indexes = []
     for name in sorted(targets, key=lambda n: areas[n][0], reverse=True):
         start, block, info = areas[name]
-        index = labels.index(name)
+        index = labels[name]
         # Older HDFs can use a CP1252 byte string for the group link.
         area = group[name] if name in group else group[bytes(rows[index]["Name"]).strip()]
         legacy = isinstance(area.name, bytes) and not native_required()
@@ -188,19 +199,19 @@ def _set_flags(path, rows, indexes):
 
 def lock_mesh(geom, names):
     geom.stat()  # Fail before creating a lock file. Recheck under the lock below.
+    hdf = geom.with_name(geom.name + ".hdf")
+    if not hdf.is_file():
+        raise FileNotFoundError(f"Missing geometry HDF: {hdf}")
     try:
         with GeometryExclusion(geom.parent, geom.stem, geom.suffix[1:], owner="GeomStorage.lock_2d_mesh"):
-            return _lock_mesh(geom, names)
+            return _lock_mesh(geom, hdf, names)
     except GeometryExclusionUnavailableError as exc:
         if isinstance(exc.__cause__, PermissionError):
             raise PermissionError(str(exc)) from exc
         raise OSError(str(exc)) from exc
 
 
-def _lock_mesh(geom, names):
-    hdf = geom.with_name(geom.name + ".hdf")
-    if not hdf.is_file():
-        raise FileNotFoundError(f"Missing geometry HDF: {hdf}")
+def _lock_mesh(geom, hdf, names):
     before = [p.stat() for p in (geom, hdf)]
     original = geom.read_bytes()
     text = _decode(original)
@@ -254,8 +265,9 @@ def _lock_mesh(geom, names):
                 # Keep the pair together until the last restore can move its original.
                 os.replace(shutil.copy2(src, tmp) if len(replaced) > 1 else src, dest)
                 replaced.pop()
-        except OSError as undo:
-            raise OSError(f"{error}. Rollback failed: {undo}. Originals saved in {backup}") from error
+        except BaseException as undo:
+            kind = next((type(e) for e in (undo, error) if not isinstance(e, Exception)), OSError)
+            raise kind(f"{error}. Rollback failed: {undo}. Originals saved in {backup}") from error
         raise
     finally:
         if not replaced:

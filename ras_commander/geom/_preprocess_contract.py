@@ -19,6 +19,9 @@ from ._breakline_controls import _protection_radius_flag
 from ..fast_hdf import read_attr, read_typed
 
 AREA = "Geometry/2D Flow Areas"
+# A signed eight-digit coordinate fits six decimals in 16 columns.
+# Even near zero in an SI flume, one micrometer is negligible compared with cell spacing.
+_TEXT_TOLERANCE = 1e-6
 CALIBRATION = "Geometry/Land Cover (Manning's n)/Calibration Table"
 CELL_PRODUCTS = (
     "Cells Center Manning's n",
@@ -563,6 +566,7 @@ def snapshot(
         if name not in two_d:
             continue
         info = GeomStorage._inspect_storage_area_block(block)
+        result["areas"][name]["locked"] = info["settings"]["locked"]
         count = result["areas"][name]["seed_count"]
         if info["points_idx"] is None or count is None:
             raise ValueError(
@@ -630,11 +634,11 @@ def snapshot(
         # An exact-topology mesh can retain more coordinate digits than a
         # 16-character text field. Bind that native ring only when its canonical
         # fixed-width serialization is exactly the current authored polygon.
-        # Keep the full array as an immutable input, never as a relaxed tolerance.
+        # A subsequent rewrite must still serialize to that same polygon.
         for name, ring in result["perimeters"].items():
             area = hdf.get(f"{AREA}/{name}")
             if area is not None and "Perimeter" in area:
-                native = area["Perimeter"][()]
+                native = read_typed(area["Perimeter"])
                 if _perimeter_serialization_matches(native, ring):
                     result["native_perimeters"][name] = native
         bc_path = "Geometry/Boundary Condition Lines"
@@ -982,7 +986,16 @@ def _topology_issues(area: h5py.Group) -> list[str]:
     return issues
 
 
-def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -> bool:
+def _points_match(native: np.ndarray, text: np.ndarray) -> bool:
+    return bool(
+        native.shape == text.shape and np.isfinite(native).all()
+        and np.all(np.abs(native - text) <= _TEXT_TOLERANCE)
+    )
+
+
+def _perimeter_serialization_matches(
+    native: np.ndarray, authored: np.ndarray, *, max_rounding: float | None = None
+) -> bool:
     """Prove polygon identity after the existing fixed-width perimeter writer."""
     import shapely
 
@@ -1002,6 +1015,8 @@ def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -
     serialized = np.asarray(
         [value for line in lines for value in GeomParser.parse_fixed_width(line, 16)]
     ).reshape(-1, 2)
+    if max_rounding is not None and np.any(np.abs(serialized - native) > max_rounding):
+        return False
     origin = authored[0]
     left, right = (
         shapely.Polygon(serialized - origin),
@@ -1016,13 +1031,12 @@ def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -
 # ``Cell Points`` they were generated from by one float64 ULP at the area's
 # coordinate magnitude. Observed in the public Weise_2D example (SI flume,
 # coordinates 0-16.45 m): 1,977 of 2,702 centers in the HEC-RAS 6.6 file and
-# 1,963 in a HEC-RAS 7.0.1 regeneration, max |difference| 3.55e-15 m. Larger
-# differences still fail, so a moved or substituted seed is still detected.
+# 1,963 in a HEC-RAS 7.0.1 regeneration, max |difference| 3.55e-15 m.
 _CENTER_BINDING_ULPS = 2
 
 
-def _centers_bind_seeds(centers: np.ndarray, seeds: np.ndarray) -> bool:
-    """True when interior centers equal native seeds up to the ULP allowance.
+def _centers_bind_seeds(centers: np.ndarray, seeds: np.ndarray, *, locked: bool = False) -> bool:
+    """Compare centers with native seeds, allowing text rounding for locked meshes.
 
     The allowance is absolute, measured at the largest coordinate magnitude of
     the seeds (at least 1.0 CRS unit), not per element: a 1-ULP rounding of a
@@ -1036,17 +1050,19 @@ def _centers_bind_seeds(centers: np.ndarray, seeds: np.ndarray) -> bool:
         return False
     magnitude = max(1.0, float(np.max(np.abs(seeds))) if seeds.size else 1.0)
     tolerance = _CENTER_BINDING_ULPS * np.spacing(magnitude)
+    if locked:
+        # HEC-RAS can rewrite Cell Points from text while retaining the stored centers.
+        tolerance = max(tolerance, _TEXT_TOLERANCE)
     return bool(np.max(np.abs(centers - seeds)) <= tolerance)
 
 
 def _mesh_binding_issues(
-    area: h5py.Group, seeds: np.ndarray, ring: np.ndarray
+    area: h5py.Group, seeds: np.ndarray, ring: np.ndarray, *, locked: bool = False
 ) -> list[str]:
     """Bind native float64 coordinates to current text in its CRS and units.
 
-    Interior rows match current native computation points within
-    ``_CENTER_BINDING_ULPS`` float64 ULPs at the area's coordinate magnitude
-    (see ``_centers_bind_seeds``). The caller
+    Interior rows match current native computation points within the
+    allowance for regenerated or locked centers (see ``_centers_bind_seeds``). The caller
     validates that regenerated seed mirror against current text at one float64
     ULP for native decimal parsing; no incoming parent mirror is used.
     Remaining rows are native
@@ -1064,7 +1080,7 @@ def _mesh_binding_issues(
     points = read_typed(area["FacePoints Coordinate"])
     if any(v.dtype.kind != "f" or v.dtype.itemsize != 8 for v in (centers, points)):
         return ["mesh coordinates: unsupported native coordinate precision"]
-    if not _centers_bind_seeds(centers[: len(seeds)], seeds):
+    if not _centers_bind_seeds(centers[: len(seeds)], seeds, locked=locked):
         issues.append(
             "Cells Center Coordinate: interior centers differ from authored computation points"
         )
@@ -1085,6 +1101,8 @@ def _mesh_binding_issues(
     ):
         return issues + ["FacePoints Coordinate: invalid authored perimeter"]
     tolerance = 8 * np.spacing(max(1.0, float(np.max(np.abs(ring)))))
+    if locked:
+        tolerance = max(tolerance, _TEXT_TOLERANCE)
     origin = ring[0].copy()
     ring = ring - origin
     points = points - origin
@@ -1428,20 +1446,27 @@ def validate(
                 ring = expected["perimeters"][name]
                 if name in expected.get("native_perimeters", {}):
                     native_ring = expected["native_perimeters"][name]
-                    if "Perimeter" not in hdf[path] or not np.array_equal(
-                        hdf[path]["Perimeter"][()], native_ring
+                    perimeter = hdf[path].get("Perimeter")
+                    current = read_typed(perimeter) if perimeter is not None else None
+                    if np.array_equal(current, native_ring):
+                        ring = native_ring
+                    elif (
+                        current is not None
+                        and (_points_match(current, native_ring) or _points_match(current[::-1], native_ring))
+                        and _perimeter_serialization_matches(current, ring, max_rounding=_TEXT_TOLERANCE)
                     ):
+                        ring = current
+                    else:
                         changed.append(
                             f"{path}/Perimeter: bound native perimeter changed"
                         )
-                    else:
-                        ring = native_ring
                 missing.extend(
                     f"{path}/{issue}"
                     for issue in _mesh_binding_issues(
                         hdf[path],
                         current_seeds,
                         ring,
+                        locked=source.get("locked", False),
                     )
                 )
             for product in FACE_PRODUCTS[2:]:

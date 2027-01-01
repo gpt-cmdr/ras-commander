@@ -432,9 +432,10 @@ def test_native_perimeter_requires_exact_fixed_width_serialization(reverse):
 
 
 @pytest.mark.synthetic_hdf_layout
-def test_bound_native_perimeter_must_remain_exactly_unchanged(tmp_path):
+@pytest.mark.parametrize("edit", ["move", "drop", "reorder"])
+def test_bound_native_perimeter_refuses_vertex_edits(tmp_path, edit):
     text, path, expected = fixture(tmp_path)
-    ring = expected["perimeters"]["Synthetic"].copy()
+    ring = np.insert(expected["perimeters"]["Synthetic"], 1, [0.5, 0.], axis=0)
     expected["native_perimeters"] = {"Synthetic": ring}
     with h5py.File(path, "r+") as h:
         h[f"{AREA}/Synthetic"].create_dataset("Perimeter", data=ring)
@@ -445,10 +446,102 @@ def test_bound_native_perimeter_must_remain_exactly_unchanged(tmp_path):
         == "exact_fixed_width_serialization"
     )
     with h5py.File(path, "r+") as h:
-        ds = h[f"{AREA}/Synthetic/Perimeter"]
-        ds[1, 0] += 1e-9
+        area = h[f"{AREA}/Synthetic"]
+        if edit == "move":
+            area["Perimeter"][2, 0] += 1e-9
+        elif edit == "drop":
+            del area["Perimeter"]
+            area["Perimeter"] = np.delete(ring, 1, axis=0)
+        else:
+            area["Perimeter"][...] = ring[[0, 2, 1, 3, 4]]
     changed, _, _ = validate(text, path, expected, time.time() - 1)
     assert any("bound native perimeter changed" in issue for issue in changed)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("rewrite", [False, True], ids=["stored-ring", "rewritten-ring"])
+def test_locked_faces_allow_inward_text_rounding(tmp_path, rewrite):
+    from ras_commander import GeomStorage
+
+    text, path, original = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf["Geometry"].attrs["Title"] = b"Synthetic"
+        hdf[f"{AREA}/Synthetic/Perimeter"] = original["perimeters"]["Synthetic"]
+    # Move the bottom right corner inward by half a millionth of a model unit.
+    text.write_text(text.read_text().replace(f"{1.:16.6f}", f"{1. - 5e-7:16.7f}", 1))
+    unlocked = snapshot(text, path)
+    changed, missing, _ = validate(text, path, unlocked, time.time() - 1)
+    assert not changed and any("face segments outside" in issue for issue in missing)
+
+    GeomStorage.lock_2d_mesh(text)
+    expected = snapshot(text, path)
+    assert "Synthetic" not in expected["native_perimeters"]
+    ring = expected["perimeters"]["Synthetic"]
+    if rewrite:
+        with h5py.File(path, "r+") as hdf:
+            hdf[f"{AREA}/Synthetic/Perimeter"][...] = ring
+    assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
+
+    with h5py.File(path, "r+") as hdf:
+        hdf[f"{AREA}/Synthetic/FacePoints Coordinate"][3] = ring[1] + [1e-5, 0.]
+    changed, missing, _ = validate(text, path, expected, time.time() - 1)
+    assert not changed and any("points outside" in issue for issue in missing)
+
+
+@pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("locked", [True, False], ids=["stored-centers", "rewritten-ring"])
+def test_readiness_after_fixed_width_rewrite(tmp_path, locked):
+    from ras_commander import GeomStorage
+
+    text, path, _ = fixture(tmp_path)
+    offset = np.array([1_000_000., 7_860_000.])
+    with h5py.File(path, "r+") as hdf:
+        group = hdf[AREA]
+        area = group["Synthetic"]
+        ring = group["Polygon Points"][()] + offset
+        seeds = group["Cell Points"][()] + offset
+        ring[1, 0] += 4.7e-9
+        seeds[0, 0] += 4.9e-9
+        write = GeomStorage._format_surface_line_lines
+        text.write_text(
+            "Geom Title=Synthetic\nStorage Area=Synthetic,0,0\nStorage Area Surface Line= 4\n"
+            + "".join(write(ring.tolist())) + "Storage Area Is2D=-1\n"
+            + ("2D Locked=-1\n" if locked else "")
+            + "Storage Area 2D Points= 2\n" + "".join(write(seeds.tolist()))
+        )
+        area["Perimeter"] = ring[::-1]
+        area["FacePoints Coordinate"][...] += offset
+        area["Cells Center Coordinate"][...] += offset
+        area["Cells Center Coordinate"][:2] = seeds
+        group["Cell Points"][...] = seeds
+        group["Polygon Points"][...] = ring.round(8)
+    expected = snapshot(text, path)
+    assert "Synthetic" in expected["native_perimeters"]
+    with h5py.File(path, "r+") as hdf:
+        group = hdf[AREA]
+        area = group["Synthetic"]
+        group["Cell Points"][...] = expected["seed_points"]["Synthetic"]
+        if not locked:
+            area["Cells Center Coordinate"][:2] = expected["seed_points"]["Synthetic"]
+            area["Perimeter"][...] = expected["perimeters"]["Synthetic"]
+    assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
+    if not locked:
+        with h5py.File(path, "r+") as hdf:
+            hdf[f"{AREA}/Synthetic/FacePoints Coordinate"][3] = offset + [0.2, 0.8]
+        changed, missing, _ = validate(text, path, expected, time.time() - 1)
+        assert not changed and any("points outside" in issue for issue in missing)
+    with h5py.File(path, "r+") as hdf:
+        area = hdf[f"{AREA}/Synthetic"]
+        if locked:
+            area["Cells Center Coordinate"][0, 0] += 1e-5
+        else:
+            area["FacePoints Coordinate"][3] = offset + [0.5, 0.25]
+            area["Perimeter"][1, 0] += 1e-5
+    changed, missing, _ = validate(text, path, expected, time.time() - 1)
+    if locked:
+        assert any("interior centers differ" in issue for issue in missing)
+    else:
+        assert any("bound native perimeter changed" in issue for issue in changed)
 
 
 def fixture(tmp_path):

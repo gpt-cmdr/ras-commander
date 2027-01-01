@@ -41,7 +41,7 @@ result = RasPreprocess.preprocess_plan("03", ras_object=project, keep_mesh=True)
 print(result.mesh_locked, result.success, result.error)
 ```
 
-`keep_mesh=True` locks every 2D flow area **in place** before launch.
+`keep_mesh=True` locks each stored 2D mesh **in place** before launch.
 It sets `2D Locked=-1` in the geometry text and `Locked=1` in the
 geometry HDF. The lock persists for other plans sharing this geometry,
 even if preprocessing fails. To undo the edit, restore both original
@@ -52,10 +52,20 @@ To lock just one area before a separate `RasCmdr.compute_plan()` call,
 import `GeomStorage` from `ras_commander` and call
 `GeomStorage.lock_2d_mesh("models/Muncie/Muncie.g02", "2D Interior Area")`.
 Pass a list of names for several areas or omit the second argument for all.
+The helper logs the names of areas without cells and leaves them unchanged.
+It raises `ValueError` if none of the selected areas has a mesh. HEC-RAS
+preprocessing with an empty, unlocked area alongside a locked mesh remains
+unverified.
 
 The helper checks the geometry title and area names, then checks the
 topology, computation points, cell centers and perimeter of each selected
-mesh. Copying or extracting the project can change file timestamps.
+mesh. Corresponding computation point and perimeter coordinates can differ
+by up to `1e-6` model units between the text and HDF. The helper preserves
+the coordinates in both files. With an exact fixed-width match, a simple
+perimeter can start at a different vertex or include an extra point on a
+straight edge.
+
+Copying or extracting the project can change file timestamps.
 The helper ignores those timestamps and warns if the points and perimeter
 date differs from the mesh's `Data Date`. If a required check fails, both
 files stay unchanged and `preprocess_plan()` returns an error before launch.
