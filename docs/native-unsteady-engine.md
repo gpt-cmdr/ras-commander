@@ -117,7 +117,8 @@ on NVIDIA A10 and A100 GPUs.
   90 hours for HEC-RAS, based on four storms. We did not compare each storm's results
   with HEC-RAS.
 
-See the [full benchmarks](fast-unsteady-benchmarks.md) for every plan, costs and methods.
+See the [full benchmarks](fast-unsteady-benchmarks.md) for every plan, costs and methods, and the
+[earlier thread-scaling test](fast-unsteady-benchmarks.md#unsteady-thread-scaling).
 
 ## Known differences from HEC-RAS {#unsteady-known-differences}
 

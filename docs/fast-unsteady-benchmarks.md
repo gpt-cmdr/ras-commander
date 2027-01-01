@@ -19,7 +19,8 @@ Times are for the whole run in seconds, including startup and output. HEC-RAS an
 eight cores. Parentheses show speed relative to HEC-RAS, where values below 1× are slower.
 DW is diffusion wave and SWE is shallow water.
 
-**Mesh size decides whether a GPU helps.** In these tests, GPUs were slower than HEC-RAS or
+**Larger meshes tended to gain more from a GPU**, though results also varied by plan and
+equation set. In these tests, GPUs were slower than HEC-RAS or
 only modestly faster on most models below about 50,000 cells. From about 138,000 cells up, they were
 4.8 to 17 times faster on the plans that met the stage tolerance.
 
