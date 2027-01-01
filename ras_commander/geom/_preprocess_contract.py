@@ -1101,6 +1101,8 @@ def _mesh_binding_issues(
     ):
         return issues + ["FacePoints Coordinate: invalid authored perimeter"]
     tolerance = 8 * np.spacing(max(1.0, float(np.max(np.abs(ring)))))
+    if locked:
+        tolerance = max(tolerance, _TEXT_TOLERANCE)
     origin = ring[0].copy()
     ring = ring - origin
     points = points - origin

@@ -459,6 +459,36 @@ def test_bound_native_perimeter_refuses_vertex_edits(tmp_path, edit):
 
 
 @pytest.mark.synthetic_hdf_layout
+@pytest.mark.parametrize("rewrite", [False, True], ids=["stored-ring", "rewritten-ring"])
+def test_locked_faces_allow_inward_text_rounding(tmp_path, rewrite):
+    from ras_commander import GeomStorage
+
+    text, path, original = fixture(tmp_path)
+    with h5py.File(path, "r+") as hdf:
+        hdf["Geometry"].attrs["Title"] = b"Synthetic"
+        hdf[f"{AREA}/Synthetic/Perimeter"] = original["perimeters"]["Synthetic"]
+    # Move the bottom right corner inward by half a millionth of a model unit.
+    text.write_text(text.read_text().replace(f"{1.:16.6f}", f"{1. - 5e-7:16.7f}", 1))
+    unlocked = snapshot(text, path)
+    changed, missing, _ = validate(text, path, unlocked, time.time() - 1)
+    assert not changed and any("face segments outside" in issue for issue in missing)
+
+    GeomStorage.lock_2d_mesh(text)
+    expected = snapshot(text, path)
+    assert "Synthetic" not in expected["native_perimeters"]
+    ring = expected["perimeters"]["Synthetic"]
+    if rewrite:
+        with h5py.File(path, "r+") as hdf:
+            hdf[f"{AREA}/Synthetic/Perimeter"][...] = ring
+    assert validate(text, path, expected, time.time() - 1)[:2] == ([], [])
+
+    with h5py.File(path, "r+") as hdf:
+        hdf[f"{AREA}/Synthetic/FacePoints Coordinate"][3] = ring[1] + [1e-5, 0.]
+    changed, missing, _ = validate(text, path, expected, time.time() - 1)
+    assert not changed and any("points outside" in issue for issue in missing)
+
+
+@pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("locked", [True, False], ids=["stored-centers", "rewritten-ring"])
 def test_readiness_after_fixed_width_rewrite(tmp_path, locked):
     from ras_commander import GeomStorage
