@@ -611,7 +611,7 @@
     }
   },
   "explicit": {
-    "scope": "Experimental, non-regulatory, hydraulically ungraded on large windows. Official HEC-RAS 2025 timing deferred pending cloud Windows GPU credentials.",
+    "scope": "Experimental, non-regulatory, hydraulically ungraded on large windows. No timing comparison with HEC-RAS 2025 has been made.",
     "nominal_mps": "Sum of total cells times accepted global steps per area / solve_s / 1e6",
     "rates": {
       "tuolumne_25k": {
@@ -730,16 +730,6 @@
     "bitwise": {
       "cpu_gpu": "16/16",
       "gpu_gpu": "11/11"
-    },
-    "cross_physics": {
-      "cummins_151m": {
-        "wall": 23.05799241403892,
-        "loop": 39.643973012020716
-      },
-      "midg02_508k_rain": {
-        "wall": 4.638588318101981,
-        "loop": 4.733907107794824
-      }
     }
   }
 }

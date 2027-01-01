@@ -98,6 +98,7 @@ plugins:
           - native-preprocess-engine.md
           - native-precompute-engine.md
           - native-unsteady-engine.md
+          - fast-unsteady-benchmarks.md
           - user-guide/2d-profile-and-reference-workflows.md
           - user-guide/geometry-operations.md
           - user-guide/experimental-rust-geometry-preprocessing.md
@@ -275,6 +276,7 @@ nav:
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-precompute
     - Unsteady Engine (fast-unsteady, experimental):
       - Guide & L1/L2 Harness: native-unsteady-engine.md
+      - Benchmarks: fast-unsteady-benchmarks.md
       - Compare Native vs. Rust (RasValidate): https://rascommander.info/ras/user-guide/plan-execution/#compare-a-plan-with-the-rust-unsteady-engine
       - Developer Documentation: https://rascommander.info/fastunsteady/
       - Source (GitHub): https://github.com/gpt-cmdr/ras-commander-fast-unsteady

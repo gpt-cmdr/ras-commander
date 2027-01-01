@@ -158,7 +158,7 @@ def campaign(data):
     return result
 
 
-def explicit(data, plans):
+def explicit(data):
     """Sum the area products before dividing by process solve time."""
     rates = {}
     for key in LTS:
@@ -178,15 +178,11 @@ def explicit(data, plans):
     pairs = data["mode2_pairs"]
     matches = {name: wins([r["bitwise_match"] == "True" for r in pairs if r["compared"] == target])
                for name, target in [("cpu_gpu", "a10_gpu"), ("gpu_gpu", "a100_gpu")]}
-    cross = {}
-    for model, case in [("cummins_151m", "cum-swe-2s-10m"), ("midg02_508k_rain", "mid-swe-2s-36m")]:
-        ref, run = plans[case]["runs"]["native"], rates[model]["a100"]
-        cross[model] = {"wall": ref["wall_s"] / run["wall_s"], "loop": ref["loop_s"] / run["solve_s"]}
     return {
         "scope": "Experimental, non-regulatory, hydraulically ungraded on large windows. "
-                 "Official HEC-RAS 2025 timing deferred pending cloud Windows GPU credentials.",
+                 "No timing comparison with HEC-RAS 2025 has been made.",
         "nominal_mps": "Sum of total cells times accepted global steps per area / solve_s / 1e6",
-        "rates": rates, "bitwise": matches, "cross_physics": cross,
+        "rates": rates, "bitwise": matches,
     }
 
 
@@ -261,9 +257,9 @@ def ensemble_figure(campaign):
     native, a10, a100 = (campaign[p] for p in ("native", "a10", "a100"))
     batches = a10["batch_s"]
     count = a10["measured"]
-    fig = Card(612, f"MIDG02 {count}-Storm Monte Carlo Pareto Frontier: Cloud Cost vs. Campaign Wall Time (v0.7.0)",
-               "Mode 1   /   Only A10 completed the full campaign. Native and A100 are projections from smaller samples.")
-    fig.text(28, 110, "A    Cost and occupied time", 15, NAVY, True)
+    fig = Card(612, f"MIDG02 {count}-storm ensemble   /   Cost and run time (v0.7.0)",
+               "Implicit GPU solver   /   Only A10 ran all 100 storms. HEC-RAS and A100 are projections from smaller samples.")
+    fig.text(28, 110, "A    Cost and run time", 15, NAVY, True)
     fig.text(678, 110, "B    Measured batch wall time", 15, NAVY, True)
     fig.line(647, 101, 647, 515)
 
@@ -328,7 +324,7 @@ def ensemble_figure(campaign):
     fig.rect(21, 535, 1078, 59, TINT)
     fig.text(35, 552, "The projected A100 point minimizes both cost and time. A10 is the only measured full-campaign point.",
              13, NAVY, True)
-    fig.text(35, 577, f"Quiet cloud list rates (OCI ${native['usd_per_h']}/h, A10 ${a10['usd_per_h']}/h, "
+    fig.text(35, 577, f"Cloud list rates (OCI ${native['usd_per_h']}/h, A10 ${a10['usd_per_h']}/h, "
              f"A100 ${a100['usd_per_h']}/h). Ensemble omits DSS output and varies face roughness.", 12, SLATE)
     return fig
 
@@ -346,7 +342,7 @@ def plan_label(key):
 
 def scaling_figure(plans):
     fig = Card(869, "Single-plan scaling   /   Wall time and stage agreement (v0.7.0)",
-               "Eight-core OCI HEC-RAS 7.0.2 baseline   ·   Default CPU and Mode 1 GPUs   ·   Different plans, windows and mesh sizes")
+               "Eight-core OCI HEC-RAS 7.0.2 baseline   ·   Default CPU and implicit GPU solvers   ·   Different plans, windows and mesh sizes")
     fig.text(28, 109, "A    Wall speedup by mesh size", 16, NAVY, True)
     fig.text(574, 109, "B    Where the wall time went", 16, NAVY, True)
     fig.line(554, 100, 554, 753)
@@ -417,14 +413,14 @@ def seconds(value):
 
 def explicit_figure(summary):
     rates, matches = summary["rates"], summary["bitwise"]
-    fig = Card(689, "Mode 2b   /   Explicit GPU local time stepping (v0.7.0)",
-               "Experimental · Ungraded · Different physics     /     Non-regulatory   ·   Large windows have no hydraulic grade")
-    fig.text(28, 111, "A    Nominal cell-steps/s (millions)", 15, NAVY, True)
+    fig = Card(664, "Explicit GPU solver   /   Throughput (v0.7.0)",
+               "Experimental   ·   Not for regulatory use   ·   Hydraulic accuracy has not been checked")
+    fig.text(28, 111, "A    Cell-steps per second (millions)", 15, NAVY, True)
     fig.text(625, 111, "B    A100 throughput (× real time)", 15, NAVY, True)
     fig.line(606, 100, 606, 488)
     fig.text(28, 139, "Plan and mesh size", 12, SLATE)
-    fig.text(516, 139, "A10", 12, NAVY, True, "right")
-    fig.text(585, 139, "A100", 12, TEAL, True, "right")
+    fig.text(516, 139, "A10", 12, TEAL, True, "right")
+    fig.text(585, 139, "A100", 12, AMBER, True, "right")
     fig.text(625, 139, "Simulated time / total wall time   ·   log scale", 12, SLATE)
     for tick in (0, 250, 500):
         xx = 220 + 0.46 * tick
@@ -441,7 +437,7 @@ def explicit_figure(summary):
         y = 179 + i * 43
         fig.text(28, y - 7, label, 12, INK, True)
         fig.text(28, y + 10, mesh(rates[model]["a10"]["cells"]) + " cells", 11, SLATE)
-        for card, offset, xx, color in [("a10", -6, 516, NAVY), ("a100", 6, 585, TEAL)]:
+        for card, offset, xx, color in [("a10", -6, 516, TEAL), ("a100", 6, 585, AMBER)]:
             rate = rates[model][card]["nominal_mps"]
             fig.rect(220, y + offset - 4.5, 0.46 * rate, 9, color)
             fig.text(xx, y, f"{rate:.1f}", 12, color, True, "right")
@@ -450,20 +446,18 @@ def explicit_figure(summary):
         y = 179 + i * 43
         speed = rates[key]["a100"]["realtime"]
         fig.text(625, y, LTS[key], 12, INK, True)
-        fig.line(810, y, x(speed), y, "#99CEC8", 4)
-        fig.point(x(speed), y, TEAL, size=8)
-        fig.text(1088, y, realtime(speed), 13, TEAL, True, "right")
+        fig.line(810, y, x(speed), y, "#E6BE9F", 4)
+        fig.point(x(speed), y, AMBER, size=8)
+        fig.text(1088, y, realtime(speed), 13, AMBER, True, "right")
     fig.rect(21, 500, 1078, 89, TINT)
-    fig.text(34, 519, "Rain on grid   /   Zero warm-up, different losses", 13, NAVY, True)
-    fig.text(34, 545, "HEC-RAS 7.0.2 / A100    ·    overall wall and native loop / explicit solve", 12, SLATE)
-    for x0, (key, ratios) in zip((34, 328), summary["cross_physics"].items()):
-        fig.text(x0, 571, f"{LTS[key].split(' ·')[0]}    {ratios['wall']:.3g}× wall   /   {ratios['loop']:.3g}× loop", 12, NAVY, True)
-    fig.text(663, 519, "Bitwise numerical payload matches", 13, NAVY, True)
+    fig.text(34, 519, "Do not compare with HEC-RAS 7.0.2 run times", 13, NAVY, True)
+    fig.text(34, 545, "These runs have no infiltration, so the rain cases carry more water.", 12, SLATE)
+    fig.text(34, 571, "No timing comparison with HEC-RAS 2025 has been made.", 12, SLATE)
+    fig.text(663, 519, "Bit-for-bit identical results", 13, NAVY, True)
     fig.text(663, 545, f"CPU–GPU   {matches['cpu_gpu']}      ·      A10–A100   {matches['gpu_gpu']}", 13, TEAL, True)
-    fig.text(663, 571, "Controls included. Hydraulic accuracy is ungraded.", 12, SLATE)
-    fig.text(28, 611, "Nominal rate = sum of (total mesh cells × accepted global steps) per area / solve seconds. Local substeps and retries are excluded.", 11.5, SLATE)
+    fig.text(663, 571, "Shows reproducibility, not accuracy.", 12, SLATE)
+    fig.text(28, 611, "Rate = sum of (total mesh cells × accepted global steps) per area / solve seconds. Local substeps and retries are excluded.", 11.5, SLATE)
     fig.text(28, 636, "Guadalupe uses independent areas. MIDG02 flow has no rain. Dry starts and differing forcing limit comparisons across plans.", 11.5, SLATE)
-    fig.text(28, 661, "Head-to-head timing against official HEC-RAS 2025 is deferred pending cloud Windows GPU credentials.", 12, NAVY, True)
     return fig
 
 
@@ -481,7 +475,7 @@ def main():
     data = read_data(args.data)
     plans, counts = single_plans(data)
     costs = campaign(data)
-    mode2 = explicit(data, plans)
+    mode2 = explicit(data)
     for name, draw, values in [("ensemble-cost-throughput", ensemble_figure, costs),
                                ("single-plan-scaling", scaling_figure, plans),
                                ("explicit-lts-ladder", explicit_figure, mode2)]:
