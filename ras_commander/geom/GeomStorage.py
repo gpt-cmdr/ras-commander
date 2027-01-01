@@ -2344,7 +2344,11 @@ class GeomStorage:
         geom_file: Union[str, Path],
         flow_area_names: Optional[Union[str, Sequence[str]]] = None,
     ) -> Path:
-        """Lock the stored mesh for all 2D flow areas or the named areas.
+        """Lock stored meshes in all 2D flow areas or the named areas.
+
+        Logs and skips areas without cells. Raises ValueError if no selected
+        area has a mesh. HEC-RAS preprocessing with an empty, unlocked area
+        alongside a locked mesh has not been verified.
 
         Changes the geometry text and adjacent geometry HDF in place. Keeps
         the originals together in a new sibling .bak directory. Restore both
@@ -2354,6 +2358,8 @@ class GeomStorage:
         publication for missing, incomplete or inconsistent inputs. Checks
         include the geometry title, topology, computation points, cell
         centers and perimeter, independent of the geometry file timestamp.
+        Corresponding computation point and perimeter coordinates may differ
+        by up to 1e-7 model units between text and HDF. No points move.
         Shapely 2 or later is required. A mesh saved in RAS Mapper needs
         no precomputed hydraulic tables. HEC-RAS can update those tables.
         Edits such as a new breakline do not reshape the locked mesh.

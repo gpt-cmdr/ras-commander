@@ -982,7 +982,9 @@ def _topology_issues(area: h5py.Group) -> list[str]:
     return issues
 
 
-def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -> bool:
+def _perimeter_serialization_matches(
+    native: np.ndarray, authored: np.ndarray, *, max_rounding: float | None = None
+) -> bool:
     """Prove polygon identity after the existing fixed-width perimeter writer."""
     import shapely
 
@@ -1002,6 +1004,8 @@ def _perimeter_serialization_matches(native: np.ndarray, authored: np.ndarray) -
     serialized = np.asarray(
         [value for line in lines for value in GeomParser.parse_fixed_width(line, 16)]
     ).reshape(-1, 2)
+    if max_rounding is not None and np.any(np.abs(serialized - native) > max_rounding):
+        return False
     origin = authored[0]
     left, right = (
         shapely.Polygon(serialized - origin),

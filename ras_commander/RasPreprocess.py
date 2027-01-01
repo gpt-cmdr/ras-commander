@@ -312,8 +312,9 @@ class RasPreprocess:
                 (``"solver_create"``).
             keep_mesh: Lock all stored 2D meshes before launch. This changes
                 the caller's geometry text and geometry HDF in place, even
-                if preprocessing later fails. A missing or inconsistent mesh
-                prevents launch. Check ``result.mesh_locked`` for the lock
+                if preprocessing later fails. Areas without cells are skipped.
+                An inconsistent mesh or no mesh at all prevents launch.
+                Check ``result.mesh_locked`` for the lock
                 operation and ``result.success`` for preprocessing. A new
                 breakline does not reshape a locked mesh.
             clear_existing: Delete stale preprocessing files before running (default True).
