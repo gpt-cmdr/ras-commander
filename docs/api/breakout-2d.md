@@ -40,6 +40,9 @@ preflight.existing_boundaries
 the source geometry contains exactly one 2D flow area, the named area is
 unique, the child polygon is valid and contained by the
 parent, and no unsupported structure or reference-point edit is required.
+The check `other_storage_areas_absent` reads the geometry text and blocks a
+source with an ordinary storage area or another 2D flow area. Its `details`
+name them.
 
 SA/2D connections now receive complete-footprint `keep`, `drop` or `block`
 decisions in `feature_actions`. A fully contained internal connection can remain

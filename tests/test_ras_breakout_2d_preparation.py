@@ -348,6 +348,114 @@ def test_preflight_forwards_expanded_connection_choice(tmp_path, monkeypatch, op
     assert geometry.read_bytes() == before
 
 
+def _ordinary_storage_area(name: bytes, flag: bytes = b"") -> bytes:
+    return (
+        b"Storage Area=" + name.ljust(16) + b",,\r\nStorage Area Type= 0 \r\n"
+        + flag + b"Storage Area Volume Elevation= 0 \r\n"
+    )
+
+
+_NOT_2D = b"Storage Area Is2D=0 \r\n"
+_POND = _ordinary_storage_area(b"Pond")
+_SECOND_2D_FLOW_AREA = (
+    b"Storage Area=Unmeshed        ,,\r\nStorage Area Is2D=-1\r\n"
+    b"Storage Area Point Generation Data=,,1,1\r\n"
+)
+_DESCRIPTION = (
+    b"BEGIN GEOM DESCRIPTION:\r\n%sEND GEOM DESCRIPTION:\r\n"
+    % (_POND + _SECOND_2D_FLOW_AREA + _NOT_2D)
+)
+
+
+@pytest.mark.parametrize("before_selected_area", [True, False])
+@pytest.mark.parametrize(
+    "block,ordinary,other_2d",
+    [
+        (b"", [], []),
+        (_DESCRIPTION, [], []),
+        (_POND, ["Pond"], []),
+        (_POND + _ordinary_storage_area(b"Lake", _NOT_2D), ["Pond", "Lake"], []),
+        (_ordinary_storage_area(b"Area", _NOT_2D), ["Area"], []),
+        (_SECOND_2D_FLOW_AREA, [], ["Unmeshed"]),
+        (_POND + _SECOND_2D_FLOW_AREA, ["Pond"], ["Unmeshed"]),
+    ],
+    ids=[
+        "selected-only",
+        "description-text",
+        "ordinary",
+        "two-ordinary",
+        "ordinary-with-selected-name",
+        "other-2d",
+        "ordinary-and-other-2d",
+    ],
+)
+def test_preflight_blocks_text_storage_areas_missing_from_mesh_inventory(
+    tmp_path, monkeypatch, block, ordinary, other_2d, before_selected_area
+):
+    selected = (
+        b"Storage Area=Area            ,10,10\r\nStorage Area Is2D=-1\r\n"
+        b"Storage Area Point Generation Data=,,1,1\r\n"
+    )
+    geometry = tmp_path / "Model.g01"
+    geometry.write_bytes(
+        b"Geom Title=Source\r\nProgram Version=6.60\r\n"
+        + (block + selected if before_selected_area else selected + block)
+        + b"LCMann Time=Dec/30/1899 00:00:00\r\n"
+    )
+    hdf = tmp_path / "Model.g01.hdf"
+    hdf.write_bytes(b"perimeter supplied by HDF reader below")
+    unsteady = tmp_path / "Model.u01"
+    unsteady.write_bytes(b"Flow Title=Source\n")
+    # The project tables carry no sign of the extra areas.
+    plans = pd.DataFrame([{
+        "plan_number": "01", "geometry_number": "01", "unsteady_number": "01",
+        "full_path": str(tmp_path / "Model.p01"), "geometry_type": "2D",
+        "plan_type": "unsteady_2d", "plan_classification_valid": True,
+    }])
+    geometries = pd.DataFrame([{
+        "geom_number": "01", "full_path": str(geometry), "hdf_path": str(hdf),
+        **dict.fromkeys(breakout_module._UNSUPPORTED_STRUCTURE_COLUMNS, 0),
+    }])
+    monkeypatch.setattr(
+        breakout_module.RasPlan, "get_unsteady_path", lambda *a, **k: unsteady
+    )
+    monkeypatch.setattr(
+        breakout_module.HdfMesh,
+        "get_mesh_areas",
+        lambda *a: gpd.GeoDataFrame(
+            {"mesh_name": ["Area"]},
+            geometry=[Polygon([(0, 0), (20, 0), (20, 20), (0, 20)])],
+            crs="EPSG:3857",
+        ),
+    )
+    monkeypatch.setattr(
+        breakout_module, "_read_spatial_features", lambda *a: _empty_features()
+    )
+    original = geometry.read_bytes()
+
+    result = RasBreakout2D.preflight(
+        Breakout2DSpec(
+            "01",
+            "Area",
+            Polygon([(2, 2), (18, 2), (18, 18), (2, 18)]),
+            "storage",
+            child_boundary_crs="EPSG:3857",
+        ),
+        ras_object=_FakeRas(plans, geometries),
+    )
+
+    checks = result.checks.set_index("check_id")
+    clean = not ordinary and not other_2d
+    assert result.is_ready is clean
+    assert bool(checks.loc["other_storage_areas_absent", "passed"]) is clean
+    assert checks.loc["other_storage_areas_absent", "details"] == {
+        "ordinary_storage_areas": ordinary,
+        "other_2d_flow_areas": other_2d,
+    }
+    assert checks.drop(index="other_storage_areas_absent")["passed"].all()
+    assert geometry.read_bytes() == original
+
+
 def test_clone_plan_components_keeps_unsteady_file_byte_identical(
     tmp_path,
     monkeypatch,

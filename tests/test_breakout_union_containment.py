@@ -42,6 +42,7 @@ def checks(spec, union=None, **overrides):
         segments,
         features,
         mesh_area_count=1,
+        storage_areas=[("Owner", True)],
         containment_parent=union,
     ).set_index("check_id")
 

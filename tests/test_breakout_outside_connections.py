@@ -117,7 +117,7 @@ def test_check_requires_inventory_agreement_and_no_other_structures(
         pd.Series({'geometry_type': '2D', 'plan_type': 'unsteady_2d', 'plan_classification_valid': True}),
         pd.Series({'num_sa_2d_connections': count, 'num_bridges': other}),
         box(-10, -10, 30, 30), child, pd.DataFrame({'length': [40.]}), actions,
-        mesh_area_count=1,
+        mesh_area_count=1, storage_areas=[('Area', True)],
     )
     assert bool(checks.set_index('check_id').loc['unsupported_structures_absent', 'passed']) is expected
 
@@ -145,6 +145,7 @@ def test_gate_counts_require_verified_inventory_agreement(count, groups, expecte
         pd.Series({'geometry_type': '2D', 'plan_type': 'unsteady_2d', 'plan_classification_valid': True}),
         pd.Series({'num_sa_2d_connections': 1, 'num_gates': count}),
         box(-10, -10, 30, 30), child, pd.DataFrame({'length': [40.]}), actions, mesh_area_count=1,
+        storage_areas=[('Area', True)],
     )
     assert bool(checks.set_index('check_id').loc['unsupported_structures_absent', 'passed']) is expected
 
