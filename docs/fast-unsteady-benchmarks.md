@@ -62,7 +62,7 @@ time-stepping loop would miss most of the run.
 
 ## 100-storm ensemble {#ensemble}
 
-An A10 GPU ran 100 MIDG02 storms of 30 hours each in 7.46 hours of GPU time, at an estimated
+An A10 GPU ran 100 MIDG02 diffusion-wave storms of 30 hours each in 7.46 hours of GPU time, at an estimated
 cost of $9.62. The HEC-RAS and A100 rows are projections from smaller samples.
 
 | Platform | Basis | Hours per 100 storms | Cost per 100 storms | Speed vs. HEC-RAS | Cost vs. HEC-RAS |
@@ -77,8 +77,9 @@ cost of $9.62. The HEC-RAS and A100 rows are projections from smaller samples.
 - Hours are the sum of batch run times. Costs use list prices of $0.368 per hour for the CPU machine,
   $1.29 for the A10 and $1.99 for the A100, and exclude setup, idle time and storage.
 - The storms were not individually compared with HEC-RAS. In the single-plan GPU tests above,
-  MIDG02 diffusion wave exceeded the stage tolerance and MIDG02 shallow water met it.
-- Ensemble runs write HDF results but not DSS.
+  MIDG02 diffusion wave exceeded the stage tolerance.
+- **Outputs differed.** The GPU runs wrote compact HDF results (`fim-slim`) and no DSS. HEC-RAS wrote its
+  full results and DSS, so part of the time difference comes from writing less output.
 
 ## Explicit GPU solver {#explicit-lts}
 

@@ -43,7 +43,7 @@ HEC-RAS 7.0.2 preprocessing on a copy of the project, then runs `fast-unsteady`.
 | Solver | Use | Python or command-line option |
 |---|---|---|
 | CPU | 1D, 2D and coupled plans | Default |
-| Implicit GPU | Eligible 2D plans, using the same equations as the CPU solver | `rust_solver="gpu-amg-vram"` for diffusion wave. Shallow water also needs the `solver.gpu_swe` opt-in. |
+| Implicit GPU | Eligible 2D plans, using the same equations as the CPU solver | `rust_solver="gpu-amg-vram"` with an entry in `rust_allow_unqualified_features`: `solver.gpu_dw_vram` for diffusion wave or `solver.gpu_swe` for shallow water. |
 | Ensemble | Many storms on one mesh, on a CPU or GPU | `RasCmdr.compute_ensemble_rust()` |
 | [Explicit GPU](#explicit-lts) | Research with the HEC-RAS 2025 explicit scheme | `fast-unsteady solve --physics ras2025-explicit` (command line) |
 
@@ -113,7 +113,7 @@ on NVIDIA A10 and A100 GPUs.
 - **GPU:** the benefit grows with mesh size. MIDG02 shallow water (507,853 cells) took
   36 seconds on an A100 and 398 seconds in HEC-RAS. Small models can run *slower* on a GPU:
   Chippewa (354 cells) took 2.5 seconds on an A10 and 0.5 seconds in HEC-RAS.
-- **Ensembles:** an A10 ran 100 MIDG02 storms in 7.5 hours of GPU time. We estimate about
+- **Ensembles:** an A10 ran 100 MIDG02 diffusion-wave storms in 7.5 hours of GPU time. We estimate about
   90 hours for HEC-RAS, based on four storms. We did not compare each storm's results
   with HEC-RAS.
 
@@ -128,7 +128,9 @@ matching flows, so compare both on your own plan. Differences found in the v0.7.
 - **BaldEagle p01 dam breach:** maximum stage differed by up to **5.56 ft** over 72 hours.
   The first hour was within tolerance.
 - **MIDG02 diffusion wave:** water levels differed by up to **3.01 ft** in four of 507,853
-  cells on the CPU. The GPU runs also exceeded the stage tolerance. The cause is not known.
+  cells on the CPU. The GPU runs also exceeded the stage tolerance. HEC-RAS does not
+  repeat itself in this area either: its own runs on different core counts
+  [differ by up to 3.3 ft](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/a30b0c7/docs/known-gaps.md#near-misses-traced-for-061-2026-12-28).
 - **MIDG02 shallow water:** cell stages and flows were within tolerance, but stages at some
   boundary faces with zero flow differed.
 - **UPGU3 diffusion wave:** stage differed by up to **0.012 ft** on the CPU and **0.021 ft** on the
