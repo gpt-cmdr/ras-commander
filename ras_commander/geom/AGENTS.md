@@ -17,7 +17,8 @@ This file is the canonical local instruction file for `ras_commander/geom/`.
   stored meshes and sets the lock in the geometry text and HDF together under
   `GeometryExclusion`. RAS Mapper meshes need no precomputed hydraulic tables.
   Restore both originals from the same `.bak` directory to undo the edit.
-  `RasPreprocess.preprocess_plan(keep_mesh=True)` locks all areas before launch.
+  `RasPreprocess.preprocess_plan(keep_mesh=True)` locks stored meshes before launch
+  and logs skipped areas without cells.
   See `examples/240_keep_stored_mesh.ipynb`.
 - 2D calibration-region Flow Roughness Factors: `GeomLandCover.get_flow_roughness_factors()`,
   `set_flow_roughness_factors()`, `remove_flow_roughness_factors()`, `screen_flow_roughness_table()`.

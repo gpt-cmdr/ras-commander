@@ -60,9 +60,10 @@ unverified.
 The helper checks the geometry title and area names, then checks the
 topology, computation points, cell centers and perimeter of each selected
 mesh. Corresponding computation point and perimeter coordinates can differ
-by up to `1e-7` model units between the text and HDF. The helper preserves
-the coordinates in both files. A simple perimeter can start at a different
-vertex or include an extra point on a straight edge.
+by up to `1e-6` model units between the text and HDF. The helper preserves
+the coordinates in both files. With an exact fixed-width match, a simple
+perimeter can start at a different vertex or include an extra point on a
+straight edge.
 
 Copying or extracting the project can change file timestamps.
 The helper ignores those timestamps and warns if the points and perimeter

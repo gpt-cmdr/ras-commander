@@ -2359,7 +2359,7 @@ class GeomStorage:
         include the geometry title, topology, computation points, cell
         centers and perimeter, independent of the geometry file timestamp.
         Corresponding computation point and perimeter coordinates may differ
-        by up to 1e-7 model units between text and HDF. No points move.
+        by up to 1e-6 model units between text and HDF. No points move.
         Shapely 2 or later is required. A mesh saved in RAS Mapper needs
         no precomputed hydraulic tables. HEC-RAS can update those tables.
         Edits such as a new breakline do not reshape the locked mesh.

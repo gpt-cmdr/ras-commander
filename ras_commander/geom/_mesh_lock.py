@@ -2,7 +2,6 @@
 
 import os
 import shutil
-from pathlib import Path
 from uuid import uuid4
 
 import h5py
@@ -13,15 +12,12 @@ from .._ras_text import _mark_descriptions, _split_ras_records
 from ..fast_hdf import backend_scope, native_required, read_attr, read_typed, release_native_sessions
 from ..LoggingConfig import get_logger
 from ._preprocess_contract import (
-    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _mesh_binding_issues,
-    _perimeter_serialization_matches, _topology_issues,
+    AREA, CELL_PRODUCTS, FACE_PRODUCTS, _TEXT_TOLERANCE, _mesh_binding_issues,
+    _perimeter_serialization_matches, _points_match, _topology_issues,
 )
 from .GeomStorage import GeomStorage
 
 logger = get_logger(__name__)
-
-# Allow 20 times Chippewa_2D's 5e-9 ft rounding, independent of coordinate magnitude.
-_TEXT_TOLERANCE = 1e-7
 
 
 def _decode(value):
@@ -31,10 +27,6 @@ def _decode(value):
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return value.decode("cp1252")
-
-
-def _points_match(native, text):
-    return native.shape == text.shape and np.all(np.abs(native - text) <= _TEXT_TOLERANCE)
 
 
 def _matches_ring(native, ring):
@@ -96,7 +88,7 @@ def _check_area(group, area, index, row, block, info):
     if (start < 0 or len(ring) != int(block[info["surface_line_idx"]].split("=")[1])
             or not _matches_ring(polygon, ring) or not _matches_ring(perimeter, ring)):
         raise ValueError(f"Perimeter differs from the stored mesh for {name}")
-    issues = _mesh_binding_issues(area, seeds, perimeter)
+    issues = _mesh_binding_issues(area, seeds, perimeter, locked=info["settings"]["locked"])
     if issues:
         raise ValueError(f"Invalid mesh for {name}: {issues[0]}")
     stamp = info["points_time_idx"]
@@ -274,7 +266,8 @@ def _lock_mesh(geom, hdf, names):
                 os.replace(shutil.copy2(src, tmp) if len(replaced) > 1 else src, dest)
                 replaced.pop()
         except BaseException as undo:
-            raise OSError(f"{error}. Rollback failed: {undo}. Originals saved in {backup}") from error
+            kind = next((type(e) for e in (undo, error) if not isinstance(e, Exception)), OSError)
+            raise kind(f"{error}. Rollback failed: {undo}. Originals saved in {backup}") from error
         raise
     finally:
         if not replaced:

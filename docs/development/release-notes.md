@@ -10,8 +10,10 @@ alone does not identify a development checkout.
 ### Unreleased
 
 - [Locking a stored 2D mesh](../user-guide/plan-execution.md#keep-a-stored-2d-mesh)
-  now allows coordinate rounding up to `1e-7` model units and skips areas
-  without cells. `GeomStorage.lock_2d_mesh()` rejects figure-eight perimeters
+  now allows coordinate rounding up to `1e-6` model units and skips areas
+  without cells. Preprocessing checks accept retained cell centers in locked
+  meshes and perimeter rewrites that match the geometry text after rounding.
+  `GeomStorage.lock_2d_mesh()` rejects figure-eight perimeters
   with holes, leaves no lock file when the geometry HDF is missing and reports
   where to find both originals if rollback is interrupted (#1150, #1145).
 

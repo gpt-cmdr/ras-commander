@@ -150,7 +150,9 @@ def test_accented_area_name(tmp_path, link):
 
 @pytest.mark.synthetic_hdf_layout
 @pytest.mark.parametrize("units", ["US Customary", "SI Units"])
-@pytest.mark.parametrize("delta,accepted", [(1e-8, True), (9.99e-8, True), (1.001e-7, False), (0.01, False)])
+@pytest.mark.parametrize("delta,accepted", [
+    (1e-8, True), (9.99e-7, True), (1.001e-6, False), (1e-5, False), (0.01, False),
+])
 @pytest.mark.parametrize("outline", [False, True])
 def test_text_rounding(tmp_path, units, delta, accepted, outline):
     geom, hdf = pair = _pair(tmp_path)
@@ -174,6 +176,24 @@ def test_text_rounding(tmp_path, units, delta, accepted, outline):
         np.testing.assert_array_equal(tables[key], after[key])
 
 
+@pytest.mark.synthetic_hdf_layout
+def test_negative_eight_digit_coordinates_round_to_six_decimals(tmp_path):
+    geom, hdf = _pair(tmp_path)
+    offset = [-14_000_000.0000004, 0.]
+    with h5py.File(hdf, "r+") as f:
+        group = f[AREA]
+        for key in ("Cell Points", "Polygon Points"):
+            group[key][...] += offset
+        for name in ("Synthetic", "Second"):
+            for key in ("Cells Center Coordinate", "FacePoints Coordinate", "Perimeter"):
+                group[name][key][...] += offset
+    text = geom.read_bytes()
+    for x, y in ((0., 0.), (1., 0.), (1., 1.), (0.2, 0.2), (0.6, 0.6)):
+        text = text.replace(f"{x:16}{y:16}".encode(), f"{x + offset[0]:16.6f}{y:16}".encode())
+    geom.write_bytes(text)
+    GeomStorage.lock_2d_mesh(geom)
+
+
 @pytest.mark.parametrize("tail", [
     [(2, 2), (2, 4), (4, 4), (4, 2), (2, 2), (0, 0), (-5, 0), (-5, -5), (0, 0)],
     [(2, 2), (0, 0)],
@@ -181,7 +201,9 @@ def test_text_rounding(tmp_path, units, delta, accepted, outline):
 ], ids=["figure-eight-with-hole", "cut-without-hole", "nan"])
 def test_invalid_outline(tail):
     ring = np.array([(0., 0.), (10., 0.), (10., 10.), (0., 10.), (0., 0.), *tail])
-    assert not _matches_ring(ring, ring)
+    other = ring.copy()
+    other[-3, 1] += 5e-7
+    assert not _matches_ring(other, ring) and not _matches_ring(ring, other)
 
 
 def test_outline_may_start_elsewhere_and_split_a_straight_edge():
@@ -191,9 +213,9 @@ def test_outline_may_start_elsewhere_and_split_a_straight_edge():
 
 
 def test_fixed_width_format_cannot_hide_large_rounding():
-    ring = np.array([(0., 0.), (123456789., 0.), (1., 1.), (0., 0.)])
+    ring = np.array([(0., 0.), (1e10, 0.), (1., 1.), (0., 0.)])
     native = ring.copy()
-    native[1, 0] += 4e-7
+    native[1, 0] += 1e-5
     assert not _matches_ring(native, ring)
 
 
@@ -277,6 +299,7 @@ def test_conflicting_counts_do_not_skip_an_area(tmp_path, source):
     with pytest.raises(ValueError):
         GeomStorage.lock_2d_mesh(geom)
     assert _bytes(pair) == before
+    GeomStorage.lock_2d_mesh(geom, "Second")
 
 
 @pytest.mark.synthetic_hdf_layout
@@ -289,7 +312,7 @@ def test_conflicting_counts_do_not_skip_an_area(tmp_path, source):
     ("text", "Computation points"), ("ring", "Perimeter"), ("polygon", "Perimeter"),
     ("outside", "outside"), ("columns", "Incomplete"), ("duplicate", "Duplicate"),
     ("flag_type", "Attributes"), ("external", "local"),
-    ("areas", "different 2D"), ("empty", "matching 2D"), ("point_count", "Cell count"),
+    ("areas", "different 2D"), ("extra", "different 2D"), ("empty", "matching 2D"), ("point_count", "Cell count"),
     ("short_points", "Computation points"), ("missing_row", "different 2D"),
 ])
 def test_refusals_preserve_both_files(tmp_path, case, message):
@@ -338,13 +361,14 @@ def test_refusals_preserve_both_files(tmp_path, case, message):
         elif case == "short_points":
             c["Cell Info"][1, 0] = 3
             geom.write_bytes(geom.read_bytes().replace(b"0.2", b"0.6", 2))
-        elif case == "missing_row":
-            first = fast_hdf.read_typed(c["Attributes"])[:1]
+        elif case in ("missing_row", "areas", "extra"):
+            rows = fast_hdf.read_typed(c["Attributes"])
             del c["Attributes"]
-            c["Attributes"] = first
+            extra = rows[:1].copy()
+            if case == "extra":
+                extra["Name"] = b"Extra"
+            c["Attributes"] = rows[:1] if case == "missing_row" else np.append(rows, extra)
             names = "Second"
-        elif case == "areas":
-            c["Attributes"]["Name"] = [b"Second", b"Second"]
         elif case == "seed":
             c["Cell Points"][3, 0] = 0.61
         elif case == "center":
@@ -382,13 +406,18 @@ def test_missing_geometry_creates_no_lock(tmp_path, relative):
 
 
 @pytest.mark.synthetic_hdf_layout
-@pytest.mark.parametrize("failure", ["hdf", "backup", "interrupt"])
-def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure,initial,undo,expected", [
+    ("hdf", PermissionError, PermissionError, OSError),
+    ("backup", PermissionError, PermissionError, OSError),
+    ("hdf", KeyboardInterrupt, KeyboardInterrupt, KeyboardInterrupt),
+    ("hdf", KeyboardInterrupt, PermissionError, KeyboardInterrupt),
+    ("hdf", PermissionError, SystemExit, SystemExit),
+])
+def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure, initial, undo, expected):
     geom, hdf = pair = _pair(tmp_path)
     original = _bytes(pair)
     replace = os.replace
-    error_type = KeyboardInterrupt if failure == "interrupt" else PermissionError
-    first = error_type(f"busy {failure}")
+    first = initial(f"busy {failure}")
 
     def fail_publish(src, dst):
         raise first
@@ -397,16 +426,15 @@ def test_failed_rollback_keeps_originals(tmp_path, monkeypatch, failure):
         if failure != "backup" and dst == hdf:
             raise first
         if dst == geom and geom.read_bytes() != original[0]:
-            raise error_type("busy text")
+            raise undo("busy text")
         replace(src, dst)
 
     monkeypatch.setattr(os, "replace", fail_twice)
     if failure == "backup":
         monkeypatch.setattr(Path, "rename", fail_publish)
-    with pytest.raises((OSError, KeyboardInterrupt), match="busy text") as error:
+    with pytest.raises(expected, match="busy text") as error:
         GeomStorage.lock_2d_mesh(geom)
     backup, = tmp_path.glob("*.tmp/originals")
-    assert isinstance(error.value, OSError)
     assert str(backup) in str(error.value)
     assert error.value.__cause__ is first
     assert _bytes([backup / p.name for p in pair]) == original
