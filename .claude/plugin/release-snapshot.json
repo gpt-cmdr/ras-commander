@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "purpose": "Current stable package discovery; not a compatibility qualification record.",
-  "observed_utc": "2026-12-28T19:15:01.272326+00:00",
+  "observed_utc": "2027-01-02T19:12:38.386277+00:00",
   "packages": {
     "ras-commander": {
       "status": "released",
-      "version": "0.128.0",
+      "version": "0.130.0",
       "requires_python": ">=3.10",
       "requires_dist": [
         "Pillow>=9.0; extra == \"all\"",
@@ -86,10 +86,10 @@
         "ras-commander-fast-hdf<0.6,>=0.5.0; extra == \"fast\"",
         "ras-commander-fast-hdf<0.6,>=0.5.0; extra == \"fast-hdf\"",
         "ras-commander-fast-hdf<0.6,>=0.5.0; platform_python_implementation == \"CPython\" and ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\") or (platform_system == \"Darwin\" and platform_machine == \"arm64\"))",
-        "ras-commander-fast-map<0.24,>=0.23.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"all\"",
-        "ras-commander-fast-map<0.24,>=0.23.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"fast-map\"",
-        "ras-commander-fast-map<0.24,>=0.23.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"fim\"",
-        "ras-commander-fast-map<0.24,>=0.23.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"full\"",
+        "ras-commander-fast-map<0.27,>=0.26.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"all\"",
+        "ras-commander-fast-map<0.27,>=0.26.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"fast-map\"",
+        "ras-commander-fast-map<0.27,>=0.26.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"fim\"",
+        "ras-commander-fast-map<0.27,>=0.26.0; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"full\"",
         "ras-commander-fast-mesh<0.2,>=0.1.1; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"all\"",
         "ras-commander-fast-mesh<0.2,>=0.1.1; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"fast-mesh\"",
         "ras-commander-fast-mesh<0.2,>=0.1.1; ((platform_system == \"Windows\" and platform_machine == \"AMD64\") or (platform_system == \"Linux\" and platform_machine == \"x86_64\")) and extra == \"full\"",
@@ -133,23 +133,23 @@
       ],
       "archives": [
         {
-          "filename": "ras_commander-0.128.0-py3-none-any.whl",
+          "filename": "ras_commander-0.130.0-py3-none-any.whl",
           "package_type": "bdist_wheel",
-          "sha256": "9a411072368c8f343b82671fee0ab178296aaeda9590dbc9b8b76581a3511697",
-          "url": "https://files.pythonhosted.org/packages/b3/4f/1e2e8e747ec79700b47509408f55dd43c2de465346703481ee88236753ac/ras_commander-0.128.0-py3-none-any.whl",
-          "size_bytes": 4047767,
-          "uploaded_utc": "2026-12-20T15:24:00.857591Z"
+          "sha256": "fd9c3e709669bf11871a6cf7e62bc78798be97ba66bb19ad7aa50bdc0df606a6",
+          "url": "https://files.pythonhosted.org/packages/1c/dc/4cc9f32d2516e3f1e5e67e659d6c800dd8623a11822351646a4004f631c5/ras_commander-0.130.0-py3-none-any.whl",
+          "size_bytes": 4237930,
+          "uploaded_utc": "2026-12-31T18:06:11.390803Z"
         },
         {
-          "filename": "ras_commander-0.128.0.tar.gz",
+          "filename": "ras_commander-0.130.0.tar.gz",
           "package_type": "sdist",
-          "sha256": "39b4f4296ec14be25ab888f6e15c4f284adc2fb2df1aa44d2b9745d9fd0814ea",
-          "url": "https://files.pythonhosted.org/packages/44/78/c2a8a34eb9e51d684531ac98b2cfe72b44cda9a601b8a0fa615de9fab312/ras_commander-0.128.0.tar.gz",
-          "size_bytes": 5846058,
-          "uploaded_utc": "2026-12-20T15:24:02.761875Z"
+          "sha256": "f1faf36b83fa8ec6b2e8e36badc27a85bcd1b9ce55d8d95066ef815446383c2f",
+          "url": "https://files.pythonhosted.org/packages/5d/07/7db5f3fac433ac3b0bf71d1e76442e799569bc0fdd14aede5da5386c8609/ras_commander-0.130.0.tar.gz",
+          "size_bytes": 6231822,
+          "uploaded_utc": "2026-12-31T18:06:13.196226Z"
         }
       ],
-      "source": "https://pypi.org/pypi/ras-commander/0.128.0/json",
+      "source": "https://pypi.org/pypi/ras-commander/0.130.0/json",
       "qualification": "not_established_by_metadata_check"
     },
     "ras-commander-mcp": {
