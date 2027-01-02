@@ -9,6 +9,8 @@ alone does not identify a development checkout.
 
 ### Unreleased
 
+### 0.130.1 — 2027-01-02
+
 - [Locking a stored 2D mesh](../user-guide/plan-execution.md#keep-a-stored-2d-mesh)
   now allows coordinate rounding up to `1e-6` model units and skips areas
   without cells. Preprocessing checks accept retained cell centers in locked
