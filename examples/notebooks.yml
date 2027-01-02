@@ -3817,15 +3817,16 @@ notebooks:
   title: Atlas 14 Gridded Design Storm Rain-on-Grid in HEC-RAS
   series: 700
   series_name: Sensitivity & Precipitation
-  summary: Convert spatial NOAA Atlas 14 depths to projected ABM rain-on-grid forcing, execute controlled
-    no-rain, spatial, and equivalent-uniform Bald Eagle HEC-RAS scenarios, and quantify the modeled hydraulic
-    response.
+  summary: Convert spatial NOAA Atlas 14 depths to projected ABM rain-on-grid forcing, solve no-rain,
+    spatial, and equivalent-uniform Bald Eagle scenarios together with the experimental fast-unsteady
+    solver (CPU, or fused on a GPU), check one scenario against HEC-RAS 7.0.2, and quantify the modeled
+    hydraulic response.
   tags:
   - 2d
   - unsteady
   - precipitation
   difficulty: advanced
-  est_runtime: 17 min
+  est_runtime: 51 min
   data_project: BaldEagleCrkMulti2D
   functions_used:
   - HdfMesh.get_mesh_areas
@@ -3834,16 +3835,18 @@ notebooks:
   - HdfResultsMesh.get_mesh_max_ws
   - HdfResultsMesh.get_mesh_timeseries
   - HdfResultsPlan.get_compute_messages_hdf_only
+  - HdfResultsPlan.get_volume_accounting
   - HdfStruc.get_structures
   - RasCmdr.compute_plan
   - RasExamples.extract_project
+  - RasFastUnsteady.save_bundle
+  - RasFastUnsteady.solve_ensemble
   - RasPlan.clone_plan
   - RasPlan.clone_unsteady
   - RasPlan.update_simulation_date
   - RasPreprocess.preprocess_plan
   - RasUnsteady.get_gate_openings
   - RasUnsteady.get_met_precipitation_config
-  - RasUnsteady.set_constant_precipitation
   - RasUnsteady.set_gridded_precipitation
   - ras.boundaries_df
   - ras.plan_df
@@ -3853,8 +3856,8 @@ notebooks:
   hec_refs: []
   learning_paths: []
   excluded: false
-  code_cells: 22
-  executed_cells: 22
+  code_cells: 23
+  executed_cells: 23
 - id: 728_extend_gridded_dss_forcing_window
   filename: 728_extend_gridded_dss_forcing_window.ipynb
   title: Extending Gridded DSS Forcing Through the Simulation Window
