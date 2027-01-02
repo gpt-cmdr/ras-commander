@@ -123,7 +123,7 @@ The engines fall into two distinct groups:
     Check each plan with `RasValidate.compare_engines()`.
 
     [:octicons-arrow-right-24: Unsteady Engine guide](native-unsteady-engine.md) ·
-    [Quiet-cloud benchmarks and Pareto figures](native-unsteady-engine.md#unsteady-benchmarks) ·
+    [Benchmarks](fast-unsteady-benchmarks.md) ·
     [FloodProofs preprints](native-unsteady-engine.md#unsteady-research-paper) ·
     [Developer docs](https://rascommander.info/fastunsteady/)
 
@@ -139,7 +139,7 @@ The engines fall into two distinct groups:
 | **Mesh Engine** (`fast-mesh`, opt-in) | Stage 0: build 2D meshes with HEC-RAS 7.0.1 or RAS2025 mesher rules | `GeomMeshEngine.build_mesh`, `RasEngineQualification` | External `ras-commander-fast-mesh>=0.1.1,<0.2` on PyPI/crates.io. Opt-in; HEC-RAS remains the default. | [Mesh Engine](native-mesh-engine.md) |
 | **Geometry Preprocessor** (`fast-preprocess`, **experimental, opt-in**) | Stage 1: compute 2D/SA+2D/1D/pipe geometry property tables and standalone `build-hdf` | `GeomPreprocessor.run_geometry_preprocessor(engine="rust" \| "auto")`, `RasCmdr.compute_plan(preprocess_engine=...)`, `GeomPreprocessor.validate_rust_equivalence` | External `ras-commander-fast-preprocess` **0.2.0** on PyPI/crates.io. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Preprocess Engine](native-preprocess-engine.md) |
 | **Plan Pre-Compute** (`fast-precompute`, **experimental, opt-in**) | Stage 2: reproduce HEC-RAS "Completing Geometry, Flow and Plan" (`.pNN.tmp.hdf`, `.bNN`, `.xGG`) | External CLI (`fast-precompute capabilities` / `build`) | External `ras-commander-fast-precompute` **0.1.0** on GitHub. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Pre-Compute Engine](native-precompute-engine.md) |
-| **Unsteady Engine** (`fast-unsteady`, **experimental, opt-in**) | Stage 3: solve qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` **[v0.7.0](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases/tag/v0.7.0)** with converged-by-default 2D stepping and pure-Rust HEC-DSS 7 output. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Unsteady Engine](native-unsteady-engine.md) · [Quiet-cloud benchmarks and Pareto figures](native-unsteady-engine.md#unsteady-benchmarks) · [FloodProofs papers](native-unsteady-engine.md#unsteady-research-paper) |
+| **Unsteady Engine** (`fast-unsteady`, **experimental, opt-in**) | Stage 3: solve qualified 1D (FD/FV), 2D (DW, SWE-ELM, SWE-LIA), and coupled 1D/2D unsteady plans | `RasCmdr.compute_plan(engine="rust")`, `RasValidate.compare_engines`, `RasFastUnsteady` | External `fast-unsteady` **[v0.7.0](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/releases/tag/v0.7.0)** with converged-by-default 2D stepping and pure-Rust HEC-DSS 7 output. **Experimental, opt-in only, not for regulatory use.** HEC-RAS remains the default. | [Unsteady Engine](native-unsteady-engine.md) · [Benchmarks](fast-unsteady-benchmarks.md) · [FloodProofs papers](native-unsteady-engine.md#unsteady-research-paper) |
 | **TauDEM Engine** (`taudem-fast`) | D8 stream links and catchments from a DEM (PitRemove, D8FlowDir, AreaD8, Threshold, StreamNet) | `RasTauDem.delineate`, `RasTauDem.get_taudem_info` | `taudem-fast` (GPL-3.0; 0.1.2 on PyPI/crates.io), installed with RAS Commander on Windows x64 and Linux x86_64. Does not replace a HEC-RAS stage. | [RasTauDem](api/terrain.md#rastaudem) |
 
 ## Cross-Engine Compatibility and Parity
@@ -185,7 +185,7 @@ The engines fall into two distinct groups:
     "unsteady-research-paper": "../native-unsteady-engine/#unsteady-research-paper",
     "unsteady-preprocessing": "../native-unsteady-engine/#unsteady-preprocessing",
     "unsteady-supported-inputs": "../native-unsteady-engine/#unsteady-supported-inputs",
-    "unsteady-thread-scaling": "../native-unsteady-engine/#unsteady-thread-scaling",
+    "unsteady-thread-scaling": "../fast-unsteady-benchmarks/#unsteady-thread-scaling",
     "unsteady-installation": "../native-unsteady-engine/#unsteady-installation",
     "dss-engine": "../native-dss-engine/",
     "dss-installation": "../native-dss-engine/#dss-installation",
